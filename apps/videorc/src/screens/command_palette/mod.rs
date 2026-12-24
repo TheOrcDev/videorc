@@ -985,9 +985,13 @@ impl CommandPalette {
             &s.sources.devices.devices,
         );
         let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
-        let effect_reason =
-            camera_background_view::platform_reason(Some(crate::app::hotkeys::node_platform()))
-                .or(room_open.then_some(camera_background_view::ROOM_BACKGROUND_UNAVAILABLE));
+        let effect_reason = camera_background_view::platform_reason(Some(
+            crate::app::hotkeys::node_platform(),
+        ))
+        .or(camera_background_view::effects_lock(
+            room_open,
+            crate::cameras::background_limit(camera_id),
+        ));
         for (id, label, choice) in camera_background_commands(
             camera_id.is_some_and(|id| !id.is_empty()),
             &background,

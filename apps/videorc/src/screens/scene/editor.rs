@@ -35,7 +35,7 @@ use videorc_app_core::studio::Connection;
 #[cfg(debug_assertions)]
 use videorc_app_core::studio::SmokeSceneBannersParitySeed;
 use videorc_app_core::studio::camera_background_view::{
-    BackgroundDraft, BackgroundSectionView, background_section_view,
+    BackgroundDraft, BackgroundSectionView, background_section_view, effects_lock,
 };
 use videorc_app_core::studio::cameras::{camera_ids, saved_camera_name, sources_with_camera_names};
 use videorc_app_core::studio::capture_config::simulcast_armed;
@@ -391,6 +391,7 @@ impl EditorModel {
         snapshot: &StudioSnapshot,
         state: &EditorState,
         room_open: bool,
+        background_limit: impl Fn(Option<&str>) -> Option<u32>,
         platform: Option<&'static str>,
     ) -> Self {
         let capture = &snapshot.settings.capture_doc;
@@ -656,7 +657,7 @@ impl EditorModel {
                 &camera_background,
                 &camera_images(&snapshot.background_registry),
                 camera_id.is_some(),
-                room_open,
+                effects_lock(room_open, background_limit(camera_id.as_deref())),
                 platform,
             )
         });

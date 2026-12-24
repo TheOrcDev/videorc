@@ -628,6 +628,16 @@ impl<B: StudioBackend> Studio<B> {
         read_status(STATUS_METHOD, answer).map(|status| self.status_with_own_ids(status))
     }
 
+    /// How many cameras can have a background effect, while `camera_id` can't
+    /// be given one; none when it can, or when the backend doesn't say.
+    pub(super) async fn background_limit(&self, camera_id: &str) -> Option<u32> {
+        let status = self.cameras_status().await.ok()?;
+        let mut cameras = status.cameras.into_iter();
+        cameras
+            .find(|camera| camera.camera_id == camera_id)?
+            .background_limit
+    }
+
     /// The backend's camera status, in the app's own ids. It answers in the
     /// ids of the ready list, but it may not have the newest one yet, and with
     /// one camera there is none.

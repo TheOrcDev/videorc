@@ -89,6 +89,20 @@ pub fn unplugged(name: &str) -> String {
     format!("{name} isn't connected. Plug it in to use it.")
 }
 
+/// Kept off, never shown without its background: `limit` other cameras have
+/// theirs.
+pub fn background_limit(name: &str, limit: u32) -> String {
+    let many = match limit {
+        1 => "one camera at a time",
+        2 => "two cameras at a time",
+        3 => "three cameras at a time",
+        _ => "as many cameras as they can",
+    };
+    format!(
+        "{name} is off because background effects run on {many}. Turn off the background of another camera to use it."
+    )
+}
+
 pub const PERMISSION: &str =
     "Videorc isn't allowed to use the camera. Allow it in Settings → Permissions.";
 

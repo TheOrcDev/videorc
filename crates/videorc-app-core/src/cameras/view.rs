@@ -22,7 +22,7 @@ pub struct ReadyRow {
     pub ready: bool,
     /// Why the switch can't move; none when it can.
     pub locked: Option<&'static str>,
-    /// Why it runs lower, paused or can't open.
+    /// Why it runs lower, paused, is kept off or can't open.
     pub line: Option<String>,
     pub can_retry: bool,
     /// Its place on the strip (from 1), while it is ready.
@@ -45,7 +45,7 @@ pub struct StripCamera {
     pub starting: bool,
     /// It sends pictures now.
     pub running: bool,
-    /// The second line: "On stream", "Starting…", "Paused", "Can't open", or
+    /// The second line: "On stream", "Starting…", "Paused", "Can't open", "Off", or
     /// a lowered size. None for a camera that is simply ready.
     pub note: Option<String>,
     pub warn: bool,
@@ -71,6 +71,9 @@ fn other_names(ids: &[String], all: &[CameraEntry]) -> Vec<String> {
 pub fn reason_line(camera: &CameraEntry, all: &[CameraEntry]) -> Option<String> {
     let name = camera.name.as_str();
     match (&camera.reason, camera.state) {
+        (Some(Reason::BackgroundLimit { limit }), State::Closed) => {
+            Some(copy::background_limit(name, *limit))
+        }
         (_, State::Closed | State::Starting) => None,
         (
             Some(Reason::UsbShared {
@@ -131,6 +134,7 @@ impl ReadyCamerasView {
                     _ if !camera.ready => (copy::OFF, Tone::Neutral),
                     State::Running if camera.on_stream => (copy::ON_STREAM, Tone::Good),
                     State::Running => (copy::READY, Tone::Good),
+                    _ if camera.is_kept_off() => (copy::OFF, Tone::Warn),
                     State::Starting | State::Closed => (copy::STARTING, Tone::Neutral),
                     State::Paused => (copy::PAUSED, Tone::Warn),
                     State::Failed => (copy::NOT_OPEN, Tone::Warn),
@@ -175,6 +179,7 @@ impl StripView {
                     State::Running if main => Some(copy::ON_STREAM.to_string()),
                     State::Running if camera.on_stream => Some(copy::ALSO_ON_STREAM.to_string()),
                     State::Running => lowered.clone(),
+                    _ if camera.is_kept_off() => Some(copy::OFF.into()),
                     State::Starting | State::Closed => Some(copy::STARTING.into()),
                     State::Paused => Some(copy::PAUSED.into()),
                     State::Failed => Some(copy::NOT_OPEN.into()),
@@ -185,9 +190,11 @@ impl StripView {
                     on_stream: main,
                     can_cut: camera.state == State::Running && !camera.on_stream,
                     running: camera.state == State::Running,
-                    starting: matches!(camera.state, State::Starting | State::Closed),
+                    starting: matches!(camera.state, State::Starting | State::Closed)
+                        && !camera.is_kept_off(),
                     note,
                     warn: lowered.is_some()
+                        || camera.is_kept_off()
                         || matches!(camera.state, State::Paused | State::Failed),
                     detail: reason_line(camera, cameras),
                     position: index + 1,

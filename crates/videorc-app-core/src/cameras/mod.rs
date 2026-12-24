@@ -39,6 +39,9 @@ pub struct CameraEntry {
     /// What it sends now; none until the first picture.
     pub mode: Option<Mode>,
     pub reason: Option<Reason>,
+    /// How many cameras can have a background effect, while this one can't
+    /// be given one.
+    pub background_limit: Option<u32>,
 }
 
 /// "1080p", from the shorter side.
@@ -53,6 +56,11 @@ impl CameraEntry {
 
     pub fn is_lowered(&self) -> bool {
         self.state == State::Running && matches!(self.reason, Some(Reason::UsbShared { .. }))
+    }
+
+    /// Off because its background effect has no place, not on its way.
+    pub fn is_kept_off(&self) -> bool {
+        self.state == State::Closed && matches!(self.reason, Some(Reason::BackgroundLimit { .. }))
     }
 }
 
@@ -75,6 +83,7 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
         on_stream: camera.on_stream,
         mode: camera.mode,
         reason: camera.reason.clone(),
+        background_limit: camera.background_limit,
     });
     let others = devices
         .iter()
@@ -94,6 +103,7 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
             on_stream: false,
             mode: None,
             reason: None,
+            background_limit: None,
         });
     held.chain(others).collect()
 }

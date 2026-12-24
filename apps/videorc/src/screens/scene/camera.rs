@@ -24,7 +24,7 @@ use videorc_app_core::studio::camera_background_art::{Art, choice_art};
 use videorc_app_core::studio::camera_background_view::{
     BLUR_STRENGTH_LABEL, BackgroundSectionView, CHOOSE_IMAGE_DESCRIPTION, CHOOSE_IMAGE_EMPTY,
     CHOOSE_IMAGE_LABEL, CHOOSE_IMAGE_TITLE, Choice, ChoiceId, ChoicesInput, DONE_LABEL, KEY_EDGES,
-    OPEN_IMAGES_LABEL, background_for_choice, choices, key_edges_of, key_edges_set,
+    OPEN_IMAGES_LABEL, background_for_choice, choices, effects_lock, key_edges_of, key_edges_set,
 };
 use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_kit::alert::{Alert, AlertVariant};
@@ -821,7 +821,10 @@ impl ScenePage {
             choices(&ChoicesInput {
                 images: &catalog,
                 camera_selected: self.editor.camera_id.is_some(),
-                room_open,
+                effects_lock: effects_lock(
+                    room_open,
+                    crate::cameras::background_limit(self.editor.camera_id.as_deref()),
+                ),
                 platform: self.model.platform,
                 image_limit: None,
             })

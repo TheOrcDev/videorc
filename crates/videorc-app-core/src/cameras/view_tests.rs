@@ -296,3 +296,33 @@ fn a_guess_about_usb_never_reads_as_a_fact() {
     assert!(lines[0].starts_with("Desk camera may share USB bandwidth with another device"));
     assert!(lines[1].contains("signal") && lines[1].contains("may be full"));
 }
+
+/// Its background effect has no place, so it stays off rather than show the
+/// room. It opens by itself, so there is nothing to try again.
+#[test]
+fn a_camera_kept_off_for_its_background_says_so_and_never_looks_like_starting() {
+    let all = held(vec![
+        main("Face"),
+        with(
+            camera("Desk", "closed"),
+            json!({ "backgroundLimit": 2, "reason": { "code": "background-limit", "limit": 2 } }),
+        ),
+        camera("Wide", "closed"),
+    ]);
+    let words = "Desk camera is off because background effects run on two cameras at a time. Turn off the background of another camera to use it.";
+    let rows = ReadyCamerasView::of(&all).rows;
+    assert_eq!((rows[1].status, rows[1].tone), ("Off", Tone::Warn));
+    assert_eq!(rows[1].line.as_deref(), Some(words));
+    assert!(rows[1].ready && !rows[1].can_retry && rows[1].locked.is_none());
+    let strip = StripView::of(&all).cameras;
+    assert_eq!(strip[1].note.as_deref(), Some("Off"));
+    assert_eq!(strip[1].detail.as_deref(), Some(words));
+    assert!(strip[1].warn && !strip[1].starting && !strip[1].can_cut);
+    // A closed camera without the reason is on its way.
+    assert_eq!(rows[2].status, "Starting…");
+    assert!(strip[2].starting && !strip[2].warn);
+    let refusal = cut_refusal(CameraCutRefusal::NotReady, &all[1], &all);
+    assert_eq!(refusal.title, "Desk camera isn't ready");
+    assert_eq!(refusal.detail.as_deref(), Some(words));
+    assert_eq!(all[1].background_limit, Some(2));
+}

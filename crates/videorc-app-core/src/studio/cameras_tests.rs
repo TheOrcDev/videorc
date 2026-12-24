@@ -19,6 +19,8 @@ use crate::client::methods::RemoteIntentAckParams;
 struct Cameras {
     asked: Mutex<Vec<(&'static str, Value)>>,
     refuse: Mutex<Option<&'static str>>,
+    /// The cameras of its status; none unless a test says so.
+    held: Mutex<Vec<Value>>,
 }
 
 impl StudioBackend for Cameras {
@@ -79,7 +81,9 @@ impl StudioBackend for Cameras {
             CUT_METHOD => Ok(json!({
                 "cameraId": params["cameraId"], "changed": true, "sceneRevision": 4,
             })),
-            SET_READY_METHOD | STATUS_METHOD => Ok(json!({ "revision": 1, "cameras": [] })),
+            SET_READY_METHOD | STATUS_METHOD => Ok(json!({
+                "revision": 1, "cameras": *self.held.lock().unwrap(),
+            })),
             _ => Err(RpcError::not_connected(method)),
         }
     }
@@ -561,6 +565,44 @@ async fn a_background_turned_off_stays_off() {
         .find(|camera| camera["cameraId"] == NEW)
         .unwrap();
     assert_eq!(camera["background"]["mode"], "off");
+}
+
+/// As many cameras have an effect as the computer can take: an agent hears the
+/// tiles' words, and nothing changes. Off and the screens are no effect.
+#[tokio::test]
+async fn an_agent_cannot_blur_a_camera_over_the_limit() {
+    let (backend, studio) = studio();
+    let studio = Arc::new(studio);
+    studio.cut_to_camera("b").await.unwrap();
+    let b = |limit: Option<u32>| {
+        json!({
+            "cameraId": "b", "state": "running", "main": true, "ready": true,
+            "onStream": true, "backgroundLimit": limit,
+        })
+    };
+    let set = async |effect: &str| {
+        backend.asked.lock().unwrap().clear();
+        let answer = studio
+            .agent_set_camera_background(&json!({ "effect": effect }))
+            .await;
+        let asked: Vec<_> = backend.asked.lock().unwrap().iter().map(|a| a.0).collect();
+        (answer.message, asked)
+    };
+    let words = "Background effects run on two cameras at a time.";
+
+    *backend.held.lock().unwrap() = vec![b(Some(2))];
+    let (message, asked) = set("strong-blur").await;
+    assert_eq!(message.as_deref(), Some(words));
+    assert_eq!(asked, [STATUS_METHOD]);
+    for free in ["off", "green-screen", "blue-screen"] {
+        let (message, asked) = set(free).await;
+        assert_ne!(message.as_deref(), Some(words), "{free}");
+        assert!(!asked.contains(&STATUS_METHOD), "{free}");
+    }
+
+    *backend.held.lock().unwrap() = vec![b(None)];
+    let (message, _) = set("strong-blur").await;
+    assert_ne!(message.as_deref(), Some(words));
 }
 
 /// The same for the ready list: the blur in use is sent, never an old Off.

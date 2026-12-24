@@ -9,8 +9,8 @@
 pub mod ready;
 pub mod strip;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gpui::{App, AppContext, Context, Entity, Global, RenderImage};
 use tokio::sync::broadcast::error::RecvError;
@@ -83,12 +83,25 @@ impl CamerasController {
             News::Keys(keys) => self.keys = keys,
             News::Cut(position) => return self.cut_at(position),
         }
+        self.show(cx);
+    }
+
+    /// The cameras again, for the surfaces and for what reads them without a
+    /// GPUI context.
+    fn show(&mut self, cx: &mut Context<Self>) {
         self.entries = self
             .status
             .as_ref()
             .map(|status| entries(status, &self.devices))
             .unwrap_or_default();
-        *PALETTE.lock().unwrap_or_else(PoisonError::into_inner) = self.palette_cuts();
+        *shared() = Shared {
+            cuts: self.palette_cuts(),
+            background_limits: self
+                .entries
+                .iter()
+                .filter_map(|camera| Some((camera.id.clone(), camera.background_limit?)))
+                .collect(),
+        };
         cx.notify();
     }
 
@@ -155,14 +168,52 @@ pub struct PaletteCut {
     pub key: Option<String>,
 }
 
-/// What ⌘K reads (its rows are built without a GPUI context).
-static PALETTE: Mutex<Vec<PaletteCut>> = Mutex::new(Vec::new());
+/// What is read without a GPUI context (⌘K builds its rows so).
+#[derive(Default)]
+struct Shared {
+    cuts: Vec<PaletteCut>,
+    /// The cameras that can't be given a background effect now, by id, and
+    /// how many cameras can have one.
+    background_limits: BTreeMap<String, u32>,
+}
+
+static SHARED: Mutex<Shared> = Mutex::new(Shared {
+    cuts: Vec::new(),
+    background_limits: BTreeMap::new(),
+});
+
+fn shared() -> MutexGuard<'static, Shared> {
+    SHARED.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn palette_cuts() -> Vec<PaletteCut> {
-    PALETTE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    shared().cuts.clone()
+}
+
+/// How many cameras can have a background effect, while this one can't be
+/// given one.
+pub fn background_limit(camera_id: Option<&str>) -> Option<u32> {
+    shared().background_limits.get(camera_id?).copied()
+}
+
+/// Runs `changed` when [`background_limit`] may answer something else. The
+/// status itself comes about once a second while cameras run.
+pub fn on_background_limits<T: 'static>(
+    cx: &mut Context<T>,
+    mut changed: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) {
+    let Some(controller) = controller(cx) else {
+        return;
+    };
+    let mut known = shared().background_limits.clone();
+    cx.observe(&controller, move |this, _, cx| {
+        let now = shared().background_limits.clone();
+        if now != known {
+            known = now;
+            changed(this, cx);
+        }
+    })
+    .detach();
 }
 
 struct CamerasGlobal {
@@ -347,7 +398,6 @@ mod seed {
 
     impl CamerasController {
         fn seed(&mut self, seed: Seed, cx: &mut Context<Self>) -> Result<(), String> {
-            self.entries = entries(&seed.status, &seed.devices);
             self.status = Some(seed.status);
             self.devices = seed.devices;
             self.pictures = seed
@@ -356,7 +406,7 @@ mod seed {
                 .map(|(id, path)| Ok((id, picture(&path)?)))
                 .collect::<Result<_, String>>()?;
             self.keys = seed.keys;
-            cx.notify();
+            self.show(cx);
             Ok(())
         }
     }
