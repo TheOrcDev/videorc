@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -129,5 +130,28 @@ describe('Mica fallback state', () => {
     expect(micaFallbackApplies(state, '0.9.125')).toBe(true)
     expect(micaFallbackApplies(state, '0.9.126')).toBe(false)
     expect(micaFallbackApplies(null, '0.9.125')).toBe(false)
+  })
+})
+
+describe('main window startup order (main/index.ts)', () => {
+  it('spawns the backend before creating the main window so libuv cannot inherit its Mojo pipe', () => {
+    // Electron 39.8.10 bundles Node 22.22.1 / libuv 1.52.1, whose Windows
+    // uv_spawn calls CreateProcessW(bInheritHandles=TRUE) without
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST (fixed in libuv 1.53.0 PR #5100).
+    // Calling startBackend() after createWindow() races Chromium's renderer
+    // launch, letting videorc-backend.exe inherit the main renderer's Mojo IPC
+    // pipe handle so render-process-gone never fires if the renderer dies.
+    const indexSource = readFileSync(new URL('./index.ts', import.meta.url), 'utf8')
+    const readyStart = indexSource.indexOf('app.whenReady().then(')
+    expect(readyStart).toBeGreaterThanOrEqual(0)
+    const activateStart = indexSource.indexOf("app.on('activate'", readyStart)
+    expect(activateStart).toBeGreaterThan(readyStart)
+    const startupBlock = indexSource.slice(readyStart, activateStart)
+
+    const startBackendMatch = /^[ \t]*startBackend\(\)/m.exec(startupBlock)
+    const createWindowMatch = /^[ \t]*createWindow\(\)/m.exec(startupBlock)
+    expect(startBackendMatch).not.toBeNull()
+    expect(createWindowMatch).not.toBeNull()
+    expect(startBackendMatch!.index).toBeLessThan(createWindowMatch!.index)
   })
 })
