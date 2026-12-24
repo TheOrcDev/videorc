@@ -46,10 +46,6 @@ pub const TEXT_SIZE: &str = "Text size";
 pub const TEXT_SIZE_LABEL: &str = "Caption text size";
 pub const LANGUAGE: &str = "Spoken language";
 pub const LANGUAGE_HINT: &str = "Auto-detect works for most conversations.";
-/// Captions already listen to the Clips ring: a new language reaches them
-/// only at their next start, so the picker holds the language they hear.
-pub const LISTENING_LANGUAGE_LOCK_REASON: &str =
-    "Captions are listening in this language. Turn Live captions off to change it.";
 pub const LISTENING: &str = "Listening…";
 pub const PRIVACY_NOTE: &str = "When Live captions is on, Videorc sends your microphone audio to its transcription service only while you record or go live.";
 /// The reader window's name (`WINDOW_NAMES.captions`).
@@ -579,11 +575,8 @@ pub struct PageInputs<'a> {
     pub capture: &'a Value,
     pub status: &'a Status,
     /// A recording or livestream runs (`isSessionActive`; never the Clips
-    /// ring alone).
+    /// ring alone, which captions don't listen to).
     pub session_active: bool,
-    /// `captionsCaptureActive`: something captions listen to runs, the Clips
-    /// ring included.
-    pub capture_active: bool,
     /// A talk-show room is open (Guests).
     pub room_open: bool,
     pub gate: &'a EntitlementGate,
@@ -649,16 +642,8 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         None
     };
     let can_toggle = (inputs.gate.allowed() && !platform_unavailable) || enabled;
-    // Captions start with the capture, the Clips ring included, and the feed
-    // tries once per capture: a start that failed over the ring alone needs
-    // the Retry as much as one that failed over a recording.
-    let show_retry = enabled
-        && (speech_active || inputs.capture_active)
-        && matches!(inputs.status.state.as_str(), "blocked" | "error");
-    // Captions listening to the ring keep the language they started with
-    // (the feed sends it only at a start): the picker holds it until they
-    // stop, or it would show one language while they transcribe another.
-    let listening_on_ring = !speech_active && inputs.capture_active && inputs.status.is_active();
+    let show_retry =
+        enabled && speech_active && matches!(inputs.status.state.as_str(), "blocked" | "error");
     let switch_line = if enabled {
         inputs.status.detail(speech_active)
     } else {
@@ -700,11 +685,9 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
         style_id: text("styleId", "classic"),
         text_size: text("textSize", "m"),
         language: text("language", "auto"),
-        language_locked: speech_active || listening_on_ring,
+        language_locked: speech_active,
         language_description: if speech_active {
             SESSION_LOCK_REASON
-        } else if listening_on_ring {
-            LISTENING_LANGUAGE_LOCK_REASON
         } else {
             LANGUAGE_HINT
         },
@@ -787,16 +770,15 @@ mod tests {
     }
 
     #[test]
-    fn over_the_clips_ring_alone_retry_shows_and_a_listening_language_holds() {
+    fn only_a_recording_or_livestream_offers_retry_and_holds_the_language() {
         let capture = json!({ "captions": { "enabled": true, "language": "en" } });
         let gate = EntitlementGate::Allowed;
-        let view = |state: &str, session_active: bool, capture_active: bool| {
+        let view = |state: &str, session_active: bool| {
             let status = status(json!({ "state": state }));
             page(&PageInputs {
                 capture: &capture,
                 status: &status,
                 session_active,
-                capture_active,
                 room_open: false,
                 gate: &gate,
                 platform: "win32",
@@ -805,27 +787,20 @@ mod tests {
             })
         };
 
-        // The ring alone: a failed start keeps its Retry.
-        assert!(view("error", false, true).show_retry);
-        assert!(view("blocked", false, true).show_retry);
-        // Nothing captures: nothing to retry.
-        assert!(!view("error", false, false).show_retry);
-
-        // Captions listening to the ring hold their language.
-        let listening = view("listening", false, true);
-        assert!(listening.language_locked);
+        // Clips alone: captions wait for a take, and every choice is free.
+        let waiting = view("ready", false);
         assert_eq!(
-            listening.language_description,
-            LISTENING_LANGUAGE_LOCK_REASON
+            waiting.switch_line,
+            "Starts with your next recording or livestream."
         );
-        // The ring with captions not listening: the language is free, and
-        // the outputs too (no session is running).
-        let waiting = view("error", false, true);
-        assert!(!waiting.language_locked);
-        assert!(!waiting.outputs_locked);
+        assert!(!waiting.show_retry && !waiting.show_strip);
+        assert!(!waiting.language_locked && !waiting.outputs_locked);
         assert_eq!(waiting.language_description, LANGUAGE_HINT);
-        // A recording keeps its own lock and words.
-        let recording = view("listening", true, true);
+        assert!(!view("error", false).show_retry);
+
+        assert!(view("error", true).show_retry);
+        assert!(view("blocked", true).show_retry);
+        let recording = view("listening", true);
         assert!(recording.language_locked);
         assert_eq!(recording.language_description, SESSION_LOCK_REASON);
     }

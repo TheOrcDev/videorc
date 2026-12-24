@@ -197,13 +197,15 @@ impl CaptionsFeed {
     }
 
     /// `captionsCaptureActive`: a recording or livestream runs, or a room
-    /// is open.
+    /// is open. Never Clips' own buffer: captions send the microphone to a
+    /// service, and the page promises that only for a take.
     pub fn capture_active(&self, snapshot: &StudioSnapshot) -> bool {
         self.room_open()
-            || matches!(
-                snapshot.session.status.state,
-                RecordingState::Recording | RecordingState::Streaming
-            )
+            || (!snapshot.session.status.replay_only
+                && matches!(
+                    snapshot.session.status.state,
+                    RecordingState::Recording | RecordingState::Streaming
+                ))
     }
 
     fn on_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
@@ -253,7 +255,7 @@ impl CaptionsFeed {
             capture["sources"]["microphoneName"],
             capture["layout"]["layoutPreset"],
             snapshot.captions_status,
-            snapshot.session.phase.is_active(),
+            snapshot.session.owns_transport(),
             snapshot.session.is_session_active(),
             connected,
             room_open,
@@ -336,10 +338,8 @@ impl CaptionsFeed {
             RuntimeIntent::None => {}
         }
         // The backend draws the captioned copy's cues after capture stops,
-        // so every look the session had is mirrored there. The Clips ring
-        // counts: captions follow the capture (`captionsCaptureActive`), not
-        // the page locks' `is_session_active`.
-        let session_active = snapshot.session.phase.is_active();
+        // so every look the session had is mirrored there.
+        let session_active = snapshot.session.owns_transport();
         if session_active && enabled && !suppressed {
             let style = c::style_params(captions);
             if self.style_sent.as_ref() != Some(&style) {

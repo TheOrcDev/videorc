@@ -521,7 +521,7 @@ impl SessionView {
     /// or Stop pressed and not yet answered; never the Clips ring alone.
     /// (Electron's talk-show room counts too; the pages that care read the
     /// room themselves.) `phase.is_active()` stays for what the ring's
-    /// capture really holds (the captions feed, the audio bus).
+    /// capture really holds (the audio bus).
     pub fn is_session_active(&self) -> bool {
         self.owns_transport() || self.start_pending || self.stop_pending
     }
