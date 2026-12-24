@@ -1321,8 +1321,10 @@ pub fn start_source_iso_writers(
     };
     match result {
         Ok(()) => {
+            let left_out = |file| runtime.left_out.iter().any(|(left, ..)| *left == file);
             let files = writers
                 .iter()
+                .filter(|writer| !left_out(writer.file))
                 .map(|writer| match writer.file.role {
                     RecordingRole::Camera => {
                         let (width, height) = frame_stores.cameras[writer.file.camera].leg.size;
@@ -2879,11 +2881,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     impl LinuxTake {
-        /// `encoder` is what a file's stand-in for FFmpeg does between its first
-        /// picture and the rest: shell words with the file's name in `$last`.
+        /// A file's stand-in for FFmpeg does `opens` before it opens its input and
+        /// `encoder` between its first picture and the rest: shell words with the
+        /// file's name in `$last`.
         /// With `main_misses`, Combined has no new pictures while the last camera
         /// is recorded.
-        async fn record(seconds: f64, encoder: &str, main_misses: bool) -> Self {
+        async fn record(seconds: f64, opens: &str, encoder: &str, main_misses: bool) -> Self {
             use crate::compositor::source_iso_batch::CAMERA;
             use crate::compositor::{CompositorPixelFormat, SourceIsoCameraLeg};
             use std::os::unix::fs::PermissionsExt;
@@ -2905,6 +2908,7 @@ mod tests {
                 format!(
                     r#"for a; do [ "$last" = -i ] && in=$a; last=$a; done
 picture() {{ head -c {PICTURE} <&3; }}
+{opens}
 exec 3<"$in"
 picture >"$last"
 {encoder}
@@ -3061,6 +3065,7 @@ echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"durat
         // camera 2 needs 80 ms a picture.
         let take = LinuxTake::record(
             5.0,
+            "",
             r#"case "$last" in *camera-3*)
   echo "[error] [vost#0:0/libopenh264 @ 0x1] Error while opening encoder - maybe incorrect parameters" >&2
   exit 187;;
@@ -3106,11 +3111,11 @@ esac"#,
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_linux_file_that_ends_before_its_first_picture_says_so() {
-        // Every encoder needs 1.9 s to open, one after the other.
+        // Every encoder needs 1.9 s to open, one after the other. Combined is in
+        // trouble, so the last camera goes at 5 s: 0.7 s before its turn. The
+        // others are late, and whole.
         let encoder = "sleep 1.9\necho videorc-iso-in=0 >&2";
-        // Combined is in trouble, so the last camera goes at 5 s: 0.7 s before
-        // its turn. The others are late, and whole.
-        let take = LinuxTake::record(6.5, encoder, true).await;
+        let take = LinuxTake::record(6.5, "", encoder, true).await;
         assert_eq!(
             take.said(HEALTH_SHED),
             [
@@ -3126,19 +3131,20 @@ esac"#,
             assert!((195..=196).contains(&pictures), "{pictures}");
         }
 
-        // Stop at 1 s: 2 s later two cameras still wait for their turn.
-        let take = LinuxTake::record(1.0, encoder, false).await;
-        let shed = take.said(HEALTH_SHED);
-        for camera in ["Overhead", "Side"] {
-            let notice = format!("Your computer couldn't keep up. The {camera} file ends at 0:00.");
-            assert!(shed.contains(&notice), "{shed:?}");
-        }
+        // Stop at 1 s: 2 s later the last camera's FFmpeg still reads nothing.
+        let opens = r#"case "$last" in *camera-3*) sleep 4;; esac"#;
+        let encoder = "echo videorc-iso-in=0 >&2";
+        let take = LinuxTake::record(1.0, opens, encoder, false).await;
+        assert_eq!(
+            take.said(HEALTH_SHED),
+            ["Your computer couldn't keep up. The Side file ends at 0:00."]
+        );
         assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
-        for gone in [1, 2].map(SourceIsoFile::camera) {
-            assert_eq!(take.pictures(gone), None);
+        assert_eq!(take.pictures(SourceIsoFile::camera(2)), None);
+        for whole in std::iter::once(RecordingRole::Screen.into()).chain(cameras) {
+            let pictures = take.pictures(whole).unwrap();
+            assert!((30..=31).contains(&pictures), "{pictures}");
         }
-        let screen = take.pictures(RecordingRole::Screen.into()).unwrap();
-        assert!((30..=31).contains(&screen), "{screen}");
     }
 
     #[cfg(unix)]
