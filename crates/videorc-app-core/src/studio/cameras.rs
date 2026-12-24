@@ -22,7 +22,7 @@ use videorc_protocol::{
 use super::camera_background::{ResolvedCameraBackground, read_camera_background};
 use super::camera_background_view::is_effect;
 use super::fixed_picture::{SCENE_CHANGE_REFUSED_CODE, scene_notice};
-use super::scene_switch::{LastCut, TransactionOptions};
+use super::scene_switch::{LastCut, LayoutTarget, TransactionOptions};
 use super::settings::{SettingWrite, StudioSettings, keys};
 use super::source_selection::{
     SourceKind, build_camera_sources, camera_picker_devices, merge_source_kind,
@@ -45,7 +45,10 @@ use crate::notices::{NoticeCommand, ToastRequest};
 use crate::scenes::cameras::{
     SceneCamera, may_show_more_cameras, other_cameras, remember_second_camera,
 };
-use crate::scenes::v2::{Scene, SceneLibrary, SceneShows, preset_needs_screen};
+use crate::scenes::v2::{
+    Orientation, Scene, SceneLibrary, SceneShows, layout_preset, layout_shows_screen,
+    preset_needs_screen,
+};
 
 /// The ready cameras (id and name) in the strip's order, in the Studio's settings.
 pub const READY_CAMERAS_KEY: &str = "readyCameras";
@@ -82,6 +85,32 @@ pub struct StudioLayoutsView {
     pub two_cameras: Vec<PresetOptionView>,
     /// The one on now; none while it is the scene's own.
     pub on: Option<usize>,
+}
+
+/// The way back from two cameras: the layout before them, unless it would be
+/// refused now, or else (after a start of the app, too) the plain one for what
+/// the scene shows. `screen`: a screen or window is chosen.
+fn layout_to_go_back_to(
+    before: Option<&Value>,
+    vertical: bool,
+    shows: Option<&SceneShows>,
+    screen: bool,
+) -> Value {
+    let shows_none = shows == Some(&SceneShows::None);
+    let refused = |layout: &Value| {
+        (shows_none && layout_shows_screen(layout))
+            || (!screen && preset_needs_screen(layout_preset(layout)))
+    };
+    if let Some(before) = before.filter(|before| !refused(before)) {
+        return before.clone();
+    }
+    let preset = match (vertical, screen && !shows_none) {
+        (false, true) => "screen-camera",
+        (false, false) => "camera-only",
+        (true, true) => "vertical-screen-camera",
+        (true, false) => "vertical-camera-only",
+    };
+    json!({ "layoutPreset": preset })
 }
 
 /// What a layout is called where one is picked.
@@ -453,39 +482,26 @@ impl Inner {
 
 impl Inner {
     /// The layout the scene on stream had before it showed two cameras; none
-    /// while it shows one. After a start of the app, or with the screen of
-    /// that layout gone, it is the plain one for what the scene shows.
+    /// while it shows one.
     fn layout_before_two_cameras(&self) -> Option<Value> {
         let config = &self.capture.config;
         if !is_two_camera_layout(&config["layout"]) {
             return None;
         }
-        let vertical = |layout: &Value| {
-            text(layout, "layoutPreset").is_some_and(|preset| preset.starts_with("vertical-"))
-        };
-        let vertical_now = vertical(&config["layout"]);
+        let vertical = Orientation::of_layout(&config["layout"]) == Orientation::Vertical;
         let on_stream = self.scenes.on_stream.as_deref();
-        let screen = has_screen(&config["sources"])
-            && on_stream
-                .and_then(|id| self.stored_scene(id))
-                .is_none_or(|scene| scene.shows != SceneShows::None);
-        let known = on_stream.and_then(|id| self.scenes.switch.before_two_cameras.get(id));
-        let known = known.filter(|before| {
-            vertical(before) == vertical_now
-                && (screen
-                    || !preset_needs_screen(text(before, "layoutPreset").unwrap_or_default()))
+        let known = on_stream.and_then(|id| {
+            let before = &self.scenes.switch.before_two_cameras;
+            before.get(&(id.to_string(), vertical))
         });
-        Some(known.map_or_else(
-            || {
-                let preset = match (vertical_now, screen) {
-                    (false, true) => "screen-camera",
-                    (false, false) => "camera-only",
-                    (true, true) => "vertical-screen-camera",
-                    (true, false) => "vertical-camera-only",
-                };
-                json!({ "layoutPreset": preset })
-            },
-            Value::clone,
+        let shows = on_stream
+            .and_then(|id| self.stored_scene(id))
+            .map(|scene| scene.shows);
+        Some(layout_to_go_back_to(
+            known,
+            vertical,
+            shows.as_ref(),
+            has_screen(&config["sources"]),
         ))
     }
 
@@ -1260,7 +1276,8 @@ impl<B: StudioBackend> Studio<B> {
                 && !is_two_camera_layout(now)
             {
                 let before = &mut inner.scenes.switch.before_two_cameras;
-                before.insert(id.clone(), now.clone());
+                let vertical = Orientation::of_layout(now) == Orientation::Vertical;
+                before.insert((id.clone(), vertical), now.clone());
             }
             let layout = json!({ "layoutPreset": preset });
             let second = inner.other_cameras_of(&layout, &sources, scene.as_ref());
@@ -1283,18 +1300,23 @@ impl<B: StudioBackend> Studio<B> {
         let Some(before) = before else {
             return false;
         };
-        let of_canvas = [
-            "arrangementMode",
-            "sourceTransformOverrides",
-            "cameraShape",
-            "cameraAspect",
-            CAMERA_OPTIONS_KEY,
-        ];
-        let freeform = text(&before, "arrangementMode") == Some("freeform");
-        let patch: Map<String, Value> = std::iter::once("layoutPreset")
-            .chain(of_canvas.into_iter().filter(|_| freeform))
-            .filter_map(|key| Some((key.to_string(), before.get(key)?.clone())))
-            .collect();
+        let mut patch = Map::new();
+        let mut keep = |keys: &[&str]| {
+            for key in keys {
+                if let Some(value) = before.get(*key) {
+                    patch.insert((*key).into(), value.clone());
+                }
+            }
+        };
+        keep(&["layoutPreset"]);
+        if text(&before, "arrangementMode") == Some("freeform") {
+            keep(&["arrangementMode", "cameraShape", "cameraAspect"]);
+            // What the canvas had none of isn't left over from the two cameras.
+            for key in ["sourceTransformOverrides", CAMERA_OPTIONS_KEY] {
+                let own = before.get(key).filter(|value| value.is_object());
+                patch.insert(key.into(), own.cloned().unwrap_or_else(|| json!({})));
+            }
+        }
         self.apply_camera_preset(patch, false).await
     }
 
@@ -1316,16 +1338,17 @@ impl<B: StudioBackend> Studio<B> {
             animate: false,
             on_stream_shows_no_screen: false,
         });
+        let before = inner.layout_before_two_cameras();
+        // A switch to another scene is that scene's.
+        let on_its_way = pending.filter(|_| {
+            let scene = &inner.scenes.switch.pending_id;
+            scene.is_none() || *scene == inner.scenes.on_stream
+        });
         StudioLayoutsView {
-            own: layout_name(
-                inner
-                    .layout_before_two_cameras()
-                    .as_ref()
-                    .unwrap_or(&config["layout"]),
-            ),
-            own_pending: view.two_cameras_index.is_some()
-                && pending.is_some()
-                && !view.two_cameras.iter().any(|option| option.pending),
+            own: layout_name(before.as_ref().unwrap_or(&config["layout"])),
+            own_pending: before
+                .as_ref()
+                .is_some_and(|before| on_its_way == Some(&LayoutTarget::of(before))),
             two_cameras: view.two_cameras,
             on: view.two_cameras_index,
         }

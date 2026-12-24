@@ -12665,7 +12665,9 @@ async fn the_studio_shows_two_cameras_and_goes_back() {
     assert_eq!(shown(), ("Side by side", None));
     assert!(studio.stop().await);
 
-    // The vertical twins.
+    // The vertical twins, with a way back of their own.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
     assert!(studio.switch_orientation(true).await);
     settled(&studio).await;
     let own = shown().0;
@@ -12675,6 +12677,9 @@ async fn the_studio_shows_two_cameras_and_goes_back() {
     assert!(studio.leave_two_cameras().await);
     settled(&studio).await;
     assert_eq!(shown(), (own, None));
+    assert!(studio.switch_orientation(false).await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", Some("dual-split")));
     assert_eq!(backend.count("cameras.ready.set"), ready_lists);
 }
 
@@ -12702,12 +12707,26 @@ async fn the_way_back_from_two_cameras_is_never_missing() {
     settled(&studio).await;
     assert_eq!(sent_layout()["arrangementMode"], "preset");
     assert_eq!(own(), "Freeform");
+    // What a camera is given beside the other one stays there.
+    let options = json!({ "cameraOptions": { "camera:2": { "zoom": 150 } } });
+    assert!(
+        studio
+            .apply_layout_patch(options.as_object().unwrap().clone())
+            .await
+    );
+    settled(&studio).await;
+    assert!(sent_layout()["cameraOptions"]["camera:2"].is_object());
     assert!(studio.leave_two_cameras().await);
     settled(&studio).await;
     assert_eq!(sent_layout()["arrangementMode"], "freeform");
     assert_eq!(
         sent_layout()["sourceTransformOverrides"]["source:camera"]["x"],
         0.6
+    );
+    assert!(
+        sent_layout()["cameraOptions"].get("camera:2").is_none(),
+        "{}",
+        sent_layout()
     );
     assert_eq!(studio.studio_layouts().on, None);
 
