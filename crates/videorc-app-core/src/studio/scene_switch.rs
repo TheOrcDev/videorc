@@ -460,6 +460,8 @@ pub(super) struct SwitchCore {
     /// The layout each scene had before it showed two cameras, for the way
     /// back, 16:9 and vertical (true) apart; for the app's lifetime.
     pub(super) before_two_cameras: HashMap<(String, bool), Value>,
+    /// The camera a press is turning on beside the main one.
+    pub(super) second_camera: super::cameras::SecondCamera,
     /// `sceneSwitchProgress` (#1275).
     pub(super) progress: Option<SceneSwitchProgress>,
     /// `confirmedVisualRef`: the look last persisted (`None`: the launch's,

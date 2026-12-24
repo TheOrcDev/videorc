@@ -51,6 +51,11 @@ use crate::scenes::v2::{
     preset_needs_screen,
 };
 
+mod second;
+
+pub(super) use second::SecondCamera;
+pub use second::{CameraToShow, SecondCameraView};
+
 /// The ready cameras (id and name) in the strip's order, in the Studio's settings.
 pub const READY_CAMERAS_KEY: &str = "readyCameras";
 
@@ -86,6 +91,8 @@ pub struct StudioLayoutsView {
     pub two_cameras: Vec<PresetOptionView>,
     /// The one on now; none while it is the scene's own.
     pub on: Option<usize>,
+    /// Who stands beside the main camera, and who could.
+    pub second: SecondCameraView,
 }
 
 /// The way back from two cameras: the layout before them, unless it would be
@@ -304,6 +311,24 @@ impl Inner {
         if !may_show_more_cameras(layout) {
             return Vec::new();
         }
+        let own = self.own_second_camera(sources, scene);
+        // Its camera is the main one, and there is none to wait for: nobody else
+        // takes the box of a scene that had one.
+        if own == Some(None) && is_two_camera_layout(layout) {
+            return Vec::new();
+        }
+        let second = own.flatten();
+        let main = text(sources, "cameraId");
+        let ready = self.cameras_ready_now();
+        other_cameras(layout, main, second.as_deref(), &ready, |id| {
+            self.is_plugged_in(id)
+        })
+    }
+
+    /// The camera whose box stands beside the main one of `sources` in a scene
+    /// with two, ready or not, plugged in or not. `None` for a scene that never
+    /// had one, `Some(None)` when that one is the main camera now.
+    fn own_second_camera(&self, sources: &Value, scene: Option<&Scene>) -> Option<Option<String>> {
         let ready = self.cameras_ready_now();
         let main = text(sources, "cameraId");
         let in_use = |id: &str| self.id_in_use(&ready, id).unwrap_or(id).to_string();
@@ -336,16 +361,7 @@ impl Inner {
             .chain(shown.iter().map(|id| in_use(id)))
             .chain(away)
             .find(|id| Some(id.as_str()) != main);
-        // Its camera is the main one, and there is none to wait for: nobody else
-        // takes the box of a scene that had one.
-        if second.is_none()
-            && (own_second.is_some() || !shown.is_empty())
-            && is_two_camera_layout(layout)
-        {
-            return Vec::new();
-        }
-        let second = second.as_deref();
-        other_cameras(layout, main, second, &ready, |id| self.is_plugged_in(id))
+        (second.is_some() || own_second.is_some() || !shown.is_empty()).then_some(second)
     }
 
     /// The camera a press of a two-camera layout puts beside the main one: the
@@ -655,6 +671,7 @@ impl Inner {
         for second in self.scenes.seconds.values_mut() {
             *second = ids::move_ids(&[std::mem::take(second)], moved).remove(0);
         }
+        self.scenes.switch.second_camera.move_ids(moved);
         let mut writes = Vec::new();
 
         let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
@@ -727,35 +744,6 @@ fn began_to_run(before: Option<&CamerasStatus>, now: &CamerasStatus) -> Vec<Stri
         .filter(|id| running(now, id) && !before.is_some_and(|before| running(before, id)))
         .cloned()
         .collect()
-}
-
-/// The ready cameras that Freeform's Add camera offers for the capture
-/// config; none outside Freeform.
-pub fn cameras_to_add(config: &Value, ready: &[String]) -> Vec<String> {
-    ready
-        .iter()
-        .filter(|id| canvas_with_camera(config, None, id).is_some())
-        .cloned()
-        .collect()
-}
-
-/// Whom a two-camera scene can show beside the main camera, and which one it
-/// shows, plugged in or not; empty when that one is off the ready list. Nothing
-/// to choose without another one.
-pub fn second_camera_choices(config: &Value, ready: &[String]) -> Option<(Vec<String>, String)> {
-    if !is_two_camera_layout(&config["layout"]) {
-        return None;
-    }
-    let main = text(&config["sources"], "cameraId");
-    let shown = config["sources"]["cameras"][0].as_str();
-    let shown = shown.unwrap_or_default().to_string();
-    let choices: Vec<String> = ready
-        .iter()
-        .filter(|id| Some(id.as_str()) != main)
-        .cloned()
-        .collect();
-    let another = choices.iter().any(|id| *id != shown);
-    another.then_some((choices, shown))
 }
 
 /// The Freeform layout with a box for `camera_id`; `None` when it has one, is
@@ -1407,10 +1395,14 @@ impl<B: StudioBackend> Studio<B> {
 
     /// Dual split or Picture in picture for the scene on stream (plan 279
     /// M5). The scene remembers the camera beside the main one from here on.
+    /// With no other camera ready, the press turns one on first ([`second`]).
     pub async fn show_two_cameras(self: &Arc<Self>, preset: &str) -> bool {
         if self.refuse_fixed_picture() {
             return false;
         }
+        let Ok(turned_on) = self.second_camera_for_layout(preset).await else {
+            return false;
+        };
         {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -1442,7 +1434,19 @@ impl<B: StudioBackend> Studio<B> {
                 inner.remember_second_camera(&second, &(self.config.clock)());
             }
         }
-        self.apply_layout_preset(preset).await
+        let shown = self.apply_layout_preset(preset).await;
+        self.keep_if_shown(shown, turned_on).await
+    }
+
+    /// A camera turned on for a change of the scene that was refused goes off
+    /// again. The answer is the change's.
+    async fn keep_if_shown(&self, shown: bool, turned_on: Option<String>) -> bool {
+        if let Some(camera) = turned_on.filter(|_| !shown)
+            && !self.lock().scenes.switch.transaction_pending
+        {
+            self.turn_off_unused(&camera).await;
+        }
+        shown
     }
 
     /// Back to the layout the scene had before it showed two cameras: a
@@ -1485,13 +1489,16 @@ impl<B: StudioBackend> Studio<B> {
         inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
         let config = &inner.capture.config;
         let pending = inner.scenes.switch.pending_layout.as_ref();
+        let waits = inner.scenes.switch.second_camera.layout();
         let view = layout_section_view(&LayoutInput {
             layout: &config["layout"],
             sources: &config["sources"],
             session_active: inner.session.is_active(),
             stage_busy: false,
             has_scene: inner.scenes.on_stream.is_some(),
-            pending: pending.map(|target| (target.preset.as_str(), target.freeform)),
+            pending: pending
+                .or(waits)
+                .map(|target| (target.preset.as_str(), target.freeform)),
             animate: false,
             on_stream_shows_no_screen: false,
         });
@@ -1508,29 +1515,54 @@ impl<B: StudioBackend> Studio<B> {
                 .is_some_and(|before| on_its_way == Some(&LayoutTarget::of(before))),
             two_cameras: view.two_cameras,
             on: view.two_cameras_index,
+            second: inner.second_camera_view(),
         }
     }
 
-    /// Which ready camera stands beside the main one in the scene on stream.
+    /// Which camera stands beside the main one in the scene on stream. One
+    /// that isn't ready is turned on first; the scene keeps the one it shows
+    /// until then.
     pub async fn choose_second_camera(self: &Arc<Self>, camera_id: &str) -> bool {
         self.wait_for_layout_proof().await;
         if self.refuse_fixed_picture() {
+            return false;
+        }
+        let Ok((camera_id, turned_on)) = self.turned_on(camera_id).await else {
+            return false;
+        };
+        // After the wait: a recording may have begun in it.
+        if self.refuse_fixed_picture() {
+            if turned_on {
+                self.turn_off_unused(&camera_id).await;
+            }
             return false;
         }
         let layout = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            inner.remember_second_camera(camera_id, &(self.config.clock)());
+            inner.remember_second_camera(&camera_id, &(self.config.clock)());
             inner.capture.config["layout"].clone()
         };
-        self.send_scene_again(layout).await
+        let shown = self.send_scene_again(layout).await;
+        self.keep_if_shown(shown, turned_on.then_some(camera_id))
+            .await
     }
 
-    /// Freeform's Add camera (plan 279 M6): another ready camera on the
-    /// canvas, in a corner no camera is in.
+    /// Freeform's Add camera (plan 279 M6): another camera on the canvas, in a
+    /// corner no camera is in. One that isn't ready is turned on first.
     pub async fn add_camera_to_canvas(self: &Arc<Self>, camera_id: &str) -> bool {
-        self.edit_canvas(|config, scene| canvas_with_camera(config, scene, camera_id))
+        self.wait_for_layout_proof().await;
+        if self.refuse_fixed_picture() || !self.canvas_takes(camera_id) {
+            return false;
+        }
+        let Ok((camera_id, turned_on)) = self.turned_on(camera_id).await else {
+            return false;
+        };
+        let shown = self
+            .edit_canvas(|config, scene| canvas_with_camera(config, scene, &camera_id))
+            .await;
+        self.keep_if_shown(shown, turned_on.then_some(camera_id))
             .await
     }
 

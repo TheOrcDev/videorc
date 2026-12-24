@@ -351,6 +351,7 @@ impl SceneModel {
             pending: view
                 .pending_layout
                 .as_ref()
+                .or(view.opening_layout.as_ref())
                 .map(|target| (target.preset.as_str(), target.freeform)),
             animate: snapshot.settings.studio.animate_scene_changes(),
             on_stream_shows_no_screen: view
