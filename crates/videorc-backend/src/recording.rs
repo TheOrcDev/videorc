@@ -34576,8 +34576,11 @@ impl LegacyPictureMeter {
     }
 }
 
+/// The `frame=` of a progress report. It opens the report, and the `-stats`
+/// line before it ends in `\r`, so both arrive as one line.
 fn parse_ffmpeg_progress_frames(line: &str) -> Option<u64> {
-    line.trim().strip_prefix("frame=")?.trim().parse().ok()
+    let report = line.trim().rsplit('\r').next()?;
+    report.strip_prefix("frame=")?.trim().parse().ok()
 }
 
 fn parse_ffmpeg_stream_health(line: &str) -> Option<ParsedStreamHealthDelta> {
@@ -61707,6 +61710,13 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             assert_eq!(meter.target_fps, target, "{refresh_hz} Hz");
         }
         assert_eq!(parse_ffmpeg_progress_frames("frame=162"), Some(162));
+        // As FFmpeg writes it with both `-stats` and `-progress pipe:2`.
+        assert_eq!(
+            parse_ffmpeg_progress_frames(
+                "frame=   23 fps=0.0 q=-0.0 size=N/A time=00:00:00.76 bitrate=N/A speed=3.07x elapsed=0:00:00.25    \rframe=23"
+            ),
+            Some(23)
+        );
         assert_eq!(parse_ffmpeg_progress_frames("frame= 2224 fps= 29"), None);
         assert_eq!(parse_ffmpeg_progress_frames("drop_frames=2"), None);
     }
