@@ -124,7 +124,13 @@ jobs:
             clang \
             libpipewire-0.3-dev \
             libspa-0.2-dev \
-            libglib2.0-dev
+            libglib2.0-dev \
+            libva-dev \
+            libdrm-dev \
+            libpulse-dev \
+            nasm \
+            meson \
+            ninja-build
 
       - name: Install GPUI Linux packaging dependencies
         if: ${{ inputs.app == 'gpui' }}
@@ -184,18 +190,20 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Cache pinned Linux FFmpeg
+        # Release packaging caches ONLY the SHA-256-verified source archives,
+        # never prebuilt binaries, and always builds fresh with --force.
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: |
-            vendor/ffmpeg/_build
-            vendor/ffmpeg/linux-x64
-          key: linux-ffmpeg-${{ hashFiles('vendor/ffmpeg/linux-pin.json') }}
+          path: vendor/ffmpeg/_src
+          key: linux-ffmpeg-src-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json') }}
 
       - name: Test Linux FFmpeg policy
-        run: node --test scripts/lib/ffmpeg-linux-pin.test.mjs
+        run: node --test scripts/lib/ffmpeg-linux-pin.test.mjs scripts/lib/ffmpeg-trimmed-flags.test.mjs
 
       - name: Fetch and verify pinned Linux FFmpeg
-        run: node scripts/fetch-ffmpeg-linux.mjs
+        run: |
+          node scripts/fetch-ffmpeg-linux.mjs --force
+          rm -rf vendor/ffmpeg/_build
 
       - name: Reuse same-commit Linux CI rust gates when they already passed
         id: reuse

@@ -21,10 +21,16 @@ Corepack installs the repository's pinned pnpm 11 version.
 corepack enable
 corepack install
 pnpm install
-pnpm ffmpeg:fetch:windows   # pinned LGPL FFmpeg -> vendor/ffmpeg/windows-x64
+pnpm ffmpeg:fetch:windows   # trimmed LGPL FFmpeg source build -> vendor/ffmpeg/windows-x64
 ```
 
-Dev mode wires the vendored `ffmpeg.exe`/`ffprobe.exe` in automatically
+Building trimmed Windows FFmpeg uses MSYS2 UCRT64 (`VIDEORC_MSYS2_ROOT`, default
+`C:\msys64`, with `make`, `patch`, `curl`, `tar`, `xz`,
+`mingw-w64-ucrt-x86_64-{gcc,pkgconf,nasm,meson,ninja,cmake}`) against the
+SHA-256-pinned tarballs in `vendor/ffmpeg/trimmed-pin.json`. It reuses the
+staged bundle when the recipe SHA-256 matches and verifies every allowlisted
+component and the Windows system-DLL-only PE import gate. Dev mode wires the
+vendored `ffmpeg.exe`/`ffprobe.exe` in automatically
 (`resolvePackagedFfmpegBinDir` in `apps/desktop/src/main/index.ts` and
 `scripts/smoke-dev-app.mjs` both prefer it) — no PATH edits needed.
 

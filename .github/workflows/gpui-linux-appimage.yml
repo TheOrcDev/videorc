@@ -89,6 +89,7 @@ jobs:
             libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
             libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
             libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev \
+            libva-dev libdrm-dev libpulse-dev nasm meson ninja-build \
             desktop-file-utils xz-utils
 
       - name: Install clang 21 for libwebrtc
@@ -122,8 +123,16 @@ jobs:
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Fetch the pinned LGPL Linux FFmpeg
-        # The download and extract dirs are only read by the fetch itself.
+      - name: Cache trimmed LGPL Linux FFmpeg
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            vendor/ffmpeg/_src
+            vendor/ffmpeg/linux-x64
+          key: linux-ffmpeg-trimmed-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json', 'scripts/lib/ffmpeg-trimmed-flags.mjs', 'scripts/lib/gen-linux-dlopen-shim.mjs', 'scripts/build-ffmpeg-linux.sh') }}
+
+      - name: Build or reuse trimmed LGPL Linux FFmpeg
+        # Built from pinned sources on ubuntu-24.04 for the GLIBC 2.39 floor.
         run: |
           pnpm ffmpeg:fetch:linux
           rm -rf vendor/ffmpeg/_build

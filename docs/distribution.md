@@ -895,9 +895,12 @@ Decision:
 
 - Development keeps FFmpeg external by default.
 - Packaged macOS builds bundle an LGPL-compatible FFmpeg executable and keep the custom FFmpeg path override in Settings.
-- Windows development and packaged candidates use the SHA-256-pinned LGPL x64
-  bundle fetched by `pnpm ffmpeg:fetch:windows`; both `ffmpeg.exe` and
-  `ffprobe.exe` plus license/source metadata are required.
+- Linux and Windows development and packaged candidates build a trimmed static
+  LGPL x64 FFmpeg from the SHA-256-pinned source archives in
+  `vendor/ffmpeg/trimmed-pin.json` via `pnpm ffmpeg:fetch:linux` /
+  `pnpm ffmpeg:fetch:windows` (requiring a C/C++ toolchain, `nasm`, `meson`,
+  `ninja`, and platform dev headers / MSYS2 UCRT64); both `ffmpeg` and `ffprobe`
+  plus license/source metadata are required.
 
 Rationale:
 
@@ -910,9 +913,10 @@ Do not bundle a GPL or nonfree FFmpeg build unless the product/legal strategy ex
 
 Bundle source:
 
-- `pnpm ffmpeg:build:macos` downloads the official FFmpeg source archive and builds a per-architecture macOS executable.
-- `pnpm ffmpeg:fetch:windows` verifies the URL and SHA-256 in
-  `vendor/ffmpeg/windows-pin.json` before staging the Windows x64 bundle.
+- `pnpm ffmpeg:build:macos`, `pnpm ffmpeg:fetch:linux`, and `pnpm ffmpeg:fetch:windows`
+  verify the source URLs and SHA-256 hashes in `vendor/ffmpeg/trimmed-pin.json`
+  and build a trimmed static LGPL FFmpeg using the shared allowlist in
+  `scripts/lib/ffmpeg-trimmed-flags.mjs`.
 - The configure flags include `--disable-gpl`, `--disable-nonfree`, `--enable-avfoundation`, `--enable-audiotoolbox`, and `--enable-videotoolbox`.
 - The script refuses to stage a binary whose `ffmpeg -version` configuration contains `--enable-gpl` or `--enable-nonfree`.
 - The staged resource includes `NOTICE.txt`, `SOURCE.txt`, `BUILD-CONFIG.txt`, LGPL license texts, and the upstream license overview.

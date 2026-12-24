@@ -37,35 +37,40 @@ The staged bundle includes:
 Do not commit generated FFmpeg binaries to this repository. Release artifacts
 should include the staged bundle as an Electron extra resource.
 
-## Windows Alpha bundle
+## Linux and Windows trimmed LGPL bundles
 
-Windows 11 x64 uses the prebuilt LGPL archive pinned by URL and SHA-256 in
-`windows-pin.json`. Fetch and verify it with:
+Linux x64 and Windows x64 build Videorc's trimmed static LGPL FFmpeg from the
+SHA-256-pinned source tarballs in `trimmed-pin.json` using the shared allowlist
+in `scripts/lib/ffmpeg-trimmed-flags.mjs` (plan 280 B5). Build or reuse them
+with:
 
 ```sh
-pnpm ffmpeg:fetch:windows
+pnpm ffmpeg:fetch:linux     # requires gcc/g++, make, pkg-config, libva-dev, libdrm-dev, libpulse-dev, nasm, meson, ninja
+pnpm ffmpeg:fetch:windows   # requires MSYS2 UCRT64 (make, patch, gcc, pkgconf, nasm, meson, ninja, cmake)
 ```
 
-The ignored staging directory is:
+The ignored staging directories are:
 
 ```text
+vendor/ffmpeg/linux-x64/
 vendor/ffmpeg/windows-x64/
 ```
 
-It must contain:
+Each must contain:
 
-- `bin/ffmpeg.exe`
-- `bin/ffprobe.exe`
-- `LICENSE.txt`
-- `SOURCE.txt`, including the exact archive URL and SHA-256
+- `bin/ffmpeg` / `bin/ffmpeg.exe`
+- `bin/ffprobe` / `bin/ffprobe.exe`
+- `LICENSE.txt` and `licenses/` (FFmpeg LGPL plus statically linked third-party licenses)
+- `NOTICE.txt`
+- `SOURCE.txt`, including the exact source archive URLs, SHA-256 hashes, and recipe SHA-256
+- `BUILD-CONFIG.txt`
 
-The fetcher refuses a non-LGPL asset and fails closed on a digest or archive
-layout mismatch. `ffprobe.exe` is release-critical: recording analysis, repair,
-and acceptance gates derive it as the sibling of the bundled `ffmpeg.exe`.
+Both builders refuse any GPL or nonfree configure flag, fail closed on a
+checksum mismatch, missing allowlisted runtime component, or unexpected shared
+library dependency, and verify a real `libopenh264` encode before staging.
+`ffprobe` is release-critical: recording analysis, repair, and acceptance gates
+derive it as the sibling of the bundled `ffmpeg`.
 
-An installer built with this bundle is still only an Alpha candidate. FFmpeg
-preflight, package notices, Authenticode, malware scanning, strict support-bundle
-verification, and the complete Windows acceptance record must all pass before
-publication. Keep downloaded archives and staged binaries out of git; publish
-the corresponding-source breadcrumb beside the installer according to
+Keep downloaded archives and staged binaries out of git; publish the
+corresponding-source breadcrumb beside the installer according to
 [../../docs/distribution.md](../../docs/distribution.md).

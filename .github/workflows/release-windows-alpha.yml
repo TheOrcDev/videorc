@@ -252,14 +252,12 @@ jobs:
           persist-credentials: false
           ref: ${{ needs.resolve.outputs.source_sha || github.sha }}
       - name: Cache capture FFmpeg sources
-        # Same pin-keyed cache as windows.yml. SHA-256 is still verified
-        # before configure; this only removes the ffmpeg.org timeout flake.
+        # Release packaging caches ONLY the SHA-256-verified source archives,
+        # never prebuilt binaries.
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
-          path: |
-            vendor/ffmpeg/_src
-            vendor/ffmpeg/_build/windows-download.zip
-          key: windows-ffmpeg-capture-src-${{ hashFiles('vendor/ffmpeg/windows-capture-pin.json', 'vendor/ffmpeg/windows-pin.json') }}
+          path: vendor/ffmpeg/_src
+          key: windows-ffmpeg-src-${{ hashFiles('vendor/ffmpeg/trimmed-pin.json', 'vendor/ffmpeg/windows-capture-pin.json') }}
       - name: Verify current protected-main source
         if: ${{ vars.VIDEORC_RELEASE_CONTROLLER_ENABLED != 'true' }}
         shell: pwsh
@@ -326,7 +324,8 @@ jobs:
           update: true
           install: >-
             make diffutils patch curl tar xz mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-cmake
       - name: Build exact unsigned staging payload
         env:
           VIDEORC_BUNDLED_TWITCH_CLIENT_ID: ${{ secrets.VIDEORC_BUNDLED_TWITCH_CLIENT_ID }}

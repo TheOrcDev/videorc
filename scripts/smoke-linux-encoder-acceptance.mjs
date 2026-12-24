@@ -24,7 +24,7 @@ const ffmpegPath = join(repoRoot, 'vendor', 'ffmpeg', 'linux-x64', 'bin', 'ffmpe
 const ffprobePath = join(repoRoot, 'vendor', 'ffmpeg', 'linux-x64', 'bin', 'ffprobe')
 const fetchScript = join(repoRoot, 'scripts', 'fetch-ffmpeg-linux.mjs')
 const matrixScript = join(repoRoot, 'scripts', 'smoke-recording-matrix-app.mjs')
-const pinPath = join(repoRoot, 'vendor', 'ffmpeg', 'linux-pin.json')
+const pinPath = join(repoRoot, 'vendor', 'ffmpeg', 'trimmed-pin.json')
 const timestamp = new Date().toISOString().replaceAll(':', '-')
 const outputRoot = resolve(
   process.env.VIDEORC_LINUX_ENCODER_EVIDENCE_DIR ??
@@ -125,7 +125,12 @@ async function main() {
       renderNodes: describeLinuxRenderNodes(renderDevices, readlinkSync),
       vaapiDevicePin: process.env.VIDEORC_LINUX_VAAPI_DEVICE ?? null
     },
-    ffmpeg: { path: ffmpegPath, url: pin.url, sha256: pin.sha256 },
+    ffmpeg: {
+      path: ffmpegPath,
+      version: pin.ffmpeg.version,
+      url: pin.ffmpeg.url,
+      sha256: pin.ffmpeg.sha256
+    },
     runs
   }
   const evidencePath = join(outputRoot, 'linux-encoder-acceptance.json')

@@ -17,7 +17,7 @@ const bundle = resolve(process.env.VIDEORC_FFMPEG_BUNDLE ?? join(repoRoot, 'vend
 const sourceArchive = join(
   repoRoot,
   'vendor/ffmpeg/_src',
-  `ffmpeg-${process.env.FFMPEG_VERSION ?? '8.1.1'}.tar.xz`
+  `ffmpeg-${process.env.FFMPEG_VERSION ?? '8.1.2'}.tar.xz`
 )
 const rustTarget = join(repoRoot, 'target')
 const patch = join(repoRoot, 'scripts/patches/avfoundation-capture-clock.patch')
@@ -66,7 +66,7 @@ try {
   log(
     existsSync(sourceArchive)
       ? `source archive present at ${sourceArchive}`
-      : `source archive absent; a rebuild would re-download ${process.env.FFMPEG_VERSION ?? '8.1.1'}`
+      : `source archive absent; a rebuild would re-download ${process.env.FFMPEG_VERSION ?? '8.1.2'}`
   )
   log(
     existsSync(rustTarget)

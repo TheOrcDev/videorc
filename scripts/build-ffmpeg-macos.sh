@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-FFMPEG_VERSION="${FFMPEG_VERSION:-8.1.1}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PIN_PATH="${REPO_ROOT}/vendor/ffmpeg/trimmed-pin.json"
+pin_field() {
+  node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const keys = process.argv[2].split("."); let v = p; for (const k of keys) v = v[k]; console.log(v);' "${PIN_PATH}" "$1"
+}
+
+FFMPEG_VERSION="${FFMPEG_VERSION:-$(pin_field ffmpeg.version)}"
+FFMPEG_SOURCE_SHA256="${FFMPEG_SOURCE_SHA256:-$(pin_field ffmpeg.sha256)}"
 ARCH="$(uname -m)"
 SOURCE_URL="https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz"
 SOURCE_DIR="${REPO_ROOT}/vendor/ffmpeg/_src"
@@ -13,6 +19,7 @@ TARBALL="${SOURCE_DIR}/ffmpeg-${FFMPEG_VERSION}.tar.xz"
 EXTRACTED_DIR="${SOURCE_DIR}/ffmpeg-${FFMPEG_VERSION}"
 CLOCK_PATCH="${REPO_ROOT}/scripts/patches/avfoundation-capture-clock.patch"
 CLOCK_PATCH_SHA256="$(shasum -a 256 "${CLOCK_PATCH}" | awk '{print $1}')"
+RECIPE_SHA256="$(cat "${PIN_PATH}" "${REPO_ROOT}/scripts/lib/ffmpeg-trimmed-flags.mjs" "${REPO_ROOT}/scripts/build-ffmpeg-macos.sh" "${CLOCK_PATCH}" | shasum -a 256 | awk '{print $1}')"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -28,7 +35,9 @@ MACOS_TARGET="$(node "${REPO_ROOT}/scripts/check-macos-minos.mjs" --print-target
 export MACOSX_DEPLOYMENT_TARGET="${MACOS_TARGET}"
 
 if [[ -x "${CURRENT_DIR}/bin/ffmpeg" && -x "${CURRENT_DIR}/bin/ffprobe" && "${FFMPEG_REBUILD:-0}" != "1" ]]; then
-  if ! node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${CURRENT_DIR}/bin/ffmpeg" "${CURRENT_DIR}/bin/ffprobe" >/dev/null 2>&1; then
+  if ! grep -q "^Videorc trimmed recipe SHA-256: ${RECIPE_SHA256}$" "${CURRENT_DIR}/SOURCE.txt" 2>/dev/null; then
+    echo "Rebuilding FFmpeg: the current bundle was built with an older recipe (expected ${RECIPE_SHA256})." >&2
+  elif ! node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${CURRENT_DIR}/bin/ffmpeg" "${CURRENT_DIR}/bin/ffprobe" >/dev/null 2>&1; then
     echo "Rebuilding FFmpeg: the current bundle needs a newer macOS than ${MACOS_TARGET}." >&2
   elif [[ ! -f "${CURRENT_DIR}/licenses/LICENSE-OpenSSL-Apache-2.0.txt" ]]; then
     echo "Rebuilding FFmpeg: the current bundle lacks OpenSSL's licence." >&2
@@ -86,34 +95,17 @@ mkdir -p "${BUILD_DIR}" "${INSTALL_DIR}"
 tar -xJf "${TARBALL}" -C "${SOURCE_DIR}"
 patch --batch --forward -d "${EXTRACTED_DIR}" -p1 < "${CLOCK_PATCH}"
 
-# The OpenSSL prefix holds only static archives (no-shared), so the linker
-# cannot pick a dylib.
-
+# Plan 280 B5: trimmed LGPL component allowlist (shared across platforms) plus
+# dead-strip and Apple hardware frameworks. bash 3.2-safe loop (no mapfile).
 CONFIGURE_FLAGS=(
   "--prefix=${INSTALL_DIR}"
-  "--disable-debug"
-  "--disable-doc"
-  "--disable-ffplay"
-  "--disable-gpl"
-  "--disable-nonfree"
-  # OpenSSL 3 is Apache-2.0: ffmpeg requires the (L)GPL v3 relicense to
-  # combine with it. Still LGPL — the gpl/nonfree gate below stays intact.
-  "--enable-version3"
-  "--enable-openssl"
-  "--extra-cflags=-mmacosx-version-min=${MACOS_TARGET} -I${OPENSSL_PREFIX}/include"
+  "--extra-cflags=-O2 -ffunction-sections -fdata-sections -mmacosx-version-min=${MACOS_TARGET} -I${OPENSSL_PREFIX}/include"
   "--extra-objcflags=-mmacosx-version-min=${MACOS_TARGET}"
-  "--extra-ldflags=-mmacosx-version-min=${MACOS_TARGET} -L${OPENSSL_PREFIX}/lib"
-  # configure auto-detects Homebrew desktop libs when present on the build
-  # host; the resulting binary then hard-links /opt/homebrew dylibs and
-  # cannot launch on user machines without Homebrew (the shipped 0.9.22
-  # bundle carried libX11/libxcb this way). Pin them off.
-  "--disable-xlib"
-  "--disable-libxcb"
-  "--disable-sdl2"
-  "--enable-avfoundation"
-  "--enable-audiotoolbox"
-  "--enable-videotoolbox"
+  "--extra-ldflags=-Wl,-dead_strip -mmacosx-version-min=${MACOS_TARGET} -L${OPENSSL_PREFIX}/lib"
 )
+while IFS= read -r flag; do
+  [[ -n "${flag}" ]] && CONFIGURE_FLAGS+=("${flag}")
+done < <(node "${REPO_ROOT}/scripts/lib/ffmpeg-trimmed-flags.mjs" --platform macos)
 
 (
   cd "${BUILD_DIR}"
@@ -122,10 +114,13 @@ CONFIGURE_FLAGS=(
   # headers and 26.0 archives back in. Only the source build's .pc files exist.
   export PKG_CONFIG_LIBDIR="${OPENSSL_PREFIX}/lib/pkgconfig"
   export PKG_CONFIG_PATH=""
-  "${EXTRACTED_DIR}/configure" "${CONFIGURE_FLAGS[@]}"
+  "${EXTRACTED_DIR}/configure" "${CONFIGURE_FLAGS[@]}" 2>&1 | tee "${BUILD_DIR}/configure.log"
+  node "${REPO_ROOT}/scripts/lib/ffmpeg-trimmed-flags.mjs" --check-configure-log "${BUILD_DIR}/configure.log"
   make -j "${JOBS}"
   make install
 )
+
+strip -x "${INSTALL_DIR}/bin/ffmpeg" "${INSTALL_DIR}/bin/ffprobe"
 
 VERSION_OUTPUT="$("${INSTALL_DIR}/bin/ffmpeg" -version)"
 CONFIGURATION_LINE="$(printf '%s\n' "${VERSION_OUTPUT}" | grep '^configuration:' || true)"
@@ -146,6 +141,7 @@ if ! "${INSTALL_DIR}/bin/ffmpeg" -hide_banner -protocols 2>/dev/null | grep -qw 
   echo "Refusing to stage FFmpeg build: tls protocol is missing." >&2
   exit 1
 fi
+node "${REPO_ROOT}/scripts/lib/ffmpeg-trimmed-flags.mjs" --platform macos --verify-binary "${INSTALL_DIR}/bin/ffmpeg"
 # Fail closed on the 0.38.4 class: both tools must start on MACOS_TARGET.
 node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${INSTALL_DIR}/bin/ffmpeg" "${INSTALL_DIR}/bin/ffprobe"
 for tool in ffmpeg ffprobe; do
@@ -183,6 +179,7 @@ cat > "${INSTALL_DIR}/SOURCE.txt" <<SOURCE
 FFmpeg source archive: ${SOURCE_URL}
 FFmpeg version: ${FFMPEG_VERSION}
 Source SHA-256: ${SOURCE_SHA256}
+Videorc trimmed recipe SHA-256: ${RECIPE_SHA256}
 Videorc AVF clock protocol: 1
 Videorc AVF clock patch SHA-256: ${CLOCK_PATCH_SHA256}
 Patch: source-patches/avfoundation-capture-clock.patch
@@ -202,6 +199,7 @@ Build host: $(uname -a)
 Architecture: ${ARCH}
 Minimum macOS: ${MACOS_TARGET}
 Jobs: ${JOBS}
+Videorc trimmed recipe SHA-256: ${RECIPE_SHA256}
 Videorc AVF clock protocol: 1
 Videorc AVF clock patch SHA-256: ${CLOCK_PATCH_SHA256}
 
@@ -214,4 +212,5 @@ mkdir -p "${CURRENT_DIR}"
 ditto "${INSTALL_DIR}" "${CURRENT_DIR}"
 
 "${CURRENT_DIR}/bin/ffmpeg" -version | head -1
-echo "Staged LGPL-compatible FFmpeg bundle at ${CURRENT_DIR}"
+echo "Staged trimmed LGPL-compatible FFmpeg bundle at ${CURRENT_DIR}"
+ls -lh "${CURRENT_DIR}/bin/ffmpeg" "${CURRENT_DIR}/bin/ffprobe"
