@@ -13,9 +13,9 @@ with the release owner and the release skill.
 ## One-time setup
 
 Prerequisites: Node 24.x (mise or nvm both work; `.node-version` names the
-version CI uses), Rust stable via rustup, git, and a distribution with
-PipeWire and `xdg-desktop-portal` plus its compositor backend
-(`xdg-desktop-portal-hyprland`, `-gnome`, or `-kde`) running in the user
+version CI uses), `rustup` (it installs the Rust version `rust-toolchain.toml`
+names), git, and a distribution with PipeWire and `xdg-desktop-portal` plus its
+compositor backend (`xdg-desktop-portal-hyprland`, `-gnome`, or `-kde`) running in the user
 session. Corepack installs the repository's pinned pnpm 11.
 
 ```bash

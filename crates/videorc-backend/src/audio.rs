@@ -1393,6 +1393,14 @@ fn start_caption_contract_test_audio_source(
     start_contract_test_audio_source(settings, CAPTION_CONTRACT_TEST_DEVICE_ID, false)
 }
 
+/// Plan 279 M8: the synthetic microphone at `at` while the fixture cameras
+/// clap: a click at each clap, silence between.
+#[cfg(debug_assertions)]
+fn fixture_click(at: Instant) -> f32 {
+    let since = crate::camera_fixture::since_clap(at).as_secs_f32();
+    0.6 * (-since / 0.006).exp() * (since * 3_000.0 * std::f32::consts::TAU).cos()
+}
+
 #[cfg(debug_assertions)]
 // Rust 1.99 renames fetch_update to try_update; release builds still use 1.98.
 #[allow(deprecated)]
@@ -1469,7 +1477,18 @@ fn start_contract_test_audio_source(
                 0
             };
             let mut input = Vec::with_capacity(samples_per_channel * SOURCE_CHANNELS);
+            let clicks = !inject_tone && crate::camera_fixture::fixtures_clap();
             for sample_index in 0..samples_per_channel {
+                if clicks {
+                    // `captured_at` is the packet's end.
+                    let before_end = (samples_per_channel - sample_index) as f64;
+                    let before_end =
+                        Duration::from_secs_f64(before_end / f64::from(NATIVE_AUDIO_SAMPLE_RATE));
+                    let at = timing.captured_at.checked_sub(before_end);
+                    let sample = fixture_click(at.unwrap_or(timing.captured_at));
+                    input.extend_from_slice(&[sample, sample]);
+                    continue;
+                }
                 let absolute = frame_cursor as usize + sample_index;
                 let frequency = if device_id == CAPTION_CONTRACT_TEST_DEVICE_ID {
                     440.0
@@ -1693,6 +1712,7 @@ fn unavailable_microphone(id: &str, name: &str, detail: &str) -> Device {
         display_uuid: None,
         alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: name.to_string(),
         kind: DeviceKind::Microphone,
@@ -2114,6 +2134,7 @@ mod windows_native {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: windows_dshow_microphone_device_id(&capture_name),
             name: friendly_name.clone(),
             kind: DeviceKind::Microphone,
@@ -2251,6 +2272,7 @@ fn list_platform_microphones() -> Result<Vec<Device>> {
             display_uuid: None,
             alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: format!("microphone:coreaudio:{device_id}"),
             name: identity.name,
             kind: DeviceKind::Microphone,

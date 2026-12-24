@@ -3354,7 +3354,7 @@ impl Database {
     pub fn reserve_source_iso_sessions(
         &self,
         take_id: &str,
-        roles: &[(&str, &str, String)],
+        files: &[crate::source_iso::SourceIsoReservation],
     ) -> Result<()> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
@@ -3365,18 +3365,38 @@ impl Database {
         if tagged != 1 {
             bail!("No running Combined session for take {take_id}");
         }
-        for (role, suffix, output_path) in roles {
-            let id = format!("{take_id}-{role}");
+        for crate::source_iso::SourceIsoReservation { file, label, path } in files {
+            let id = file.session_id(take_id);
+            let title = label.as_deref().unwrap_or(file.role.title_suffix());
             transaction.execute(
                 "INSERT INTO sessions (id, title, started_at, status, mode, output_path, container,
-                 sources_json, layout_json, output_json, take_id, recording_role)
+                 sources_json, layout_json, output_json, take_id, recording_role, source_label)
                  SELECT ?2, title || ': ' || ?3, started_at, 'running', mode, NULL, 'mkv',
-                 sources_json, layout_json, json_set(output_json, '$.sourceIsoPublicationPath', ?4), ?1, ?5 FROM sessions WHERE id = ?1",
-                params![take_id, id, suffix, output_path, role],
+                 sources_json, layout_json, json_set(output_json, '$.sourceIsoPublicationPath', ?4), ?1, ?5, ?6
+                 FROM sessions WHERE id = ?1",
+                params![take_id, id, title, path.display().to_string(), file.role.as_str(), label],
             )?;
             transaction.execute(
                 "INSERT INTO session_chat_totals (session_id, totals_json) VALUES (?1, ?2)",
                 params![id, serde_json::to_string(&SessionChatTotals::empty(&id))?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The row of a Camera file that never started (plan 279 M7).
+    pub fn drop_refused_source_iso_session(&self, session_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let dropped = transaction.execute(
+            "DELETE FROM sessions WHERE id = ?1 AND recording_role = 'camera' AND status = 'running'",
+            params![session_id],
+        )?;
+        if dropped == 1 {
+            transaction.execute(
+                "DELETE FROM session_chat_totals WHERE session_id = ?1",
+                params![session_id],
             )?;
         }
         transaction.commit()?;
@@ -5633,7 +5653,7 @@ impl Database {
                            stream_preset, container, duration_ms, layout_json, file_size_bytes,
                            derived_from_session_id, source_title, processing_kind,
                            finalization_state, finalization_error, sources_json,
-                           take_id, recording_role, interruption_recovery
+                           take_id, recording_role, interruption_recovery, source_label
                     FROM sessions
                     WHERE library_hidden = 0
                       AND (
@@ -5788,7 +5808,44 @@ impl Database {
                     clean_cut_outputs.source_session_id, clean_cut_outputs.mode,
                     page_sessions.sources_json,
                     page_sessions.take_id, page_sessions.recording_role,
-                    page_sessions.interruption_recovery
+                    page_sessions.interruption_recovery, page_sessions.source_label,
+                    (
+                        SELECT EXISTS (
+                            SELECT 1 FROM sessions AS main
+                            WHERE main.id = own.take_id
+                              AND main.recording_role = 'combined'
+                              AND main.library_hidden = 0
+                              AND main.status = 'completed'
+                              AND COALESCE(main.finalization_state, 'finalized') = 'finalized'
+                              AND COALESCE(main.interruption_recovery, 'none') = 'none'
+                              AND COALESCE(main.output_path, main.mp4_path) IS NOT NULL
+                              -- A check found something missing in the file,
+                              -- or couldn't read it.
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM repair_jobs
+                                  WHERE repair_jobs.file_path IN (main.output_path, main.mp4_path)
+                                    AND (
+                                        repair_jobs.status = 'failed'
+                                        OR (
+                                            json_valid(repair_jobs.outcome_json)
+                                            AND (
+                                                json_extract(
+                                                    repair_jobs.outcome_json, '$.needs_attention'
+                                                ) = 1
+                                                OR json_extract(
+                                                    repair_jobs.outcome_json, '$.status'
+                                                ) = 'failed'
+                                            )
+                                        )
+                                    )
+                              )
+                        )
+                        FROM sessions AS own
+                        WHERE own.id = page_sessions.id
+                          AND own.recording_role IN ('screen', 'camera')
+                          AND json_valid(own.diagnostics_json)
+                          AND json_extract(own.diagnostics_json, '$.sourceIsoOutcome') = 'shed'
+                    )
              FROM page_sessions
              LEFT JOIN health_counts ON health_counts.session_id = page_sessions.id
              LEFT JOIN log_counts ON log_counts.session_id = page_sessions.id
@@ -5876,7 +5933,11 @@ impl Database {
                     source_title: row.get(14)?,
                     processing_kind: normalized_processing_kind(row.get(15)?),
                     clean_cut_of_session_id: row.get(24)?,
-                    clean_cut_mode: row.get(25)?,
+                    // Electron knows these as closed sets: a value a newer app
+                    // wrote into the shared profile lists as none.
+                    clean_cut_mode: row
+                        .get::<_, Option<String>>(25)?
+                        .filter(|value| matches!(value.as_str(), "clean" | "condensed")),
                     finalization_state:
                         crate::recording_finalization::finalization_state_from_column(
                             row.get::<_, Option<String>>(22)?.as_deref(),
@@ -5884,11 +5945,21 @@ impl Database {
                     finalization_progress_percent: None,
                     finalization_error: row.get(23)?,
                     take_id: row.get(27)?,
-                    recording_role: row.get(28)?,
+                    recording_role: row
+                        .get::<_, Option<String>>(28)?
+                        .filter(|value| matches!(value.as_str(), "combined" | "screen" | "camera")),
+                    source_label: row.get(30)?,
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
                         .filter(|value| matches!(value.as_str(), "recovered" | "failed")),
                     voice_only,
+                    ended_early: row
+                        .get::<_, Option<bool>>(31)?
+                        .map(
+                            |main_recording_complete| crate::protocol::SeparateFileEndedEarly {
+                                main_recording_complete,
+                            },
+                        ),
                 })
             })?;
         let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -9620,6 +9691,9 @@ impl Database {
             "interruption_recovery TEXT",
         )?;
         ensure_column(&conn, "sessions", "recording_role", "recording_role TEXT")?;
+        // Plan 279 M7: the camera's name, on the Camera files of a take with
+        // more than one. Every one of them has the role `camera`.
+        ensure_column(&conn, "sessions", "source_label", "source_label TEXT")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_take_id ON sessions(take_id)",
             [],
@@ -12217,6 +12291,39 @@ mod tests {
         }
     }
 
+    /// W137: what the engine really lists for a voice take. The Electron
+    /// contract test reads the same page from the shared file.
+    #[test]
+    fn a_voice_take_lists_as_the_shared_page() {
+        let database = Database::open_in_memory_for_tests();
+        let mut take = sample_session("voice-take");
+        take.title = "Voice take".to_string();
+        take.started_at = "2026-12-24T09:00:00Z".to_string();
+        take.output_path = None;
+        take.sources.screen_id = None;
+        database.create_session(&take).unwrap();
+
+        let page = database.list_session_items_page(None, 10).unwrap();
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol-fixtures/session-list.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&page).unwrap(),
+            shared["voiceTakePage"]
+        );
+
+        // A role a newer app wrote into the shared profile.
+        let role = |value: &str| {
+            database
+                .set_session_take_role("voice-take", "voice-take", value)
+                .unwrap();
+            let page = database.list_session_items_page(None, 10).unwrap();
+            page.items[0].recording_role.clone()
+        };
+        assert_eq!(role("camera").as_deref(), Some("camera"));
+        assert_eq!(role("from-a-newer-app"), None);
+    }
+
     #[test]
     fn clean_cut_derivative_inserts_then_updates_in_place_and_lists_the_join_fields() {
         // Plan 119 S13 and decision 12: the derived row carries
@@ -13726,6 +13833,22 @@ mod tests {
         assert!(database.list_clip_marks("s-2").unwrap().is_empty());
     }
 
+    fn reserved(
+        slug: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> crate::source_iso::SourceIsoReservation {
+        use crate::source_iso::RecordingRole;
+        let role = match slug {
+            "screen" => RecordingRole::Screen,
+            _ => RecordingRole::Camera,
+        };
+        crate::source_iso::SourceIsoReservation {
+            file: role.into(),
+            label: None,
+            path: path.as_ref().to_path_buf(),
+        }
+    }
+
     #[test]
     fn source_iso_sibling_rows_copy_the_take_and_list_their_role() {
         // Plan 157: the ISO rows are born beside the Combined row, inherit its
@@ -13820,6 +13943,82 @@ mod tests {
         );
     }
 
+    /// Plan 279 M7: two Camera files of one take, told apart by their label.
+    #[test]
+    fn every_camera_file_of_a_take_is_listed_recovered_and_cleaned_up() {
+        use crate::source_iso::SourceIsoPlan;
+        let database = Database::open_in_memory_for_tests();
+        let folder = std::env::temp_dir().join(format!("videorc-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let combined = folder.join("show.mkv");
+        let rows = |database: &Database| {
+            let mut rows: Vec<_> = database
+                .list_session_items_page(None, 10)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|row| (row.id, row.title, row.recording_role, row.source_label))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let files = SourceIsoPlan::of_cameras(true, &["Face", "Desk"]).reservations(&combined);
+        database.create_session(&sample_session("take")).unwrap();
+        database
+            .reserve_source_iso_sessions("take", &files)
+            .unwrap();
+        let row = |id: &str, title: &str, role: &str, label: Option<&str>| {
+            let own = |text: &str| text.to_string();
+            (own(id), own(title), Some(own(role)), label.map(own))
+        };
+        assert_eq!(
+            rows(&database),
+            [
+                row("take", "Test session", "combined", None),
+                row("take-camera", "Test session: Face", "camera", Some("Face")),
+                row(
+                    "take-camera-2",
+                    "Test session: Desk",
+                    "camera",
+                    Some("Desk")
+                ),
+                row("take-screen", "Test session: Screen", "screen", None),
+            ]
+        );
+        // One without an encoder leaves; the others stay.
+        database
+            .drop_refused_source_iso_session("take-camera-2")
+            .unwrap();
+        assert_eq!(rows(&database).len(), 3);
+        // A start that fails takes every reservation along.
+        database
+            .fail_uncommitted_source_iso_sessions("take")
+            .unwrap();
+        assert_eq!(rows(&database).len(), 1);
+
+        // A crash in the middle of a take keeps what each camera recorded.
+        database.create_session(&sample_session("lost")).unwrap();
+        database
+            .reserve_source_iso_sessions("lost", &files)
+            .unwrap();
+        for file in &files {
+            let id = file.file.session_id("lost");
+            let capture = folder.join(format!("{id}.mkv"));
+            std::fs::write(&capture, id.as_bytes()).unwrap();
+            database.set_source_iso_capture_path(&id, &capture).unwrap();
+            database.bind_source_iso_capture(&id, &capture).unwrap();
+        }
+        database
+            .fail_uncommitted_source_iso_sessions("lost")
+            .unwrap();
+        for file in &files {
+            let id = file.file.session_id("lost");
+            let owned = database.source_iso_recovery_ownership(&id).unwrap();
+            assert!(owned.flatten().is_some(), "{id}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn a_take_refused_before_any_iso_media_leaves_one_ordinary_failed_row() {
         // Release test 146, plan 0003: a Separate source take refused before
@@ -13835,8 +14034,8 @@ mod tests {
             .reserve_source_iso_sessions(
                 "take-refused",
                 &[
-                    ("screen", "Screen", "/tmp/take-refused-screen.mkv".into()),
-                    ("camera", "Camera", "/tmp/take-refused-camera.mkv".into()),
+                    reserved("screen", "/tmp/take-refused-screen.mkv"),
+                    reserved("camera", "/tmp/take-refused-camera.mkv"),
                 ],
             )
             .unwrap();
@@ -13873,16 +14072,8 @@ mod tests {
             .reserve_source_iso_sessions(
                 "take-bound",
                 &[
-                    (
-                        "screen",
-                        "Screen",
-                        dir.join("screen.mkv").display().to_string(),
-                    ),
-                    (
-                        "camera",
-                        "Camera",
-                        dir.join("camera.mkv").display().to_string(),
-                    ),
+                    reserved("screen", dir.join("screen.mkv")),
+                    reserved("camera", dir.join("camera.mkv")),
                 ],
             )
             .unwrap();
@@ -13931,16 +14122,8 @@ mod tests {
                 .reserve_source_iso_sessions(
                     "take-restart",
                     &[
-                        (
-                            "screen",
-                            "Screen",
-                            dir.join("screen.mkv").display().to_string(),
-                        ),
-                        (
-                            "camera",
-                            "Camera",
-                            dir.join("camera.mkv").display().to_string(),
-                        ),
+                        reserved("screen", dir.join("screen.mkv")),
+                        reserved("camera", dir.join("camera.mkv")),
                     ],
                 )
                 .unwrap();
@@ -13994,10 +14177,7 @@ mod tests {
                 .create_session(&sample_session("take-publish"))
                 .unwrap();
             database
-                .reserve_source_iso_sessions(
-                    "take-publish",
-                    &[("screen", "Screen", public.display().to_string())],
-                )
+                .reserve_source_iso_sessions("take-publish", &[reserved("screen", &public)])
                 .unwrap();
             assert!(
                 database
@@ -14103,8 +14283,8 @@ mod tests {
                 .reserve_source_iso_sessions(
                     "take-rollback",
                     &[
-                        ("screen", "Screen", "/tmp/a.mkv".into()),
-                        ("screen", "Screen", "/tmp/b.mkv".into()),
+                        reserved("screen", "/tmp/a.mkv"),
+                        reserved("screen", "/tmp/b.mkv"),
                     ]
                 )
                 .is_err()
@@ -14766,6 +14946,127 @@ mod tests {
 
         // Second boot is a no-op.
         assert_eq!(database.reconcile_orphaned_sessions().unwrap(), 0);
+    }
+
+    /// W135: the Library says why a separate file is short, and calls the
+    /// main recording complete only when it is.
+    #[test]
+    fn a_shed_separate_file_says_so_and_calls_the_main_recording_complete_only_when_it_is() {
+        use crate::repair::QualityExpectations;
+        let database = Database::open_in_memory_for_tests();
+        for id in ["take", "take-screen", "take-camera", "plain"] {
+            let mut session = sample_session(id);
+            session.output_path = Some(format!("/recordings/{id}.mkv"));
+            database.create_session(&session).unwrap();
+        }
+        for (id, role) in [
+            ("take", "combined"),
+            ("take-screen", "screen"),
+            ("take-camera", "camera"),
+        ] {
+            database.set_session_take_role(id, "take", role).unwrap();
+        }
+        let execute = |sql: &str| {
+            database.lock().unwrap().execute_batch(sql).unwrap();
+        };
+        let ended_early = |id: &str| {
+            database
+                .list_session_items_page(None, 20)
+                .unwrap()
+                .items
+                .into_iter()
+                .find(|item| item.id == id)
+                .unwrap()
+                .ended_early
+                .map(|ended| ended.main_recording_complete)
+        };
+        execute(
+            "UPDATE sessions SET diagnostics_json = '{\"sourceIsoOutcome\":\"shed\"}'
+             WHERE id = 'take-screen';
+             UPDATE sessions SET diagnostics_json = '{\"sourceIsoOutcome\":\"source-removed\"}'
+             WHERE id = 'take-camera';",
+        );
+        // Only the file that shed says so, and the take is still recording.
+        assert_eq!(ended_early("take-screen"), Some(false));
+        for id in ["take", "take-camera", "plain"] {
+            assert_eq!(ended_early(id), None, "{id}");
+        }
+
+        let main = |status: &str, state: &str, recovery: &str| {
+            execute(&format!(
+                "UPDATE sessions SET status = '{status}', finalization_state = {state},
+                        interruption_recovery = {recovery} WHERE id = 'take'"
+            ));
+            ended_early("take-screen")
+        };
+        for (status, state, recovery, complete) in [
+            ("completed", "'finalizing'", "NULL", false),
+            ("completed", "'failed'", "NULL", false),
+            ("failed", "NULL", "NULL", false),
+            ("completed", "'finalized'", "'recovered'", false),
+            ("completed", "NULL", "NULL", true),
+            ("completed", "'finalized'", "NULL", true),
+        ] {
+            assert_eq!(
+                main(status, state, recovery),
+                Some(complete),
+                "{status} {state} {recovery}"
+            );
+        }
+
+        // A check that found a stream missing in it.
+        let expectations = QualityExpectations {
+            intended_fps: Some(30.0),
+            expect_audio: true,
+            pipeline_reported_freezes: false,
+            pipeline_reported_audio_loss: false,
+            still_source: None,
+        };
+        let mut check = RepairJob::pending(
+            "check".to_string(),
+            "/recordings/take.mkv".to_string(),
+            &expectations,
+            "t0".to_string(),
+        );
+        let verdict = |needs_attention| GateStatus::NotHundredPercent {
+            path: "/recordings/take.mkv".to_string(),
+            reasons: vec!["reason".to_string()],
+            needs_attention,
+            sampled: false,
+        };
+        check.complete_with_gate(&verdict(false), "t1".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(true));
+        check.complete_with_gate(&verdict(true), "t2".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(false));
+        // A check that couldn't read it, and one that didn't finish.
+        let unreadable = GateStatus::Failed {
+            path: "/recordings/take.mkv".to_string(),
+            reason: "reason".to_string(),
+        };
+        check.complete_with_gate(&unreadable, "t3".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(false));
+        check.defer("reason".to_string(), "t4".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(true));
+        check.fail("reason".to_string(), "t5".to_string());
+        database.upsert_repair_job(&check).unwrap();
+        assert_eq!(ended_early("take-screen"), Some(false));
+
+        // A main row with no file at all.
+        execute(
+            "DELETE FROM repair_jobs;
+             UPDATE sessions SET output_path = NULL, mp4_path = NULL WHERE id = 'take';",
+        );
+        assert_eq!(ended_early("take-screen"), Some(false));
+        execute("UPDATE sessions SET output_path = '/recordings/take.mkv' WHERE id = 'take';");
+        assert_eq!(ended_early("take-screen"), Some(true));
+
+        // Deleted from the Library.
+        execute("DELETE FROM repair_jobs; DELETE FROM sessions WHERE id = 'take';");
+        assert_eq!(ended_early("take-screen"), Some(false));
     }
 
     #[test]

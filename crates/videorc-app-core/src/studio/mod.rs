@@ -153,6 +153,7 @@ pub mod scheduled;
 pub mod screen_privacy_press;
 pub mod screen_views;
 pub mod session;
+mod session_camera;
 pub mod settings;
 pub mod source_actions;
 pub mod source_selection;
@@ -967,8 +968,17 @@ pub enum StopOutcome {
     Confirm(StopConfirmation),
 }
 
+/// A snapshot on its way out ([`Studio::publish`]).
+struct TakenSnapshot {
+    order: u64,
+    snapshot: StudioSnapshot,
+    scene_notices: Vec<NoticeCommand>,
+}
+
 struct Inner {
     connection: Connection,
+    /// How many snapshots were taken: their order.
+    snapshots: u64,
     bootstrapped: bool,
     bootstrap_generation: u64,
     session: SessionState,
@@ -1372,6 +1382,9 @@ pub struct Studio<B: StudioBackend> {
     config: StudioConfig,
     inner: Mutex<Inner>,
     snapshot: watch::Sender<StudioSnapshot>,
+    /// Which snapshot went out last ([`Inner::snapshots`]); held while one
+    /// goes out.
+    published: Mutex<u64>,
     effects: broadcast::Sender<SessionEffect>,
     /// The toasts, as they happen.
     notices: broadcast::Sender<NoticeCommand>,
@@ -1528,6 +1541,7 @@ impl<B: StudioBackend> Studio<B> {
     pub fn new(backend: Arc<B>, config: StudioConfig) -> Self {
         let mut inner = Inner {
             connection: Connection::Waiting,
+            snapshots: 0,
             bootstrapped: false,
             bootstrap_generation: 0,
             session: SessionState::new(),
@@ -1648,6 +1662,7 @@ impl<B: StudioBackend> Studio<B> {
             config,
             inner: Mutex::new(inner),
             snapshot,
+            published: Mutex::new(0),
             effects,
             notices,
             telemetry,
@@ -2242,8 +2257,14 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 // The Health page's telemetry (`stream.targets` feeds both it
                 // and the toasts).
+                let generation = self.lock().bootstrap_generation;
                 self.telemetry.send_if_modified(|telemetry| {
-                    telemetry.apply(&event, payload.clone(), Instant::now())
+                    telemetry.apply_for_generation(
+                        &event,
+                        payload.clone(),
+                        Instant::now(),
+                        generation,
+                    )
                 });
                 // S1.6a part 6c: the camera's live edge and first frame, and
                 // Linux's portal share, for the Clips ring.
@@ -2620,7 +2641,7 @@ impl<B: StudioBackend> Studio<B> {
                 .zip([stats, live, surface, camera, screen])
             {
                 if let Ok(payload) = read {
-                    telemetry.apply(name, payload, now);
+                    telemetry.apply_for_generation(name, payload, now, generation);
                 }
             }
         });
@@ -3295,6 +3316,18 @@ impl<B: StudioBackend> Studio<B> {
         };
         // Issue #3322: a backend that just restarted.
         self.reload_stale_start_scene().await;
+        // Issue #3418: a cold camera opens and sends its first frame before
+        // the request is built, so a blur or a mute chosen during that wait
+        // is in it.
+        if still_finishing.is_none()
+            && !self
+                .start_session_camera(intent, streaming.as_ref(), output_video.as_ref())
+                .await
+        {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3410,6 +3443,11 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.prepare_session_capture(&params.sources, &params.output.video)
             .await;
+        if self.lock().session.stop_pending() {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         // Plan 255 D15: no await between this check and the request, so
         // what it reads is what goes live. A cloud resume picks up a show
         // already live: no Go Live to ask in. Refused quietly: the caller
@@ -4324,6 +4362,14 @@ impl<B: StudioBackend> Studio<B> {
         &self,
         edit: impl FnOnce(&mut StudioSettings),
     ) -> Result<(), RpcError> {
+        self.keep_studio_settings(edit)?;
+        self.flush_settings().await
+    }
+
+    /// [`Self::update_studio_settings`] without the save: kept and shown at
+    /// once, so two quick changes stay in the order they were made. The
+    /// caller saves ([`Self::flush_settings`]).
+    fn keep_studio_settings(&self, edit: impl FnOnce(&mut StudioSettings)) -> Result<(), RpcError> {
         {
             let mut inner = self.lock();
             let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
@@ -4337,7 +4383,7 @@ impl<B: StudioBackend> Studio<B> {
             )?;
         }
         self.publish();
-        self.flush_settings().await
+        Ok(())
     }
 
     /// The Studio's own settings, written back whole.
@@ -4764,6 +4810,12 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     fn publish(&self) {
+        let taken = self.take_snapshot();
+        self.send_snapshot(taken);
+    }
+
+    /// The state now, and what taking it woke.
+    fn take_snapshot(&self) -> TakenSnapshot {
         // The lock order: `in_flight` and `stop_in_flight` before `Inner`.
         let start_in_flight = self.start_in_flight();
         let stop_in_flight = self.stop_in_flight_now();
@@ -4772,7 +4824,7 @@ impl<B: StudioBackend> Studio<B> {
         // The standing-by microphone stands down while a talk-show room is
         // open (read apart from the lock: the cloud is its own watch).
         let room_open = self.talk_show_room_open();
-        let snapshot = {
+        let (taken, clips_woke) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             // S1.6b part 5a: `sourceSelectionController.setSession` on every
@@ -4854,21 +4906,45 @@ impl<B: StudioBackend> Studio<B> {
             let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
             snapshot.warm_microphone = inner.warm_mic.status.clone();
             let clips_woke = clips_woke || warm_woke;
-            (
+            inner.snapshots += 1;
+            let taken = TakenSnapshot {
+                order: inner.snapshots,
                 snapshot,
-                std::mem::take(&mut inner.scenes.notices),
-                clips_woke,
-            )
+                scene_notices: std::mem::take(&mut inner.scenes.notices),
+            };
+            (taken, clips_woke)
         };
-        let (snapshot, scene_notices, clips_woke) = snapshot;
         if clips_woke {
             self.settings_retry.notify_one();
         }
-        // The remotes' keys follow every change (`remote`).
-        self.note_remote_surface(&snapshot);
-        // Plan 209 S6: the allowlisted agent projection follows every change.
-        self.note_agent_surface(&snapshot);
-        self.snapshot.send_replace(snapshot);
+        taken
+    }
+
+    /// Shows `taken` to everyone, unless a newer one is out already.
+    fn send_snapshot(&self, taken: TakenSnapshot) {
+        let TakenSnapshot {
+            order,
+            snapshot,
+            scene_notices,
+        } = taken;
+        {
+            // Taken under the lock, sent after it: another thread's newer one
+            // may be out already, and an older one must not undo it (a switch
+            // just turned off read on again until the next change).
+            let mut published = self
+                .published
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if order > *published {
+                *published = order;
+                // The remotes' keys follow every change (`remote`).
+                self.note_remote_surface(&snapshot);
+                // Plan 209 S6: the allowlisted agent projection follows
+                // every change.
+                self.note_agent_surface(&snapshot);
+                self.snapshot.send_replace(snapshot);
+            }
+        }
         self.post(scene_notices);
     }
 
@@ -5343,6 +5419,32 @@ mod tests {
 
     /// #2939: the Clips ring that runs at launch is not a session to the
     /// pages; a recording, a livestream or a pressed Record or Stop is.
+    /// Two threads publish at once and the one with the older snapshot sends
+    /// last: what was kept since stays.
+    #[test]
+    fn an_older_snapshot_never_undoes_a_newer_one() {
+        let studio = Studio::new(Arc::new(test_support::Silent), StudioConfig::default());
+        studio.lock().settings.hydrate(UiSettingsSnapshot {
+            revision: 1,
+            local_storage_migrated: true,
+            entries: Default::default(),
+        });
+        let mut prefs = point::PointPrefs {
+            enabled: true,
+            ..point::PointPrefs::default()
+        };
+        studio.keep_point_prefs(prefs).unwrap();
+        let older = studio.take_snapshot();
+        prefs.enabled = false;
+        studio.keep_point_prefs(prefs).unwrap();
+        studio.send_snapshot(older);
+        assert!(!studio.point_prefs().enabled);
+        // The next one goes out again.
+        prefs.enabled = true;
+        studio.keep_point_prefs(prefs).unwrap();
+        assert!(studio.point_prefs().enabled);
+    }
+
     #[test]
     fn the_clips_ring_alone_is_no_session_to_the_pages() {
         use super::test_support::{ready_snapshot, set_status};

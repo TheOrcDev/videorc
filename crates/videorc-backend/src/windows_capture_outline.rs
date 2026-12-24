@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::screen_capture::WindowsDxgiSourceId;
+use crate::windows_displays::WindowsScreenId;
 
 /// Amber, near the colour of the Windows capture border it replaces.
 const OUTLINE_RGB: (u8, u8, u8) = (245, 197, 24);
@@ -128,7 +128,7 @@ impl CaptureOutline {
     /// Shows the outline around a captured DXGI display, or logs why not.
     /// The capture never depends on it. `VIDEORC_WINDOWS_CAPTURE_OUTLINE=0`
     /// turns it off.
-    pub(crate) fn show_for_source(source: WindowsDxgiSourceId) -> Option<Self> {
+    pub(crate) fn show_for_source(source: WindowsScreenId) -> Option<Self> {
         if !outline_value_enabled(
             std::env::var("VIDEORC_WINDOWS_CAPTURE_OUTLINE")
                 .ok()

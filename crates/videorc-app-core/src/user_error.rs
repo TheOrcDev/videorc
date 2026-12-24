@@ -33,7 +33,7 @@ pub const CANCELED: &str = "It was canceled.";
 /// `KNOWN_CODES`: backend error codes with a cause the streamer can act on,
 /// and whether each is a warning (`WARNING_CODES`: can't now) rather than an
 /// error.
-pub const KNOWN_CODES: [(&str, &str, bool); 27] = [
+pub const KNOWN_CODES: [(&str, &str, bool); 26] = [
     (
         codes::REQUEST_OUTCOME_UNKNOWN,
         OUTCOME_UNKNOWN_REASON,
@@ -71,12 +71,6 @@ pub const KNOWN_CODES: [(&str, &str, bool); 27] = [
         "layout-camera-not-ready",
         "Your camera isn't sending video. Check it in Sources, then try again.",
         false,
-    ),
-    // Plan 279 M5: a Windows session that draws one camera.
-    (
-        videorc_protocol::cameras::TWO_CAMERAS_NEED_RESTART_CODE,
-        "This recording or livestream can show one camera. Stop it and start again to use a scene with two.",
-        true,
     ),
     (
         "layout-screen-not-ready",

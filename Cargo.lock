@@ -8363,6 +8363,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "uuid",
  "videorc-app-core",
  "videorc-kit",

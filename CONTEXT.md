@@ -390,6 +390,13 @@ Output → Camera for other apps is its one home (a switch, off by default);
 " Windows Virtual Camera" to the name on its own. Plan 214.
 _Avoid_: virtual cam, vcam, webcam, virtual camera (in copy)
 
+**Frame reader**:
+Code's way to look at a camera beside the outputs, for finding a face, a hand
+or a clap: the newest frame at the reader's own rate, or a small grey copy from
+before the background effect. It answers numbers, never a picture that leaves
+Videorc. An internal word; copy never says it. Plan 278.
+_Avoid_: camera tap (in docs), frame grabber, vision feed
+
 **SRT Camera**:
 A camera made from an SRT stream another app or device sends to this
 computer, named "SRT Camera (port 9000)" in the camera list. Settings →

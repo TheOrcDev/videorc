@@ -605,6 +605,7 @@ impl Notes {
     /// The window is about to close: nothing typed is lost, nor the place.
     pub(super) fn closing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_playing = self.play.is_some();
+        self.apply_typed_pace(window, cx);
         self.flush_save(cx);
         if was_playing && !self.load_failed {
             let value = notes::clamp_text(&self.text.read(cx).value());

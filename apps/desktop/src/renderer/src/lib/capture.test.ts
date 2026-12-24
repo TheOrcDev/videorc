@@ -68,7 +68,9 @@ import {
   verticalTwinVideo,
   videoPresets,
   videoProfileCompatibility,
-  withoutRetiredSettings
+  withoutRetiredSettings,
+  sourceStandIn,
+  wantedSourceSelection
 } from './capture'
 import { returningSourceChoices } from './source-return'
 import { uiSettingsStorage } from './ui-settings-storage'
@@ -3011,4 +3013,76 @@ it('loads legacy Retro LCD settings without losing other preferences', () => {
   )
   expect(withoutRetiredSettings(stored)).toEqual({ studioChat: true, keepOriginalRecording: false })
   expect(JSON.stringify(withoutRetiredSettings(stored))).not.toContain('retroLcdStudio')
+})
+
+describe('a Windows screen is one monitor, never a position (0.39.14)', () => {
+  const LEFT = 'screen:dxgi:monitor:00112233445566778899aabbccddeeff'
+  const RIGHT = 'screen:dxgi:monitor:ffeeddccbbaa99887766554433221100'
+  const OLD_FIRST = 'screen:dxgi:0000000000012d99:0'
+  const screen = (id: string, name: string, more: Partial<Device> = {}): Device => ({
+    id,
+    name,
+    kind: 'screen',
+    status: 'available',
+    ...more
+  })
+
+  it('an unplugged monitor is missing, and no other screen stands in for it', () => {
+    // The monitor left is listed first now, under the name the other one had.
+    const rest = [screen(RIGHT, 'Display 1')]
+    const next = reconcileSourceSelection({ screenId: LEFT, screenName: 'Display 1' }, rest)
+    expect(next.screenId).toBeUndefined()
+    expect(next.wantedScreenId).toBe(LEFT)
+    expect(sourceStandIn(next, 'capture', rest)).toEqual({
+      kind: 'screen',
+      wantedName: 'Display 1',
+      usingName: undefined,
+      available: false
+    })
+    expect(wantedSourceSelection(next)).toMatchObject({ screenId: LEFT })
+
+    // A scene switch during a recording changes nothing about that.
+    const held = reconcileSourceSelection(next, rest, { holdStandIns: true })
+    expect(held.screenId).toBeUndefined()
+    expect(held.wantedScreenId).toBe(LEFT)
+
+    // Back: it is used again, in a recording too, for nothing stood in for it.
+    for (const holdStandIns of [false, true]) {
+      const back = reconcileSourceSelection(next, [screen(LEFT, 'Display 1'), ...rest], {
+        holdStandIns
+      })
+      expect(back.screenId).toBe(LEFT)
+      expect(back.wantedScreenId).toBeUndefined()
+    }
+  })
+
+  it('reordered and identical monitors keep the chosen one', () => {
+    const reordered = [screen(RIGHT, 'Acme 27'), screen(LEFT, 'Acme 27')]
+    const pick = { screenId: LEFT, screenName: 'Acme 27' }
+    expect(reconcileSourceSelection(pick, reordered).screenId).toBe(LEFT)
+    // The twin has the same name. A name is no monitor.
+    expect(reconcileSourceSelection(pick, reordered.slice(0, 1)).screenId).toBeUndefined()
+  })
+
+  it('an old position is translated once, or asked for again', () => {
+    const old = { screenId: OLD_FIRST, screenName: 'Display 1' }
+    const only = screen(RIGHT, 'Acme 27', { onlyKnownDisplay: true })
+    expect(reconcileSourceSelection(old, [only])).toMatchObject({
+      screenId: RIGHT,
+      screenName: 'Acme 27',
+      wantedScreenId: undefined
+    })
+    // A new ID is one monitor: never translated to the only one here.
+    expect(reconcileSourceSelection({ screenId: LEFT }, [only]).screenId).toBeUndefined()
+
+    for (const list of [
+      [screen(RIGHT, 'Display 1')],
+      [screen(LEFT, 'Display 1'), screen(RIGHT, 'Display 2')]
+    ]) {
+      const next = reconcileSourceSelection(old, list)
+      expect(next.screenId).toBeUndefined()
+      expect(next.wantedScreenId).toBe(OLD_FIRST)
+      expect(sourceStandIn(next, 'capture', list)?.pickAgain).toBe(true)
+    }
+  })
 })

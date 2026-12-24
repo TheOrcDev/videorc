@@ -1,8 +1,13 @@
 import type { StatusTone } from '@/components/status-badge'
 import type { Device, DeviceStatus, PreviewCameraState, PreviewScreenState } from '@/lib/backend'
 import { cameraLowFrameRateLine, type CameraLowFrameRate } from '@/lib/camera-frame-rate'
-import type { SourceStandIn } from '@/lib/capture'
-import { MIC_SILENT_LABEL, SOURCE_RECEIVING_LABEL, systemAudioIssueLabel } from '@/lib/state-labels'
+import { PICK_SCREEN_AGAIN, type SourceStandIn, WINDOWS_SCREEN_GONE } from '@/lib/capture'
+import {
+  MIC_SILENT_LABEL,
+  SCREEN_SHARE_DIALOG_PENDING_MESSAGE,
+  SOURCE_RECEIVING_LABEL,
+  systemAudioIssueLabel
+} from '@/lib/state-labels'
 import type { SystemAudioSwitchView } from '@/lib/system-audio'
 
 // Plan 173: one status vocabulary for the four Sources rows. Each row's header
@@ -58,20 +63,13 @@ export function selectedDeviceStatus(
 const SWITCHING: SourceStatus = { label: 'Switching', tone: 'warn' }
 
 /**
- * The Starting message the backend publishes while a Linux portal share
- * dialog waits on a person (`SHARE_DIALOG_PENDING_MESSAGE` in
- * preview_screen.rs, plan 0010).
- */
-export const SCREEN_SHARE_DIALOG_PENDING_MESSAGE =
-  'Waiting for you to choose a screen in the share dialog.'
-
-/**
  * Plan 213 E1: the pick is not connected and another source stands in for
  * it this session. Said calmly, idle too: it is news, not a fault.
  */
 export const SOURCE_STAND_IN_LABEL = 'Stand-in'
 
 export function standInLine(standIn: SourceStandIn): string {
+  if (standIn.pickAgain) return PICK_SCREEN_AGAIN
   const noun = standIn.kind === 'camera' ? 'camera' : standIn.kind
   const wanted = standIn.wantedName?.trim() || `Your ${noun}`
   const missing = standIn.available
@@ -83,13 +81,15 @@ export function standInLine(standIn: SourceStandIn): string {
   return using ? `${wanted} ${missing} · using ${using}` : `${wanted} ${missing}`
 }
 
-function notFound(kind: 'screen' | 'camera' | 'microphone'): SourceStatus {
+function notFound(kind: 'screen' | 'camera' | 'microphone', windowsScreen?: boolean): SourceStatus {
   return {
     label: 'Not found',
     tone: 'warn',
     hint:
       kind === 'screen'
-        ? 'That screen or window is gone. Choose another.'
+        ? windowsScreen
+          ? WINDOWS_SCREEN_GONE
+          : 'That screen or window is gone. Choose another.'
         : "It isn't connected. Reconnect it, or choose another."
   }
 }
@@ -120,6 +120,8 @@ export function videoSourceStatus(input: {
   lowFrameRate?: CameraLowFrameRate | null
   /** Issue #1066: the camera's low-light compensation is on. */
   lowLightCompensation?: boolean
+  /** The source is a Windows monitor: nothing stands in for one that is gone. */
+  windowsScreen?: boolean
 }): SourceStatus | null {
   const status = pipelineSourceStatus(input)
   if (!input.standIn || input.switching || !input.selected) return status
@@ -127,7 +129,9 @@ export function videoSourceStatus(input: {
   // do (permission, not found, failed) keeps its place.
   if (!status)
     return { label: SOURCE_STAND_IN_LABEL, tone: 'neutral', hint: standInLine(input.standIn) }
-  return status.hint ? status : { ...status, hint: standInLine(input.standIn) }
+  return status.hint && !input.standIn.pickAgain
+    ? status
+    : { ...status, hint: standInLine(input.standIn) }
 }
 
 function pipelineSourceStatus(
@@ -181,7 +185,7 @@ function pipelineSourceStatus(
   // connected display whose preview is not running reports it, so it must
   // never read "Not found" (the old chip ignored it for the same reason).
   if (input.device === 'missing' || input.device === 'unavailable') {
-    return notFound(input.kind)
+    return notFound(input.kind, input.windowsScreen)
   }
   if (state === 'starting') {
     // Linux portal (plan 0010): the start is waiting on a person, not a device.

@@ -343,6 +343,9 @@ pub struct RowView {
     /// for a take nobody named, so the start is said once.
     pub history_title: String,
     pub meta: String,
+    /// A separate file that ended before its take did, in a line of its own
+    /// under the row (W135).
+    pub ended_early: Option<String>,
     pub quality: Option<Chip>,
     pub scene: Option<SceneBadge>,
     pub duration: String,
@@ -889,7 +892,8 @@ fn row_view(
         .as_deref()
         .and_then(recording_role_label)
     {
-        Some(label.to_string())
+        // A take with several cameras names each one (plan 279 M7).
+        Some(session.source_label.clone().unwrap_or(label.to_string()))
     } else if session.processing_kind.as_deref() == Some("noise-cleanup") {
         Some(copy::NOISE_CLEANED.to_string())
     } else if clean_cut {
@@ -1028,6 +1032,7 @@ fn row_view(
             library_title(&session.title)
         },
         meta,
+        ended_early: separate_file_ended_early(session),
         quality: quality_chip(session.quality_status.as_ref()),
         scene,
         duration,
