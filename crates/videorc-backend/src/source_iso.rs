@@ -367,7 +367,7 @@ fn validate_separate_source_recordings_on(
     }
     if !platform_supported {
         bail!(
-            "{REFUSAL_UNSUPPORTED_PLATFORM}: Separate source recordings work on Mac and Windows only for now. Turn them off in Output to record."
+            "{REFUSAL_UNSUPPORTED_PLATFORM}: This computer can't save separate files. Turn them off in Output to record."
         );
     }
     if !params.output.record_enabled {
