@@ -718,7 +718,7 @@ fn is_linux_by_path_camera_id(id: &str) -> bool {
         return false;
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
         let Ok(text) = std::str::from_utf8(pair) else {
             return false;
         };
