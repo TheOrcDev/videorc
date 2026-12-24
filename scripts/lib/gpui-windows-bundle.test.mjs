@@ -22,6 +22,7 @@ import {
   OWN_BINARIES,
   PRODUCT_NAME,
   PROTECTED_INSTALL_ROOTS,
+  PUBLISHER,
   TOAST_DISPLAY_NAME,
   TOAST_ICON,
   UNINSTALLER_DIR,
@@ -601,6 +602,17 @@ test('B6: the installer and Settings -> Apps say Videorc, as macOS and Linux do;
   assert.ok(buildRs.includes(`const WINDOWS_PRODUCT_NAME: &str = "${PRODUCT_NAME}";`))
   assert.ok(buildRs.includes('1 ICON "{icon}"'))
   assert.ok(buildRs.includes('../desktop/build-resources/icon.ico'))
+})
+
+test('W118: the program the firewall asks about names Videorc and its publisher', () => {
+  // The backend listens for Phone remote, so Windows shows its own version
+  // details, not Videorc.exe's and not the signature's.
+  const buildRs = fs.readFileSync(path.join(root, 'crates/videorc-backend/build.rs'), 'utf8')
+  assert.ok(buildRs.includes(`const WINDOWS_PRODUCT_NAME: &str = "${PRODUCT_NAME}";`))
+  assert.ok(buildRs.includes(`const WINDOWS_COMPANY_NAME: &str = "${PUBLISHER}";`))
+  assert.ok(buildRs.includes('VALUE "CompanyName", "{WINDOWS_COMPANY_NAME}"'))
+  assert.ok(buildRs.includes('VALUE "FileDescription", "{WINDOWS_PRODUCT_NAME}"'))
+  assert.ok(buildRs.includes('compile_for(&script, ["videorc-backend"]'))
 })
 
 test('W199: the uninstaller generator writes the uninstaller and quits, with no payload', () => {
