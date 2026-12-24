@@ -2439,6 +2439,9 @@ async fn start_registered_preview_camera(
                     slot.usb_full_revision =
                         is_usb_full.then(|| state.camera_reservations.revision());
                     slot.planned_rung_count = 0;
+                    if !is_usb_full {
+                        slot.macos_warmup_rung_offset = 0;
+                    }
                 }
                 acquire_preview_camera_source(
                     &state,
@@ -6373,23 +6376,21 @@ fn dshow_mode_to_spec(
     }
 }
 
-/// Plan 279 M4: in a shared USB bucket, every Windows start rung comes from
-/// the bandwidth planner (never appending `ExactRate` or `NegotiatedDefault`).
-/// Lone and non-USB cameras keep `windows_camera_capture_attempts` unchanged.
+/// Plan 279 M4 (#3437 5-point rule): extracts only the step-down rungs after
+/// rung 0 (ending at the smallest useful compressed mode) for use AFTER a real
+/// DirectShow bus refusal. Every camera still starts on today's normal first
+/// try (`windows_camera_capture_attempts(...)[0]`).
 #[cfg(any(target_os = "windows", test))]
-fn windows_planned_camera_attempts(
-    width: u32,
-    height: u32,
-    fps: u32,
+fn windows_bus_step_down_attempts(
     advertised: Option<&DshowAdvertisedVideoModes>,
     plan: &crate::camera_topology::PlannedCameraMode,
+    first_attempt: Option<&WindowsCameraCaptureAttempt>,
 ) -> Vec<WindowsCameraCaptureAttempt> {
     let crate::camera_topology::PlannedCameraMode::Planned { rungs, .. } = plan else {
-        return windows_camera_capture_attempts(width, height, fps, advertised);
+        return Vec::new();
     };
-    let mut planned = Vec::new();
-    let listed = advertised.is_some_and(|modes| !modes.is_empty());
-    for (index, rung) in rungs.iter().enumerate() {
+    let mut step_downs = Vec::new();
+    for rung in rungs.iter().skip(1) {
         let matched = advertised.and_then(|modes| {
             modes
                 .modes
@@ -6424,17 +6425,95 @@ fn windows_planned_camera_attempts(
             min_fps: f64::from(rung.fps),
             max_fps: f64::from(rung.fps),
         });
+        let same_as_first = matches!(
+            first_attempt,
+            Some(WindowsCameraCaptureAttempt::Mode {
+                mode: first_mode, ..
+            }) if first_mode.width == mode.width
+                && first_mode.height == mode.height
+                && dshow_format_to_pixel_format(&first_mode.format)
+                    == dshow_format_to_pixel_format(&mode.format)
+        );
+        if same_as_first {
+            continue;
+        }
+        let already_listed = step_downs.iter().any(|existing| {
+            matches!(
+                existing,
+                WindowsCameraCaptureAttempt::Mode { mode: m, .. }
+                    if m.width == mode.width
+                        && m.height == mode.height
+                        && dshow_format_to_pixel_format(&m.format)
+                            == dshow_format_to_pixel_format(&mode.format)
+            )
+        });
+        if already_listed {
+            continue;
+        }
         let request_fps = mode.request_fps(rung.fps);
-        planned.push(WindowsCameraCaptureAttempt::Mode {
+        step_downs.push(WindowsCameraCaptureAttempt::Mode {
             mode,
             fps: request_fps,
-            best_listed: listed && index == 0,
+            best_listed: false,
         });
     }
-    if planned.is_empty() {
-        windows_camera_capture_attempts(width, height, fps, advertised)
-    } else {
-        planned
+    step_downs
+}
+
+/// Adaptive Windows start ladder (Plan 279 M4, #3437 5-point rule):
+/// - First try is ALWAYS today's normal `windows_camera_capture_attempts()[0]`.
+/// - On a real bus refusal in a shared USB bucket, switches to `step_downs`
+///   (ending at the smallest useful compressed mode, e.g. 640x360).
+/// - On any non-refusal failure, continues through today's normal tries
+///   (including `ExactRate` and `NegotiatedDefault`) within the same start
+///   budget.
+#[cfg(any(target_os = "windows", test))]
+struct WindowsAttemptLadder {
+    normal: std::collections::VecDeque<WindowsCameraCaptureAttempt>,
+    step_downs: std::collections::VecDeque<WindowsCameraCaptureAttempt>,
+    on_bus_step_down: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsAttemptLadder {
+    fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        advertised: Option<&DshowAdvertisedVideoModes>,
+        plan: &crate::camera_topology::PlannedCameraMode,
+    ) -> Self {
+        let normal = std::collections::VecDeque::from(windows_camera_capture_attempts(
+            width, height, fps, advertised,
+        ));
+        let step_downs = std::collections::VecDeque::from(windows_bus_step_down_attempts(
+            advertised,
+            plan,
+            normal.front(),
+        ));
+        Self {
+            normal,
+            step_downs,
+            on_bus_step_down: false,
+        }
+    }
+
+    fn next_attempt(&mut self) -> Option<(WindowsCameraCaptureAttempt, bool)> {
+        if self.on_bus_step_down {
+            let attempt = self.step_downs.pop_front()?;
+            let is_final_bus_step_down = self.step_downs.is_empty();
+            Some((attempt, is_final_bus_step_down))
+        } else {
+            Some((self.normal.pop_front()?, false))
+        }
+    }
+
+    fn on_failure(&mut self, is_bus_refusal: bool) {
+        if is_bus_refusal && !self.on_bus_step_down && !self.step_downs.is_empty() {
+            self.on_bus_step_down = true;
+        } else if !is_bus_refusal && self.on_bus_step_down {
+            self.on_bus_step_down = false;
+        }
     }
 }
 
@@ -6972,6 +7051,32 @@ fn run_fixture_frames(
         } else {
             (width, height, fps, None)
         };
+    #[cfg(test)]
+    if matches!(
+        &config.bandwidth.topology,
+        crate::camera_topology::CameraBusTopology::Usb {
+            port_path: Some(path),
+            ..
+        } if path == "test-refuse-usb-full"
+    ) {
+        let open_peer_ids = config
+            .bandwidth
+            .reservations
+            .open_peer_ids_for_topology(&config.bandwidth.topology, config.bandwidth.slot_id);
+        set_shared_bandwidth_status(
+            shared,
+            Some(videorc_protocol::cameras::PoolCameraReason::UsbFull {
+                other_camera_ids: open_peer_ids,
+                suspected: false,
+            }),
+            None,
+        );
+        drop(reservation_guard);
+        let _ = startup_tx.send(NativeCameraStartup::Failed(
+            "USB bandwidth exhausted (test fixture).".to_string(),
+        ));
+        return;
+    }
     let mut buffer = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7267,7 +7372,7 @@ mod linux {
     };
     use crate::process_job::spawn_owned_std;
 
-    enum Attempt {
+    pub(super) enum Attempt {
         ProducedFrames,
         Stopped,
         FailedBeforeFirstFrame(String),
@@ -7312,23 +7417,23 @@ mod linux {
         }
     }
 
-    /// Plan 279 M4: in a shared USB bucket, every Linux start rung comes from
-    /// the bandwidth planner (never appending full-canvas `Size` or
-    /// `DeviceDefault`). Lone and non-USB cameras keep `linux_camera_attempts`.
-    pub(super) fn linux_planned_camera_attempts(
-        target: (u32, u32),
-        fps: u32,
+    /// Plan 279 M4 (#3437 5-point rule): extracts only the step-down rungs
+    /// after rung 0 (ending at the smallest useful compressed mode) for use
+    /// AFTER a real Linux `ENOSPC` bus refusal. Every camera still starts on
+    /// today's normal first try (`linux_camera_attempts(...)[0]`).
+    pub(super) fn linux_bus_step_down_attempts(
         modes: Option<&[V4l2Mode]>,
         plan: &crate::camera_topology::PlannedCameraMode,
+        first_attempt: Option<&V4l2CaptureRequest>,
     ) -> Vec<V4l2CaptureRequest> {
         let crate::camera_topology::PlannedCameraMode::Planned { rungs, .. } = plan else {
-            return linux_camera_attempts(target, fps, modes);
+            return Vec::new();
         };
         let Some(modes) = modes.filter(|m| !m.is_empty()) else {
-            return linux_camera_attempts(target, fps, modes);
+            return Vec::new();
         };
-        let mut planned = Vec::new();
-        for rung in rungs {
+        let mut step_downs = Vec::new();
+        for rung in rungs.iter().skip(1) {
             if let Some(matched) = modes
                 .iter()
                 .filter(|mode| {
@@ -7347,16 +7452,12 @@ mod linux {
                 })
             {
                 let req = V4l2CaptureRequest::Mode(*matched);
-                if !planned.contains(&req) {
-                    planned.push(req);
+                if first_attempt != Some(&req) && !step_downs.contains(&req) {
+                    step_downs.push(req);
                 }
             }
         }
-        if planned.is_empty() {
-            linux_camera_attempts(target, fps, Some(modes))
-        } else {
-            planned
-        }
+        step_downs
     }
 
     /// The start ladder: the camera's own mode when it lists one, then the
@@ -7475,21 +7576,28 @@ mod linux {
             _ => crate::camera_topology::UsbSide::Unknown,
         };
 
-        // Every rung must answer inside LINUX_CAMERA_PREVIEW_STARTUP_TIMEOUT:
-        // a mode that opens but never delivers is killed at its deadline so
-        // the next rung still runs.
+        // Every rung shares ONE start time limit (LINUX_CAMERA_START_BUDGET):
+        // first try is always today's normal mode; real ENOSPC switches to bus
+        // step-down rungs (ending at 640x360), while any non-refusal error
+        // continues with today's normal Size / DeviceDefault tries.
         let start_deadline = Instant::now() + LINUX_CAMERA_START_BUDGET;
-        let attempts = linux_planned_camera_attempts(target, fps, modes.as_deref(), &plan);
+        let normal_attempts = linux_camera_attempts(target, fps, modes.as_deref());
+        let step_down_attempts =
+            linux_bus_step_down_attempts(modes.as_deref(), &plan, normal_attempts.first());
         let mut last_native_errno: Option<i32> = None;
-        let outcome = run_linux_camera_ladder(
+        let last_attempt_was_bus_refusal = std::cell::Cell::new(false);
+        let outcome = run_linux_camera_ladder_adaptive(
             &config.unique_id,
-            &attempts,
+            &normal_attempts,
+            &step_down_attempts,
             target,
             modes.as_deref(),
             start_deadline,
             Instant::now,
             || stop_flag.is_stopped(),
             |request, output, first_frame_timeout, later_rungs| {
+                last_native_errno = None;
+                last_attempt_was_bus_refusal.set(false);
                 if shared_bucket && let V4l2CaptureRequest::Mode(mode) = request {
                     let spec = v4l2_mode_to_spec(mode, fps);
                     let mbps = crate::camera_topology::estimate_mode_bandwidth_mbps(spec, side);
@@ -7557,14 +7665,40 @@ mod linux {
                 {
                     guard.mark_delivered();
                 }
+                let is_bus_refusal = shared_bucket
+                    && last_native_errno.is_some_and(|errno| {
+                        let open_peer_ids =
+                            config.bandwidth.reservations.open_peer_ids_for_topology(
+                                &config.bandwidth.topology,
+                                config.bandwidth.slot_id,
+                            );
+                        let evidence =
+                            crate::camera_topology::CameraStartFailureEvidence::LinuxStreamOnErrno(
+                                errno,
+                            );
+                        let action = crate::camera_topology::classify_bus_full_start_failure(
+                            evidence,
+                            &config.bandwidth.topology,
+                            &open_peer_ids,
+                        );
+                        !matches!(
+                            action,
+                            crate::camera_topology::BusFailureAction::NotBusBandwidth
+                        )
+                    });
+                last_attempt_was_bus_refusal.set(is_bus_refusal);
                 attempt_outcome
             },
+            || last_attempt_was_bus_refusal.get(),
         );
         drop(reservation_guard);
         let Err(last_stderr) = outcome else {
             return;
         };
-        if shared_bucket && let Some(errno) = last_native_errno {
+        if shared_bucket
+            && last_attempt_was_bus_refusal.get()
+            && let Some(errno) = last_native_errno
+        {
             let open_peer_ids = config
                 .bandwidth
                 .reservations
@@ -7614,28 +7748,72 @@ mod linux {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn run_linux_camera_ladder<F>(
         device: &str,
         attempts: &[V4l2CaptureRequest],
         target: (u32, u32),
         modes: Option<&[V4l2Mode]>,
         start_deadline: Instant,
-        mut now: impl FnMut() -> Instant,
-        mut is_stopped: impl FnMut() -> bool,
-        mut run_rung: F,
+        now: impl FnMut() -> Instant,
+        is_stopped: impl FnMut() -> bool,
+        run_rung: F,
     ) -> Result<(), String>
     where
         F: FnMut(&V4l2CaptureRequest, (u32, u32), Duration, usize) -> Attempt,
     {
+        run_linux_camera_ladder_adaptive(
+            device,
+            attempts,
+            &[],
+            target,
+            modes,
+            start_deadline,
+            now,
+            is_stopped,
+            run_rung,
+            || false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_linux_camera_ladder_adaptive<F>(
+        device: &str,
+        normal_attempts: &[V4l2CaptureRequest],
+        step_down_attempts: &[V4l2CaptureRequest],
+        target: (u32, u32),
+        modes: Option<&[V4l2Mode]>,
+        start_deadline: Instant,
+        mut now: impl FnMut() -> Instant,
+        mut is_stopped: impl FnMut() -> bool,
+        mut run_rung: F,
+        mut last_was_bus_refusal: impl FnMut() -> bool,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&V4l2CaptureRequest, (u32, u32), Duration, usize) -> Attempt,
+    {
+        let mut normal = std::collections::VecDeque::from(normal_attempts.to_vec());
+        let mut step_downs = std::collections::VecDeque::from(step_down_attempts.to_vec());
+        let mut on_bus_step_down = false;
         let mut last_stderr = String::new();
-        for (index, request) in attempts.iter().enumerate() {
+        loop {
             if is_stopped() {
                 return Ok(());
             }
-            let later_rungs = attempts.len().saturating_sub(index + 1);
+            let (request, later_rungs) = if on_bus_step_down {
+                let Some(req) = step_downs.pop_front() else {
+                    break;
+                };
+                (req, step_downs.len())
+            } else {
+                let Some(req) = normal.pop_front() else {
+                    break;
+                };
+                (req, normal.len())
+            };
             let remaining = start_deadline.saturating_duration_since(now());
             if remaining < LINUX_CAMERA_MIN_ATTEMPT {
-                last_stderr = record_budget_exhausted(last_stderr, request);
+                last_stderr = record_budget_exhausted(last_stderr, &request);
                 break;
             }
             let Some(first_frame_timeout) =
@@ -7649,8 +7827,8 @@ mod linux {
                 );
                 continue;
             };
-            let output = linux_camera_attempt_output(request, target, modes);
-            match run_rung(request, output, first_frame_timeout, later_rungs) {
+            let output = linux_camera_attempt_output(&request, target, modes);
+            match run_rung(&request, output, first_frame_timeout, later_rungs) {
                 Attempt::ProducedFrames | Attempt::Stopped => return Ok(()),
                 Attempt::FailedBeforeFirstFrame(stderr) => {
                     tracing::warn!(
@@ -7669,6 +7847,12 @@ mod linux {
                     last_stderr = stderr;
                     if fatal {
                         break;
+                    }
+                    let bus_refusal = last_was_bus_refusal();
+                    if bus_refusal && !on_bus_step_down && !step_downs.is_empty() {
+                        on_bus_step_down = true;
+                    } else if !bus_refusal && on_bus_step_down {
+                        on_bus_step_down = false;
                     }
                 }
             }
@@ -9055,11 +9239,13 @@ mod windows {
             },
             _ => crate::camera_topology::UsbSide::Unknown,
         };
-        let attempts =
-            windows_planned_camera_attempts(target.0, target.1, fps, advertised.as_ref(), &plan);
-        let attempt_count = attempts.len();
+        let mut ladder =
+            WindowsAttemptLadder::new(target.0, target.1, fps, advertised.as_ref(), &plan);
+        let mut attempt_index = 0usize;
         let mut failures = Vec::new();
-        for (attempt_index, attempt) in attempts.into_iter().enumerate() {
+        let mut last_failure_was_bus_refusal = false;
+        while let Some((attempt, is_final_bus_step_down)) = ladder.next_attempt() {
+            attempt_index += 1;
             if stop_flag.load(Ordering::Acquire) {
                 return;
             }
@@ -9101,13 +9287,18 @@ mod windows {
             let remaining = start_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 failures.push(format!(
-                    "start budget of {} s spent after {attempt_index} of {attempt_count} attempts",
+                    "start budget of {} s spent before attempt {attempt_index}",
                     WINDOWS_CAMERA_START_BUDGET.as_secs()
                 ));
                 break;
             }
+            let timeout_kind = if is_final_bus_step_down {
+                WindowsCameraAttemptKind::NegotiatedDefault
+            } else {
+                attempt.kind()
+            };
             let Some(first_frame_timeout) =
-                windows_camera_attempt_first_frame_timeout(remaining, attempt.kind())
+                windows_camera_attempt_first_frame_timeout(remaining, timeout_kind)
             else {
                 // An early attempt may not eat the time its fallbacks need.
                 continue;
@@ -9142,7 +9333,7 @@ mod windows {
                     }
                     tracing::info!(
                         camera = %config.unique_id,
-                        attempt = attempt_index + 1,
+                        attempt = attempt_index,
                         ran_ms = attempt_ms,
                         "Windows camera preview with {mode} ended after running live"
                     );
@@ -9152,16 +9343,37 @@ mod windows {
                 CameraPreviewAttempt::FailedBeforeFirstFrame(reason) => {
                     tracing::warn!(
                         camera = %config.unique_id,
-                        attempt = attempt_index + 1,
-                        attempts = attempt_count,
+                        attempt = attempt_index,
                         attempt_ms,
                         "Windows camera preview attempt {mode} produced no frame: {reason}"
                     );
                     let mode_independent = windows_dshow_error_is_mode_independent(&reason);
+                    let is_bus_refusal = if shared_bucket {
+                        let open_peer_ids =
+                            config.bandwidth.reservations.open_peer_ids_for_topology(
+                                &config.bandwidth.topology,
+                                config.bandwidth.slot_id,
+                            );
+                        !matches!(
+                            crate::camera_topology::classify_bus_full_start_failure(
+                                crate::camera_topology::CameraStartFailureEvidence::Windows {
+                                    hresult: None,
+                                    stderr: &reason,
+                                },
+                                &config.bandwidth.topology,
+                                &open_peer_ids,
+                            ),
+                            crate::camera_topology::BusFailureAction::NotBusBandwidth
+                        )
+                    } else {
+                        false
+                    };
+                    last_failure_was_bus_refusal = is_bus_refusal;
                     failures.push(format!("{mode}: {reason}"));
                     if mode_independent {
                         break;
                     }
+                    ladder.on_failure(is_bus_refusal);
                 }
             }
         }
@@ -9170,7 +9382,7 @@ mod windows {
             .last()
             .cloned()
             .unwrap_or_else(|| "no capture mode was attempted".to_string());
-        if shared_bucket {
+        if shared_bucket && last_failure_was_bus_refusal {
             let open_peer_ids = config
                 .bandwidth
                 .reservations
@@ -10207,9 +10419,18 @@ mod macos {
             bandwidth.configured_peers.clone(),
         );
 
-        if let crate::camera_topology::PlannedCameraMode::Planned {
-            rungs, full_mode, ..
-        } = &plan
+        if let crate::camera_topology::PlannedCameraMode::Planned { rungs, .. } = &plan {
+            set_shared_planned_rung_count(shared, rungs.len());
+        }
+
+        // Per #3437 5-point rule: every camera (on air or ready) uses today's
+        // normal `choose_camera_format_under_ceiling` on its first try
+        // (`initial_rung_offset == 0`). Step-down rungs run ONLY after a real
+        // zero-frame warm-up refusal (`initial_rung_offset > 0`).
+        if bandwidth.initial_rung_offset > 0
+            && let crate::camera_topology::PlannedCameraMode::Planned {
+                rungs, full_mode, ..
+            } = &plan
             && let Some(chosen_rung) = rungs
                 .get(bandwidth.initial_rung_offset)
                 .or_else(|| rungs.last())
@@ -10227,7 +10448,6 @@ mod macos {
                     )
                 })
         {
-            set_shared_planned_rung_count(shared, rungs.len());
             let side = match &bandwidth.topology {
                 crate::camera_topology::CameraBusTopology::Usb { side, .. } => match side {
                     crate::camera_topology::UsbSide::Unknown => {
@@ -16649,42 +16869,31 @@ Error opening input file video=HP HD Camera."#;
     }
 
     #[test]
-    fn shared_bucket_ladders_use_only_planned_rungs_and_omit_unplanned_fallbacks() {
-        use crate::camera_topology::{CameraModeSpec, CameraPixelFormat, PlannedCameraMode};
-        let planned = PlannedCameraMode::Planned {
-            rungs: vec![
-                CameraModeSpec {
-                    width: 1280,
-                    height: 720,
-                    fps: 30,
-                    format: CameraPixelFormat::Mjpeg,
-                },
-                CameraModeSpec {
-                    width: 640,
-                    height: 480,
-                    fps: 30,
-                    format: CameraPixelFormat::Mjpeg,
-                },
-                CameraModeSpec {
-                    width: 640,
-                    height: 360,
-                    fps: 30,
-                    format: CameraPixelFormat::Yuyv,
-                },
-            ],
-            estimated_mbps: 55.0,
-            full_mode: Some(CameraModeSpec {
-                width: 1920,
-                height: 1080,
-                fps: 30,
-                format: CameraPixelFormat::Mjpeg,
-            }),
-            reason: None,
+    fn adaptive_ladders_start_with_normal_first_try_step_down_on_refusal_and_keep_normal_fallbacks_on_other_errors()
+     {
+        use crate::camera_topology::{
+            BucketPeer, CameraBusTopology, CameraModeSpec, CameraPixelFormat, CameraPlanRequest,
+            PlannedCameraMode, UsbSide, plan_camera_modes, set_test_mjpeg_rate_scales,
+        };
+        struct ResetScales;
+        impl Drop for ResetScales {
+            fn drop(&mut self) {
+                set_test_mjpeg_rate_scales(Vec::new());
+            }
+        }
+        let _reset = ResetScales;
+
+        let shared_usb2 = CameraBusTopology::Usb {
+            controller_id: "xhci-14".into(),
+            side: UsbSide::Usb2,
+            link_speed_mbps: Some(480),
+            port_path: Some("1-2".into()),
+            root_hub: Some("usb1".into()),
         };
 
-        // Windows shared bucket: ONLY planned Mode rungs, never ExactRate or
-        // NegotiatedDefault; duplicate-size entries pick the rate-capable mode
-        // rather than a 5 fps one (G13dw M4b note 3), and H.264 is ignored.
+        // Windows: H.264 excluded, duplicate-size 30 fps preferred over 5 fps,
+        // first try is ALWAYS identical to normal `windows_camera_capture_attempts`
+        // across 0.25x..4x provisional rate scales.
         let advertised = DshowAdvertisedVideoModes {
             modes: vec![
                 test_dshow_mode(
@@ -16695,9 +16904,12 @@ Error opening input file video=HP HD Camera."#;
                     30.0,
                 ),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 1920, 1080, 5.0, 30.0),
+                test_dshow_mode(DshowModeFormat::Mjpeg, 1600, 896, 5.0, 30.0),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 1280, 720, 5.0, 5.0),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 1280, 720, 5.0, 30.0),
+                test_dshow_mode(DshowModeFormat::Mjpeg, 800, 448, 5.0, 30.0),
                 test_dshow_mode(DshowModeFormat::Mjpeg, 640, 480, 5.0, 30.0),
+                test_dshow_mode(DshowModeFormat::Mjpeg, 640, 360, 5.0, 30.0),
                 test_dshow_mode(yuy2(), 640, 360, 5.0, 30.0),
             ],
         };
@@ -16710,41 +16922,88 @@ Error opening input file video=HP HD Camera."#;
                 format: CameraPixelFormat::Mjpeg,
             }
         );
-        let win_planned =
-            windows_planned_camera_attempts(1920, 1080, 30, Some(&advertised), &planned);
-        assert_eq!(win_planned.len(), 3);
-        assert!(
-            win_planned
-                .iter()
-                .all(|attempt| matches!(attempt, WindowsCameraCaptureAttempt::Mode { .. }))
-        );
-        match &win_planned[0] {
-            WindowsCameraCaptureAttempt::Mode { mode, fps, .. } => {
-                assert_eq!(mode.width, 1280);
-                assert_eq!(mode.height, 720);
-                assert_eq!(mode.format, DshowModeFormat::Mjpeg);
-                assert!(*fps >= 29.5, "should pick 30 fps over 5 fps, got {fps}");
-            }
-            other => panic!("expected Mode attempt, got {other:?}"),
-        }
-        // Lone/unconstrained keeps ExactRate and NegotiatedDefault unchanged.
-        let win_unconstrained = windows_planned_camera_attempts(
-            1920,
-            1080,
-            30,
-            Some(&advertised),
-            &PlannedCameraMode::Unconstrained {
-                preferred: None,
-                estimated_mbps: 110.0,
-            },
-        );
-        assert!(
-            win_unconstrained
-                .iter()
-                .any(|a| matches!(a, WindowsCameraCaptureAttempt::NegotiatedDefault))
-        );
+        let available_specs: Vec<CameraModeSpec> = advertised
+            .modes
+            .iter()
+            .filter(|m| !matches!(m.format, DshowModeFormat::OtherCodec(_)))
+            .map(|m| dshow_mode_to_spec(m, 30))
+            .collect();
+        let baseline_first = windows_camera_capture_attempts(1920, 1080, 30, Some(&advertised))
+            .into_iter()
+            .next()
+            .unwrap();
 
-        // Linux shared bucket: ONLY planned Mode rungs, never full-canvas Size or DeviceDefault.
+        for factor in [0.25, 0.5, 1.0, 2.0, 4.0] {
+            set_test_mjpeg_rate_scales(vec![(u64::MAX, factor)]);
+            let plan = plan_camera_modes(&CameraPlanRequest {
+                camera_id: "win-cam-2".into(),
+                topology: shared_usb2.clone(),
+                canvas: (1920, 1080),
+                scene_box: None,
+                crop_fraction: 1.0,
+                target_fps: 30,
+                available_modes: available_specs.clone(),
+                bucket_peers: vec![BucketPeer {
+                    camera_id: "win-cam-1".into(),
+                    reserved_mbps: Some(250.0 * factor),
+                    full_mode_mbps: 110.0,
+                }],
+            });
+            assert!(matches!(plan, PlannedCameraMode::Planned { .. }));
+
+            // (a) Bus refusal ("Could not run graph") -> starts at normal first
+            // try, steps down through 720p30 (picking 30 fps over 5 fps), and
+            // ALWAYS tries the smallest useful compressed size (640x360).
+            let mut refusal_ladder =
+                WindowsAttemptLadder::new(1920, 1080, 30, Some(&advertised), &plan);
+            let mut refusal_tried = Vec::new();
+            while let Some((attempt, _)) = refusal_ladder.next_attempt() {
+                refusal_tried.push(attempt);
+                refusal_ladder.on_failure(true);
+            }
+            assert_eq!(refusal_tried[0], baseline_first);
+            assert_eq!(refusal_tried.len(), 3, "{refusal_tried:?}");
+            match &refusal_tried[1] {
+                WindowsCameraCaptureAttempt::Mode { mode, fps, .. } => {
+                    assert_eq!((mode.width, mode.height), (1280, 720));
+                    assert_eq!(mode.format, DshowModeFormat::Mjpeg);
+                    assert!(*fps >= 29.5, "should pick 30 fps over 5 fps, got {fps}");
+                }
+                other => panic!("expected 720p Mode step-down, got {other:?}"),
+            }
+            match &refusal_tried[2] {
+                WindowsCameraCaptureAttempt::Mode { mode, .. } => {
+                    assert_eq!((mode.width, mode.height), (640, 360));
+                    assert_eq!(mode.format, DshowModeFormat::Mjpeg);
+                }
+                other => panic!("expected 640x360 Mode step-down, got {other:?}"),
+            }
+
+            // (b) Non-refusal failure -> reaches today's normal ExactRate and
+            // NegotiatedDefault tries instead of stopping after planned rungs.
+            let mut normal_ladder =
+                WindowsAttemptLadder::new(1920, 1080, 30, Some(&advertised), &plan);
+            let mut normal_tried = Vec::new();
+            while let Some((attempt, _)) = normal_ladder.next_attempt() {
+                normal_tried.push(attempt);
+                normal_ladder.on_failure(false);
+            }
+            assert_eq!(normal_tried[0], baseline_first);
+            assert!(
+                normal_tried
+                    .iter()
+                    .any(|a| matches!(a, WindowsCameraCaptureAttempt::ExactRate { .. })),
+                "non-refusal failure must reach ExactRate: {normal_tried:?}"
+            );
+            assert!(
+                normal_tried
+                    .iter()
+                    .any(|a| matches!(a, WindowsCameraCaptureAttempt::NegotiatedDefault)),
+                "non-refusal failure must reach NegotiatedDefault: {normal_tried:?}"
+            );
+        }
+
+        // Linux: same 3 invariants inside a single LINUX_CAMERA_START_BUDGET.
         #[cfg(target_os = "linux")]
         {
             use crate::linux_v4l2_camera::{V4l2CaptureRequest, V4l2Mode, fourcc};
@@ -16758,6 +17017,13 @@ Error opening input file video=HP HD Camera."#;
                 },
                 V4l2Mode {
                     fourcc: fourcc(b"MJPG"),
+                    width: 1600,
+                    height: 896,
+                    min_fps: 30.0,
+                    max_fps: 30.0,
+                },
+                V4l2Mode {
+                    fourcc: fourcc(b"MJPG"),
                     width: 1280,
                     height: 720,
                     min_fps: 30.0,
@@ -16765,42 +17031,112 @@ Error opening input file video=HP HD Camera."#;
                 },
                 V4l2Mode {
                     fourcc: fourcc(b"MJPG"),
-                    width: 640,
-                    height: 480,
+                    width: 800,
+                    height: 448,
                     min_fps: 30.0,
                     max_fps: 30.0,
                 },
                 V4l2Mode {
-                    fourcc: fourcc(b"YUYV"),
+                    fourcc: fourcc(b"MJPG"),
                     width: 640,
                     height: 360,
                     min_fps: 30.0,
                     max_fps: 30.0,
                 },
             ];
-            let linux_planned =
-                linux::linux_planned_camera_attempts((1920, 1080), 30, Some(&v4l2_modes), &planned);
-            assert_eq!(linux_planned.len(), 3);
-            assert!(
-                linux_planned
-                    .iter()
-                    .all(|req| matches!(req, V4l2CaptureRequest::Mode(_)))
-            );
+            let v4l2_specs: Vec<CameraModeSpec> = v4l2_modes
+                .iter()
+                .map(|m| linux::v4l2_mode_to_spec(m, 30))
+                .collect();
+            let linux_normal = linux::linux_camera_attempts((1920, 1080), 30, Some(&v4l2_modes));
+            for factor in [0.25, 0.5, 1.0, 2.0, 4.0] {
+                set_test_mjpeg_rate_scales(vec![(u64::MAX, factor)]);
+                let plan = plan_camera_modes(&CameraPlanRequest {
+                    camera_id: "lin-cam-2".into(),
+                    topology: shared_usb2.clone(),
+                    canvas: (1920, 1080),
+                    scene_box: None,
+                    crop_fraction: 1.0,
+                    target_fps: 30,
+                    available_modes: v4l2_specs.clone(),
+                    bucket_peers: vec![BucketPeer {
+                        camera_id: "lin-cam-1".into(),
+                        reserved_mbps: Some(250.0 * factor),
+                        full_mode_mbps: 110.0,
+                    }],
+                });
+                let step_downs = linux::linux_bus_step_down_attempts(
+                    Some(&v4l2_modes),
+                    &plan,
+                    linux_normal.first(),
+                );
+                let start = Instant::now();
+                let deadline = start + Duration::from_secs(12);
 
-            let linux_unconstrained = linux::linux_planned_camera_attempts(
-                (1920, 1080),
-                30,
-                Some(&v4l2_modes),
-                &PlannedCameraMode::Unconstrained {
-                    preferred: None,
-                    estimated_mbps: 110.0,
-                },
-            );
-            assert!(
-                linux_unconstrained
-                    .iter()
-                    .any(|req| matches!(req, V4l2CaptureRequest::DeviceDefault))
-            );
+                // (a) ENOSPC refusal -> starts at normal[0], tries 720p then 640x360.
+                let clock = std::cell::Cell::new(start);
+                let mut refusal_seen = Vec::new();
+                let _ = linux::run_linux_camera_ladder_adaptive(
+                    "/dev/video0",
+                    &linux_normal,
+                    &step_downs,
+                    (1920, 1080),
+                    Some(&v4l2_modes),
+                    deadline,
+                    || clock.get(),
+                    || false,
+                    |req, _, _, _| {
+                        refusal_seen.push(*req);
+                        clock.set(clock.get() + Duration::from_secs(1));
+                        linux::Attempt::FailedBeforeFirstFrame("No space left on device".into())
+                    },
+                    || true,
+                );
+                assert_eq!(refusal_seen.len(), 3, "{refusal_seen:?}");
+                assert_eq!(refusal_seen[0], linux_normal[0]);
+                assert!(matches!(
+                    refusal_seen[1],
+                    V4l2CaptureRequest::Mode(m) if (m.width, m.height) == (1280, 720)
+                ));
+                assert!(matches!(
+                    refusal_seen[2],
+                    V4l2CaptureRequest::Mode(m) if (m.width, m.height) == (640, 360)
+                ));
+
+                // (b) Non-refusal error -> reaches today's Size and DeviceDefault
+                // tries inside the single start time limit.
+                let clock = std::cell::Cell::new(start);
+                let mut other_seen = Vec::new();
+                let _ = linux::run_linux_camera_ladder_adaptive(
+                    "/dev/video0",
+                    &linux_normal,
+                    &step_downs,
+                    (1920, 1080),
+                    Some(&v4l2_modes),
+                    deadline,
+                    || clock.get(),
+                    || false,
+                    |req, _, _, _| {
+                        other_seen.push(*req);
+                        clock.set(clock.get() + Duration::from_secs(1));
+                        linux::Attempt::FailedBeforeFirstFrame("Invalid argument".into())
+                    },
+                    || false,
+                );
+                assert_eq!(other_seen[0], linux_normal[0]);
+                assert!(
+                    other_seen
+                        .iter()
+                        .any(|r| matches!(r, V4l2CaptureRequest::Size { .. })),
+                    "non-refusal failure must reach Size: {other_seen:?}"
+                );
+                assert!(
+                    other_seen
+                        .iter()
+                        .any(|r| matches!(r, V4l2CaptureRequest::DeviceDefault)),
+                    "non-refusal failure must reach DeviceDefault: {other_seen:?}"
+                );
+            }
         }
     }
 }

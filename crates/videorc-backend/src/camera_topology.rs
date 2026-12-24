@@ -382,25 +382,60 @@ pub fn estimate_mode_bandwidth_mbps(mode: CameraModeSpec, side: UsbSide) -> f64 
     estimate_mjpeg_bandwidth_mbps(pixel_rate)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_MJPEG_RATE_SCALES: std::cell::RefCell<Vec<(u64, f64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_mjpeg_rate_scales(scales: Vec<(u64, f64)>) {
+    TEST_MJPEG_RATE_SCALES.with(|cell| *cell.borrow_mut() = scales);
+}
+
+#[cfg(test)]
+fn test_mjpeg_rate_scale(pixel_rate: u64) -> f64 {
+    TEST_MJPEG_RATE_SCALES.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(limit, _)| pixel_rate <= *limit)
+            .map_or(1.0, |(_, factor)| *factor)
+    })
+}
+
 fn estimate_mjpeg_bandwidth_mbps(pixel_rate: u64) -> f64 {
-    if pixel_rate == 0 {
-        return MJPEG_MIN_ESTIMATE_MBPS;
-    }
-    let first = PROVISIONAL_MJPEG_RATE_TABLE[0];
-    if pixel_rate <= first.0 {
-        let scaled = first.1 * (pixel_rate as f64 / first.0 as f64);
-        return scaled.max(MJPEG_MIN_ESTIMATE_MBPS);
-    }
-    for window in PROVISIONAL_MJPEG_RATE_TABLE.windows(2) {
-        let (lo_rate, lo_mbps) = window[0];
-        let (hi_rate, hi_mbps) = window[1];
-        if pixel_rate <= hi_rate {
-            let t = (pixel_rate - lo_rate) as f64 / (hi_rate - lo_rate).max(1) as f64;
-            return lo_mbps + t * (hi_mbps - lo_mbps);
+    let base = if pixel_rate == 0 {
+        MJPEG_MIN_ESTIMATE_MBPS
+    } else {
+        let first = PROVISIONAL_MJPEG_RATE_TABLE[0];
+        if pixel_rate <= first.0 {
+            let scaled = first.1 * (pixel_rate as f64 / first.0 as f64);
+            scaled.max(MJPEG_MIN_ESTIMATE_MBPS)
+        } else {
+            let mut interpolated = None;
+            for window in PROVISIONAL_MJPEG_RATE_TABLE.windows(2) {
+                let (lo_rate, lo_mbps) = window[0];
+                let (hi_rate, hi_mbps) = window[1];
+                if pixel_rate <= hi_rate {
+                    let t = (pixel_rate - lo_rate) as f64 / (hi_rate - lo_rate).max(1) as f64;
+                    interpolated = Some(lo_mbps + t * (hi_mbps - lo_mbps));
+                    break;
+                }
+            }
+            interpolated.unwrap_or_else(|| {
+                let last = *PROVISIONAL_MJPEG_RATE_TABLE.last().unwrap();
+                last.1 * (pixel_rate as f64 / last.0 as f64)
+            })
         }
+    };
+    #[cfg(test)]
+    {
+        base * test_mjpeg_rate_scale(pixel_rate)
     }
-    let last = *PROVISIONAL_MJPEG_RATE_TABLE.last().unwrap();
-    last.1 * (pixel_rate as f64 / last.0 as f64)
+    #[cfg(not(test))]
+    {
+        base
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +495,13 @@ pub enum PlannedCameraMode {
 }
 
 /// Pure bandwidth planner for one camera open (Plan 279 M4).
+///
+/// Per G16il / G13dw / G2a7l (#3437 5-point rule, until W148 real-camera
+/// calibration): calculated numbers alone never lower or close any camera (on
+/// air or ready). Every camera opens with its normal full-canvas first try
+/// (`rungs[0] == full_mode`, `reason == None`), and `rungs[1..]` holds the
+/// bounded step-down ladder used ONLY after a real bus refusal, with the
+/// smallest useful compressed mode guaranteed as the last try.
 pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     let supported_modes: Vec<CameraModeSpec> = request
         .available_modes
@@ -468,7 +510,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
         .filter(|mode| mode.format.is_supported_for_planning())
         .collect();
 
-    let Some(budget_mbps) = request.topology.bucket_budget_mbps() else {
+    let Some(_budget_mbps) = request.topology.bucket_budget_mbps() else {
         let preferred = pick_best_mode(
             &supported_modes,
             request.canvas,
@@ -517,78 +559,21 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
         side,
         false,
     );
-    let full_mbps = full_mode
-        .map(|mode| estimate_mode_bandwidth_mbps(mode, side))
-        .unwrap_or(0.0);
-
-    // Total committed + configured-peer reservation in this bucket.
-    let peers_reserved: f64 = request
-        .bucket_peers
-        .iter()
-        .map(|peer| peer.reserved_mbps.unwrap_or(CONFIGURED_PEER_RESERVE_MBPS))
-        .sum();
-    let remaining_mbps = (budget_mbps - peers_reserved).max(0.0);
-
-    // "Short" means the bucket's cameras' full-canvas picks exceed the budget
-    // together (G13dw v2 smaller fix #3).
-    let peers_full: f64 = request
-        .bucket_peers
-        .iter()
-        .map(|peer| peer.full_mode_mbps)
-        .sum();
-    let bucket_is_short = full_mbps + peers_full > budget_mbps;
-
-    let target_box = if bucket_is_short {
-        effective_short_bucket_box(request.canvas, request.scene_box, request.crop_fraction)
-    } else {
-        request.canvas
-    };
-
-    let shared_usb2_or_unknown = matches!(side, UsbSide::Usb1 | UsbSide::Usb2 | UsbSide::Unknown);
-    let planning_modes = filter_useful_modes(&supported_modes, side);
-
-    // Filter eligible modes within remaining budget; raw YUYV above 480p is
-    // never planned on a shared USB 2 / Unknown bucket.
-    let eligible: Vec<CameraModeSpec> = planning_modes
-        .iter()
-        .copied()
-        .filter(|&mode| {
-            if shared_usb2_or_unknown
-                && mode.format.is_raw_for_side(side)
-                && mode.short_side() > 480
-            {
-                return false;
-            }
-            estimate_mode_bandwidth_mbps(mode, side) <= remaining_mbps + 0.01
-        })
-        .collect();
-
-    let primary = pick_best_mode(
-        &eligible,
-        target_box,
-        request.target_fps,
-        side,
-        shared_usb2_or_unknown,
-    )
-    .or_else(|| {
-        // Zero-fit rule (G13dw #3 & v2): never refuse blindly before trying;
-        // make one attempt at the smallest useful MJPEG mode (at least 640x360
-        // when available, G13dw M4b blocker C) and let the host controller decide.
-        smallest_mjpeg_or_any(&planning_modes, side)
-    });
-
-    let Some(primary) = primary else {
+    let Some(primary) = full_mode else {
         return PlannedCameraMode::Planned {
             rungs: Vec::new(),
             estimated_mbps: 0.0,
-            full_mode,
+            full_mode: None,
             reason: None,
         };
     };
 
+    let planning_modes = filter_useful_modes(&supported_modes, side);
     let rungs = build_step_down_rungs(primary, &planning_modes, side);
     let estimated_mbps = estimate_mode_bandwidth_mbps(primary, side);
 
+    // First try is always full_mode (`reason == None`); `usb_shared_reason_for_mode`
+    // emits `UsbShared` only if a real bus refusal forces a stepped-down rung.
     let reason =
         usb_shared_reason_for_mode(&request.topology, full_mode, primary, &request.bucket_peers);
 
@@ -733,24 +718,27 @@ fn filter_useful_modes(modes: &[CameraModeSpec], side: UsbSide) -> Vec<CameraMod
 
 fn smallest_mjpeg_or_any(modes: &[CameraModeSpec], side: UsbSide) -> Option<CameraModeSpec> {
     let pool = filter_useful_modes(modes, side);
+    // At the smallest size, prefer the highest frame rate (e.g. 640x360@30
+    // over 640x360@5 on Windows DirectShow, G13dw #3437 early read).
     let mjpeg = pool
         .iter()
         .copied()
         .filter(|mode| mode.width > 0 && mode.height > 0 && !mode.format.is_raw_for_side(side))
-        .min_by_key(|mode| (mode.pixels(), mode.fps));
+        .min_by_key(|mode| (mode.pixels(), std::cmp::Reverse(mode.fps)));
     mjpeg.or_else(|| {
         pool.iter()
             .copied()
             .filter(|mode| mode.width > 0 && mode.height > 0)
-            .min_by_key(|mode| (mode.pixels(), mode.fps))
+            .min_by_key(|mode| (mode.pixels(), std::cmp::Reverse(mode.fps)))
     })
 }
 
 /// Builds `[primary, step1, step2]` (at most `1 + MAX_BUS_FULL_STEP_DOWNS`
 /// rungs). If `primary` is raw, step 1 switches to MJPEG at the same or next
-/// smaller size; subsequent steps drop resolution/fps. When fewer than two
-/// lower MJPEG sizes exist, a small raw mode (`<= 640x480`) may take the final
-/// slot as a firmware over-reservation escape hatch (G13dw v2).
+/// smaller size; subsequent steps drop resolution/fps. Guarantees that when a
+/// compressed mode exists in `available`, the smallest useful compressed mode
+/// is always among the rungs (replacing the final step if needed, G13dw #3437
+/// point 1) so provisional rates can never skip a working 640x360 mode.
 fn build_step_down_rungs(
     primary: CameraModeSpec,
     available: &[CameraModeSpec],
@@ -769,6 +757,20 @@ fn build_step_down_rungs(
             None => break,
         }
     }
+
+    if let Some(floor_mode) = smallest_mjpeg_or_any(available, side)
+        && !floor_mode.format.is_raw_for_side(side)
+        && floor_mode.pixels() <= primary.pixels()
+        && !rungs
+            .iter()
+            .any(|m| !m.format.is_raw_for_side(side) && m.pixels() == floor_mode.pixels())
+    {
+        if rungs.len() > MAX_BUS_FULL_STEP_DOWNS {
+            rungs.pop();
+        }
+        rungs.push(floor_mode);
+    }
+
     rungs
 }
 
@@ -828,10 +830,12 @@ fn next_step_down_mode(
         return smallest_lower_mjpeg;
     }
 
-    // When no lower compressed mode exists, allow a small raw escape rung
-    // (`<= 640x480`, e.g. `640x360@30` YUYV) in case firmware over-reserves
+    // When no lower compressed mode exists, allow a raw step-down: on USB 3
+    // any strictly smaller/slower raw mode (e.g. 4K60 -> 1080p30 capture
+    // card), and on USB 2/Unknown a small raw escape rung (`<= 640x480`, e.g.
+    // `640x360@30` YUYV) in case firmware over-reserves
     // `dwMaxPayloadTransferSize` for every MJPEG size (G13dw v2). Never step up
-    // in size from an already-raw mode.
+    // in pixels after either a compressed or raw mode (G13dw #3437 early read).
     available
         .iter()
         .copied()
@@ -839,13 +843,15 @@ fn next_step_down_mode(
             !already_chosen.contains(mode)
                 && mode.format.is_supported_for_planning()
                 && mode.format.is_raw_for_side(side)
-                && mode.long_side() <= RAW_FALLBACK_MAX_LONG_SIDE
-                && mode.short_side() <= RAW_FALLBACK_MAX_SHORT_SIDE
-                && (!current.format.is_raw_for_side(side)
-                    || mode.pixels() < current.pixels()
-                    || (mode.pixels() == current.pixels() && mode.fps < current.fps))
+                && (side == UsbSide::Usb3
+                    || (mode.long_side() <= RAW_FALLBACK_MAX_LONG_SIDE
+                        && mode.short_side() <= RAW_FALLBACK_MAX_SHORT_SIDE))
+                && (mode.pixels() < current.pixels()
+                    || (current.format.is_raw_for_side(side)
+                        && mode.pixels() == current.pixels()
+                        && mode.fps < current.fps))
         })
-        .min_by_key(|mode| (mode.pixels(), mode.fps))
+        .min_by_key(|mode| (mode.pixels(), std::cmp::Reverse(mode.fps)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2481,12 +2487,35 @@ mod tests {
         else {
             panic!("expected Planned");
         };
-        assert_eq!((rungs_3[0].width, rungs_3[0].height), (1280, 720));
+        // Per #3437 5-point rule: numbers alone never pre-lower the first try.
+        // Rung 0 is full 1080p30 (reason None); real refusal steps down through
+        // 720p30 and ends at the smallest useful compressed mode (640x480 here),
+        // and running on a stepped-down rung reports UsbShared with full_mode.
+        assert_eq!((rungs_3[0].width, rungs_3[0].height), (1920, 1080));
         assert_eq!(rungs_3[0].format, CameraPixelFormat::Mjpeg);
+        assert_eq!((rungs_3[1].width, rungs_3[1].height), (1280, 720));
+        assert_eq!((rungs_3[2].width, rungs_3[2].height), (640, 480));
         assert!(rungs_3.len() <= 1 + MAX_BUS_FULL_STEP_DOWNS);
         assert_eq!(full_mode.map(|m| (m.width, m.height)), Some((1920, 1080)));
+        assert_eq!(reason_3, None);
         assert_eq!(
-            reason_3,
+            usb_shared_reason_for_mode(
+                &usb2_topology("xhci-14"),
+                full_mode,
+                rungs_3[1],
+                &[
+                    BucketPeer {
+                        camera_id: "cam-1".into(),
+                        reserved_mbps: Some(110.0),
+                        full_mode_mbps: 110.0,
+                    },
+                    BucketPeer {
+                        camera_id: "cam-2".into(),
+                        reserved_mbps: Some(110.0),
+                        full_mode_mbps: 110.0,
+                    },
+                ],
+            ),
             Some(PoolCameraReason::UsbShared {
                 other_camera_id: Some("cam-1".into()),
                 suspected: false,
@@ -2495,7 +2524,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_yuyv_is_never_planned_above_480p_on_shared_usb2() {
+    fn raw_yuyv_steps_down_below_480p_on_shared_usb2_refusal() {
         let raw_only = vec![
             CameraModeSpec {
                 width: 1920,
@@ -2539,7 +2568,9 @@ mod tests {
         let PlannedCameraMode::Planned { rungs, .. } = plan else {
             panic!("expected Planned");
         };
-        assert!(rungs[0].short_side() <= 480, "got {:?}", rungs[0]);
+        // First try stays at today's normal pick; real refusal steps straight to <=480p raw.
+        assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
+        assert!(rungs[1].short_side() <= 480, "got {:?}", rungs);
     }
 
     #[test]
@@ -2688,9 +2719,15 @@ mod tests {
     }
 
     #[test]
-    fn shared_unknown_bucket_lowers_with_no_peer_name_and_known_full_bucket_tries_smallest() {
+    fn shared_unknown_bucket_marks_suspected_on_step_down_and_full_bucket_never_refuses() {
         let modes = webcam_modes();
-        // Shared Unknown bucket: lowers mode, names no peer, marks suspected.
+        let peer = vec![BucketPeer {
+            camera_id: "cam-1".into(),
+            reserved_mbps: Some(220.0),
+            full_mode_mbps: 220.0,
+        }];
+        // Shared Unknown bucket: starts at full mode; once stepped down, names
+        // no peer and marks suspected.
         let unknown = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-2".into(),
             topology: CameraBusTopology::Unknown,
@@ -2699,26 +2736,31 @@ mod tests {
             crop_fraction: 1.0,
             target_fps: 30,
             available_modes: modes.clone(),
-            bucket_peers: vec![BucketPeer {
-                camera_id: "cam-1".into(),
-                reserved_mbps: Some(220.0),
-                full_mode_mbps: 220.0,
-            }],
+            bucket_peers: peer.clone(),
         });
-        let PlannedCameraMode::Planned { rungs, reason, .. } = unknown else {
+        let PlannedCameraMode::Planned {
+            rungs,
+            full_mode,
+            reason,
+            ..
+        } = unknown
+        else {
             panic!("expected Planned");
         };
-        assert_eq!((rungs[0].width, rungs[0].height), (1280, 720));
+        assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
+        assert_eq!((rungs[1].width, rungs[1].height), (1280, 720));
+        assert_eq!(reason, None);
         assert_eq!(
-            reason,
+            usb_shared_reason_for_mode(&CameraBusTopology::Unknown, full_mode, rungs[1], &peer),
             Some(PoolCameraReason::UsbShared {
                 other_camera_id: None,
                 suspected: true,
             })
         );
 
-        // Known shared USB 2 bucket completely overcommitted (275 Mbit/s used):
-        // still attempts smallest MJPEG mode rather than refusing blindly.
+        // Known shared USB 2 bucket completely overcommitted on paper (275 Mbit/s):
+        // numbers alone never refuse or lower the first try, and step-downs still
+        // end at the smallest useful MJPEG mode (640x480).
         let full = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-4".into(),
             topology: usb2_topology("xhci-14"),
@@ -2736,15 +2778,27 @@ mod tests {
         let PlannedCameraMode::Planned { rungs, .. } = full else {
             panic!("expected Planned");
         };
-        assert_eq!((rungs[0].width, rungs[0].height), (640, 480));
-        assert_eq!(rungs[0].format, CameraPixelFormat::Mjpeg);
+        assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
+        assert_eq!(
+            (rungs.last().unwrap().width, rungs.last().unwrap().height),
+            (640, 480)
+        );
+        assert_eq!(rungs.last().unwrap().format, CameraPixelFormat::Mjpeg);
     }
 
     #[test]
-    fn pip_inset_caps_box_only_when_short_and_crop_angle_keeps_headroom() {
+    fn effective_short_bucket_box_caps_pip_and_keeps_crop_headroom() {
+        assert_eq!(
+            effective_short_bucket_box((1920, 1080), Some((480, 270)), 1.0),
+            (480, 270)
+        );
+        // Same inset with a 0.25 crop angle (4x close-up): keeps full 1080p headroom.
+        assert_eq!(
+            effective_short_bucket_box((1920, 1080), Some((480, 270)), 0.25),
+            (1920, 1080)
+        );
+        // Numbers alone never pre-lower a PiP camera's first try before W148 calibration.
         let modes = webcam_modes();
-        // Short USB 2 bucket with a small PiP inset (480x270) and no crop:
-        // picks 640x480 instead of consuming 1080p.
         let pip = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-pip".into(),
             topology: usb2_topology("xhci-14"),
@@ -2765,7 +2819,7 @@ mod tests {
         else {
             panic!("expected Planned");
         };
-        assert_eq!((pip_rungs[0].width, pip_rungs[0].height), (640, 480));
+        assert_eq!((pip_rungs[0].width, pip_rungs[0].height), (1920, 1080));
 
         // Same inset with a 0.25 crop angle (4x close-up): needs full 1080p headroom!
         let cropped = plan_camera_modes(&CameraPlanRequest {
@@ -3003,8 +3057,69 @@ mod tests {
     }
 
     #[test]
-    fn zero_fit_smallest_mjpeg_still_includes_small_raw_escape_rung_and_wire_json_matches_protocol()
-    {
+    fn step_down_wire_json_matches_protocol_and_smallest_mjpeg_keeps_small_raw_escape() {
+        let peers = vec![
+            BucketPeer {
+                camera_id: "cam-configured".into(),
+                reserved_mbps: None,
+                full_mode_mbps: 110.0,
+            },
+            BucketPeer {
+                camera_id: "cam-open".into(),
+                reserved_mbps: Some(275.0),
+                full_mode_mbps: 275.0,
+            },
+        ];
+        // A camera whose normal pick is 640x480 MJPEG (4:3 canvas) still gets
+        // the strictly smaller 640x360 YUYV escape rung as step 1.
+        let small_mjpeg_only = vec![
+            CameraModeSpec {
+                width: 640,
+                height: 480,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 640,
+                height: 360,
+                fps: 30,
+                format: CameraPixelFormat::Yuyv,
+            },
+        ];
+        let small_plan = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-4".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (640, 480),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: small_mjpeg_only,
+            bucket_peers: peers.clone(),
+        });
+        let PlannedCameraMode::Planned {
+            rungs: small_rungs, ..
+        } = small_plan
+        else {
+            panic!("expected Planned");
+        };
+        assert_eq!(small_rungs.len(), 2);
+        assert_eq!(
+            (
+                small_rungs[0].width,
+                small_rungs[0].height,
+                small_rungs[0].format
+            ),
+            (640, 480, CameraPixelFormat::Mjpeg)
+        );
+        assert_eq!(
+            (
+                small_rungs[1].width,
+                small_rungs[1].height,
+                small_rungs[1].format
+            ),
+            (640, 360, CameraPixelFormat::Yuyv)
+        );
+
         let plan = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-4".into(),
             topology: usb2_topology("xhci-14"),
@@ -3013,48 +3128,26 @@ mod tests {
             crop_fraction: 1.0,
             target_fps: 30,
             available_modes: webcam_modes(),
-            bucket_peers: vec![
-                BucketPeer {
-                    camera_id: "cam-configured".into(),
-                    reserved_mbps: None,
-                    full_mode_mbps: 110.0,
-                },
-                BucketPeer {
-                    camera_id: "cam-open".into(),
-                    reserved_mbps: Some(275.0),
-                    full_mode_mbps: 275.0,
-                },
-            ],
+            bucket_peers: peers.clone(),
         });
         let PlannedCameraMode::Planned {
-            rungs,
-            full_mode,
-            reason,
-            ..
+            rungs, full_mode, ..
         } = plan
         else {
             panic!("expected Planned");
         };
-        // Primary is smallest MJPEG (640x480@30), step 1 is small raw escape (640x360@30 YUYV).
-        assert_eq!(rungs.len(), 2);
+        // Step-down reason prefers the open peer over the unopened configured peer.
+        let step_reason =
+            usb_shared_reason_for_mode(&usb2_topology("xhci-14"), full_mode, rungs[1], &peers);
         assert_eq!(
-            (rungs[0].width, rungs[0].height, rungs[0].format),
-            (640, 480, CameraPixelFormat::Mjpeg)
-        );
-        assert_eq!(
-            (rungs[1].width, rungs[1].height, rungs[1].format),
-            (640, 360, CameraPixelFormat::Yuyv)
-        );
-        // Prefers the open peer over the unopened configured peer.
-        assert_eq!(
-            reason,
+            step_reason,
             Some(PoolCameraReason::UsbShared {
                 other_camera_id: Some("cam-open".into()),
                 suspected: false,
             })
         );
         // Wire shape matches crates/videorc-protocol/src/cameras.rs and probe schema.
-        let reason_json = serde_json::to_value(reason.unwrap()).unwrap();
+        let reason_json = serde_json::to_value(step_reason.unwrap()).unwrap();
         assert_eq!(reason_json["code"], "usb-shared");
         assert_eq!(reason_json["otherCameraId"], "cam-open");
         assert!(reason_json.get("suspected").is_none());
@@ -3145,6 +3238,11 @@ mod tests {
         );
         assert!(!known_ctrl_unknown_speed.is_known_usb());
 
+        let peer = vec![BucketPeer {
+            camera_id: "cam-1".into(),
+            reserved_mbps: Some(220.0),
+            full_mode_mbps: 220.0,
+        }];
         let plan = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-2".into(),
             topology: known_ctrl_unknown_speed.clone(),
@@ -3153,18 +3251,22 @@ mod tests {
             crop_fraction: 1.0,
             target_fps: 30,
             available_modes: webcam_modes(),
-            bucket_peers: vec![BucketPeer {
-                camera_id: "cam-1".into(),
-                reserved_mbps: Some(220.0),
-                full_mode_mbps: 220.0,
-            }],
+            bucket_peers: peer.clone(),
         });
-        let PlannedCameraMode::Planned { rungs, reason, .. } = plan else {
+        let PlannedCameraMode::Planned {
+            rungs,
+            full_mode,
+            reason,
+            ..
+        } = plan
+        else {
             panic!("expected Planned");
         };
-        assert_eq!((rungs[0].width, rungs[0].height), (1280, 720));
+        assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
+        assert_eq!((rungs[1].width, rungs[1].height), (1280, 720));
+        assert_eq!(reason, None);
         assert_eq!(
-            reason,
+            usb_shared_reason_for_mode(&known_ctrl_unknown_speed, full_mode, rungs[1], &peer),
             Some(PoolCameraReason::UsbShared {
                 other_camera_id: Some("cam-1".into()),
                 suspected: true,
@@ -3182,7 +3284,7 @@ mod tests {
             BusFailureAction::TryNextRungOnly
         );
 
-        // Shared USB 3 bucket overcommitted: still attempts smallest mode.
+        // Shared USB 3 raw capture card: starts at 4K60, steps down to 1080p30 on refusal.
         let raw_4k = vec![
             CameraModeSpec {
                 width: 3840,
@@ -3214,7 +3316,8 @@ mod tests {
         let PlannedCameraMode::Planned { rungs, .. } = usb3_over else {
             panic!("expected Planned");
         };
-        assert_eq!(rungs[0], raw_4k[1]);
+        assert_eq!(rungs[0], raw_4k[0]);
+        assert_eq!(rungs[1], raw_4k[1]);
 
         // Unfilled TopologyCache returns Unknown immediately without blocking.
         let cache = TopologyCache::new();
@@ -3299,6 +3402,12 @@ mod tests {
             CameraModeSpec {
                 width: 640,
                 height: 360,
+                fps: 5,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 640,
+                height: 360,
                 fps: 30,
                 format: CameraPixelFormat::Mjpeg,
             },
@@ -3337,81 +3446,22 @@ mod tests {
             rungs.iter().all(|m| m.format != CameraPixelFormat::Other),
             "H.264 / Other formats must never be planned: {rungs:?}"
         );
-        // 1920x1080 (110) -> 1280x720 (55) -> 800x448 (27.4 <= 27.5): each step
-        // at least halves estimated bitrate, skipping 1600x896, 960x540, 864x480.
+        // 1920x1080 (110) -> 1280x720 (55) -> 640x360 (smallest useful MJPEG):
+        // skips 1600x896, 960x540, 864x480, 800x448 and always ends at 640x360
+        // (G13dw #3437 point 1), never stepping down to 432x240 or 160x90.
         assert_eq!(rungs.len(), 3, "{rungs:?}");
         assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
         assert_eq!((rungs[1].width, rungs[1].height), (1280, 720));
-        assert_eq!((rungs[2].width, rungs[2].height), (800, 448));
-
-        // When starting near the bottom (864x480 ~= 30.09 Mbit/s with 31 Mbit/s
-        // left), no compressed mode halves it, so it jumps straight to the
-        // smallest MJPEG (640x360) instead of inching to 800x448 or 640x480.
-        let low_plan = plan_camera_modes(&CameraPlanRequest {
-            camera_id: "cam-3".into(),
-            topology: usb2_topology("xhci-14"),
-            canvas: (1920, 1080),
-            scene_box: None,
-            crop_fraction: 1.0,
-            target_fps: 30,
-            available_modes: c920_modes.clone(),
-            bucket_peers: vec![
-                BucketPeer {
-                    camera_id: "cam-1".into(),
-                    reserved_mbps: Some(110.0),
-                    full_mode_mbps: 110.0,
-                },
-                BucketPeer {
-                    camera_id: "cam-2".into(),
-                    reserved_mbps: Some(139.0),
-                    full_mode_mbps: 110.0,
-                },
-            ],
-        });
-        let PlannedCameraMode::Planned { rungs, .. } = low_plan else {
-            panic!("expected Planned");
-        };
-        assert_eq!((rungs[0].width, rungs[0].height), (864, 480));
-        assert_eq!((rungs[1].width, rungs[1].height), (640, 360));
         assert_eq!(
-            rungs.len(),
-            2,
-            "must never step down below 640x360 to 432x240 or 160x90: {rungs:?}"
+            (rungs[2].width, rungs[2].height, rungs[2].fps),
+            (640, 360, 30)
         );
 
-        // Zero-fit (two 1080p60 cameras open = 360 Mbit/s > 280 budget):
-        // first try is 640x360, never 160x90 (G13dw M4b blocker C).
-        let zero_fit = plan_camera_modes(&CameraPlanRequest {
+        // Even when peers exhaust the nominal 280 Mbit/s budget on paper,
+        // numbers alone never lower rung 0 or close the camera; step-downs
+        // always end at 640x360 and never 432x240 or 160x90.
+        let over_budget = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-4".into(),
-            topology: usb2_topology("xhci-14"),
-            canvas: (1920, 1080),
-            scene_box: None,
-            crop_fraction: 1.0,
-            target_fps: 30,
-            available_modes: c920_modes.clone(),
-            bucket_peers: vec![
-                BucketPeer {
-                    camera_id: "cam-1".into(),
-                    reserved_mbps: Some(180.0),
-                    full_mode_mbps: 180.0,
-                },
-                BucketPeer {
-                    camera_id: "cam-2".into(),
-                    reserved_mbps: Some(180.0),
-                    full_mode_mbps: 180.0,
-                },
-            ],
-        });
-        let PlannedCameraMode::Planned { rungs, .. } = zero_fit else {
-            panic!("expected Planned");
-        };
-        assert_eq!((rungs[0].width, rungs[0].height), (640, 360));
-        assert_eq!(rungs.len(), 1);
-
-        // Remaining budget between 15 Mbit/s floor and 640x360's 18.75 Mbit/s
-        // still picks 640x360, never 432x240 or 160x90.
-        let tight_fit = plan_camera_modes(&CameraPlanRequest {
-            camera_id: "cam-5".into(),
             topology: usb2_topology("xhci-14"),
             canvas: (1920, 1080),
             scene_box: None,
@@ -3421,20 +3471,23 @@ mod tests {
             bucket_peers: vec![
                 BucketPeer {
                     camera_id: "cam-1".into(),
-                    reserved_mbps: Some(110.0),
-                    full_mode_mbps: 110.0,
+                    reserved_mbps: Some(180.0),
+                    full_mode_mbps: 180.0,
                 },
                 BucketPeer {
                     camera_id: "cam-2".into(),
-                    reserved_mbps: Some(154.0),
-                    full_mode_mbps: 110.0,
+                    reserved_mbps: Some(180.0),
+                    full_mode_mbps: 180.0,
                 },
             ],
         });
-        let PlannedCameraMode::Planned { rungs, .. } = tight_fit else {
+        let PlannedCameraMode::Planned { rungs, .. } = over_budget else {
             panic!("expected Planned");
         };
-        assert_eq!((rungs[0].width, rungs[0].height), (640, 360));
+        assert_eq!((rungs[0].width, rungs[0].height), (1920, 1080));
+        assert_eq!((rungs[1].width, rungs[1].height), (1280, 720));
+        assert_eq!((rungs[2].width, rungs[2].height), (640, 360));
+        assert_eq!(rungs.len(), 3);
 
         // Only if a camera advertises nothing >= 640x360 does it use a smaller mode.
         let tiny_only = plan_camera_modes(&CameraPlanRequest {
@@ -3461,9 +3514,9 @@ mod tests {
         };
         assert_eq!((rungs[0].width, rungs[0].height), (320, 240));
 
-        // Raw-only (YUYV) camera keeps small raw modes that genuinely save
-        // USB 2 bandwidth (60 Mbit/s left -> 320x180 YUYV at 29 Mbit/s, not
-        // 640x360 YUYV at 116 Mbit/s; G13dw M4b recheck #2).
+        // Raw-only (YUYV) camera starts at normal first try and steps down to
+        // small raw (320x180) on bus refusal without the 640x360 compressed floor
+        // filtering it out (G13dw M4b recheck #2).
         let yuyv_only = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-yuyv".into(),
             topology: usb2_topology("xhci-14"),
@@ -3503,11 +3556,15 @@ mod tests {
         };
         assert_eq!(
             (rungs[0].width, rungs[0].height, rungs[0].format),
+            (640, 360, CameraPixelFormat::Yuyv)
+        );
+        assert_eq!(
+            (rungs[1].width, rungs[1].height, rungs[1].format),
             (320, 180, CameraPixelFormat::Yuyv)
         );
 
-        // Camera with YUYV 720p and MJPEG 320x240 picks MJPEG 320x240 on a
-        // shared USB 2 port instead of falling back to 464 Mbit/s raw 720p.
+        // Camera with YUYV 720p and MJPEG 320x240 starts at normal first try
+        // and steps straight to MJPEG 320x240 on bus refusal.
         let raw_hd_small_mjpeg = plan_camera_modes(&CameraPlanRequest {
             camera_id: "cam-mixed".into(),
             topology: usb2_topology("xhci-14"),
@@ -3540,8 +3597,220 @@ mod tests {
         };
         assert_eq!(
             (rungs[0].width, rungs[0].height, rungs[0].format),
+            (1280, 720, CameraPixelFormat::Yuyv)
+        );
+        assert_eq!(
+            (rungs[1].width, rungs[1].height, rungs[1].format),
             (320, 240, CameraPixelFormat::Mjpeg)
         );
+    }
+
+    #[test]
+    fn provisional_rates_scaled_025x_to_4x_never_change_first_try_and_always_reach_smallest_useful_size()
+     {
+        // G13dw #3437 probe (adapted from ~/projects/w55/reviews/3437-probe.rs):
+        // across 0.25x..4x uniform scales AND 2,000 randomized per-bracket wrong
+        // MJPEG tables, rung 0 is always identical to the lone-camera pick,
+        // the smallest useful compressed size (640x360) is always in the ladder,
+        // and rungs never step up in pixels.
+        struct ResetScales;
+        impl Drop for ResetScales {
+            fn drop(&mut self) {
+                set_test_mjpeg_rate_scales(Vec::new());
+            }
+        }
+        let _reset = ResetScales;
+
+        let mode = |width, height, fps, format| CameraModeSpec {
+            width,
+            height,
+            fps,
+            format,
+        };
+        let c920 = vec![
+            mode(1920, 1080, 30, CameraPixelFormat::Mjpeg),
+            mode(1600, 896, 30, CameraPixelFormat::Mjpeg),
+            mode(1280, 720, 30, CameraPixelFormat::Mjpeg),
+            mode(1024, 576, 30, CameraPixelFormat::Mjpeg),
+            mode(960, 720, 30, CameraPixelFormat::Mjpeg),
+            mode(864, 480, 30, CameraPixelFormat::Mjpeg),
+            mode(800, 600, 30, CameraPixelFormat::Mjpeg),
+            mode(800, 448, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 480, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 360, 30, CameraPixelFormat::Mjpeg),
+            mode(320, 240, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 480, 30, CameraPixelFormat::Yuyv),
+            mode(640, 360, 30, CameraPixelFormat::Yuyv),
+            mode(320, 240, 30, CameraPixelFormat::Yuyv),
+        ];
+        let c60 = vec![
+            mode(1920, 1080, 60, CameraPixelFormat::Mjpeg),
+            mode(1920, 1080, 30, CameraPixelFormat::Mjpeg),
+            mode(1280, 720, 60, CameraPixelFormat::Mjpeg),
+            mode(1280, 720, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 480, 60, CameraPixelFormat::Mjpeg),
+            mode(640, 480, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 360, 30, CameraPixelFormat::Mjpeg),
+        ];
+        let brio = vec![
+            mode(3840, 2160, 30, CameraPixelFormat::Mjpeg),
+            mode(2560, 1440, 30, CameraPixelFormat::Mjpeg),
+            mode(1920, 1080, 60, CameraPixelFormat::Mjpeg),
+            mode(1920, 1080, 30, CameraPixelFormat::Mjpeg),
+            mode(1600, 896, 30, CameraPixelFormat::Mjpeg),
+            mode(1280, 720, 60, CameraPixelFormat::Mjpeg),
+            mode(1280, 720, 30, CameraPixelFormat::Mjpeg),
+            mode(960, 540, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 480, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 360, 30, CameraPixelFormat::Mjpeg),
+            mode(640, 480, 30, CameraPixelFormat::Yuyv),
+        ];
+        let cameras = [
+            ("c920", (1920, 1080), 30u32, c920),
+            ("1080p60", (1920, 1080), 60u32, c60),
+            ("4K/4K", (3840, 2160), 30u32, brio.clone()),
+            ("4K/1080p", (1920, 1080), 30u32, brio),
+        ];
+
+        // Baseline unconstrained first try for each camera at 1.0x.
+        let baselines: Vec<(CameraModeSpec, u64)> = cameras
+            .iter()
+            .map(|(_, canvas, fps, modes)| {
+                let PlannedCameraMode::Unconstrained {
+                    preferred: Some(first),
+                    ..
+                } = plan_camera_modes(&CameraPlanRequest {
+                    camera_id: "baseline".into(),
+                    topology: usb2_topology("xhci-14"),
+                    canvas: *canvas,
+                    scene_box: None,
+                    crop_fraction: 1.0,
+                    target_fps: *fps,
+                    available_modes: modes.clone(),
+                    bucket_peers: Vec::new(),
+                })
+                else {
+                    panic!("expected Unconstrained baseline");
+                };
+                let smallest_useful = modes
+                    .iter()
+                    .filter(|m| {
+                        m.format == CameraPixelFormat::Mjpeg
+                            && m.long_side() >= MIN_USEFUL_LONG_SIDE
+                            && m.short_side() >= MIN_USEFUL_SHORT_SIDE
+                    })
+                    .map(|m| m.pixels())
+                    .min()
+                    .unwrap();
+                (first, smallest_useful)
+            })
+            .collect();
+
+        // 1. Uniform scales 0.25x..4.0x across both ready-peer and open-peer setups.
+        for factor in [0.25, 0.5, 1.0, 2.0, 4.0] {
+            set_test_mjpeg_rate_scales(vec![(u64::MAX, factor)]);
+            for ((label, canvas, fps, modes), &(expected_first, smallest_useful)) in
+                cameras.iter().zip(&baselines)
+            {
+                for peer_reserved in [None, Some(110.0 * factor), Some(400.0)] {
+                    let PlannedCameraMode::Planned { rungs, reason, .. } =
+                        plan_camera_modes(&CameraPlanRequest {
+                            camera_id: "cam".into(),
+                            topology: usb2_topology("xhci-14"),
+                            canvas: *canvas,
+                            scene_box: None,
+                            crop_fraction: 1.0,
+                            target_fps: *fps,
+                            available_modes: modes.clone(),
+                            bucket_peers: vec![BucketPeer {
+                                camera_id: "peer".into(),
+                                reserved_mbps: peer_reserved,
+                                full_mode_mbps: 110.0,
+                            }],
+                        })
+                    else {
+                        panic!("expected Planned");
+                    };
+                    assert_eq!(
+                        rungs[0], expected_first,
+                        "{label} at x{factor} changed first try"
+                    );
+                    assert_eq!(reason, None, "{label} at x{factor} pre-lowered");
+                    assert!(
+                        rungs.iter().any(|m| m.format == CameraPixelFormat::Mjpeg
+                            && m.pixels() == smallest_useful),
+                        "{label} at x{factor} skipped smallest useful size: {rungs:?}"
+                    );
+                    assert!(
+                        !rungs.windows(2).any(|w| w[1].pixels() > w[0].pixels()),
+                        "{label} at x{factor} stepped up: {rungs:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Randomized per-bracket wrong tables (deterministic xorshift).
+        const BRACKETS: [u64; 9] = [
+            9_216_000,
+            15_552_000,
+            27_648_000,
+            55_296_000,
+            62_208_000,
+            110_592_000,
+            124_416_000,
+            248_832_000,
+            u64::MAX,
+        ];
+        let mut seed = 7u64;
+        let mut next_unit = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 10_000) as f64 / 10_000.0
+        };
+        for _ in 0..2_000 {
+            let scales: Vec<(u64, f64)> = BRACKETS
+                .iter()
+                .map(|&limit| (limit, 0.25 * 16f64.powf(next_unit())))
+                .collect();
+            set_test_mjpeg_rate_scales(scales);
+            let peer_mbps = next_unit() * 400.0;
+            for ((label, canvas, fps, modes), &(expected_first, smallest_useful)) in
+                cameras.iter().zip(&baselines)
+            {
+                let PlannedCameraMode::Planned { rungs, .. } =
+                    plan_camera_modes(&CameraPlanRequest {
+                        camera_id: "cam".into(),
+                        topology: usb2_topology("xhci-14"),
+                        canvas: *canvas,
+                        scene_box: None,
+                        crop_fraction: 1.0,
+                        target_fps: *fps,
+                        available_modes: modes.clone(),
+                        bucket_peers: vec![BucketPeer {
+                            camera_id: "peer".into(),
+                            reserved_mbps: Some(peer_mbps),
+                            full_mode_mbps: 110.0,
+                        }],
+                    })
+                else {
+                    panic!("expected Planned");
+                };
+                assert!(!rungs.is_empty());
+                assert_eq!(rungs[0], expected_first, "{label} changed first try");
+                assert!(
+                    rungs
+                        .iter()
+                        .any(|m| m.format == CameraPixelFormat::Mjpeg
+                            && m.pixels() == smallest_useful),
+                    "{label} skipped smallest useful size: {rungs:?}"
+                );
+                assert!(
+                    !rungs.windows(2).any(|w| w[1].pixels() > w[0].pixels()),
+                    "{label} stepped up: {rungs:?}"
+                );
+            }
+        }
     }
 
     #[test]
