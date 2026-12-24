@@ -239,6 +239,13 @@ pub const MAX_BUS_FULL_STEP_DOWNS: usize = 2;
 const RAW_FALLBACK_MAX_LONG_SIDE: u32 = 640;
 const RAW_FALLBACK_MAX_SHORT_SIDE: u32 = 480;
 
+/// Minimum useful camera mode size for bandwidth planning and step-downs
+/// (G13dw M4b blocker C): avoid opening or stepping down to tiny 160x90 /
+/// 432x240 modes (which sit at the same 15 Mbit/s floor anyway) unless the
+/// camera advertises no mode at or above this floor.
+const MIN_USEFUL_LONG_SIDE: u32 = 640;
+const MIN_USEFUL_SHORT_SIDE: u32 = 360;
+
 // ---------------------------------------------------------------------------
 // Mode rate model (PROVISIONAL until M2a real-camera probe calibration)
 // ---------------------------------------------------------------------------
@@ -538,10 +545,11 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     };
 
     let shared_usb2_or_unknown = matches!(side, UsbSide::Usb1 | UsbSide::Usb2 | UsbSide::Unknown);
+    let planning_modes = filter_useful_modes(&supported_modes);
 
     // Filter eligible modes within remaining budget; raw YUYV above 480p is
     // never planned on a shared USB 2 / Unknown bucket.
-    let eligible: Vec<CameraModeSpec> = supported_modes
+    let eligible: Vec<CameraModeSpec> = planning_modes
         .iter()
         .copied()
         .filter(|&mode| {
@@ -564,9 +572,9 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
     )
     .or_else(|| {
         // Zero-fit rule (G13dw #3 & v2): never refuse blindly before trying;
-        // make one attempt at the smallest MJPEG mode (or smallest mode at all)
-        // and let the host controller decide.
-        smallest_mjpeg_or_any(&supported_modes, side)
+        // make one attempt at the smallest useful MJPEG mode (at least 640x360
+        // when available, G13dw M4b blocker C) and let the host controller decide.
+        smallest_mjpeg_or_any(&planning_modes, side)
     });
 
     let Some(primary) = primary else {
@@ -578,7 +586,7 @@ pub fn plan_camera_modes(request: &CameraPlanRequest) -> PlannedCameraMode {
         };
     };
 
-    let rungs = build_step_down_rungs(primary, &supported_modes, side);
+    let rungs = build_step_down_rungs(primary, &planning_modes, side);
     let estimated_mbps = estimate_mode_bandwidth_mbps(primary, side);
 
     let reason =
@@ -701,15 +709,32 @@ fn pick_best_mode(
         .map(|(_, mode)| mode)
 }
 
+fn is_at_least_min_useful_size(mode: CameraModeSpec) -> bool {
+    mode.long_side() >= MIN_USEFUL_LONG_SIDE && mode.short_side() >= MIN_USEFUL_SHORT_SIDE
+}
+
+fn filter_useful_modes(modes: &[CameraModeSpec]) -> Vec<CameraModeSpec> {
+    let useful: Vec<CameraModeSpec> = modes
+        .iter()
+        .copied()
+        .filter(|mode| is_at_least_min_useful_size(*mode))
+        .collect();
+    if useful.is_empty() {
+        modes.to_vec()
+    } else {
+        useful
+    }
+}
+
 fn smallest_mjpeg_or_any(modes: &[CameraModeSpec], side: UsbSide) -> Option<CameraModeSpec> {
-    let mjpeg = modes
+    let pool = filter_useful_modes(modes);
+    let mjpeg = pool
         .iter()
         .copied()
         .filter(|mode| mode.width > 0 && mode.height > 0 && !mode.format.is_raw_for_side(side))
         .min_by_key(|mode| (mode.pixels(), mode.fps));
     mjpeg.or_else(|| {
-        modes
-            .iter()
+        pool.iter()
             .copied()
             .filter(|mode| mode.width > 0 && mode.height > 0)
             .min_by_key(|mode| (mode.pixels(), mode.fps))
@@ -3272,6 +3297,18 @@ mod tests {
                 fps: 30,
                 format: CameraPixelFormat::Mjpeg,
             },
+            CameraModeSpec {
+                width: 432,
+                height: 240,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
+            CameraModeSpec {
+                width: 160,
+                height: 90,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            },
         ];
 
         let plan = plan_camera_modes(&CameraPlanRequest {
@@ -3331,6 +3368,93 @@ mod tests {
         };
         assert_eq!((rungs[0].width, rungs[0].height), (864, 480));
         assert_eq!((rungs[1].width, rungs[1].height), (640, 360));
+        assert_eq!(
+            rungs.len(),
+            2,
+            "must never step down below 640x360 to 432x240 or 160x90: {rungs:?}"
+        );
+
+        // Zero-fit (two 1080p60 cameras open = 360 Mbit/s > 280 budget):
+        // first try is 640x360, never 160x90 (G13dw M4b blocker C).
+        let zero_fit = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-4".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: c920_modes.clone(),
+            bucket_peers: vec![
+                BucketPeer {
+                    camera_id: "cam-1".into(),
+                    reserved_mbps: Some(180.0),
+                    full_mode_mbps: 180.0,
+                },
+                BucketPeer {
+                    camera_id: "cam-2".into(),
+                    reserved_mbps: Some(180.0),
+                    full_mode_mbps: 180.0,
+                },
+            ],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = zero_fit else {
+            panic!("expected Planned");
+        };
+        assert_eq!((rungs[0].width, rungs[0].height), (640, 360));
+        assert_eq!(rungs.len(), 1);
+
+        // Remaining budget between 15 Mbit/s floor and 640x360's 18.75 Mbit/s
+        // still picks 640x360, never 432x240 or 160x90.
+        let tight_fit = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-5".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: c920_modes,
+            bucket_peers: vec![
+                BucketPeer {
+                    camera_id: "cam-1".into(),
+                    reserved_mbps: Some(110.0),
+                    full_mode_mbps: 110.0,
+                },
+                BucketPeer {
+                    camera_id: "cam-2".into(),
+                    reserved_mbps: Some(154.0),
+                    full_mode_mbps: 110.0,
+                },
+            ],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = tight_fit else {
+            panic!("expected Planned");
+        };
+        assert_eq!((rungs[0].width, rungs[0].height), (640, 360));
+
+        // Only if a camera advertises nothing >= 640x360 does it use a smaller mode.
+        let tiny_only = plan_camera_modes(&CameraPlanRequest {
+            camera_id: "cam-tiny".into(),
+            topology: usb2_topology("xhci-14"),
+            canvas: (1920, 1080),
+            scene_box: None,
+            crop_fraction: 1.0,
+            target_fps: 30,
+            available_modes: vec![CameraModeSpec {
+                width: 320,
+                height: 240,
+                fps: 30,
+                format: CameraPixelFormat::Mjpeg,
+            }],
+            bucket_peers: vec![BucketPeer {
+                camera_id: "cam-1".into(),
+                reserved_mbps: Some(280.0),
+                full_mode_mbps: 180.0,
+            }],
+        });
+        let PlannedCameraMode::Planned { rungs, .. } = tiny_only else {
+            panic!("expected Planned");
+        };
+        assert_eq!((rungs[0].width, rungs[0].height), (320, 240));
     }
 
     #[test]

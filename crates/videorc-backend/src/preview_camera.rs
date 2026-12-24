@@ -11004,6 +11004,7 @@ pub(crate) async fn start_ready_camera(
         slot.starting = Some(key.clone());
         slot.starting_recovery_epoch = None;
         slot.starting_layout_intent_id = None;
+        slot.usb_full_revision = None;
         lease
     };
     log_camera_generation(lease.generation, "ready-start", &key, &params.layout);

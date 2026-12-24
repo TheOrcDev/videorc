@@ -85,6 +85,10 @@ struct Reopen {
     failures: u32,
     /// A task is opening it; the entry itself does not say so yet.
     opening: bool,
+    /// Plan 279 M4 (macOS): a background task is stopping this entry and
+    /// marking it `UsbFull` so a stuck `stopRunning()` never stalls the
+    /// keeper pass (G13dw M4b blocker A).
+    pausing: bool,
 }
 
 #[derive(Debug)]
@@ -1057,6 +1061,13 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
     let main_is_lent = camera_entry_view(&pool.main()).await.lent_to_talk_show;
     let turns = EffectTurns::now(state, shown).await;
     for (key, camera, is_main) in entries {
+        if pool
+            .lock()
+            .reopen_of(&camera)
+            .is_some_and(|reopen| reopen.pausing)
+        {
+            continue;
+        }
         let view = camera_entry_view(&camera).await;
         let on_air = {
             let entries = pool.lock();
@@ -1072,6 +1083,19 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             continue;
         }
         let current_usb_revision = state.camera_reservations.revision();
+        // When USB capacity changes (peer closed/lowered/hotplugged), let a
+        // `UsbFull`-failed camera retry immediately instead of waiting out the
+        // slow backoff.
+        if matches!(
+            view.bandwidth_reason,
+            Some(PoolCameraReason::UsbFull { .. })
+        ) && view
+            .usb_full_revision
+            .is_some_and(|rev| rev != current_usb_revision)
+            && let Some(reopen) = pool.lock().reopen_of(&camera)
+        {
+            reopen.retry_at = None;
+        }
         if is_main {
             // The app and capture recovery own the camera on air. One the
             // list keeps while no scene shows it is the keeper's.
@@ -1150,14 +1174,20 @@ fn needs_reopening(
     }
 }
 
-/// Plan 279 M4 (`G2a7l` point #4): pause automatic reopens after `UsbFull`
-/// until `BucketReservationTable::revision()` advances (a peer closes, lowers
-/// its mode, hotplugs, or the ready list changes). Checked before `open()` and
-/// in `needs_reopening()` so backoff failure counts are never incremented.
+/// Plan 279 M4 (`G2a7l` point #4, G13dw M4b blocker B): pause automatic
+/// reopens until `BucketReservationTable::revision()` advances ONLY when
+/// `suspected` is `false` (confirmed Linux `ENOSPC`). When `suspected` is
+/// `true` (Windows `"Could not run graph"` which may be another app holding
+/// the camera, or macOS zero-frame warm-up which may be a USB 2 HDMI card
+/// waiting for signal), keep retrying at the slow backoff so the camera comes
+/// back when the other app closes or the HDMI signal returns.
 fn usb_full_paused(current_revision: u64, view: &CameraEntryView) -> bool {
     matches!(
         view.bandwidth_reason,
-        Some(PoolCameraReason::UsbFull { .. })
+        Some(PoolCameraReason::UsbFull {
+            suspected: false,
+            ..
+        })
     ) && view.usb_full_revision == Some(current_revision)
 }
 
@@ -1263,7 +1293,35 @@ async fn maybe_step_down_macos_zero_frame(
                 true
             }
             MacOsZeroFrameAction::MarkUsbFull(reason) => {
-                pause_ready_camera_usb_full(state, camera, key.id.clone(), reason).await
+                // Run stop + teardown + Failed marking in its own task so a
+                // stuck `stopRunning()` never stalls the keeper pass for other
+                // cameras (G13dw M4b blocker A).
+                {
+                    let mut entries = state.cameras.lock();
+                    let Some(reopen) = entries.reopen_of(camera) else {
+                        return false;
+                    };
+                    if reopen.pausing {
+                        return true;
+                    }
+                    reopen.pausing = true;
+                }
+                let (task_state, task_camera, camera_id) =
+                    (state.clone(), Arc::clone(camera), key.id.clone());
+                state.spawn_process_task(async move {
+                    let marked =
+                        pause_ready_camera_usb_full(&task_state, &task_camera, camera_id, reason)
+                            .await;
+                    if let Some(reopen) = task_state.cameras.lock().reopen_of(&task_camera) {
+                        reopen.pausing = false;
+                        if marked {
+                            reopen.retry_at = Some(Instant::now() + REOPEN_BACKOFF_MAX);
+                            reopen.failures = reopen.failures.saturating_add(1);
+                        }
+                    }
+                    task_state.cameras.wake();
+                });
+                true
             }
         }
     }
@@ -1283,7 +1341,10 @@ fn open(state: &AppState, key: &SourceKey, camera: &PreviewCameraSlot) {
             return;
         };
         let now = Instant::now();
-        if reopen.opening || reopen.retry_at.is_some_and(|retry_at| now < retry_at) {
+        if reopen.opening
+            || reopen.pausing
+            || reopen.retry_at.is_some_and(|retry_at| now < retry_at)
+        {
             return;
         }
         reopen.retry_at = Some(now + reopen_backoff(reopen.failures));
@@ -2914,14 +2975,29 @@ mod tests {
         assert!(usb_full_paused(7, &failed));
         assert!(!usb_full_paused(8, &failed));
 
-        let mut stalled_usb_full = view(PreviewCameraState::Live, Some(REOPEN_STALLED_AFTER));
-        stalled_usb_full.bandwidth_reason = Some(PoolCameraReason::UsbFull {
+        // Confirmed UsbFull (suspected = false, Linux ENOSPC) pauses fully
+        // until revision advances; suspected UsbFull (Windows "Could not run
+        // graph" / macOS warm-up) keeps retrying at slow backoff (G13dw M4b B).
+        let mut confirmed_stalled = view(PreviewCameraState::Live, Some(REOPEN_STALLED_AFTER));
+        confirmed_stalled.bandwidth_reason = Some(PoolCameraReason::UsbFull {
+            other_camera_ids: vec!["cam-1".to_string()],
+            suspected: false,
+        });
+        confirmed_stalled.usb_full_revision = Some(7);
+        assert!(!needs_reopening(&key(1), false, &confirmed_stalled, 7));
+        assert!(needs_reopening(&key(1), false, &confirmed_stalled, 8));
+
+        let mut suspected_failed = view(PreviewCameraState::Failed, None);
+        suspected_failed.bandwidth_reason = Some(PoolCameraReason::UsbFull {
             other_camera_ids: vec!["cam-1".to_string()],
             suspected: true,
         });
-        stalled_usb_full.usb_full_revision = Some(7);
-        assert!(!needs_reopening(&key(1), false, &stalled_usb_full, 7));
-        assert!(needs_reopening(&key(1), false, &stalled_usb_full, 8));
+        suspected_failed.usb_full_revision = Some(7);
+        assert!(!usb_full_paused(7, &suspected_failed));
+        let mut suspected_stalled = view(PreviewCameraState::Live, Some(REOPEN_STALLED_AFTER));
+        suspected_stalled.bandwidth_reason = suspected_failed.bandwidth_reason.clone();
+        suspected_stalled.usb_full_revision = Some(7);
+        assert!(needs_reopening(&key(1), false, &suspected_stalled, 7));
 
         // macOS zero-frame warm-up: steps down up to min(2, planned_rung_count - 1)
         // before frame 1 on USB 1/2, then UsbFull; NEVER touches USB 3 capture cards
@@ -3066,7 +3142,8 @@ mod tests {
         assert_eq!(paused_view.status.state, PreviewCameraState::Failed);
         assert_eq!(paused_view.bandwidth_reason, Some(reason));
         assert_eq!(paused_view.usb_full_revision, Some(rev_after));
-        assert!(usb_full_paused(rev_after, &paused_view));
+        // Suspected UsbFull is NOT hard-paused (retries at slow backoff, G13dw B).
+        assert!(!usb_full_paused(rev_after, &paused_view));
 
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
