@@ -160,3 +160,32 @@ async fn a_revision_names_one_frame_also_when_two_cameras_swap_places() {
     assert!(repeats > 0 && changes > 0, "{repeats} / {changes}");
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
+
+/// Closed is also what happens to a camera whose effect is over the limit: the
+/// picture it showed last must not stay, on the program or in its own file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_camera_leaves_no_picture_behind() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let split = scene(LayoutPreset::DualSplit, &first, &[&second]);
+    let mut cameras = SessionCameras::default();
+    cameras.set_main(Some(running(&state, &first)));
+    let uploads = cameras.uploads(&state, std::iter::once(&split));
+    assert_eq!(uploads.len(), 2);
+
+    // Off the ready list first, so the keeper does not open it again.
+    let ready = serde_json::json!({
+        "cameras": [{ "cameraId": first }],
+        "video": { "preset": "custom", "width": 320, "height": 180, "fps": 30, "bitrateKbps": 1000 },
+        "ffmpegPath": "ffmpeg"
+    });
+    crate::camera_pool::set_ready_cameras(&state, serde_json::from_value(ready).unwrap())
+        .await
+        .unwrap();
+    let entry = state.cameras.entry_showing(Some(second.as_str()));
+    crate::preview_camera::close_ready_camera(&state, &entry).await;
+
+    let uploads = cameras.uploads(&state, std::iter::once(&split));
+    assert_eq!(shown(&uploads), [(MAIN_CAMERA_UPLOAD_ID, first.as_str())]);
+    assert!(cameras.others.is_empty() && cameras.uploaded.len() == 1);
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
