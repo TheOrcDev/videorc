@@ -3797,6 +3797,72 @@ pub async fn live_scene_edit_refusal(state: &AppState) -> Option<&'static str> {
         .map(|_| LIVE_SCENE_EDIT_REFUSED_MESSAGE)
 }
 
+/// The error code every change of what is on stream answers while the running
+/// recording's picture is fixed: a scene, a layout, a background, a source
+/// shown, hidden or reordered.
+pub const SCENE_CHANGE_REFUSED_CODE: &str = "scene-change-refused";
+
+/// Its one sentence, on the wire and in both apps (the Hide screen
+/// precedent, plan 210 S7.5).
+pub const SCENE_CHANGE_REFUSED_MESSAGE: &str =
+    "Changing the scene isn't available on this recording. Stop and record again.";
+
+/// The same sentence for the Screen and Camera pickers (`session.sources.get`'s
+/// capability reasons).
+pub const SCREEN_CHANGE_REFUSED_MESSAGE: &str =
+    "Changing the screen isn't available on this recording. Stop and record again.";
+pub const CAMERA_CHANGE_REFUSED_MESSAGE: &str =
+    "Changing the camera isn't available on this recording. Stop and record again.";
+
+/// A takeover asked for on a recording that can't draw it.
+pub const TAKEOVER_REFUSED_CODE: &str = "takeover-refused";
+pub const TAKEOVER_REFUSED_MESSAGE: &str =
+    "Takeovers aren't available on this recording. Stop and record again.";
+
+/// A change of scene refused because the running recording keeps the picture
+/// it started with. FFmpeg's own whole-display graph (4K at 60 fps on a Mac)
+/// and the direct D3D11 recording read no scene after their start, so a
+/// change that landed would show in the Preview while the file keeps the
+/// whole screen.
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("{}", SCENE_CHANGE_REFUSED_MESSAGE)]
+pub struct SceneChangeRefused;
+
+/// `Err` while a recording with a fixed picture runs. Never for the
+/// replay-only Clips ring, as [`live_scene_edit_refusal`] says why.
+pub async fn ensure_scene_can_change(state: &AppState) -> Result<(), SceneChangeRefused> {
+    match live_scene_edit_refusal(state).await {
+        Some(_) => Err(SceneChangeRefused),
+        None => Ok(()),
+    }
+}
+
+/// A takeover asked for on a recording that can't draw one: the direct D3D11
+/// recording, and FFmpeg's whole-display graph when nothing was on air at its
+/// start (its overlay layer exists only then). The same sessions refuse a
+/// banner, and the Clips ring refuses neither: the user is idle then.
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("{}", TAKEOVER_REFUSED_MESSAGE)]
+pub struct TakeoverRefused;
+
+pub async fn ensure_takeover_can_show(state: &AppState) -> Result<(), TakeoverRefused> {
+    let recording = state.recording.lock().await;
+    match recording.as_ref() {
+        Some(active) if !active.replay_only && !active.accepts_banners() => Err(TakeoverRefused),
+        _ => Ok(()),
+    }
+}
+
+/// The same for a countdown, whose clock is drawn by the compositor only: the
+/// overlay layer would keep its background without the time. A video takeover
+/// is not refused there: its still covers the screen, as plan 268 chose.
+pub async fn ensure_countdown_can_show(state: &AppState) -> Result<(), TakeoverRefused> {
+    match live_scene_edit_refusal(state).await {
+        Some(_) => Err(TakeoverRefused),
+        None => Ok(()),
+    }
+}
+
 /// What a refused legacy start says after the exact Hide screen copy.
 pub const SCREEN_HIDE_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which cannot hide the screen; show the screen first, or choose a profile the encoder bridge supports.";
 
@@ -8675,6 +8741,15 @@ async fn start_session_with_timeline(
         let replaceable_video = pending_active.encoder_bridge.is_some();
         if replaceable_video {
             sources.enable_video();
+        } else {
+            sources.kind_unavailable(
+                crate::live_source_switch::SourceKind::Capture,
+                SCREEN_CHANGE_REFUSED_MESSAGE,
+            );
+            sources.kind_unavailable(
+                crate::live_source_switch::SourceKind::Camera,
+                CAMERA_CHANGE_REFUSED_MESSAGE,
+            );
         }
         if pending_active.native_audio.is_some()
             && (cfg!(target_os = "macos")

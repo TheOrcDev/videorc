@@ -11316,6 +11316,7 @@ async fn start_countdown(
     state: &AppState,
     params: countdown::CountdownStartParams,
 ) -> Result<countdown::CountdownStatus> {
+    recording::ensure_countdown_can_show(state).await?;
     let title = countdown::validate_start(&params)?;
     let (width, height) = {
         let compositor = state.compositor.lock().await;
@@ -16778,6 +16779,13 @@ async fn handle_text_message_with_role(
         "scene.source.visibility.update" => {
             match serde_json::from_value::<protocol::SceneSourceVisibilityParams>(command.params) {
                 Ok(params) => {
+                    if let Err(refused) = recording::ensure_scene_can_change(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::SCENE_CHANGE_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
                     let result = {
                         let mut guard = state.scene.lock().await;
                         update_source_visibility(&mut guard, params)
@@ -16852,6 +16860,13 @@ async fn handle_text_message_with_role(
         "scene.sources.reorder" => {
             match serde_json::from_value::<protocol::SceneSourceOrderParams>(command.params) {
                 Ok(params) => {
+                    if let Err(refused) = recording::ensure_scene_can_change(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::SCENE_CHANGE_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
                     let result = {
                         let mut guard = state.scene.lock().await;
                         reorder_sources(&mut guard, params)
@@ -19223,7 +19238,11 @@ async fn handle_text_message_with_role(
                     Ok(status) => ServerResponse::ok(command.id, status),
                     Err(error) => ServerResponse::error(
                         command.id,
-                        "countdown-start-failed",
+                        if error.is::<recording::TakeoverRefused>() {
+                            recording::TAKEOVER_REFUSED_CODE
+                        } else {
+                            "countdown-start-failed"
+                        },
                         error.to_string(),
                     ),
                 },
@@ -19365,6 +19384,13 @@ async fn handle_text_message_with_role(
         "screens.activate" => {
             match serde_json::from_value::<protocol::ScreenIdParams>(command.params) {
                 Ok(params) => {
+                    if let Err(refused) = recording::ensure_takeover_can_show(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::TAKEOVER_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
                     let screen = match state.database.stream_screen_by_id(&params.screen_id) {
                         Ok(screen) if screen.status == protocol::StreamScreenStatus::Ready => {
                             screen
@@ -25333,6 +25359,180 @@ mod tests {
         let response = handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;
         assert!(response.ok, "{:?}", response.error);
         assert_eq!(response.payload.unwrap()["mode"], "idle");
+    }
+
+    /// A recording whose picture FFmpeg fixed at its start (4K at 60 fps on
+    /// a Mac) keeps the whole screen whatever the Preview shows. So every
+    /// change of what is on stream is refused with words, before the scene,
+    /// the takeover or the layout intent moves.
+    #[tokio::test]
+    async fn a_scene_change_is_refused_while_the_recordings_picture_is_fixed() {
+        const REFUSED: &str =
+            "Changing the scene isn't available on this recording. Stop and record again.";
+        let state = test_state();
+        let mut layout = protocol::default_layout_settings();
+        layout.layout_preset = protocol::LayoutPreset::ScreenCamera;
+        let sources = protocol::SourceSelection {
+            screen_id: Some("screen:screencapturekit:1".to_string()),
+            window_id: None,
+            camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
+            microphone_id: None,
+            test_pattern: false,
+        };
+        let scene = scene_from_capture_config(protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: sources.clone(),
+            layout: layout.clone(),
+            video: None,
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        live_layout::commit_scene_with_layout(&state, &scene, layout.clone(), None)
+            .await
+            .expect("the idle scene commits");
+        let mut session = recording::test_active_recording_stub("legacy");
+        session.set_accepts_live_scene_edits_for_test(false);
+        *state.recording.lock().await = Some(session);
+
+        let layout_json = serde_json::to_value(&layout).unwrap();
+        let mut camera_only = layout_json.clone();
+        camera_only["layoutPreset"] = json!("camera-only");
+        let sources_json = serde_json::to_value(&sources).unwrap();
+        // Screen Off, and a shared window in place of the screen.
+        let mut screen_off = sources_json.clone();
+        screen_off["screenId"] = serde_json::Value::Null;
+        let mut window = screen_off.clone();
+        window["windowId"] = json!("window:screencapturekit:7");
+        let order: Vec<String> = scene.sources.iter().rev().map(|s| s.id.clone()).collect();
+        let changes = [
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 91, "sources": sources_json, "layout": camera_only }),
+            ),
+            (
+                "scene.layout.apply_preview",
+                json!({ "intentId": 92, "sources": sources_json, "layout": camera_only }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 93, "sources": screen_off, "layout": camera_only }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 94, "sources": window, "layout": layout_json }),
+            ),
+            (
+                "scene.source.visibility.update",
+                json!({ "sourceId": "source:camera", "visible": false }),
+            ),
+            ("scene.sources.reorder", json!({ "sourceIds": order })),
+        ];
+        let before = serde_json::to_value(&*state.scene.lock().await).unwrap();
+        for (method, params) in &changes {
+            let text = json!({ "id": method, "method": method, "params": params }).to_string();
+            let response =
+                handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;
+            let error = response
+                .error
+                .unwrap_or_else(|| panic!("{method} must be refused on a fixed picture"));
+            assert_eq!(error.code, "scene-change-refused", "{method} {params}");
+            assert_eq!(error.message, REFUSED, "{method} {params}");
+        }
+        assert_eq!(
+            serde_json::to_value(&*state.scene.lock().await).unwrap(),
+            before,
+            "a refusal changes nothing"
+        );
+        assert_eq!(
+            state
+                .compositor
+                .lock()
+                .await
+                .status
+                .scene_layout
+                .as_ref()
+                .map(|layout| layout.layout_preset.clone()),
+            Some(protocol::LayoutPreset::ScreenCamera),
+            "the Preview keeps the picture the file has"
+        );
+
+        // A Clips ring on the same picture: the user is idle, and their
+        // change of scene lands in the Preview as always.
+        for ring in [true, false] {
+            let mut session = recording::test_active_recording_stub("open");
+            session.replay_only = ring;
+            session.set_accepts_live_scene_edits_for_test(!ring);
+            *state.recording.lock().await = Some(session);
+            for (method, params) in &changes[4..] {
+                let text = json!({ "id": method, "method": method, "params": params }).to_string();
+                let response =
+                    handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;
+                assert!(response.ok, "{method} (ring {ring}): {:?}", response.error);
+            }
+        }
+    }
+
+    /// A takeover covers the screen, so one that never reaches the file is
+    /// the same lie: a recording that can't draw one (nothing on air at its
+    /// start) refuses it, the countdown's too. One that carries the overlay
+    /// layer, a Clips ring and an open picture take it.
+    #[tokio::test]
+    async fn a_takeover_the_recording_cannot_draw_is_refused() {
+        const REFUSED: &str =
+            "Takeovers aren't available on this recording. Stop and record again.";
+        let state = test_state();
+        let dir = crate::test_temp_dir::TestTempDir::new("takeover-fixed-picture");
+        let source = dir.join("brb.png");
+        std::fs::write(&source, b"source").unwrap();
+        let screen = state
+            .database
+            .import_screen_image_with_optimizer(source.to_str().unwrap(), |_, destination| {
+                image::RgbaImage::from_pixel(160, 90, image::Rgba([0, 200, 80, 255]))
+                    .save_with_format(destination, image::ImageFormat::Png)
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+        let activate = json!({
+            "id": "takeover", "method": "screens.activate", "params": { "screenId": screen.id }
+        })
+        .to_string();
+        let countdown = json!({
+            "id": "countdown", "method": "countdown.start", "params": { "durationMs": 60_000 }
+        })
+        .to_string();
+
+        let mut session = recording::test_active_recording_stub("legacy");
+        session.set_accepts_live_scene_edits_for_test(false);
+        session.set_accepts_banners_for_test(false);
+        *state.recording.lock().await = Some(session);
+        for (text, code) in [
+            (&activate, "takeover-refused"),
+            (&countdown, "takeover-refused"),
+        ] {
+            let response = handle_text_message_with_role(&state, text, BackendRole::Renderer).await;
+            let error = response.error.expect("refused");
+            assert_eq!(
+                (error.code.as_str(), error.message.as_str()),
+                (code, REFUSED)
+            );
+        }
+        assert!(state.database.active_stream_screen().unwrap().is_none());
+        assert!(state.compositor.lock().await.active_screen().is_none());
+
+        for ring in [true, false] {
+            let mut session = recording::test_active_recording_stub("open");
+            session.replay_only = ring;
+            session.set_accepts_live_scene_edits_for_test(false);
+            // The legacy graph with its overlay layer draws a takeover.
+            session.set_accepts_banners_for_test(!ring);
+            *state.recording.lock().await = Some(session);
+            let response =
+                handle_text_message_with_role(&state, &activate, BackendRole::Renderer).await;
+            assert!(response.ok, "ring {ring}: {:?}", response.error);
+            // The overlay layer has no clock: a countdown stays refused.
+            let recording_refuses = recording::ensure_countdown_can_show(&state).await;
+            assert_eq!(recording_refuses.is_ok(), ring);
+        }
     }
 
     /// Plan 215 D1, review fix: the replay-only Clips ring (plan 181) runs

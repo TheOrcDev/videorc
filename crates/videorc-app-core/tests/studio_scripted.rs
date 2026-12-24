@@ -115,6 +115,9 @@ struct Script {
     /// Clips request made.
     replay_status: Option<Value>,
     clips_calls: Vec<(String, Value)>,
+    /// What each `clip.mark` saves from: the layout the running ring started
+    /// with, as a ring with a fixed picture keeps it.
+    clips_show: Vec<Value>,
     /// S1.6b part 5e: the ScreenCaptureKit windows `devices.list` lists
     /// after the other devices (id, name); `sources.resolve_app_window`'s
     /// answer (none: not connected) and every request it got; and
@@ -769,6 +772,13 @@ impl StudioBackend for Scripted {
     async fn clips_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
         let mut script = self.script.lock().unwrap();
         script.clips_calls.push((method.to_string(), params));
+        if method == "clip.mark" {
+            let shows = script
+                .started_with
+                .last()
+                .map_or(Value::Null, |started| json!(started.layout));
+            script.clips_show.push(shows);
+        }
         match method {
             "replay.status" => script
                 .replay_status
@@ -3937,6 +3947,322 @@ async fn a_switch_while_recording_goes_live_and_never_crosses_orientation() {
         studio.snapshot().settings.capture_doc["layout"]["layoutPreset"],
         "screen-only"
     );
+}
+
+/// The notice for a recording that keeps the picture it started with.
+fn fixed_picture_notice() -> (String, Option<String>) {
+    (
+        "Changing the scene isn't available on this recording. Stop and record again.".to_string(),
+        Some("scene-change-unavailable".to_string()),
+    )
+}
+
+/// A recording on FFmpeg's own whole-display graph (4K at 60 fps on a Mac):
+/// its file keeps the picture it started with.
+fn fixed_picture_recording(session_id: &str) -> RecordingStatus {
+    RecordingStatus {
+        accepts_live_scene_edits: Some(false),
+        ..status(RecordingState::Recording, Some(session_id))
+    }
+}
+
+/// While the file keeps the whole screen, nothing may look as if the picture
+/// changed: every way to another scene, layout, background or source is
+/// refused with the same short notice, nothing is sent or written, and the
+/// scene on stream stays the one in the file.
+#[tokio::test]
+async fn nothing_changes_the_scene_while_the_recordings_picture_is_fixed() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    // Something to undo once the recording runs.
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    assert!(studio.layout_undo_available());
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    let before = studio.snapshot();
+    let commits = layout_commits(&backend).len();
+    let written = backend.script.lock().unwrap().settings_sent.len();
+
+    // A click or a key, held down too: the notice keeps one id, so it never
+    // stacks. The other apply answers why (a deck, the phone, an agent).
+    for _ in 0..3 {
+        assert!(!studio.apply_saved_scene_by_id("default-screen-only").await);
+        assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+    }
+    let answer = studio
+        .apply_saved_scene("default-camera-only", None, ApplyOptions::default())
+        .await;
+    assert!(!answer.ok && !answer.superseded);
+    assert_eq!(answer.message, Some(fixed_picture_notice().0));
+    // A layout card, the orientation, the camera's shape and undo.
+    assert!(!studio.apply_layout_preset("camera-only").await);
+    assert!(!studio.switch_orientation(true).await);
+    assert!(
+        !studio
+            .apply_layout_patch(
+                json!({ "cameraShape": "circle" })
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .await
+    );
+    assert!(!studio.undo_layout().await);
+    assert!(
+        studio.layout_undo_available(),
+        "undo waits for the next take"
+    );
+    // The camera's look and background, which are stored before a commit.
+    assert!(
+        !studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    assert!(!studio.apply_camera_look(json!({ "brightness": 0.2 })).await);
+    // The scene's background.
+    assert!(studio.apply_working_background(None).await.is_err());
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 8]);
+
+    // A deck and the phone get the words, as they do for Hide screen.
+    for intent in [
+        json!({ "kind": "sceneApply", "sceneId": "default-screen-only" }),
+        json!({ "kind": "sceneApply", "layoutPreset": "camera-only" }),
+    ] {
+        assert_eq!(
+            press(&backend, &studio, intent).await,
+            refused_ack(&fixed_picture_notice().0)
+        );
+    }
+    let _ = said(&mut notices);
+
+    // Screen Off, another screen, the camera: the pickers say it themselves.
+    let screen = "Changing the screen isn't available on this recording. Stop and record again.";
+    let camera = "Changing the camera isn't available on this recording. Stop and record again.";
+    for (kind, device, words) in [
+        (SourceKind::Capture, None, screen),
+        (
+            SourceKind::Capture,
+            Some("window:screencapturekit:7"),
+            screen,
+        ),
+        (SourceKind::Camera, None, camera),
+    ] {
+        assert_eq!(studio.source_switch_reason(kind).as_deref(), Some(words));
+        assert_eq!(
+            studio.select_source_device(kind, device).await,
+            Err(words.to_string())
+        );
+        assert_eq!(
+            said(&mut notices),
+            [(words.to_string(), Some("source-switch-blocked".to_string()))]
+        );
+    }
+
+    // Nothing was asked of the backend, stored or shown.
+    assert_eq!(layout_commits(&backend).len(), commits);
+    assert_eq!(
+        backend.script.lock().unwrap().settings_sent.len(),
+        written,
+        "a refused change writes nothing"
+    );
+    let after = studio.snapshot();
+    assert_eq!(after.scenes.on_stream_id, before.scenes.on_stream_id);
+    assert_eq!(after.settings.capture_doc, before.settings.capture_doc);
+    assert!(!after.scenes.transaction_pending);
+
+    // Once it stopped, the same click lands.
+    assert!(studio.stop().await);
+    assert!(apply(&studio, "default-screen-only").await);
+}
+
+/// [`capture_config_with_camera`] at 4K and 60 fps, where a Mac's Clips ring
+/// records the display through FFmpeg itself.
+fn capture_config_4k60() -> Value {
+    let mut config = capture_config_with_camera();
+    config["video"] = json!({ "width": 3840, "height": 2160, "fps": 60, "bitrateKbps": 60000 });
+    config
+}
+
+/// Such a ring keeps the picture it started with, so Camera only ends it and
+/// starts another one. A clip saved then comes from the new ring, which never
+/// had the screen.
+#[tokio::test]
+async fn a_clip_saved_after_camera_only_comes_from_a_ring_without_the_screen() {
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    studio.set_clips_own_capture(true);
+    let ring = || {
+        Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })
+    };
+    backend.with(|script| {
+        script.start_answers = [ring(), ring()].into();
+        script.stop_answers = [Ok(status(RecordingState::Idle, None))].into();
+    });
+    studio.clips_due().await;
+    let save = async || {
+        studio.mark_clip(None).await;
+        let script = backend.script.lock().unwrap();
+        script.clips_show.last().expect("a clip")["layoutPreset"].clone()
+    };
+    assert_eq!(save().await, "screen-camera");
+
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    for _ in 0..40 {
+        if backend.count("session.start") > 1 {
+            break;
+        }
+        studio.clips_due().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(save().await, "camera-only");
+    assert_eq!(backend.count("session.stop"), 1, "the old ring ended");
+    assert_eq!(backend.count("session.start"), 2, "one new ring");
+}
+
+/// With only Clips running the streamer is idle. The backend says the same
+/// about the ring's picture (4K at 60 fps on a Mac), but nothing is refused:
+/// the Preview follows, and the ring starts again with the new picture.
+#[tokio::test]
+async fn a_clips_ring_with_a_fixed_picture_refuses_nothing() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    backend.with(|script| {
+        script.start_answers = [Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })]
+        .into();
+    });
+    studio.clips_due().await;
+    let status = studio.snapshot().session.status;
+    assert!(status.replay_only && status.accepts_live_scene_edits == Some(false));
+    let mut notices = studio.notices();
+
+    assert!(apply(&studio, "default-screen-only").await);
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    assert!(studio.undo_layout().await);
+    settled(&studio).await;
+    assert!(
+        studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    settled(&studio).await;
+    assert!(studio.apply_working_background(None).await.is_ok());
+    settled(&studio).await;
+    for kind in [SourceKind::Capture, SourceKind::Camera] {
+        assert!(
+            studio
+                .source_switch_reason(kind)
+                .is_none_or(|reason| !reason.contains("on this recording")),
+            "{kind:?}"
+        );
+    }
+    assert!(!said(&mut notices).contains(&fixed_picture_notice()));
+}
+
+/// Follow the app in front asks at every app change. It tells the streamer
+/// once per recording that the picture can't follow.
+#[tokio::test]
+async fn follow_says_once_that_a_fixed_picture_cannot_follow() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    for _ in 0..3 {
+        let answer = studio
+            .apply_saved_scene(
+                "default-screen-only",
+                None,
+                ApplyOptions {
+                    origin_follow: true,
+                    ..ApplyOptions::default()
+                },
+            )
+            .await;
+        assert!(!answer.ok);
+    }
+    assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+    assert!(layout_commits(&backend).is_empty());
+}
+
+/// A scene asked for while the recording starts waits for the start's
+/// answer. When that says the picture is fixed, the scene is refused too.
+#[tokio::test]
+async fn a_switch_during_the_start_is_refused_once_the_picture_is_fixed() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.start_gate = Some(gate.clone());
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")));
+    });
+    let mut notices = studio.notices();
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    while backend.count("session.start") == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let switching = tokio::spawn({
+        let studio = studio.clone();
+        async move {
+            studio
+                .apply_saved_scene("default-camera-only", None, ApplyOptions::default())
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.add_permits(1);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    let answer = switching.await.unwrap();
+    assert!(!answer.ok);
+    assert_eq!(answer.message, Some(fixed_picture_notice().0));
+    assert!(said(&mut notices).contains(&fixed_picture_notice()));
+    assert!(layout_commits(&backend).is_empty());
+}
+
+/// The backend refuses too, for a change the Studio let through: the same
+/// notice, never "Couldn't switch the scene. Try again."
+#[tokio::test]
+async fn the_backends_own_refusal_reads_the_same() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    backend.with(|script| {
+        for _ in 0..2 {
+            script.apply_failures.push_back((
+                RpcError::new(
+                    "scene.layout.apply_live",
+                    "scene-change-refused",
+                    fixed_picture_notice().0,
+                ),
+                false,
+            ));
+        }
+    });
+    let on_stream = studio.snapshot().scenes.on_stream_id;
+    assert!(!apply(&studio, "default-screen-only").await);
+    let said = said(&mut notices);
+    assert!(!said.is_empty());
+    assert!(said.iter().all(|notice| *notice == fixed_picture_notice()));
+    assert_eq!(studio.snapshot().scenes.on_stream_id, on_stream);
 }
 
 /// The preview feed's idle reload confirms with the mark of the snapshot it

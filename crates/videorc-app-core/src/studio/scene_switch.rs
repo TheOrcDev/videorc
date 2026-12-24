@@ -269,6 +269,14 @@ impl ApplyResult {
         Self::default()
     }
 
+    /// The recording keeps the picture it started with.
+    fn fixed_picture() -> Self {
+        Self {
+            message: Some(super::fixed_picture::copy::SCENE.to_string()),
+            ..Self::default()
+        }
+    }
+
     fn superseded() -> Self {
         Self {
             superseded: true,
@@ -404,6 +412,9 @@ pub(super) struct SwitchCore {
     /// The latest switch refusal in the streamer's words, by the intent it
     /// answered, so a caller that asked can say why (#2491: Images).
     last_refusal: Option<(u64, SwitchRefusal)>,
+    /// The recording Follow the app in front already said it can't change
+    /// ([`super::fixed_picture`]).
+    pub(super) follow_refused_in: Option<String>,
 }
 
 /// A refused scene change, as the toast told it: the backend's code and the
@@ -648,13 +659,21 @@ enum Gate {
     /// S1.6a part 6c: the change crosses the orientation while only the
     /// Clips ring runs: stop it (these commands), wait for Idle, ask again.
     RingStepsAside(Vec<super::clips_ring::ClipsCommand>),
-    /// Refused before minting: the orientation lock (`true`) or the
-    /// reconnect, with the latest intent.
+    /// Refused before minting, with the latest intent.
     Refused {
-        orientation_lock: bool,
+        why: GateRefusal,
         latest: u64,
     },
     Minted(Box<Minted>),
+}
+
+/// Why a transaction was refused before it was minted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateRefusal {
+    /// The recording keeps the picture it started with.
+    FixedPicture,
+    OrientationLock,
+    Reconnecting,
 }
 
 /// A minted transaction: its intent, and what it was built from.
@@ -1005,6 +1024,10 @@ impl<B: StudioBackend> Studio<B> {
             ));
             matches!(inner.connection, Connection::Connected { .. })
         };
+        if error.code == super::fixed_picture::SCENE_CHANGE_REFUSED_CODE {
+            self.post(vec![super::fixed_picture::scene_notice()]);
+            return;
+        }
         if let Some(command) = backend_error_toast(error, connected, copy::SWITCH_THE_SCENE) {
             self.post(vec![command]);
         }
@@ -1183,14 +1206,21 @@ impl<B: StudioBackend> Studio<B> {
                 {
                     let facts = inner.clips_facts(false, false);
                     Gate::RingStepsAside(inner.clips.ring.hold_for_orientation(&facts))
+                } else if inner.picture_is_fixed() {
+                    inner.scenes.switch.last_refusal =
+                        Some((latest, super::fixed_picture::scene_refusal()));
+                    Gate::Refused {
+                        why: GateRefusal::FixedPicture,
+                        latest,
+                    }
                 } else if session_active && crosses {
                     Gate::Refused {
-                        orientation_lock: true,
+                        why: GateRefusal::OrientationLock,
                         latest,
                     }
                 } else if !matches!(inner.connection, Connection::Connected { .. }) {
                     Gate::Refused {
-                        orientation_lock: false,
+                        why: GateRefusal::Reconnecting,
                         latest,
                     }
                 } else {
@@ -1210,18 +1240,17 @@ impl<B: StudioBackend> Studio<B> {
                         .await;
                     continue;
                 }
-                Gate::Refused {
-                    orientation_lock,
-                    latest,
-                } => {
-                    let notice = if orientation_lock {
-                        warning(copy::ORIENTATION_LOCK, copy::ORIENTATION_LOCK_ID, None)
-                    } else {
-                        warning(
+                Gate::Refused { why, latest } => {
+                    let notice = match why {
+                        GateRefusal::FixedPicture => super::fixed_picture::scene_notice(),
+                        GateRefusal::OrientationLock => {
+                            warning(copy::ORIENTATION_LOCK, copy::ORIENTATION_LOCK_ID, None)
+                        }
+                        GateRefusal::Reconnecting => warning(
                             copy::RECONNECTING,
                             OFFLINE_TOAST_ID,
                             Some(copy::SCENE_DID_NOT_CHANGE),
-                        )
+                        ),
                     };
                     self.post(vec![notice]);
                     return TransactionOutcome {
@@ -1984,6 +2013,9 @@ impl<B: StudioBackend> Studio<B> {
         patch: Map<String, Value>,
         options: PresetOptions,
     ) -> bool {
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let (current, devices, session_active, scene, working) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2152,6 +2184,9 @@ impl<B: StudioBackend> Studio<B> {
     /// False with no camera, a background that isn't one, or a refused
     /// commit (the next commit carries it).
     pub async fn apply_camera_background(self: &Arc<Self>, background: &Value) -> bool {
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let layout = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2345,6 +2380,14 @@ impl<B: StudioBackend> Studio<B> {
         repaired: Option<Value>,
         options: ApplyOptions,
     ) -> ApplyResult {
+        let refused = if options.origin_follow {
+            self.refuse_fixed_picture_to_follow()
+        } else {
+            self.refuse_fixed_picture()
+        };
+        if refused {
+            return ApplyResult::fixed_picture();
+        }
         let Some((stored, config)) = ({
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2540,6 +2583,11 @@ impl<B: StudioBackend> Studio<B> {
             applied = outcome.committed;
             if applied {
                 break;
+            }
+            // Asked while the recording started, and refused once its
+            // answer said the picture is fixed: it stays refused.
+            if self.picture_is_fixed() {
+                return ApplyResult::fixed_picture();
             }
             let (latest_generation, latest_intent, devices) = {
                 let inner = self.lock();
