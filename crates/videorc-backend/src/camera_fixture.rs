@@ -325,7 +325,13 @@ pub fn since_clap(at: Instant) -> Duration {
     static FIRST_CLAP: OnceLock<Instant> = OnceLock::new();
     let now = Instant::now();
     // Long ago, so that a camera's delay never reaches back before it.
-    let first = *FIRST_CLAP.get_or_init(|| now.checked_sub(CLAP_EVERY * 10).unwrap_or(now));
+    let first = *FIRST_CLAP.get_or_init(|| {
+        // PROBE: every whole second of the clock, so a window can flash with it.
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        now - CLAP_EVERY * 10 - Duration::from_nanos(u64::from(wall.subsec_nanos()))
+    });
     let since = at.saturating_duration_since(first);
     Duration::from_nanos((since.as_nanos() % CLAP_EVERY.as_nanos()) as u64)
 }

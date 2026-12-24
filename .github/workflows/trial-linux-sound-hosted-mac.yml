@@ -1,0 +1,83 @@
+# Trial, never merged: does a macOS recording's sound start with its first picture? Test sources only.
+name: Trial linux-sound-hosted-mac
+on:
+  push:
+    branches: [trial/linux-sound-hosted-mac]
+permissions:
+  contents: read
+env:
+  VIDEORC_SMOKE_HOST_LOCK: '0'
+  VIDEORC_SMOKE_MEMORY_CHECK: '0'
+  VIDEORC_SMOKE_BUILD_SLOTS: '0'
+  RUST_MIN_STACK: '8388608'
+jobs:
+  sound-offset:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: command -v ffmpeg || brew install --quiet ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - name: The flashing window compiles
+        run: swiftc -O trial/flash.swift -o "$RUNNER_TEMP/flash"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Line tables only
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - name: Build the app
+        timeout-minutes: 75
+        run: |
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          mkdir -p "$RUNNER_TEMP/app"
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/app/"
+      - name: Measure one camera, a still screen and a moving one
+        timeout-minutes: 35
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ runner.temp }}/app/Videorc
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/out
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          status=0
+          for mode in camera screen-still screen-moving; do
+            node trial/sound-offset.mjs "$mode" "$RUNNER_TEMP/flash" 2>&1 | tee -a "$RUNNER_TEMP/out/lines.txt"
+            [ "${PIPESTATUS[0]}" = 0 ] || status=1
+          done
+          grep -E '^(LAG|RESULT|FAIL)|epoch established' "$RUNNER_TEMP/out/lines.txt" || true
+          exit "$status"
+      - name: The Sync check end to end
+        if: always()
+        timeout-minutes: 15
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ runner.temp }}/app/Videorc
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/out/sync
+        run: |
+          set -o pipefail
+          pnpm smoke:multi-camera -- --sync 2>&1 | tee "$RUNNER_TEMP/out/sync.txt" | grep -vE 'DEBUG|TRACE' | cut -c1-600
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-sound-hosted-mac
+          path: |
+            ${{ runner.temp }}/out/**/*.txt
+            ${{ runner.temp }}/out/**/*.json
+          if-no-files-found: warn
+          retention-days: 7
