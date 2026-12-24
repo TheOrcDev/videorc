@@ -57,9 +57,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 
-use super::capture_config::{self, simulcast_armed};
+use super::capture_config::{self, CaptureConfigView, simulcast_armed};
 use super::js_value::{get, string, truthy};
+use super::preview_scene::{LayoutCommit, studio_scene_params};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
+use super::source_selection::{SourceKind, merge_source_kind, source_kind_fields};
 use super::{Connection, Inner, Studio, StudioBackend};
 use crate::client::RpcError;
 use crate::log::Logger;
@@ -269,6 +271,14 @@ impl ApplyResult {
         Self::default()
     }
 
+    /// The recording keeps the picture it started with.
+    fn fixed_picture() -> Self {
+        Self {
+            message: Some(super::fixed_picture::copy::SCENE.to_string()),
+            ..Self::default()
+        }
+    }
+
     fn superseded() -> Self {
         Self {
             superseded: true,
@@ -312,6 +322,12 @@ struct Committed {
     layout: Value,
     capture_patch: Option<(Value, Value)>,
     sources: Value,
+    /// The settings' sources when the switch was asked for: a source picked
+    /// or switched off since then is newer than `sources` (W128).
+    sources_before: Value,
+    /// The scene the settings ask for once they have taken this commit
+    /// (`None`: read back from the backend, not sent by the Studio).
+    follow: Option<Arc<LayoutCommit>>,
     scene_app: Option<Value>,
     saved_id: Option<String>,
     origin: Origin,
@@ -404,6 +420,9 @@ pub(super) struct SwitchCore {
     /// The latest switch refusal in the streamer's words, by the intent it
     /// answered, so a caller that asked can say why (#2491: Images).
     last_refusal: Option<(u64, SwitchRefusal)>,
+    /// The recording Follow the app in front already said it can't change
+    /// ([`super::fixed_picture`]).
+    pub(super) follow_refused_in: Option<String>,
 }
 
 /// A refused scene change, as the toast told it: the backend's code and the
@@ -426,6 +445,11 @@ impl SwitchCore {
         self.last_commit
             .as_ref()
             .map_or(0, |commit| commit.revision)
+    }
+
+    /// The newest commit in the words a follower of the scene compares.
+    pub(super) fn layout_commit(&self) -> Option<Arc<LayoutCommit>> {
+        self.last_commit.as_ref()?.follow.clone()
     }
 
     /// `layoutIntentAwaitingProofRef !== null`: a commit waits for its
@@ -648,13 +672,21 @@ enum Gate {
     /// S1.6a part 6c: the change crosses the orientation while only the
     /// Clips ring runs: stop it (these commands), wait for Idle, ask again.
     RingStepsAside(Vec<super::clips_ring::ClipsCommand>),
-    /// Refused before minting: the orientation lock (`true`) or the
-    /// reconnect, with the latest intent.
+    /// Refused before minting, with the latest intent.
     Refused {
-        orientation_lock: bool,
+        why: GateRefusal,
         latest: u64,
     },
     Minted(Box<Minted>),
+}
+
+/// Why a transaction was refused before it was minted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateRefusal {
+    /// The recording keeps the picture it started with.
+    FixedPicture,
+    OrientationLock,
+    Reconnecting,
 }
 
 /// A minted transaction: its intent, and what it was built from.
@@ -667,6 +699,37 @@ struct Minted {
     protected: Vec<u32>,
     session_active: bool,
     generation: u64,
+}
+
+/// A commit's sources with every kind picked or switched off since the
+/// switch was asked for (`before` is the settings' sources then, `now` the
+/// ones today): the pick is newer than the commit, so it stays, and an Off is
+/// never undone by a scene or look change that was already on its way. True
+/// when the screen or window was picked.
+fn sources_with_newer_picks(committed: &Value, before: &Value, now: &Value) -> (Value, bool) {
+    let mut sources = committed.clone();
+    let mut capture = false;
+    for kind in [
+        SourceKind::Capture,
+        SourceKind::Camera,
+        SourceKind::Microphone,
+    ] {
+        // An absent key, `null` and `false` say the same.
+        let said = |sources: &Value, field: &str| {
+            sources
+                .get(field)
+                .filter(|value| !value.is_null() && **value != Value::Bool(false))
+                .cloned()
+        };
+        let picked = source_kind_fields(kind)
+            .iter()
+            .any(|field| said(before, field) != said(now, field));
+        if picked {
+            sources = merge_source_kind(&sources, now, kind);
+            capture |= kind == SourceKind::Capture;
+        }
+    }
+    (sources, capture)
 }
 
 /// The switch's name when nothing names it (#1275): "Freeform", or the
@@ -1005,6 +1068,10 @@ impl<B: StudioBackend> Studio<B> {
             ));
             matches!(inner.connection, Connection::Connected { .. })
         };
+        if error.code == super::fixed_picture::SCENE_CHANGE_REFUSED_CODE {
+            self.post(vec![super::fixed_picture::scene_notice()]);
+            return;
+        }
         if let Some(command) = backend_error_toast(error, connected, copy::SWITCH_THE_SCENE) {
             self.post(vec![command]);
         }
@@ -1183,14 +1250,21 @@ impl<B: StudioBackend> Studio<B> {
                 {
                     let facts = inner.clips_facts(false, false);
                     Gate::RingStepsAside(inner.clips.ring.hold_for_orientation(&facts))
+                } else if inner.picture_is_fixed() {
+                    inner.scenes.switch.last_refusal =
+                        Some((latest, super::fixed_picture::scene_refusal()));
+                    Gate::Refused {
+                        why: GateRefusal::FixedPicture,
+                        latest,
+                    }
                 } else if session_active && crosses {
                     Gate::Refused {
-                        orientation_lock: true,
+                        why: GateRefusal::OrientationLock,
                         latest,
                     }
                 } else if !matches!(inner.connection, Connection::Connected { .. }) {
                     Gate::Refused {
-                        orientation_lock: false,
+                        why: GateRefusal::Reconnecting,
                         latest,
                     }
                 } else {
@@ -1210,18 +1284,17 @@ impl<B: StudioBackend> Studio<B> {
                         .await;
                     continue;
                 }
-                Gate::Refused {
-                    orientation_lock,
-                    latest,
-                } => {
-                    let notice = if orientation_lock {
-                        warning(copy::ORIENTATION_LOCK, copy::ORIENTATION_LOCK_ID, None)
-                    } else {
-                        warning(
+                Gate::Refused { why, latest } => {
+                    let notice = match why {
+                        GateRefusal::FixedPicture => super::fixed_picture::scene_notice(),
+                        GateRefusal::OrientationLock => {
+                            warning(copy::ORIENTATION_LOCK, copy::ORIENTATION_LOCK_ID, None)
+                        }
+                        GateRefusal::Reconnecting => warning(
                             copy::RECONNECTING,
                             OFFLINE_TOAST_ID,
                             Some(copy::SCENE_DID_NOT_CHANGE),
-                        )
+                        ),
                     };
                     self.post(vec![notice]);
                     return TransactionOutcome {
@@ -1389,6 +1462,7 @@ impl<B: StudioBackend> Studio<B> {
                         &error,
                         revision_before,
                         &requested_scene,
+                        &requested["sources"],
                         &options,
                     )
                     .await;
@@ -1402,6 +1476,24 @@ impl<B: StudioBackend> Studio<B> {
             .filter(|layout| layout.is_object())
             .cloned()
             .unwrap_or(layout);
+        let follow = {
+            let mut config = requested.clone();
+            config["sources"] = sources.clone();
+            config["layout"] = committed_layout.clone();
+            config["video"] = video;
+            let mut scene = studio_scene_params(
+                &CaptureConfigView::from_loaded(&config).config,
+                &studio,
+                false,
+                &protected,
+            );
+            scene.background = get(status.get("scene"), "background")
+                .and_then(|background| serde_json::from_value(background.clone()).ok());
+            Arc::new(LayoutCommit {
+                revision: revision.unwrap_or(0),
+                scene,
+            })
+        };
         let committed = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -1411,6 +1503,8 @@ impl<B: StudioBackend> Studio<B> {
                 layout: committed_layout,
                 capture_patch: options.capture_patch.clone(),
                 sources,
+                sources_before: requested["sources"].clone(),
+                follow: Some(follow),
                 scene_app: match &options.scene_app {
                     Some(app) => app.clone(),
                     None => inner.scenes.switch.working_app.clone(),
@@ -1511,6 +1605,7 @@ impl<B: StudioBackend> Studio<B> {
         error: &RpcError,
         revision_before: Option<u64>,
         requested_scene: &Value,
+        sources_before: &Value,
         options: &TransactionOptions,
     ) -> bool {
         if self.lock().scenes.switch.intent_id != intent {
@@ -1544,6 +1639,7 @@ impl<B: StudioBackend> Studio<B> {
                         .sources_override
                         .clone()
                         .unwrap_or_else(|| inner.capture.config["sources"].clone()),
+                    sources_before: sources_before.clone(),
                     scene_app: match &options.scene_app {
                         Some(app) => app.clone(),
                         None => switch.working_app.clone(),
@@ -1626,11 +1722,22 @@ impl<B: StudioBackend> Studio<B> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let sources = layout_transaction_sources_from_scene(
-            &inner.capture.config["sources"],
+        let settings = &inner.capture.config["sources"];
+        let mut sources = layout_transaction_sources_from_scene(
+            settings,
             &scene_sources,
             !cfg!(debug_assertions),
         );
+        // The scene follows an Off a moment later: one it still shows is
+        // never switched back on in the settings (W128).
+        for (kind, off) in [
+            (SourceKind::Capture, "captureOff"),
+            (SourceKind::Camera, "cameraOff"),
+        ] {
+            if settings[off] == Value::Bool(true) {
+                sources = merge_source_kind(&sources, settings, kind);
+            }
+        }
         let mut with_app = sources.clone();
         if let (Value::Object(map), Some(app)) = (&mut with_app, &switch.working_app) {
             map.insert("app".into(), app.clone());
@@ -1653,6 +1760,8 @@ impl<B: StudioBackend> Studio<B> {
             layout,
             capture_patch: None,
             sources,
+            sources_before: inner.capture.config["sources"].clone(),
+            follow: None,
             scene_app: if matches_working {
                 switch.working_app.clone()
             } else {
@@ -1911,7 +2020,12 @@ impl<B: StudioBackend> Studio<B> {
                 next["video"] = video;
                 next["verticalRestoreVideo"] = restore_video;
             }
-            next["sources"] = committed.sources.clone();
+            let (sources, capture_picked) = sources_with_newer_picks(
+                &committed.sources,
+                &committed.sources_before,
+                &current["sources"],
+            );
+            next["sources"] = sources;
             let (memory_key, memory_value) = layout_preset_memory_patch(&to);
             next[memory_key] = memory_value;
             next["layout"] = committed.layout.clone();
@@ -1921,7 +2035,10 @@ impl<B: StudioBackend> Studio<B> {
                 next["layoutFramingMemory"] =
                     remember_layout_framing(&current["layoutFramingMemory"], &committed.layout);
             }
-            inner.scenes.switch.working_app = committed.scene_app.clone();
+            // A screen picked meanwhile let the working app go (D2).
+            if !capture_picked {
+                inner.scenes.switch.working_app = committed.scene_app.clone();
+            }
             let stored = capture_config::stored_capture_config(&next);
             let write = SettingWrite::Put {
                 key: keys::CAPTURE_CONFIG.to_string(),
@@ -1984,6 +2101,9 @@ impl<B: StudioBackend> Studio<B> {
         patch: Map<String, Value>,
         options: PresetOptions,
     ) -> bool {
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let (current, devices, session_active, scene, working) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2152,6 +2272,9 @@ impl<B: StudioBackend> Studio<B> {
     /// False with no camera, a background that isn't one, or a refused
     /// commit (the next commit carries it).
     pub async fn apply_camera_background(self: &Arc<Self>, background: &Value) -> bool {
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let layout = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2361,6 +2484,14 @@ impl<B: StudioBackend> Studio<B> {
         repaired: Option<Value>,
         options: ApplyOptions,
     ) -> ApplyResult {
+        let refused = if options.origin_follow {
+            self.refuse_fixed_picture_to_follow()
+        } else {
+            self.refuse_fixed_picture()
+        };
+        if refused {
+            return ApplyResult::fixed_picture();
+        }
         let Some((stored, config)) = ({
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -2556,6 +2687,11 @@ impl<B: StudioBackend> Studio<B> {
             applied = outcome.committed;
             if applied {
                 break;
+            }
+            // Asked while the recording started, and refused once its
+            // answer said the picture is fixed: it stays refused.
+            if self.picture_is_fixed() {
+                return ApplyResult::fixed_picture();
             }
             let (latest_generation, latest_intent, devices) = {
                 let inner = self.lock();
@@ -2981,6 +3117,26 @@ impl<B: StudioBackend> Studio<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key written as `null` or `false` where none stood is no pick: the
+    /// commit's camera stays. An Off is one.
+    #[test]
+    fn only_a_real_pick_is_newer_than_the_commit() {
+        let committed = json!({"cameraId": "camera:2", "screenId": "screen:1"});
+        let before = json!({"cameraId": "camera:1", "screenId": "screen:1"});
+        let same = json!({
+            "cameraId": "camera:1", "cameraName": null, "cameraOff": false,
+            "screenId": "screen:1", "windowId": null, "testPattern": false
+        });
+        assert_eq!(
+            sources_with_newer_picks(&committed, &before, &same),
+            (committed.clone(), false)
+        );
+        let off = json!({"cameraOff": true, "screenId": "screen:1"});
+        let (sources, capture) = sources_with_newer_picks(&committed, &before, &off);
+        assert_eq!(sources, json!({"cameraOff": true, "screenId": "screen:1"}));
+        assert!(!capture);
+    }
 
     #[test]
     fn deleting_a_scene_releases_only_its_key() {

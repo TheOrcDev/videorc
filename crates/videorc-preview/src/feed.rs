@@ -2261,8 +2261,8 @@ struct ScenePolicy {
     held: bool,
     /// The change's 250 ms run out at.
     due: Option<tokio::time::Instant>,
-    /// S3.1e: the Studio's transaction commit last adopted (each is
-    /// adopted once).
+    /// S3.1e: the Studio's transaction commit last held against a scene
+    /// (each is adopted at most once).
     adopted: Option<u64>,
     /// #1639: the commits the engine refused in a row because a session
     /// still held its slot (`scene-reload-superseded`): each is tried again
@@ -2285,7 +2285,9 @@ impl ScenePolicy {
 
     /// The wait ran out with `request` the Studio's scene: what to commit.
     /// S3.1e: a scene the Studio's own transaction committed (`adopted`) is
-    /// taken as committed, never sent again.
+    /// taken as committed, never sent again. Any other scene goes out: the
+    /// backend shows the transaction's now, so the scene this feed sent last
+    /// is no reason to skip it (W128).
     fn due(
         &mut self,
         request: Option<SceneConfigParams>,
@@ -2295,9 +2297,14 @@ impl ScenePolicy {
         let request = request?;
         if let Some((commit, params)) = adopted
             && self.adopted != Some(*commit)
-            && *params == request
         {
             self.adopted = Some(*commit);
+            if *params != request {
+                // What this feed sent last is off the backend, so a refused
+                // try goes out again too.
+                self.committed = None;
+                return Some(request);
+            }
             self.committed(request);
             return None;
         }
@@ -2648,7 +2655,11 @@ async fn session_body(
     carried.stats.target_fps = config.target_fps;
     let mut scene_rx = config.scene.rx.clone();
     let mut scene_open = true;
-    let mut policy = ScenePolicy::default();
+    // A commit from before this connection says nothing about its scene.
+    let mut policy = ScenePolicy {
+        adopted: config.scene.adopted_now().map(|(commit, _)| commit),
+        ..ScenePolicy::default()
+    };
 
     // S3.1b: the Studio's scene first (its settings load on this same
     // engine connection, so it may take a moment to be there); the surface
@@ -4847,9 +4858,28 @@ mod tests {
         );
         policy.committed(only.clone());
         assert_eq!(
-            policy.due(Some(camera.clone()), Some(&(2, only))),
-            Some(camera)
+            policy.due(Some(camera.clone()), Some(&(2, only.clone()))),
+            Some(camera.clone())
         );
+        // W128: a transaction put the camera on and an Off brings back the
+        // scene this feed sent last: the backend shows the camera, so it goes.
+        policy.committed(only.clone());
+        policy.changed(Some(&only));
+        assert_eq!(
+            policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+            Some(only.clone())
+        );
+        // The backend refuses it for now: every try sends it again, until it
+        // lands.
+        for _ in 0..2 {
+            policy.superseded();
+            assert_eq!(
+                policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+                Some(only.clone())
+            );
+        }
+        policy.committed(only.clone());
+        assert_eq!(policy.due(Some(only), Some(&(3, camera))), None);
     }
 
     /// S3.1b: a scene the backend commits on its own is the app's when it is

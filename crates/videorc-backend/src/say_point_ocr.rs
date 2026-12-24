@@ -100,7 +100,7 @@ pub enum Named {
     /// is on air, a performance check runs, or the screen is hidden. The
     /// screen is not read (Neon review, #3282).
     OffAir,
-    /// No screen to read, or the screen is hidden.
+    /// No screen to read, one the scene does not show, or a hidden one.
     Refused(Refused),
     /// The read took longer than [`READ_BUDGET`]: nothing on stream, the
     /// private line in the app. No line while the reader still warmed up.
@@ -129,7 +129,11 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     if !on_air(state).await {
         return Named::OffAir;
     }
-    let view = match crate::screen_frames::read_latest_screen(state).await {
+    let screen = match crate::screen_frames::screen_in_scene(state).await {
+        Ok(screen) => screen,
+        Err(refused) => return Named::Refused(refused),
+    };
+    let view = match screen.readable_frame() {
         Ok(view) => view,
         Err(refused) => return Named::Refused(refused),
     };
@@ -160,6 +164,12 @@ pub async fn find_and_mark(state: &AppState, query: NameQuery, look: Option<Poin
     }
     if !on_air(state).await {
         return Named::OffAir;
+    }
+    // The last look before the mark: the scene left this screen during the
+    // read (Off, Camera only), or shows another one, where these places mean
+    // nothing.
+    if let Err(refused) = crate::screen_frames::still_in_scene(state, &screen).await {
+        return Named::Refused(refused);
     }
     match found {
         Some(rect) => {

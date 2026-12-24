@@ -72,6 +72,10 @@ struct Script {
     started_into: Vec<Option<String>>,
     /// S2.6c: every `preview.screen.start`, in order.
     screen_starts: Vec<PreviewScreenStartParams>,
+    /// A screen start answers only once this is notified.
+    screen_start_waits: Option<Arc<tokio::sync::Notify>>,
+    /// A screen stop answers only once this is notified.
+    screen_stop_waits: Option<Arc<tokio::sync::Notify>>,
     screen_start_fails: bool,
     /// Every `screen.protectedWindows.set`, and whether it fails.
     protected_windows: Vec<Value>,
@@ -115,6 +119,9 @@ struct Script {
     /// Clips request made.
     replay_status: Option<Value>,
     clips_calls: Vec<(String, Value)>,
+    /// What each `clip.mark` saves from: the layout the running ring started
+    /// with, as a ring with a fixed picture keeps it.
+    clips_show: Vec<Value>,
     /// S1.6b part 5e: the ScreenCaptureKit windows `devices.list` lists
     /// after the other devices (id, name); `sources.resolve_app_window`'s
     /// answer (none: not connected) and every request it got; and
@@ -769,6 +776,13 @@ impl StudioBackend for Scripted {
     async fn clips_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
         let mut script = self.script.lock().unwrap();
         script.clips_calls.push((method.to_string(), params));
+        if method == "clip.mark" {
+            let shows = script
+                .started_with
+                .last()
+                .map_or(Value::Null, |started| json!(started.layout));
+            script.clips_show.push(shows);
+        }
         match method {
             "replay.status" => script
                 .replay_status
@@ -783,6 +797,10 @@ impl StudioBackend for Scripted {
         params: PreviewScreenStartParams,
     ) -> Result<PreviewScreenStatus, RpcError> {
         self.note("preview.screen.start");
+        let waits = self.script.lock().unwrap().screen_start_waits.clone();
+        if let Some(waits) = waits {
+            waits.notified().await;
+        }
         let mut script = self.script.lock().unwrap();
         if script.screen_start_fails {
             return Err(RpcError::new(
@@ -794,6 +812,15 @@ impl StudioBackend for Scripted {
         let reused = !script.screen_starts.is_empty();
         script.screen_starts.push(params);
         Ok(screen_status(reused))
+    }
+
+    async fn preview_screen_stop(&self) -> Result<PreviewScreenStatus, RpcError> {
+        self.note("preview.screen.stop");
+        let waits = self.script.lock().unwrap().screen_stop_waits.clone();
+        if let Some(waits) = waits {
+            waits.notified().await;
+        }
+        Ok(screen_status(false))
     }
 }
 
@@ -2952,6 +2979,15 @@ async fn refresh_asks_a_portal_share_again_only_when_it_ended_without_a_share() 
     let last = studio.snapshot().capture_exclusion.last.expect("an answer");
     assert_eq!(last.reason, "screen-pick");
 
+    // In a recording too: no pick can bring a lost share back there.
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let count = backend.count("preview.screen.start");
+    studio
+        .handle_event(portal_screen_status("permission-needed"))
+        .await;
+    studio.refresh_sources().await.unwrap();
+    assert_eq!(backend.count("preview.screen.start"), count + 1);
+
     // Live or still waiting on its dialog: Refresh reads the devices only.
     for state in ["live", "starting"] {
         studio.handle_event(portal_screen_status(state)).await;
@@ -3791,7 +3827,9 @@ async fn the_library_edits_write_the_whole_library_and_a_taken_name_is_said() {
 
 use videorc_app_core::scenes::v2::SceneShows;
 use videorc_app_core::scenes::view::no_screen_layout_reason;
-use videorc_app_core::studio::scene_switch::ApplyOptions;
+use videorc_app_core::studio::preview_scene::{FollowStep, SceneFollow, preview_scene_request};
+use videorc_app_core::studio::scene_switch::{ApplyOptions, TransactionOptions};
+use videorc_app_core::studio::source_selection::SourceKind;
 
 /// A camera and the display chosen, as the Sources page saves them.
 fn capture_config_with_camera() -> Value {
@@ -3862,6 +3900,142 @@ async fn apply(studio: &Arc<Studio<Scripted>>, id: &str) -> bool {
         .ok;
     settled(studio).await;
     ok
+}
+
+/// A look change (it lights no "Switching…", so the pickers stay open) is on
+/// its way with the sources it was sent with; `kind` is switched to `device`
+/// before it settles. The settings' sources once it has.
+async fn sources_after_a_pick_during_a_look_change(
+    kind: SourceKind,
+    device: Option<&str>,
+) -> Value {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    let look = {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            let options = TransactionOptions {
+                quiet: true,
+                camera_look_only: true,
+                ..TransactionOptions::default()
+            };
+            studio.request_layout_transaction(layout, options).await
+        })
+    };
+    for _ in 0..400 {
+        if studio.snapshot().scenes.transaction_pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(studio.snapshot().scenes.transaction_pending);
+    studio.select_source_device(kind, device).await.unwrap();
+    gate.add_permits(10);
+    assert!(look.await.unwrap());
+    settled(&studio).await;
+    studio.snapshot().settings.capture_doc["sources"].clone()
+}
+
+#[tokio::test]
+async fn an_off_made_while_a_look_change_settles_stays_off() {
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Camera, None).await;
+    assert!(sources["cameraId"].is_null(), "{sources}");
+    assert_eq!(sources["cameraOff"], json!(true));
+    assert_eq!(sources["screenId"], "screen:screencapturekit:1");
+
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Capture, None).await;
+    assert!(sources["screenId"].is_null(), "{sources}");
+    assert_eq!(sources["captureOff"], json!(true));
+    assert_eq!(sources["cameraId"], "camera:1");
+
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Microphone, None).await;
+    assert_eq!(sources["microphoneOff"], json!(true), "{sources}");
+}
+
+/// The preview takes a transaction's scene as committed only when the
+/// settings ask for exactly what was committed; a difference would commit
+/// every layout change twice.
+#[tokio::test]
+async fn the_settings_scene_after_a_layout_change_is_the_one_committed() {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({"layoutPreset": "screen-camera", "cameraShape": "circle"});
+    let (_, studio) = scenes_studio(config).await;
+    let committed = |seen: u64| {
+        let commit = studio.snapshot().scenes.layout_commit.expect("a commit");
+        assert!(commit.revision > seen);
+        assert_eq!(
+            preview_scene_request(&studio.snapshot(), false),
+            Some(commit.scene.clone())
+        );
+        commit
+    };
+    let mut seen = 0;
+    for id in ["default-screen-only", "default-screen-camera"] {
+        assert!(apply(&studio, id).await);
+        seen = committed(seen).revision;
+    }
+    // The same layout again, another one, and the vertical canvas.
+    for preset in ["screen-camera", "side-by-side", "vertical-split"] {
+        assert!(studio.apply_layout_preset(preset).await);
+        settled(&studio).await;
+        seen = committed(seen).revision;
+    }
+    let background = json!({"mode": "blur", "blurPct": 70, "edges": "balanced"});
+    assert!(studio.apply_camera_background(&background).await);
+    settled(&studio).await;
+    assert!(committed(seen).scene.layout.camera_background.is_some());
+}
+
+/// A follower that looks only before and after a layout change still sees
+/// the settled scene and its commit together, so it isn't committed twice.
+#[tokio::test]
+async fn a_layout_change_seen_only_once_settled_is_adopted() {
+    let (_, studio) = scenes_studio(capture_config_with_camera()).await;
+    let before = studio.snapshot();
+    let mut follow = SceneFollow::new(&before, preview_scene_request(&before, false));
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    let after = studio.snapshot();
+    let request = preview_scene_request(&after, false);
+    let step = follow.next(&after, false, request.as_ref());
+    assert!(matches!(step, FollowStep::Adopt(_)), "{step:?}");
+    assert_eq!(
+        follow.next(&after, false, request.as_ref()),
+        FollowStep::Nothing
+    );
+}
+
+/// A switch that fails reads the scene back; one that still shows a source
+/// switched off a moment before never switches it back on.
+#[tokio::test]
+async fn a_failed_switch_never_undoes_an_off() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    assert!(studio.apply_layout_preset("screen-camera").await);
+    settled(&studio).await;
+    let shown = landed_scene(&layout_commits(&backend)[0].1);
+    assert_eq!(shown["sources"].as_array().unwrap().len(), 2, "{shown}");
+    for kind in [SourceKind::Camera, SourceKind::Capture] {
+        studio.select_source_device(kind, None).await.unwrap();
+    }
+    backend.with(|script| {
+        script.scene_get = Some(shown);
+        script.apply_failures.push_back((
+            RpcError::new("scene.layout.apply_preview", "request-outcome-unknown", ""),
+            false,
+        ));
+    });
+    let layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    assert!(
+        !studio
+            .request_layout_transaction(layout, TransactionOptions::default())
+            .await
+    );
+    settled(&studio).await;
+    let sources = studio.snapshot().settings.capture_doc["sources"].clone();
+    assert!(sources["cameraId"].is_null(), "{sources}");
+    assert!(sources["screenId"].is_null(), "{sources}");
 }
 
 #[tokio::test]
@@ -3939,6 +4113,322 @@ async fn a_switch_while_recording_goes_live_and_never_crosses_orientation() {
         studio.snapshot().settings.capture_doc["layout"]["layoutPreset"],
         "screen-only"
     );
+}
+
+/// The notice for a recording that keeps the picture it started with.
+fn fixed_picture_notice() -> (String, Option<String>) {
+    (
+        "Changing the scene isn't available on this recording. Stop and record again.".to_string(),
+        Some("scene-change-unavailable".to_string()),
+    )
+}
+
+/// A recording on FFmpeg's own whole-display graph (4K at 60 fps on a Mac):
+/// its file keeps the picture it started with.
+fn fixed_picture_recording(session_id: &str) -> RecordingStatus {
+    RecordingStatus {
+        accepts_live_scene_edits: Some(false),
+        ..status(RecordingState::Recording, Some(session_id))
+    }
+}
+
+/// While the file keeps the whole screen, nothing may look as if the picture
+/// changed: every way to another scene, layout, background or source is
+/// refused with the same short notice, nothing is sent or written, and the
+/// scene on stream stays the one in the file.
+#[tokio::test]
+async fn nothing_changes_the_scene_while_the_recordings_picture_is_fixed() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    // Something to undo once the recording runs.
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    assert!(studio.layout_undo_available());
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    let before = studio.snapshot();
+    let commits = layout_commits(&backend).len();
+    let written = backend.script.lock().unwrap().settings_sent.len();
+
+    // A click or a key, held down too: the notice keeps one id, so it never
+    // stacks. The other apply answers why (a deck, the phone, an agent).
+    for _ in 0..3 {
+        assert!(!studio.apply_saved_scene_by_id("default-screen-only").await);
+        assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+    }
+    let answer = studio
+        .apply_saved_scene("default-camera-only", None, ApplyOptions::default())
+        .await;
+    assert!(!answer.ok && !answer.superseded);
+    assert_eq!(answer.message, Some(fixed_picture_notice().0));
+    // A layout card, the orientation, the camera's shape and undo.
+    assert!(!studio.apply_layout_preset("camera-only").await);
+    assert!(!studio.switch_orientation(true).await);
+    assert!(
+        !studio
+            .apply_layout_patch(
+                json!({ "cameraShape": "circle" })
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .await
+    );
+    assert!(!studio.undo_layout().await);
+    assert!(
+        studio.layout_undo_available(),
+        "undo waits for the next take"
+    );
+    // The camera's look and background, which are stored before a commit.
+    assert!(
+        !studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    assert!(!studio.apply_camera_look(json!({ "brightness": 0.2 })).await);
+    // The scene's background.
+    assert!(studio.apply_working_background(None).await.is_err());
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 8]);
+
+    // A deck and the phone get the words, as they do for Hide screen.
+    for intent in [
+        json!({ "kind": "sceneApply", "sceneId": "default-screen-only" }),
+        json!({ "kind": "sceneApply", "layoutPreset": "camera-only" }),
+    ] {
+        assert_eq!(
+            press(&backend, &studio, intent).await,
+            refused_ack(&fixed_picture_notice().0)
+        );
+    }
+    let _ = said(&mut notices);
+
+    // Screen Off, another screen, the camera: the pickers say it themselves.
+    let screen = "Changing the screen isn't available on this recording. Stop and record again.";
+    let camera = "Changing the camera isn't available on this recording. Stop and record again.";
+    for (kind, device, words) in [
+        (SourceKind::Capture, None, screen),
+        (
+            SourceKind::Capture,
+            Some("window:screencapturekit:7"),
+            screen,
+        ),
+        (SourceKind::Camera, None, camera),
+    ] {
+        assert_eq!(studio.source_switch_reason(kind).as_deref(), Some(words));
+        assert_eq!(
+            studio.select_source_device(kind, device).await,
+            Err(words.to_string())
+        );
+        assert_eq!(
+            said(&mut notices),
+            [(words.to_string(), Some("source-switch-blocked".to_string()))]
+        );
+    }
+
+    // Nothing was asked of the backend, stored or shown.
+    assert_eq!(layout_commits(&backend).len(), commits);
+    assert_eq!(
+        backend.script.lock().unwrap().settings_sent.len(),
+        written,
+        "a refused change writes nothing"
+    );
+    let after = studio.snapshot();
+    assert_eq!(after.scenes.on_stream_id, before.scenes.on_stream_id);
+    assert_eq!(after.settings.capture_doc, before.settings.capture_doc);
+    assert!(!after.scenes.transaction_pending);
+
+    // Once it stopped, the same click lands.
+    assert!(studio.stop().await);
+    assert!(apply(&studio, "default-screen-only").await);
+}
+
+/// [`capture_config_with_camera`] at 4K and 60 fps, where a Mac's Clips ring
+/// records the display through FFmpeg itself.
+fn capture_config_4k60() -> Value {
+    let mut config = capture_config_with_camera();
+    config["video"] = json!({ "width": 3840, "height": 2160, "fps": 60, "bitrateKbps": 60000 });
+    config
+}
+
+/// Such a ring keeps the picture it started with, so Camera only ends it and
+/// starts another one. A clip saved then comes from the new ring, which never
+/// had the screen.
+#[tokio::test]
+async fn a_clip_saved_after_camera_only_comes_from_a_ring_without_the_screen() {
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    studio.set_clips_own_capture(true);
+    let ring = || {
+        Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })
+    };
+    backend.with(|script| {
+        script.start_answers = [ring(), ring()].into();
+        script.stop_answers = [Ok(status(RecordingState::Idle, None))].into();
+    });
+    studio.clips_due().await;
+    let save = async || {
+        studio.mark_clip(None).await;
+        let script = backend.script.lock().unwrap();
+        script.clips_show.last().expect("a clip")["layoutPreset"].clone()
+    };
+    assert_eq!(save().await, "screen-camera");
+
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    for _ in 0..40 {
+        if backend.count("session.start") > 1 {
+            break;
+        }
+        studio.clips_due().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(save().await, "camera-only");
+    assert_eq!(backend.count("session.stop"), 1, "the old ring ended");
+    assert_eq!(backend.count("session.start"), 2, "one new ring");
+}
+
+/// With only Clips running the streamer is idle. The backend says the same
+/// about the ring's picture (4K at 60 fps on a Mac), but nothing is refused:
+/// the Preview follows, and the ring starts again with the new picture.
+#[tokio::test]
+async fn a_clips_ring_with_a_fixed_picture_refuses_nothing() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    backend.with(|script| {
+        script.start_answers = [Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })]
+        .into();
+    });
+    studio.clips_due().await;
+    let status = studio.snapshot().session.status;
+    assert!(status.replay_only && status.accepts_live_scene_edits == Some(false));
+    let mut notices = studio.notices();
+
+    assert!(apply(&studio, "default-screen-only").await);
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    assert!(studio.undo_layout().await);
+    settled(&studio).await;
+    assert!(
+        studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    settled(&studio).await;
+    assert!(studio.apply_working_background(None).await.is_ok());
+    settled(&studio).await;
+    for kind in [SourceKind::Capture, SourceKind::Camera] {
+        assert!(
+            studio
+                .source_switch_reason(kind)
+                .is_none_or(|reason| !reason.contains("on this recording")),
+            "{kind:?}"
+        );
+    }
+    assert!(!said(&mut notices).contains(&fixed_picture_notice()));
+}
+
+/// Follow the app in front asks at every app change. It tells the streamer
+/// once per recording that the picture can't follow.
+#[tokio::test]
+async fn follow_says_once_that_a_fixed_picture_cannot_follow() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    for _ in 0..3 {
+        let answer = studio
+            .apply_saved_scene(
+                "default-screen-only",
+                None,
+                ApplyOptions {
+                    origin_follow: true,
+                    ..ApplyOptions::default()
+                },
+            )
+            .await;
+        assert!(!answer.ok);
+    }
+    assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+    assert!(layout_commits(&backend).is_empty());
+}
+
+/// A scene asked for while the recording starts waits for the start's
+/// answer. When that says the picture is fixed, the scene is refused too.
+#[tokio::test]
+async fn a_switch_during_the_start_is_refused_once_the_picture_is_fixed() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.start_gate = Some(gate.clone());
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")));
+    });
+    let mut notices = studio.notices();
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    while backend.count("session.start") == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let switching = tokio::spawn({
+        let studio = studio.clone();
+        async move {
+            studio
+                .apply_saved_scene("default-camera-only", None, ApplyOptions::default())
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.add_permits(1);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    let answer = switching.await.unwrap();
+    assert!(!answer.ok);
+    assert_eq!(answer.message, Some(fixed_picture_notice().0));
+    assert!(said(&mut notices).contains(&fixed_picture_notice()));
+    assert!(layout_commits(&backend).is_empty());
+}
+
+/// The backend refuses too, for a change the Studio let through: the same
+/// notice, never "Couldn't switch the scene. Try again."
+#[tokio::test]
+async fn the_backends_own_refusal_reads_the_same() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    backend.with(|script| {
+        for _ in 0..2 {
+            script.apply_failures.push_back((
+                RpcError::new(
+                    "scene.layout.apply_live",
+                    "scene-change-refused",
+                    fixed_picture_notice().0,
+                ),
+                false,
+            ));
+        }
+    });
+    let on_stream = studio.snapshot().scenes.on_stream_id;
+    assert!(!apply(&studio, "default-screen-only").await);
+    let said = said(&mut notices);
+    assert!(!said.is_empty());
+    assert!(said.iter().all(|notice| *notice == fixed_picture_notice()));
+    assert_eq!(studio.snapshot().scenes.on_stream_id, on_stream);
 }
 
 /// The preview feed's idle reload confirms with the mark of the snapshot it
@@ -4344,6 +4834,262 @@ async fn an_idle_screen_pick_moves_the_screen_capture_to_the_pick() {
         .select_source_device(SourceKind::Camera, Some("camera:1"))
         .await;
     assert_eq!(backend.count("preview.screen.start"), 2);
+}
+
+/// Screen Off ends the capture itself, not only its place in the scene: it
+/// used to run on until Videorc was restarted. On starts it again. A scene
+/// that shows no screen keeps it (plan 231 D18).
+#[tokio::test]
+async fn an_idle_screen_off_ends_the_capture_and_on_starts_it_again() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("the pick lands");
+    let started = backend.count("preview.screen.start");
+    assert_eq!(backend.count("preview.screen.stop"), 0);
+
+    studio
+        .select_source_device(SourceKind::Capture, None)
+        .await
+        .expect("Off lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(backend.count("preview.screen.start"), started);
+
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("On lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(backend.count("preview.screen.start"), started + 1);
+
+    // Camera only keeps the running capture for the switch back.
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("camera-only");
+        })
+        .await
+        .expect("the layout lands");
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+}
+
+/// Waits for the `count`th `method` call.
+async fn until_count(backend: &Scripted, method: &str, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend.count(method) < count {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{method} was not called {count} time(s)"));
+}
+
+/// The backend's word that the capture ended comes a moment after Off. A
+/// window hidden in that moment (Notes, the Blind spots outline) must not
+/// restart the capture from the old "live" status. Camera only still takes it.
+#[tokio::test]
+async fn a_window_hidden_right_after_screen_off_restarts_no_capture() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("the pick lands");
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({"state": "live", "sourceKind": "screen", "sourceId": SCREEN}),
+        })
+        .await;
+    // Camera only keeps its capture, and that one takes the list.
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("camera-only");
+        })
+        .await
+        .expect("the layout lands");
+    let starts = backend.count("preview.screen.start");
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(backend.count("preview.screen.start"), starts + 1);
+
+    // Off, and no word from the backend yet.
+    studio
+        .select_source_device(SourceKind::Capture, None)
+        .await
+        .expect("Off lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    studio.set_protected_overlay_window_ids(vec![40, 41]).await;
+    assert_eq!(backend.count("preview.screen.start"), starts + 1);
+
+    // On again: the start carries the newest list.
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("On lands");
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("screen-camera");
+        })
+        .await
+        .expect("the layout lands");
+    studio.start_scene_captures().await;
+    let script = backend.script.lock().unwrap();
+    let last = script.screen_starts.last().expect("a start");
+    assert_eq!(last.protected_overlay_window_ids, vec![40, 41]);
+}
+
+/// Off, then On at once, while the first start still hangs: On's start waits
+/// until Off's stop is answered, so the late stop never ends the capture On
+/// (or a Record right after it) just started.
+#[tokio::test]
+async fn a_late_stop_never_ends_the_capture_on_started() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    let (start, stop) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.screen_start_waits = Some(start.clone());
+        script.screen_stop_waits = Some(stop.clone());
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let pick = |device: Option<&'static str>| {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            studio
+                .select_source_device(SourceKind::Capture, device)
+                .await
+        })
+    };
+    let first = pick(Some(SCREEN));
+    until_count(&backend, "preview.screen.start", 1).await;
+    let off = pick(None);
+    until_count(&backend, "preview.screen.stop", 1).await;
+    let on = pick(Some(SCREEN));
+    backend.with(|script| script.screen_start_waits = None);
+    start.notify_one();
+    first.await.unwrap().expect("the first pick lands");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        backend.count("preview.screen.start"),
+        1,
+        "On waits for the stop"
+    );
+    backend.with(|script| script.screen_stop_waits = None);
+    stop.notify_one();
+    off.await.unwrap().expect("Off lands");
+    on.await.unwrap().expect("On lands");
+    let last = backend
+        .calls()
+        .into_iter()
+        .rfind(|call| call.starts_with("preview.screen."));
+    assert_eq!(last.as_deref(), Some("preview.screen.start"));
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+}
+
+/// A recording owns its captures: an idle pick or refresh that ran late, or
+/// waited behind another start, neither starts nor ends one then.
+#[tokio::test]
+async fn a_running_recording_keeps_its_screen_capture_to_itself() {
+    const SCREEN: &str = "screen:screencapturekit:1";
+    for off in [false, true] {
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+            let mut config = capture_config_with_camera();
+            config["sources"]["screenId"] = json!(SCREEN);
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(config.to_string()),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        if off {
+            studio
+                .update_capture_config(|config| {
+                    config["sources"]["captureOff"] = json!(true);
+                    config["sources"]["screenId"] = Value::Null;
+                })
+                .await
+                .expect("Off lands");
+        }
+        let starts = backend.count("preview.screen.start");
+        studio.start_scene_captures().await;
+        assert_eq!(backend.count("preview.screen.start"), starts, "off: {off}");
+        assert_eq!(backend.count("preview.screen.stop"), 0, "off: {off}");
+    }
+}
+
+/// Off while the capture is still starting (a share dialog can keep it there
+/// for as long as nobody answers) does not wait for that start.
+#[tokio::test]
+async fn screen_off_does_not_wait_for_a_start_that_hangs() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.screen_start_waits = Some(release.clone());
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let picking = {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            studio
+                .select_source_device(SourceKind::Capture, Some(SCREEN))
+                .await
+        })
+    };
+    until_count(&backend, "preview.screen.start", 1).await;
+    let turning_off = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.select_source_device(SourceKind::Capture, None).await })
+    };
+    until_count(&backend, "preview.screen.stop", 1).await;
+    release.notify_one();
+    picking.await.unwrap().expect("the pick lands");
+    turning_off.await.unwrap().expect("Off lands");
+    // Whatever the start left behind is off too.
+    assert!(backend.count("preview.screen.stop") >= 1);
+    assert_eq!(backend.count("preview.screen.start"), 1);
 }
 
 /// The idle reload only commits the scene. The camera's capture must follow

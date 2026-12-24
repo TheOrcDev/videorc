@@ -804,6 +804,9 @@ impl<B: StudioBackend> Studio<B> {
     /// included. False, with the entry kept, when there is nothing to undo
     /// or the commit was refused.
     pub async fn undo_layout(self: &Arc<Self>) -> bool {
+        if self.layout_undo_available() && self.refuse_fixed_picture() {
+            return false;
+        }
         let (entry, current, session_active, on_stream) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -957,6 +960,9 @@ impl<B: StudioBackend> Studio<B> {
     /// (gone when neutral), then a quiet look-only transaction, so a drag
     /// never reopens the camera.
     pub async fn apply_camera_look(self: &Arc<Self>, look: Value) -> bool {
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let (camera_id, alias_id) = {
             let mut guard = self.lock();
             let inner = &mut *guard;

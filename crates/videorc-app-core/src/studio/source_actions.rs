@@ -227,12 +227,15 @@ impl<B: StudioBackend> Studio<B> {
     ) -> Result<(), String> {
         if let Some(blocked) = self.source_switch_reason(kind) {
             // A refusal is "can't now", never an error (plan 174 S2.4).
-            self.post(vec![NoticeCommand::Show(
-                ToastRequest::warning(blocked.clone())
-                    .id(BLOCKED_TOAST_ID)
-                    .description(live_sources::copy::TRY_AGAIN)
-                    .finish(),
-            )]);
+            let notice = ToastRequest::warning(blocked.clone()).id(BLOCKED_TOAST_ID);
+            // A fixed picture already says what to do.
+            let fixed = self.lock().fixed_picture_source_reason(kind).is_some();
+            let notice = if fixed {
+                notice
+            } else {
+                notice.description(live_sources::copy::TRY_AGAIN)
+            };
+            self.post(vec![NoticeCommand::Show(notice.finish())]);
             return Err(blocked);
         }
         if kind == SourceKind::Capture {
@@ -1266,6 +1269,9 @@ pub(super) fn source_switch_reason_of(
     }
     if start_in_flight || inner.session.start_pending() {
         return Some(live_sources::copy::SESSION_STARTING.into());
+    }
+    if let Some(reason) = inner.fixed_picture_source_reason(kind) {
+        return Some(reason.into());
     }
     inner.live_sources.reason(kind)
 }

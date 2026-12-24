@@ -8009,6 +8009,12 @@ impl CompositorRuntime {
         self.scene.as_ref()?.scene.as_ref()
     }
 
+    /// Whether the program scene shows this capture: a visible source names
+    /// it. An empty screen slot (Screen is Off) names none.
+    pub(crate) fn program_shows(&self, key: Option<&SourceKey>) -> bool {
+        scene_accepts_source(self.scene.as_ref(), key)
+    }
+
     pub(crate) fn source_edit_snapshot(&self) -> Option<CompositorSourceEdit> {
         let primary = self.scene.clone()?;
         primary.scene.as_ref()?;
@@ -24704,6 +24710,89 @@ mod tests {
             crate::say_point_ocr::Named::Ignored
         };
         assert_eq!(named, expected);
+    }
+
+    /// Point reads the screen only while the scene in use shows it. The
+    /// capture can still be open: kept for a switch back in a Camera only
+    /// scene (plan 231 D18), or just being ended by Screen Off.
+    #[tokio::test]
+    async fn the_screen_is_read_only_while_the_scene_shows_it() {
+        use crate::screen_frames::{Refused, read_latest_screen, screen_in_scene, still_in_scene};
+        const SCREEN: &str = "screen:1";
+        let state = test_state();
+        assert!(matches!(
+            read_latest_screen(&state).await,
+            Err(Refused::NoScreen)
+        ));
+        let video = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 8,
+            height: 4,
+            fps: 30,
+            bitrate_kbps: 6000,
+        };
+        crate::preview_screen::test_install_live_screen_generation(&state, SCREEN, 1, 1, &video)
+            .await;
+        let shows = async |preset, screen: Option<&str>| {
+            let snapshot = test_scene_snapshot(preset, screen, Some("camera:1"));
+            state.compositor.lock().await.scene = Some(snapshot);
+            screen_in_scene(&state).await.map(|_| ())
+        };
+        for (preset, screen) in [
+            // Screen Off: the slot is there, and empty.
+            (LayoutPreset::ScreenCamera, None),
+            (LayoutPreset::ScreenOnly, None),
+            // Camera only, the screen still chosen.
+            (LayoutPreset::CameraOnly, Some(SCREEN)),
+            // Another screen than the one that runs.
+            (LayoutPreset::ScreenCamera, Some("screen:2")),
+        ] {
+            assert_eq!(
+                shows(preset.clone(), screen).await,
+                Err(Refused::NotInScene),
+                "{preset:?} {screen:?}"
+            );
+            assert!(
+                matches!(read_latest_screen(&state).await, Err(Refused::NotInScene)),
+                "{preset:?} {screen:?}"
+            );
+        }
+        assert_eq!(
+            shows(LayoutPreset::ScreenCamera, Some(SCREEN)).await,
+            Ok(())
+        );
+        assert!(read_latest_screen(&state).await.is_ok());
+        // What was read stands only while that very capture is shown.
+        let read_from = screen_in_scene(&state).await.expect("the shown screen");
+        assert_eq!(still_in_scene(&state, &read_from).await, Ok(()));
+        assert_eq!(
+            shows(LayoutPreset::CameraOnly, Some(SCREEN)).await,
+            Err(Refused::NotInScene)
+        );
+        assert_eq!(
+            still_in_scene(&state, &read_from).await,
+            Err(Refused::NotInScene)
+        );
+        // Another screen took its place, in the scene and in the capture.
+        crate::preview_screen::test_install_live_screen_generation(
+            &state, "screen:2", 2, 1, &video,
+        )
+        .await;
+        assert_eq!(
+            shows(LayoutPreset::ScreenCamera, Some("screen:2")).await,
+            Ok(())
+        );
+        assert_eq!(
+            still_in_scene(&state, &read_from).await,
+            Err(Refused::NotInScene)
+        );
+        // No scene at all.
+        state.compositor.lock().await.scene = None;
+        assert!(matches!(
+            read_latest_screen(&state).await,
+            Err(Refused::NotInScene)
+        ));
+        crate::preview_screen::stop_preview_screen(&state).await;
     }
 
     /// Point places the pointer where Focus zoom does: not over a window
