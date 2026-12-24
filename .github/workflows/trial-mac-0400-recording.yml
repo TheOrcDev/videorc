@@ -1,0 +1,136 @@
+# Trial (0.40.0), never merged: smoke:recording-studio and smoke:recording-matrix on a hosted Mac, on the
+# tree that is about to be released, with the matrix on main without #3442 beside it.
+name: Trial Mac 0.40.0 recording
+on:
+  push:
+    branches: [trial/0400-mac-recording]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: ${{ matrix.name }}
+    runs-on: macos-15
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: matrix-final, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: matrix }
+          - {
+              name: matrix-main-without-3442,
+              ref: de7e14aff2fc317645827c75674490c6cbd88bd3,
+              part: matrix
+            }
+          - { name: studio-app-1, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: app1 }
+          - { name: studio-app-2, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: app2 }
+          - { name: studio-headless, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: headless }
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      # The tree itself, without this workflow file: the script tests read the real workflow set.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Backend and Preview helper
+        timeout-minutes: 80
+        run: |
+          set -euo pipefail
+          cargo build -p videorc-backend --bin videorc-backend
+          if [ "${{ matrix.part }}" = headless ]; then cargo test -p videorc-backend --bin videorc-backend --no-run; fi
+          pnpm build:native-preview-addon
+      - name: Checks
+        timeout-minutes: 125
+        env:
+          PART: ${{ matrix.part }}
+          EVIDENCE: ${{ runner.temp }}/evidence
+        run: |
+          mkdir -p "$EVIDENCE"
+          if [ "$PART" = matrix ]; then
+            VIDEORC_SMOKE_OUTPUT_DIR="$EVIDENCE" VIDEORC_MATRIX_PRINT_BRIDGE_DIAGNOSTICS=1 pnpm smoke:recording-matrix
+            exit
+          fi
+          cat > "$RUNNER_TEMP/part.mjs" <<'JS'
+          import { spawn } from 'node:child_process'
+          import { mkdirSync } from 'node:fs'
+          const { buildRecordingStudioGateSteps: plan, recordingStudioStepEnv } = await import(`${process.cwd()}/scripts/lib/recording-studio-gates.mjs`)
+          const headless = plan({ includeAppSmoke: false })
+          const names = new Set(headless.map((s) => s.label))
+          const app = plan({ includeAppSmoke: true }).filter((s) => !names.has(s.label))
+          const steps = { headless, app1: app.slice(0, 14), app2: app.slice(14) }[process.env.PART]
+          const rows = []
+          for (const [i, step] of steps.entries()) {
+            // Runs on its own in trial/0400-mac-sepsrc.
+            if (step.args.includes('smoke:separate-source-runtime')) { rows.push(`SKIPPED ${step.label}`); continue }
+            const dir = `${process.env.EVIDENCE}/${String(i + 1).padStart(2, '0')}-${step.args.at(-1).replace(/[^a-zA-Z0-9-]+/g, '-')}`
+            mkdirSync(dir, { recursive: true })
+            console.log(`\n##[group]${step.label}`)
+            const at = Date.now()
+            const code = await new Promise((done) => {
+              const child = spawn(step.command, step.args, {
+                stdio: 'inherit',
+                detached: true,
+                env: recordingStudioStepEnv(step, process.env, { VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir })
+              })
+              const late = setTimeout(() => { console.log('OVER 20 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 20 * 60_000)
+              child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
+              child.on('close', (c, s) => { clearTimeout(late); done(c ?? s) })
+            })
+            console.log('##[endgroup]')
+            rows.push(`${code === 0 ? 'PASS' : `FAIL(${code})`} ${Math.round((Date.now() - at) / 1000)}s ${step.label}`)
+            console.log(`STEP ${rows.at(-1)}`)
+          }
+          console.log(`\n=== RESULT ${process.env.PART}\n${rows.join('\n')}`)
+          process.exit(rows.some((r) => r.startsWith('FAIL')) ? 1 : 0)
+          JS
+          node "$RUNNER_TEMP/part.mjs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.md
+          if-no-files-found: warn
+          retention-days: 14
