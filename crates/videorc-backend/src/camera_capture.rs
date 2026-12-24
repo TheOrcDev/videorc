@@ -1725,7 +1725,7 @@ mod macos {
                 entry.is_continuity,
                 &io_devices,
             );
-            topologies.insert(format_native_camera_id(&entry.unique_id), topo);
+            topologies.insert(native_camera_device_id(&entry.unique_id), topo);
         }
         crate::camera_topology::global_topology_cache().replace_all(topologies);
 

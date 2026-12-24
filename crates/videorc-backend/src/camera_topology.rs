@@ -2090,7 +2090,8 @@ pub mod windows_cfgmgr {
                     .cast::<USB_NODE_CONNECTION_INFORMATION_EX>()
                     .read_unaligned()
             };
-            (info_ex.ConnectionStatus == DeviceConnected).then_some(info_ex.Speed)
+            let (status, speed) = (info_ex.ConnectionStatus, info_ex.Speed);
+            (status == DeviceConnected).then_some(speed)
         } else {
             None
         };

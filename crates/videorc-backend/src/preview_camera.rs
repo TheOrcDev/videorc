@@ -9605,8 +9605,8 @@ mod macos {
     };
     use objc2_core_foundation::{CFString, CFType};
     use objc2_core_media::{
-        CMClock, CMFormatDescriptionGetMediaSubType, CMSampleBuffer, CMSyncConvertTime, CMTime,
-        CMVideoFormatDescriptionGetDimensions, kCMSampleBufferAttachmentKey_DroppedFrameReason,
+        CMClock, CMSampleBuffer, CMSyncConvertTime, CMTime, CMVideoFormatDescriptionGetDimensions,
+        kCMSampleBufferAttachmentKey_DroppedFrameReason,
         kCMSampleBufferDroppedFrameReason_Discontinuity,
         kCMSampleBufferDroppedFrameReason_FrameWasLate,
         kCMSampleBufferDroppedFrameReason_OutOfBuffers,
@@ -10063,7 +10063,7 @@ mod macos {
             let native_format = formats.objectAtIndex(index);
             let description = unsafe { native_format.formatDescription() };
             let dimensions = unsafe { CMVideoFormatDescriptionGetDimensions(&description) };
-            let subtype = unsafe { CMFormatDescriptionGetMediaSubType(&description) };
+            let subtype = unsafe { description.media_sub_type() };
             let pixel_format =
                 crate::camera_topology::CameraPixelFormat::from_fourcc(&subtype.to_be_bytes());
             let ranges = unsafe { native_format.videoSupportedFrameRateRanges() };
