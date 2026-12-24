@@ -102,6 +102,8 @@ const SPEECH_SECONDS = 1.2
 /** How long after the speech began the pointer leaves, then the words come. */
 const POINTER_LEAVES_AFTER_SECONDS = 1.9
 const AWAY = { x: 0.5, y: 0.5 }
+/** The test window: 16:9, and small enough for a hosted Mac's display of 1024 x 768 points. */
+const PANEL_SIZE = { width: 960, height: 540 }
 
 for (const directory of [outputRoot, userDataDir]) mkdirSync(directory, { recursive: true })
 const log = (line) => console.log(`[point] ${line}`)
@@ -501,8 +503,14 @@ async function windowPass() {
   const directory = join(outputRoot, 'window')
   mkdirSync(directory, { recursive: true })
   const { apps } = buildFixtureApps({ outputDir: join(outputRoot, 'fixture-apps') })
-  const panel = await launchFixtureApp(apps.alpha, { x: 60, y: 60, args: ['--panel', 'point'] })
+  const panel = await launchFixtureApp(apps.alpha, {
+    ...{ x: 40, y: 40, ...PANEL_SIZE },
+    args: ['--panel', 'point']
+  })
   try {
+    // Every place below counts on a window that fills the picture. macOS shrinks
+    // one that is wider than the display.
+    assert.deepEqual(panel.frame, PANEL_SIZE, 'the test window does not fit this display')
     // A window that just opened may miss the first lists.
     let devices = []
     let shared
@@ -704,7 +712,12 @@ async function clipsPass() {
   fake.state.realtimeAvailable = true
   await command('studio-capture-configure', {
     config: {
-      sources: { testPattern: true, microphoneId: MICROPHONE_ID },
+      sources: {
+        // The window of the pass before is closed, its camera no longer needed.
+        ...{ screenId: null, windowId: null, cameraId: null },
+        testPattern: true,
+        microphoneId: MICROPHONE_ID
+      },
       layout: { layoutPreset: 'screen-only' }
     }
   })
@@ -713,7 +726,11 @@ async function clipsPass() {
     (status) => status?.state === 'on' && status.replayOnly && status.sessionId,
     'Clips to run with nothing recording',
     60_000
-  )
+  ).catch(async (error) => {
+    // Only the app knows why it does not start them.
+    const { clips, lastError } = await command('studio-state')
+    throw new Error(`${error.message}; the app says ${JSON.stringify({ clips, lastError })}`)
+  })
   assert.equal((await ask('point.get')).enabled, true, 'Point must be on')
   log('10 speech while only Clips runs')
   const sent = () => ({
