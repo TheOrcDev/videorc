@@ -1000,6 +1000,13 @@ impl<B: StudioBackend> Studio<B> {
         self.publish();
     }
 
+    /// Whether a ring the compositor can't draw records the display through
+    /// FFmpeg itself (a Mac does). For a test on another platform.
+    #[doc(hidden)]
+    pub fn set_clips_own_capture(&self, on: bool) {
+        self.lock().clips.own_capture = on;
+    }
+
     /// Updates room camera hold (`roomHoldsTheCamera`) and open-room clip
     /// availability (`room.phase === 'open'`) from `cloud.state`.
     pub(super) fn set_clips_room_state(&self, room_holds_camera: bool, room_open: bool) {

@@ -116,6 +116,9 @@ struct Script {
     /// Clips request made.
     replay_status: Option<Value>,
     clips_calls: Vec<(String, Value)>,
+    /// What each `clip.mark` saves from: the layout the running ring started
+    /// with, as a ring with a fixed picture keeps it.
+    clips_show: Vec<Value>,
     /// S1.6b part 5e: the ScreenCaptureKit windows `devices.list` lists
     /// after the other devices (id, name); `sources.resolve_app_window`'s
     /// answer (none: not connected) and every request it got; and
@@ -770,6 +773,13 @@ impl StudioBackend for Scripted {
     async fn clips_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
         let mut script = self.script.lock().unwrap();
         script.clips_calls.push((method.to_string(), params));
+        if method == "clip.mark" {
+            let shows = script
+                .started_with
+                .last()
+                .map_or(Value::Null, |started| json!(started.layout));
+            script.clips_show.push(shows);
+        }
         match method {
             "replay.status" => script
                 .replay_status
@@ -4071,12 +4081,59 @@ async fn nothing_changes_the_scene_while_the_recordings_picture_is_fixed() {
     assert!(apply(&studio, "default-screen-only").await);
 }
 
+/// [`capture_config_with_camera`] at 4K and 60 fps, where a Mac's Clips ring
+/// records the display through FFmpeg itself.
+fn capture_config_4k60() -> Value {
+    let mut config = capture_config_with_camera();
+    config["video"] = json!({ "width": 3840, "height": 2160, "fps": 60, "bitrateKbps": 60000 });
+    config
+}
+
+/// Such a ring keeps the picture it started with, so Camera only ends it and
+/// starts another one. A clip saved then comes from the new ring, which never
+/// had the screen.
+#[tokio::test]
+async fn a_clip_saved_after_camera_only_comes_from_a_ring_without_the_screen() {
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    studio.set_clips_own_capture(true);
+    let ring = || {
+        Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })
+    };
+    backend.with(|script| {
+        script.start_answers = [ring(), ring()].into();
+        script.stop_answers = [Ok(status(RecordingState::Idle, None))].into();
+    });
+    studio.clips_due().await;
+    let save = async || {
+        studio.mark_clip(None).await;
+        let script = backend.script.lock().unwrap();
+        script.clips_show.last().expect("a clip")["layoutPreset"].clone()
+    };
+    assert_eq!(save().await, "screen-camera");
+
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    for _ in 0..40 {
+        if backend.count("session.start") > 1 {
+            break;
+        }
+        studio.clips_due().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(save().await, "camera-only");
+    assert_eq!(backend.count("session.stop"), 1, "the old ring ended");
+    assert_eq!(backend.count("session.start"), 2, "one new ring");
+}
+
 /// With only Clips running the streamer is idle. The backend says the same
 /// about the ring's picture (4K at 60 fps on a Mac), but nothing is refused:
 /// the Preview follows, and the ring starts again with the new picture.
 #[tokio::test]
 async fn a_clips_ring_with_a_fixed_picture_refuses_nothing() {
-    let (backend, studio, _) = clips_studio(capture_config_with_camera()).await;
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
     backend.with(|script| {
         script.start_answers = [Ok(RecordingStatus {
             accepts_live_scene_edits: Some(false),
