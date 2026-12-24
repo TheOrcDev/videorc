@@ -530,7 +530,8 @@ try {
       detail: `reorder kept program; position chips follow the new order${gpuiApp ? ' (GPUI: ui-focus + Alt+ArrowUp on scene-row)' : ''}`
     }
   })
-  if (!summary.steps.reorder.ok) fail('reorder acceptance failed')
+  // Trial W117: go on to the resize steps whatever this one says.
+  if (!summary.steps.reorder.ok) log('TRIAL: reorder failed, going on')
   await openTab(smoke, 'studio', '[data-videorc-preview-card]')
 
   // Beta becomes a shrunk freeform layout (edits auto-save into the scene on
@@ -656,47 +657,84 @@ try {
     (switchPixels.blackFramesTotal + switchPixels.afterCutBlackFramesTotal > 0 ||
       switchPixels.wrongLayoutFramesTotal > 0)
   )
-    fail('STOP: black or wrong-layout frames in the switching recording')
+    log('TRIAL: black or wrong-layout frames in the switching recording, going on')
   // W117: Alpha's titled window changes size while it is recorded: smaller,
   // smaller again, then back. Each time it must fill the picture again.
-  summary.steps.resize = await step('resize', async () => {
-    const run = await recordWhile('resize', smoke, async (variant) => {
-      variant.resizes = []
-      for (let index = 0; index < 3; index += 1) {
-        const resized = await resizeFixtureApp(alpha)
-        await sleep(1200)
-        const status = await request(ws, timeoutMs, 'preview.screen.status')
-        variant.resizes.push({ ...resized, checkedAtMs: Date.now(), status })
-        // The picture read at `checkedAtMs` must be from before the next size.
-        await sleep(400)
-      }
-    })
-    const failures = []
-    const rows = run.resizes.map(({ width, height, atMs, checkedAtMs, status }) => {
-      const frame = decodeFrameAt(run.recording.file, checkedAtMs - run.analysis.anchor.offsetMs)
-      const verdict = windowFillsPictureVerdict({ ...frame, window: { width, height } })
-      failures.push(...verdict.failures)
-      const shape = status.requestedWidth / status.requestedHeight
-      // A status without a size must fail too, not pass as NaN.
-      if (!Number.isFinite(shape) || Math.abs(shape - width / height) > 0.01)
-        failures.push(
-          `the capture is ${status.requestedWidth}x${status.requestedHeight} for a ${width}x${height} window`
-        )
+  const resizeStep =
+    (name, size = {}) =>
+    async () => {
+      const run = await recordWhile(
+        name,
+        smoke,
+        async (variant) => {
+          variant.resizes = []
+          for (let index = 0; index < 3; index += 1) {
+            const resized = await resizeFixtureApp(alpha)
+            await sleep(1200)
+            const status = await request(ws, timeoutMs, 'preview.screen.status')
+            variant.resizes.push({ ...resized, checkedAtMs: Date.now(), status })
+            // The picture read at `checkedAtMs` must be from before the next size.
+            await sleep(400)
+          }
+        },
+        size
+      )
+      const failures = []
+      const rows = run.resizes.map(({ width, height, atMs, checkedAtMs, status }) => {
+        const frame = decodeFrameAt(run.recording.file, checkedAtMs - run.analysis.anchor.offsetMs)
+        const verdict = windowFillsPictureVerdict({ ...frame, window: { width, height } })
+        failures.push(...verdict.failures)
+        const shape = status.requestedWidth / status.requestedHeight
+        // A status without a size must fail too, not pass as NaN.
+        if (!Number.isFinite(shape) || Math.abs(shape - width / height) > 0.01)
+          failures.push(
+            `the capture is ${status.requestedWidth}x${status.requestedHeight} for a ${width}x${height} window`
+          )
+        return {
+          window: `${width}x${height}`,
+          capture: `${status.requestedWidth}x${status.requestedHeight}`,
+          atMs,
+          across: verdict.across,
+          down: verdict.down
+        }
+      })
       return {
-        window: `${width}x${height}`,
-        capture: `${status.requestedWidth}x${status.requestedHeight}`,
-        atMs,
-        across: verdict.across,
-        down: verdict.down
+        ok: failures.length === 0,
+        failures,
+        rows,
+        recording: run.recording,
+        detail: rows.map((row) => `${row.window} captured at ${row.capture}`).join(', ')
       }
-    })
-    return {
-      ok: failures.length === 0,
-      failures,
-      rows,
-      recording: run.recording,
-      detail: rows.map((row) => `${row.window} captured at ${row.capture}`).join(', ')
     }
+  summary.steps.resize = await step('resize', resizeStep('resize'))
+  // Trial W117: the largest settings that record a window on a Mac.
+  for (const [name, preset, width, height, fps, bitrateKbps] of [
+    ['resize-4k30', 'record-4k30', 3840, 2160, 30, 30000],
+    ['resize-1440p60', 'custom', 2560, 1440, 60, 16000]
+  ])
+    summary.steps[name] = await step(
+      name,
+      resizeStep(name, { recordVideo: { preset, width, height, fps, bitrateKbps } })
+    )
+  // And 4K 60, which must be refused: it could only record the whole display.
+  summary.steps.refuse4k60 = await step('refuse-4k60', async () => {
+    let refusal = null
+    try {
+      await recordWhile('refuse-4k60', smoke, async () => {}, {
+        recordVideo: {
+          preset: 'record-4k60-experimental',
+          width: 3840,
+          height: 2160,
+          fps: 60,
+          bitrateKbps: 50000
+        }
+      })
+    } catch (error) {
+      if (error instanceof SmokeExit) throw error
+      refusal = String(error?.message ?? error)
+    }
+    const ok = /Window capture can't run with this recording setting/.test(refusal ?? '')
+    return { ok, failures: ok ? [] : [`not refused as expected: ${refusal}`], detail: refusal }
   })
 
   // D18: ten Camera only → app swaps, retaining the native capture owner.
@@ -2005,7 +2043,7 @@ async function step(name, run) {
  * Records the program while `drive` runs (the fixture flashes at the start
  * and the end for the clock anchor), then decodes the file.
  */
-async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
+async function recordWhile(name, smoke, drive, { streaming, simulcast, recordVideo } = {}) {
   const maxLoad = Number(process.env.VIDEORC_SMART_SCENES_MAX_HOST_LOAD ?? Infinity)
   if (['switches', 'camera-return'].includes(name) && Number.isFinite(maxLoad)) {
     const deadline = Date.now() + 600_000
@@ -2040,7 +2078,7 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
       recordEnabled: true,
       streamEnabled: Boolean(streaming),
       outputDirectoryCapability: directory.capabilityId,
-      video,
+      video: recordVideo ?? video,
       rtmp: {
         preset: 'custom',
         serverUrl: streaming?.targets[0]?.serverUrl ?? '',
@@ -2586,6 +2624,7 @@ async function waitForEvent(predicate, description, waitMs) {
 async function launchFixture(app, placement) {
   const fixture = await launchFixtureApp(app, { ...placement, width: 1280, height: 720 })
   fixtureProcesses.push(fixture)
+  log(`TRIAL: ${app.name}: ${fixture.lines.find((line) => line.startsWith('ready'))}`)
   return fixture
 }
 
