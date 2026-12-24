@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Focusable, FontWeight, Role, SharedString, div, prelude::*, px};
+use gpui::{Focusable, FontWeight, Role, ScrollHandle, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
     noise::{self, NoiseCleanupAction, latest_job_for_session},
@@ -90,6 +90,7 @@ impl LibraryScreen {
                     if extend {
                         self.pick(&id, v::PickModifier::Range, cx);
                     }
+                    self.show_row = Some(id);
                 }
             }
             v::KeyCommand::Toggle => {
@@ -766,21 +767,50 @@ impl Render for LibraryScreen {
                     ],
                 ));
             let focused = self.focus.is_focused(window);
-            let last = view.rows.len() - 1;
+            let total = view.rows.len();
+            // Kept by the list, not the page: a Library left and opened again
+            // starts at its top.
+            self.scroll = window
+                .use_keyed_state("library-rows-scroll", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            self.scroll_to_shown_row(&view.rows, window);
+            let drawn = rows::drawn_rows(
+                total,
+                -f32::from(self.scroll.offset().y),
+                f32::from(window.viewport_size().height),
+                view.rows.iter().position(|row| row.active),
+            );
             let mut rows = div()
                 .id("library-recording-list")
                 .role(Role::List)
                 .aria_label("Recordings")
-                .flex()
-                .flex_col();
-            for (index, row) in view.rows.iter().enumerate() {
-                rows = rows.child(self.row(row, index == last, focused, actions_width, t, cx));
+                .relative()
+                .w_full()
+                .h(px(rows::list_height(total)));
+            for index in drawn {
+                rows = rows.child(
+                    div()
+                        .absolute()
+                        .top(px(index as f32 * rows::ROW_HEIGHT))
+                        .left_0()
+                        .right_0()
+                        .child(self.row(
+                            &view.rows[index],
+                            (index, total),
+                            focused,
+                            actions_width,
+                            t,
+                            cx,
+                        )),
+                );
             }
             panel = panel.child(header).child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(ScrollArea::new("library-scroll").child(rows)),
+                div().flex_1().min_h(px(0.)).child(
+                    ScrollArea::new("library-scroll")
+                        .handle(self.scroll.clone())
+                        .child(rows),
+                ),
             );
         }
         // The honest storage footer: real totals, and Load more.
@@ -875,6 +905,28 @@ impl Render for LibraryScreen {
 }
 
 impl LibraryScreen {
+    /// Scrolls to the row asked for, once: when the list has been laid out,
+    /// so its height is known, and has the row (a recording just finished
+    /// may not be listed yet).
+    fn scroll_to_shown_row(&mut self, rows: &[p::RowView], window: &mut Window) {
+        let Some(id) = &self.show_row else { return };
+        let Some(index) = rows.iter().position(|row| row.id == *id) else {
+            return;
+        };
+        let view = self.scroll.bounds().size;
+        if view.width <= px(0.) {
+            window.on_next_frame(|window, _| window.refresh());
+            return;
+        }
+        self.show_row = None;
+        let offset = self.scroll.offset();
+        let scrolled = -f32::from(offset.y);
+        let to = rows::scroll_to_show(index, rows.len(), scrolled, f32::from(view.height));
+        if to != scrolled {
+            self.scroll.set_offset(gpui::point(offset.x, px(-to)));
+        }
+    }
+
     /// `LibraryRow`: one recording on the table's columns
     /// (`LIBRARY_ROW_CLASS`: `border-b py-2`, the accent on hover and
     /// selection).
@@ -882,7 +934,7 @@ impl LibraryScreen {
     fn row(
         &self,
         row: &p::RowView,
-        last: bool,
+        (index, total): (usize, usize),
         focused: bool,
         actions_width: f32,
         t: &'static Theme,
@@ -1139,13 +1191,19 @@ impl LibraryScreen {
         let ring = row.active && focused && self.keyboard_focus;
         let line = div()
             .id(SharedString::from(format!("session-{id}")))
+            .debug_selector(|| format!("session-{id}"))
             .role(Role::ListItem)
             .aria_label(row.title.clone())
+            // Only the rows near the view are nodes: this one says which it is.
+            .aria_position_in_set(index + 1)
+            .aria_size_of_set(total)
             .aria_selected(row.selected)
             .when(row.active && focused, |line| line.aria_active_descendant())
             .w_full()
             .py(px(8.))
-            .when(!last, |line| line.border_b_1().border_color(hsla(t.border)))
+            .when(index + 1 < total, |line| {
+                line.border_b_1().border_color(hsla(t.border))
+            })
             .when(highlight, |line| line.bg(hsla(t.accent)))
             .when(ring, |line| {
                 line.shadow(vec![videorc_kit::chrome::focus_ring(t)])

@@ -121,6 +121,32 @@ Decision, in order:
 2. **Moving sources: cache the views around the Preview.** Wrap the sidebar, status bar and the Studio's panes other than the Preview in `AnyView::cached`, so that a frame rebuilds the Preview's own subtree and the root. A cached pane is reused until its entity notifies. Expected saving: up to about 2 ms a frame, roughly 6% of a core at 30 fps, and every other redraw cause (the recording clock, meters) gets cheaper too. Risk: a pane whose state changes without notifying its own view goes stale. Each wrapped view needs a test that a change to its state repaints it. Verify with `--phases ui` (Studio frame build) and `--phases idle` against a source the Preview shows: the S2.3 fixture or a labelled debug backend.
 3. **Not now: reusing one texture.** GPUI has no in-place atlas update for a `RenderImage`, so it needs a GPUI patch and saves only the allocation; the upload stays. A native presenter (a swapchain or DirectComposition visual over the slot, as macOS's layer) would remove the window work entirely, at a large cost. Revisit only if the ~1.7 ms left after step 2 still shows on weak iGPUs.
 
+## Library: only the rows near the view are drawn · 2026-12-23
+
+The Library built and laid out every loaded recording on every frame. It loads 50 at a time, so `perf:gpui --library-rows 500` seeds 500 and scrolls 50: plan 261's 10.6 ms a scroll frame (S7) is the cost of 50 rows, and each Load more adds as much again.
+
+A row is one height, so the list now draws the rows from the top of the view down a window's height, four more at each end, and the active row (the screen reader's). Each node says its place in the whole list. The arrow keys and "show this recording" now scroll to their row; before, they moved to a row that could be out of view.
+
+The real page in a test window, no text shaping and no GPU, optimised build, two runs of 60 frames each:
+
+| Recordings loaded | Before        | After       |
+| ----------------- | ------------- | ----------- |
+| 10                | 1.4, 1.4 ms   | 1.9, 1.8 ms |
+| 50                | 6.7, 5.4 ms   | 4.2, 3.3 ms |
+| 200               | 31.7, 29.2 ms | 4.9, 4.6 ms |
+| 500               | 78.0, 78.1 ms | 6.5, 6.0 ms |
+
+The app itself on the Core Ultra 7 270K Plus PC, optimised builds with debug assertions (a release build has no accessibility tree on Windows for the bench to click), 500 recordings in the database, order before, after, after, before. A scroll frame, p50:
+
+| Recordings loaded | Before        | After       |
+| ----------------- | ------------- | ----------- |
+| 50                | 8.9, 8.7 ms   | 4.9, 4.8 ms |
+| 200               | 48.9, 48.6 ms | 6.0, 6.4 ms |
+
+With 200 loaded the app's private memory read 122 MB before and 77 to 81 MB after.
+
+Repeat the test-window numbers with `cargo test -p videorc-app -- --ignored --nocapture a_library_frame_by_rows`. The page's own facts are still worked out for every recording each frame, 1.3 to 1.8 ms at 500.
+
 ## Shared performance follow-up
 
 Use [Plan 261](https://github.com/TheOrcDev/videorc/blob/b7924d69d/plans/261-make-the-app-100x-faster.md) for these existing work items. Run the same workload on each OS and compare changes within each machine. Pick the largest measured delay first. These are separate follow-ups outside the Windows recording patch.

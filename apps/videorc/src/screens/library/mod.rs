@@ -7,8 +7,9 @@ mod cloud_iso;
 mod cloud_markers;
 pub mod files;
 mod render;
+mod rows;
 
-use gpui::{Context, Entity, FocusHandle, Focusable, Window, prelude::*};
+use gpui::{Context, Entity, FocusHandle, Focusable, ScrollHandle, Window, prelude::*};
 use std::{collections::BTreeSet, future::Future, sync::Arc};
 use videorc_app_core::library::{
     Library,
@@ -61,6 +62,14 @@ pub struct LibraryScreen {
     cloud_archive_error: Option<String>,
     /// Cloud -> Separate files: the shows last asked about their files.
     cloud_iso_shows: Vec<String>,
+    /// The drawn list's scroll.
+    scroll: ScrollHandle,
+    /// The row the next frame scrolls to: the arrow keys' or "show this
+    /// recording"'s.
+    show_row: Option<String>,
+    /// The recordings a test shows, with no backend to list them.
+    #[cfg(test)]
+    test_data: Option<videorc_app_core::library::LibraryData>,
     #[cfg(debug_assertions)]
     smoke_cloud_seed: Option<videorc_app_core::studio::cloud_clips::SmokeCloudLibrarySeed>,
     #[cfg(debug_assertions)]
@@ -341,6 +350,10 @@ impl LibraryScreen {
             cloud_archive_busy: false,
             cloud_archive_error: None,
             cloud_iso_shows: Vec::new(),
+            scroll: ScrollHandle::new(),
+            show_row: None,
+            #[cfg(test)]
+            test_data: None,
             #[cfg(debug_assertions)]
             smoke_cloud_seed: None,
             #[cfg(debug_assertions)]
@@ -358,7 +371,10 @@ impl LibraryScreen {
         screen
     }
     fn view(&self) -> LibraryView {
+        #[cfg(not(test))]
         let data = self.core.data();
+        #[cfg(test)]
+        let data = self.test_data.clone().unwrap_or_else(|| self.core.data());
         let snapshot = self.studio.snapshot();
         p::library_view(&p::ViewInput {
             data: data.facts(),
@@ -383,6 +399,7 @@ impl LibraryScreen {
             self.cloud_shown = false;
             self.core.cloud_view_shown(false);
             self.ui.focus_session(id);
+            self.show_row = Some(id.to_string());
             self.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -411,6 +428,9 @@ impl LibraryScreen {
         .detach();
     }
     fn pick(&mut self, id: &str, modifier: v::PickModifier, cx: &mut Context<Self>) {
+        // Picking takes over from a "show this recording" still waiting for
+        // its row to be listed.
+        self.show_row = None;
         let view = self.view();
         let ordered = view.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let selectable = view
@@ -487,3 +507,6 @@ impl p::LibrarySession for Session<'_> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
