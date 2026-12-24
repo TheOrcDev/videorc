@@ -8913,6 +8913,7 @@ mod macos {
         }
 
         #[test]
+        #[expect(clippy::disallowed_methods, reason = "each behind its version")]
         fn a_capture_still_gets_every_setting_this_macos_has() {
             let configuration = unsafe { SCStreamConfiguration::new() };
             configure_stream(&configuration, &window_request());
@@ -9571,6 +9572,10 @@ mod macos {
                     );
                 }
                 ShareableContentQuery::CurrentProcessContent => {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "only queried where `lists_one_process` says so"
+                    )]
                     SCShareableContent::getCurrentProcessShareableContentWithCompletionHandler(
                         &handler,
                     );
@@ -9616,6 +9621,7 @@ mod macos {
             stream_config.setCapturesAudio(false);
             // macOS 14+. A setter this macOS lacks ends the whole backend.
             if stream_config.respondsToSelector(sel!(setPreservesAspectRatio:)) {
+                #[expect(clippy::disallowed_methods, reason = "asked for just above")]
                 stream_config.setPreservesAspectRatio(capture_request.preserves_aspect_ratio);
             }
             // `setCaptureMicrophone` (macOS 15+) is deliberately not called:
