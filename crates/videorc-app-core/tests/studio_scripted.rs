@@ -87,6 +87,8 @@ struct Script {
     /// Scripted replies for `preview.camera.start`, in order (none left: the
     /// default live reply).
     camera_start_answers: VecDeque<Result<Value, RpcError>>,
+    /// How long the engine takes to answer `preview.camera.start`.
+    camera_start_hold: Option<std::time::Duration>,
     /// When set, `session.start` refuses with the real backend's no-camera-frame
     /// message unless this flag is true when `session.start` arrives.
     require_camera_frame_for_start: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -238,6 +240,12 @@ impl StudioBackend for Scripted {
         params: Value,
     ) -> Result<Value, RpcError> {
         self.note(method);
+        if method == "preview.camera.start" {
+            let hold = self.script.lock().unwrap().camera_start_hold;
+            if let Some(hold) = hold {
+                tokio::time::sleep(hold).await;
+            }
+        }
         let mut script = self.script.lock().unwrap();
         match method {
             "preview.camera.start" | "preview.camera.stop" => {
@@ -11822,4 +11830,143 @@ async fn record_after_backend_restart_starts_camera_instead_of_trusting_stale_li
 
     assert_eq!(outcome, StartOutcome::Started);
     assert_eq!(backend.count("preview.camera.start"), 1);
+}
+
+fn cold_camera_status(state: &str, frames: u64) -> Value {
+    json!({"state": state, "cameraId": "camera:1", "framesCaptured": frames, "updatedAt": "2026-12-24T02:15:11Z"})
+}
+/// Record pressed on a cold camera, one second into the wait.
+/// `held`: the engine answers the camera start only after this long (macOS, Linux).
+async fn record_behind_a_cold_camera(
+    held: Option<std::time::Duration>,
+) -> (
+    Arc<Scripted>,
+    Arc<Studio<Scripted>>,
+    tokio::task::JoinHandle<StartOutcome>,
+) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.camera_start_hold = held;
+        script.camera_start_answers.push_back(Ok(if held.is_some() {
+            cold_camera_status("live", 1)
+        } else {
+            cold_camera_status("starting", 0)
+        }));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let starter = studio.clone();
+    let start = tokio::spawn(async move { starter.start_recording().await });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(backend.count("preview.camera.start"), 1);
+    assert_eq!(backend.count("session.start"), 0, "still waiting");
+    (backend, studio, start)
+}
+async fn first_camera_frame(studio: &Arc<Studio<Scripted>>) {
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.camera.status".to_string(),
+            payload: cold_camera_status("live", 1),
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn blur_picked_during_the_wait_is_in_the_start() {
+    let (backend, studio, start) = record_behind_a_cold_camera(None).await;
+    let picker = studio.clone();
+    let pick = tokio::spawn(async move {
+        picker
+            .apply_camera_background(&json!({"mode": "blur", "blurPct": 80, "edges": "balanced"}))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    first_camera_frame(&studio).await;
+    assert_eq!(start.await.unwrap(), StartOutcome::Started);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), pick).await;
+    let script = backend.script.lock().unwrap();
+    assert!(
+        script.started_with[0].layout.camera_background.is_some(),
+        "session.start must carry the blur picked during the wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mute_during_the_wait_is_in_the_start() {
+    let (backend, studio, start) = record_behind_a_cold_camera(None).await;
+    assert!(
+        studio
+            .set_microphone_muted(videorc_app_core::studio::MicrophoneMode::Mute)
+            .await
+    );
+    first_camera_frame(&studio).await;
+    assert_eq!(start.await.unwrap(), StartOutcome::Started);
+    let script = backend.script.lock().unwrap();
+    assert!(
+        script.started_with[0].audio.microphone_muted,
+        "the recording must start muted"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_while_the_engine_opens_the_camera_ends_the_start_soon() {
+    let (backend, studio, start) =
+        record_behind_a_cold_camera(Some(std::time::Duration::from_secs(7))).await;
+    let pressed = tokio::time::Instant::now();
+    studio.stop().await;
+    assert_eq!(start.await.unwrap(), StartOutcome::Cancelled);
+    assert_eq!(backend.count("session.start"), 0);
+    assert!(
+        pressed.elapsed() < std::time::Duration::from_secs(1),
+        "Stop took {:?}",
+        pressed.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn go_live_with_cold_camera_starts_camera_and_waits_for_first_frame() {
+    let camera_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut capture = capture_config_with_twitch();
+    capture["sources"] = screen_and_camera()["sources"].clone();
+    capture["layout"] = screen_and_camera()["layout"].clone();
+
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture.to_string()),
+        );
+        script.require_camera_frame_for_start = Some(camera_ready.clone());
+        script
+            .camera_start_answers
+            .push_back(Ok(cold_camera_status("starting", 0)));
+        script.start_answers.push_back(Ok(live("live-cold-cam")));
+    });
+
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    let starter = studio.clone();
+    let start = tokio::spawn(async move { starter.start_livestream(None).await });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        backend.count("preview.camera.start"),
+        1,
+        "Go Live must start the cold camera before building/sending session.start"
+    );
+    assert_eq!(
+        backend.count("session.start"),
+        0,
+        "still waiting for frame 1"
+    );
+
+    camera_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    first_camera_frame(&studio).await;
+
+    assert_eq!(start.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("session.start"), 1);
 }

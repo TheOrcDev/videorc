@@ -6,8 +6,8 @@
 //! or before a cold, slow camera (3 to 4 s) had delivered its first picture,
 //! and the backend's 750 ms bridge check refused with "no frames".
 //!
-//! `prepare_session_camera_capture` runs alongside screen preparation right
-//! before `session.start`:
+//! `start_session_camera` runs before the start's request is built, so what
+//! is chosen while it waits (a blur, a mute) is in the request:
 //! - Never starts a camera that is Off or not drawn by the session's scene.
 //! - Sends the session's `params.layout`, which already passed through
 //!   `camera_output_layout`, so any saved blur or background is armed on the
@@ -24,10 +24,14 @@
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use videorc_protocol::{PreviewCameraStartParams, SceneSourceKind, StartSessionParams};
+use videorc_protocol::streaming::StreamingSettings;
+use videorc_protocol::{
+    PreviewCameraStartParams, SceneSourceKind, StartSessionParams, VideoSettings,
+};
 
 use super::preview_scene::{SMOKE_PREVIEW_CAMERA_ID, layout_preset_needs_camera};
-use super::{Connection, Studio, StudioBackend};
+use super::session::SessionStartIntent;
+use super::{Connection, Studio, StudioBackend, build_start_params};
 
 /// Maximum time to wait for a newly started or still-starting camera to
 /// deliver its first frame before handing off to `session.start`. Covers 3 to
@@ -113,6 +117,50 @@ pub(super) fn session_camera_id<'a>(
 }
 
 impl<B: StudioBackend> Studio<B> {
+    /// The camera half of a start, before its request is built: opens the
+    /// session's camera when it is cold and waits for its first frame.
+    /// `false` when Stop was asked, however far this got: an engine that is
+    /// still opening the camera never holds Stop up.
+    pub(super) async fn start_session_camera(
+        &self,
+        intent: SessionStartIntent,
+        streaming: Option<&StreamingSettings>,
+        output_video: Option<&VideoSettings>,
+    ) -> bool {
+        let (params, sources) = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let view = inner.settings_view();
+            let streaming = if intent.stream {
+                streaming
+                    .cloned()
+                    .or_else(|| view.capture.streaming.clone())
+            } else {
+                None
+            };
+            // A request that can't be built is refused where it is built.
+            let Ok(mut params) = build_start_params(&view.capture, &view.studio, intent, streaming)
+            else {
+                return true;
+            };
+            if let Some(video) = output_video {
+                params.output.video = video.clone();
+            }
+            params.scene = inner.start_scene().unwrap_or_default();
+            (params, view.capture_doc["sources"].clone())
+        };
+        let stop_asked = async {
+            while !self.lock().session.stop_pending() {
+                tokio::time::sleep(CAMERA_READY_STOP_POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = stop_asked => false,
+            ready = self.prepare_session_camera_capture(&params, &sources) => ready,
+        }
+    }
+
     /// Ensures the session's camera has started (with the session's output
     /// layout, carrying any saved blur or background) and waits for its first
     /// frame when it is cold or still starting. Returns `false` if Stop was
@@ -126,6 +174,7 @@ impl<B: StudioBackend> Studio<B> {
             return !self.lock().session.stop_pending();
         };
 
+        let started = tokio::time::Instant::now();
         let (pid, generation, mut telemetry_rx) = {
             let _one_at_a_time = self.camera_pick_lock.lock().await;
             let (pid, generation, stop_pending) = {
@@ -219,7 +268,6 @@ impl<B: StudioBackend> Studio<B> {
             }
         };
 
-        let started = tokio::time::Instant::now();
         let deadline = started + CAMERA_FIRST_FRAME_WAIT;
         loop {
             let (stop_pending, still_connected) = {

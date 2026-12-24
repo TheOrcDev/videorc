@@ -3267,6 +3267,18 @@ impl<B: StudioBackend> Studio<B> {
         };
         // Issue #3322: a backend that just restarted.
         self.reload_stale_start_scene().await;
+        // Issue #3418: a cold camera opens and sends its first frame before
+        // the request is built, so a blur or a mute chosen during that wait
+        // is in it.
+        if still_finishing.is_none()
+            && !self
+                .start_session_camera(intent, streaming.as_ref(), output_video.as_ref())
+                .await
+        {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3365,11 +3377,9 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(window_id) = self.rebind_window_before_start(&start_sources).await {
             params.sources.window_id = Some(window_id);
         }
-        let ((), camera_ready) = tokio::join!(
-            self.prepare_session_capture(&params.sources, &params.output.video),
-            self.prepare_session_camera_capture(&params, &start_sources),
-        );
-        if !camera_ready || self.lock().session.stop_pending() {
+        self.prepare_session_capture(&params.sources, &params.output.video)
+            .await;
+        if self.lock().session.stop_pending() {
             self.lock().session.abandon_start();
             self.publish();
             return StartOutcome::Cancelled;
