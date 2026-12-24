@@ -6,11 +6,12 @@ use videorc_protocol::cameras::CameraSyncCheckParams;
 use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 
 use super::cameras::{list_to_send, saved_ready};
-use super::settings::StudioSettings;
+use super::settings::{StudioSettings, keys};
 use super::{Connection, Studio, StudioBackend, StudioSnapshot};
+use crate::cameras::ids;
 use crate::cameras::sync::{
-    self, CHECK_CANCEL_METHOD, CHECK_START_METHOD, CameraSyncCheckStatus, CameraSyncResult,
-    CameraSyncs, CheckMicrophone, CheckNeeds,
+    self, CHECK_CANCEL_METHOD, CHECK_GET_METHOD, CHECK_START_METHOD, CameraSyncCheckStatus,
+    CameraSyncResult, CameraSyncs, CheckMicrophone, CheckNeeds,
 };
 use crate::client::RpcError;
 
@@ -69,13 +70,34 @@ impl<B: StudioBackend> Studio<B> {
         let params = CameraSyncCheckParams {
             microphone_id: microphone_id.to_string(),
         };
-        let answer = self
-            .backend()
-            .scene_request(CHECK_START_METHOD, json!(params))
-            .await?;
-        serde_json::from_value(answer).map_err(|error| {
-            RpcError::new(CHECK_START_METHOD, "invalid-response", error.to_string())
-        })
+        self.sync_check_request(CHECK_START_METHOD, json!(params))
+            .await
+    }
+
+    /// The backend's newest check, whoever started it.
+    pub async fn sync_check(&self) -> Result<CameraSyncCheckStatus, RpcError> {
+        self.sync_check_request(CHECK_GET_METHOD, json!({})).await
+    }
+
+    async fn sync_check_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<CameraSyncCheckStatus, RpcError> {
+        let answer = self.backend().scene_request(method, params).await?;
+        serde_json::from_value(answer)
+            .map(|status| self.check_with_own_ids(status))
+            .map_err(|error| RpcError::new(method, "invalid-response", error.to_string()))
+    }
+
+    /// A check as the backend tells it, in the app's own ids
+    /// ([`Self::status_with_own_ids`]).
+    pub fn check_with_own_ids(&self, mut status: CameraSyncCheckStatus) -> CameraSyncCheckStatus {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        ids::name_check(&mut status, inner.own_camera_id());
+        status
     }
 
     pub async fn cancel_sync_check(&self) {

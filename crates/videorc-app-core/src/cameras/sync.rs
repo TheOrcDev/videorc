@@ -25,6 +25,8 @@ use crate::studio::settings::StudioSettings;
 pub const CHECK_CHANGED_EVENT: &str = "cameras.syncCheck.changed";
 pub const CHECK_START_METHOD: &str = "cameras.syncCheck.start";
 pub const CHECK_CANCEL_METHOD: &str = "cameras.syncCheck.cancel";
+/// The newest check, for an app that may have missed its events.
+pub const CHECK_GET_METHOD: &str = "cameras.syncCheck.get";
 
 /// The Studio's setting: each camera's time and trim, by its id.
 pub const SYNC_KEY: &str = "cameraSync";

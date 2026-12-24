@@ -10,9 +10,9 @@ use gpui::{
     Subscription, Window, div, img, prelude::*, px,
 };
 use videorc_app_core::cameras::sync::{
-    CheckAction, CheckButton, CheckCamera, CheckFailure, CheckStage, MAX_TRIM_MS, SyncRow,
-    check_view, rows,
+    CheckAction, CheckButton, CheckCamera, CheckStage, MAX_TRIM_MS, SyncRow, check_view, rows,
 };
+use videorc_app_core::cameras::sync_check::CheckRun;
 use videorc_app_core::cameras::sync_copy as copy;
 use videorc_app_core::studio::sources_audio::copy::SYNC_SESSION;
 use videorc_kit::alert::{Alert, AlertVariant};
@@ -58,12 +58,7 @@ pub struct SyncPanel {
     dialog: DialogHandle,
     /// ⌘K asked for the dialog; the page opens it as it draws.
     asked: bool,
-    stage: CheckStage,
-    /// The dialog's own check, once the backend named it.
-    check: Option<u64>,
-    /// Counts the starts and ends: an answer to an earlier one changes
-    /// nothing.
-    run: u64,
+    run: CheckRun,
     _observe: Subscription,
 }
 
@@ -76,9 +71,7 @@ impl SyncPanel {
             trims: BTreeMap::new(),
             dialog: DialogHandle::new(false),
             asked: false,
-            stage: CheckStage::Start,
-            check: None,
-            run: 0,
+            run: CheckRun::default(),
             _observe: observe,
         }
     }
@@ -86,26 +79,16 @@ impl SyncPanel {
     /// The running check, as the backend tells it. What it found is saved
     /// once, as it ends.
     fn follow(&mut self, cx: &mut Context<Self>) {
-        if self.stage.is_running() {
-            let controller = self.controller.read(cx);
-            let next = if !controller.sync_needs.connected {
-                Some(CheckStage::Failed(CheckFailure::Reconnecting))
-            } else {
-                controller
-                    .sync_check
-                    .as_ref()
-                    .filter(|status| Some(status.check) == self.check)
-                    .map(|status| CheckStage::of(status, &controller.sync_needs))
-            };
-            if let Some(next) = next {
-                if let CheckStage::Done(results) = &next {
-                    let (studio, results) = (controller.studio.clone(), results.clone());
-                    controller
-                        .runtime
-                        .spawn(async move { studio.use_sync_results(&results).await });
-                }
-                self.stage = next;
-            }
+        let controller = self.controller.read(cx);
+        if !controller.sync_needs.connected || controller.status.is_none() {
+            self.run.disconnected();
+        } else if let Some(status) = &controller.sync_check
+            && let Some(results) = self.run.heard(status, &controller.sync_needs)
+        {
+            let studio = controller.studio.clone();
+            controller
+                .runtime
+                .spawn(async move { studio.use_sync_results(&results).await });
         }
         cx.notify();
     }
@@ -119,27 +102,16 @@ impl SyncPanel {
         let started = controller
             .runtime
             .spawn(async move { studio.start_sync_check(&microphone.id).await });
-        self.run += 1;
-        let run = self.run;
-        self.check = None;
-        self.stage = CheckStage::Listening { claps: 0 };
+        let run = self.run.start();
         cx.spawn(async move |this, cx| {
-            let answer = started.await;
+            let Ok(answer) = started.await else {
+                return;
+            };
             let _ = this.update(cx, |this, cx| {
-                let answer = match answer {
-                    Ok(answer) => answer,
-                    Err(_) => return,
-                };
-                if this.run != run {
-                    // Closed before the backend had it.
-                    if answer.is_ok() {
-                        this.cancel(cx);
-                    }
-                    return;
-                }
-                match answer {
-                    Ok(status) => this.check = Some(status.check),
-                    Err(error) => this.stage = CheckStage::refused(&error.code),
+                let needs = &this.controller.read(cx).sync_needs;
+                let answer = answer.as_ref().cloned().map_err(|it| &*it.code);
+                if this.run.answered(run, answer, needs) {
+                    this.cancel(cx);
                 }
                 // Its events may have come before this.
                 this.follow(cx);
@@ -159,12 +131,9 @@ impl SyncPanel {
 
     /// The dialog closed: by its button, Escape or the backdrop.
     fn closed(&mut self, cx: &mut Context<Self>) {
-        self.run += 1;
-        if self.stage.is_running() && self.check.is_some() {
+        if self.run.close() {
             self.cancel(cx);
         }
-        self.stage = CheckStage::Start;
-        self.check = None;
         cx.notify();
     }
 
@@ -184,7 +153,7 @@ impl SyncPanel {
         self.open = fine_tune.into_iter().collect();
         if let Some(check) = check {
             self.asked = !self.dialog.is_open();
-            self.stage = CheckStage::of(&check, &self.controller.read(cx).sync_needs);
+            self.run.show(&check, &self.controller.read(cx).sync_needs);
         }
         cx.notify();
     }
@@ -512,7 +481,7 @@ pub fn dialog(t: &Theme, cx: &mut App) -> Option<AnyElement> {
     let state = panel.read(cx);
     let controller = state.controller.read(cx);
     let view = check_view(
-        &state.stage,
+        state.run.stage(),
         &controller.sync_needs,
         &controller.entries,
         &controller.syncs,
@@ -545,7 +514,7 @@ pub fn dialog(t: &Theme, cx: &mut App) -> Option<AnyElement> {
             )
             .child(static_text(copy::MEASURING))
     });
-    let counts = matches!(state.stage, CheckStage::Listening { .. });
+    let counts = matches!(state.run.stage(), CheckStage::Listening { .. });
     let note = view.note.map(|note| {
         if counts {
             // What to do now, not a remark.

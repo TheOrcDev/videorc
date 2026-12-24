@@ -359,10 +359,13 @@ async fn follow_backend(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
     let mut events = studio.backend().subscribe();
     let mut ask = true;
     loop {
-        if std::mem::take(&mut ask)
-            && let Ok(status) = studio.cameras_status().await
-        {
-            let _ = news.send(News::Status(Some(status)));
+        if std::mem::take(&mut ask) {
+            if let Ok(status) = studio.cameras_status().await {
+                let _ = news.send(News::Status(Some(status)));
+            }
+            if let Ok(status) = studio.sync_check().await {
+                let _ = news.send(News::SyncCheck(status));
+            }
         }
         match events.recv().await {
             Ok(BackendEvent::Untyped { event, payload }) if event == CHANGED_EVENT => {
@@ -373,6 +376,7 @@ async fn follow_backend(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
             }
             Ok(BackendEvent::Untyped { event, payload }) if event == CHECK_CHANGED_EVENT => {
                 if let Ok(status) = serde_json::from_value(payload) {
+                    let status = studio.check_with_own_ids(status);
                     let _ = news.send(News::SyncCheck(status));
                 }
             }

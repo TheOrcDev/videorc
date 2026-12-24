@@ -737,6 +737,11 @@ impl SourcesPanel {
         })
         .detach();
         cx.subscribe(&sync_ms, |this, state, event: &SliderEvent, cx| {
+            // The Sync check set it while it was still under the finger.
+            if this.model.audio.microphone.sync_locked {
+                this.ui.sync_live = false;
+                return;
+            }
             let value = match event {
                 SliderEvent::Change(v) | SliderEvent::Release(v) => v.end() as i32,
             };
@@ -1142,7 +1147,9 @@ impl SourcesPanel {
         let sync = self.model.audio.microphone.sync_ms as f32;
         if !self.ui.sync_live {
             self.sync_ms.update(cx, |state, cx| {
-                if (state.value().end() - sync).abs() >= 5.0 {
+                // A measured one lies between the slider's steps, up to half
+                // a step from where the slider puts it.
+                if (state.value().end() - sync).abs() > 5.0 {
                     state.set_value(sync, window, cx);
                 }
             });
@@ -1748,7 +1755,12 @@ impl SourcesPanel {
                         }),
                 );
             }
-            readout = readout.child(value_text(t, format!("{sync:+} ms")));
+            let value = if mic.sync_locked {
+                videorc_app_core::cameras::sync_copy::signed_ms(sync)
+            } else {
+                format!("{sync:+} ms")
+            };
+            readout = readout.child(value_text(t, value));
             let mut area = item_more(t).child(
                 div()
                     .flex()
