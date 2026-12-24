@@ -7,7 +7,8 @@
 // pattern: no real camera, microphone, screen or notes. It checks that the
 // text moves at its pace and is redrawn once a device pixel; that the main
 // window isn't redrawn for it; that paused costs no redraw at all; that a new
-// size, width and pace keep the reader's place; that it ends; and that the
+// size, width and pace keep the reader's place; that a pace can be typed while
+// the text moves, with the play view's keys off meanwhile; that it ends; and that the
 // recording made meanwhile is whole.
 //
 // VIDEORC_NOTES_PROMPTER_SCALE is the display's scale when it isn't 1.
@@ -170,6 +171,55 @@ async function main() {
         ...paceFailures(fast)
       ],
       { wordsPerMinute: fast.after.wordsPerMinute }
+    )
+
+    // Typed, while the text moves. The arrow and the minus are the field's.
+    const field = { window: 'notes', label: 'Words a minute' }
+    const press = (key) => command('ui-key', { window: 'notes', key })
+    const typePace = async (text) => {
+      await command('ui-click', field)
+      await command('ui-type', { window: 'notes', text })
+      await sleep(150)
+    }
+    const typed = {}
+    const beforeTyping = await play()
+    await typePace('-')
+    await press('Home')
+    typed.keysOff = await play()
+    await press('Escape')
+    typed.escaped = await play()
+    await typePace('90')
+    await press('Enter')
+    await sleep(400)
+    const slower = await watch(3000)
+    typed.clamped = {}
+    for (const text of ['999', '7', 'fast']) {
+      await typePace(text)
+      await press('Enter')
+      typed.clamped[text] = (await play()).wordsPerMinute
+    }
+    await press('Space')
+    typed.space = await play()
+    check(
+      'a typed pace',
+      [
+        ...(typed.keysOff.wordsPerMinute === beforeTyping.wordsPerMinute &&
+        typed.keysOff.place >= beforeTyping.place &&
+        typed.keysOff.state === 'playing'
+          ? []
+          : ['a key in the field reached the play view']),
+        ...(typed.escaped.wordsPerMinute === beforeTyping.wordsPerMinute &&
+        typed.escaped.state === 'playing'
+          ? []
+          : ['Escape did not put the pace back']),
+        ...(slower.after.wordsPerMinute === 90 ? [] : [`${slower.after.wordsPerMinute}, not 90`]),
+        ...paceFailures(slower),
+        ...(typed.clamped['999'] === 300 ? [] : [`999 gave ${typed.clamped['999']}`]),
+        ...(typed.clamped['7'] === 60 ? [] : [`7 gave ${typed.clamped['7']}`]),
+        ...(typed.clamped.fast === 60 ? [] : [`a word gave ${typed.clamped.fast}`]),
+        ...(typed.space.state === 'paused' ? [] : ['Space did not pause after Return'])
+      ],
+      { wordsPerMinute: slower.after.wordsPerMinute, ...typed.clamped }
     )
 
     const stopping = await command('studio-stop', { timeoutMs: 30000 }, 40000)

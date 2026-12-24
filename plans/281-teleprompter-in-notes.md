@@ -242,7 +242,11 @@ line.
 
 ### Pace
 
-- 60 to 300 words a minute, in steps of 5, **150** by default. Boyd's
+- 60 to 300 words a minute, **150** by default: − and + go in steps of 5, and
+  the number between them is a field for any whole number (the owner asked for
+  it on 2026-12-23). Return or leaving it applies the number, Escape puts the
+  old one back, a number out of range becomes the nearest allowed one, and
+  anything else the old one. Boyd's
   _Broadcast Journalism_ puts a comfortable range at 140 to 220 and the BBC
   World Service at 140 to 160; Elgato uses 150, BIGVU 160.
 - The text moves at one steady speed:
@@ -253,7 +257,8 @@ line.
 
 ### Keys
 
-In the play view (nothing is being typed, so plain keys are free there):
+In the play view (plain keys are free there; while the pace field has the
+focus they are the field's, and Return or Escape gives them back):
 
 | Key                               | Does                                                          |
 | --------------------------------- | ------------------------------------------------------------- |
