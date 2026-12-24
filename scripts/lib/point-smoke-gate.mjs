@@ -102,6 +102,63 @@ function accentNear(frame, x, y, reach) {
   return false
 }
 
+/**
+ * The accent pixels that lie on a line, as the ring's do: across it, both
+ * sides are another colour. The test pattern's timecode cells and its block
+ * are yellow areas, and an encoder may shift them into the ring's yellow.
+ */
+function linePixels({ width, height, rgb }, { xs, ys }, stroke) {
+  const reach = Math.ceil(stroke * 1.5)
+  const accent = (x, y) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return false
+    const at = (y * width + x) * 3
+    return isAccent(rgb[at], rgb[at + 1], rgb[at + 2])
+  }
+  const across = [
+    [reach, 0],
+    [0, reach],
+    [reach, reach],
+    [reach, -reach]
+  ]
+  const line = { xs: [], ys: [] }
+  for (let index = 0; index < xs.length; index += 1) {
+    const [x, y] = [xs[index], ys[index]]
+    if (!across.some(([dx, dy]) => !accent(x + dx, y + dy) && !accent(x - dx, y - dy))) continue
+    line.xs.push(x)
+    line.ys.push(y)
+  }
+  return line
+}
+
+/** Pixels that vote for a middle; more add time, not certainty. */
+const MAX_VOTERS = 2000
+const VOTE_CELL = 6
+
+/**
+ * Where a circle of `radius` most likely has its middle: every pixel votes
+ * for all the places it could be drawn from. Yellow anywhere else in the
+ * picture votes for its own surroundings and moves nothing.
+ */
+function likelyMiddle({ width, height }, { xs, ys }, radius) {
+  const columns = Math.ceil(width / VOTE_CELL) + 1
+  const rows = Math.ceil(height / VOTE_CELL) + 1
+  const votes = new Uint32Array(columns * rows)
+  const every = Math.max(1, Math.ceil(xs.length / MAX_VOTERS))
+  let top = 0
+  for (let index = 0; index < xs.length; index += every) {
+    for (let step = 0; step < RING_SAMPLES; step += 1) {
+      const angle = (step / RING_SAMPLES) * 2 * Math.PI
+      const column = Math.round((xs[index] + radius * Math.cos(angle)) / VOTE_CELL)
+      const row = Math.round((ys[index] + radius * Math.sin(angle)) / VOTE_CELL)
+      if (column < 0 || row < 0 || column >= columns || row >= rows) continue
+      const cell = row * columns + column
+      votes[cell] += 1
+      if (votes[cell] > votes[top]) top = cell
+    }
+  }
+  return { x: (top % columns) * VOTE_CELL, y: Math.floor(top / columns) * VOTE_CELL }
+}
+
 const RING_SAMPLES = 72
 
 /** Share of a circle around (cx, cy) that is drawn in the accent colour. */
@@ -147,34 +204,34 @@ export function boxCoverage(frame, { x0, y0, x1, y1 }) {
 export function findRing(frame, gate = POINT_GATE, { boxes = true } = {}) {
   const { width, height } = frame
   const { radius, stroke } = ringSize(width, height)
-  const { xs, ys } = accentPixels(frame)
-  const wholeRing = 2 * Math.PI * radius * stroke
-  if (xs.length < wholeRing * gate.minRingPixels) return null
-  // The ring is even all the way round, so its pixels' median is its middle,
-  // and a few stray pixels elsewhere don't move it.
-  const middle = [median(xs), median(ys)]
-  let best = { coverage: 0, x: middle[0], y: middle[1] }
-  const reach = Math.ceil(radius * 0.5)
-  for (const [span, step] of [
-    [reach, 3],
-    [3, 1]
-  ]) {
-    const { x: cx, y: cy } = best
-    for (let dy = -span; dy <= span; dy += step) {
-      for (let dx = -span; dx <= span; dx += step) {
-        const coverage = ringCoverage(frame, cx + dx, cy + dy, radius)
-        if (coverage > best.coverage) best = { coverage, x: cx + dx, y: cy + dy }
+  const accent = accentPixels(frame)
+  const { xs, ys } = accent
+  const enough = 2 * Math.PI * radius * stroke * gate.minRingPixels
+  if (xs.length < enough) return null
+  const line = linePixels(frame, accent, stroke)
+  if (line.xs.length >= enough) {
+    let best = { coverage: 0, ...likelyMiddle(frame, line, radius) }
+    for (const [span, step] of [
+      [VOTE_CELL * 2, 2],
+      [2, 1]
+    ]) {
+      const { x: cx, y: cy } = best
+      for (let dy = -span; dy <= span; dy += step) {
+        for (let dx = -span; dx <= span; dx += step) {
+          const coverage = ringCoverage(frame, cx + dx, cy + dy, radius)
+          if (coverage > best.coverage) best = { coverage, x: cx + dx, y: cy + dy }
+        }
       }
     }
-  }
-  // A filled spot is no ring: inside the stroke the picture shows.
-  const hollow = ringCoverage(frame, best.x, best.y, radius * 0.7) < 0.3
-  if (hollow && best.coverage >= gate.minRingCoverage) {
-    return {
-      kind: 'circle',
-      x: best.x / width,
-      y: best.y / height,
-      coverage: best.coverage
+    // A filled spot is no ring: inside the stroke the picture shows.
+    const hollow = ringCoverage(frame, best.x, best.y, radius * 0.7) < 0.3
+    if (hollow && best.coverage >= gate.minRingCoverage) {
+      return {
+        kind: 'circle',
+        x: best.x / width,
+        y: best.y / height,
+        coverage: best.coverage
+      }
     }
   }
   if (!boxes) return null

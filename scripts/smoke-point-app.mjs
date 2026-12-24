@@ -60,6 +60,7 @@ import {
   marksFromFrames,
   readMark
 } from './lib/point-smoke-gate.mjs'
+import { QUIET_CAMERA } from './lib/blind-spots-capture.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
@@ -149,6 +150,11 @@ let ws
 let smoke
 let failed = false
 
+/** The test camera for the Screen file step, in colours far from the ring's. */
+const cameraDir = join(outputRoot, 'fixture-camera')
+mkdirSync(cameraDir, { recursive: true })
+writeFileSync(join(cameraDir, 'fixture.json'), JSON.stringify(QUIET_CAMERA))
+
 try {
   launch = await launchDevApp({
     timeoutMs,
@@ -166,6 +172,7 @@ try {
       VIDEORC_PREMIUM_FEATURES: '1',
       VIDEORC_API_BASE_URL: fake.httpOrigin,
       VIDEORC_CAPTION_CONTRACT_TEST: '1',
+      VIDEORC_FIXTURE_CAMERA: cameraDir,
       // The debug microphone's speech (audio_fixture_pcm.rs).
       VIDEORC_RNNOISE_TEST_PCM_PATH: speechPcm,
       VIDEORC_SMOKE_DISABLE_NATIVE_MICROPHONE: '0'
@@ -479,7 +486,7 @@ async function piecesPass() {
 // ---------------------------------------- pass: a shared window with names
 
 /** The panel sits whole in the vertical picture, over its middle band. */
-const inVertical = (place) => {
+function inVertical(place) {
   const band = (VERTICAL_VIDEO.width * 9) / 16 / VERTICAL_VIDEO.height
   const y = (value) => 0.5 + (value - 0.5) * band
   return {
@@ -496,8 +503,14 @@ async function windowPass() {
   const { apps } = buildFixtureApps({ outputDir: join(outputRoot, 'fixture-apps') })
   const panel = await launchFixtureApp(apps.alpha, { x: 60, y: 60, args: ['--panel', 'point'] })
   try {
-    const { devices } = await ask('devices.list', { ffmpegPath })
-    const shared = devices.find(({ id }) => id === panel.windowId)
+    // A window that just opened may miss the first lists.
+    let devices = []
+    let shared
+    for (let look = 0; look < 40 && shared?.status !== 'available'; look += 1) {
+      if (look > 0) await sleep(250)
+      devices = (await ask('devices.list', { ffmpegPath })).devices
+      shared = devices.find(({ id }) => id === panel.windowId)
+    }
     if (shared?.status !== 'available') {
       const ungranted = devices.some(
         ({ kind, status }) => /^(screen|window)$/.test(kind) && status === 'permission-required'
@@ -505,6 +518,15 @@ async function windowPass() {
       if (ungranted) return { ok: true, skipped: 'the dev app has no Screen Recording grant' }
       throw new Error(`the test window is not offered: ${JSON.stringify(shared ?? null)}`)
     }
+    // Picked before the start, as a person does: a start is refused with a
+    // source that shows no picture yet.
+    await command('select-screen-device', { sourceId: panel.windowId, settleMs: 500 })
+    await waitFor(
+      () => ask('preview.screen.status'),
+      (status) => status?.state === 'live' && status.sourceId === panel.windowId,
+      'the test window to run in the Preview',
+      15_000
+    )
     const named = await namesInWindow(directory, panel.windowId)
     const screenFile = await screenFileHasNoMark(directory, panel.windowId)
     const outputs = { ...named, ...screenFile }
@@ -524,7 +546,8 @@ async function namesInWindow(directory, windowId) {
   const { sessionId } = session
   await heardOnTheStream()
   await sleep(1500)
-  await ask('point.set', { holdMs: HOLD_MS })
+  // Names are off until a person turns them on.
+  await ask('point.set', { holdMs: HOLD_MS, listen: 'pointing-and-names' })
   const wholeMark = { minSeconds: HOLD_MS / 1000 - 0.1, maxSeconds: HOLD_MS / 1000 + 0.7 }
   const expected = []
   const spoken = async (name, text, at, mark) => {
@@ -591,6 +614,13 @@ async function namesInWindow(directory, windowId) {
 /** Decision D6: the separate Screen file stays clean of what Point draws. */
 async function screenFileHasNoMark(directory, windowId) {
   log('9 the Screen file')
+  await command('select-camera-device', { cameraId: FIXTURE_CAMERA_ID, settleMs: 500 })
+  await waitFor(
+    () => ask('preview.camera.status'),
+    (status) => status?.state === 'live',
+    'the fixture camera to run in the Preview',
+    15_000
+  )
   const session = await startSession({
     directory,
     sources: { windowId, cameraId: FIXTURE_CAMERA_ID, microphoneId: MICROPHONE_ID },

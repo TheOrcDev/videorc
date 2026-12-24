@@ -137,6 +137,26 @@ test('the test pattern moving through a mark changes nothing', () => {
   assert.equal(readMark(picture(under), { highlights: [spot] }), null)
 })
 
+test('yellow areas in the ring colour hide no ring and make none', () => {
+  // A small colour shift in a file turns the timecode cells into the ring's
+  // yellow. They come and go with the time, and cut one mark into pieces.
+  const yellow = (x, y) =>
+    (y < 15 && x < WIDTH * 0.9 && x % 60 < 45) || (x >= 500 && x < 695 && y >= 250 && y < 445)
+      ? RING_ACCENT
+      : null
+  assert.equal(readMark(picture(yellow), { boxes: false }), null)
+  for (const [cx, cy] of [
+    [0.25, 0.75],
+    [0.3, 0.3],
+    [0.75, 0.2]
+  ]) {
+    const drawn = ringAt(cx, cy)
+    const found = findRing(picture((x, y) => drawn(x, y) ?? yellow(x, y)))
+    assert.equal(found?.kind, 'circle')
+    assert.ok(Math.abs(found.x - cx) < 0.01 && Math.abs(found.y - cy) < 0.01)
+  }
+})
+
 const ring = (x, y) => ({ look: 'circle', kind: 'circle', x, y })
 const frames = (...parts) => parts.flatMap(([count, reading]) => Array(count).fill(reading))
 
