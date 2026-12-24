@@ -1,0 +1,92 @@
+# Trial, never merged: smart-scenes twice on hosted Macs at #3422 with #3413's scripts (does the Screen file last?)
+name: Trial 3422-hosted-mac
+on:
+  push:
+    branches: [trial/3422-hosted-mac]
+permissions:
+  contents: read
+env:
+  VIDEORC_SMOKE_HOST_LOCK: '0'
+  VIDEORC_SMOKE_MEMORY_CHECK: '0'
+  VIDEORC_SMOKE_BUILD_SLOTS: '0'
+  RUST_MIN_STACK: '8388608'
+jobs:
+  smart-scenes:
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1, 2]
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: command -v ffmpeg || brew install --quiet ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - name: The fixture compiles
+        run: swiftc -O scripts/fixtures/fixture-window.swift -o "$RUNNER_TEMP/fixture-window"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Line tables only
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - name: Build the app
+        timeout-minutes: 75
+        run: |
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          mkdir -p "$RUNNER_TEMP/app"
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/app/"
+      - name: Smart scenes, with the resize step
+        timeout-minutes: 45
+        env:
+          VIDEORC_APP: gpui
+          VIDEORC_GPUI_APP_BINARY: ${{ runner.temp }}/app/Videorc
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/out
+        run: |
+          system_profiler SPDisplaysDataType | grep -iE 'resolution|metal' || true
+          set +e
+          pnpm smoke:smart-scenes 2>&1 | tee "$RUNNER_TEMP/lines.txt"
+          smoke=${PIPESTATUS[0]}
+          set -e
+          mkdir -p "$RUNNER_TEMP/numbers"
+          cp "$RUNNER_TEMP/lines.txt" "$RUNNER_TEMP/numbers/"
+          cp "$RUNNER_TEMP"/out/*-result.json "$RUNNER_TEMP/out/smart-scenes-summary.json" "$RUNNER_TEMP/numbers/" 2>/dev/null || true
+          # Stills of the test windows, to see the pictures the verdicts speak of.
+          for file in "$RUNNER_TEMP"/out/*.mp4; do
+            [ -f "$file" ] || continue
+            ffmpeg -v error -i "$file" -vf 'fps=1/2,scale=640:-2' -frames:v 12 \
+              "$RUNNER_TEMP/numbers/$(basename "$file" .mp4)-%02d.png" || true
+          done
+          # The Screen files whole, and how many pictures each recording holds and when.
+          for file in "$RUNNER_TEMP"/out/*.mp4; do
+            [ -f "$file" ] || continue
+            ffprobe -v error -select_streams v:0 -show_entries frame=pts_time -of csv=p=0 "$file" \
+              > "$RUNNER_TEMP/numbers/$(basename "$file" .mp4)-pts.txt" || true
+            case "$(basename "$file")" in *[Ss]creen*) cp "$file" "$RUNNER_TEMP/numbers/" ;; esac
+          done
+          grep -iE 'shed' "$RUNNER_TEMP/out/dev-app.log" | cut -c1-400 > "$RUNNER_TEMP/numbers/shed-lines.txt" || true
+          wc -l "$RUNNER_TEMP"/numbers/*-pts.txt || true
+          grep -E '^(PASS|FAIL|SKIP) ' "$RUNNER_TEMP/lines.txt"
+          exit "$smoke"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: 3422-hosted-mac-${{ matrix.copy }}
+          path: ${{ runner.temp }}/numbers
+          if-no-files-found: warn
+          retention-days: 7
