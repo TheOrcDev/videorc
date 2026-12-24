@@ -1254,7 +1254,7 @@ async fn apply_scene_transaction(
         return Err(blocker.into());
     }
 
-    crate::camera_pool::keep_running_cameras(state, &mut params.sources)
+    crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout)
         .await
         .in_layout(&mut params.layout);
     let target_sources = target_sources_override.unwrap_or(&params.sources);
@@ -1442,7 +1442,7 @@ async fn apply_simulcast_leg_request(
     {
         bail!("The vertical stream is not live, so there is nothing to change.");
     }
-    crate::camera_pool::keep_running_cameras(state, &mut params.sources)
+    crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout)
         .await
         .in_layout(&mut params.layout);
     let scene = scene_from_capture_config(params.clone());

@@ -199,6 +199,29 @@ export function cameraRuns(frames) {
   return runs
 }
 
+/**
+ * One camera's own file (plan 279 M7): that camera from its first frame to its
+ * last, whatever was on air, and never still for a second.
+ */
+export function assessCameraFile(frames, { camera, fps }) {
+  const runs = cameraRuns(frames)
+  // Before the camera's first frame a file may open on black.
+  if (runs[0]?.camera === null) runs.shift()
+  const shown = runs.map((run) => run.camera)
+  if (JSON.stringify(shown) !== JSON.stringify([camera])) {
+    return [`it shows ${JSON.stringify(shown)}, expected only camera ${camera}`]
+  }
+  const counters = frames.map((frame) => frame.counter).filter((counter) => counter !== null)
+  if (counters.length < frames.length / 2) return ['its frame counter is not readable']
+  let still = 0
+  let longest = 0
+  for (const [index, counter] of counters.entries()) {
+    still = counter === counters[index - 1] ? still + 1 : 0
+    longest = Math.max(longest, still)
+  }
+  return longest >= fps ? [`it stands still for ${longest} frames`] : []
+}
+
 /** Frames a camera's own counter moved between two of its frames. */
 export function counterDistance(before, after) {
   return (after - before + COUNTER_RANGE) % COUNTER_RANGE

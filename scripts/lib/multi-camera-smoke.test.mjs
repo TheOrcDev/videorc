@@ -5,6 +5,7 @@ import { test } from 'node:test'
 import {
   FIXTURE_COLOURS,
   SCENE_SAMPLE,
+  assessCameraFile,
   assessCutOutput,
   assessFlashLags,
   assessLayoutRuns,
@@ -145,6 +146,17 @@ test('a ready camera runs, stays running and keeps its rate', () => {
   )
   assert.match(assessReadyCameras([status('running', 20)], options)[0], /runs at 20 fps/)
   assert.match(assessReadyCameras([status('failed')], options)[0], /never ran/)
+})
+
+test("a camera's own file shows that camera only, and never stands still", () => {
+  const run = (camera, count, from = 0) =>
+    Array.from({ length: count }, (_, index) => frame(camera, from + index))
+  const judge = (frames) => assessCameraFile(frames, { camera: 2, fps: 30 })
+  assert.deepEqual(judge([frame(null, null), ...run(2, 90)]), [])
+  assert.match(judge([...run(2, 40), ...run(1, 1), ...run(2, 40, 41)])[0], /shows \[2,1,2\]/)
+  assert.match(judge([...run(2, 40), frame(null, null)])[0], /shows \[2,null\]/)
+  const stuck = Array.from({ length: 31 }, () => frame(2, 40))
+  assert.match(judge([...run(2, 40), ...stuck])[0], /stands still for 30 frames/)
 })
 
 test('flashes and clicks are read where they begin', () => {

@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 
 import {
   ROLE_AUDIO_TITLES,
+  TAKE_FILES,
   audioStreamTitle,
   evaluateRoleAudioSources,
   evaluateTake,
@@ -63,6 +64,43 @@ describe('takeSiblingPaths', () => {
       'C:\\Videos\\archive.dir\\take-screen',
       'a dotted Windows directory is never read as the extension, on any host'
     )
+  })
+})
+
+describe('a take with two cameras (plan 279 M7)', () => {
+  const files = ['combined', 'screen', 'camera', 'camera-2']
+  const take = (second) => ({
+    combined: summarizeRoleProbe(probe('combined')),
+    screen: summarizeRoleProbe(probe('screen')),
+    camera: summarizeRoleProbe(probe('camera')),
+    'camera-2': second && summarizeRoleProbe(probe('camera', second))
+  })
+  const judge = (second) =>
+    evaluateTake(take(second), {
+      roles: files,
+      video: canvas,
+      cameraVideos: { 'camera-2': { width: 1280, height: 720 } }
+    }).failures
+
+  it('names each further camera file like the engine', () => {
+    assert.equal(
+      takeSiblingPaths('/rec/take.mkv', TAKE_FILES)['camera-3'],
+      '/rec/take-camera-3.mkv'
+    )
+  })
+
+  it('judges the second camera like a Camera file', () => {
+    const second = { width: 1280, height: 720 }
+    assert.deepEqual(judge(second), [])
+    assert.match(judge(null)[0], /camera-2 file is missing/)
+    assert.match(judge({ ...second, title: 'System audio' })[0], /camera-2 file carries the screen/)
+    assert.match(judge({ width: 1920, height: 1080 })[0], /camera-2 video is 1920x1080/)
+    const level = { microphone: 0.5, system: 0 }
+    const sound = { microphone: 0.5, system: 0.3 }
+    const heard = (levels) =>
+      evaluateRoleAudioSources({ 'camera-2': levels }, sound, { roles: ['camera-2'] }).failures
+    assert.deepEqual(heard(level), [])
+    assert.match(heard({ microphone: 0, system: 0.3 })[0], /camera-2 file carries the screen/)
   })
 })
 

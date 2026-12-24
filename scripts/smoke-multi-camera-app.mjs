@@ -18,6 +18,9 @@
 //           Every frame shows each camera's colour in its own box, and
 //           nothing else in between.
 //
+//   --iso   (M7, macOS and Windows) two cameras, no screen, separate files on,
+//           one cut. Combined shows the cut; each camera's own file shows that
+//           camera from start to end, on air or not, and the Library names it.
 //   --sync  (M8) two cameras that show the same clapping hands 40 and 160 ms
 //           late, and the synthetic microphone clicking at the claps. The
 //           Sync check finds both delays. A recording without them shows each
@@ -28,7 +31,7 @@
 // real one, and nothing goes live.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -37,6 +40,7 @@ import { parseArgs } from 'node:util'
 import { launchDevApp } from './lib/app-launcher.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
+  assessCameraFile,
   assessCutOutput,
   assessFlashLags,
   assessLayoutRuns,
@@ -57,7 +61,7 @@ import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
-const STEPS = { pool: poolStep, cut: cutStep, layouts: layoutsStep, sync: syncStep }
+const STEPS = { pool: poolStep, cut: cutStep, layouts: layoutsStep, iso: isoStep, sync: syncStep }
 const { values: flags } = parseArgs({
   // pnpm hands its own `--` on.
   args: process.argv.slice(2).filter((arg) => arg !== '--'),
@@ -271,6 +275,65 @@ async function layoutsStep(app) {
   )
   assert.deepEqual(failures, [], failures.join('\n'))
   return { recording, runs }
+}
+
+async function isoStep(app) {
+  if (!['darwin', 'win32'].includes(process.platform)) {
+    console.log(`[multi-camera] iso SKIP: no separate files on ${process.platform} yet`)
+    return { skipped: true }
+  }
+  const pair = cameraIds.slice(0, 2)
+  await readyCameras(app, pair)
+  const session = await startSession(app, pair[0], {
+    separateSourceRecordings: { enabled: true, keepCombined: true }
+  })
+  await sleep(3000)
+  const cutAt = performance.now() / 1000
+  await app.call('compositor.cameraCut', { cameraId: pair[1] })
+  await sleep(3000)
+  const recording = await stopSession(app, session)
+  const files = await cameraFiles(app, session.sessionId, pair.length)
+  const combined = assessCutOutput(readVideo(recording), {
+    order: [1, 2],
+    cutSeconds: [cutAt],
+    fps: video.fps
+  })
+  const failures = combined.failures.map((failure) => `Combined: ${failure}`)
+  for (const [index, file] of files.entries()) {
+    const path = file.mp4Path ?? file.outputPath
+    const wrong = assessCameraFile(readVideo(path), { camera: index + 1, fps: video.fps })
+    failures.push(...wrong.map((failure) => `${file.sourceLabel}: ${failure}`))
+    const quality = await analyzeRecording(path, {
+      ffmpegPath,
+      ffprobePath,
+      intendedFps: video.fps,
+      microphoneAvailable: false
+    })
+    failures.push(...quality.verdict.failures.map((failure) => `${file.sourceLabel}: ${failure}`))
+  }
+  const names = files.map((file) => file.sourceLabel)
+  if (new Set(names.filter(Boolean)).size !== pair.length) {
+    failures.push(`the Library names the files ${JSON.stringify(names)}`)
+  }
+  assert.deepEqual(failures, [], failures.join('\n'))
+  return { recording, files: files.map((file) => [file.sourceLabel, file.id]) }
+}
+
+/** The Library's Camera rows of a take, in the cameras' order, once saved. */
+async function cameraFiles(app, takeId, count) {
+  const deadline = Date.now() + 60_000
+  for (;;) {
+    const { items = [] } = await app.call('sessions.list', { limit: 50 })
+    const files = items
+      .filter((item) => item.takeId === takeId && item.recordingRole === 'camera')
+      .toSorted((one, other) => one.id.localeCompare(other.id))
+    const saved = files.filter((file) => existsSync(file.mp4Path ?? file.outputPath ?? ''))
+    if (saved.length === count) return files
+    if (Date.now() > deadline) {
+      throw new Error(`the take has no ${count} camera files: ${JSON.stringify(files)}`)
+    }
+    await sleep(250)
+  }
 }
 
 async function syncStep(app) {

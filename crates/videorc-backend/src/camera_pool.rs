@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, TryLockError};
 
+use crate::compositor::CamerasInUse;
 use crate::preview_camera::{
     CameraEntryView, PreviewCameraRuntime, PreviewCameraSlot, PreviewCameraStartKey,
     apply_ready_camera_background, camera_entry_view, camera_slot_is_busy, close_ready_camera,
@@ -57,6 +58,16 @@ const REOPEN_STALLED_AFTER: Duration = Duration::from_secs(10);
 const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// A start that ran this long is a good one: the backoff starts over.
 const SETTLED_AFTER: Duration = Duration::from_secs(10);
+/// Cameras that can have a background effect at a time (plan 279 D4), counted
+/// over the open ones, on air or not: each is one more person to cut out of
+/// every frame. Only macOS runs effects so far. Elsewhere a camera with one
+/// shows its cover, which costs nothing, so there is nothing to limit; what
+/// brings effects there sets the limit.
+const MAX_BACKGROUND_EFFECTS: usize = if cfg!(target_os = "macos") {
+    2
+} else {
+    usize::MAX
+};
 /// Rates within this of the last published one are not a change.
 const FPS_HYSTERESIS: u32 = 1;
 
@@ -120,6 +131,8 @@ struct PoolState {
     /// iPhones, by the device list's word.
     iphones: BTreeSet<String>,
     keeper_running: bool,
+    /// [`MAX_BACKGROUND_EFFECTS`]; a test sets its own.
+    max_effects: usize,
     #[cfg(test)]
     aliases: Vec<(String, String)>,
     #[cfg(debug_assertions)]
@@ -238,6 +251,23 @@ impl PoolState {
         }
         layout
     }
+
+    /// Whether the camera's own background is an effect.
+    fn wants_effect(&self, camera_id: &str) -> bool {
+        self.looks
+            .get(&self.look_id(camera_id))
+            .is_some_and(|look| is_effect(look.background.as_ref()))
+    }
+}
+
+/// Off is none, and a green or blue screen is keyed by the compositor.
+fn is_effect(background: Option<&CameraBackground>) -> bool {
+    background.is_some_and(|background| {
+        !matches!(
+            background.mode,
+            CameraBackgroundMode::Off | CameraBackgroundMode::Green | CameraBackgroundMode::Blue
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -268,6 +298,7 @@ impl Default for CameraPool {
                 names: BTreeMap::new(),
                 iphones: BTreeSet::new(),
                 keeper_running: false,
+                max_effects: MAX_BACKGROUND_EFFECTS,
                 #[cfg(test)]
                 aliases: Vec::new(),
                 #[cfg(debug_assertions)]
@@ -332,7 +363,7 @@ impl CameraPool {
 
     /// Whether two ids name one physical camera.
     pub fn same_camera(&self, one: &str, other: &str) -> bool {
-        self.lock().same_camera(one, other)
+        one == other || self.lock().same_camera(one, other)
     }
 
     /// The entry a start of `key` runs on: its own when it is open, the main
@@ -482,6 +513,8 @@ impl CameraPool {
             layout.camera_background.as_ref(),
             layout.camera_mirror,
         );
+        // An effect that ends makes room for a camera that waits for one.
+        self.wake();
     }
 
     /// The background `layout` puts on `camera_id`, with an effect the camera
@@ -493,6 +526,86 @@ impl CameraPool {
     ) -> Option<CameraBackground> {
         self.lock()
             .background(camera_id, layout.camera_background.as_ref())
+    }
+
+    pub(crate) fn ready_ids(&self) -> Vec<String> {
+        let pool = self.lock();
+        pool.ready.iter().map(|key| key.id.clone()).collect()
+    }
+
+    pub(crate) fn name_of(&self, camera_id: &str) -> Option<String> {
+        let pool = self.lock();
+        let known = |name: &&String| !name.is_empty();
+        let own = pool.names.get(camera_id).filter(known);
+        // A camera plugged in elsewhere may be listed by its other id.
+        let other = || {
+            let mut names = pool.names.iter();
+            names.find_map(|(id, name)| {
+                Some(name).filter(|name| known(name) && pool.same_camera(id, camera_id))
+            })
+        };
+        own.or_else(other).cloned()
+    }
+
+    /// The id a camera's frames carry and their size, while it delivers.
+    pub(crate) async fn delivering(&self, camera_id: &str) -> Option<(String, (u32, u32))> {
+        let (key, camera) = self.running_entry(camera_id).await.ok()?;
+        let size = crate::preview_camera::camera_entry_view(&camera)
+            .await
+            .frame_size?;
+        Some((key.id, size))
+    }
+
+    pub(crate) fn is_ready(&self, camera_id: &str) -> bool {
+        self.lock().is_ready(&SourceKey::camera(camera_id))
+    }
+
+    /// Whether the camera's own setting mirrors it, for a picture no layout
+    /// describes.
+    pub(crate) fn mirror_of(&self, camera_id: &str) -> bool {
+        self.lock().layout_for(camera_id).camera_mirror
+    }
+
+    #[cfg(test)]
+    /// The numbered fixture cameras `numbers` as the ready list, once they all
+    /// deliver.
+    pub(crate) async fn test_run_fixtures(state: &AppState, numbers: &[usize]) {
+        use crate::camera_fixture::numbered_fixture_device_id;
+        let cameras = numbers
+            .iter()
+            .map(|&number| ReadyCamera {
+                camera_id: numbered_fixture_device_id(number),
+                background: None,
+                mirror: false,
+                delay_ms: None,
+                trim_ms: 0,
+            })
+            .collect();
+        let video = VideoSettings {
+            preset: crate::protocol::VideoPreset::Custom,
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_kbps: 1000,
+        };
+        let params = CamerasReadySetParams {
+            cameras,
+            video,
+            ffmpeg_path: Some("ffmpeg".to_string()),
+        };
+        set_ready_cameras(state, params).await.unwrap();
+        for _ in 0..200 {
+            let mut waiting = false;
+            for &number in numbers {
+                let camera_id = numbered_fixture_device_id(number);
+                waiting |= state.cameras.delivering(&camera_id).await.is_none();
+            }
+            if !waiting {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the fixture cameras {numbers:?} did not start");
     }
 
     #[cfg(test)]
@@ -548,9 +661,181 @@ fn move_main(pool: &mut PoolState, camera: &PreviewCameraSlot, key: &SourceKey) 
     pool.main_key = Some(key.clone());
 }
 
+/// A camera that has or wants a background effect, first served first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EffectClaim {
+    /// The camera every scene's main box shows is never refused its effect.
+    Main,
+    OnAir,
+    /// Open, off air: a camera that asks later never takes its effect away.
+    Open,
+    Waiting,
+    /// Not there, or would not open: it leaves its turn to the next one.
+    Failing,
+}
+
+/// Pure: which claims are met. Equal ones go by their place in the list.
+fn effects_that_run(claims: &[Option<EffectClaim>], limit: usize) -> Vec<bool> {
+    let mut order: Vec<usize> = (0..claims.len())
+        .filter(|&index| claims[index].is_some())
+        .collect();
+    order.sort_by_key(|&index| claims[index]);
+    order.truncate(limit);
+    (0..claims.len())
+        .map(|index| order.contains(&index))
+        .collect()
+}
+
+/// Which cameras' background effects run, and which cameras are kept off
+/// because theirs can't: with an effect asked for, the plain picture is never
+/// the way out (plan 258 D2).
+#[derive(Debug, Default)]
+struct EffectTurns {
+    limit: usize,
+    /// Each camera with a claim and whether it is met.
+    claims: Vec<(SourceKey, bool)>,
+}
+
+impl EffectTurns {
+    /// `key` may be the camera's other id: a claim is the camera's.
+    fn keep_off(&self, pool: &PoolState, key: &SourceKey) -> bool {
+        self.claims
+            .iter()
+            .any(|(claimed, met)| !met && pool.same_camera(&claimed.id, &key.id))
+    }
+
+    /// The limit, when it leaves no room for an effect on this camera.
+    fn full_for(&self, pool: &PoolState, key: &SourceKey) -> Option<u32> {
+        let met = || self.claims.iter().filter(|(_, met)| *met);
+        let has_one = || met().any(|(claimed, _)| pool.same_camera(&claimed.id, &key.id));
+        (met().count() >= self.limit && !has_one()).then_some(self.limit as u32)
+    }
+
+    /// As things are: `shown` is on air, the pool's main camera is the main
+    /// one.
+    async fn now(state: &AppState, shown: &[String]) -> Self {
+        let main = {
+            let entries = state.cameras.lock();
+            entries
+                .main_key
+                .clone()
+                .map(|key| (Arc::clone(&entries.main), key))
+        };
+        let main = match main {
+            // One that is neither open nor in a scene is no main camera.
+            Some((camera, key))
+                if camera_entry_view(&camera).await.busy
+                    || shown
+                        .iter()
+                        .any(|id| state.cameras.same_camera(id, &key.id)) =>
+            {
+                let wants = state.cameras.lock().wants_effect(&key.id);
+                Some((key, wants))
+            }
+            _ => None,
+        };
+        Self::with(state, shown, main).await
+    }
+
+    /// With `shown` on air and `main` as the main camera, with or without an
+    /// effect.
+    async fn with(state: &AppState, shown: &[String], main: Option<(SourceKey, bool)>) -> Self {
+        let (limit, cameras) = {
+            let entries = state.cameras.lock();
+            let is_main = |key: &SourceKey| {
+                main.as_ref()
+                    .is_some_and(|(main, _)| entries.same_camera(&main.id, &key.id))
+            };
+            let held = |key: &SourceKey| {
+                if entries.main_is(key) {
+                    return Some((Arc::clone(&entries.main), entries.main_reopen.opening));
+                }
+                entries
+                    .beside(&key.id)
+                    .map(|beside| (Arc::clone(&beside.slot), beside.reopen.opening))
+            };
+            let others = entries
+                .main_key
+                .iter()
+                .chain(entries.beside.keys())
+                .filter(|key| !entries.is_ready(key));
+            let cameras: Vec<_> = entries
+                .ready
+                .iter()
+                .chain(others)
+                .filter(|key| !is_main(key) && entries.wants_effect(&key.id))
+                .map(|key| {
+                    let on_air = shown.iter().any(|id| entries.same_camera(id, &key.id));
+                    (key.clone(), held(key), on_air, entries.is_ready(key))
+                })
+                .collect();
+            (entries.max_effects, cameras)
+        };
+        let mut claims: Vec<(SourceKey, Option<EffectClaim>)> = main
+            .filter(|(_, wants)| *wants)
+            .map(|(key, _)| (key, Some(EffectClaim::Main)))
+            .into_iter()
+            .collect();
+        for (key, held, on_air, ready) in cameras {
+            let view = match &held {
+                Some((camera, _)) => Some(camera_entry_view(camera).await),
+                None => None,
+            };
+            let opening = held.is_some_and(|(_, opening)| opening);
+            claims.push((key, effect_claim(view.as_ref(), opening, on_air, ready)));
+        }
+        let met = effects_that_run(
+            &claims.iter().map(|(_, claim)| *claim).collect::<Vec<_>>(),
+            limit,
+        );
+        Self {
+            limit,
+            claims: claims
+                .into_iter()
+                .zip(met)
+                .filter(|((_, claim), _)| claim.is_some())
+                .map(|((key, _), met)| (key, met))
+                .collect(),
+        }
+    }
+}
+
+/// Pure: the claim of a camera that wants an effect and is not the main one.
+fn effect_claim(
+    view: Option<&CameraEntryView>,
+    opening: bool,
+    on_air: bool,
+    ready: bool,
+) -> Option<EffectClaim> {
+    let open = opening || view.is_some_and(|view| view.busy);
+    if open {
+        return Some(if on_air {
+            EffectClaim::OnAir
+        } else {
+            EffectClaim::Open
+        });
+    }
+    let failing = view.filter(|view| !is_not_open(view)).is_some_and(|view| {
+        view.unplugged
+            || matches!(
+                view.status.state,
+                PreviewCameraState::Failed
+                    | PreviewCameraState::DeviceMissing
+                    | PreviewCameraState::PermissionNeeded
+            )
+    });
+    ready.then_some(if failing {
+        EffectClaim::Failing
+    } else {
+        EffectClaim::Waiting
+    })
+}
+
 /// A scene shows only cameras that deliver (plan 279 M5): one that does not is
 /// left out, so the scene is built without its box instead of refused or drawn
-/// with a hole. The app sends the scene again once the camera runs.
+/// with a hole. The app sends the scene again once the camera runs. So is one
+/// whose background effect has to give way to those of this scene's cameras
+/// before it: `layout` has the main camera's.
 ///
 /// A camera whose id changed since it was opened (a twin was plugged in, plan
 /// 279 M1) stays under the id its frames carry; the caller takes the answer to
@@ -559,9 +844,21 @@ fn move_main(pool: &mut PoolState, camera: &PreviewCameraSlot, key: &SourceKey) 
 pub(crate) async fn keep_running_cameras(
     state: &AppState,
     sources: &mut SourceSelection,
+    layout: &LayoutSettings,
 ) -> RenamedCameras {
     let mut running: Vec<String> = Vec::new();
     let mut renamed = RenamedCameras::default();
+    if sources.cameras.is_empty() {
+        return renamed;
+    }
+    let main = sources.camera_id.as_ref().map(|main| {
+        let background = state.cameras.background_for(main, layout);
+        (
+            SourceKey::camera(main.clone()),
+            is_effect(background.as_ref()),
+        )
+    });
+    let turns = EffectTurns::with(state, &sources.cameras, main).await;
     for asked in std::mem::take(&mut sources.cameras) {
         let is_main = sources
             .camera_id
@@ -573,6 +870,9 @@ pub(crate) async fn keep_running_cameras(
         let Ok((key, _)) = state.cameras.running_entry(&asked).await else {
             continue;
         };
+        if turns.keep_off(&state.cameras.lock(), &key) {
+            continue;
+        }
         if !running.contains(&key.id) {
             running.push(key.id.clone());
         }
@@ -644,12 +944,12 @@ pub async fn set_ready_cameras(
     // its layout's, which the app commits beside this; but an effect the list
     // turns on never waits for that commit, which a scene without the camera
     // does not even send.
-    let shown = crate::compositor::shown_camera_ids(state).await;
+    let used = crate::compositor::cameras_in_use(state).await;
     let looks: Vec<_> = {
         let entries = pool.lock();
         let main = entries.main_key.iter().filter_map(|key| {
             let layout = entries.layout_for(&key.id);
-            let on_air = shown.iter().any(|id| entries.same_camera(id, &key.id));
+            let on_air = used.all.iter().any(|id| entries.same_camera(id, &key.id));
             let effect = layout
                 .camera_background
                 .as_ref()
@@ -732,12 +1032,12 @@ async fn keep_once(state: &AppState) {
     if state.process_shutdown_requested() {
         return;
     }
-    let shown = crate::compositor::shown_camera_ids(state).await;
-    follow_scene_camera(state, &shown).await;
-    open_and_close(state, &shown).await;
+    let used = crate::compositor::cameras_in_use(state).await;
+    follow_scene_camera(state, &used.all).await;
+    open_and_close(state, &used.all).await;
     state.cameras.hold_cameras(state).await;
     settle_consumers(state).await;
-    publish_if_changed(state, &shown).await;
+    publish_if_changed(state, &used).await;
 }
 
 /// A switch to another camera that came to nothing leaves the scene on a
@@ -799,6 +1099,7 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
         all
     };
     let main_is_lent = camera_entry_view(&pool.main()).await.lent_to_talk_show;
+    let turns = EffectTurns::now(state, shown).await;
     for (key, camera, is_main) in entries {
         let view = camera_entry_view(&camera).await;
         let on_air = {
@@ -814,7 +1115,8 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
         if is_main {
             // The app and capture recovery own the camera on air. One the
             // list keeps while no scene shows it is the keeper's.
-            if !on_air && !view.busy && !view.unplugged && !main_is_lent {
+            let wanted = !on_air && !main_is_lent && !turns.keep_off(&pool.lock(), &key);
+            if wanted && !view.busy && !view.unplugged {
                 open(state, &key, &camera);
             }
             continue;
@@ -839,6 +1141,14 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
                 close_ready_camera(state, &camera).await;
             } else {
                 pool.drop_idle(&key, &camera);
+            }
+            continue;
+        }
+        let kept_off = turns.keep_off(&pool.lock(), &key);
+        if kept_off {
+            // On air it keeps its effect until it leaves the scene.
+            if view.busy && !on_air && left_scene_at.elapsed() >= LEFT_SCENE_GRACE {
+                close_ready_camera(state, &camera).await;
             }
             continue;
         }
@@ -966,8 +1276,8 @@ async fn settle_consumers(state: &AppState) {
 
 /// `cameras.status`.
 pub async fn cameras_status(state: &AppState) -> CamerasStatus {
-    let shown = crate::compositor::shown_camera_ids(state).await;
-    publish_if_changed(state, &shown).await;
+    let used = crate::compositor::cameras_in_use(state).await;
+    publish_if_changed(state, &used).await;
     state
         .cameras
         .published
@@ -976,8 +1286,8 @@ pub async fn cameras_status(state: &AppState) -> CamerasStatus {
         .clone()
 }
 
-async fn publish_if_changed(state: &AppState, shown: &[String]) {
-    let cameras = read_cameras(state, shown).await;
+async fn publish_if_changed(state: &AppState, used: &CamerasInUse) {
+    let cameras = read_cameras(state, used).await;
     let changed = {
         let mut published = state
             .cameras
@@ -1020,7 +1330,7 @@ fn steady_rates(
     cameras
 }
 
-async fn read_cameras(state: &AppState, shown: &[String]) -> Vec<PoolCameraStatus> {
+async fn read_cameras(state: &AppState, used: &CamerasInUse) -> Vec<PoolCameraStatus> {
     let order = {
         let entries = state.cameras.lock();
         let mut order: Vec<(SourceKey, Option<PreviewCameraSlot>)> = entries
@@ -1044,6 +1354,7 @@ async fn read_cameras(state: &AppState, shown: &[String]) -> Vec<PoolCameraStatu
         }
         order
     };
+    let turns = EffectTurns::now(state, &used.all).await;
     let mut cameras = Vec::with_capacity(order.len());
     for (key, slot) in order {
         let view = match slot {
@@ -1065,6 +1376,15 @@ async fn read_cameras(state: &AppState, shown: &[String]) -> Vec<PoolCameraStatu
         } else {
             (camera_state, reason)
         };
+        let kept_off =
+            turns.keep_off(&entries, &key) && !view.as_ref().is_some_and(|view| view.busy);
+        let (camera_state, reason) = if kept_off && !opening {
+            let limit = turns.limit as u32;
+            let reason = PoolCameraReason::BackgroundLimit { limit };
+            (PoolCameraState::Closed, Some(reason))
+        } else {
+            (camera_state, reason)
+        };
         #[cfg(debug_assertions)]
         let (camera_state, reason) = entries
             .forced
@@ -1082,11 +1402,15 @@ async fn read_cameras(state: &AppState, shown: &[String]) -> Vec<PoolCameraStatu
                 .filter(|_| camera_state == PoolCameraState::Running)
                 .and_then(running_mode),
             full_mode: None,
+            background_limit: turns.full_for(&entries, &key),
             state: camera_state,
             reason,
             main: entries.main_is(&key),
             ready: entries.is_ready(&key),
-            on_stream: shown.iter().any(|id| entries.same_camera(id, &key.id)),
+            on_stream: used
+                .on_air
+                .iter()
+                .any(|id| entries.same_camera(id, &key.id)),
             held_ms: entries
                 .hold_for(&key.id)
                 .map_or(0, |hold| hold.as_millis() as u32),
@@ -1166,6 +1490,14 @@ fn running_mode(view: &CameraEntryView) -> Option<PoolCameraMode> {
     })
 }
 
+/// Never opened, or closed since. Its status says `DeviceMissing` then, like
+/// that of a camera that is gone, but a start that failed names its camera.
+fn is_not_open(view: &CameraEntryView) -> bool {
+    !view.busy
+        && view.status.state == PreviewCameraState::DeviceMissing
+        && view.status.camera_id.is_none()
+}
+
 /// Pure: a camera's state and reason from what its entry says.
 fn camera_state(
     is_iphone: bool,
@@ -1179,6 +1511,9 @@ fn camera_state(
     }
     if view.unplugged {
         return (PoolCameraState::Paused, Some(PoolCameraReason::Unplugged));
+    }
+    if is_not_open(view) {
+        return (PoolCameraState::Closed, None);
     }
     match view.status.state {
         PreviewCameraState::Starting => (PoolCameraState::Starting, None),
@@ -1761,16 +2096,280 @@ mod tests {
         let main = state.cameras.main();
         assert!(crate::preview_camera::test_raw_frames_reach_consumers(&main).await);
         let mut list = ready(&[1]);
-        list.cameras[0].background = Some(CameraBackground {
+        list.cameras[0].background = Some(blur());
+        set_ready_cameras(&state, list).await.unwrap();
+        assert!(state.cameras.is_main(&main));
+        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&main).await);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    fn blur() -> CameraBackground {
+        CameraBackground {
             mode: CameraBackgroundMode::Blur,
             blur_pct: 70,
             edges: crate::protocol::CameraBackgroundEdges::Balanced,
             asset_id: None,
             key: None,
-        });
-        set_ready_cameras(&state, list).await.unwrap();
-        assert!(state.cameras.is_main(&main));
-        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&main).await);
+        }
+    }
+
+    /// The ready list with a blur on each of `blurred`.
+    fn ready_with_blur(numbers: &[usize], blurred: &[usize]) -> CamerasReadySetParams {
+        let mut list = ready(numbers);
+        for (number, camera) in numbers.iter().zip(&mut list.cameras) {
+            camera.background = blurred.contains(number).then(blur);
+        }
+        list
+    }
+
+    fn show_with_blur(number: usize) -> PreviewCameraStartParams {
+        let mut params = show(number);
+        params.layout.camera_background = Some(blur());
+        params
+    }
+
+    fn of(status: &CamerasStatus, number: usize) -> &PoolCameraStatus {
+        let id = numbered_fixture_device_id(number);
+        status
+            .cameras
+            .iter()
+            .find(|camera| camera.camera_id == id)
+            .expect("the camera has a status")
+    }
+
+    fn is_kept_off(status: &CamerasStatus, number: usize, limit: u32) -> bool {
+        let camera = of(status, number);
+        camera.state == PoolCameraState::Closed
+            && camera.reason == Some(PoolCameraReason::BackgroundLimit { limit })
+    }
+
+    #[test]
+    fn the_main_camera_keeps_its_effect_and_nobody_loses_one_to_a_later_camera() {
+        use EffectClaim::{Failing, Main, OnAir, Open, Waiting};
+        let run = |claims: &[Option<EffectClaim>], limit| effects_that_run(claims, limit);
+        assert_eq!(
+            run(&[Some(Waiting), Some(Waiting)], 1),
+            [true, false],
+            "the list's order"
+        );
+        assert_eq!(run(&[Some(Waiting), Some(Open)], 1), [false, true]);
+        assert_eq!(run(&[Some(Open), Some(Main)], 1), [false, true]);
+        assert_eq!(
+            run(&[Some(Open), Some(OnAir), Some(Main)], 2),
+            [false, true, true]
+        );
+        assert_eq!(run(&[Some(Failing), Some(Waiting)], 1), [false, true]);
+        assert_eq!(run(&[None, Some(Failing), None], 1), [false, true, false]);
+        assert_eq!(run(&[], 1), [false; 0]);
+    }
+
+    #[test]
+    fn a_green_screen_is_no_effect() {
+        let picked = |mode| is_effect(Some(&CameraBackground { mode, ..blur() }));
+        assert!(picked(CameraBackgroundMode::Blur) && picked(CameraBackgroundMode::Image));
+        assert!(!picked(CameraBackgroundMode::Green) && !picked(CameraBackgroundMode::Off));
+        assert!(!is_effect(None));
+    }
+
+    /// Where no effect runs, one saved on a Mac or by an older version keeps no
+    /// camera off: it opens and shows its cover, never the room.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn without_effects_on_this_system_no_camera_is_kept_off() {
+        let state = test_state();
+        set_ready_cameras(&state, ready_with_blur(&[1, 2, 3], &[1, 2, 3]))
+            .await
+            .unwrap();
+        let status = wait_for(&state, "all running", |s| running(s) == 3).await;
+        for number in [1, 2, 3] {
+            assert_eq!(of(&status, number).background_limit, None);
+            let camera = entry(&state, number);
+            assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&camera).await);
+        }
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_over_the_limit_stays_off_and_never_shows_the_room() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 1;
+        start_preview_camera(state.clone(), show_with_blur(1)).await;
+        set_ready_cameras(&state, ready_with_blur(&[1, 2, 3], &[1, 2]))
+            .await
+            .unwrap();
+        let status = wait_for(&state, "cameras 1 and 3 running", |s| running(s) == 2).await;
+        assert!(is_kept_off(&status, 2, 1), "{status:?}");
+        // Its Background tiles are off, and so are those of the plain camera.
+        let limits = [1, 2, 3].map(|number| of(&status, number).background_limit);
+        assert_eq!(limits, [None, Some(1), Some(1)]);
+
+        // It is not opened later either, and has no picture anywhere: not in
+        // the strip, not by a cut, not in a scene that names it.
+        tokio::time::sleep(KEEPER_TICK * 2).await;
+        let second = numbered_fixture_device_id(2);
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, None);
+        assert!(
+            crate::preview_camera::latest_camera_picture(&state, &second, None, None)
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            state.cameras.running_entry(&second).await.err(),
+            Some(CameraCutRefusal::NotReady)
+        );
+        let mut scene = show_with_blur(1);
+        scene.sources.cameras = vec![second.clone(), numbered_fixture_device_id(3)];
+        let _ = keep_running_cameras(&state, &mut scene.sources, &scene.layout).await;
+        assert_eq!(scene.sources.cameras, [numbered_fixture_device_id(3)]);
+
+        // The effect on camera 1 ends: camera 2 opens, with its own.
+        let main = state.cameras.main();
+        crate::preview_camera::apply_camera_background(
+            &state,
+            Some(&numbered_fixture_device_id(1)),
+            &show(1).layout,
+        )
+        .await;
+        assert!(crate::preview_camera::test_raw_frames_reach_consumers(&main).await);
+        let status = wait_for(&state, "camera 2 running", |s| running(s) == 3).await;
+        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&entry(&state, 2)).await);
+        let limits = [1, 2, 3].map(|number| of(&status, number).background_limit);
+        assert_eq!(limits, [Some(1), None, Some(1)]);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_running_camera_given_an_effect_over_the_limit_is_covered_then_closed() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 1;
+        start_preview_camera(state.clone(), show_with_blur(1)).await;
+        set_ready_cameras(&state, ready_with_blur(&[1, 2], &[1]))
+            .await
+            .unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let second = entry(&state, 2);
+        assert!(crate::preview_camera::test_raw_frames_reach_consumers(&second).await);
+        state
+            .cameras
+            .lock()
+            .beside
+            .get_mut(&key(2))
+            .unwrap()
+            .left_scene_at = Instant::now();
+        set_ready_cameras(&state, ready_with_blur(&[1, 2], &[1, 2]))
+            .await
+            .unwrap();
+        // No frame of the room from here on, though it still runs.
+        assert!(camera_entry_view(&second).await.active);
+        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&second).await);
+        let status = wait_for(&state, "camera 2 off", |s| is_kept_off(s, 2, 1)).await;
+        assert_eq!(running(&status), 1);
+        // Without the effect it is an ordinary camera again.
+        set_ready_cameras(&state, ready_with_blur(&[1, 2], &[1]))
+            .await
+            .unwrap();
+        wait_for(&state, "both running again", |s| running(s) == 2).await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// A twin plugged in or out gives a camera another id, while its entry
+    /// keeps the one it was opened under.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_limit_knows_a_camera_by_both_its_ids() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 1;
+        start_preview_camera(state.clone(), show_with_blur(1)).await;
+        set_ready_cameras(&state, ready_with_blur(&[1, 2], &[1]))
+            .await
+            .unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let second = entry(&state, 2);
+        state
+            .cameras
+            .lock()
+            .beside
+            .get_mut(&key(2))
+            .unwrap()
+            .left_scene_at = Instant::now();
+        // Cameras 1 and 2 are now listed as 3 and 4, and 4 is given an effect.
+        state.cameras.test_alias(&key(1).id, &key(3).id);
+        state.cameras.test_alias(&key(2).id, &key(4).id);
+        set_ready_cameras(&state, ready_with_blur(&[3, 4], &[3, 4]))
+            .await
+            .unwrap();
+        assert!(camera_entry_view(&second).await.active);
+        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&second).await);
+        // While it still runs, no scene brings it, by either id.
+        for id in [2, 4] {
+            let mut scene = show_with_blur(3);
+            scene.sources.cameras = vec![numbered_fixture_device_id(id)];
+            let _ = keep_running_cameras(&state, &mut scene.sources, &scene.layout).await;
+            assert!(scene.sources.cameras.is_empty(), "by id {id}");
+        }
+        // The keeper closes it, and the main camera keeps its own effect.
+        let status = wait_for(&state, "camera 4 off", |s| is_kept_off(s, 4, 1)).await;
+        assert!(!camera_entry_view(&second).await.busy);
+        assert_eq!(of(&status, 3).state, PoolCameraState::Running);
+        assert_eq!(of(&status, 3).background_limit, None);
+        assert_eq!(of(&status, 4).background_limit, Some(1));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scene_brings_its_main_camera_and_the_other_effect_gives_way() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 1;
+        start_preview_camera(state.clone(), show_with_blur(1)).await;
+        set_ready_cameras(&state, ready_with_blur(&[1, 2], &[1, 2]))
+            .await
+            .unwrap();
+        let status = wait_for(&state, "camera 1 running", |s| running(s) == 1).await;
+        assert!(is_kept_off(&status, 2, 1));
+
+        // A scene that names camera 2 opens it, and leaves camera 1 out of its
+        // second box: two effects would run.
+        let mut scene = show_with_blur(2);
+        scene.sources.cameras = vec![numbered_fixture_device_id(1)];
+        let _ = keep_running_cameras(&state, &mut scene.sources, &scene.layout).await;
+        assert!(scene.sources.cameras.is_empty());
+        let status = start_preview_camera(state.clone(), scene).await;
+        assert_eq!(status.state, PreviewCameraState::Live);
+        assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&entry(&state, 2)).await);
+        let status = wait_for(&state, "camera 1 off", |s| is_kept_off(s, 1, 1)).await;
+        assert!(of(&status, 2).main);
+        assert_eq!(of(&status, 2).state, PoolCameraState::Running);
+
+        // Beside a main camera without an effect, camera 1 has room again.
+        let mut plain = show(2);
+        plain.sources.cameras = vec![numbered_fixture_device_id(1)];
+        crate::preview_camera::apply_camera_background(
+            &state,
+            Some(&numbered_fixture_device_id(2)),
+            &plain.layout,
+        )
+        .await;
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let _ = keep_running_cameras(&state, &mut plain.sources, &plain.layout).await;
+        assert_eq!(plain.sources.cameras, [numbered_fixture_device_id(1)]);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mac_runs_two_effects_and_keeps_a_third_camera_off() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 2;
+        set_ready_cameras(&state, ready_with_blur(&[3, 1, 2], &[1, 2, 3]))
+            .await
+            .unwrap();
+        let status = wait_for(&state, "two running", |s| running(s) == 2).await;
+        assert!(
+            is_kept_off(&status, 2, 2),
+            "the last of the list: {status:?}"
+        );
+        for number in [1, 3] {
+            let camera = entry(&state, number);
+            assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&camera).await);
+        }
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
@@ -1902,7 +2501,7 @@ mod tests {
             scene_of(&asked, &layout)
         };
 
-        let renamed = keep_running_cameras(&state, &mut sources).await;
+        let renamed = keep_running_cameras(&state, &mut sources, &default_layout_settings()).await;
         renamed.in_layout(&mut layout);
         renamed.in_scene(&mut scene);
 
@@ -1946,6 +2545,11 @@ mod tests {
             entries.main_key = Some(key(1));
             entries.ready = vec![key(1)];
         }
+        assert!(pool.is_ready(&key(3).id) && !pool.is_ready(&key(2).id));
+        pool.lock().names.insert(key(1).id, "Desk".into());
+        pool.lock().names.insert(key(3).id, String::new());
+        assert_eq!(pool.name_of(&key(3).id).as_deref(), Some("Desk"));
+        assert_eq!(pool.name_of(&key(2).id), None);
         assert!(Arc::ptr_eq(&main, &pool.entry_for_start(&key(3))));
         assert!(!Arc::ptr_eq(&main, &pool.entry_for_start(&key(2))));
         // Beside another camera, a start under the new id takes its entry.
@@ -1959,15 +2563,11 @@ mod tests {
 
     #[test]
     fn a_camera_under_a_new_id_keeps_its_effect_until_that_id_gets_one_or_says_off() {
-        let background = |mode| CameraBackground {
-            mode,
-            blur_pct: 70,
-            edges: crate::protocol::CameraBackgroundEdges::Balanced,
-            asset_id: None,
-            key: None,
+        let blur = blur();
+        let off = CameraBackground {
+            mode: CameraBackgroundMode::Off,
+            ..blur.clone()
         };
-        let blur = background(CameraBackgroundMode::Blur);
-        let off = background(CameraBackgroundMode::Off);
         let (old, new) = (key(1).id, key(3).id);
         let pool = CameraPool::default();
         pool.test_alias(&old, &new);
@@ -2033,6 +2633,7 @@ mod tests {
             canvas: None,
             unplugged: false,
             frame_age,
+            frame_size: None,
             live_for: Some(Duration::from_secs(60)),
             lent_to_talk_show: false,
         }
@@ -2058,6 +2659,25 @@ mod tests {
                 PoolCameraState::Paused,
                 Some(PoolCameraReason::Stalled { continuity: true })
             )
+        );
+        // Not open is no fault of the camera; not found is.
+        let mut closed = CameraEntryView {
+            busy: false,
+            ..view(Entry::DeviceMissing, None)
+        };
+        assert_eq!(say(&closed), (PoolCameraState::Closed, None));
+        assert_eq!(
+            effect_claim(Some(&closed), false, false, true),
+            Some(EffectClaim::Waiting)
+        );
+        closed.status.camera_id = Some("camera-1".to_string());
+        assert_eq!(
+            say(&closed),
+            (PoolCameraState::Failed, Some(PoolCameraReason::Unplugged))
+        );
+        assert_eq!(
+            effect_claim(Some(&closed), false, false, true),
+            Some(EffectClaim::Failing)
         );
         let unplugged = CameraEntryView {
             unplugged: true,
@@ -2119,6 +2739,7 @@ mod tests {
                 fps,
             }),
             full_mode: None,
+            background_limit: None,
             held_ms: 0,
             too_slow: false,
         };

@@ -303,3 +303,15 @@ representative id. No machine paths, tokens or account data.
 - Rust: `cargo test -p videorc-backend ui_settings`
 - TypeScript: `pnpm --filter @videorc/desktop test -- ui-settings-store.test.ts`
   and `backend-rpc-contract.test.ts`
+
+## `session-list.json`
+
+What the engine sends for `sessions.list` (W137): `everyField`, one row with
+every field a row can carry, and `voiceTakePage`, the page it lists for a voice
+take. The Electron contract refuses a field it doesn't know, and one refused row
+takes the whole Library and the app's first load with it. The Rust row is written
+out field by field, so a new one doesn't compile until it is in this file:
+
+- Rust: `cargo test -p videorc-protocol session_list_row` and
+  `cargo test -p videorc-backend a_voice_take_lists_as_the_shared_page`
+- TypeScript: `pnpm --filter @videorc/desktop test -- protocol-contract-fixtures.test.ts`
