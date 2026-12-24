@@ -19,6 +19,7 @@ import {
   buildCameraSources,
   buildCaptureSources,
   capturePickerDevices,
+  isWindowsScreenSourceId,
   sourceStandIn
 } from '@/lib/capture'
 import { openScenes } from '@/lib/scene-add-request'
@@ -436,7 +437,8 @@ export function VideoSources(): ReactElement {
             // picker hides is still connected.
             device: selectedDeviceStatus(deviceList.devices, selectedCaptureId),
             preview: previewScreenStatus,
-            standIn: captureStandIn
+            standIn: captureStandIn,
+            windowsScreen: isWindowsScreenSourceId(selectedCaptureId)
           }),
         facts: selectedCaptureId ? screenFacts(previewScreenStatus) : null,
         switchStatus: <SourceSwitchStatus kind="capture" />,

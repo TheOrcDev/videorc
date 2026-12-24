@@ -1,7 +1,7 @@
 import type { StatusTone } from '@/components/status-badge'
 import type { Device, DeviceStatus, PreviewCameraState, PreviewScreenState } from '@/lib/backend'
 import { cameraLowFrameRateLine, type CameraLowFrameRate } from '@/lib/camera-frame-rate'
-import { PICK_SCREEN_AGAIN, type SourceStandIn } from '@/lib/capture'
+import { PICK_SCREEN_AGAIN, type SourceStandIn, WINDOWS_SCREEN_GONE } from '@/lib/capture'
 import {
   MIC_SILENT_LABEL,
   SCREEN_SHARE_DIALOG_PENDING_MESSAGE,
@@ -81,13 +81,15 @@ export function standInLine(standIn: SourceStandIn): string {
   return using ? `${wanted} ${missing} · using ${using}` : `${wanted} ${missing}`
 }
 
-function notFound(kind: 'screen' | 'camera' | 'microphone'): SourceStatus {
+function notFound(kind: 'screen' | 'camera' | 'microphone', windowsScreen?: boolean): SourceStatus {
   return {
     label: 'Not found',
     tone: 'warn',
     hint:
       kind === 'screen'
-        ? 'That screen or window is gone. Choose another.'
+        ? windowsScreen
+          ? WINDOWS_SCREEN_GONE
+          : 'That screen or window is gone. Choose another.'
         : "It isn't connected. Reconnect it, or choose another."
   }
 }
@@ -118,6 +120,8 @@ export function videoSourceStatus(input: {
   lowFrameRate?: CameraLowFrameRate | null
   /** Issue #1066: the camera's low-light compensation is on. */
   lowLightCompensation?: boolean
+  /** The source is a Windows monitor: nothing stands in for one that is gone. */
+  windowsScreen?: boolean
 }): SourceStatus | null {
   const status = pipelineSourceStatus(input)
   if (!input.standIn || input.switching || !input.selected) return status
@@ -181,7 +185,7 @@ function pipelineSourceStatus(
   // connected display whose preview is not running reports it, so it must
   // never read "Not found" (the old chip ignored it for the same reason).
   if (input.device === 'missing' || input.device === 'unavailable') {
-    return notFound(input.kind)
+    return notFound(input.kind, input.windowsScreen)
   }
   if (state === 'starting') {
     // Linux portal (plan 0010): the start is waiting on a person, not a device.

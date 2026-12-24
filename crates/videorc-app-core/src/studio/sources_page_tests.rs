@@ -186,6 +186,32 @@ fn permission_missing_and_idle_states() {
     );
 }
 
+/// VM test of #3415: Sources and Studio said two different things about the
+/// same missing monitor.
+#[test]
+fn a_missing_windows_monitor_reads_as_it_does_on_studio() {
+    let gone = |device| {
+        screen(VideoStatusInput {
+            selected: true,
+            device: Some(device),
+            windows_screen: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    for device in [
+        SelectedDevice::Missing,
+        SelectedDevice::Listed(DeviceStatus::Unavailable),
+    ] {
+        let status = gone(device);
+        assert_eq!(status.label, "Not found");
+        assert_eq!(
+            status.hint.as_deref(),
+            Some("Your screen isn't connected. Reconnect it or choose another.")
+        );
+    }
+}
+
 #[test]
 fn starting_failed_and_the_share_dialog() {
     let starting = screen(VideoStatusInput {

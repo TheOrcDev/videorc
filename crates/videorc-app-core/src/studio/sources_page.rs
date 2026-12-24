@@ -41,8 +41,9 @@ use super::health::HealthTelemetry;
 use super::health_page::format_frame_rate;
 use super::live_sources::switch_status_line;
 use super::source_selection::{
-    PickerInput, SourceKind, SourceStandIn, camera_picker_devices, capture_picker_devices,
-    picker_view, source_stand_in, stand_in_line,
+    PickerInput, SourceKind, SourceStandIn, WINDOWS_SCREEN_GONE, camera_picker_devices,
+    capture_picker_devices, is_windows_screen_source_id, picker_view, source_stand_in,
+    stand_in_line,
 };
 use super::sources_section::SourceRowView;
 use super::srt_input::{self, SrtInputView};
@@ -208,6 +209,9 @@ pub struct VideoStatusInput<'a> {
     pub low_frame_rate: Option<CameraLowFrameRate>,
     /// Issue #1066: the camera's low-light compensation is on.
     pub low_light_compensation: bool,
+    /// The selected source is a Windows monitor: nothing stands in for one
+    /// that is gone.
+    pub windows_screen: bool,
 }
 
 /// `cameraNoVideoLine` (Health says the same with its own advice).
@@ -219,8 +223,9 @@ pub fn camera_no_video_line(name: Option<&str>) -> String {
     format!("{name} isn't sending video.")
 }
 
-fn not_found(kind: VideoKind) -> SourceStatus {
+fn not_found(kind: VideoKind, windows_screen: bool) -> SourceStatus {
     SourceStatus::new("Not found", ChipTone::Warn).hint(match kind {
+        VideoKind::Screen if windows_screen => WINDOWS_SCREEN_GONE,
         VideoKind::Screen => "That screen or window is gone. Choose another.",
         VideoKind::Camera => "It isn't connected. Reconnect it, or choose another.",
     })
@@ -300,7 +305,7 @@ fn pipeline_source_status(input: &VideoStatusInput<'_>) -> Option<SourceStatus> 
         input.device,
         Some(SelectedDevice::Missing | SelectedDevice::Listed(DeviceStatus::Unavailable))
     ) {
-        return Some(not_found(kind));
+        return Some(not_found(kind, input.windows_screen));
     }
     match preview.state {
         Some("starting") => Some(if preview.message == Some(copy::SHARE_DIALOG_PENDING) {
@@ -979,6 +984,7 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
             stand_in: source_stand_in(&sources, SourceKind::Capture, devices),
             low_frame_rate: None,
             low_light_compensation: false,
+            windows_screen: selected_capture.is_some_and(is_windows_screen_source_id),
         })
     });
     let screen = VideoSourceView {
@@ -1042,6 +1048,7 @@ pub fn sources_page_view(input: &SourcesPageInput<'_>) -> SourcesPageView {
         stand_in: source_stand_in(&sources, SourceKind::Camera, devices),
         low_frame_rate: input.telemetry.camera_low_frame_rate(),
         low_light_compensation: low_light.is_some_and(|state| state.compensation),
+        windows_screen: false,
     });
     let shortfall = camera_id
         .and_then(|_| camera_format_shortfall(input.telemetry.diagnostics.as_ref()))

@@ -137,6 +137,14 @@ describe('videoSourceStatus', () => {
       tone: 'warn',
       hint: 'That screen or window is gone. Choose another.'
     })
+    // A Windows monitor reads as it does on Studio.
+    expect(
+      videoSourceStatus({ ...base, kind: 'screen', device: 'missing', windowsScreen: true })
+    ).toEqual({
+      label: 'Not found',
+      tone: 'warn',
+      hint: "Your screen isn't connected. Reconnect it or choose another."
+    })
     expect(videoSourceStatus({ ...base, device: 'unavailable' })?.label).toBe('Not found')
   })
 
