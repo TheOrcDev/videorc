@@ -6061,10 +6061,7 @@ mod runtime {
             };
             if let Some((decision, acquisition)) = output.pointer {
                 let destination = pool.texture_for_producer(pending.producer)?;
-                if decision.composite_pointer
-                    || decision.clear_previous_pointer
-                    || decision.use_cached_uncomposited_desktop
-                {
+                if decision.passes_the_pointer_compositor() {
                     let compositor = compositor
                         .as_mut()
                         .map_err(|error| map_compositor_error(error.clone()))?;
@@ -6897,6 +6894,9 @@ mod runtime {
             frame(None, true, (64, 5), 7, Some(&shape), false);
             // Hidden.
             frame(None, false, (10, 12), 7, Some(&shape), false);
+            // The desktop changes while it is hidden. It comes back on that one.
+            frame(Some(6), false, (10, 12), 7, Some(&shape), false);
+            frame(None, true, (10, 12), 7, Some(&shape), true);
             // A new capture's shape is not here yet: the old one is not used.
             frame(Some(4), true, (10, 12), 8, None, false);
             frame(Some(5), true, (10, 12), 8, Some(&shape), true);
