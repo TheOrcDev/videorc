@@ -690,14 +690,16 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
   })
 
   it('knows a camera that is not listed by the name saved with it', () => {
-    const saved = saveCameraBackground({}, [cam(T1, 'Desk (1)')], T1, blur)
-    const sources = { cameraId: T2, cameraName: 'Desk (2)' }
-    const read = (name?: string) => cameraBackgroundForRoom(T2, [], saved, name)
+    // Ids that hold no name, as on a Mac.
+    const [desk, moved] = ['camera:avfoundation:one', 'camera:avfoundation:two']
+    const saved = saveCameraBackground({}, [cam(desk, 'Desk (1)')], desk, blur)
+    const sources = { cameraId: moved, cameraName: 'Desk (2)' }
+    const read = (name?: string) => cameraBackgroundForRoom(moved, [], saved, name)
     expect(read()).toBeNull()
-    expect(read(savedCameraName(T2, sources))).toStrictEqual(blur)
-    const wanted = { cameraId: LEG, wantedCameraId: T2, wantedCameraName: 'Desk (2)' }
-    expect(read(savedCameraName(T2, wanted))).toStrictEqual(blur)
-    expect(savedCameraName(T1, sources)).toBeUndefined()
+    expect(read(savedCameraName(moved, sources))).toStrictEqual(blur)
+    const wanted = { cameraId: LEG, wantedCameraId: moved, wantedCameraName: 'Desk (2)' }
+    expect(read(savedCameraName(moved, wanted))).toStrictEqual(blur)
+    expect(savedCameraName(desk, sources)).toBeUndefined()
   })
 
   it('keeps blur and look across twin id changes, startup with both twins, and Linux port swaps', () => {
