@@ -31,6 +31,7 @@ async fn outputs(state: &AppState) -> Outputs {
         .map(ToString::to_string);
     for snapshot in [&mut compositor.scene].into_iter().flatten() {
         snapshot.selected_sources = Some(crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: camera_id.clone(),
@@ -92,9 +93,14 @@ fn tick(
 /// Which numbered fixture a frame shows, by its chroma a quarter down the
 /// middle; `None` for black or anything else.
 fn camera_in(store: &CompositorFrameStore) -> Option<usize> {
+    camera_at(store, 0.5)
+}
+
+/// [`camera_in`], that far across the frame.
+fn camera_at(store: &CompositorFrameStore, across: f64) -> Option<usize> {
     let frame = store.lock().unwrap().latest()?;
     let (width, height) = (frame.width as usize, frame.height as usize);
-    let at = (height / 8) * (width / 2) + width / 4;
+    let at = (height / 8) * (width / 2) + (across * (width / 2) as f64) as usize;
     let (u, v) = (
         frame.bytes[width * height + at],
         frame.bytes[width * height + (width / 2) * (height / 2) + at],
@@ -193,6 +199,99 @@ async fn a_cut_during_a_scene_change_lands_on_the_scene_it_goes_to() {
     assert!((0.51..0.99).contains(&width), "still gliding at {width}");
     drop(compositor);
     crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+fn two_camera_config(
+    preset: LayoutPreset,
+    main: &str,
+    others: &[&str],
+) -> crate::protocol::SceneLayoutApplyParams {
+    let mut layout = crate::protocol::default_layout_settings();
+    layout.layout_preset = preset;
+    serde_json::from_value(serde_json::json!({
+        "sources": { "cameraId": main, "cameras": others },
+        "layout": layout,
+        "video": {
+            "preset": "tutorial-1440p30",
+            "width": 320,
+            "height": 180,
+            "fps": 30,
+            "bitrateKbps": 1000
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scene_shows_two_cameras_each_in_its_own_box() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let outputs = outputs(&state).await;
+    let missing = crate::camera_fixture::numbered_fixture_device_id(4);
+    // A camera that is not open is left out; the scene still goes on.
+    let applied = crate::live_layout::apply_layout_preview(
+        &state,
+        two_camera_config(LayoutPreset::DualSplit, &first, &[&missing, &second]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(applied.scene.sources.len(), 2);
+    assert_eq!(applied.scene.sources[1].device_id, Some(second.clone()));
+
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    tick(&state, 1, &mut sources, &mut cache);
+    assert_eq!(camera_at(&outputs.program, 0.25), Some(1));
+    assert_eq!(camera_at(&outputs.program, 0.75), Some(2));
+    let status = crate::camera_pool::cameras_status(&state).await;
+    assert!(status.cameras.iter().all(|camera| camera.on_stream));
+
+    // Picture in picture: a cut changes the full picture and never the inset.
+    crate::live_layout::apply_layout_preview(
+        &state,
+        two_camera_config(LayoutPreset::CameraPip, &first, &[&second]),
+    )
+    .await
+    .unwrap();
+    tick(&state, 2, &mut sources, &mut cache);
+    assert_eq!(camera_in(&outputs.program), Some(1));
+    assert!(cut_to_camera(&state, &second).await.is_err());
+
+    // With no second camera left, the main one fills the canvas.
+    crate::live_layout::apply_layout_preview(
+        &state,
+        two_camera_config(LayoutPreset::DualSplit, &first, &[&missing]),
+    )
+    .await
+    .unwrap();
+    tick(&state, 3, &mut sources, &mut cache);
+    assert_eq!(camera_at(&outputs.program, 0.25), Some(1));
+    assert_eq!(camera_at(&outputs.program, 0.75), Some(1));
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+#[test]
+fn a_cut_in_picture_in_picture_takes_the_main_box_wherever_it_is_in_the_stack() {
+    let config = two_camera_config(LayoutPreset::CameraPip, "camera-1", &["camera-2"]);
+    let mut snapshot = tests::test_scene_snapshot(LayoutPreset::CameraPip, None, None);
+    let mut scene = crate::scene::scene_from_capture_config(config.config);
+    scene.sources.reverse();
+    snapshot.scene = Some(scene);
+    let mut cut = edit(snapshot);
+    assert_eq!(cut.cut_main_camera("camera-3"), Ok(true));
+    let shown: Vec<_> = cut
+        .primary()
+        .sources
+        .iter()
+        .map(|source| (source.id.as_str(), source.device_id.as_deref()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("source:camera:camera-2", Some("camera-2")),
+            ("source:camera", Some("camera-3")),
+        ]
+    );
+    assert_eq!(scene_camera_id(cut.primary()).as_deref(), Some("camera-3"));
 }
 
 fn edit(primary: CompositorSceneSnapshot) -> CompositorSourceEdit {

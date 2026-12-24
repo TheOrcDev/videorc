@@ -43,7 +43,7 @@ use crate::state::AppState;
 use videorc_protocol::cameras::{
     CAMERAS_DUPLICATE_CODE, CAMERAS_TOO_MANY_CODE, CameraCutRefusal, CamerasReadySetParams,
     CamerasStatus, MAX_READY_LOCAL_CAMERAS, PoolCameraMode, PoolCameraReason, PoolCameraState,
-    PoolCameraStatus, ReadyCamera,
+    PoolCameraStatus, ReadyCamera, other_camera_source_id,
 };
 
 const KEEPER_TICK: Duration = Duration::from_secs(1);
@@ -319,6 +319,12 @@ impl CameraPool {
         Arc::clone(beside.map_or(&pool.main, |beside| &beside.slot))
     }
 
+    /// How many cameras the creator keeps ready.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn ready_count(&self) -> usize {
+        self.lock().ready.len()
+    }
+
     /// Whether two ids name one physical camera.
     pub fn same_camera(&self, one: &str, other: &str) -> bool {
         self.lock().same_camera(one, other)
@@ -535,6 +541,72 @@ fn move_main(pool: &mut PoolState, camera: &PreviewCameraSlot, key: &SourceKey) 
         }
     }
     pool.main_key = Some(key.clone());
+}
+
+/// A scene shows only cameras that deliver (plan 279 M5): one that does not is
+/// left out, so the scene is built without its box instead of refused or drawn
+/// with a hole. The app sends the scene again once the camera runs.
+///
+/// A camera whose id changed since it was opened (a twin was plugged in, plan
+/// 279 M1) stays under the id its frames carry; the caller takes the answer to
+/// the layouts and scenes that came with `sources`.
+#[must_use = "a renamed camera's box and options go by its new name too"]
+pub(crate) async fn keep_running_cameras(
+    state: &AppState,
+    sources: &mut SourceSelection,
+) -> RenamedCameras {
+    let mut running: Vec<String> = Vec::new();
+    let mut renamed = RenamedCameras::default();
+    for asked in std::mem::take(&mut sources.cameras) {
+        let is_main = sources
+            .camera_id
+            .as_ref()
+            .is_some_and(|main| state.cameras.same_camera(main, &asked));
+        if is_main {
+            continue;
+        }
+        let Ok((key, _)) = state.cameras.running_entry(&asked).await else {
+            continue;
+        };
+        if !running.contains(&key.id) {
+            running.push(key.id.clone());
+        }
+        if key.id != asked {
+            renamed.0.push((asked, key.id));
+        }
+    }
+    sources.cameras = running;
+    renamed
+}
+
+/// Cameras a request names by another id than the one they run under: what it
+/// asked for, and what it runs under.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct RenamedCameras(Vec<(String, String)>);
+
+impl RenamedCameras {
+    /// The camera's options and its box's place in Freeform.
+    pub(crate) fn in_layout(&self, layout: &mut LayoutSettings) {
+        for (asked, running) in &self.0 {
+            if let Some(options) = layout.camera_options.remove(asked) {
+                layout.camera_options.insert(running.clone(), options);
+            }
+            let boxes = &mut layout.source_transform_overrides;
+            if let Some(place) = boxes.remove(&other_camera_source_id(asked)) {
+                boxes.insert(other_camera_source_id(running), place);
+            }
+        }
+    }
+
+    pub(crate) fn in_scene(&self, scene: &mut crate::protocol::Scene) {
+        for (asked, running) in &self.0 {
+            let id = other_camera_source_id(asked);
+            for source in scene.sources.iter_mut().filter(|source| source.id == id) {
+                source.id = other_camera_source_id(running);
+                source.device_id = Some(running.clone());
+            }
+        }
+    }
 }
 
 /// `cameras.ready.set`: the whole list. A refusal is an error code and its
@@ -813,6 +885,7 @@ fn open(state: &AppState, key: &SourceKey, camera: &PreviewCameraSlot) {
         reopen.opening = true;
         PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(key.id.clone()),
@@ -1209,6 +1282,7 @@ mod tests {
     fn show(number: usize) -> PreviewCameraStartParams {
         PreviewCameraStartParams {
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(numbered_fixture_device_id(number)),
@@ -1650,6 +1724,78 @@ mod tests {
                 (numbered_fixture_device_id(4), false, true)
             ]
         );
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scene_shows_its_second_camera_by_the_id_it_runs_under() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        // Cameras 1 and 2 are now listed as 3 and 4.
+        state.cameras.test_alias(&key(1).id, &key(3).id);
+        state.cameras.test_alias(&key(2).id, &key(4).id);
+
+        let options = videorc_protocol::cameras::CameraOptions {
+            zoom: 180,
+            ..Default::default()
+        };
+        let place = serde_json::from_value(serde_json::json!({
+            "x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4
+        }))
+        .unwrap();
+        let mut layout = default_layout_settings();
+        layout.layout_preset = crate::protocol::LayoutPreset::DualSplit;
+        layout.camera_options.insert(key(4).id, options.clone());
+        layout
+            .source_transform_overrides
+            .insert(other_camera_source_id(&key(4).id), place);
+        let mut sources = show(1).sources;
+        let scene_of = |sources: &SourceSelection, layout: &LayoutSettings| {
+            crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+                transition_ms: None,
+                sources: sources.clone(),
+                layout: layout.clone(),
+                video: Some(video()),
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            })
+        };
+        // The main camera by its new id, one that never ran, and camera 2
+        // twice.
+        sources.cameras = vec![key(3).id, "camera:gone".into(), key(4).id, key(2).id];
+        let mut scene = {
+            let mut asked = sources.clone();
+            asked.cameras = vec![key(4).id];
+            scene_of(&asked, &layout)
+        };
+
+        let renamed = keep_running_cameras(&state, &mut sources).await;
+        renamed.in_layout(&mut layout);
+        renamed.in_scene(&mut scene);
+
+        assert_eq!(sources.cameras, [key(2).id]);
+        assert_eq!(layout.camera_options.get(&key(2).id), Some(&options));
+        assert_eq!(layout.camera_options.len(), 1);
+        let places: Vec<_> = layout.source_transform_overrides.keys().collect();
+        assert_eq!(places, [&other_camera_source_id(&key(2).id)]);
+        // A scene that came with the request, and one built from it, name the
+        // camera its frames come from.
+        for scene in [scene, scene_of(&sources, &layout)] {
+            let cameras: Vec<_> = scene
+                .sources
+                .iter()
+                .map(|source| (source.id.clone(), source.device_id.clone()))
+                .collect();
+            assert_eq!(
+                cameras,
+                [
+                    ("source:camera".to_string(), Some(key(1).id)),
+                    (other_camera_source_id(&key(2).id), Some(key(2).id)),
+                ]
+            );
+        }
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 

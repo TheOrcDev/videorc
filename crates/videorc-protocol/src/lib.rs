@@ -572,7 +572,12 @@ pub enum AudioTrackSource {
 pub struct SourceSelection {
     pub screen_id: Option<String>,
     pub window_id: Option<String>,
+    /// The main camera.
     pub camera_id: Option<String>,
+    /// Plan 279 M5: the scene's other cameras, in order; see
+    /// [`cameras::MAX_OTHER_CAMERAS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<String>,
     pub microphone_id: Option<String>,
     #[serde(default)]
     pub test_pattern: bool,
@@ -802,6 +807,10 @@ pub struct LayoutSettings {
     /// Legacy layouts show both roles. Hidden roles still keep selected IDs.
     #[serde(default)]
     pub source_visibility: SourceVisibility,
+    /// Plan 279 M5: the scene's other cameras' own options, by camera id. The
+    /// main camera's box reads the fields above, never this map.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub camera_options: std::collections::BTreeMap<String, cameras::CameraOptions>,
 }
 
 /// How the scene's source boxes are arranged on the canvas.
@@ -947,6 +956,14 @@ pub enum LayoutPreset {
     VerticalScreenCamera,
     VerticalScreenOnly,
     VerticalCameraOnly,
+    /// Plan 279 M5: two cameras side by side, the main one left. No screen.
+    DualSplit,
+    /// The main camera full, the other one in the camera box the layout's
+    /// corner, size, shape and margin describe. No screen.
+    CameraPip,
+    /// [`Self::DualSplit`] stacked, the main camera on top.
+    VerticalDualSplit,
+    VerticalCameraPip,
 }
 
 impl LayoutPreset {
@@ -962,6 +979,20 @@ impl LayoutPreset {
                 | LayoutPreset::VerticalScreenCamera
                 | LayoutPreset::VerticalScreenOnly
                 | LayoutPreset::VerticalCameraOnly
+                | LayoutPreset::VerticalDualSplit
+                | LayoutPreset::VerticalCameraPip
+        )
+    }
+
+    /// Two cameras and never a screen (plan 279 M5). With no second camera
+    /// that runs, the main one fills the canvas.
+    pub fn shows_two_cameras(&self) -> bool {
+        matches!(
+            self,
+            LayoutPreset::DualSplit
+                | LayoutPreset::CameraPip
+                | LayoutPreset::VerticalDualSplit
+                | LayoutPreset::VerticalCameraPip
         )
     }
 }
@@ -1831,6 +1862,7 @@ pub fn default_layout_settings() -> LayoutSettings {
         arrangement_mode: ArrangementMode::Preset,
         source_transform_overrides: std::collections::BTreeMap::new(),
         source_visibility: Default::default(),
+        camera_options: std::collections::BTreeMap::new(),
     }
 }
 

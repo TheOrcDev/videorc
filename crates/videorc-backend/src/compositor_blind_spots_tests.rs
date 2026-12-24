@@ -84,6 +84,7 @@ impl Case {
         layout.camera_shape = CameraShape::Rectangle;
         change(&mut layout);
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: window.is_none().then(|| "screen:test:1".to_string()),
             window_id: window.map(|_| "window:test:1".to_string()),
             camera_id: Some("camera:test:1".to_string()),

@@ -187,6 +187,7 @@ pub(crate) mod tests {
 
     pub(crate) fn sources(camera_id: &str) -> SourceSelection {
         SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some(camera_id.to_string()),
             screen_id: None,
             window_id: None,

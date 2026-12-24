@@ -7,8 +7,11 @@ use crate::protocol::{
     SceneTransformUpdateParams, SideBySideCameraSide, SourceSelection,
 };
 use crate::scene_geometry::{
-    custom_camera_box_fractions, preset_camera_transform, resolved_camera_transform,
-    side_by_side_fractions,
+    camera_box_layout, custom_camera_box_fractions, preset_camera_transform,
+    resolved_camera_transform, side_by_side_fractions,
+};
+use videorc_protocol::cameras::{
+    MAIN_CAMERA_SOURCE_ID, MAX_OTHER_CAMERAS, is_other_camera_source_id, other_camera_source_id,
 };
 
 #[cfg(test)]
@@ -16,7 +19,7 @@ use crate::scene_geometry::{camera_box_size, crop_for_zoom};
 
 const DEFAULT_SCENE_ID: &str = "scene:default";
 const BASE_SOURCE_ID: &str = "source:base";
-const CAMERA_SOURCE_ID: &str = "source:camera";
+const CAMERA_SOURCE_ID: &str = MAIN_CAMERA_SOURCE_ID;
 const TEST_PATTERN_SOURCE_ID: &str = "source:test-pattern";
 const SNAP_THRESHOLD: f64 = 0.015;
 
@@ -113,6 +116,8 @@ pub fn source_visibility_from_scene(
 ) -> crate::protocol::SourceVisibility {
     for source in &scene.sources {
         match source.kind {
+            // The switch hides every camera; the main one says which way it is.
+            SceneSourceKind::Camera if is_other_camera_source_id(&source.id) => {}
             SceneSourceKind::Camera => current.camera = source.visible,
             SceneSourceKind::Screen | SceneSourceKind::Window | SceneSourceKind::TestPattern => {
                 current.capture = source.visible
@@ -187,6 +192,12 @@ fn build_scene_from_capture_config(params: SceneConfigParams) -> Scene {
             camera.device_id = params.sources.camera_id.clone();
             place_camera_keeping_crop(&mut camera, full_frame_transform());
             scene.sources.push(camera);
+        }
+        LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => {
+            push_two_cameras(&mut scene, &params, output_width, output_height);
         }
         LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly => {
             // Screen-only never composites the camera; the vertical variant is
@@ -370,28 +381,94 @@ fn push_freeform_sources(
     output_width: u32,
     output_height: u32,
 ) {
-    let overrides = &params.layout.source_transform_overrides;
-    let mut base = base_source(&params.sources);
-    apply_transform_override(
-        &mut base,
-        overrides,
+    if params.layout.layout_preset.shows_two_cameras() {
+        // Freeform over a two-camera preset has no screen either.
+        push_two_cameras(scene, params, output_width, output_height);
+    } else {
+        scene.sources.push(base_source(&params.sources));
+        if let Some(camera_id) = params.sources.camera_id.clone() {
+            scene.sources.push(camera_source(
+                camera_id,
+                &params.layout,
+                output_width,
+                output_height,
+            ));
+        }
+    }
+    for camera_id in other_cameras(&params.sources) {
+        let id = other_camera_source_id(camera_id);
+        if !scene.sources.iter().any(|source| source.id == id) {
+            scene.sources.push(other_camera_source(
+                camera_id,
+                &params.layout,
+                output_width,
+                output_height,
+            ));
+        }
+    }
+    for source in &mut scene.sources {
+        let layout = camera_box_layout(&params.layout, source);
+        apply_transform_override(
+            source,
+            &params.layout.source_transform_overrides,
+            &layout,
+            output_width,
+            output_height,
+        );
+    }
+}
+
+/// The scene's other cameras (plan 279 M5), without the main one or a repeat.
+fn other_cameras(sources: &SourceSelection) -> Vec<&str> {
+    let mut others: Vec<&str> = Vec::new();
+    for camera_id in &sources.cameras {
+        if sources.camera_id.as_ref() != Some(camera_id) && !others.contains(&camera_id.as_str()) {
+            others.push(camera_id);
+        }
+    }
+    others.truncate(MAX_OTHER_CAMERAS);
+    others
+}
+
+/// Dual split and Picture in picture (plan 279 M5): the main camera under the
+/// first of the others. Alone, the main camera fills the canvas.
+fn push_two_cameras(
+    scene: &mut Scene,
+    params: &SceneConfigParams,
+    output_width: u32,
+    output_height: u32,
+) {
+    let mut main = camera_source(
+        params.sources.camera_id.clone().unwrap_or_default(),
         &params.layout,
         output_width,
         output_height,
     );
-    scene.sources.push(base);
-
-    if let Some(camera_id) = params.sources.camera_id.clone() {
-        let mut camera = camera_source(camera_id, &params.layout, output_width, output_height);
-        apply_transform_override(
-            &mut camera,
-            overrides,
-            &params.layout,
-            output_width,
-            output_height,
-        );
-        scene.sources.push(camera);
+    main.device_id = params.sources.camera_id.clone();
+    let Some(other_id) = other_cameras(&params.sources).first().copied() else {
+        place_camera_keeping_crop(&mut main, full_frame_transform());
+        scene.sources.push(main);
+        return;
+    };
+    let mut other = other_camera_source(other_id, &params.layout, output_width, output_height);
+    let halves = match params.layout.layout_preset {
+        LayoutPreset::DualSplit => Some((region_transform(0.0, 0.5), region_transform(0.5, 0.5))),
+        LayoutPreset::VerticalDualSplit => Some((
+            vertical_band_transform(0.0, 0.5),
+            vertical_band_transform(0.5, 0.5),
+        )),
+        // Picture in picture: the other one keeps the layout's camera box.
+        _ => None,
+    };
+    match halves {
+        Some((first, second)) => {
+            place_camera_keeping_crop(&mut main, first);
+            place_camera_keeping_crop(&mut other, second);
+        }
+        None => place_camera_keeping_crop(&mut main, full_frame_transform()),
     }
+    scene.sources.push(main);
+    scene.sources.push(other);
 }
 
 /// Applies a Freeform per-source override on top of a source's layout-derived
@@ -537,6 +614,21 @@ fn camera_source(
         default_transform,
         visible: true,
         locked: false,
+    }
+}
+
+/// One of the scene's other cameras, in the camera box of the layout as that
+/// camera reads it.
+fn other_camera_source(
+    camera_id: &str,
+    layout: &crate::protocol::LayoutSettings,
+    output_width: u32,
+    output_height: u32,
+) -> SceneSource {
+    let layout = layout.for_other_camera(camera_id);
+    SceneSource {
+        id: other_camera_source_id(camera_id),
+        ..camera_source(camera_id.to_string(), &layout, output_width, output_height)
     }
 }
 
@@ -1185,10 +1277,157 @@ mod tests {
         assert!(layout.source_transform_overrides.is_empty());
     }
 
+    fn two_cameras(preset: LayoutPreset, others: &[&str]) -> SceneConfigParams {
+        let mut params = base_params();
+        params.sources.camera_id = Some("camera:main".to_string());
+        params.sources.cameras = others.iter().map(ToString::to_string).collect();
+        params.layout.layout_preset = preset;
+        params
+    }
+
+    fn boxes(scene: &Scene) -> Vec<(&str, Option<&str>, [f64; 4])> {
+        scene
+            .sources
+            .iter()
+            .map(|source| {
+                let at = &source.transform;
+                (
+                    source.id.as_str(),
+                    source.device_id.as_deref(),
+                    [at.x, at.y, at.width, at.height],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_two_camera_presets_show_the_main_camera_and_the_first_other_one() {
+        // A screen is selected in every case: these presets never show it.
+        for (preset, first, second) in [
+            (
+                LayoutPreset::DualSplit,
+                [0.0, 0.0, 0.5, 1.0],
+                [0.5, 0.0, 0.5, 1.0],
+            ),
+            (
+                LayoutPreset::VerticalDualSplit,
+                [0.0, 0.0, 1.0, 0.5],
+                [0.0, 0.5, 1.0, 0.5],
+            ),
+        ] {
+            let scene = scene_from_capture_config(two_cameras(preset, &["camera:b", "camera:c"]));
+            assert_eq!(
+                boxes(&scene),
+                [
+                    ("source:camera", Some("camera:main"), first),
+                    ("source:camera:camera:b", Some("camera:b"), second),
+                ]
+            );
+        }
+        for (preset, one_camera) in [
+            (LayoutPreset::CameraPip, LayoutPreset::ScreenCamera),
+            (
+                LayoutPreset::VerticalCameraPip,
+                LayoutPreset::VerticalScreenCamera,
+            ),
+        ] {
+            let scene = scene_from_capture_config(two_cameras(preset, &["camera:b"]));
+            let known = scene_from_capture_config(two_cameras(one_camera, &[]));
+            let inset = &known.sources[1].transform;
+            assert_eq!(
+                boxes(&scene),
+                [
+                    ("source:camera", Some("camera:main"), [0.0, 0.0, 1.0, 1.0]),
+                    (
+                        "source:camera:camera:b",
+                        Some("camera:b"),
+                        [inset.x, inset.y, inset.width, inset.height]
+                    ),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_two_camera_preset_with_no_second_camera_is_the_main_one_full() {
+        // The main camera named again is no second camera.
+        for others in [&[][..], &["camera:main"]] {
+            for preset in [LayoutPreset::DualSplit, LayoutPreset::VerticalCameraPip] {
+                let scene = scene_from_capture_config(two_cameras(preset, others));
+                assert_eq!(
+                    boxes(&scene),
+                    [("source:camera", Some("camera:main"), [0.0, 0.0, 1.0, 1.0])]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_camera_is_framed_by_its_own_options() {
+        let mut params = two_cameras(LayoutPreset::DualSplit, &["camera:b"]);
+        params.layout.camera_zoom = 200;
+        let scene = scene_from_capture_config(params.clone());
+        assert!(scene.sources[0].transform.crop_left > 0.0);
+        assert_eq!(scene.sources[1].transform.crop_left, 0.0);
+
+        params.layout.camera_zoom = 100;
+        params.layout.camera_options.insert(
+            "camera:b".to_string(),
+            videorc_protocol::cameras::CameraOptions {
+                zoom: 200,
+                ..Default::default()
+            },
+        );
+        let scene = scene_from_capture_config(params);
+        assert_eq!(scene.sources[0].transform.crop_left, 0.0);
+        assert!(scene.sources[1].transform.crop_left > 0.0);
+    }
+
+    #[test]
+    fn freeform_places_every_camera_by_its_own_id() {
+        let others = ["camera:b", "camera:c", "camera:b", "camera:d", "camera:e"];
+        let mut params = two_cameras(LayoutPreset::ScreenCamera, &others);
+        params.layout.arrangement_mode = ArrangementMode::Freeform;
+        params.layout.source_transform_overrides.insert(
+            "source:camera:camera:c".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "x": 0.1, "y": 0.2, "width": 0.3, "height": 0.4
+            }))
+            .unwrap(),
+        );
+        let scene = scene_from_capture_config(params.clone());
+        assert_eq!(
+            scene
+                .sources
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "source:base",
+                "source:camera",
+                "source:camera:camera:b",
+                "source:camera:camera:c",
+                "source:camera:camera:d",
+            ],
+            "three others at most, none twice"
+        );
+        assert_eq!(boxes(&scene)[3].2, [0.1, 0.2, 0.3, 0.4]);
+
+        // Over a two-camera preset there is no screen, and the boxes start
+        // where the preset has them.
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        params.layout.source_transform_overrides.clear();
+        let scene = scene_from_capture_config(params);
+        assert_eq!(boxes(&scene)[0].2, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(boxes(&scene)[1].2, [0.5, 0.0, 0.5, 1.0]);
+        assert_eq!(scene.sources.len(), 4);
+    }
+
     fn base_params() -> SceneConfigParams {
         SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:abc123".to_string()),
@@ -1196,6 +1435,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,

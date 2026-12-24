@@ -278,9 +278,37 @@ pub fn idle_scene_reload_failure_code(
     }
 }
 
+/// A second camera in the picture of a Windows session on the D3D11 media path,
+/// which draws one until plan 279 M10. Refused, never drawn wrong.
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error(
+    "This session can show one camera. Stop it and start again to use a scene with two cameras."
+)]
+pub struct TwoCamerasNeedRestart;
+
+async fn refuse_a_second_camera(state: &AppState, scene: &Scene) -> Result<()> {
+    let two = scene.sources.iter().any(|source| {
+        source.visible && videorc_protocol::cameras::is_other_camera_source_id(&source.id)
+    });
+    let one_only = two
+        && state
+            .recording
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(crate::recording::ActiveRecording::draws_one_camera);
+    if one_only {
+        return Err(TwoCamerasNeedRestart.into());
+    }
+    Ok(())
+}
+
 /// The response code for a failed layout apply: a typed refusal names its
 /// source kind, anything else keeps the route's own code.
 pub fn layout_failure_code(error: &anyhow::Error, fallback: &'static str) -> &'static str {
+    if error.downcast_ref::<TwoCamerasNeedRestart>().is_some() {
+        return videorc_protocol::cameras::TWO_CAMERAS_NEED_RESTART_CODE;
+    }
     if let Some(not_ready) = error.downcast_ref::<LayoutSourceNotReady>() {
         return not_ready.code();
     }
@@ -296,13 +324,15 @@ pub fn layout_failure_code(error: &anyhow::Error, fallback: &'static str) -> &'s
         .unwrap_or(fallback)
 }
 
+/// The scene's other cameras (plan 279 M5) are no need of its: it shows the
+/// ones that run and starts none.
 pub fn required_scene_sources(scene: &Scene) -> SceneSourceNeeds {
     let mut needs = SceneSourceNeeds::default();
-    for source in scene
-        .sources
-        .iter()
-        .filter(|source| source.visible && source.device_id.is_some())
-    {
+    for source in scene.sources.iter().filter(|source| {
+        source.visible
+            && source.device_id.is_some()
+            && !videorc_protocol::cameras::is_other_camera_source_id(&source.id)
+    }) {
         match source.kind {
             SceneSourceKind::Camera => needs.camera = true,
             SceneSourceKind::Screen | SceneSourceKind::Window => needs.screen = true,
@@ -342,7 +372,9 @@ fn already_composed_sources(installed: Option<&Scene>, target: &Scene) -> SceneS
         })
     };
     let mut composed = SceneSourceNeeds::default();
-    for source in target.sources.iter().filter(|source| source.visible) {
+    for source in target.sources.iter().filter(|source| {
+        source.visible && !videorc_protocol::cameras::is_other_camera_source_id(&source.id)
+    }) {
         let Some(device_id) = source.device_id.as_deref() else {
             continue;
         };
@@ -511,6 +543,10 @@ pub fn preset_selection_blocker(params: &SceneConfigParams) -> Option<LayoutSour
     let needs_camera = matches!(
         preset,
         LayoutPreset::CameraOnly
+            | LayoutPreset::DualSplit
+            | LayoutPreset::CameraPip
+            | LayoutPreset::VerticalDualSplit
+            | LayoutPreset::VerticalCameraPip
             | LayoutPreset::SideBySide
             | LayoutPreset::VerticalCameraTop
             | LayoutPreset::VerticalCameraBottom
@@ -1204,7 +1240,7 @@ async fn cleanup_abandoned_source_candidate(
 
 async fn apply_scene_transaction(
     state: &AppState,
-    params: SceneConfigParams,
+    mut params: SceneConfigParams,
     mutation_kind: MutationKind,
     target_sources_override: Option<&SourceSelection>,
     action_label: &'static str,
@@ -1218,8 +1254,12 @@ async fn apply_scene_transaction(
         return Err(blocker.into());
     }
 
+    crate::camera_pool::keep_running_cameras(state, &mut params.sources)
+        .await
+        .in_layout(&mut params.layout);
     let target_sources = target_sources_override.unwrap_or(&params.sources);
     let scene = scene_from_capture_config(params.clone());
+    refuse_a_second_camera(state, &scene).await?;
     // A screen the vertical leg draws is needed like a composed one: it is
     // started (or switched to) before the commit and kept after it.
     let needs = transaction_source_needs(&scene, &params.sources, screen_demand);
@@ -1388,7 +1428,7 @@ async fn run_explicit_camera_configuration_transaction<T>(
 /// portrait leg scene.
 async fn apply_simulcast_leg_request(
     state: &AppState,
-    params: SceneConfigParams,
+    mut params: SceneConfigParams,
     requested_intent_id: Option<u64>,
 ) -> Result<LiveLayoutApplyStatus> {
     if let Some(blocker) = preset_selection_blocker(&params) {
@@ -1402,7 +1442,11 @@ async fn apply_simulcast_leg_request(
     {
         bail!("The vertical stream is not live, so there is nothing to change.");
     }
+    crate::camera_pool::keep_running_cameras(state, &mut params.sources)
+        .await
+        .in_layout(&mut params.layout);
     let scene = scene_from_capture_config(params.clone());
+    refuse_a_second_camera(state, &scene).await?;
     apply_simulcast_leg_scene(state, &params, scene, requested_intent_id).await
 }
 
@@ -4019,6 +4063,7 @@ mod tests {
                 intents.latest_intent_id = 2;
                 intents.latest_needs_camera = true;
                 intents.latest_sources = Some(SourceSelection {
+                    cameras: Vec::new(),
                     camera_id: Some("camera:B".into()),
                     screen_id: None,
                     window_id: None,
@@ -4097,6 +4142,7 @@ mod tests {
             coordinator.start(
                 "session".into(),
                 SourceSelection {
+                    cameras: Vec::new(),
                     camera_id: Some("camera:A".into()),
                     screen_id: None,
                     window_id: None,
@@ -4660,6 +4706,7 @@ mod tests {
 
     fn sources(camera: bool, screen: bool) -> SourceSelection {
         SourceSelection {
+            cameras: Vec::new(),
             screen_id: screen.then(|| "screen:screencapturekit:1".to_string()),
             window_id: None,
             camera_id: camera.then(|| "camera:avfoundation-native:0".to_string()),
@@ -4674,6 +4721,7 @@ mod tests {
             SideBySideCameraSide, SideBySideSplit,
         };
         LayoutSettings {
+            camera_options: Default::default(),
             layout_preset: preset,
             camera_transform_mode: CameraTransformMode::Preset,
             camera_transform: None,
@@ -5341,6 +5389,7 @@ mod tests {
         state.preview_screen.lock().await.status =
             live_screen_status("screen:screencapturekit:old", Some(0), 1, Some(1));
         let target = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:screencapturekit:new".to_string()),
             window_id: None,
             camera_id: Some("camera:new".to_string()),

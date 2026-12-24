@@ -3679,6 +3679,16 @@ impl ActiveRecording {
 }
 
 impl ActiveRecording {
+    /// The session's picture is drawn by the Windows D3D11 media path, which
+    /// draws one camera until plan 279 M10.
+    pub(crate) fn draws_one_camera(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        let one = self.windows_d3d11_media.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let one = false;
+        one
+    }
+
     /// See the `accepts_banners` field (plan 186 S4).
     pub(crate) fn accepts_banners(&self) -> bool {
         self.accepts_banners
@@ -5003,6 +5013,7 @@ impl VoiceTakeJoin {
         };
         let device = |kind| live(kind).and_then(|source| source.device_id.clone());
         let joined = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: device(SceneSourceKind::Screen),
             window_id: device(SceneSourceKind::Window),
             camera_id: device(SceneSourceKind::Camera),
@@ -5160,6 +5171,17 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
+    let renamed = crate::camera_pool::keep_running_cameras(&state, &mut params.sources).await;
+    renamed.in_layout(&mut params.layout);
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
     // Held until this start has run or failed, so a Record or Go Live that
     // lands meanwhile waits in `hand_over_replay_only_session`.
     let _replay_start_in_flight =
@@ -6222,6 +6244,13 @@ async fn start_session_with_timeline(
             // the Screen and Camera files come from the CPU compositor's ISO
             // legs.
             unsupported_scene_features.push("separate-source-recordings".to_string());
+        }
+        // Plan 279 M5: the D3D11 session draws one camera until M10. A second
+        // ready camera could join the picture mid-session, so it starts where
+        // two can be drawn.
+        if state.cameras.ready_count() > 1 || !params.sources.cameras.is_empty() {
+            unsupported_scene_features
+                .push(crate::windows_d3d11_session::TWO_CAMERAS_FEATURE.to_string());
         }
         // #1067: an explicit scene (a background, or a start from the scene
         // editor) is drawn by the D3D11 scene plan; only the layers it cannot
@@ -17028,6 +17057,16 @@ fn requested_macos_camera_target(camera_id: Option<&str>) -> Option<OwnedMacCame
     native_camera_name_for_id(camera_id).map(OwnedMacCameraTarget::NativeName)
 }
 
+/// Whether FFmpeg's own graph captures a camera and no screen for this layout.
+/// That graph opens one camera, so a two-camera layout is its main one alone.
+fn ffmpeg_graph_is_camera_only(preset: &LayoutPreset) -> bool {
+    preset.shows_two_cameras()
+        || matches!(
+            preset,
+            LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
+        )
+}
+
 /// Pure core for refreshing a macOS `avfoundation` binding after a display or
 /// camera topology change during startup. Always updates BOTH screen and camera
 /// indices together from the same fresh probe (or refuses) so a stale camera
@@ -17038,10 +17077,7 @@ fn apply_refreshed_avfoundation_video_binding(
     macos_video_binding: &mut Option<ResolvedAvFoundationVideoBinding>,
     fresh: Result<ResolvedAvFoundationVideoBinding, AvFoundationScreenResolveError>,
 ) -> Result<()> {
-    let camera_only = matches!(
-        layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    );
+    let camera_only = ffmpeg_graph_is_camera_only(layout_preset);
     match fresh {
         Ok(binding) => {
             if camera_only {
@@ -17101,10 +17137,7 @@ async fn refresh_macos_legacy_video_binding_before_args(
     if verify_resolved_avfoundation_video_binding_unchanged(existing, &current_topology).is_ok() {
         return Ok(());
     }
-    let camera_only = matches!(
-        params.layout.layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    );
+    let camera_only = ffmpeg_graph_is_camera_only(&params.layout.layout_preset);
     let wants_camera = camera_only
         || !matches!(
             params.layout.layout_preset,
@@ -17224,11 +17257,9 @@ async fn resolve_capture_inputs(
     let microphone = resolve_microphone_input(params.sources.microphone_id.as_deref());
 
     // Camera-only makes the camera the primary input. No screen is enumerated or
-    // captured, so macOS Screen Recording permission is never requested.
-    if matches!(
-        params.layout.layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    ) {
+    // captured, so macOS Screen Recording permission is never requested. FFmpeg's
+    // own graph opens one camera, so a two-camera scene is its main one alone.
+    if ffmpeg_graph_is_camera_only(&params.layout.layout_preset) {
         let (video, macos_video_binding) = resolve_primary_camera_video_input(
             ffmpeg_path,
             params.sources.camera_id.as_deref(),
@@ -17446,7 +17477,9 @@ fn resolve_microphone_input(microphone_id: Option<&str>) -> Option<MicrophoneInp
 fn test_pattern_fallback_warning(
     params: &StartSessionParams,
 ) -> Option<(&'static str, &'static str)> {
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
+    if params.layout.layout_preset == LayoutPreset::CameraOnly
+        || params.layout.layout_preset.shows_two_cameras()
+    {
         return Some((
             "camera-capture-fallback",
             "Using FFmpeg test pattern because the selected camera was not available for camera-only capture.",
@@ -22928,7 +22961,12 @@ fn windows_d3d11_display_camera_layout(layout: &LayoutPreset) -> Option<bool> {
         | LayoutPreset::VerticalCameraBottom
         | LayoutPreset::VerticalSplit
         | LayoutPreset::VerticalScreenCamera => Some(true),
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly => None,
+        LayoutPreset::CameraOnly
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => None,
     }
 }
 
@@ -28066,13 +28104,18 @@ fn video_filter(
     params: &StartSessionParams,
     preview: bool,
 ) -> String {
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
+    if matches!(
+        params.layout.layout_preset,
+        LayoutPreset::CameraOnly | LayoutPreset::DualSplit | LayoutPreset::CameraPip
+    ) {
         return camera_only_video_filter(params, preview);
     }
 
     if matches!(
         params.layout.layout_preset,
         LayoutPreset::VerticalCameraOnly
+            | LayoutPreset::VerticalDualSplit
+            | LayoutPreset::VerticalCameraPip
     ) {
         // Same full-frame camera as CameraOnly, but the portrait canvas is
         // FILLED (vertical fill law): the landscape `camera_fit` must not
@@ -28219,7 +28262,11 @@ fn vertical_stack_filter_bands(preset: &LayoutPreset) -> Option<VerticalStackFil
         | LayoutPreset::SideBySide
         | LayoutPreset::VerticalScreenCamera
         | LayoutPreset::VerticalScreenOnly
-        | LayoutPreset::VerticalCameraOnly => None,
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => None,
     }
 }
 
@@ -40566,6 +40613,7 @@ mod tests {
             replay: None,
             captions: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:avfoundation:3".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -40573,6 +40621,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,
@@ -45213,6 +45262,7 @@ mod tests {
     fn secret_ref_stream_params(secret_ref: &str, typed_key: &str) -> StartSessionParams {
         let mut params = base_params(false, true);
         params.sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -47585,6 +47635,30 @@ mod tests {
         assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
     }
 
+    /// Plan 279 M5: FFmpeg's own graph opens one camera, so a two-camera layout
+    /// starts like a camera-only one and never looks for a screen.
+    #[tokio::test]
+    async fn ffmpegs_own_graph_starts_a_two_camera_layout_on_its_main_camera() {
+        for preset in [
+            LayoutPreset::DualSplit,
+            LayoutPreset::CameraPip,
+            LayoutPreset::VerticalDualSplit,
+            LayoutPreset::VerticalCameraPip,
+        ] {
+            assert!(ffmpeg_graph_is_camera_only(&preset));
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = preset;
+            params.sources.camera_id = None;
+            params.sources.test_pattern = false;
+            let resolved = resolve_capture_inputs("ffmpeg-does-not-exist", &params)
+                .await
+                .unwrap();
+            assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
+            assert_eq!(resolved.capture.camera_index, None);
+        }
+        assert!(!ffmpeg_graph_is_camera_only(&LayoutPreset::SideBySide));
+    }
+
     /// W98 review test: drives the REAL `resolve_avfoundation_video_binding`,
     /// `refresh_macos_legacy_video_binding_before_args`, and
     /// `verify_macos_legacy_video_binding_before_spawn` start hooks with an
@@ -47952,6 +48026,7 @@ mod tests {
         sources.start(
             "session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -51986,6 +52061,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         };
         let restart = crate::protocol::PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:test".to_string()),
@@ -52015,6 +52091,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                     container: None,
                     stream_preset: None,
                     sources: crate::protocol::SourceSelection {
+                        cameras: Vec::new(),
                         screen_id: None,
                         window_id: None,
                         camera_id: Some("camera:avfoundation-native:test".to_string()),
@@ -52106,6 +52183,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             require_screen_source: false,
         };
         let sources = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: Some(crate::srt_camera::SRT_CAMERA_ID.to_string()),
@@ -52231,6 +52309,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         // "device missing" without touching a real device.
         let restart = crate::protocol::PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:not-a-videorc-source".to_string()),
@@ -52785,6 +52864,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     fn benchmark_like_params() -> StartSessionParams {
         let mut params = base_params(true, false);
         params.sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -52925,6 +53005,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             scene_from_capture_config(SceneConfigParams {
                 transition_ms: None,
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: screen.map(str::to_string),
                     window_id: None,
                     camera_id: None,

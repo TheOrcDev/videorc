@@ -4,13 +4,16 @@ import { test } from 'node:test'
 
 import {
   FIXTURE_COLOURS,
+  SCENE_SAMPLE,
   assessCutOutput,
+  assessLayoutRuns,
   assessPoolRecording,
   assessReadyCameras,
   assessSameFrameCuts,
   cameraInColour,
   cameraRuns,
   counterDistance,
+  layoutRuns,
   numberedFixtureCameraId,
   readFrames
 } from './multi-camera-smoke.mjs'
@@ -85,6 +88,41 @@ test('a cut is clean, on time, and on the same frame in every output', () => {
   assert.match(assessCutOutput(black, options).failures[0], /it shows \[1,null,2,1\]/)
   const late = [...count(1, 0, 90), ...count(2, 90, 70), ...count(1, 160, 30)]
   assert.match(assessCutOutput(late, options).failures[0], /70 frames apart, expected 60\.0/)
+})
+
+test('a scene with two cameras is read by the camera in each box', () => {
+  const layouts = [
+    {
+      name: 'split',
+      points: [
+        [0.25, 0.2, 1],
+        [0.75, 0.2, 2]
+      ]
+    },
+    {
+      name: 'one',
+      points: [
+        [0.25, 0.2, 1],
+        [0.75, 0.2, 1]
+      ]
+    }
+  ]
+  const frameOf = (left, right) =>
+    Buffer.from(
+      Array.from({ length: SCENE_SAMPLE.width * SCENE_SAMPLE.height }, (_, pixel) =>
+        pixel % SCENE_SAMPLE.width < SCENE_SAMPLE.width / 2 ? left : right
+      ).flat()
+    )
+  const [red, green] = FIXTURE_COLOURS
+  const black = [0, 0, 0]
+  const split = frameOf(red, green)
+  const runs = (frames) => layoutRuns(Buffer.concat(frames), layouts)
+  const good = runs([frameOf(black, black), split, split, frameOf(red, red)])
+  assert.deepEqual(good.at(1), { name: 'split', start: 1, frames: 2 })
+  assert.deepEqual(assessLayoutRuns(good, ['split', 'one']), [])
+  // The first camera in both boxes, or a hole, is never the split.
+  assert.equal(assessLayoutRuns(runs([frameOf(red, red)]), ['split']).length, 1)
+  assert.equal(assessLayoutRuns(runs([split, frameOf(red, black)]), ['split']).length, 1)
 })
 
 test('a ready camera runs, stays running and keeps its rate', () => {
