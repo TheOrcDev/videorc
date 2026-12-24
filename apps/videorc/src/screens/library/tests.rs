@@ -377,6 +377,65 @@ fn a_recording_that_never_came_does_not_scroll_the_list_later(cx: &mut TestAppCo
         assert_eq!(page.show_row, None, "the wheel");
         assert_eq!(page.scroll.offset().y, gpui::px(-200.));
     });
+
+    // The scrollbar moves the list without a scroll event.
+    ask(window, Some("not-here"));
+    page.update(window, |page, cx| {
+        page.scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-900.)));
+        cx.notify();
+    });
+    settle(window);
+    page.read_with(window, |page, _| assert_eq!(page.show_row, None));
+
+    ask(window, Some("not-here"));
+    window.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.search.update(cx, |input, cx| input.focus(window, cx));
+        });
+    });
+    window.simulate_input("weekly");
+    settle(window);
+    page.read_with(window, |page, _| {
+        assert_eq!(page.ui.query, "weekly");
+        assert_eq!(page.show_row, None, "a search");
+    });
+    // Asking again empties the search, which is not the user's typing.
+    assert_eq!(ask(window, Some("not-here")).as_deref(), Some("not-here"));
+}
+
+/// Space on the row at the foot of the view brings in the selection bar, which
+/// takes its height from the list: the row comes up with it.
+#[gpui::test]
+fn picking_the_last_row_in_view_keeps_it_in_view(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (page, window) = library(&runtime, recordings(100), cx);
+    window.update(|window, cx| page.update(cx, |page, cx| page.focus_session(None, window, cx)));
+    for _ in 0..30 {
+        window.simulate_keystrokes("down");
+        settle(window);
+    }
+    let foot = |window: &mut VisualTestContext| {
+        let (view, active) = page.read_with(window, |page, _| {
+            let active = page.ui.active.clone().unwrap();
+            let index = active.trim_start_matches("rec-").parse().unwrap();
+            (page.scroll.bounds(), index)
+        });
+        let row = row(window, active).expect("the active row is drawn");
+        (view, f32::from(row.bottom() - view.bottom()))
+    };
+    let (before, gap) = foot(window);
+    assert!(gap.abs() <= 1., "at the foot of the view: {gap}");
+    window.simulate_keystrokes("space");
+    settle(window);
+    let (after, gap) = foot(window);
+    assert!(
+        after.size.height < before.size.height,
+        "the bar is there: {before:?}, {after:?}"
+    );
+    assert!(gap <= 1., "{gap} px below the view");
 }
 
 /// Prints one frame's time by how many recordings are loaded.

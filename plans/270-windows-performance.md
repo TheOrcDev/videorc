@@ -147,7 +147,7 @@ With 200 loaded the app's private memory read 122 MB before and 77 to 81 MB afte
 
 After the review changes (measured row heights) and #3427, with another build running on the PC, the test window read 2.0 and 2.1 ms at 10, 4.1 and 4.2 ms at 50, 5.5 and 5.3 ms at 200, and 8.1 and 8.3 ms at 500; the page's own facts are 3.9 ms of the last. The app itself was not measured again.
 
-Repeat the test-window numbers with `cargo test -p videorc-app -- --ignored --nocapture a_library_frame_by_rows`. The page's own facts are still worked out for every recording each frame, 1.3 to 1.8 ms at 500.
+Repeat the test-window numbers with `cargo test -p videorc-app --release -- --ignored --nocapture a_library_frame_by_rows`. The page's own facts are still worked out for every recording each frame, 1.3 to 1.8 ms at 500.
 
 ## Shared performance follow-up
 

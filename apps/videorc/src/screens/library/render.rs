@@ -90,13 +90,13 @@ impl LibraryScreen {
                     if extend {
                         self.pick(&id, v::PickModifier::Range, cx);
                     }
-                    self.show_row = Some(id);
+                    self.show(Some(id));
                 }
             }
             v::KeyCommand::Toggle => {
                 if let Some(id) = active {
                     self.pick(&id, v::PickModifier::Toggle, cx);
-                    self.show_row = Some(id);
+                    self.show(Some(id));
                 }
             }
             v::KeyCommand::SelectAll => self.select_all(true, cx),
@@ -492,7 +492,7 @@ impl Render for LibraryScreen {
             .gap(px(8.))
             .child(
                 filter.on_change(Self::change(cx, |this, value: &SharedString, _, cx| {
-                    this.show_row = None;
+                    this.show(None);
                     this.ui.change_view(
                         &this.core.data().sessions,
                         value.parse().ok().and_then(v::LibraryFilter::from_index),
@@ -505,7 +505,7 @@ impl Render for LibraryScreen {
                 sort.on_change(Self::change(cx, |this, value: &SharedString, _, cx| {
                     if let Some(sort) = value.parse().ok().and_then(v::LibrarySort::from_index) {
                         this.ui.sort = sort;
-                        this.show_row = None;
+                        this.show(None);
                         cx.notify();
                     }
                 })),
@@ -691,6 +691,7 @@ impl Render for LibraryScreen {
                         .variant(ButtonVariant::Outline)
                         .label(clear)
                         .on_click(cx.listener(|this, _, window, cx| {
+                            this.show(None);
                             this.ui.change_view(
                                 &this.core.data().sessions,
                                 Some(v::LibraryFilter::All),
@@ -839,7 +840,7 @@ impl Render for LibraryScreen {
                 .w_full()
                 .h(px(places.height()))
                 // Scrolling takes over from a row still waiting to be shown.
-                .on_scroll(cx.listener(|this, _, _, _| this.show_row = None))
+                .on_scroll(cx.listener(|this, _, _, _| this.show(None)))
                 .children(before)
                 .child(block)
                 .children(after);
@@ -953,12 +954,24 @@ impl LibraryScreen {
         window: &mut Window,
     ) {
         let Some(id) = &self.show_row else {
-            self.show_tries = 0;
             return;
         };
-        let Some(index) = rows.iter().position(|row| row.id == *id) else {
+        let index = rows.iter().position(|row| row.id == *id);
+        // The scrollbar sends the list no scroll event: a list that moved
+        // while the row was not there yet was moved by the user.
+        let at = self.scroll.offset().y;
+        if self
+            .show_from
+            .is_some_and(|from| f32::from(from - at).abs() >= 1.)
+        {
+            self.show(None);
+            return;
+        }
+        let Some(index) = index else {
+            self.show_from = Some(at);
             return;
         };
+        self.show_from = None;
         let view = self.scroll.bounds().size;
         if view.width <= px(0.) || view.height <= px(0.) {
             window.on_next_frame(|window, _| window.refresh());
@@ -967,13 +980,17 @@ impl LibraryScreen {
         let offset = self.scroll.offset();
         let scrolled = -f32::from(offset.y);
         let to = places.scroll_to_show(index, scrolled, f32::from(view.height));
-        if (to - scrolled).abs() < 1. || self.show_tries == 3 {
-            self.show_row = None;
-            self.show_tries = 0;
+        // The view's size is the last frame's, and this one may bring the
+        // selection bar in: in place counts from the second look on.
+        let in_place = (to - scrolled).abs() < 1.;
+        if (in_place && self.show_tries > 0) || self.show_tries == 4 {
+            self.show(None);
             return;
         }
         self.show_tries += 1;
-        self.scroll.set_offset(gpui::point(offset.x, px(-to)));
+        if !in_place {
+            self.scroll.set_offset(gpui::point(offset.x, px(-to)));
+        }
         window.on_next_frame(|window, _| window.refresh());
     }
 

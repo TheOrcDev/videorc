@@ -72,6 +72,8 @@ pub struct LibraryScreen {
     /// How often the scroll to it was put right again: the rows it brings in
     /// can be taller than they counted for.
     show_tries: u8,
+    /// Where the list stood while that row was not listed yet.
+    show_from: Option<gpui::Pixels>,
     /// The recordings a test shows, with no backend to list them.
     #[cfg(test)]
     test_data: Option<videorc_app_core::library::LibraryData>,
@@ -149,11 +151,13 @@ impl LibraryScreen {
         let rename_input = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.ui.change_view(
-                    &this.core.data().sessions,
-                    None,
-                    Some(this.search.read(cx).value().to_string()),
-                );
+                let query = this.search.read(cx).value().to_string();
+                // Typed, not "show this recording" emptying the field.
+                if query != this.ui.query {
+                    this.show(None);
+                }
+                this.ui
+                    .change_view(&this.core.data().sessions, None, Some(query));
                 cx.notify();
             }
         })
@@ -359,6 +363,7 @@ impl LibraryScreen {
             row_heights: Rc::default(),
             show_row: None,
             show_tries: 0,
+            show_from: None,
             #[cfg(test)]
             test_data: None,
             #[cfg(debug_assertions)]
@@ -401,8 +406,14 @@ impl LibraryScreen {
             noise_premium_locked: self.noise_locked.as_deref(),
         })
     }
+    /// Has the next frames scroll to `row`, in place of any row asked for before.
+    fn show(&mut self, row: Option<String>) {
+        self.show_row = row;
+        self.show_tries = 0;
+        self.show_from = None;
+    }
     pub fn focus_session(&mut self, id: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_row = id.map(str::to_string);
+        self.show(id.map(str::to_string));
         if let Some(id) = id {
             self.cloud_shown = false;
             self.core.cloud_view_shown(false);
@@ -437,7 +448,7 @@ impl LibraryScreen {
     fn pick(&mut self, id: &str, modifier: v::PickModifier, cx: &mut Context<Self>) {
         // Picking takes over from a "show this recording" still waiting for
         // its row to be listed.
-        self.show_row = None;
+        self.show(None);
         let view = self.view();
         let ordered = view.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let selectable = view
