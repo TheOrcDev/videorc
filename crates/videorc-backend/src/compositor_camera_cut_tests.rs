@@ -195,9 +195,7 @@ async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file()
     let outputs = outputs(&state).await;
     let mut sources = CompositorLiveSources::default();
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
-    let widths = || {
-        [&outputs.program, &outputs.vertical, &outputs.camera_file].map(|store| band_width(store))
-    };
+    let widths = || [&outputs.program, &outputs.vertical, &outputs.camera_file].map(band_width);
     let mut sequence = 1;
     tick(&state, sequence, &mut sources, &mut cache);
     let wide = widths();
