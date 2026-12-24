@@ -1,0 +1,77 @@
+# Trial (W154), never merged: does a 4K 60 recording keep its length on a Mac
+# that is too slow for it? Plain main against this branch, on one hosted Mac
+# whose screen belongs to nobody.
+name: Trial Mac 4K 60 length
+on:
+  push:
+    branches: [trial/w154-4k60-picture-stops-2]
+permissions:
+  contents: read
+jobs:
+  timeline:
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      # The main that this branch has merged.
+      PLAIN_MAIN: f474820c443485be795c411faff097945cc366a8
+      VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      RUST_MIN_STACK: '8388608'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Line tables only; the backend optimised, as the repo has it
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: Build this branch
+        timeout-minutes: 60
+        run: |
+          (command -v ffmpeg || brew install --quiet ffmpeg) &
+          cargo build -p videorc-backend --bin videorc-backend
+          cargo build -p videorc-app
+          wait
+          pnpm install --frozen-lockfile
+      - name: Build plain main
+        timeout-minutes: 60
+        run: |
+          main="$RUNNER_TEMP/plain-main"
+          git fetch --no-tags --depth=1 origin "$PLAIN_MAIN"
+          git worktree add --detach "$main" "$PLAIN_MAIN"
+          cp -cR target "$main/target"
+          # Newer than the copied build, so every crate of the repo is built again.
+          (cd "$main" && git ls-files -z | xargs -0 touch)
+          (cd "$main" && cargo build -p videorc-backend --bin videorc-backend && cargo build -p videorc-app)
+          echo "VIDEORC_TRIAL_MAIN_TREE=$main" >> "$GITHUB_ENV"
+      - name: Each tree holds its own program
+        run: |
+          main="$VIDEORC_TRIAL_MAIN_TREE"
+          # The canvas only this branch has.
+          grep -qF 'crop=2:2:0:0,format=rgba,pad=' target/debug/videorc-backend
+          if grep -qF 'crop=2:2:0:0,format=rgba,pad=' "$main/target/debug/videorc-backend"; then exit 1; fi
+      - name: The comparison
+        timeout-minutes: 40
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/timeline
+        run: node scripts/trial-4k60-timeline-app.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timeline-4k60
+          # Numbers only.
+          path: ${{ runner.temp }}/timeline/timeline.json
+          if-no-files-found: warn
+          retention-days: 14
