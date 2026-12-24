@@ -312,7 +312,7 @@ async function syncStep(app) {
   const after = await recordClaps(app, pair, sources, async () => {
     await assert.rejects(
       app.call('cameras.syncCheck.start', { microphoneId: SYNTHETIC_MICROPHONE_ID }),
-      /sync-check-busy/
+      /can't run while you're recording/
     )
   })
   const failures = assessFlashLags(after.lags, { fps: video.fps })

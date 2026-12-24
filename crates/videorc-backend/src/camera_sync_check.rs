@@ -25,6 +25,8 @@ use crate::state::AppState;
 
 /// How long it waits for the three claps.
 const LISTEN_FOR: Duration = Duration::from_secs(20);
+/// How long the microphone may take to close behind whoever had it last.
+const MICROPHONE_FREE_WITHIN: Duration = Duration::from_secs(10);
 /// How soon it notices that a session or a room wants the microphone.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 /// The pictures are read this small.
@@ -40,6 +42,23 @@ pub struct SyncCheck {
     cancelled: Arc<AtomicBool>,
 }
 
+impl SyncCheck {
+    /// The next check, unless one runs that nobody has cancelled. A cancelled
+    /// one is over, however long it still takes to end.
+    fn begin(&mut self) -> bool {
+        if self.status.phase.is_running() && !self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        self.cancelled = Arc::default();
+        self.status = CameraSyncCheckStatus {
+            check: self.status.check + 1,
+            phase: CameraSyncPhase::Listening,
+            ..CameraSyncCheckStatus::default()
+        };
+        true
+    }
+}
+
 fn lock(check: &StdMutex<SyncCheck>) -> MutexGuard<'_, SyncCheck> {
     check
         .lock()
@@ -51,7 +70,8 @@ pub fn status(state: &AppState) -> CameraSyncCheckStatus {
 }
 
 /// `cameras.syncCheck.start`: admits the check and answers at once. A check
-/// that already runs is answered as it is.
+/// that already runs is answered as it is; one that was cancelled is over, and
+/// the new one waits for its microphone.
 pub async fn start(
     state: &AppState,
     params: CameraSyncCheckParams,
@@ -77,15 +97,9 @@ pub async fn start(
     }
     let (status, run) = {
         let mut check = lock(&state.camera_sync_check);
-        if check.status.phase.is_running() {
+        if !check.begin() {
             return Ok(check.status.clone());
         }
-        check.cancelled = Arc::default();
-        check.status = CameraSyncCheckStatus {
-            check: check.status.check + 1,
-            phase: CameraSyncPhase::Listening,
-            ..CameraSyncCheckStatus::default()
-        };
         let run = Run {
             state: state.clone(),
             check: check.status.check,
@@ -110,6 +124,8 @@ pub fn cancel(state: &AppState) -> CameraSyncCheckStatus {
 }
 
 /// A session or a talk-show room has, or is about to get, the microphone.
+/// Clips alone count as a session from their start to their end: the app stops
+/// them before it asks for a check.
 fn microphone_is_wanted(state: &AppState) -> bool {
     let work = state.ffmpeg_work.snapshot();
     work.capture_active
@@ -166,12 +182,13 @@ impl Run {
         cameras: Vec<String>,
         microphone_id: String,
     ) -> Result<Vec<CameraSyncResult>, CameraSyncFailure> {
-        let (_microphone, frames) = self.open_microphone(&microphone_id).await?;
+        let (microphone, frames) = self.open_microphone(&microphone_id).await?;
         let watched: Vec<_> = cameras
             .into_iter()
             .map(|camera_id| Watched::open(&self.state, camera_id))
             .collect();
         let claps = self.listen(frames).await?;
+        drop(microphone);
         self.update(|status| status.phase = CameraSyncPhase::Measuring);
         // The slowest camera it can find shows the last clap only now.
         let last = claps[claps.len() - 1];
@@ -214,6 +231,23 @@ impl Run {
         Ok(claps)
     }
 
+    /// The check before this one, once cancelled, still has to let go of it.
+    async fn claim_microphone(&self) -> Result<crate::room_microphone::Claim, CameraSyncFailure> {
+        let deadline = Instant::now() + MICROPHONE_FREE_WITHIN;
+        loop {
+            if let Some(failure) = self.stopped() {
+                return Err(failure);
+            }
+            if let Some(claim) = crate::room_microphone::claim() {
+                return Ok(claim);
+            }
+            if Instant::now() >= deadline {
+                return Err(CameraSyncFailure::Microphone { detail: None });
+            }
+            tokio::time::sleep(LOOK_EVERY).await;
+        }
+    }
+
     /// A microphone of the check's own. It is the only one open: the standby
     /// one is closed first, and can't open again before this one has closed.
     async fn open_microphone(
@@ -223,10 +257,19 @@ impl Run {
         let failed = |detail: String| CameraSyncFailure::Microphone {
             detail: Some(detail),
         };
-        let claim = crate::room_microphone::claim().ok_or(CameraSyncFailure::SessionStarted)?;
+        let claim = self.claim_microphone().await?;
         self.state.warm_microphone.disarm();
         if !self.state.warm_microphone.wait_for_open().await {
             return Err(failed("The standby microphone is still opening.".into()));
+        }
+        // Whoever had it last, a session that just ended too, has closed it.
+        let closed =
+            tokio::task::spawn_blocking(crate::session_audio::room_microphone_cleanup_ready).await;
+        if !closed.unwrap_or(false) {
+            return Err(failed("The last microphone is still closing.".into()));
+        }
+        if let Some(failure) = self.stopped() {
+            return Err(failure);
         }
         let source = if let Some(id) = crate::audio::parse_coreaudio_microphone_id(microphone_id) {
             crate::session_audio::prepare_initial_native(id).await
@@ -327,12 +370,14 @@ impl Watched {
                 if frame.stage() == CameraFrameStage::Cover {
                     continue;
                 }
-                let Some(grey) = frame.luma(PICTURE_SIDE) else {
+                let arrived = frame.arrived_at();
+                let grey = tokio::task::spawn_blocking(move || frame.luma(PICTURE_SIDE)).await;
+                let Ok(Some(grey)) = grey else {
                     continue;
                 };
                 seen.lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .see(frame.arrived_at(), &grey.values);
+                    .see(arrived, &grey.values);
             }
         });
         Self {
@@ -448,6 +493,20 @@ mod tests {
         assert!(hears.try_recv().is_err());
     }
 
+    /// Close and Start again, faster than the first check can end.
+    #[test]
+    fn a_new_check_never_takes_over_a_cancelled_one() {
+        let mut check = SyncCheck::default();
+        assert!(check.begin());
+        assert!(!check.begin(), "the one that runs is answered");
+        let first = Arc::clone(&check.cancelled);
+        first.store(true, Ordering::Release);
+        assert!(check.begin());
+        assert_eq!(check.status.check, 2);
+        assert!(!check.cancelled.load(Ordering::Acquire));
+        assert!(first.load(Ordering::Acquire), "the first one still ends");
+    }
+
     #[tokio::test]
     async fn a_check_needs_two_cameras_and_a_free_microphone() {
         let (events, _) = tokio::sync::broadcast::channel(16);
@@ -463,9 +522,17 @@ mod tests {
         let refused = start(&state, params.clone()).await.unwrap_err();
         assert_eq!(refused.0, SYNC_CHECK_TOO_FEW_CAMERAS_CODE);
         let permit = state.ffmpeg_work.begin_capture_when_available().await;
-        let refused = start(&state, params).await.unwrap_err();
+        let refused = start(&state, params.clone()).await.unwrap_err();
         assert_eq!(refused.0, SYNC_CHECK_BUSY_CODE);
         drop(permit);
+        // Clips alone: a light capture, whose session holds the admission.
+        let clips = state.capture_interruption.try_begin_session_start();
+        clips.unwrap().commit();
+        let refused = start(&state, params.clone()).await.unwrap_err();
+        assert_eq!(refused.0, SYNC_CHECK_BUSY_CODE);
+        state.capture_interruption.capture_finished();
+        let refused = start(&state, params).await.unwrap_err();
+        assert_eq!(refused.0, SYNC_CHECK_TOO_FEW_CAMERAS_CODE);
         assert_eq!(status(&state), CameraSyncCheckStatus::default());
     }
 }
