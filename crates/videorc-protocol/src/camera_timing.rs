@@ -40,7 +40,9 @@ impl CameraTiming {
 
     /// Shown later means as if it had arrived earlier.
     fn arrival_ms(self, unmeasured_ms: i32) -> Option<i32> {
-        (!self.is_too_slow()).then(|| self.measured_ms.unwrap_or(unmeasured_ms) - self.trim_ms())
+        // A saved time can be anything; none is that much ahead of its sound.
+        let measured_ms = self.measured_ms.unwrap_or(unmeasured_ms).max(-MAX_HOLD_MS);
+        (!self.is_too_slow()).then(|| measured_ms - self.trim_ms())
     }
 }
 
@@ -75,7 +77,7 @@ impl CommonClock {
             .filter_map(|camera| camera.arrival_ms(unmeasured_ms))
             .max()?;
         Some(Self {
-            delay_ms: slowest.min(MAX_HOLD_MS),
+            delay_ms: slowest.clamp(-MAX_HOLD_MS, MAX_HOLD_MS),
             unmeasured_ms,
             is_measured: slowest_measured.is_some(),
         })
@@ -176,9 +178,15 @@ mod tests {
         // By hand, with no check at all.
         let by_hand = [camera(None, 80), camera(None, 0)];
         assert_eq!(align(&by_hand), (vec![80, 0], Some(0)));
-        // A trim never takes a camera or the microphone past the cap.
+        // Every camera later: the sound earlier, and nobody waits for it.
+        let all_later = [camera(None, 20), camera(None, 40)];
+        assert_eq!(align(&all_later), (vec![0, 20], Some(-20)));
+        // A trim never takes a camera or the microphone past the cap, and
+        // neither does a saved time that can't be true.
         let far = [camera(10, 250), camera(240, -250)];
         assert_eq!(align(&far), (vec![250, 0], Some(250)));
+        let broken = [camera(i32::MIN, 250), camera(-5, 250)];
+        assert_eq!(align(&broken), (vec![250, 5], Some(-250)));
     }
 
     #[test]
