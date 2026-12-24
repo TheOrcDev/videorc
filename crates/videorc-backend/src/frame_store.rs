@@ -703,6 +703,10 @@ impl<P, M> FrameStore<P, M> {
             .is_some_and(|held| !held.hold().is_zero())
     }
 
+    pub fn arrival_lag(&self) -> Duration {
+        self.arrival_lag
+    }
+
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_arrival_lag(&mut self, lag: Duration) {
         self.arrival_lag = lag;

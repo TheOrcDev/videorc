@@ -461,6 +461,7 @@ mod macos {
                 buffer,
             );
             CameraFrameView {
+                arrived_at: frame.captured_at,
                 frame,
                 stage: CameraFrameStage::Raw,
             }
