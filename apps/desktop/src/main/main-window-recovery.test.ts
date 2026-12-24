@@ -135,7 +135,7 @@ describe('Mica fallback state', () => {
 
 describe('main window startup order (main/index.ts)', () => {
   it('spawns the backend before creating the main window so libuv cannot inherit its Mojo pipe', () => {
-    // Electron 39.8.10 bundles Node 22.22.1 / libuv 1.52.1, whose Windows
+    // Electron 39.8.10 bundles Node 22.22.1 / libuv 1.51.0, whose Windows
     // uv_spawn calls CreateProcessW(bInheritHandles=TRUE) without
     // PROC_THREAD_ATTRIBUTE_HANDLE_LIST (fixed in libuv 1.53.0 PR #5100).
     // Calling startBackend() after createWindow() races Chromium's renderer

@@ -20085,7 +20085,7 @@ app.whenReady().then(async () => {
   // Logs only; never awaited so the backend starts at once (plan 203 S2).
   void primeScreenCapturePermission()
   // Start the backend before creating the main BrowserWindow. Electron 39.8.10
-  // bundles Node 22.22.1 / libuv 1.52.1, whose Windows uv_spawn calls
+  // bundles Node 22.22.1 / libuv 1.51.0, whose Windows uv_spawn calls
   // CreateProcessW(bInheritHandles=TRUE) without PROC_THREAD_ATTRIBUTE_HANDLE_LIST
   // (fixed in libuv 1.53.0 PR #5100). Starting the backend right after
   // createWindow() raced Chromium's ProcessLauncherThread while the main
