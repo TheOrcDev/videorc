@@ -3104,7 +3104,9 @@ mod runtime {
         }
         let mut camera = camera;
         let mut cameras = SessionCameras::default();
-        cameras.set_main(camera.as_ref().map(|input| input.source.clone()));
+        let startup_camera = committed.as_ref().and_then(|scene| scene.camera.clone());
+        cameras
+            .set_main(startup_camera.or_else(|| camera.as_ref().map(|input| input.source.clone())));
         let mut capture_identity = None;
         let mut native_binding = None;
         let mut native_capture = !resuming;
