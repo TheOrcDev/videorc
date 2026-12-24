@@ -59,6 +59,8 @@ import { connectBackend, request } from './smoke-recording-session.mjs'
 
 const STEPS = { pool: poolStep, cut: cutStep, layouts: layoutsStep, sync: syncStep }
 const { values: flags } = parseArgs({
+  // pnpm hands its own `--` on.
+  args: process.argv.slice(2).filter((arg) => arg !== '--'),
   options: Object.fromEntries(Object.keys(STEPS).map((name) => [name, { type: 'boolean' }]))
 })
 const steps = Object.keys(flags).length > 0 ? Object.keys(flags) : Object.keys(STEPS)
