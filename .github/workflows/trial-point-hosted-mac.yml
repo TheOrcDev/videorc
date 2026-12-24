@@ -31,7 +31,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: The fixture compiles
         run: swiftc -O scripts/fixtures/fixture-window.swift -o "$RUNNER_TEMP/fixture-window"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - name: Line tables only
         run: |
           mkdir -p "$HOME/.cargo"
@@ -62,7 +62,11 @@ jobs:
           grep -E '^(PASS|FAIL|SKIP)' "$RUNNER_TEMP/lines.txt" || true
           mkdir -p "$RUNNER_TEMP/numbers"
           cp "$RUNNER_TEMP/lines.txt" "$RUNNER_TEMP/numbers/"
-          cp "$RUNNER_TEMP"/out/*.json "$RUNNER_TEMP"/out/*.png "$RUNNER_TEMP"/out/*.log "$RUNNER_TEMP/numbers/" 2>/dev/null || true
+          # The folders stay: two passes name their pictures alike.
+          ( cd "$RUNNER_TEMP/out" && find . -maxdepth 2 -type f \
+              \( -name '*.json' -o -name '*.png' -o -name '*.log' -o -path './pattern/*.mp4' \) -print0 |
+              tar --null -T - -cf - ) | tar -xf - -C "$RUNNER_TEMP/numbers" || true
+          ( cd "$RUNNER_TEMP/numbers" && find . -type f | sort | head -80; du -sh . )
           exit "$smoke"
       - uses: actions/upload-artifact@v4
         if: always()
