@@ -84,6 +84,8 @@ import type {
   SessionCommentsListParams,
   SessionCommentsPage,
   SessionDeletionOperation,
+  SessionListItem,
+  SessionListPage,
   SessionChatTotals
 } from './backend'
 import type {
@@ -2699,4 +2701,27 @@ it('preserves RNNoise audio settings, live requests and confirmed rejection in t
     fixture.unavailable
   )
   expect(fixture.unavailable.confirmedMicrophoneNoiseSuppression).toBe('off')
+})
+
+// W137: a row field the contract doesn't know refuses the whole Library, and
+// the app's first load with it. The engine's tests write the same file: one
+// row with every field it can send, and the page it lists for a voice take.
+describe('sessions.list, as the engine sends it', () => {
+  const sessionList = JSON.parse(
+    readFileSync(
+      new URL('../../../../protocol-fixtures/session-list.json', import.meta.url),
+      'utf8'
+    )
+  ) as { everyField: SessionListItem; voiceTakePage: SessionListPage }
+
+  it('accepts a row with every field the engine can send', () => {
+    const page = { items: [sessionList.everyField], nextCursor: 'next' }
+    expect(validateBackendRpcResult('sessions.list', page)).toEqual(page)
+  })
+
+  it('accepts a voice take', () => {
+    const page = sessionList.voiceTakePage
+    expect(page.items[0]?.voiceOnly).toBe(true)
+    expect(validateBackendRpcResult('sessions.list', page)).toEqual(page)
+  })
 })

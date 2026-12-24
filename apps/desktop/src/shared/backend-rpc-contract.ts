@@ -3494,7 +3494,9 @@ const sessionSummarySchema = boundedSemanticValue(
       // W135: a separate file the computer couldn't keep up with.
       endedEarly: optionalSchema(
         objectSchema({ mainRecordingComplete: booleanSchema }, { allowUnknown: false })
-      )
+      ),
+      // W50: a voice take.
+      voiceOnly: optionalSchema(booleanSchema)
     },
     { allowUnknown: false }
   )
