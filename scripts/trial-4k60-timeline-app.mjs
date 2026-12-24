@@ -85,16 +85,9 @@ const CONTROL = {
 const SAMPLE = { width: 320, height: 180 }
 const CLIP_MS = 19500
 const MAX_CLIP_MS = 30000
-const RUNS = [
-  'main',
-  'fix',
-  'main-background',
-  'fix-background',
-  'fix',
-  'fix-noclips',
-  'fix-1080p30',
-  'cost'
-]
+// Third trial: does the notice show where it should, and only there? `main` and
+// the control were answered in run 51619090031.
+const RUNS = ['fix', 'fix-background', 'fix-noclips', 'fix', 'cost']
 //   still                  (by name only; answered in run 51602180326)
 const wait = promisify(execFile)
 const swift = async (source) =>
@@ -341,7 +334,7 @@ async function appRun({ run, display, screenId, hostToWall, directory, real, ffp
       command('studio-stop', { timeoutMs: 5000 }).catch(() => app.stop())
     }, MAX_CLIP_MS)
     const recordingAt = Date.now()
-    const shown = { display, place, nearMs: recordingAt }
+    const shown = { display, place, nearMs: recordingAt, layer: background ? 0.8 : 1 }
     await sleep(4000)
     const busy = await load().catch((error) => [String(error?.message)])
     const spots = await state()
@@ -449,6 +442,32 @@ async function costRun({ run, real }) {
         processorMsPerPicture: Math.round((processor * 1000) / 180)
       })
     }
+  // The app's scene with a background, drawn by the processor alone.
+  const art = 'apps/desktop/src/renderer/src/assets/backgrounds/code-demo.webp'
+  const scene =
+    '[0:v]setpts=PTS-STARTPTS,crop=2:2:0:0,format=rgba,pad=3842:2160:0:0:black,crop=3840:2160:2:0,setsar=1[a];' +
+    `movie=filename='${resolve(art)}',trim=end_frame=1,scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160,format=rgba[b];` +
+    '[a][b]overlay=x=0:y=0:shortest=0:repeatlast=1[c];' +
+    '[0:v]setpts=PTS-STARTPTS,scale=3072:1728:force_original_aspect_ratio=decrease,format=rgba,pad=3072:1728:(ow-iw)/2:(oh-ih)/2:color=black@0[d];' +
+    `[c][d]overlay=x=384:y=216:format=auto,${video}[o]`
+  for (const size of ['1920x1080', '3024x1964', '5120x2880']) {
+    const begin = Date.now()
+    const { stderr } = await wait(
+      real,
+      ['-hide_banner', '-loglevel', 'info', '-benchmark', '-f', 'lavfi']
+        .concat(['-i', `testsrc2=s=${size}:r=60:d=0.1,format=nv12,loop=loop=-1:size=1`])
+        .concat(['-filter_complex', scene, '-map', '[o]', '-frames:v', '120'])
+        .concat(['-c:v', 'wrapped_avframe', '-f', 'null', '-']),
+      { timeout: 60000 }
+    )
+    const processor = Number(/utime=([\d.]+)s/.exec(stderr)?.[1])
+    rates.push({
+      size,
+      name: 'background graph only',
+      picturesPerSecond: Math.round(120000 / (Date.now() - begin)),
+      processorMsPerPicture: Math.round((processor * 1000) / 120)
+    })
+  }
   return { run, problems: [], rates }
 }
 
@@ -531,7 +550,7 @@ async function main() {
   mkdirSync(directory, { recursive: true })
   const binaries = {
     branch: resolve('target/debug/Videorc'),
-    main: resolve(process.env.VIDEORC_TRIAL_MAIN_TREE, 'target/debug/Videorc')
+    main: resolve(process.env.VIDEORC_TRIAL_MAIN_TREE ?? '.', 'target/debug/Videorc')
   }
   for (const binary of Object.values(binaries))
     if (!existsSync(binary)) throw new Error(`${binary} is missing`)

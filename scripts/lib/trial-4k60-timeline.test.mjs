@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
+import { PICTURE_CLOCK, drawnAt } from './blind-spots-capture.mjs'
 import {
   encodesOf,
   eventOf,
@@ -81,4 +82,36 @@ test('the graph names its kind and its pace', () => {
 test('written pictures are counted for each second', () => {
   const at = (wall) => ({ kind: 'written', wall })
   assert.deepEqual(writtenEachSecond([at(1000), at(1500), at(3200)], 1000), [2, 0, 1])
+})
+
+test('the time is read from a screen shown smaller on a background', () => {
+  const video = { width: 320, height: 180 }
+  const display = { x: 0, y: 0, width: 1024, height: 768 }
+  const now = 1_790_000_000_000
+  const value = Math.floor(now / PICTURE_CLOCK.stepMs) % 2 ** PICTURE_CLOCK.dataBits
+  const bits = [...value.toString(2).padStart(PICTURE_CLOCK.dataBits, '0')].map(Number)
+  const cells = [1, 0, ...bits, bits.reduce((sum, bit) => sum + bit, 0) % 2]
+  const paint = (layer) => {
+    const [wide, high] = [240 * layer, 180 * layer]
+    const [left, top] = [(320 - wide) / 2, (180 - high) / 2]
+    const frame = Buffer.alloc(320 * 180 * 3, 90)
+    for (let y = 0; y < 180; y += 1)
+      for (let x = 0; x < 320; x += 1) {
+        const across = (x + 0.5 - left) / wide
+        const down = (y + 0.5 - top) / high
+        if (down < PICTURE_CLOCK.y0 || down > PICTURE_CLOCK.y1) continue
+        const share = (across - PICTURE_CLOCK.x0) / (PICTURE_CLOCK.x1 - PICTURE_CLOCK.x0)
+        if (share < 0 || share >= 1) continue
+        frame.fill(
+          cells[Math.floor(share * cells.length)] ? 255 : 0,
+          (y * 320 + x) * 3,
+          (y * 320 + x) * 3 + 3
+        )
+      }
+    return frame
+  }
+  const shown = { display, place: display, nearMs: now }
+  assert.equal(drawnAt(paint(1), video, shown), now)
+  assert.equal(drawnAt(paint(0.8), video, { ...shown, layer: 0.8 }), now)
+  assert.equal(drawnAt(paint(0.8), video, shown), null)
 })

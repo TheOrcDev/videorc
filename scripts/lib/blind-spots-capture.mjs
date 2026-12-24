@@ -120,9 +120,11 @@ export function uncoveredShare(spots, display, video) {
  * When the frame's picture was drawn (epoch ms), or null. `place` is the test
  * picture on `display`; the video holds the display whole, or fills with it.
  */
-export function drawnAt(frame, video, { display, place, nearMs }) {
+export function drawnAt(frame, video, { display, place, nearMs, layer = 1 }) {
   const [wide, high] = [video.width / display.width, video.height / display.height]
-  for (const scale of [Math.min(wide, high), Math.max(wide, high)]) {
+  // `layer`: a scene with a background shows the screen smaller, in the middle.
+  for (const fit of [Math.min(wide, high), Math.max(wide, high)]) {
+    const scale = fit * layer
     const across = (share) =>
       0.5 + ((place.x - display.x + share * place.width - display.width / 2) * scale) / video.width
     const down = (share) =>
