@@ -223,9 +223,10 @@ pub(crate) mod tests {
     use crate::camera_fixture::numbered_fixture_device_id;
     use crate::camera_pool::{cameras_status, set_ready_cameras};
     use crate::compositor::{update_compositor_scene, update_compositor_simulcast_scene};
-    use crate::preview_camera::{
-        shutdown_preview_camera, start_preview_camera, test_camera_generation,
-    };
+    // Waits for the running camera on Windows too, where the public command
+    // answers before it runs.
+    use crate::preview_camera::start_preview_camera_and_wait as start_preview_camera;
+    use crate::preview_camera::{shutdown_preview_camera, test_camera_generation};
     use crate::protocol::{
         CameraBackground, CameraBackgroundEdges, CameraBackgroundMode, CompositorSceneUpdateParams,
         LayoutPreset, PreviewCameraStartParams, SceneConfigParams, SourceSelection, VideoPreset,

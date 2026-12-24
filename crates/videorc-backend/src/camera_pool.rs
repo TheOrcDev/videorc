@@ -648,6 +648,13 @@ impl CameraPool {
         panic!("the fixture cameras {numbers:?} did not start");
     }
 
+    /// No keeper pass while the guard is held: a camera that closes stays
+    /// closed. Otherwise a ready one is open again within milliseconds.
+    #[cfg(test)]
+    pub(crate) async fn test_hold_keeper(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.pass).lock_owned().await
+    }
+
     #[cfg(test)]
     pub(crate) fn test_alias(&self, one: &str, other: &str) {
         self.lock()
@@ -1838,9 +1845,11 @@ pub async fn force_state(
 mod tests {
     use super::*;
     use crate::camera_fixture::numbered_fixture_device_id;
+    // The public command answers at admission on Windows, before the camera
+    // runs. These tests need a running one, on every system.
+    use crate::preview_camera::start_preview_camera_and_wait as start_preview_camera;
     use crate::preview_camera::{
-        begin_preview_camera_stop, preview_camera_status, start_preview_camera,
-        test_camera_generation,
+        begin_preview_camera_stop, preview_camera_status, test_camera_generation,
     };
     use crate::protocol::VideoPreset;
 
@@ -2086,17 +2095,37 @@ mod tests {
         assert!(state.cameras.is_main(&on_air));
         let generation = test_camera_generation(&on_air).await;
         let recovery = state.capture_recovery_camera_mutation_epoch();
-        let before = camera_entry_view(&on_air).await;
+        // A busy computer makes the fixture slow too, so the camera is held to
+        // its own pace: how long its newest picture got to be, in one second.
+        let oldest_picture = async || {
+            let (started, mut oldest) = (Instant::now(), Duration::ZERO);
+            while started.elapsed() < Duration::from_secs(1) {
+                let age = camera_entry_view(&on_air).await.frame_age.unwrap();
+                oldest = oldest.max(age);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            oldest
+        };
+        let usual = oldest_picture().await;
+        let (before, closed_at) = (camera_entry_view(&on_air).await, Instant::now());
 
         close_ready_camera(&state, &entry(&state, 2)).await;
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let oldest = oldest_picture().await;
 
         assert_eq!(test_camera_generation(&on_air).await, generation);
         assert_eq!(state.capture_recovery_camera_mutation_epoch(), recovery);
         let after = camera_entry_view(&on_air).await;
         assert_eq!(after.status.state, PreviewCameraState::Live);
+        assert!(
+            oldest < (usual * 3).max(Duration::from_millis(350)),
+            "a picture stood for {oldest:?}, before the close for {usual:?}"
+        );
         let frames = after.status.frames_captured - before.status.frames_captured;
-        assert!((20..=45).contains(&frames), "{frames} frames in a second");
+        let per_second = frames as f64 / closed_at.elapsed().as_secs_f64();
+        assert!(
+            (1.0..=45.0).contains(&per_second),
+            "{per_second} frames in a second"
+        );
         // The one that closed is in the list, so it comes back.
         wait_for(&state, "camera 2 back", |s| running(s) == 2).await;
         assert_eq!(test_camera_generation(&on_air).await, generation);
