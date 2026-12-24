@@ -1000,6 +1000,37 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
+        /// The backend stamps a frame and the app takes its age, so both have
+        /// to read one clock. On Windows each once counted from its own start.
+        #[test]
+        fn another_process_reads_the_same_clock() {
+            // As far into this process's life as it gets.
+            let before = now_micros();
+            std::thread::sleep(Duration::from_millis(50));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("tests::live::prints_the_clock")
+                .output()
+                .unwrap();
+            let after = now_micros();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let theirs: u64 = printed
+                .split_once("clock=")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|clock| clock.parse().ok())
+                .unwrap_or_else(|| panic!("no clock: {printed}"));
+            assert!(
+                (before + 50_000..=after).contains(&theirs),
+                "{before} to {after}, not {theirs}"
+            );
+        }
+
+        #[test]
+        #[ignore = "the other process of another_process_reads_the_same_clock"]
+        fn prints_the_clock() {
+            println!("clock={}", now_micros());
+        }
+
         #[test]
         fn a_reader_maps_the_writers_ring_and_sees_the_latest_frame() {
             let mut writer = RingWriter::create(3, 64, 8, 3).unwrap();
