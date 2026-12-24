@@ -25,6 +25,7 @@ import {
   outOfSightRefusalCopyOk,
   relaunchGate,
   sharpFraction,
+  shedBeforeHideSkip,
   smartScenesVerdict,
   switchGate,
   windowFillsPictureVerdict,
@@ -781,6 +782,44 @@ describe('windowRefusalVerdict (W98)', () => {
   })
 })
 
+describe('shedBeforeHideSkip (plan 200 D1)', () => {
+  const hideGateAtMs = 1_795_365_580_050
+  const showAtMs = hideGateAtMs + 4000
+  const clockAt = (epochMs) =>
+    (Math.floor(epochMs / CONTENT_CLOCK.stepMs) * CONTENT_CLOCK.stepMs) % CONTENT_CLOCK_PERIOD_MS
+  /** Five pictures of the start of a take, as the hosted Mac left them. */
+  const start = [4000, 3967, 3933, 3900, 3867].map((before) => hideGateAtMs - before)
+  const skip = (drawnTimes, { shedAtMs = hideGateAtMs - 3857, unread = [] } = {}) => {
+    const features = drawnTimes.map((drawnAtMs, index) => ({
+      index,
+      centre: 'red',
+      sharp: drawnAtMs == null ? 0 : 0.0013,
+      contentMs: drawnAtMs == null || unread.includes(index) ? null : clockAt(drawnAtMs)
+    }))
+    const ptsMs = features.map((_, index) => index * 33.3)
+    const content = hiddenContentVerdict({ features, ptsMs, hideGateAtMs, showAtMs })
+    return shedBeforeHideSkip({ features, content, shedAtMs })
+  }
+
+  it('names a file that ended before the hide', () => {
+    assert.match(skip(start), /3857 ms before the hide; .* after 5 pictures, .* is not judged$/)
+  })
+
+  it('never excuses a file that was not shed, or was shed after the hide', () => {
+    assert.equal(skip(start, { shedAtMs: null }), null)
+    assert.equal(skip(start, { shedAtMs: hideGateAtMs }), null)
+    assert.equal(skip(start, { shedAtMs: hideGateAtMs + 900 }), null)
+  })
+
+  it('never excuses a file whose own pictures say otherwise', () => {
+    assert.equal(skip([...start, hideGateAtMs + 1000]), null, 'a hidden picture')
+    assert.equal(skip([...start, null]), null, 'the hidden still')
+    assert.equal(skip([...start, showAtMs + 500]), null, 'a picture from after Show')
+    assert.equal(skip(start, { unread: [4] }), null, 'a picture whose clock is unreadable')
+    assert.equal(skip([]), null, 'no pictures')
+  })
+})
+
 describe('smartScenesVerdict', () => {
   it('lists every step failure, per output for the hide step, and skips SKIPs', () => {
     const verdict = smartScenesVerdict({
@@ -804,5 +843,18 @@ describe('smartScenesVerdict', () => {
       'hide: screenFile missing',
       'passwordManager: not run'
     ])
+    assert.deepEqual(verdict.notJudged, [])
+  })
+
+  it('names an output nobody judged next to a pass', () => {
+    const verdict = smartScenesVerdict({
+      hide: {
+        ok: true,
+        failures: [],
+        outputs: { screenFile: { ok: true, skipped: true, reason: 'shed', failures: [] } }
+      }
+    })
+    assert.equal(verdict.ok, true)
+    assert.deepEqual(verdict.notJudged, ['hide/screenFile: shed'])
   })
 })

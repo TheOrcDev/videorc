@@ -489,6 +489,32 @@ export function hiddenContentVerdict({
 }
 
 /**
+ * Plan 200 D1: a Screen file shed under load ends early. One that ended
+ * before the hide can't show how the hide looks in it, so it is a named SKIP,
+ * never a pass. Every picture must prove it: the shed was reported before the
+ * hide, each live picture's clock is from before it, and there is no hidden
+ * still in the file. Null when that isn't so: then the file is judged as ever.
+ *
+ * @param {object} input
+ * @param {Array<{sharp:number,centre:string}>} input.features
+ * @param {ReturnType<typeof hiddenContentVerdict>} input.content
+ * @param {number | null} input.shedAtMs wall time the shed was reported
+ */
+export function shedBeforeHideSkip({
+  features,
+  content,
+  shedAtMs,
+  sharpHiddenMax = SHARP_HIDDEN_MAX
+}) {
+  if (shedAtMs == null || shedAtMs >= content.hideGateAtMs) return null
+  if (!content.ok || content.liveReadable < content.liveFrames) return null
+  if (content.firstAfterShowMs != null) return null
+  if (features.some((feature) => feature.centre !== 'white' && feature.sharp <= sharpHiddenMax))
+    return null
+  return `separate files shed under load (plan 200 D1) ${Math.round(content.hideGateAtMs - shedAtMs)} ms before the hide; the file ends there after ${features.length} pictures, so Hide screen in the Screen file is not judged`
+}
+
+/**
  * The frost itself, judged in the file's own timeline instead of the wall
  * clock (a recording's timeline is not wall-true under load): one unbroken
  * run of frosted, still frames around the press span, no live frame inside
@@ -868,6 +894,7 @@ export function windowRefusalVerdict({ name, wanted, refusal, state, files }) {
  */
 export function smartScenesVerdict(steps) {
   const failures = []
+  const notJudged = []
   for (const [name, step] of Object.entries(steps ?? {})) {
     if (!step) {
       failures.push(`${name}: not run`)
@@ -882,10 +909,11 @@ export function smartScenesVerdict(steps) {
           continue
         }
         for (const failure of verdict.failures ?? []) failures.push(`${name}/${output}: ${failure}`)
+        if (verdict.skipped) notJudged.push(`${name}/${output}: ${verdict.reason}`)
       }
     }
   }
-  return { ok: failures.length === 0, failures }
+  return { ok: failures.length === 0, failures, notJudged }
 }
 
 function median(values) {

@@ -68,6 +68,7 @@ import {
   outOfSightGate,
   outOfSightRefusalCopyOk,
   relaunchGate,
+  shedBeforeHideSkip,
   smartScenesVerdict,
   switchGate,
   unwrapContentClockMs,
@@ -1504,7 +1505,8 @@ try {
     await waitForReceiverExit(receiver, 20_000)
     const screenFile = camera ? takeSiblingPaths(combined).screen : null
     // Plan 200 D1: under load the separate files are shed so Combined keeps
-    // up, and they end there. A shed Screen file is judged for leaks only.
+    // up, and they end there. A shed Screen file is judged for leaks only, and
+    // one that ended before the hide is a named SKIP.
     const shedEvent = events
       .slice(sessionEventsFrom)
       .find(
@@ -1531,27 +1533,47 @@ try {
       }
       const analysis = analyzeFile(file, flashes)
       frames[name] = analysis
-      if (!analysis.anchor) {
-        outputs[name] = {
-          ok: false,
-          failures: [
-            `no white flash frame found in ${analysis.features.length} frames; the file cannot be aligned to the hide and show presses` +
-              (name === 'screenFile' && shedEvent
-                ? ` (separate files shed under load, plan 200 D1, ${hideAtMs - shedEvent.atMs} ms before the hide)`
-                : '')
-          ],
-          file,
-          frameCount: analysis.features.length
-        }
-        continue
-      }
       // Privacy by content: no picture of the hidden span, at either edge.
+      // It reads each picture's own clock, so it needs no alignment.
       const content = hiddenContentVerdict({
         features: analysis.features,
         ptsMs: analysis.ptsMs,
         hideGateAtMs,
         showAtMs
       })
+      const shedSkip =
+        name === 'screenFile' && shedEvent
+          ? shedBeforeHideSkip({
+              features: analysis.features,
+              content,
+              shedAtMs: shedEvent.atMs
+            })
+          : null
+      if (shedSkip) {
+        log(`  Screen file: SKIP (${shedSkip})`)
+        outputs[name] = {
+          ok: true,
+          skipped: true,
+          reason: shedSkip,
+          failures: [],
+          content,
+          file,
+          frameCount: analysis.features.length
+        }
+        continue
+      }
+      if (!analysis.anchor) {
+        outputs[name] = {
+          ok: false,
+          failures: [
+            ...content.failures,
+            `no white flash frame found in ${analysis.features.length} frames; the file cannot be aligned to the hide and show presses`
+          ],
+          file,
+          frameCount: analysis.features.length
+        }
+        continue
+      }
       // The frost itself, in the file's own timeline.
       const frost = frostRunVerdict({
         features: analysis.features,
@@ -2856,6 +2878,8 @@ function printHuman(summaryValue) {
         ? 'smoke:smart-scenes: PASS (migration, append/reorder/keys, retained capture, both legs, relaunch, Follow and privacy)'
         : `smoke:smart-scenes: FAIL ${summaryValue.verdict.failures.join('; ')}`
     )
+    for (const line of summaryValue.verdict.notJudged)
+      console.log(`smoke:smart-scenes: NOT JUDGED ${line}`)
   }
 }
 
