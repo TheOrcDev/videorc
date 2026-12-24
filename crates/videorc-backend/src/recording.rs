@@ -48759,6 +48759,195 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
+    /// W116 real-Mac check follow-up (G9p61 / G16il): pins that macOS legacy
+    /// by-name camera opening (`-i "<name>:none"`) emits the exact same
+    /// `avfoundation` input options as index-based opening, preserves aspect
+    /// ratio and target size regardless of camera orientation (such as a
+    /// `1080x1920` upright camera), and explicitly sets the output frame rate
+    /// in both the filtergraph (`fps=`) and output args (`-r`) so FFmpeg's
+    /// `1000k` `-probesize 32` estimate is never inherited.
+    #[test]
+    fn macos_legacy_camera_by_name_preserves_shape_size_and_explicit_output_rate() {
+        let camera_name = SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap();
+
+        // 1. Input options before `-i` match the previous index-based opening
+        //    byte-for-byte, differing only in `"<name>:none"` vs `"0:none"`.
+        let mut by_index_args = Vec::new();
+        append_avfoundation_video_input(&mut by_index_args, 0, 60, false);
+        let mut by_name_args = Vec::new();
+        append_avfoundation_camera_input(&mut by_name_args, &camera_name, 60);
+        assert_eq!(
+            &by_name_args[..by_name_args.len() - 1],
+            &by_index_args[..by_index_args.len() - 1],
+            "by-name camera opening must pass the exact same avfoundation input options as index opening"
+        );
+        assert_eq!(
+            by_name_args.last().map(String::as_str),
+            Some("FaceTime HD Camera:none")
+        );
+
+        let macos_encoder = ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos);
+        let output_path = Path::new("/tmp/videorc-w116-check.mkv");
+        let replay = ReplayOutput {
+            dir: PathBuf::from("/tmp/videorc-w116-ring"),
+            seconds: 30,
+        };
+
+        let make_4k60_params = |preset: LayoutPreset, camera_fit: CameraFit| {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = preset;
+            params.layout.camera_fit = camera_fit;
+            params.output.video = VideoSettings {
+                preset: VideoPreset::Record4k60Experimental,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                bitrate_kbps: 50_000,
+            };
+            params
+        };
+
+        let assert_explicit_rate_and_aspect_preserving_filter =
+            |label: &str,
+             capture: &CaptureInputs,
+             params: &StartSessionParams,
+             expected_filter_fragments: &[&str]| {
+                let args = ffmpeg_args_with_encoder_and_replay(
+                    capture,
+                    params,
+                    Some(output_path),
+                    &[],
+                    None,
+                    &macos_encoder,
+                    Some(&replay),
+                )
+                .unwrap();
+
+                assert!(
+                    args.iter().any(|arg| arg == "FaceTime HD Camera:none"),
+                    "{label}: camera must open by validated name: {args:?}"
+                );
+                let filter = arg_value(&args, "-filter_complex")
+                    .unwrap_or_else(|| panic!("{label}: missing -filter_complex: {args:?}"));
+                assert!(
+                    filter.contains("fps=60"),
+                    "{label}: filtergraph must pace output at fps=60: {filter}"
+                );
+                for fragment in expected_filter_fragments {
+                    assert!(
+                        filter.contains(fragment),
+                        "{label}: filtergraph missing `{fragment}`: {filter}"
+                    );
+                }
+
+                // Both the primary output (`[v_main]`) and replay output
+                // (`[v_replay]`) must explicitly pass `-r 60` after `-map`.
+                let mut map_rates = Vec::new();
+                for map_label in ["[v_main]", "[v_replay]"] {
+                    let pos = args
+                        .windows(2)
+                        .position(|pair| pair[0] == "-map" && pair[1] == map_label)
+                        .unwrap_or_else(|| panic!("{label}: missing `-map {map_label}`: {args:?}"));
+                    let tail = &args[pos + 2..];
+                    let next_map = tail
+                        .windows(2)
+                        .position(|pair| pair[0] == "-map" && pair[1].starts_with('['))
+                        .unwrap_or(tail.len());
+                    let leg = &tail[..next_map];
+                    map_rates.push((map_label, arg_value(leg, "-r")));
+                }
+                assert_eq!(
+                    map_rates,
+                    [("[v_main]", Some("60")), ("[v_replay]", Some("60"))],
+                    "{label}: primary and replay outputs must set `-r 60` explicitly: {args:?}"
+                );
+            };
+
+        let camera_only_capture = CaptureInputs {
+            video: VideoInput::MacCamera {
+                device_name: camera_name.clone(),
+            },
+            camera_device_name: None,
+            microphone: None,
+        };
+        let screen_camera_capture = CaptureInputs {
+            video: VideoInput::MacScreen { index: 1 },
+            camera_device_name: Some(camera_name.clone()),
+            microphone: None,
+        };
+
+        // 2. CameraOnly (Fit & Fill) preserve aspect ratio and output 3840x2160.
+        assert_explicit_rate_and_aspect_preserving_filter(
+            "camera_only_fit",
+            &camera_only_capture,
+            &make_4k60_params(LayoutPreset::CameraOnly, CameraFit::Fit),
+            &[
+                "scale=3840:2160:force_original_aspect_ratio=decrease",
+                "pad=3840:2160:(ow-iw)/2:(oh-ih)/2",
+            ],
+        );
+        assert_explicit_rate_and_aspect_preserving_filter(
+            "camera_only_fill",
+            &camera_only_capture,
+            &make_4k60_params(LayoutPreset::CameraOnly, CameraFit::Fill),
+            &[
+                "scale=3840:2160:force_original_aspect_ratio=increase",
+                "crop=w=3840:h=2160:",
+            ],
+        );
+
+        // 3. ScreenCamera overlay constrains camera shape without stretching.
+        assert_explicit_rate_and_aspect_preserving_filter(
+            "screen_camera_overlay",
+            &screen_camera_capture,
+            &make_4k60_params(LayoutPreset::ScreenCamera, CameraFit::Fill),
+            &["force_original_aspect_ratio=increase", "crop=w="],
+        );
+
+        // 4. SideBySide preserves aspect ratio on the camera half and sets fps=60.
+        assert_explicit_rate_and_aspect_preserving_filter(
+            "side_by_side",
+            &screen_camera_capture,
+            &make_4k60_params(LayoutPreset::SideBySide, CameraFit::Fit),
+            &["force_original_aspect_ratio=decrease", "hstack=inputs=2"],
+        );
+
+        // 5. Explicit scene graph (Cover & Contain) constrains the camera layer
+        //    with `force_original_aspect_ratio=` on a fixed `r=60` canvas.
+        for (fit, expected) in [
+            (
+                CameraFit::Fill,
+                [
+                    "color=c=black:s=3840x2160:r=60",
+                    "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160,format=rgba",
+                ]
+                .as_slice(),
+            ),
+            (
+                CameraFit::Fit,
+                [
+                    "color=c=black:s=3840x2160:r=60",
+                    "scale=3840:2160:force_original_aspect_ratio=decrease,format=rgba,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black@0",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let mut params = make_4k60_params(LayoutPreset::CameraOnly, fit);
+            params.scene = Some(scene_with_sources(vec![scene_source(
+                "camera",
+                SceneSourceKind::Camera,
+                scene_transform(0.0, 0.0, 1.0, 1.0),
+                true,
+            )]));
+            assert_explicit_rate_and_aspect_preserving_filter(
+                "scene_camera_only",
+                &camera_only_capture,
+                &params,
+                expected,
+            );
+        }
+    }
+
     #[test]
     fn a_failed_capture_worker_keeps_a_present_windows_microphone() {
         use crate::audio_capture_adapter::{WorkerStartError, WorkerStartFailureKind};

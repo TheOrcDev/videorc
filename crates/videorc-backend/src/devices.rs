@@ -3591,21 +3591,23 @@ mod tests {
         assert_eq!(
             resolve_avfoundation_camera_in_devices(
                 &av_twins,
-                AvFoundationCameraTarget::Name("USB Camera"),
+                AvFoundationCameraTarget::NativeName("USB Camera"),
+                None,
             ),
-            ResolvedAvFoundationCamera::UnsafeName {
+            Ok(ResolvedAvFoundationCamera::UnsafeName {
                 device_name: "USB Camera".to_string(),
                 reason: AvFoundationUnsafeCameraNameReason::AmbiguousOrSharedPrefix,
-            }
+            })
         );
         assert_eq!(
             resolve_avfoundation_camera_in_devices(
                 &av_twins,
-                AvFoundationCameraTarget::Name("FaceTime HD Camera"),
+                AvFoundationCameraTarget::NativeName("FaceTime HD Camera"),
+                None,
             ),
-            ResolvedAvFoundationCamera::SafeName {
+            Ok(ResolvedAvFoundationCamera::SafeName {
                 device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
-            }
+            })
         );
     }
 }
