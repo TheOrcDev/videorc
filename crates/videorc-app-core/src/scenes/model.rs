@@ -202,6 +202,9 @@ pub fn using_visual_sources(sources: &Value) -> Value {
     let mut out = Map::new();
     copy_key(&mut out, sources, "cameraId");
     copy_key(&mut out, sources, "cameraName");
+    if crate::cameras::close_up::is_chosen(sources) {
+        copy_key(&mut out, sources, "cameraCloseUp");
+    }
     out.insert(
         "cameraOff".into(),
         json!(field("cameraOff") == Some(&Value::Bool(true)) && !truthy(field("cameraId"))),
@@ -236,10 +239,11 @@ pub fn using_visual_sources(sources: &Value) -> Value {
 
 /// The keys `usingVisualSources` always writes (an absent one is an
 /// explicit `undefined` in the renderer's object).
-pub const VISUAL_SOURCE_KEYS: [&str; 10] = [
+pub const VISUAL_SOURCE_KEYS: [&str; 11] = [
     "cameraId",
     "cameraName",
     "cameraOff",
+    "cameraCloseUp",
     "captureOff",
     "screenId",
     "screenName",

@@ -10,13 +10,15 @@ pub use videorc_protocol::cameras::{
     PoolCameraReason as Reason, PoolCameraState as State, PoolCameraStatus, ReadyCamera,
 };
 
+pub mod close_up;
 pub mod copy;
 pub mod ids;
 pub mod options;
 pub mod pictures;
 pub mod view;
 
-pub use view::{ReadyCamerasView, ReadyRow, StripCamera, StripView};
+pub use close_up::{CameraCloseUp, CloseUps};
+pub use view::{ReadyCamerasView, ReadyCloseUp, ReadyRow, StripCamera, StripView};
 
 /// The backend's event for every change; it carries the whole status.
 pub const CHANGED_EVENT: &str = "cameras.status.changed";
@@ -42,6 +44,13 @@ pub struct CameraEntry {
     /// How many cameras can have a background effect, while this one can't
     /// be given one.
     pub background_limit: Option<u32>,
+    /// The Studio's camera, ready or not: the backend names none until one
+    /// is kept ready.
+    pub in_use: bool,
+    /// Its close-up, a second framing to cut to.
+    pub close_up: Option<CameraCloseUp>,
+    /// The main camera shows in its close-up now.
+    pub in_close_up: bool,
 }
 
 /// "1080p", from the shorter side.
@@ -67,7 +76,7 @@ impl CameraEntry {
 /// The cameras the backend holds, in their order, then every other camera
 /// that is connected (not ready), each camera once, whichever of its two ids
 /// is held. A camera's name is the status's, else the
-/// device's.
+/// device's. Their close-ups are [`CloseUps::put_on`]'s.
 pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
     let device_name = |id: &str| ids::connected(devices, id).map(|device| device.name.clone());
     let held = status.cameras.iter().map(|camera| CameraEntry {
@@ -84,6 +93,9 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
         mode: camera.mode,
         reason: camera.reason.clone(),
         background_limit: camera.background_limit,
+        in_use: camera.main,
+        close_up: None,
+        in_close_up: false,
     });
     let others = devices
         .iter()
@@ -104,6 +116,9 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
             mode: None,
             reason: None,
             background_limit: None,
+            in_use: false,
+            close_up: None,
+            in_close_up: false,
         });
     held.chain(others).collect()
 }

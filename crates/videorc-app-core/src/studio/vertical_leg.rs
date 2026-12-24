@@ -32,7 +32,9 @@ use super::scene_switch::APPLY_LIVE_METHOD;
 use super::settings::StudioSettings;
 use super::vertical_stream::simulcast_leg_live_request_of;
 use super::{Connection, Inner, Studio, StudioBackend};
+use crate::cameras::close_up;
 use crate::cameras::options::with_camera_looks;
+use crate::scenes::cameras::SceneCamera;
 use crate::scenes::v2::{Scene, layout_preset};
 use crate::scenes::view::vertical_leg_borrows_screen;
 use crate::user_error::backend_error_toast_without_context;
@@ -105,12 +107,20 @@ impl Inner {
         };
         let others = self.other_cameras_of(&request["layout"], &request["sources"], scene);
         name_other_cameras(&mut request["sources"], &others);
-        request["layout"] = with_camera_looks(
-            &request["layout"],
-            &others,
-            &self.aligned_studio_settings(),
-            &self.sources.devices.devices,
-        );
+        let studio = self.aligned_studio_settings();
+        let devices = &self.sources.devices.devices;
+        // A cut moves the sources and leaves the held layout as it was.
+        let framed = SceneCamera::of_sources(&request["sources"]);
+        if let Value::Object(layout) = &mut request["layout"] {
+            close_up::put_on_layout(
+                layout,
+                framed.as_ref().map(|camera| camera.id.as_str()),
+                framed.as_ref().is_some_and(|camera| camera.close_up),
+                &studio,
+                devices,
+            );
+        }
+        request["layout"] = with_camera_looks(&request["layout"], &others, &studio, devices);
         let key = request.to_string();
         if skip_if_unchanged && self.vertical_leg.last_key.as_deref() == Some(key.as_str()) {
             return false;

@@ -272,7 +272,12 @@ impl<B: StudioBackend> Studio<B> {
         // The Off, None and stand-in wishes are the app's: recorded before the
         // backend confirms only the device (plan 080 S4, plan 213 E1).
         let wish_fields: &[&str] = match kind {
-            SourceKind::Camera => &["cameraOff", "wantedCameraId", "wantedCameraName"],
+            SourceKind::Camera => &[
+                "cameraOff",
+                "cameraCloseUp",
+                "wantedCameraId",
+                "wantedCameraName",
+            ],
             SourceKind::Capture => &[
                 "captureOff",
                 "wantedScreenId",
@@ -415,6 +420,7 @@ impl<B: StudioBackend> Studio<B> {
                         &view.capture_doc["layout"],
                         Some(&camera_id),
                         view.capture_doc["sources"]["cameraName"].as_str(),
+                        view.capture.camera_in_close_up,
                         &view.studio,
                         &inner.sources.devices.devices,
                     );

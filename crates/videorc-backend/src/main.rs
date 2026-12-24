@@ -45,6 +45,7 @@ mod buddy_sprite;
 mod camera_background;
 mod camera_capture;
 mod camera_clap;
+mod camera_close_up;
 mod camera_cut;
 #[cfg(target_os = "macos")]
 mod camera_effect_metal;
@@ -16335,7 +16336,7 @@ async fn handle_text_message_with_role(
                             refused.to_string(),
                         );
                     }
-                    match camera_cut::cut_to_camera(state, &params.camera_id).await {
+                    match camera_cut::cut_to(state, &params.camera_id, params.close_up).await {
                         Ok(result) => ServerResponse::ok(command.id, result),
                         Err(refusal) => ServerResponse::error(
                             command.id,

@@ -11,8 +11,9 @@ use crate::studio::room_frames::{FrameCursor, encode};
 
 /// Often enough to see who is in front of which camera, and no more.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Twice a card's picture, for a sharp one on Retina.
-pub const MAX_WIDTH: u32 = 192;
+/// Twice the largest picture (a close-up's framing in Sources), for a sharp
+/// one on Retina.
+pub const MAX_WIDTH: u32 = 320;
 pub const MAX_BYTES: usize = 1024 * 1024;
 
 pub fn picture_path(token: &str, camera_id: &str, after: Option<&FrameCursor>) -> String {
@@ -39,7 +40,7 @@ mod tests {
     fn a_camera_is_asked_for_by_its_id() {
         assert_eq!(
             picture_path("t", "camera:usb 1", None),
-            "/cameras/latest.bmp?token=t&cameraId=camera%3Ausb+1&maxWidth=192"
+            "/cameras/latest.bmp?token=t&cameraId=camera%3Ausb+1&maxWidth=320"
         );
         let after = FrameCursor {
             generation: "g1".into(),

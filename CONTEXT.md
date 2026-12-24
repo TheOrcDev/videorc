@@ -360,10 +360,18 @@ _Avoid_: cam, webcam
 
 **Ready camera**:
 A camera Videorc keeps open so the streamer can cut to it at once, up to four
-(plan 279). Sources → Camera → Ready cameras is its home; the list shows from
-the second camera on. Its light stays on even while viewers don't see it.
-With one ready camera nothing else about several cameras shows anywhere.
+(plan 279). Sources → Camera → Ready cameras is its home; the list shows with
+one camera in use, for its **Close-up**, and always from the second camera on.
+Its light stays on even while viewers don't see it. With one ready camera and
+no close-up nothing else about several cameras shows anywhere.
 _Avoid_: standby camera, hot camera, camera pool (in copy), input
+
+**Close-up**:
+A closer framing of a camera, cut to like a camera of its own (plan 279 M11):
+its own card on the Cameras strip, named "Face camera, close". Each camera has
+at most one, made in Ready cameras. It opens no second camera, and the camera's
+own file stays whole.
+_Avoid_: crop angle (in copy), B-cam, second angle, zoom (that is the Lens)
 
 **Main camera**:
 The camera a scene shows, or the large one of Picture in picture and the first

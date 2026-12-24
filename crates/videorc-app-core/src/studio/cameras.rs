@@ -30,8 +30,8 @@ use super::source_selection::{
 use super::{Inner, Studio, StudioBackend, capture_config};
 use crate::cameras::options::{CAMERA_OPTIONS_KEY, is_two_camera_layout, patch_for_camera};
 use crate::cameras::{
-    CUT_METHOD, CameraEntry, CamerasStatus, CutRefusal, MAX_READY, SET_READY_METHOD, STATUS_METHOD,
-    State, copy, cut_refusal, ids,
+    CUT_METHOD, CameraCloseUp, CameraEntry, CamerasStatus, CutRefusal, MAX_READY, SET_READY_METHOD,
+    STATUS_METHOD, State, close_up, copy, cut_refusal, ids,
 };
 use crate::client::RpcError;
 use crate::editor::stage::{
@@ -116,6 +116,7 @@ pub fn saved_camera_name(
     let wanted = text(sources, "wantedCameraId").map(|id| SceneCamera {
         id: id.to_string(),
         name: text(sources, "wantedCameraName").map(str::to_string),
+        close_up: false,
     });
     SceneCamera::of_sources(sources)
         .into_iter()
@@ -221,6 +222,7 @@ impl Inner {
                 Some(SceneCamera {
                     id: id.as_str()?.to_string(),
                     name: None,
+                    close_up: false,
                 })
             }));
         }
@@ -349,6 +351,36 @@ impl Inner {
         .unwrap_or_default()
     }
 
+    /// The cameras a scene remembers one of: the ready ones, or the only one
+    /// while it has a close-up. Empty when there is nothing to choose.
+    pub(super) fn cameras_to_choose(&self, main: Option<&str>) -> Vec<String> {
+        let ready = self.cameras_ready_with(main);
+        if !ready.is_empty() {
+            return ready;
+        }
+        main.filter(|id| self.close_up_of(id).is_some())
+            .map(|id| vec![id.to_string()])
+            .unwrap_or_default()
+    }
+
+    pub(super) fn main_camera_id(&self) -> Option<&str> {
+        text(&self.capture.config["sources"], "cameraId")
+    }
+
+    /// Whether the settings still name this camera, framed like this.
+    pub(super) fn shows_camera(&self, camera: &SceneCamera) -> bool {
+        SceneCamera::of_sources(&self.capture.config["sources"])
+            .is_some_and(|shown| shown.shows_as(camera))
+    }
+
+    fn close_up_of(&self, id: &str) -> Option<CameraCloseUp> {
+        close_up::saved(
+            &StudioSettings::load(self.settings.get(keys::SETTINGS)),
+            &self.sources.devices.devices,
+            id,
+        )
+    }
+
     /// [`saved_camera_name`] in the settings and scenes as they are now.
     pub(super) fn saved_camera_name(&self, id: &str) -> Option<String> {
         saved_camera_name(
@@ -368,6 +400,7 @@ impl Inner {
             name: ids::connected(&self.sources.devices.devices, id)
                 .map(|device| device.name.clone())
                 .or_else(|| self.saved_camera_name(id)),
+            close_up: false,
         }
     }
 
@@ -418,6 +451,10 @@ impl Inner {
         let others = camera_ids(config["sources"].get("cameras"));
         name_other_cameras(&mut config["sources"], &ids::move_ids(&others, moved));
         ids::move_layout(&mut config["layout"], moved);
+        if let Some(id) = text(&config["sources"], close_up::SOURCE_KEY).map(str::to_string) {
+            let id = ids::move_ids(&[id], moved).remove(0);
+            config["sources"][close_up::SOURCE_KEY] = json!(id);
+        }
         let config_moved = config != self.capture.config;
         let stored = capture_config::stored_capture_config(&config);
         if config_moved {
@@ -446,7 +483,7 @@ impl Inner {
             self.write_library(library, true);
         }
         self.name_scene_again();
-        Some(self.cameras_ready_now())
+        Some(self.cameras_to_choose(self.main_camera_id()))
     }
 }
 
@@ -661,6 +698,7 @@ impl<B: StudioBackend> Studio<B> {
                 name: ids::connected(&inner.sources.devices.devices, id)
                     .map(|device| device.name.clone())
                     .or_else(|| inner.saved_camera_name(id)),
+                close_up: false,
             };
             ids.iter().map(named).collect()
         };
@@ -700,13 +738,13 @@ impl<B: StudioBackend> Studio<B> {
 
     /// The saved list again: for a backend that has just started, and after a
     /// background changed, which a camera that is only ready hears of nowhere
-    /// else. Nothing with one camera.
+    /// else. Nothing with one camera and no close-up.
     pub(super) async fn send_ready_cameras(&self) -> Result<(), RpcError> {
         {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            if inner.cameras_ready_now().is_empty() {
+            if inner.cameras_to_choose(inner.main_camera_id()).is_empty() {
                 return Ok(());
             }
         }
@@ -811,11 +849,10 @@ impl<B: StudioBackend> Studio<B> {
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
             let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            // One camera without a close-up goes out as no list: the backend
+            // holds it while it is in use, and would keep it open after that.
             ready_params(
-                &ready_list(
-                    &ids_of(&saved_ready(&settings)),
-                    text(&inner.capture.config["sources"], "cameraId"),
-                ),
+                &inner.cameras_to_choose(inner.main_camera_id()),
                 &inner.capture.config,
                 settings.get("cameraBackgrounds"),
                 &inner.sources.devices.devices,
@@ -829,16 +866,22 @@ impl<B: StudioBackend> Studio<B> {
         read_status(SET_READY_METHOD, answer)
     }
 
-    /// Cuts to a ready camera. The backend cuts first; then the Studio's
-    /// camera follows, because the next scene or layout it sends must name
-    /// the camera that was cut to, or it would switch back.
-    pub async fn cut_to_camera(&self, camera_id: &str) -> Result<(), CutError> {
+    /// Cuts to a ready camera, whole or in its close-up. The backend cuts
+    /// first; then the Studio's camera follows, because the next scene or
+    /// layout it sends must name the camera that was cut to, or it would
+    /// switch back.
+    pub async fn cut_to_camera(&self, camera_id: &str, close_up: bool) -> Result<(), CutError> {
         // Quick cuts land in the order they were pressed. The save is not
         // waited for in here, so it never holds up the next cut.
         let in_order = self.camera_cut_lock.lock().await;
+        let framing = self.lock().close_up_of(camera_id).filter(|_| close_up);
+        let mut params = json!({ "cameraId": camera_id });
+        if let Some(framing) = framing {
+            params["closeUp"] = json!(framing);
+        }
         let answer = self
             .backend()
-            .scene_request(CUT_METHOD, json!({ "cameraId": camera_id }))
+            .scene_request(CUT_METHOD, params)
             .await
             .map_err(|error| match CameraCutRefusal::from_code(&error.code) {
                 Some(refusal) => CutError::Refused(refusal),
@@ -852,7 +895,7 @@ impl<B: StudioBackend> Studio<B> {
             ))
         })?;
         // The cut is on every output now, saved or not.
-        self.keep_cut_camera(camera_id, &result);
+        self.keep_cut_camera(camera_id, framing.is_some(), &result);
         drop(in_order);
         self.publish();
         if let Err(error) = self.flush_settings().await
@@ -868,25 +911,45 @@ impl<B: StudioBackend> Studio<B> {
 
     /// A click or a key: the cut, and one warning when it can't happen. A cut
     /// that worked says nothing, because the Preview shows it.
-    pub async fn press_camera_cut(self: &Arc<Self>, camera: &CameraEntry, all: &[CameraEntry]) {
+    pub async fn press_camera_cut(
+        self: &Arc<Self>,
+        camera: &CameraEntry,
+        close_up: bool,
+        all: &[CameraEntry],
+    ) {
         if self.refuse_fixed_picture() {
             return;
         }
-        let warning = match self.cut_to_camera(&camera.id).await {
-            Ok(()) => return,
+        self.cut_or_warn(camera, close_up, all).await;
+    }
+
+    /// Whether the cut was made.
+    async fn cut_or_warn(
+        self: &Arc<Self>,
+        camera: &CameraEntry,
+        close_up: bool,
+        all: &[CameraEntry],
+    ) -> bool {
+        let warning = match self.cut_to_camera(&camera.id, close_up).await {
+            Ok(()) => return true,
             Err(CutError::Refused(refusal)) => cut_refusal(refusal, camera, all),
             // The recording began between the press and the cut.
             Err(CutError::Failed(error)) if error.code == SCENE_CHANGE_REFUSED_CODE => {
                 self.post(vec![scene_notice()]);
-                return;
+                return false;
             }
             Err(CutError::Failed(error)) => {
                 self.config.logger.warn(format!(
                     "Studio: a cut failed: {} ({})",
                     error.message, error.code
                 ));
+                let name = if close_up {
+                    copy::close_up_name(&camera.name)
+                } else {
+                    camera.name.clone()
+                };
                 CutRefusal {
-                    title: copy::couldnt_cut(&camera.name),
+                    title: copy::couldnt_cut(&name),
                     detail: Some(super::live_sources::copy::TRY_AGAIN.to_string()),
                 }
             }
@@ -897,6 +960,93 @@ impl<B: StudioBackend> Studio<B> {
         }
         // The answer to a press: a toast, not an entry behind the bell.
         self.post_press_answers(vec![NoticeCommand::Show(toast.finish())]);
+        false
+    }
+
+    /// Adds a close-up to a camera, changes it, or (`None`) takes it away.
+    /// Viewers who see it follow at once, with a cut to what it is now. A
+    /// camera with a close-up is kept ready, also when it is the only one.
+    pub async fn set_close_up(self: &Arc<Self>, camera: &CameraEntry, next: Option<CameraCloseUp>) {
+        let shows = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            SceneCamera::of_sources(&inner.capture.config["sources"])
+                .is_some_and(|main| main.id == camera.id && main.close_up)
+        };
+        // What viewers see can't change now, so neither does what is saved.
+        if shows && self.refuse_fixed_picture() {
+            return;
+        }
+        let devices = self.lock().sources.devices.devices.clone();
+        let saved = self
+            .update_studio_settings(|settings| {
+                close_up::save(settings, &devices, &camera.id, next);
+            })
+            .await;
+        if let Err(error) = saved
+            && !super::settings_write_kept(&error)
+        {
+            self.config.logger.warn(format!(
+                "Studio: a close-up wasn't saved: {} ({})",
+                error.message, error.code
+            ));
+            return;
+        }
+        if next.is_some() && !camera.ready {
+            let ready = {
+                let inner = self.lock();
+                let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+                ready_list(&ids_of(&saved_ready(&settings)), Some(&camera.id))
+            };
+            self.choose_ready_cameras(&ready).await;
+        }
+        if shows
+            && !self
+                .cut_or_warn(camera, next.is_some(), std::slice::from_ref(camera))
+                .await
+            && next.is_none()
+        {
+            self.name_whole_camera(&camera.id);
+            self.publish();
+            let _ = self.flush_settings().await;
+        }
+        if next.is_none() {
+            // The list held it for its close-up: nobody would find the switch
+            // of a camera that is alone again.
+            let alone = {
+                let inner = self.lock();
+                let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
+                let saved = saved_ready(&settings);
+                let others = |id: &str| id != camera.id;
+                !saved.is_empty()
+                    && !saved.iter().any(|ready| others(&ready.id))
+                    && !inner.main_camera_id().is_some_and(others)
+            };
+            if alone {
+                self.choose_ready_cameras(&[]).await;
+            }
+        }
+    }
+
+    /// A close-up that is gone is chosen no more, also when the cut out of it
+    /// was refused: the next one would be on stream by itself.
+    fn name_whole_camera(&self, camera_id: &str) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let mut next = inner.capture.config.clone();
+        if let Value::Object(sources) = &mut next["sources"] {
+            close_up::choose(sources, camera_id, false);
+        }
+        let stored = capture_config::stored_capture_config(&next);
+        let write = SettingWrite::Put {
+            key: keys::CAPTURE_CONFIG.to_string(),
+            value: stored.clone(),
+        };
+        match inner.stage_writes(&[write], &self.config.logger) {
+            Ok(()) => inner.capture.set(next, Some(stored)),
+            Err(_) => inner.capture.replace_config(next),
+        }
     }
 
     /// A camera picked in Sources or the Studio, once it is the camera: the
@@ -917,13 +1067,12 @@ impl<B: StudioBackend> Studio<B> {
             let scene = scene.or(shown.clone());
             // A cut or another pick in the same scene since then is newer. A
             // scene that went on since then has its own camera.
-            let newer = text(&inner.capture.config["sources"], "cameraId") != Some(&picked.id)
-                && shown == scene;
+            let newer = !inner.shows_camera(&picked) && shown == scene;
             if let Some(scene) = scene.filter(|_| !newer) {
                 let now = (self.config.clock)();
                 inner.remember_scene_camera(&scene, previous.as_ref(), &picked, &now);
             }
-            let ready = inner.cameras_ready_with(Some(&picked.id));
+            let ready = inner.cameras_to_choose(Some(&picked.id));
             let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             (!ready.is_empty() && ready != ids_of(&saved_ready(&settings))).then_some(ready)
         };
@@ -1088,7 +1237,7 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `camera_id` is the app's own id: the answer has the one the camera runs
     /// under.
-    fn keep_cut_camera(&self, camera_id: &str, cut: &CameraCutResult) {
+    fn keep_cut_camera(&self, camera_id: &str, close_up: bool, cut: &CameraCutResult) {
         let now = (self.config.clock)();
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -1101,15 +1250,21 @@ impl<B: StudioBackend> Studio<B> {
         let camera = |sources: &Value| SceneCamera {
             id: camera_id.to_string(),
             name: SceneCamera::of_sources(sources).and_then(|camera| camera.name),
+            close_up,
         };
         // A scene or layout committed after the cut already named the camera
         // the settings go on with. The scene of the cut still remembers it.
         if inner.scenes.switch.committed_revision() > cut.scene_revision {
-            let camera = inner.camera_by_id(camera_id);
+            let camera = SceneCamera {
+                close_up,
+                ..inner.camera_by_id(camera_id)
+            };
             inner.remember_cut(cut.scene_revision, camera, previous, &now);
             return;
         }
-        if next["sources"]["cameraId"] == camera_id {
+        if next["sources"]["cameraId"] == camera_id
+            && close_up::is_chosen(&next["sources"]) == close_up
+        {
             // The settings may lag behind a scene that is going on: that one
             // named another camera.
             let camera = camera(&next["sources"]);
@@ -1132,6 +1287,9 @@ impl<B: StudioBackend> Studio<B> {
             && let Some(name) = inner.saved_camera_name(camera_id)
         {
             next["sources"]["cameraName"] = json!(name);
+        }
+        if let Value::Object(sources) = &mut next["sources"] {
+            close_up::choose(sources, camera_id, close_up);
         }
         let camera = camera(&next["sources"]);
         inner.scenes.switch.last_cut = Some(LastCut {

@@ -24,11 +24,12 @@ use crate::scenes::model::{GapSource, GapState, SourceGap, scene_gallery_reason}
 use crate::scenes::v2::{Scene, SceneShows, layout_preset_label};
 
 /// `PROGRAM_SOURCE_KEYS`: what the vertical stream takes from the program,
-/// not from its scene: the camera's look, background, mirror and key, and
-/// which sources are shown.
-pub const PROGRAM_SOURCE_KEYS: [&str; 10] = [
+/// not from its scene: the camera's look, background, close-up, mirror and
+/// key, and which sources are shown.
+pub const PROGRAM_SOURCE_KEYS: [&str; 11] = [
     "cameraLook",
     "cameraBackground",
+    "cameraCloseUp",
     "cameraMirror",
     "cameraChromaKeyEnabled",
     "cameraChromaKeyColor",

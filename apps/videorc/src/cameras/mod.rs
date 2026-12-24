@@ -3,8 +3,8 @@
 //! ([`strip`]) and as Sources' Ready cameras list ([`ready`]).
 //!
 //! The words and the rules are the core's (`videorc_app_core::cameras`). With
-//! fewer than two ready cameras the strip draws nothing, so a Studio with one
-//! camera looks as it always did.
+//! nothing to cut between (one ready camera without a close-up) the strip
+//! draws nothing, so a Studio with one camera looks as it always did.
 
 pub mod ready;
 pub mod strip;
@@ -16,8 +16,8 @@ use gpui::{App, AppContext, Context, Entity, Global, RenderImage};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc::UnboundedSender;
 use videorc_app_core::cameras::{
-    CHANGED_EVENT, CameraEntry, CamerasStatus, ReadyCamerasView, StripView, entries, is_newer,
-    ready_ids_after,
+    CHANGED_EVENT, CameraCloseUp, CameraEntry, CamerasStatus, CloseUps, ReadyCamerasView,
+    StripView, entries, is_newer, ready_ids_after,
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::desktop::global_shortcuts::{
@@ -25,6 +25,8 @@ use videorc_app_core::desktop::global_shortcuts::{
 };
 use videorc_app_core::{BackendClient, Studio, StudioSnapshot};
 use videorc_protocol::Device;
+
+use crate::screens::chat_media::release_render_image;
 
 type AppStudio = Studio<BackendClient>;
 
@@ -37,6 +39,7 @@ enum News {
     Status(Option<CamerasStatus>),
     Devices(Vec<Device>),
     Keys(HashMap<usize, String>),
+    CloseUps(CloseUps),
     /// A camera-cut key, by its place on the strip.
     Cut(usize),
 }
@@ -56,9 +59,10 @@ pub struct CamerasController {
     runtime: tokio::runtime::Handle,
     status: Option<CamerasStatus>,
     devices: Vec<Device>,
+    close_ups: CloseUps,
     entries: Vec<CameraEntry>,
-    /// Each camera's newest small picture ([`strip`] asks for them while it
-    /// is on screen).
+    /// Each camera's newest small picture, and its close-up's, by
+    /// [`picture_key`] ([`strip`] asks for them while they are on screen).
     pictures: HashMap<String, Arc<RenderImage>>,
     /// The cut keys, by the camera's place on the strip (from 1).
     keys: HashMap<usize, String>,
@@ -81,9 +85,44 @@ impl CamerasController {
             }
             News::Devices(devices) => self.devices = devices,
             News::Keys(keys) => self.keys = keys,
+            News::CloseUps(close_ups) => {
+                self.close_ups = close_ups;
+                self.show(cx);
+                return self.frame_pictures(cx);
+            }
             News::Cut(position) => return self.cut_at(position),
         }
         self.show(cx);
+    }
+
+    /// The close-ups' pictures cut again from the whole ones: a new framing
+    /// shows at once, also while the camera sends no new picture.
+    fn frame_pictures(&mut self, cx: &mut Context<Self>) {
+        let close: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|camera| {
+                let still = self.pictures.get(&camera.id)?;
+                let close = camera
+                    .close_up
+                    .and_then(|close_up| strip::close_picture(still, &close_up));
+                Some((picture_key(&camera.id, true), close))
+            })
+            .collect();
+        for (key, picture) in close {
+            self.keep_picture(key, picture, cx);
+        }
+    }
+
+    /// Puts a picture in the place of the one before it, or takes that away.
+    fn keep_picture(&mut self, key: String, picture: Option<Arc<RenderImage>>, cx: &mut App) {
+        let before = match picture {
+            Some(picture) => self.pictures.insert(key, picture),
+            None => self.pictures.remove(&key),
+        };
+        if let Some(before) = before {
+            release_render_image(before, cx);
+        }
     }
 
     /// The cameras again, for the surfaces and for what reads them without a
@@ -94,6 +133,7 @@ impl CamerasController {
             .as_ref()
             .map(|status| entries(status, &self.devices))
             .unwrap_or_default();
+        self.close_ups.put_on(&mut self.entries, &self.devices);
         *shared() = Shared {
             cuts: self.palette_cuts(),
             background_limits: self
@@ -108,22 +148,32 @@ impl CamerasController {
     fn cut_at(&self, position: usize) {
         let strip = self.strip();
         if let Some(camera) = strip.cameras.get(position.wrapping_sub(1)) {
-            self.cut(&camera.id);
+            self.cut(&camera.id, camera.close_up.is_some());
         }
     }
 
-    /// Asks for the cut; the status that follows moves the plate. Pressing
-    /// the camera on stream does nothing.
-    pub fn cut(&self, id: &str) {
+    /// Asks for the cut to a camera, whole or in its close-up; the status that
+    /// follows moves the plate. Pressing the one on stream does nothing.
+    pub fn cut(&self, id: &str, close_up: bool) {
         let Some(camera) = self.entries.iter().find(|camera| camera.id == id) else {
             return;
         };
-        if camera.main && camera.on_stream {
+        if camera.main && camera.on_stream && camera.in_close_up == close_up {
             return;
         }
         let (studio, camera, all) = (self.studio.clone(), camera.clone(), self.entries.clone());
         self.runtime
-            .spawn(async move { studio.press_camera_cut(&camera, &all).await });
+            .spawn(async move { studio.press_camera_cut(&camera, close_up, &all).await });
+    }
+
+    /// Adds, changes or (`None`) removes a camera's close-up.
+    pub fn set_close_up(&self, id: &str, close_up: Option<CameraCloseUp>) {
+        let Some(camera) = self.entries.iter().find(|camera| camera.id == id).cloned() else {
+            return;
+        };
+        let studio = self.studio.clone();
+        self.runtime
+            .spawn(async move { studio.set_close_up(&camera, close_up).await });
     }
 
     /// Keeps a camera ready or lets it close. Asking again for one that
@@ -145,6 +195,7 @@ impl CamerasController {
             .filter(|camera| camera.can_cut)
             .map(|camera| PaletteCut {
                 key: self.key(camera.position).map(ToString::to_string),
+                close_up: camera.close_up.is_some(),
                 id: camera.id,
                 name: camera.name,
             })
@@ -160,10 +211,20 @@ impl CamerasController {
     }
 }
 
-/// One camera ⌘K can cut to now.
+/// Where a camera's small picture is kept; its close-up has one of its own.
+fn picture_key(id: &str, close_up: bool) -> String {
+    if close_up {
+        format!("{id} close-up")
+    } else {
+        id.to_string()
+    }
+}
+
+/// One camera, or its close-up, ⌘K can cut to now.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaletteCut {
     pub id: String,
+    pub close_up: bool,
     pub name: String,
     pub key: Option<String>,
 }
@@ -229,6 +290,7 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
         runtime: runtime.clone(),
         status: None,
         devices: Vec::new(),
+        close_ups: CloseUps::default(),
         entries: Vec::new(),
         pictures: HashMap::new(),
         keys: HashMap::new(),
@@ -309,12 +371,13 @@ fn cut_keys(snapshot: &StudioSnapshot) -> HashMap<usize, String> {
         .collect()
 }
 
-/// The connected cameras and the keys, when either changes.
+/// The connected cameras, the keys and the close-ups, when one changes.
 async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
     let mut snapshots = studio.watch();
     let (mut last_devices, mut last_keys) = (Vec::new(), HashMap::new());
+    let mut last_close_ups = CloseUps::default();
     loop {
-        let (devices, keys) = {
+        let (devices, keys, close_ups) = {
             let snapshot = snapshots.borrow_and_update();
             let cameras: Vec<Device> = snapshot
                 .sources
@@ -324,7 +387,9 @@ async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
                 .filter(|device| device.kind == videorc_protocol::DeviceKind::Camera)
                 .cloned()
                 .collect();
-            (cameras, cut_keys(&snapshot))
+            let settings = &snapshot.settings;
+            let close_ups = CloseUps::of(&settings.studio, &settings.capture_doc["sources"]);
+            (cameras, cut_keys(&snapshot), close_ups)
         };
         if devices != last_devices {
             last_devices.clone_from(&devices);
@@ -333,6 +398,10 @@ async fn follow_studio(studio: Arc<AppStudio>, news: UnboundedSender<News>) {
         if keys != last_keys {
             last_keys.clone_from(&keys);
             let _ = news.send(News::Keys(keys));
+        }
+        if close_ups != last_close_ups {
+            last_close_ups.clone_from(&close_ups);
+            let _ = news.send(News::CloseUps(close_ups));
         }
         if snapshots.changed().await.is_err() {
             return;
@@ -345,7 +414,7 @@ pub fn controller(cx: &App) -> Option<Entity<CamerasController>> {
         .map(|global| global.controller.clone())
 }
 
-/// The strip under the Preview; none with fewer than two ready cameras.
+/// The strip under the Preview; none with nothing to cut between.
 pub fn studio_strip(cx: &App) -> Option<Entity<strip::Strip>> {
     let global = cx.try_global::<CamerasGlobal>()?;
     global
@@ -364,7 +433,14 @@ pub fn ready_names(cx: &App) -> Vec<(String, String)> {
     };
     let strip = controller.read(cx).strip();
     let cameras = strip.cameras.into_iter();
-    cameras.map(|camera| (camera.id, camera.name)).collect()
+    let names: Vec<_> = cameras
+        .filter(|camera| camera.close_up.is_none())
+        .map(|camera| (camera.id, camera.name))
+        .collect();
+    if names.len() < 2 {
+        return Vec::new();
+    }
+    names
 }
 
 #[cfg(debug_assertions)]
@@ -374,7 +450,8 @@ mod seed {
     use serde_json::{Map, Value};
 
     /// `cameras-parity-seed`: a status, more connected cameras, pictures by
-    /// camera id (files) and keys by place, for pictures of every state.
+    /// camera id (files), keys by place and close-ups by camera id, for
+    /// pictures of every state.
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", default)]
     #[derive(Default)]
@@ -383,6 +460,8 @@ mod seed {
         devices: Vec<Device>,
         pictures: HashMap<String, String>,
         keys: HashMap<usize, String>,
+        close_ups: std::collections::BTreeMap<String, CameraCloseUp>,
+        in_close_up: bool,
     }
 
     /// GPUI draws BGRA.
@@ -406,7 +485,13 @@ mod seed {
                 .map(|(id, path)| Ok((id, picture(&path)?)))
                 .collect::<Result<_, String>>()?;
             self.keys = seed.keys;
+            self.close_ups = CloseUps {
+                saved: seed.close_ups,
+                chosen: seed.in_close_up,
+                ..self.close_ups.clone()
+            };
             self.show(cx);
+            self.frame_pictures(cx);
             Ok(())
         }
     }

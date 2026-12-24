@@ -2596,7 +2596,7 @@ fn should_blocking_refresh_live_source<P, M>(
 /// The device of every visible camera source, in the scene's order.
 /// The main camera box; every camera source that is not one of the scene's
 /// other cameras (plan 279 M5).
-fn is_main_camera_source(source: &SceneSource) -> bool {
+pub(crate) fn is_main_camera_source(source: &SceneSource) -> bool {
     source.kind == SceneSourceKind::Camera && !is_other_camera_source_id(&source.id)
 }
 
@@ -3243,6 +3243,86 @@ fn apply_focus_zoom_for_tick(
         }
     }
     (legs.primary, legs.simulcast)
+}
+
+/// How a draw path reads a box's crop. The paths differ for a camera with
+/// Mirror on or a pan, so a close-up has to know which one draws it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CropPath {
+    /// Mirrors inside the crop.
+    Metal,
+    /// The CPU and Linux GL: crops first, then flips the whole picture, so the
+    /// crop's left already is the viewers' left.
+    Cpu,
+    /// Like Metal, and always takes the middle of what doesn't fit.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    D3d11,
+}
+
+/// Plan 279 M11: the scene's main camera box, narrowed to the layout's
+/// close-up ([`crate::camera_close_up`]). `None` for any other box, and without
+/// a close-up. It takes the camera's and the canvas's real sizes, because a box
+/// of another shape shows only a slice of the camera, and the close-up must be
+/// of what viewers see.
+pub(crate) fn main_camera_close_up(
+    source: &SceneSource,
+    transform: &SceneTransform,
+    layout: &LayoutSettings,
+    (camera_width, camera_height): (u32, u32),
+    (canvas_width, canvas_height): (u32, u32),
+    path: CropPath,
+) -> Option<SceneTransform> {
+    let close_up = layout.camera_close_up.as_ref()?;
+    if !source.visible || !is_main_camera_source(source) {
+        return None;
+    }
+    let fit = source_fit(
+        camera_width,
+        camera_height,
+        scene_source_rect_pixels(transform, canvas_width, canvas_height)?,
+        matches!(scene_source_fit(&source.kind, layout), SceneFit::Contain),
+        scene_crop_from_transform(transform),
+        match path {
+            CropPath::Metal | CropPath::Cpu => source_cover_pan(&source.kind, layout),
+            CropPath::D3d11 => (0.0, 0.0),
+        },
+    )?;
+    Some(crate::camera_close_up::close_up_transform(
+        transform,
+        crate::focus_zoom::VisibleArea {
+            left: fit.source_x / f64::from(camera_width),
+            top: fit.source_y / f64::from(camera_height),
+            width: fit.source_width / f64::from(camera_width),
+            height: fit.source_height / f64::from(camera_height),
+        },
+        close_up,
+        layout.camera_mirror && path != CropPath::Cpu,
+    ))
+}
+
+/// This tick's scene with its main camera in the layout's close-up. Without a
+/// camera frame there is nothing to frame.
+fn with_camera_close_up(
+    mut snapshot: CompositorSceneSnapshot,
+    camera: Option<(u32, u32)>,
+    canvas: (u32, u32),
+    path: CropPath,
+) -> CompositorSceneSnapshot {
+    if let (Some(camera), Some(scene)) = (camera, snapshot.scene.as_mut()) {
+        for source in &mut scene.sources {
+            if let Some(close) = main_camera_close_up(
+                source,
+                &source.transform,
+                &snapshot.layout,
+                camera,
+                canvas,
+                path,
+            ) {
+                source.transform = close;
+            }
+        }
+    }
+    snapshot
 }
 
 /// Plan 274 S3: what Point asks of this tick's zoom. Point ticked first, so
@@ -8023,6 +8103,22 @@ impl CompositorSourceEdit {
         }
     }
 
+    /// The camera full on both legs, in a close-up.
+    #[cfg(all(target_os = "windows", test))]
+    pub(crate) fn test_camera_close_up(
+        close_up: Option<videorc_protocol::cameras::CameraCloseUp>,
+    ) -> Self {
+        let mut snapshot =
+            tests::test_scene_snapshot(LayoutPreset::CameraOnly, None, Some("camera-1"));
+        snapshot.layout.camera_fit = crate::protocol::CameraFit::Fill;
+        snapshot.layout.camera_mirror = false;
+        snapshot.layout.camera_close_up = close_up;
+        Self {
+            primary: snapshot.clone(),
+            auxiliary: Some(snapshot),
+        }
+    }
+
     pub(crate) fn primary(&self) -> &Scene {
         self.primary.scene.as_ref().expect("source edit scene")
     }
@@ -8091,6 +8187,28 @@ impl CompositorSourceEdit {
             }
         }
         Ok(changed)
+    }
+
+    /// Plan 279 M11: the main camera box in `close_up`, or as the Lens frames
+    /// it, in both scenes. Whether that changed anything.
+    pub(crate) fn set_close_up(
+        &mut self,
+        close_up: Option<videorc_protocol::cameras::CameraCloseUp>,
+    ) -> bool {
+        let mut changed = false;
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            changed |= snapshot.layout.camera_close_up != close_up;
+            snapshot.layout.camera_close_up = close_up;
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_ups(&self) -> Vec<Option<videorc_protocol::cameras::CameraCloseUp>> {
+        std::iter::once(&self.primary)
+            .chain(self.auxiliary.iter())
+            .map(|snapshot| snapshot.layout.camera_close_up)
+            .collect()
     }
 
     pub(crate) fn patch(
@@ -8543,6 +8661,11 @@ impl CompositorRuntime {
                         .and_then(|snapshot| snapshot.selected_sources.as_ref())
                         .and_then(|selected| selected.camera_id.clone()),
                 )
+                // Into or out of its close-up the camera itself goes on.
+                .filter(|(_, camera_id)| {
+                    let next = edit.primary.selected_sources.as_ref();
+                    next.and_then(|selected| selected.camera_id.as_ref()) != Some(camera_id)
+                })
                 .map(|(stores, camera_id)| IsoCamera {
                     camera_id,
                     take: Arc::clone(&stores.batches),
@@ -13263,6 +13386,29 @@ fn publish_compositor_frame(
         )
     } else {
         (None, 0.0)
+    };
+    // Plan 279 M11: also after the ISO legs, so the Camera file stays whole.
+    let (snapshot, simulcast_snapshot) = {
+        let camera = camera_frame
+            .as_ref()
+            .map(|(frame, _)| (frame.width, frame.height));
+        let path = |metal: bool| {
+            if metal {
+                CropPath::Metal
+            } else {
+                CropPath::Cpu
+            }
+        };
+        let (program, stream) = (path(gpu.is_some()), path(stream_gpu.is_some()));
+        (
+            snapshot.map(|leg| with_camera_close_up(leg, camera, (width, height), program)),
+            simulcast_snapshot.map(|leg| {
+                let canvas = stream_output
+                    .as_ref()
+                    .map_or((width, height), |output| (output.width, output.height));
+                with_camera_close_up(leg, camera, canvas, stream)
+            }),
+        )
     };
     // Plan 210 S3: a frame of the adopted capture replaces the frame on air
     // only once a leg's scene names that capture; until then (and while the

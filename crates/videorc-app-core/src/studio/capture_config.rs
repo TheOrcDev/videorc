@@ -669,6 +669,8 @@ pub fn normalize_layout_settings(layout: Option<&Value>) -> Value {
             "cameraBackground" => stored_background = Some(value),
             "cameraChromaKeyEdges" => stored_key_edges = Some(value),
             "cameraOptions" => stored_camera_options = Some(value),
+            // Put on a layout only as it goes out.
+            "cameraCloseUp" => {}
             _ => {
                 candidate.insert(key, value);
             }
@@ -1489,8 +1491,8 @@ fn remove_unavailable_oauth_state(target: &Value) -> Value {
     Value::Object(out)
 }
 
-/// `persistableCaptureConfig`: what the store gets. No camera look or
-/// background (both are derived from the settings), no test pattern (a development switch for
+/// `persistableCaptureConfig`: what the store gets. No camera look,
+/// background or close-up (they are derived from the settings), no test pattern (a development switch for
 /// this run), the sources as picked, and no plain stream key where a secret
 /// reference or a sign-in holds it.
 pub fn persistable_capture_config(config: &Value) -> Value {
@@ -1501,7 +1503,10 @@ pub fn persistable_capture_config(config: &Value) -> Value {
     for (key, value) in spread_entries(field("layout").unwrap_or(&Value::Null)) {
         // Plan 258 S1: the camera's background is put on the layout at the
         // output boundary, like the look, and never stored there.
-        if key != "cameraLook" && key != "cameraBackground" {
+        if !matches!(
+            key.as_str(),
+            "cameraLook" | "cameraBackground" | "cameraCloseUp"
+        ) {
             layout.insert(key, value);
         }
     }
@@ -1703,6 +1708,10 @@ pub struct CaptureConfig {
     /// only when the selected camera is not currently listed in `devices`).
     #[serde(skip)]
     pub camera_name: Option<String>,
+    /// `sources.cameraCloseUp`: the camera shows in its close-up. Never sent
+    /// with the sources either; the layout carries the framing.
+    #[serde(skip)]
+    pub camera_in_close_up: bool,
     pub layout: LayoutSettings,
     pub audio: AudioSettings,
     pub video: VideoSettings,
@@ -1836,6 +1845,9 @@ impl CaptureConfigView {
                 &mut issues,
             ),
             camera_name,
+            camera_in_close_up: object
+                .get("sources")
+                .is_some_and(crate::cameras::close_up::is_chosen),
             layout: section(&object, "layout", default_layout_settings, &mut issues),
             audio: section(&object, "audio", AudioSettings::default, &mut issues),
             video: section(&object, "video", default_video, &mut issues),

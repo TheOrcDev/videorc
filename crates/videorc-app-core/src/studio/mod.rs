@@ -1260,6 +1260,7 @@ impl Inner {
                 &view.capture_doc["layout"],
                 view.capture.sources.camera_id.as_deref(),
                 view.capture.camera_name.as_deref(),
+                view.capture.camera_in_close_up,
                 &view.studio,
                 &self.sources.devices.devices,
             ),
@@ -5382,6 +5383,7 @@ pub fn build_start_params(
         &capture.layout,
         &capture.sources,
         capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
         devices,
     );

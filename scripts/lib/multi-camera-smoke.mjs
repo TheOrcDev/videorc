@@ -188,6 +188,61 @@ export function readFrames(bytes) {
   return frames
 }
 
+/** The close-up the cut step uses: the middle of the picture, at 160%. */
+export const CLOSE_UP = Object.freeze({ zoomPct: 160, offsetX: 0, offsetY: 0 })
+/** What `readFramings` calls a camera in that close-up. */
+export const CLOSE = 'close'
+
+/**
+ * `frameReaderFilter` with a third row: the code strip where `CLOSE_UP` puts
+ * it. The two places never overlap, so a frame shows which framing it is.
+ */
+export function framingReaderFilter() {
+  return (
+    '[0:v]split=3[a][b][c];' +
+    `[a]crop=iw/2:ih/4:iw/4:ih/8,scale=${CODE_CELLS}:1:flags=area,setsar=1[p];` +
+    `[b]crop=iw/2:ih/40:iw/4:ih*0.6125,scale=${CODE_CELLS}:1:flags=area,setsar=1[w];` +
+    `[c]crop=iw*0.8:ih/25:iw*0.1:ih*0.68,scale=${CODE_CELLS}:1:flags=area,setsar=1[z];` +
+    '[p][w][z]vstack=inputs=3,format=rgb24[out]'
+  )
+}
+
+/**
+ * Every frame of `framingReaderFilter`'s bytes, as `readFrames` has them, with
+ * `CLOSE` as the camera of a frame in the close-up.
+ */
+export function readFramings(bytes) {
+  const row = CODE_CELLS * 3
+  if (bytes.length % (row * 3) !== 0) {
+    throw new Error(`${bytes.length} bytes is not a whole number of framing samples.`)
+  }
+  const frames = []
+  for (let at = 0; at < bytes.length; at += row * 3) {
+    const rows = [0, 1, 2].map((index) => bytes.subarray(at + index * row, at + (index + 1) * row))
+    const [whole] = readFrames(Buffer.concat([rows[0], rows[1]]))
+    const [close] = readFrames(Buffer.concat([rows[0], rows[2]]))
+    if (whole.counter !== null) frames.push(whole)
+    else if (close.counter !== null) frames.push({ camera: CLOSE, counter: close.counter })
+    else frames.push({ camera: null, counter: null })
+  }
+  return frames
+}
+
+/**
+ * A camera that was never opened again: between two cuts it moved as many of
+ * its own frames as the file did.
+ */
+export function assessOneCapture(cuts, slack = 3) {
+  return cuts.slice(1).flatMap((cut, index) => {
+    const before = cuts[index]
+    const moved = counterDistance(before.counter, cut.counter)
+    const passed = cut.frame - before.frame
+    return Math.abs(moved - passed) <= slack
+      ? []
+      : [`the camera moved ${moved} frames over ${passed} frames of the file: it was opened again`]
+  })
+}
+
 /** Runs of equal cameras: `{ camera, start, frames }`. */
 export function cameraRuns(frames) {
   const runs = []

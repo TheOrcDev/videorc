@@ -2703,14 +2703,20 @@ describe('camera shape and aspect (2026-07-06)', () => {
     ]) {
       const layout = normalizeLayoutSettings({
         layoutPreset: stored,
-        cameraOptions: { 'camera:2': { mirror: true } }
+        cameraOptions: { 'camera:2': { mirror: true } },
+        cameraCloseUp: { zoomPct: 160, offsetX: 56, offsetY: 0 }
       })
       expect(layout.layoutPreset).toBe(shown)
       expect(layout).not.toHaveProperty('cameraOptions')
+      expect(layout).not.toHaveProperty('cameraCloseUp')
     }
     seedStoredCaptureConfig(
       JSON.stringify({
-        sources: { cameraId: 'camera:1', cameras: [{ id: 'camera:2' }] },
+        sources: {
+          cameraId: 'camera:1',
+          cameras: [{ id: 'camera:2' }],
+          cameraCloseUp: 'camera:1'
+        },
         layout: { layoutPreset: 'dual-split' },
         lastHorizontalPreset: 'dual-split'
       })
@@ -2718,6 +2724,7 @@ describe('camera shape and aspect (2026-07-06)', () => {
     const config = loadCaptureConfig()
     expect(config.sources.cameraId).toBe('camera:1')
     expect(config.sources).not.toHaveProperty('cameras')
+    expect(config.sources).not.toHaveProperty('cameraCloseUp')
     expect(config.layout.layoutPreset).toBe('camera-only')
     expect(config.lastHorizontalPreset).toBe(defaultCaptureConfig.lastHorizontalPreset)
   })
