@@ -152,6 +152,7 @@ pub mod scheduled;
 pub mod screen_privacy_press;
 pub mod screen_views;
 pub mod session;
+mod session_camera;
 pub mod settings;
 pub mod source_actions;
 pub mod source_selection;
@@ -2222,8 +2223,14 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 // The Health page's telemetry (`stream.targets` feeds both it
                 // and the toasts).
+                let generation = self.lock().bootstrap_generation;
                 self.telemetry.send_if_modified(|telemetry| {
-                    telemetry.apply(&event, payload.clone(), Instant::now())
+                    telemetry.apply_for_generation(
+                        &event,
+                        payload.clone(),
+                        Instant::now(),
+                        generation,
+                    )
                 });
                 // S1.6a part 6c: the camera's live edge and first frame, and
                 // Linux's portal share, for the Clips ring.
@@ -2599,7 +2606,7 @@ impl<B: StudioBackend> Studio<B> {
                 .zip([stats, live, surface, camera, screen])
             {
                 if let Ok(payload) = read {
-                    telemetry.apply(name, payload, now);
+                    telemetry.apply_for_generation(name, payload, now, generation);
                 }
             }
         });
@@ -3274,6 +3281,18 @@ impl<B: StudioBackend> Studio<B> {
         };
         // Issue #3322: a backend that just restarted.
         self.reload_stale_start_scene().await;
+        // Issue #3418: a cold camera opens and sends its first frame before
+        // the request is built, so a blur or a mute chosen during that wait
+        // is in it.
+        if still_finishing.is_none()
+            && !self
+                .start_session_camera(intent, streaming.as_ref(), output_video.as_ref())
+                .await
+        {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3374,6 +3393,11 @@ impl<B: StudioBackend> Studio<B> {
         }
         self.prepare_session_capture(&params.sources, &params.output.video)
             .await;
+        if self.lock().session.stop_pending() {
+            self.lock().session.abandon_start();
+            self.publish();
+            return StartOutcome::Cancelled;
+        }
         // Plan 255 D15: no await between this check and the request, so
         // what it reads is what goes live. A cloud resume picks up a show
         // already live: no Go Live to ask in. Refused quietly: the caller
