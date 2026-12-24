@@ -530,7 +530,12 @@ fn answer_text(state: &ChatCommandsState, resolved: Resolved<'_>, prefix: &str) 
 /// The streamer: YouTube's and X's `owner`, Twitch's and Kick's
 /// `broadcaster` (the roles `cohost::normalize_role` reads as the owner).
 pub(crate) fn is_streamer(message: &LiveChatMessage) -> bool {
-    message.author_roles.iter().any(|role| {
+    has_streamer_role(&message.author_roles)
+}
+
+/// The channel's own account, whichever word its platform uses.
+pub(crate) fn has_streamer_role(roles: &[String]) -> bool {
+    roles.iter().any(|role| {
         matches!(
             role.trim().to_ascii_lowercase().as_str(),
             "owner" | "broadcaster"

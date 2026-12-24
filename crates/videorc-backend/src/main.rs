@@ -68,6 +68,7 @@ mod capture_recovery;
 mod capture_resize;
 mod chat_commands;
 mod chat_images;
+mod chat_moments;
 mod chat_overlay;
 mod chat_spam_rule;
 mod clean_cut;
