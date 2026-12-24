@@ -729,6 +729,16 @@ pub(crate) struct WindowsD3d11CaptureDecision {
     pub(crate) protected_content_masked: bool,
 }
 
+impl WindowsD3d11CaptureDecision {
+    /// Every frame of a separate pointer, one that draws none included: the
+    /// compositor keeps the clean desktop a later pointer-only frame starts
+    /// from. Skipped while the pointer was hidden, that copy went old, and the
+    /// returning pointer brought back a desktop no longer on the screen.
+    pub(crate) fn passes_the_pointer_compositor(&self) -> bool {
+        self.publish && self.cursor_mode == WindowsD3d11CursorMode::Separate
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsD3d11CaptureTimestampKind {
     QueryPerformanceCounter,
@@ -2559,6 +2569,48 @@ mod tests {
             .observe(reported(&mut tracker, 500, None, 1))
             .expect("desktop frame after the hide");
         assert!(!after.composite_pointer, "a hidden pointer stays hidden");
+    }
+
+    /// #3417: the pointer hides, the screen changes, and the pointer comes back
+    /// over a screen that is still. The desktop it is drawn on is the clean
+    /// copy, which has to be the last one Windows sent.
+    #[test]
+    fn windows_d3d11_capture_draws_a_returning_pointer_on_the_latest_desktop() {
+        let mut state = WindowsD3d11DesktopDuplicationState::new(1, true).expect("valid state");
+        let mut tracker = WindowsD3d11PointerTracker::default();
+        let mut on_screen = 0;
+        let mut clean_copy = None;
+        for (present, mouse, pointer_only) in [
+            (100, Some((90, true, 20, 30)), false),
+            (0, Some((110, false, 0, 0)), true),
+            (200, None, false),
+            (300, None, false),
+            (0, Some((310, true, 20, 30)), true),
+        ] {
+            let decision = state
+                .observe(reported(&mut tracker, present, mouse, 1))
+                .expect("a frame");
+            assert!(decision.publish);
+            assert_eq!(decision.use_cached_uncomposited_desktop, pointer_only);
+            if present > 0 {
+                on_screen = present;
+            }
+            // As the pointer compositor does with a frame it is handed.
+            if decision.passes_the_pointer_compositor() && present > 0 {
+                clean_copy = Some(present);
+            }
+            if pointer_only {
+                assert!(decision.passes_the_pointer_compositor());
+                assert_eq!(clean_copy, Some(on_screen), "an older desktop came back");
+            }
+        }
+
+        // A capture that never had a separate pointer pays for no copy.
+        let mut embedded = WindowsD3d11DesktopDuplicationState::new(2, true).expect("valid state");
+        let frame = embedded
+            .observe(duplication_observation(100, 0, pointer(false, 0, 0, 0)))
+            .expect("embedded frame");
+        assert!(frame.publish && !frame.passes_the_pointer_compositor());
     }
 
     #[test]
