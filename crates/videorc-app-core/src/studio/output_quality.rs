@@ -292,7 +292,7 @@ pub fn performance_check_separate_files(
 
 /// `separateSourceRecordingsIneligibilityCopy('unsupported-platform')`.
 pub const SEPARATE_SOURCE_UNSUPPORTED: &str =
-    "Works on Mac and Windows only for now. On this computer every recording is the Combined file.";
+    "This computer can't save separate files. Every recording is the Combined file.";
 
 /// The Output page's "Separate source recordings" switch: what it shows,
 /// whether it is locked, and the warning line under the description.
