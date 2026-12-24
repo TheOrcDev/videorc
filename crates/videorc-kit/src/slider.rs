@@ -385,6 +385,19 @@ mod tests {
         near(range.right(), 208.0);
     }
 
+    /// Below half way the range ends past its share of the track (its right
+    /// margin is negative): at the bottom it reaches the thumb's centre.
+    #[gpui::test]
+    fn a_low_value_still_ends_the_range_under_the_thumb(cx: &mut TestAppContext) {
+        for (value, thumb_left, range_right) in [(0.0, 0.0, 8.0), (25.0, 100.0, 108.0)] {
+            let window = page(cx, value, 0.0, 416.0);
+            let (thumb, range) = drawn(window);
+            near(thumb.left(), thumb_left);
+            near(range.left(), 0.0);
+            near(range.right(), range_right);
+        }
+    }
+
     /// A gain fader: the range runs between 0 dB and the thumb, whichever
     /// side the thumb is on, and nothing is filled at 0 dB.
     #[gpui::test]
