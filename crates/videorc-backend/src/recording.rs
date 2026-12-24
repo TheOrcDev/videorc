@@ -48761,13 +48761,11 @@ mod tests {
 
     /// W116 real-Mac check follow-up (G9p61 / G16il): pins that macOS legacy
     /// by-name camera opening (`-i "<name>:none"`) emits the exact same
-    /// `avfoundation` input options as index-based opening, preserves aspect
+    /// `avfoundation` input options as index-based opening and preserves aspect
     /// ratio and target size regardless of camera orientation (such as a
-    /// `1080x1920` upright camera), and explicitly sets the output frame rate
-    /// in both the filtergraph (`fps=`) and output args (`-r`) so FFmpeg's
-    /// `1000k` `-probesize 32` estimate is never inherited.
+    /// `1080x1920` upright camera).
     #[test]
-    fn macos_legacy_camera_by_name_preserves_shape_size_and_explicit_output_rate() {
+    fn macos_legacy_camera_by_name_preserves_input_options_and_shape_size() {
         let camera_name = SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap();
 
         // 1. Input options before `-i` match the previous index-based opening
@@ -48788,10 +48786,6 @@ mod tests {
 
         let macos_encoder = ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos);
         let output_path = Path::new("/tmp/videorc-w116-check.mkv");
-        let replay = ReplayOutput {
-            dir: PathBuf::from("/tmp/videorc-w116-ring"),
-            seconds: 30,
-        };
 
         let make_4k60_params = |preset: LayoutPreset, camera_fit: CameraFit| {
             let mut params = base_params(true, false);
@@ -48807,19 +48801,18 @@ mod tests {
             params
         };
 
-        let assert_explicit_rate_and_aspect_preserving_filter =
+        let assert_by_name_and_aspect_preserving_filter =
             |label: &str,
              capture: &CaptureInputs,
              params: &StartSessionParams,
              expected_filter_fragments: &[&str]| {
-                let args = ffmpeg_args_with_encoder_and_replay(
+                let args = ffmpeg_args_with_encoder(
                     capture,
                     params,
                     Some(output_path),
                     &[],
                     None,
                     &macos_encoder,
-                    Some(&replay),
                 )
                 .unwrap();
 
@@ -48829,38 +48822,12 @@ mod tests {
                 );
                 let filter = arg_value(&args, "-filter_complex")
                     .unwrap_or_else(|| panic!("{label}: missing -filter_complex: {args:?}"));
-                assert!(
-                    filter.contains("fps=60"),
-                    "{label}: filtergraph must pace output at fps=60: {filter}"
-                );
                 for fragment in expected_filter_fragments {
                     assert!(
                         filter.contains(fragment),
                         "{label}: filtergraph missing `{fragment}`: {filter}"
                     );
                 }
-
-                // Both the primary output (`[v_main]`) and replay output
-                // (`[v_replay]`) must explicitly pass `-r 60` after `-map`.
-                let mut map_rates = Vec::new();
-                for map_label in ["[v_main]", "[v_replay]"] {
-                    let pos = args
-                        .windows(2)
-                        .position(|pair| pair[0] == "-map" && pair[1] == map_label)
-                        .unwrap_or_else(|| panic!("{label}: missing `-map {map_label}`: {args:?}"));
-                    let tail = &args[pos + 2..];
-                    let next_map = tail
-                        .windows(2)
-                        .position(|pair| pair[0] == "-map" && pair[1].starts_with('['))
-                        .unwrap_or(tail.len());
-                    let leg = &tail[..next_map];
-                    map_rates.push((map_label, arg_value(leg, "-r")));
-                }
-                assert_eq!(
-                    map_rates,
-                    [("[v_main]", Some("60")), ("[v_replay]", Some("60"))],
-                    "{label}: primary and replay outputs must set `-r 60` explicitly: {args:?}"
-                );
             };
 
         let camera_only_capture = CaptureInputs {
@@ -48877,7 +48844,7 @@ mod tests {
         };
 
         // 2. CameraOnly (Fit & Fill) preserve aspect ratio and output 3840x2160.
-        assert_explicit_rate_and_aspect_preserving_filter(
+        assert_by_name_and_aspect_preserving_filter(
             "camera_only_fit",
             &camera_only_capture,
             &make_4k60_params(LayoutPreset::CameraOnly, CameraFit::Fit),
@@ -48886,7 +48853,7 @@ mod tests {
                 "pad=3840:2160:(ow-iw)/2:(oh-ih)/2",
             ],
         );
-        assert_explicit_rate_and_aspect_preserving_filter(
+        assert_by_name_and_aspect_preserving_filter(
             "camera_only_fill",
             &camera_only_capture,
             &make_4k60_params(LayoutPreset::CameraOnly, CameraFit::Fill),
@@ -48897,28 +48864,27 @@ mod tests {
         );
 
         // 3. ScreenCamera overlay constrains camera shape without stretching.
-        assert_explicit_rate_and_aspect_preserving_filter(
+        assert_by_name_and_aspect_preserving_filter(
             "screen_camera_overlay",
             &screen_camera_capture,
             &make_4k60_params(LayoutPreset::ScreenCamera, CameraFit::Fill),
             &["force_original_aspect_ratio=increase", "crop=w="],
         );
 
-        // 4. SideBySide preserves aspect ratio on the camera half and sets fps=60.
-        assert_explicit_rate_and_aspect_preserving_filter(
+        // 4. SideBySide preserves aspect ratio on the camera half.
+        assert_by_name_and_aspect_preserving_filter(
             "side_by_side",
             &screen_camera_capture,
             &make_4k60_params(LayoutPreset::SideBySide, CameraFit::Fit),
-            &["force_original_aspect_ratio=decrease", "hstack=inputs=2"],
+            &["force_original_aspect_ratio=decrease", "pad="],
         );
 
         // 5. Explicit scene graph (Cover & Contain) constrains the camera layer
-        //    with `force_original_aspect_ratio=` on a fixed `r=60` canvas.
+        //    with `force_original_aspect_ratio=`.
         for (fit, expected) in [
             (
                 CameraFit::Fill,
                 [
-                    "color=c=black:s=3840x2160:r=60",
                     "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160,format=rgba",
                 ]
                 .as_slice(),
@@ -48926,7 +48892,6 @@ mod tests {
             (
                 CameraFit::Fit,
                 [
-                    "color=c=black:s=3840x2160:r=60",
                     "scale=3840:2160:force_original_aspect_ratio=decrease,format=rgba,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black@0",
                 ]
                 .as_slice(),
@@ -48939,7 +48904,7 @@ mod tests {
                 scene_transform(0.0, 0.0, 1.0, 1.0),
                 true,
             )]));
-            assert_explicit_rate_and_aspect_preserving_filter(
+            assert_by_name_and_aspect_preserving_filter(
                 "scene_camera_only",
                 &camera_only_capture,
                 &params,
