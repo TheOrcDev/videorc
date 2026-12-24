@@ -1698,11 +1698,12 @@ impl OtherLiveCamera {
 }
 
 /// The cameras `named` beside `main`, each once and read for this tick. One
-/// that is not running is left out. `held` is what the last tick had, and
-/// `left_main` the main camera it had: one a cut has just taken off the main
-/// box keeps its handle and its frame in the box it moved to. One the last tick
-/// did not have, held by a reader right now, is read through the handle its
-/// scene came with, so its box never appears without a picture.
+/// that is not running is left out, and its box is drawn black. `held` is what
+/// the last tick had, and `left_main` the main camera it had: one a cut has
+/// just taken off the main box keeps its handle and its frame in the box it
+/// moved to. One the last tick did not have, held by a reader right now, is read
+/// through the handle its scene came with, so its box never appears without a
+/// picture.
 pub(crate) fn bind_other_cameras<'a>(
     state: &AppState,
     named: impl Iterator<Item = &'a str>,
@@ -12062,8 +12063,7 @@ fn try_gpu_compose_with_chrome(
                         sampler: crate::metal_compositor::GpuSourceSampler::Scene,
                         opacity: 1.0,
                     });
-                } else if is_main_camera_source(source) {
-                    // Another camera that stopped leaves its box out.
+                } else {
                     let placeholder = missing_source_black_bgra();
                     let (dest, crop) = gpu_source_placement(
                         placeholder.width as u32,
@@ -15950,16 +15950,14 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
             if needs_base {
                 // A missing first layer has only black to contribute.
                 fill_yuv420p(bytes, width, height, 16, 128, 128);
-            } else if source.kind != SceneSourceKind::TestPattern
-                && !is_other_camera_source_id(&source.id)
-            {
+            } else if source.kind != SceneSourceKind::TestPattern {
                 render_unavailable_source_rect(
                     bytes,
                     width,
                     height,
                     rect,
                     if matches!(source.kind, SceneSourceKind::Camera) {
-                        camera_mask(&snapshot.layout)
+                        camera_mask(&camera_box_layout(&snapshot.layout, source))
                     } else {
                         SceneMask::None
                     },

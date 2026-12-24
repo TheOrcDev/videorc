@@ -1058,9 +1058,10 @@ fn effect_claim(
     })
 }
 
-/// A scene shows only cameras that deliver (plan 279 M5): one that does not is
-/// left out, so the scene is built without its box instead of refused or drawn
-/// with a hole. The app sends the scene again once the camera runs. So is one
+/// The other cameras a scene shows (plan 279 M5). One from the ready list keeps
+/// its box while it does not run (unplugged, opening, failed): the box is black
+/// until its picture is there, so nothing under it shows and no other camera
+/// grows into its place. One nobody made ready is left out, and so is one
 /// whose background effect has to give way to those of this scene's cameras
 /// before it: `layout` has the main camera's.
 ///
@@ -1073,7 +1074,7 @@ pub(crate) async fn keep_running_cameras(
     sources: &mut SourceSelection,
     layout: &LayoutSettings,
 ) -> RenamedCameras {
-    let mut running: Vec<String> = Vec::new();
+    let mut shown: Vec<String> = Vec::new();
     let mut handles = Vec::new();
     let mut renamed = RenamedCameras::default();
     if sources.cameras.is_empty() {
@@ -1095,21 +1096,39 @@ pub(crate) async fn keep_running_cameras(
         if is_main {
             continue;
         }
-        let Ok((key, camera)) = state.cameras.running_entry(&asked).await else {
-            continue;
+        let entry = state.cameras.running_entry(&asked).await;
+        let (key, camera) = {
+            let pool = state.cameras.lock();
+            match entry {
+                Ok((key, camera)) if !turns.keep_off(&pool, &key) => (key, Some(camera)),
+                Ok(_) => continue,
+                Err(refusal) => {
+                    let key = SourceKey::camera(asked.clone());
+                    // The effect's place of one that is away or failed is lent
+                    // to another camera: that is no reason to take its box away.
+                    let is_away =
+                        matches!(refusal, CameraCutRefusal::Paused | CameraCutRefusal::Failed);
+                    if !pool.is_ready(&key) || (!is_away && turns.keep_off(&pool, &key)) {
+                        continue;
+                    }
+                    (key, None)
+                }
+            }
         };
-        if turns.keep_off(&state.cameras.lock(), &key) {
-            continue;
-        }
-        if !running.contains(&key.id) {
-            handles.extend(frame_source_locked(&*camera.lock().await));
-            running.push(key.id.clone());
+        if !shown
+            .iter()
+            .any(|known| state.cameras.same_camera(known, &key.id))
+        {
+            if let Some(camera) = camera {
+                handles.extend(frame_source_locked(&*camera.lock().await));
+            }
+            shown.push(key.id.clone());
         }
         if key.id != asked {
             renamed.0.push((asked, key.id));
         }
     }
-    sources.cameras = running;
+    sources.cameras = shown;
     state.cameras.hand_over(handles);
     renamed
 }
@@ -1367,7 +1386,7 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             reopen.failures = 0;
         }
         if !turns.keep_off(&pool.lock(), &key)
-            && maybe_step_down_macos_zero_frame(state, &key, &camera, is_main, on_air, &view).await
+            && maybe_step_down_macos_zero_frame(state, &key, &camera, is_main, &view).await
         {
             continue;
         }
@@ -1544,26 +1563,24 @@ fn macos_zero_frame_action(
 
 /// Plan 279 M4 (macOS): steps down a shared-USB-2 ready session that acked
 /// `Live` but delivered zero frames within `MACOS_USB_WARMUP_TIMEOUT`,
-/// strictly before frame 1 (never touching the main camera or any camera
-/// currently on air).
+/// strictly before frame 1 (never touching the main camera). One in a scene has
+/// a black box until then, so there is no picture to lose.
 async fn maybe_step_down_macos_zero_frame(
     state: &AppState,
     key: &SourceKey,
     camera: &PreviewCameraSlot,
     is_main: bool,
-    on_air: bool,
     view: &CameraEntryView,
 ) -> bool {
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (state, key, camera, is_main, on_air, view);
+        let _ = (state, key, camera, is_main, view);
         false
     }
     #[cfg(target_os = "macos")]
     {
-        // Never kill or mark Failed the main camera or an on-air camera
-        // (G13dw M4b blocker 4).
-        if is_main || on_air {
+        // Never kill or mark Failed the main camera (G13dw M4b blocker 4).
+        if is_main {
             return false;
         }
         let topology = state.camera_topology_for(&key.id);
@@ -3242,6 +3259,37 @@ mod tests {
         assert_eq!(of(&status, 3).state, PoolCameraState::Running);
         assert_eq!(of(&status, 3).background_limit, None);
         assert_eq!(of(&status, 4).background_limit, Some(1));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// Closed, opening or failed: a ready camera keeps its box. One nobody made
+    /// ready has none.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ready_camera_that_does_not_run_keeps_its_box() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let second = numbered_fixture_device_id(2);
+        let shown = async |others: &[&str]| {
+            let mut scene = show(1);
+            scene.sources.cameras = others.iter().map(ToString::to_string).collect();
+            let _ = keep_running_cameras(&state, &mut scene.sources, &scene.layout).await;
+            scene.sources.cameras
+        };
+        let asked = ["camera:gone", second.as_str(), second.as_str()];
+        let _gone = state.cameras.test_hold_keeper().await;
+        close_ready_camera(&state, &entry(&state, 2)).await;
+        assert_eq!(shown(&asked).await, [second.as_str()], "closed");
+        for camera_state in [
+            PoolCameraState::Starting,
+            PoolCameraState::Paused,
+            PoolCameraState::Failed,
+        ] {
+            state.cameras.lock().forced = [(second.clone(), (camera_state, None))].into();
+            assert_eq!(shown(&asked).await, [second.as_str()], "{camera_state:?}");
+        }
+        assert!(shown(&["camera:gone"]).await.is_empty());
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 

@@ -837,7 +837,7 @@ async fn a_scene_shows_two_cameras_each_in_its_own_box() {
     let outputs = outputs(&state).await;
     let (mut sources, sequence) = first_camera_showing(&state, &outputs).await;
     let missing = crate::camera_fixture::numbered_fixture_device_id(4);
-    // A camera that is not open is left out; the scene still goes on.
+    // A camera nobody made ready is left out; the scene still goes on.
     let applied = crate::live_layout::apply_layout_preview(
         &state,
         two_camera_config(LayoutPreset::DualSplit, &first, &[&missing, &second]),
@@ -878,6 +878,161 @@ async fn a_scene_shows_two_cameras_each_in_its_own_box() {
     assert_eq!(camera_at(&outputs.program, 0.25), Some(1));
     assert_eq!(camera_at(&outputs.program, 0.75), Some(1));
     crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// The second camera goes away. Its box stays black, also when the app sends
+/// the scene again, and nothing takes its place; it fills by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_box_of_a_camera_that_is_away_is_black_until_it_is_back() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let outputs = outputs(&state).await;
+    let program = &outputs.program;
+    let (mut sources, mut sequence) = first_camera_showing(&state, &outputs).await;
+    let split = || two_camera_config(LayoutPreset::DualSplit, &first, &[&second]);
+    let apply = || crate::live_layout::apply_layout_preview(&state, split());
+    apply().await.unwrap();
+
+    let gone = state.cameras.test_hold_keeper().await;
+    let lost = state.cameras.entry_showing(Some(&second));
+    crate::preview_camera::close_ready_camera(&state, &lost).await;
+    for sent_again in [false, true] {
+        if sent_again {
+            let applied = apply().await.unwrap();
+            assert_eq!(applied.scene.sources.len(), 2);
+            assert_eq!(applied.scene.sources[1].device_id, Some(second.clone()));
+        }
+        let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            if [0.25, 0.75].map(|across| camera_at(program, across)) == [Some(1), None] {
+                break;
+            }
+            let in_time = tokio::time::Instant::now() < deadline;
+            assert!(in_time, "the lost camera is still shown");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let frame = program.lock().unwrap().latest().unwrap();
+        let row = (HEIGHT / 2 * WIDTH) as usize;
+        let right = &frame.bytes[row + WIDTH as usize / 2 + 2..row + WIDTH as usize];
+        assert!(right.iter().all(|luma| *luma == 16), "{sent_again}");
+    }
+
+    // Back, and nobody sent anything.
+    drop(gone);
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while camera_at(program, 0.75) != Some(2) {
+        assert!(tokio::time::Instant::now() < deadline, "it never came back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sequence += 1;
+        tick(&state, sequence, &mut sources, &mut cache);
+    }
+    assert_eq!(camera_at(program, 0.25), Some(1));
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// A round box in the middle, of a camera without a picture, and the main
+/// camera's white picture under it.
+fn round_box_without_a_picture() -> (
+    CompositorSceneSnapshot,
+    FrameHandle<PreviewCameraPixelFormat>,
+) {
+    let config = two_camera_config(LayoutPreset::CameraPip, "camera-1", &["camera-2"]).config;
+    let mut snapshot = tests::test_scene_snapshot(LayoutPreset::CameraPip, None, None);
+    snapshot.layout = config.layout.clone();
+    snapshot.layout.camera_options.insert(
+        "camera-2".to_string(),
+        videorc_protocol::cameras::CameraOptions {
+            shape: Some(crate::protocol::CameraShape::Circle),
+            ..Default::default()
+        },
+    );
+    let mut scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+        layout: snapshot.layout.clone(),
+        ..config
+    });
+    let inset = &mut scene.sources[1].transform;
+    // A square in pixels, in the middle.
+    (inset.width, inset.height) = (0.28125, 0.5);
+    (inset.x, inset.y) = (0.359375, 0.25);
+    snapshot.scene = Some(scene);
+    let below = FrameStore::new(1).publish(
+        1,
+        WIDTH,
+        HEIGHT,
+        PreviewCameraPixelFormat::Bgra8,
+        Instant::now(),
+        [255; 4].repeat((WIDTH * HEIGHT) as usize),
+    );
+    (snapshot, below)
+}
+
+fn assert_round_black_box(bytes: &[u8]) {
+    let luma = |x: u32, y: u32| bytes[(y * WIDTH + x) as usize];
+    assert_eq!(luma(WIDTH / 2, HEIGHT / 2), 16, "black in the box");
+    assert!(luma(118, 48) > 200, "the box is round");
+    assert!(
+        luma(20, HEIGHT / 2) > 200,
+        "and the picture beside it stays"
+    );
+}
+
+fn render_with_main_camera_alone<'a>(
+    snapshot: &'a CompositorSceneSnapshot,
+    below: &'a FrameHandle<PreviewCameraPixelFormat>,
+    main: &'a SourceKey,
+) -> CompositorRenderInputs<'a> {
+    CompositorRenderInputs {
+        sequence: 1,
+        width: WIDTH,
+        height: HEIGHT,
+        snapshot: Some(snapshot),
+        active_image_source: None,
+        background_image_source: None,
+        camera_frame: Some(below),
+        cameras: CameraBinding {
+            main: Some((main, 1)),
+            others: &[],
+        },
+        screen_frame: None,
+        caption_overlay: None,
+        highlight_overlay: None,
+        chat_overlay: None,
+        buddy_overlay: None,
+        buddy_leg: None,
+        banners: &[],
+        live_background: None,
+        shared_live_frame: None,
+        shared_live_output: None,
+    }
+}
+
+#[test]
+fn nothing_shows_through_the_box_of_a_camera_without_a_picture_on_cpu() {
+    let (snapshot, below) = round_box_without_a_picture();
+    let main = SourceKey::camera("camera-1");
+    let mut bytes = vec![0; raw_yuv420p_len(WIDTH, HEIGHT)];
+    render_compositor_yuv420p_frame(
+        render_with_main_camera_alone(&snapshot, &below, &main),
+        &mut bytes,
+    );
+    assert_round_black_box(&bytes);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn nothing_shows_through_the_box_of_a_camera_without_a_picture_on_metal() {
+    let Some(mut gpu) = new_gpu_compositor(false) else {
+        eprintln!("SKIP: no Metal device; the black box is not checked");
+        return;
+    };
+    let (snapshot, below) = round_box_without_a_picture();
+    let main = SourceKey::camera("camera-1");
+    let inputs = render_with_main_camera_alone(&snapshot, &below, &main);
+    let frame = try_gpu_compose(Some(&mut gpu), &inputs, true).unwrap();
+    assert_round_black_box(&frame.yuv);
 }
 
 #[test]

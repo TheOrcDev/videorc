@@ -1213,6 +1213,8 @@ mod runtime {
 
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
     pub(super) const CAPTURE_SOURCE_ID: u64 = 1;
+    /// A colour, not an upload: every black box of a tick has it.
+    const BLACK_CAMERA_BOX_SOURCE_ID: u64 = 3;
     const CAPTION_PRIMARY_SOURCE_ID: u64 = 10;
     const CAPTION_AUXILIARY_SOURCE_ID: u64 = 11;
     const HIGHLIGHT_PRIMARY_SOURCE_ID: u64 = 12;
@@ -4321,10 +4323,30 @@ mod runtime {
                     .enumerate()
                     .filter(|(_, source)| source.visible && source.device_id.is_some())
                 {
+                    let transform = crate::scene_geometry::scene_source_render_transform(
+                        &source.transform,
+                        &source.kind,
+                        // One rule for every path (plan 235 D9 a): the camera
+                        // of an unkeyed camera-only scene sits on the stage.
+                        crate::scene_geometry::BackgroundStage::for_scene(
+                            scene,
+                            layout,
+                            stage_margin,
+                        ),
+                    );
                     let (id, kind, size) = match source.kind {
                         SceneSourceKind::Camera => {
-                            // One that is not running leaves its box out.
                             let Some(camera) = picture_for(cameras, source) else {
+                                let mask = camera_mask(&crate::scene_geometry::camera_box_layout(
+                                    layout, source,
+                                ));
+                                layers.push(black_camera_box(
+                                    &transform,
+                                    mask,
+                                    dimensions,
+                                    order as i32,
+                                    targets,
+                                ));
                                 continue;
                             };
                             (
@@ -4343,17 +4365,6 @@ mod runtime {
                     let Some((width, height)) = size else {
                         continue;
                     };
-                    let transform = crate::scene_geometry::scene_source_render_transform(
-                        &source.transform,
-                        &source.kind,
-                        // One rule for every path (plan 235 D9 a): the camera
-                        // of an unkeyed camera-only scene sits on the stage.
-                        crate::scene_geometry::BackgroundStage::for_scene(
-                            scene,
-                            layout,
-                            stage_margin,
-                        ),
-                    );
                     // Plan 279 M11: here, because the close-up needs the canvas
                     // the planner fits every layer to.
                     let transform = crate::compositor::main_camera_close_up(
@@ -4534,6 +4545,36 @@ mod runtime {
     fn windows_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> [f32; 2] {
         let (x, y) = crate::compositor::source_cover_pan(kind, layout);
         [x as f32, y as f32]
+    }
+
+    /// The box of a camera without a picture (unplugged, or opening): black in
+    /// its own shape, as on every other path, so nothing under it shows.
+    fn black_camera_box(
+        transform: &crate::protocol::SceneTransform,
+        mask: SceneMask,
+        canvas: WindowsD3d11OutputDimensions,
+        z_index: i32,
+        output_targets: WindowsD3d11SceneOutputTargets,
+    ) -> WindowsD3d11SceneLayerInput {
+        WindowsD3d11SceneLayerInput {
+            source_id: BLACK_CAMERA_BOX_SOURCE_ID,
+            source_kind: WindowsD3d11SceneSourceKind::SolidColor([0, 0, 0, 255]),
+            source_dimensions: canvas,
+            transform: WindowsD3d11NormalizedTransform {
+                x: transform.x as f32,
+                y: transform.y as f32,
+                width: transform.width as f32,
+                height: transform.height as f32,
+            },
+            crop: WindowsD3d11Crop::none(),
+            fit: WindowsD3d11SceneFit::Cover,
+            pan: [0.0; 2],
+            mirror_x: false,
+            mask: windows_scene_mask(mask),
+            effects: WindowsD3d11LayerEffects::default(),
+            z_index,
+            output_targets,
+        }
     }
 
     const fn windows_scene_mask(mask: SceneMask) -> WindowsD3d11SceneMask {
@@ -6066,6 +6107,17 @@ mod runtime {
         let pixels = draw(&cut, &layout, &cut_sources, &uploads(&[4, 1]));
         assert_colour(&pixels, (0.1, 0.5), COLOURS[4], "main after the cut");
         assert_colour(&pixels, (0.9, 0.5), COLOURS[1], "second after the cut");
+
+        // Over another picture too: Picture in picture's box lies on the main
+        // camera, which must not show through it.
+        let mut pip_layout = layout.clone();
+        pip_layout.layout_preset = LayoutPreset::CameraPip;
+        let pip = scene_of(&pip_layout, &two);
+        let inset = &pip.sources[1].transform;
+        let middle = (inset.x + inset.width / 2.0, inset.y + inset.height / 2.0);
+        let pixels = draw(&pip, &pip_layout, &two, &uploads(&[0]));
+        assert_colour(&pixels, middle, BLACK, "a stopped camera's inset");
+        assert_colour(&pixels, (0.1, 0.1), COLOURS[0], "the main camera around it");
 
         // The second camera stopped: its box is black, never the main camera.
         let pixels = draw(&split, &layout, &two, &uploads(&[0]));
