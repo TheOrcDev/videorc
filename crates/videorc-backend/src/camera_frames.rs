@@ -551,7 +551,7 @@ pub(crate) async fn probe(
     let stats = published.stats();
     answer.elapsed_ms = elapsed.as_millis() as u64;
     answer.frames = stats.frames;
-    answer.fps = stats.frames as f64 / elapsed.as_secs_f64();
+    answer.fps = stats.frames as f64 / elapsed.as_secs_f64().max(f64::EPSILON);
     answer.skipped = stats.skipped;
     answer.raw = stats.raw;
     answer.processed = stats.processed;
