@@ -5826,6 +5826,20 @@ pub struct SessionListItem {
     /// still; the Library shows it with a waveform, not a poster.
     #[serde(default, skip_serializing_if = "is_false")]
     pub voice_only: bool,
+    /// W135: a take's Screen or Camera file that ended before Stop because
+    /// the computer couldn't keep up. `duration_ms` is where it ended. Absent
+    /// on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_early: Option<SeparateFileEndedEarly>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SeparateFileEndedEarly {
+    /// The take's Combined recording ran to its Stop and is saved. False
+    /// while it still records or saves, when it was interrupted or failed,
+    /// and when it is no longer in the Library.
+    pub main_recording_complete: bool,
 }
 
 /// Progress of a background recording finalization job.

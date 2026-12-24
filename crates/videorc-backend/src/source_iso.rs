@@ -53,7 +53,45 @@ pub const HEALTH_ROLE_FAILED: &str = "separate-source-recordings-role-failed";
 /// Plan 200 D1: the separate files stopped so Combined keeps up. One event
 /// per take (the Studio's one toast); each file keeps what it recorded.
 pub const HEALTH_SHED: &str = "separate-source-recordings-shed";
-const HEALTH_SHED_MESSAGE: &str = "Separate files stopped so the main recording keeps up. The separate files keep what they recorded.";
+
+/// The notice's words, shown as they are by both apps (owner-approved, W135):
+/// each file named with its own real end, and the main recording mentioned
+/// only while it is still running.
+fn shed_message(
+    kept: crate::encoder_bridge::SourceIsoShedFrames,
+    fps: u32,
+    main_is_recording: bool,
+) -> String {
+    let end = |frames: u64| timecode(frames * 1_000 / u64::from(fps.max(1)));
+    let files = match (kept.screen.map(end), kept.camera.map(end)) {
+        (Some(screen), Some(camera)) if screen == camera => {
+            format!(" The separate files end at {screen}.")
+        }
+        (Some(screen), Some(camera)) => {
+            format!(" The Screen file ends at {screen} and the Camera file at {camera}.")
+        }
+        (Some(screen), None) => format!(" The Screen file ends at {screen}."),
+        (None, Some(camera)) => format!(" The Camera file ends at {camera}."),
+        (None, None) => String::new(),
+    };
+    let main = if main_is_recording {
+        " Your main recording keeps going."
+    } else {
+        ""
+    };
+    format!("Your computer couldn't keep up.{files}{main}")
+}
+
+/// "0:04", "1:02:05": the apps' `formatTimecode`.
+fn timecode(ms: u64) -> String {
+    let total = ms / 1_000;
+    let (hours, minutes, seconds) = (total / 3_600, total % 3_600 / 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
 
 /// Why a role ended before Stop without failing: its file closes cleanly at
 /// the boundary, publishes and exports like a full take.
@@ -1434,17 +1472,17 @@ async fn supervise_role(
             })
             .filter(|boundary| stop_at.get().is_none_or(|stop_at| boundary <= stop_at))
         {
-            if writer
+            if let Some(kept) = writer
                 .bridge
                 .as_ref()
-                .is_some_and(EncoderBridgeRecordingSession::claim_source_iso_shed_report)
+                .and_then(EncoderBridgeRecordingSession::claim_source_iso_shed_report)
             {
                 let _ = crate::recording::emit_health_event(
                     state,
                     Some(session_id),
                     crate::protocol::HealthLevel::Warn,
                     HEALTH_SHED,
-                    HEALTH_SHED_MESSAGE,
+                    &shed_message(kept, fps, !stop.load(std::sync::atomic::Ordering::Acquire)),
                 );
             }
             ended_at = Some(boundary);
@@ -2134,6 +2172,37 @@ mod tests {
             events,
             crate::storage::Database::open_in_memory_for_tests(),
         )
+    }
+
+    #[test]
+    fn the_shed_notice_names_each_file_with_its_real_end() {
+        let say = |screen, camera, recording| {
+            shed_message(
+                crate::encoder_bridge::SourceIsoShedFrames { screen, camera },
+                30,
+                recording,
+            )
+        };
+        assert_eq!(
+            say(Some(120), Some(149), true),
+            "Your computer couldn't keep up. The separate files end at 0:04. Your main recording keeps going."
+        );
+        assert_eq!(
+            say(Some(119), Some(120), true),
+            "Your computer couldn't keep up. The Screen file ends at 0:03 and the Camera file at 0:04. Your main recording keeps going."
+        );
+        assert_eq!(
+            say(Some(120), None, true),
+            "Your computer couldn't keep up. The Screen file ends at 0:04. Your main recording keeps going."
+        );
+        assert_eq!(
+            say(None, Some(111_750), false),
+            "Your computer couldn't keep up. The Camera file ends at 1:02:05."
+        );
+        assert_eq!(
+            say(None, None, true),
+            "Your computer couldn't keep up. Your main recording keeps going."
+        );
     }
 
     #[cfg(unix)]

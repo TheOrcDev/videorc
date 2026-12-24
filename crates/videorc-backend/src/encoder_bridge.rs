@@ -2468,6 +2468,14 @@ impl IsoVideoStopBoundary {
     }
 }
 
+/// Frames each separate file keeps after a shed, `None` for one that did not
+/// end with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SourceIsoShedFrames {
+    pub screen: Option<u64>,
+    pub camera: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 struct IsoBatchMember {
     store: Arc<SourceIsoBatchStore>,
@@ -2488,7 +2496,7 @@ impl IsoBatchMember {
 }
 
 /// W135: a separate file still catching up when Stop arrives may owe more than
-/// `ISO_TERMINAL_VIDEO_DRAIN` can encode. It ends at its own last tick, before
+/// `ISO_TERMINAL_VIDEO_DRAIN` can encode. Such a file ends at its own last tick, before
 /// anyone reads the Stop boundary, instead of failing the drain.
 fn shed_late_iso_member_at_stop(
     member: Option<&IsoBatchMember>,
@@ -2497,7 +2505,7 @@ fn shed_late_iso_member_at_stop(
     if let (Some(member), Some(stop_at)) = (member, stop_at)
         && stop_at.global.get().is_some()
     {
-        member.store.shed_if_late_at_stop(member.role);
+        member.store.shed_late_files_at_stop();
     }
 }
 
@@ -3112,11 +3120,14 @@ impl EncoderBridgeRecordingSession {
         shed_late_iso_member_at_stop(self.iso_member.as_ref(), self.graceful_stop_at.as_deref());
     }
 
-    /// Plan 200 D1: true for exactly one caller per take after a shed.
-    pub(crate) fn claim_source_iso_shed_report(&self) -> bool {
-        self.iso_member
-            .as_ref()
-            .is_some_and(|member| member.store.claim_shed_report())
+    /// Plan 200 D1: `Some` for exactly one caller per take after a shed, with
+    /// the frames the Screen and the Camera file keep.
+    pub(crate) fn claim_source_iso_shed_report(&self) -> Option<SourceIsoShedFrames> {
+        let kept = self.iso_member.as_ref()?.store.claim_shed_report()?;
+        Some(SourceIsoShedFrames {
+            screen: kept[source_iso_batch::SCREEN],
+            camera: kept[source_iso_batch::CAMERA],
+        })
     }
 
     /// ISO local output closes on the shared content-clock boundary. Abort and
