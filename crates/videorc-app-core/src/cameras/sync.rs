@@ -180,6 +180,27 @@ pub fn put_on_ready(params: &mut Value, studio: &StudioSettings, devices: &[Devi
     }
 }
 
+/// What `params` of `cameras.ready.set` make the backend do to the microphone;
+/// `None` while Microphone sync is the streamer's own.
+pub fn microphone_sent(params: &Value) -> Option<i32> {
+    let ms = |camera: &Value, key: &str| camera[key].as_i64().map(|ms| ms as i32);
+    let timings: Vec<_> = params["cameras"]
+        .as_array()?
+        .iter()
+        .map(|camera| CameraTiming {
+            measured_ms: ms(camera, "delayMs"),
+            trim_ms: ms(camera, "trimMs").unwrap_or(0),
+        })
+        .collect();
+    set_microphone_ms(&timings)
+}
+
+fn set_microphone_ms(timings: &[CameraTiming]) -> Option<i32> {
+    CommonClock::of(timings)
+        .filter(|clock| clock.sets_microphone())
+        .map(|clock| clock.microphone_ms(0))
+}
+
 /// What the check sets the microphone to while the `ready` cameras are lined
 /// up; `None` while Microphone sync is the streamer's own.
 pub fn microphone_ms(ready: &[String], syncs: &CameraSyncs, devices: &[Device]) -> Option<i32> {
@@ -187,9 +208,7 @@ pub fn microphone_ms(ready: &[String], syncs: &CameraSyncs, devices: &[Device]) 
         .iter()
         .map(|id| syncs.get(devices, id).timing())
         .collect();
-    CommonClock::of(&timings)
-        .filter(|clock| clock.sets_microphone())
-        .map(|clock| clock.microphone_ms(0))
+    set_microphone_ms(&timings)
 }
 
 /// One ready camera in Camera sync.

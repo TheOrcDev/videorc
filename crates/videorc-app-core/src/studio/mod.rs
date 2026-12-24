@@ -2124,6 +2124,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.sources.forget_devices();
                     inner.srt_input.forget();
                     inner.models.forget();
+                    inner.clips.forget_backend();
                 }
                 self.forget_remote_connection();
                 self.agent_lock().forget_connection();
@@ -2191,6 +2192,12 @@ impl<B: StudioBackend> Studio<B> {
             // Plan 268: the countdown ended on a scene; it goes on stream.
             BackendEvent::Untyped { event, payload } if event == countdown::FINISHED_EVENT => {
                 self.countdown_finished(&payload);
+            }
+            // Plan 279 M8: Clips stay off while a Sync check runs.
+            BackendEvent::Untyped { event, payload }
+                if event == crate::cameras::sync::CHECK_CHANGED_EVENT =>
+            {
+                self.sync_check_changed(&payload);
             }
             // A takeover went on air or ended: its microphone mute follows.
             BackendEvent::Untyped { event, payload }

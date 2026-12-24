@@ -76,8 +76,8 @@ pub struct StudioFacts {
     pub stop_pending: bool,
     /// A layout transaction awaits its proof (#1640).
     pub layout_awaiting_proof: bool,
-    /// A performance check needs an idle studio.
-    pub performance_check_hold: bool,
+    /// A performance check or a Sync check needs an idle studio.
+    pub check_hold: bool,
     /// A talk show's room holds the camera (plan 224 D6).
     pub room_holds_camera: bool,
     /// `recordBlockedReason` is set: a start would be refused.
@@ -166,6 +166,9 @@ pub struct ClipsRing {
     sources_key: Option<String>,
     visual_key: Option<String>,
     shape_key: Option<String>,
+    /// What Camera sync does to the microphone in the backend, last sent
+    /// ([`Self::note_camera_clock`]).
+    camera_clock_ms: Option<i32>,
     /// What the layout draws, last seen ([`Self::note_fixed_picture`]).
     picture_key: Option<String>,
     gate_key: Option<(bool, Option<ClipsWait>)>,
@@ -200,6 +203,7 @@ impl ClipsRing {
             sources_key: None,
             visual_key: None,
             shape_key: None,
+            camera_clock_ms: None,
             picture_key: None,
             gate_key: None,
             portal_share: None,
@@ -455,6 +459,32 @@ impl ClipsRing {
         Vec::new()
     }
 
+    /// Plan 279 M8: the backend has a ready list that moves the microphone to
+    /// `microphone_ms` (`None`: not at all). The ring's sound stays where its
+    /// start put it while the pictures move, so a ring that runs comes back
+    /// with the new one.
+    pub fn note_camera_clock(
+        &mut self,
+        microphone_ms: Option<i32>,
+        facts: &StudioFacts,
+    ) -> Vec<ClipsCommand> {
+        if std::mem::replace(&mut self.camera_clock_ms, microphone_ms) == microphone_ms {
+            return Vec::new();
+        }
+        if clips::should_restart_for_sources(facts.recording_replay_only, &facts.recording_state) {
+            return vec![self.restart_for_sources(false, true)];
+        }
+        if self.starting && self.sources_moved.is_none() {
+            self.sources_moved = Some(SourcesMoved::Audio);
+        }
+        Vec::new()
+    }
+
+    /// The backend went away; the next one starts with no ready list.
+    pub fn forget_camera_clock(&mut self) {
+        self.camera_clock_ms = None;
+    }
+
     /// The session's shape changed: the Output quality, the orientation, a
     /// smoke's ring. A buffer-only ring stops and comes back with it; a
     /// recording keeps its shape. The first call only remembers it.
@@ -499,11 +529,11 @@ impl ClipsRing {
         self.stop(facts).into_iter().collect()
     }
 
-    /// Open the room while only the ring runs (`talkShowClipsStepAside`):
-    /// the ring stops first, since the backend refuses a room beside any
-    /// capture. The room-opening hold keeps it off ([`StudioFacts`]'s
-    /// `room_holds_camera`).
-    pub fn step_aside_for_room(&mut self, facts: &StudioFacts) -> Vec<ClipsCommand> {
+    /// Open the room while only the ring runs (`talkShowClipsStepAside`), or a
+    /// Sync check: the ring stops first, since the backend refuses either
+    /// beside any capture. A hold keeps it off ([`StudioFacts`]'s
+    /// `room_holds_camera` and `check_hold`).
+    pub fn step_aside(&mut self, facts: &StudioFacts) -> Vec<ClipsCommand> {
         self.stop(facts).into_iter().collect()
     }
 
@@ -544,7 +574,7 @@ impl ClipsRing {
                 || facts.layout_awaiting_proof
                 || self.hold
                 || self.scene_reloads > 0
-                || facts.performance_check_hold,
+                || facts.check_hold,
             failed_starts: self.failed_starts,
             waiting_for_camera: self.waiting_for_camera,
             room_holds_camera: facts.room_holds_camera,

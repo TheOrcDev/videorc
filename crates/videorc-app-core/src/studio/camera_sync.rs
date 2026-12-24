@@ -1,6 +1,7 @@
 //! Camera sync in the Studio (plan 279 M8): the check's requests and what is
 //! saved of it. The rules and the words are [`crate::cameras::sync`]'s.
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 use videorc_protocol::cameras::CameraSyncCheckParams;
 use videorc_protocol::{Device, DeviceKind, DeviceStatus};
@@ -57,12 +58,60 @@ pub fn check_needs(snapshot: &StudioSnapshot, room_open: bool) -> CheckNeeds {
     }
 }
 
+/// Keeps Clips off while a check is asked for or runs. The answer and the
+/// events come different ways, so an end can be heard before its start.
+#[derive(Debug, Default)]
+pub(super) struct SyncCheckHold {
+    asked: u32,
+    running: Option<u64>,
+    /// The newest check that is over.
+    ended: u64,
+}
+
+impl SyncCheckHold {
+    pub(super) fn held(&self) -> bool {
+        self.asked > 0 || self.running.is_some()
+    }
+
+    fn heard(&mut self, status: &CameraSyncCheckStatus) {
+        if !status.phase.is_running() {
+            self.ended = self.ended.max(status.check);
+        } else if status.check > self.ended {
+            self.running = self.running.max(Some(status.check));
+        }
+        self.running = self.running.filter(|check| *check > self.ended);
+    }
+
+    /// The backend went away; the next one counts its checks from the start.
+    pub(super) fn forget_backend(&mut self) {
+        self.running = None;
+        self.ended = 0;
+    }
+}
+
+/// A request for a check, until it is answered or dropped.
+struct AskedForCheck<'a, B: StudioBackend>(&'a Studio<B>);
+
+impl<'a, B: StudioBackend> AskedForCheck<'a, B> {
+    fn new(studio: &'a Studio<B>) -> Self {
+        studio.change_sync_check_hold(|hold| hold.asked += 1);
+        Self(studio)
+    }
+}
+
+impl<B: StudioBackend> Drop for AskedForCheck<'_, B> {
+    fn drop(&mut self) {
+        self.0.change_sync_check_hold(|hold| hold.asked -= 1);
+    }
+}
+
 impl<B: StudioBackend> Studio<B> {
     /// [`check_needs`] now.
     pub fn sync_check_needs(&self) -> CheckNeeds {
         check_needs(&self.snapshot(), self.talk_show_room_open())
     }
 
+    /// Clips step aside until the check is over: they have the microphone.
     pub async fn start_sync_check(
         &self,
         microphone_id: &str,
@@ -70,6 +119,8 @@ impl<B: StudioBackend> Studio<B> {
         let params = CameraSyncCheckParams {
             microphone_id: microphone_id.to_string(),
         };
+        let _asked = AskedForCheck::new(self);
+        self.clips_step_aside_for_sync_check().await;
         self.sync_check_request(CHECK_START_METHOD, json!(params))
             .await
     }
@@ -85,9 +136,17 @@ impl<B: StudioBackend> Studio<B> {
         params: Value,
     ) -> Result<CameraSyncCheckStatus, RpcError> {
         let answer = self.backend().scene_request(method, params).await?;
-        serde_json::from_value(answer)
-            .map(|status| self.check_with_own_ids(status))
-            .map_err(|error| RpcError::new(method, "invalid-response", error.to_string()))
+        let status = serde_json::from_value(answer)
+            .map_err(|error| RpcError::new(method, "invalid-response", error.to_string()))?;
+        self.change_sync_check_hold(|hold| hold.heard(&status));
+        Ok(self.check_with_own_ids(status))
+    }
+
+    /// [`sync::CHECK_CHANGED_EVENT`], for the hold on Clips.
+    pub(super) fn sync_check_changed(&self, payload: &Value) {
+        if let Ok(status) = CameraSyncCheckStatus::deserialize(payload) {
+            self.change_sync_check_hold(|hold| hold.heard(&status));
+        }
     }
 
     /// A check as the backend tells it, in the app's own ids
