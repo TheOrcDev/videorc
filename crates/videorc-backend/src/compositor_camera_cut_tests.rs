@@ -261,6 +261,7 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
 async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
     use crate::preview_camera as camera;
     let (state, first, _) = two_cameras_on_air().await;
+    state.cameras.test_run_effects_here();
     let outputs = outputs(&state).await;
     let leg = SourceIsoCameraLeg {
         camera_id: first.clone(),

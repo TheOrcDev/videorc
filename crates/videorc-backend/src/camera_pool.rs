@@ -242,6 +242,12 @@ impl PoolState {
             .filter(|background| background.mode != CameraBackgroundMode::Off)
     }
 
+    /// Where no effect runs the last guard has nothing to check: a saved one,
+    /// from a Mac's settings file, is the stage's to answer, as ever.
+    fn effects_run_here(&self) -> bool {
+        self.max_effects != usize::MAX
+    }
+
     fn note_look(&mut self, camera_id: &str, asked: Option<&CameraBackground>, mirror: bool) {
         let look_id = self.look_id(camera_id);
         let background = self.background(camera_id, asked);
@@ -253,7 +259,7 @@ impl PoolState {
         };
         // The sessions of this camera watch this very flag.
         let plain = known.map(|look| look.plain.clone()).unwrap_or_default();
-        plain.set_hidden(is_effect(background.as_ref()));
+        plain.set_hidden(self.effects_run_here() && is_effect(background.as_ref()));
         self.looks.insert(
             look_id,
             CameraLook {
@@ -592,8 +598,9 @@ impl CameraPool {
     }
 
     /// A camera picked in Sources during a session, and what the app says it
-    /// has. When it says nothing about a camera nobody knows, that is not Off:
-    /// the camera's plain picture stays hidden until the app has spoken.
+    /// has. Both apps always say it, also that nothing is saved. Without a word
+    /// the camera keeps what is known of it, and one nobody has spoken of comes
+    /// up plain, as most people's cameras are: only an effect hides a camera.
     pub(crate) fn note_picked(&self, camera_id: &str, picked: Option<&PickedCamera>) {
         let mut pool = self.lock();
         // One switch mirrors every camera.
@@ -602,8 +609,10 @@ impl CameraPool {
         if let Some(picked) = picked {
             pool.note_look(camera_id, picked.background.as_ref(), mirror);
         } else if !pool.looks.contains_key(&pool.look_id(camera_id)) {
+            tracing::warn!(
+                "Camera {camera_id} was picked and nobody has said its background setting: it is shown without one."
+            );
             pool.note_look(camera_id, None, mirror);
-            pool.looks[camera_id].plain.set_hidden(true);
         }
         drop(pool);
         self.wake();
@@ -762,6 +771,18 @@ impl CameraPool {
         waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(self.installs.gate.lock().await);
         waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_known(&self, camera_id: &str) -> bool {
+        let pool = self.lock();
+        pool.looks.contains_key(&pool.look_id(camera_id))
+    }
+
+    /// As on a Mac, whatever system the test runs on.
+    #[cfg(test)]
+    pub(crate) fn test_run_effects_here(&self) {
+        self.lock().max_effects = 2;
     }
 
     #[cfg(test)]
@@ -2799,6 +2820,93 @@ mod tests {
             assert_eq!(shows_its_room(&state, 2).await, room, "after a reconnect");
             assert!(shows_its_room(&state, 1).await, "the other never had one");
         }
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// Which of a layout's, a first start's, a pick's and an unspoken pick's
+    /// camera the last guard hides with this background.
+    fn hidden_with(pool: &CameraPool, background: Option<CameraBackground>) -> [bool; 4] {
+        let plain = default_layout_settings();
+        let mut layout = plain.clone();
+        layout.camera_background = background.clone();
+        pool.note_background("said", &layout);
+        pool.look_or("new", &layout);
+        pool.note_picked("picked", Some(&PickedCamera { background }));
+        pool.note_picked("no word", None);
+        ["said", "new", "picked", "no word"].map(|id| pool.look_or(id, &plain).plain.is_hidden())
+    }
+
+    #[test]
+    fn only_a_named_effect_hides_a_camera() {
+        use CameraBackgroundMode::{Blue, Blur, Cutout, Green, Image, Off, Video};
+        let hidden = |mode: Option<CameraBackgroundMode>| {
+            let pool = CameraPool::default();
+            pool.test_run_effects_here();
+            hidden_with(&pool, mode.map(|mode| CameraBackground { mode, ..blur() }))
+        };
+        for mode in [None, Some(Off), Some(Green), Some(Blue)] {
+            assert_eq!(hidden(mode), [false; 4], "{mode:?}");
+        }
+        for mode in [Blur, Image, Video, Cutout] {
+            assert_eq!(hidden(Some(mode)), [true, true, true, false], "{mode:?}");
+        }
+    }
+
+    /// Windows and Linux run no effect: the last guard hides nothing there,
+    /// also with a blur in a settings file that came from a Mac.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn where_no_effect_runs_the_last_guard_hides_nothing() {
+        for background in [None, Some(blur())] {
+            assert_eq!(hidden_with(&CameraPool::default(), background), [false; 4]);
+        }
+    }
+
+    /// A fresh install, settings of 0.39 and an engine that starts again after
+    /// a crash all come without a word about a background.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_without_a_setting_appears_at_once_however_it_starts() {
+        let appears = async |state: &AppState, number: usize, how: &str| {
+            assert!(shows_its_room(state, number).await, "{how}");
+            let id = numbered_fixture_device_id(number);
+            let look = state.cameras.look_or(&id, &default_layout_settings());
+            assert!(!look.plain.is_hidden(), "{how}");
+        };
+        // The app's start, as 0.39 wrote it: the layout has no such fields.
+        let state = test_state();
+        state.cameras.test_run_effects_here();
+        let mut old = serde_json::to_value(show(1)).unwrap();
+        let layout = old["layout"].as_object_mut().unwrap();
+        layout.remove("cameraBackground");
+        layout.remove("cameraChromaKeyEdges");
+        let old: PreviewCameraStartParams = serde_json::from_value(old).unwrap();
+        start_preview_camera(state.clone(), old.clone()).await;
+        appears(&state, 1, "the app's start").await;
+        // Another one is plugged in, and the list names only its id.
+        let list = serde_json::json!({
+            "cameras": [{ "cameraId": key(1).id }, { "cameraId": key(2).id }],
+            "video": video(),
+            "ffmpegPath": "ffmpeg",
+        });
+        set_ready_cameras(&state, serde_json::from_value(list).unwrap())
+            .await
+            .unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        appears(&state, 2, "plugged in").await;
+        reconnect(&state, 2).await;
+        appears(&state, 2, "plugged in again").await;
+        recover(&state).await;
+        appears(&state, 1, "a recovery").await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+
+        // A new engine that knows nothing opens it for a session, before the
+        // app has sent anything else.
+        let state = test_state();
+        state.cameras.test_run_effects_here();
+        crate::preview_camera::reopen_preview_camera_and_wait(state.clone(), old).await;
+        appears(&state, 1, "Record right after launch").await;
+        recover(&state).await;
+        appears(&state, 1, "and a recovery then").await;
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 

@@ -14,7 +14,10 @@
 //! A plain frame whose camera must not show one is replaced by the neutral
 //! ground. The answer is always a frame: a separate file without one holds up
 //! the whole recording.
-use std::time::Duration;
+//!
+//! Only an effect the app has named hides a camera, and only where effects run.
+//! One without a setting, or with Off, green or blue screen, always passes.
+use std::time::{Duration, Instant};
 
 use super::PreviewCameraPixelFormat;
 use super::effect_stage::NEUTRAL_GROUND_BGRA;
@@ -25,6 +28,9 @@ type CameraFrame = FrameHandle<PreviewCameraPixelFormat>;
 /// A ground this much older than the picture it stands in for is drawn anew:
 /// an output takes a camera frame of a second ago for a stalled camera's.
 const GROUND_RENEWED_AFTER: Duration = Duration::from_millis(500);
+/// The effect takes a camera over within a frame or two. One the guard still
+/// covers after this long is a fault, and the log says so.
+const FAULT_AFTER: Duration = Duration::from_secs(2);
 
 fn must_hide(frame: &CameraFrame) -> bool {
     matches!(frame.camera_picture(), Some(CameraPicture::Plain(plain)) if plain.is_hidden())
@@ -58,11 +64,21 @@ pub(crate) fn hide_if_plain(held: &mut CameraFrame) {
 pub(super) struct LastGuard {
     /// `None` only without a pool (tests): every frame passes.
     plain: Option<PlainPicture>,
+    camera_id: String,
     ground: Option<CameraFrame>,
+    covering: Option<Covering>,
+}
+
+/// Plain frames replaced without a break.
+#[derive(Debug)]
+struct Covering {
+    since: Instant,
+    told: bool,
 }
 
 impl LastGuard {
-    pub(super) fn watch(&mut self, plain: PlainPicture) {
+    pub(super) fn watch(&mut self, camera_id: &str, plain: PlainPicture) {
+        self.camera_id = camera_id.to_string();
         self.plain = Some(plain);
     }
 
@@ -74,7 +90,22 @@ impl LastGuard {
         frame.mark_camera_picture(CameraPicture::Plain(plain.clone()));
         if !must_hide(&frame) {
             self.ground = None;
+            self.covering = None;
             return frame;
+        }
+        let at = frame.captured_at;
+        let covering = self.covering.get_or_insert(Covering {
+            since: at,
+            told: false,
+        });
+        let covered_for = at.saturating_duration_since(covering.since);
+        if !covering.told && covered_for >= FAULT_AFTER {
+            covering.told = true;
+            tracing::warn!(
+                "Camera {} has been covered for {} ms: the app named a background effect for it, and its frames come without one.",
+                self.camera_id,
+                covered_for.as_millis()
+            );
         }
         let current = self.ground.take().filter(|ground| {
             (ground.width, ground.height) == (frame.width, frame.height)
@@ -89,8 +120,6 @@ impl LastGuard {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
 
     fn publish(store: &mut FrameStore<PreviewCameraPixelFormat>, sequence: u64) -> CameraFrame {
@@ -111,7 +140,7 @@ mod tests {
         let plain = PlainPicture::default();
         let mut store = FrameStore::new(1);
         let mut guard = LastGuard::default();
-        guard.watch(plain.clone());
+        guard.watch("camera", plain.clone());
 
         let first = publish(&mut store, 1);
         let mut held = guard.pass(first.clone());
@@ -145,15 +174,18 @@ mod tests {
         plain.set_hidden(true);
         let mut store: FrameStore<PreviewCameraPixelFormat> = FrameStore::new(1);
         let mut guard = LastGuard::default();
-        guard.watch(plain);
+        guard.watch("camera", plain);
         let start = Instant::now();
-        for step in 0..60_u64 {
+        for step in 0..90_u64 {
             let at = start + Duration::from_millis(step * 33);
             let format = PreviewCameraPixelFormat::Bgra8;
             let frame = store.publish(step, 8, 4, format, at, vec![200; 8 * 4 * 4]);
             let shown = guard.pass(frame);
             assert!(is_ground(&shown));
             assert!(at - shown.captured_at < GROUND_RENEWED_AFTER, "step {step}");
+            // The log names it once, after two seconds.
+            let told = guard.covering.as_ref().unwrap().told;
+            assert_eq!(told, at - start >= FAULT_AFTER, "step {step}");
         }
     }
 
@@ -166,7 +198,7 @@ mod tests {
         let mut store = FrameStore::new(1);
         let frame = publish(&mut store, 1);
         let mut guard = LastGuard::default();
-        guard.watch(PlainPicture::default());
+        guard.watch("camera", PlainPicture::default());
         let began = Instant::now();
         for _ in 0..ROUNDS {
             std::hint::black_box(guard.pass(std::hint::black_box(frame.clone())));

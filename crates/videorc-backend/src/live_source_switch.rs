@@ -39,7 +39,7 @@ pub struct SourceSwitchParams {
 }
 
 /// The picked camera as the ready list names one: `background` absent is no
-/// saved choice, which counts as Off for an id the camera already had.
+/// saved choice, and no effect unless this very camera has one under another id.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PickedCamera {

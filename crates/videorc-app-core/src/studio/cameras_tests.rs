@@ -562,10 +562,27 @@ async fn a_saved_camera_nobody_answers_to_is_not_guessed() {
     assert_eq!(cameras[1]["background"]["mode"], "blur");
 }
 
-/// A pick during a session says what the camera has, or that nothing is saved.
+/// A pick during a session always says what the camera has, also when nothing
+/// is saved: on a fresh install, and with settings of 0.39. The picker, an
+/// agent's tool and "use the camera that came back" all send it from here.
 #[tokio::test]
 async fn a_picked_camera_brings_its_own_background() {
     let (_backend, studio) = studio();
+    let sent = |kind: SourceKind, device: Option<&str>| {
+        studio.lock().source_switch_params(&SwitchRequest {
+            session_id: "s1".into(),
+            request_id: "r1".into(),
+            expected_source_revision: 1,
+            kind: kind.as_str().into(),
+            device_id: device.map(str::to_string),
+            protected_overlay_window_ids: Vec::new(),
+        })
+    };
+    studio.lock().sources.devices.devices = vec![listed(NEW, Some(OLD)), listed(TWIN, None)];
+    for camera in [NEW, TWIN, "not listed"] {
+        let params = sent(SourceKind::Camera, Some(camera));
+        assert_eq!(params["camera"], json!({}), "{camera}");
+    }
     studio
         .update_studio_settings(|settings| {
             settings.set(
@@ -575,31 +592,15 @@ async fn a_picked_camera_brings_its_own_background() {
         })
         .await
         .ok();
-    let mut inner = studio.lock();
-    inner.sources.devices.devices = vec![listed(NEW, Some(OLD)), listed(TWIN, None)];
-    let sent = |kind: SourceKind, device: Option<&str>| {
-        inner.source_switch_params(&SwitchRequest {
-            session_id: "s1".into(),
-            request_id: "r1".into(),
-            expected_source_revision: 1,
-            kind: kind.as_str().into(),
-            device_id: device.map(str::to_string),
-            protected_overlay_window_ids: Vec::new(),
-        })
-    };
     // Saved under the camera's other id, and found.
     let blurred = sent(SourceKind::Camera, Some(NEW));
     assert_eq!(blurred["camera"]["background"]["mode"], "blur");
     assert_eq!(blurred["deviceId"], NEW);
-    assert_eq!(
-        sent(SourceKind::Camera, Some("another"))["camera"],
-        json!({})
-    );
-    for (kind, device) in [
-        (SourceKind::Camera, None),
-        (SourceKind::Microphone, Some("mic")),
-    ] {
-        assert!(sent(kind, device).get("camera").is_none());
+    let another = sent(SourceKind::Camera, Some("another"));
+    assert_eq!(another["camera"], json!({}));
+    let microphone = sent(SourceKind::Microphone, Some("mic"));
+    for params in [sent(SourceKind::Camera, None), microphone] {
+        assert!(params.get("camera").is_none());
     }
 }
 

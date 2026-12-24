@@ -625,7 +625,7 @@ pub(crate) mod tests {
     async fn in_a_session(state: &AppState, camera_id: &str) {
         *state.recording.lock().await =
             Some(crate::recording::test_active_recording_stub("picks"));
-        let devices = [1, 2, 3].map(|number| crate::protocol::Device {
+        let devices = [1, 2, 3, 4].map(|number| crate::protocol::Device {
             app: None,
             window_title: None,
             display_uuid: None,
@@ -704,27 +704,54 @@ pub(crate) mod tests {
         shutdown_preview_camera(&state).await;
     }
 
+    /// Most people use no background: whatever brings such a camera on air, its
+    /// own picture is there at once, on every system.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_picked_camera_nobody_has_spoken_of_stays_covered() {
-        let (state, first, _) = two_cameras_on_air().await;
-        let third = numbered_fixture_device_id(3);
+    async fn a_camera_without_an_effect_is_never_covered_on_air() {
+        let (state, first, second) = two_cameras_on_air().await;
+        state.cameras.test_run_effects_here();
+        let [third, fourth] = [3, 4].map(numbered_fixture_device_id);
         in_a_session(&state, &first).await;
-        let is_covered = async || {
-            let source = crate::preview_camera::camera_frame_source_showing(&state, Some(&third))
+        let appears = async |camera_id: &str, how: &str| {
+            assert!(shows_its_room(&state, camera_id).await, "{how}");
+            let source = crate::preview_camera::camera_frame_source_showing(&state, Some(camera_id))
                 .await
-                .expect("the picked camera runs");
-            let (frame, _) = source.latest_frame_blocking().expect("always a frame");
+                .expect("a running camera");
+            let (frame, _) = source.latest_frame_blocking().expect("a frame");
             let ground = crate::preview_camera::effect_stage::NEUTRAL_GROUND_BGRA;
-            frame.bytes.as_chunks::<4>().0.iter().all(|pixel| *pixel == ground)
+            let covered = frame.bytes.as_chunks::<4>().0.iter().all(|p| *p == ground);
+            assert!(!covered, "{how}: covered");
         };
-        pick(&state, &third, None).await;
-        assert!(is_covered().await, "an unknown setting is not Off");
+        appears(&first, "launch").await;
+        appears(&second, "a ready one, or a second box").await;
+        cut_to_camera(&state, &second).await.unwrap();
+        appears(&second, "a cut").await;
         move_a_box(&state).await;
-        assert!(is_covered().await, "and no edit makes it Off");
-        // The app says that none is saved.
-        pick(&state, &first, says(None)).await;
+        appears(&second, "an edit").await;
+        // Not open until now, and the app says that nothing is saved for it.
         pick(&state, &third, says(None)).await;
-        assert!(!is_covered().await);
+        appears(&third, "a pick").await;
+        let off = background(CameraBackgroundMode::Off);
+        pick(&state, &first, says(Some(off))).await;
+        appears(&first, "a pick with Off").await;
+        // Nobody says anything of a camera nobody knows: a fault of the app,
+        // which the log names, and still no reason to cover it.
+        assert!(!state.cameras.test_is_known(&fourth));
+        pick(&state, &fourth, None).await;
+        appears(&fourth, "a pick without a word").await;
+        // A saved scene, committed with a layout of its own.
+        let mut scene = state.scene.lock().await.clone();
+        scene.sources[0].device_id = Some(second.clone());
+        crate::live_layout::commit_idle_scene_with_layout(
+            &state,
+            &scene,
+            default_layout_settings(),
+            None,
+            &sources(&second),
+        )
+        .await
+        .unwrap();
+        appears(&second, "a saved scene").await;
         shutdown_preview_camera(&state).await;
     }
 

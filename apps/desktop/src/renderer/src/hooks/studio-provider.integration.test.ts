@@ -12190,6 +12190,23 @@ describe('real StudioProvider lifecycle', () => {
     expect(backend.confirmedSources.cameraId).toBeUndefined()
     expect(latest()?.core.captureConfig.sources.cameraId).toBeUndefined()
     expect(latest()?.core.captureConfig.sources.cameraOff).toBe(true)
+
+    // Back on: nothing is saved for this camera, and the pick says so, or the
+    // engine would have to guess its background (plan 279).
+    await act(async () => {
+      await latest()!.core.switchSourceDeviceLive('camera', {
+        ...latest()!.core.captureConfig.sources,
+        cameraId: 'camera:1',
+        cameraName: 'Camera 1',
+        cameraOff: false
+      })
+    })
+    await waitForObservation(() => backend.confirmedSources.cameraId === 'camera:1')
+    expect(
+      backend.sentCommands
+        .filter((command) => command.method === 'session.source.switch')
+        .map((command) => (command.params as SourceSwitchParams).camera)
+    ).toEqual([undefined, {}])
     expect(toastSpies.error).not.toHaveBeenCalled()
   }, 15_000)
 

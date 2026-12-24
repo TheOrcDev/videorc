@@ -199,7 +199,7 @@ pub(crate) fn apply_camera_background_to_shared(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .last_guard
-        .watch(look.plain);
+        .watch(camera_id, look.plain);
     effect_stage::arm_camera_background(
         &state.resource_authority,
         shared,
