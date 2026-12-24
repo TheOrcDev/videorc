@@ -228,17 +228,30 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
     let in_use = cameras_in_use(&state).await;
     assert_eq!(in_use.on_air, std::slice::from_ref(&second));
     assert_eq!(in_use.all.len(), 2);
-    // It goes away: its file goes dark, and Combined goes on.
+    // It goes away: its file goes dark and stays dark, and Combined goes on.
+    // Without the hold the camera is back before a slow tick has looked.
+    let gone = state.cameras.test_hold_keeper().await;
     let lost = state.cameras.entry_showing(Some(&first));
     crate::preview_camera::close_ready_camera(&state, &lost).await;
-    for _ in 0..100 {
-        if next(Some(2)) == [None, Some(2)] {
-            crate::preview_camera::shutdown_preview_camera(&state).await;
-            return;
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while next(Some(2)) != [None, Some(2)] {
+        let in_time = tokio::time::Instant::now() < deadline;
+        assert!(in_time, "the lost camera's file still shows it");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("the lost camera's file still shows it");
+    for _ in 0..10 {
+        assert_eq!(next(Some(2)), [None, Some(2)], "no old picture comes back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The camera comes back into its own file.
+    drop(gone);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while next(Some(2)) != [Some(1), Some(2)] {
+        let in_time = tokio::time::Instant::now() < deadline;
+        assert!(in_time, "the camera is back, its file is not");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
 /// A camera plugged in elsewhere during the take runs under its other id: its
