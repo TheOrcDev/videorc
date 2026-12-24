@@ -28,8 +28,11 @@ pub async fn cut_to_camera(
     state: &AppState,
     camera_id: &str,
 ) -> Result<CameraCutResult, CameraCutRefusal> {
-    // A cut that is refused changes nothing, a running recovery included.
-    state.cameras.running_entry(camera_id).await?;
+    // A cut that is refused, or that asks for the camera already there, changes
+    // nothing, a running recovery included.
+    if let Some(unchanged) = check_cut(state, camera_id).await? {
+        return Ok(unchanged);
+    }
     let mutation = begin_capture_recovery_explicit_camera_configuration_mutation(state).await;
     let result = commit_cut(state, camera_id).await;
     // The camera on air changed by the creator's hand: a recovery of the one
@@ -50,6 +53,28 @@ pub async fn cut_to_camera(
         state.cameras.wake();
     }
     Ok(result)
+}
+
+/// Whether the cut would be refused, or (`Some`) would change nothing. A look
+/// only: [`commit_cut`] asks everything again under its locks.
+async fn check_cut(
+    state: &AppState,
+    camera_id: &str,
+) -> Result<Option<CameraCutResult>, CameraCutRefusal> {
+    let (key, camera) = state.cameras.running_entry(camera_id).await?;
+    if state.cameras.lock_main().await.lent_to_talk_show {
+        return Err(CameraCutRefusal::LentToTalkShow);
+    }
+    let compositor = state.compositor.lock().await;
+    let Some(mut edit) = compositor.source_edit_snapshot() else {
+        return Err(CameraCutRefusal::SceneHasNoCamera);
+    };
+    let changed = edit.cut_main_camera(&key.id)? || !state.cameras.is_main(&camera);
+    Ok((!changed).then(|| CameraCutResult {
+        camera_id: key.id.clone(),
+        changed: false,
+        scene_revision: compositor.status.scene_revision.unwrap_or(0),
+    }))
 }
 
 struct Committed {
@@ -361,6 +386,13 @@ pub(crate) mod tests {
             Err(CameraCutRefusal::LentToTalkShow)
         );
         state.cameras.lock_main().await.lent_to_talk_show = false;
+        // The camera already on air.
+        assert!(!cut_to_camera(&state, &first).await.unwrap().changed);
+        assert_eq!(
+            state.capture_recovery_camera_mutation_epoch(),
+            recovery,
+            "none of them calls off a recovery"
+        );
         shutdown_preview_camera(&state).await;
     }
 
