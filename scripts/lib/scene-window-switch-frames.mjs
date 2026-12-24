@@ -19,8 +19,10 @@ export const INSET_REGION = Object.freeze({ x0: 0.82, x1: 0.95, y0: 0.72, y1: 0.
 /**
  * Top-left corner: a full-bleed window fills it; a freeform layout that
  * shrinks the window (the probe's layout variant) leaves the canvas there.
+ * Below the fixture's frame counter and the badge macOS puts on a shared
+ * window's title bar: on a hosted Mac the two read as a border (2026-12-24).
  */
-export const BORDER_REGION = Object.freeze({ x0: 0.02, x1: 0.1, y0: 0.04, y1: 0.14 })
+export const BORDER_REGION = Object.freeze({ x0: 0.02, x1: 0.1, y0: 0.16, y1: 0.26 })
 /**
  * Where the fixture's white block sweeps (bottom-left strip). A frame whose
  * strip equals the previous frame's is a repeat: the source stopped moving.

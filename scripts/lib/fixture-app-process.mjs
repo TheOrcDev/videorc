@@ -171,6 +171,20 @@ export async function restoreFixtureApp(fixture, { timeoutMs = 5000 } = {}) {
   return Number(match[1])
 }
 
+/**
+ * W117: SIGHUP gives the fixture's titled window its next size (960x624,
+ * 640x392, then its launch size). Resolves with the size it has and when.
+ */
+export async function resizeFixtureApp(fixture, { timeoutMs = 5000 } = {}) {
+  const reported = waitForFixtureLine(fixture, /^resized frame=(\d+)x(\d+) at_ms=(\d+)/, {
+    timeoutMs,
+    label: 'resized line'
+  })
+  process.kill(fixture.pid, 'SIGHUP')
+  const [, width, height, atMs] = (await reported).map(Number)
+  return { width, height, atMs }
+}
+
 /** SIGTERM, then SIGKILL after `graceMs`, for one fixture. Resolves when it is gone. */
 export async function stopFixtureApp(fixture, { graceMs = 2000 } = {}) {
   if (!fixture || fixture.exited || !fixture.pid) return
