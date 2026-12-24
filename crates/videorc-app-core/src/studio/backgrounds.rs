@@ -1029,6 +1029,7 @@ mod tests {
             None,
             &devices,
             T1,
+            None,
             &camera_pick("builtin-bg-06"),
         )
         .unwrap();

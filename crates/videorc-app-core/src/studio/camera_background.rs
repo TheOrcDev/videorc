@@ -441,6 +441,7 @@ pub fn save_camera_background(
     backgrounds: Option<&Value>,
     devices: &[Device],
     camera_id: &str,
+    camera_name: Option<&str>,
     choice: &Value,
 ) -> Option<Value> {
     if camera_id.is_empty() {
@@ -450,7 +451,7 @@ pub fn save_camera_background(
     let mut map = normalize_camera_backgrounds(backgrounds)
         .and_then(|all| all.as_object().cloned())
         .unwrap_or_default();
-    let identity = camera_identity(camera_id, None, devices);
+    let identity = camera_identity(camera_id, camera_name, devices);
     let mut entry = plain.as_object()?.clone();
     if let Some(name) = identity.base_name {
         entry.insert("cameraName".into(), json!(name));
@@ -887,7 +888,7 @@ mod tests {
         // stripped of metadata (valid protocol::CameraBackground).
         let blur = json!({"mode": "blur", "blurPct": 75, "edges": "balanced"});
         let saved_blur =
-            save_camera_background(Some(&legacy_off), &twin_devices, t1, &blur).unwrap();
+            save_camera_background(Some(&legacy_off), &twin_devices, t1, None, &blur).unwrap();
         for cam in [t1, leg, t2] {
             let ResolvedCameraBackground::Effect(bg) =
                 read_camera_background(Some(cam), None, &twin_devices, Some(&saved_blur))
@@ -903,7 +904,7 @@ mod tests {
         // Save Off on t2: covers {t2, leg}; t2 is CoveredOff while t1 still gets blur.
         let off = json!({"mode": "off", "blurPct": 75, "edges": "balanced"});
         let saved_t2_off =
-            save_camera_background(Some(&saved_blur), &twin_devices, t2, &off).unwrap();
+            save_camera_background(Some(&saved_blur), &twin_devices, t2, None, &off).unwrap();
         let ResolvedCameraBackground::CoveredOff(t2_off) =
             read_camera_background(Some(t2), None, &twin_devices, Some(&saved_t2_off))
         else {
@@ -940,8 +941,8 @@ mod tests {
         let blur = json!({"mode": "blur", "blurPct": 70, "edges": "balanced"});
 
         // 1. USB camera gets blur in port A.
-        let saved =
-            save_camera_background(None, &[dev(port_a, "USB Camera")], port_a, &blur).unwrap();
+        let saved = save_camera_background(None, &[dev(port_a, "USB Camera")], port_a, None, &blur)
+            .unwrap();
         let stored = studio(json!({
             "cameraBackgrounds": saved,
             "cameraBackgroundMigration": 1
@@ -1003,7 +1004,8 @@ mod tests {
             for screen in ["green", "blue"] {
                 // Twin 1 has nothing saved; Twin 2 sets green/blue -> Twin 1 stays NothingSaved.
                 let saved =
-                    save_camera_background(None, &devices, two, &json!({"mode": screen})).unwrap();
+                    save_camera_background(None, &devices, two, None, &json!({"mode": screen}))
+                        .unwrap();
                 assert!(
                     saved.get("camera:windows-dshow:43616d").is_none(),
                     "screen key must not be stored under the Windows lone prefix before ~"
@@ -1019,11 +1021,13 @@ mod tests {
 
                 // Twin 1 explicitly set to Off; Twin 2 sets green/blue -> Twin 1 stays CoveredOff.
                 let off_first =
-                    save_camera_background(None, &devices, one, &json!({"mode": "off"})).unwrap();
+                    save_camera_background(None, &devices, one, None, &json!({"mode": "off"}))
+                        .unwrap();
                 let after_two = save_camera_background(
                     Some(&off_first),
                     &devices,
                     two,
+                    None,
                     &json!({"mode": screen}),
                 )
                 .unwrap();
@@ -1041,6 +1045,7 @@ mod tests {
                     Some(&off_first),
                     &devices,
                     one,
+                    None,
                     &json!({"mode": screen}),
                 )
                 .unwrap();
@@ -1049,6 +1054,37 @@ mod tests {
                     ResolvedCameraBackground::Effect(ref bg) if bg["mode"] == screen
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn a_blur_picked_while_the_camera_is_unplugged_keeps_its_name() {
+        let dev = |id: &str| -> Device {
+            serde_json::from_value(json!({
+                "id": id, "name": "USB Camera", "kind": "camera", "status": "available"
+            }))
+            .unwrap()
+        };
+        let (port_a, port_b) = (
+            "camera:avfoundation-native:0x11",
+            "camera:avfoundation-native:0x12",
+        );
+        let blur = json!({"mode": "blur", "blurPct": 40, "edges": "balanced"});
+        let listed =
+            save_camera_background(None, &[dev(port_a)], port_a, Some("USB Camera"), &blur);
+        for before in [None, listed.as_ref()] {
+            let saved =
+                save_camera_background(before, &[], port_a, Some("USB Camera"), &blur).unwrap();
+            // Plugged back into another port: a new id, so only the name finds it.
+            assert_eq!(
+                read_camera_background(
+                    Some(port_b),
+                    Some("USB Camera"),
+                    &[dev(port_b)],
+                    Some(&saved)
+                ),
+                ResolvedCameraBackground::Effect(blur.clone())
+            );
         }
     }
 }

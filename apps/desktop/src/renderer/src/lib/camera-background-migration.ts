@@ -113,10 +113,13 @@ export function migrateCameraBackgrounds(input: {
       (resolved.background.mode === 'green' || resolved.background.mode === 'blue')
     ) {
       return result(
-        saveCameraBackground(backgrounds, input.devices, input.cameraId, {
-          ...resolved.background,
-          mode: 'off'
-        })
+        saveCameraBackground(
+          backgrounds,
+          input.devices,
+          input.cameraId,
+          { ...resolved.background, mode: 'off' },
+          input.cameraName
+        )
       )
     }
     return result(backgrounds)
@@ -148,7 +151,9 @@ export function migrateCameraBackgrounds(input: {
       ...(hideEdges ? { hideEdges } : {})
     })
   }
-  return result(saveCameraBackground(backgrounds, input.devices, input.cameraId, migrated))
+  return result(
+    saveCameraBackground(backgrounds, input.devices, input.cameraId, migrated, input.cameraName)
+  )
 }
 
 /**

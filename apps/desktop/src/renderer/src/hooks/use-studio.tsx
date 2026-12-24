@@ -11988,7 +11988,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         settingsRef.current.cameraBackgrounds,
         deviceListRef.current.devices,
         cameraId,
-        background
+        background,
+        captureConfigRef.current.sources.cameraName
       )
       if (!cameraBackgrounds) return Promise.resolve(false)
       // An explicit pick settles the D4 migration, so a run still loading

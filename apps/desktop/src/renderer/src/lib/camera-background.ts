@@ -345,7 +345,8 @@ export function saveCameraBackground(
   backgrounds: Record<string, StoredCameraBackground> | undefined,
   devices: readonly Device[],
   cameraId: string,
-  choice: CameraBackground
+  choice: CameraBackground,
+  cameraName?: string
 ): Record<string, StoredCameraBackground> | undefined {
   if (!cameraId) return undefined
   const plain = normalizeCameraBackground(choice)
@@ -353,7 +354,7 @@ export function saveCameraBackground(
   const next: Record<string, StoredCameraBackground> = {
     ...(normalizeCameraBackgrounds(backgrounds) ?? {})
   }
-  const { ownIds, allIds, baseName } = cameraIdentity(cameraId, undefined, devices)
+  const { ownIds, allIds, baseName } = cameraIdentity(cameraId, cameraName, devices)
 
   if (plain.mode === 'off') {
     next[cameraId] = {

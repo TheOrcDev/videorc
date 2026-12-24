@@ -132,7 +132,13 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
         {
             let mut off = current;
             off["mode"] = json!("off");
-            let next = save_camera_background(backgrounds.as_ref(), input.devices, camera, &off);
+            let next = save_camera_background(
+                backgrounds.as_ref(),
+                input.devices,
+                camera,
+                input.camera_name,
+                &off,
+            );
             return result(next);
         }
         return result(backgrounds);
@@ -175,6 +181,7 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
         backgrounds.as_ref(),
         input.devices,
         camera,
+        input.camera_name,
         &Value::Object(next_background),
     );
     result(next)

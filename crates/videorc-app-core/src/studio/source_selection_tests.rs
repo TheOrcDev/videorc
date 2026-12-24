@@ -911,8 +911,14 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         ),
     ] {
         let before_devices = vec![cam(saved, "USB Camera", None)];
-        let bgs = save_camera_background(Some(&json!({ now: off })), &before_devices, saved, &blur)
-            .unwrap();
+        let bgs = save_camera_background(
+            Some(&json!({ now: off })),
+            &before_devices,
+            saved,
+            None,
+            &blur,
+        )
+        .unwrap();
         let mut settings = load(json!({
             "cameraBackgrounds": bgs,
             "cameraLooks": { saved: look },
@@ -946,9 +952,14 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         assert!(out_t2.get("cameraLook").is_none());
 
         // Turning Off on twin 2 sticks for twin 2 while twin 1 stays blurred.
-        let after_t2_off =
-            save_camera_background(settings.get("cameraBackgrounds"), &devices, twin2, &off)
-                .unwrap();
+        let after_t2_off = save_camera_background(
+            settings.get("cameraBackgrounds"),
+            &devices,
+            twin2,
+            None,
+            &off,
+        )
+        .unwrap();
         assert!(matches!(
             read_camera_background(Some(twin2), None, &devices, Some(&after_t2_off)),
             ResolvedCameraBackground::CoveredOff(_)
@@ -969,8 +980,8 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
     // both ids of that camera.
     for (saved, now) in [(WIN_LEG, WIN_T1), (LIN_BY_ID, LIN_BY_PATH_1)] {
         let devices = vec![cam(now, "USB Camera (1)", Some(saved))];
-        let bgs = save_camera_background(None, &devices, saved, &blur).unwrap();
-        let bgs = save_camera_background(Some(&bgs), &devices, now, &off).unwrap();
+        let bgs = save_camera_background(None, &devices, saved, None, &blur).unwrap();
+        let bgs = save_camera_background(Some(&bgs), &devices, now, None, &off).unwrap();
         let settings = load(json!({
             "cameraBackgrounds": bgs,
             "cameraBackgroundMigration": 1
@@ -1001,7 +1012,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         ),
     ] {
         let solo = vec![cam(saved, "USB Camera", None)];
-        let bgs = save_camera_background(None, &solo, saved, &blur).unwrap();
+        let bgs = save_camera_background(None, &solo, saved, None, &blur).unwrap();
         let mut settings = load(json!({
             "cameraBackgrounds": bgs,
             "cameraLooks": { saved: look },
@@ -1511,7 +1522,9 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                 }
                 // Save Blur or Off using the REAL save_camera_background.
                 if let Some(u) = s.use_id.as_deref()
-                    && let Some((_, c)) = match_cam(u, &devs)
+                    && let Some(c) = match_cam(u, &devs)
+                        .map(|(_, c)| c)
+                        .or_else(|| s.show.then_some(s.use_cam).flatten())
                 {
                     let cur_ids = ids_of(os, u, &devs);
                     let existing_json = saved_to_json(&s.saved);
@@ -1519,8 +1532,13 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                         ("blur", Choice::Blur, &blur_val),
                         ("off", Choice::Off, &off_val),
                     ] {
-                        let next_bgs =
-                            save_camera_background(existing_json.as_ref(), &dev_vec, u, choice_val);
+                        let next_bgs = save_camera_background(
+                            existing_json.as_ref(),
+                            &dev_vec,
+                            u,
+                            s.use_name.as_deref(),
+                            choice_val,
+                        );
                         let mut next_hist: Vec<_> = s
                             .hist
                             .iter()

@@ -776,6 +776,19 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
     ).toBeUndefined()
   })
 
+  it('keeps the name of a blur picked while the camera is unplugged', () => {
+    const portA = 'camera:avfoundation-native:0x11'
+    const portB = 'camera:avfoundation-native:0x12'
+    const listed = saveCameraBackground(undefined, [cam(portA, 'USB Camera')], portA, blur)
+    for (const before of [undefined, listed]) {
+      const saved = saveCameraBackground(before, [], portA, blur, 'USB Camera')
+      // Plugged back into another port: a new id, so only the name finds it.
+      expect(
+        readCameraBackground(portB, [cam(portB, 'USB Camera')], saved, 'USB Camera')
+      ).toStrictEqual({ kind: 'effect', background: blur })
+    }
+  })
+
   it('never spreads green or blue screens across identical cameras', () => {
     for (const [one, two] of [
       [
@@ -1064,24 +1077,30 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
           }
 
           if (s.useId) {
-            const matched = matchCam(s.useId, devs)
-            if (matched) {
+            const useCam = matchCam(s.useId, devs)?.cam ?? (s.show ? s.useCam : null)
+            if (useCam) {
               const curIds = idsOf(os, s.useId, devs)
               for (const [mode, choice] of [
                 ['blur', blur],
                 ['off', off]
               ] as const) {
-                const nextSaved = saveCameraBackground(s.saved, devList, s.useId, choice)
+                const nextSaved = saveCameraBackground(
+                  s.saved,
+                  devList,
+                  s.useId,
+                  choice,
+                  s.useName ?? undefined
+                )
                 const nextHist = [
                   ...s.hist.filter(
                     (h) =>
                       !(
                         h.mode === mode &&
-                        h.cam === matched.cam &&
+                        h.cam === useCam &&
                         JSON.stringify(h.ids) === JSON.stringify(curIds)
                       )
                   ),
-                  { ids: curIds, mode, cam: matched.cam }
+                  { ids: curIds, mode, cam: useCam }
                 ]
                 candidates.push({
                   name: mode,

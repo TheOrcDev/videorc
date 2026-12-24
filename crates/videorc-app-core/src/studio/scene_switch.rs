@@ -2288,11 +2288,15 @@ impl<B: StudioBackend> Studio<B> {
             else {
                 return false;
             };
+            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
             let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             let Some(backgrounds) = super::camera_background::save_camera_background(
                 settings.get("cameraBackgrounds"),
                 &inner.sources.devices.devices,
                 &camera,
+                camera_name.as_deref(),
                 background,
             ) else {
                 return false;
@@ -2310,9 +2314,6 @@ impl<B: StudioBackend> Studio<B> {
                 ));
                 return false;
             }
-            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
-                .filter(|name| !name.is_empty())
-                .map(str::to_string);
             super::camera_background::camera_output_layout(
                 &inner.capture.config["layout"],
                 Some(&camera),
