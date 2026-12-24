@@ -8999,5 +8999,18 @@ mod session_list_fixture {
         };
         let shared: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_value(&row).unwrap(), shared["everyField"]);
+        // An empty field is left out of the JSON, so one added here as `None`
+        // would pass above. `Debug` names them all.
+        let debug = format!("{row:#?}");
+        let fields = debug
+            .lines()
+            .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+            .filter(|line| line.contains(": "))
+            .count();
+        assert_eq!(
+            shared["everyField"].as_object().unwrap().len(),
+            fields,
+            "give the new field a value here and in the shared file"
+        );
     }
 }

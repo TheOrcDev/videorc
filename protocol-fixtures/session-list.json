@@ -16,9 +16,7 @@
     "qualityStatus": {
       "status": "not-hundred-percent",
       "path": "recordings/every-field.mp4",
-      "reasons": [
-        "A reason"
-      ],
+      "reasons": ["A reason"],
       "needs_attention": true,
       "sampled": true
     },

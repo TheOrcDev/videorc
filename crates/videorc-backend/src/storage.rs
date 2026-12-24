@@ -5910,7 +5910,11 @@ impl Database {
                     source_title: row.get(14)?,
                     processing_kind: normalized_processing_kind(row.get(15)?),
                     clean_cut_of_session_id: row.get(24)?,
-                    clean_cut_mode: row.get(25)?,
+                    // Electron knows these as closed sets: a value a newer app
+                    // wrote into the shared profile lists as none.
+                    clean_cut_mode: row
+                        .get::<_, Option<String>>(25)?
+                        .filter(|value| matches!(value.as_str(), "clean" | "condensed")),
                     finalization_state:
                         crate::recording_finalization::finalization_state_from_column(
                             row.get::<_, Option<String>>(22)?.as_deref(),
@@ -5918,7 +5922,9 @@ impl Database {
                     finalization_progress_percent: None,
                     finalization_error: row.get(23)?,
                     take_id: row.get(27)?,
-                    recording_role: row.get(28)?,
+                    recording_role: row
+                        .get::<_, Option<String>>(28)?
+                        .filter(|value| matches!(value.as_str(), "combined" | "screen" | "camera")),
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
                         .filter(|value| matches!(value.as_str(), "recovered" | "failed")),
@@ -12270,6 +12276,17 @@ mod tests {
             serde_json::to_value(&page).unwrap(),
             shared["voiceTakePage"]
         );
+
+        // A role a newer app wrote into the shared profile.
+        let role = |value: &str| {
+            database
+                .set_session_take_role("voice-take", "voice-take", value)
+                .unwrap();
+            let page = database.list_session_items_page(None, 10).unwrap();
+            page.items[0].recording_role.clone()
+        };
+        assert_eq!(role("camera").as_deref(), Some("camera"));
+        assert_eq!(role("from-a-newer-app"), None);
     }
 
     #[test]
