@@ -104,7 +104,9 @@ pub fn candidate(
         return Err(Skip::NotInLedger(pid));
     };
     match probe(pid) {
-        ProbeResult::Live(identity) if identity == recorded => Ok((bootstrap, recorded)),
+        ProbeResult::Live(identity) if identity.is_same_process(&recorded) => {
+            Ok((bootstrap, recorded))
+        }
         ProbeResult::Live(_) | ProbeResult::Dead => Err(Skip::Gone(pid)),
         ProbeResult::Unprobeable => Err(Skip::Unprobeable(pid)),
     }
@@ -463,6 +465,34 @@ mod tests {
         assert_eq!(bootstrap.pid, 4242);
         assert_eq!(bootstrap.port, 47123);
         assert_eq!(found, identity("a"));
+    }
+
+    /// An engine an earlier version left running, whose path PowerShell wrote
+    /// into the ledger as the app was started: through a junction, in another
+    /// letter case. Anything else that differs is another process.
+    #[cfg(windows)]
+    #[test]
+    fn an_engine_recorded_under_another_spelling_of_its_path_is_a_candidate() {
+        let at = |birth: &str, path: &str| ProcessIdentity {
+            birth_token: birth.to_string(),
+            executable_path: path.to_string(),
+        };
+        let recorded = at("639022000000000001", r"c:\apps\videorc\VIDEORC-backend.exe");
+        let found = |now: ProcessIdentity| {
+            candidate(
+                &rendezvous(4242, 1),
+                &[record(4242, Some(recorded.clone()))],
+                |_| ProbeResult::Live(now.clone()),
+            )
+            .is_ok()
+        };
+        let real = r"D:\Programs\Videorc\videorc-backend.exe";
+        assert!(found(at("639022000000000001", real)));
+        assert!(!found(at("639022000000000002", real)), "a reused PID");
+        assert!(!found(at(
+            "639022000000000001",
+            r"D:\Programs\Videorc\ffmpeg.exe"
+        )));
     }
 
     #[test]

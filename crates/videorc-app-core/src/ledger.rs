@@ -26,6 +26,29 @@ pub struct ProcessIdentity {
     pub executable_path: String,
 }
 
+impl ProcessIdentity {
+    /// Whether two readings of one PID are of the same process.
+    ///
+    /// On Windows the birth token is exact to 100 ns, so no reused PID carries
+    /// it, and the folder may be spelled in two ways: PowerShell, which wrote
+    /// the ledgers of earlier versions, printed a junction or the letter case
+    /// the app was started with. There the file name alone has to agree.
+    /// Elsewhere the token can be as coarse as a second, and the path decides.
+    pub fn is_same_process(&self, other: &Self) -> bool {
+        self.birth_token == other.birth_token
+            && (self.executable_path == other.executable_path
+                || cfg!(windows)
+                    && file_name(&self.executable_path) == file_name(&other.executable_path))
+    }
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnedProcessRecord {
@@ -335,7 +358,9 @@ fn classify(
             ProbeResult::Unprobeable => unprobeable.push(record.clone()),
             ProbeResult::Live(identity) => match &record.identity {
                 None => unprobeable.push(record.clone()),
-                Some(recorded) if *recorded != identity => mismatched.push(record.clone()),
+                Some(recorded) if !recorded.is_same_process(&identity) => {
+                    mismatched.push(record.clone())
+                }
                 Some(_) => matching.push(record.clone()),
             },
         }
@@ -388,7 +413,7 @@ pub fn signal_recorded(pid: u32, identity: &ProcessIdentity, signal: Signal) -> 
     match probe_process(pid) {
         ProbeResult::Dead => RecordedSignal::Gone,
         ProbeResult::Unprobeable => RecordedSignal::Unconfirmed,
-        ProbeResult::Live(current) if current != *identity => RecordedSignal::Gone,
+        ProbeResult::Live(current) if !current.is_same_process(identity) => RecordedSignal::Gone,
         ProbeResult::Live(_) => {
             signal_pids([pid], signal);
             RecordedSignal::Signalled
@@ -402,7 +427,7 @@ pub fn recorded_is_alive(pid: u32, identity: &ProcessIdentity) -> bool {
     match probe_process(pid) {
         ProbeResult::Dead => false,
         ProbeResult::Unprobeable => true,
-        ProbeResult::Live(current) => current == *identity,
+        ProbeResult::Live(current) => current.is_same_process(identity),
     }
 }
 

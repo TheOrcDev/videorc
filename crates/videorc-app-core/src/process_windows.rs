@@ -93,12 +93,30 @@ mod tests {
     use super::*;
     use std::process::{Child, Command, Stdio};
 
-    fn waiting_child(program: &std::path::Path) -> Child {
-        Command::new(program)
-            .args(["-n", "31", "127.0.0.1"])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap()
+    /// Ends its process on every way out of a test, a failed one too.
+    struct WaitingChild(Child);
+
+    impl WaitingChild {
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for WaitingChild {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
+    fn waiting_child(program: &std::path::Path) -> WaitingChild {
+        WaitingChild(
+            Command::new(program)
+                .args(["-n", "31", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
     }
 
     fn system32() -> std::path::PathBuf {
@@ -112,11 +130,10 @@ mod tests {
     #[test]
     fn a_pid_is_alive_until_its_process_ends_even_while_a_handle_is_held() {
         let mut child = waiting_child(&ping());
-        let pid = child.id();
+        let pid = child.0.id();
         assert!(is_alive(pid));
         assert!(!is_alive(pid + 1), "a PID of its own, not the rounded one");
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.end();
         // `child` still holds the process handle, so the PID cannot be reused.
         assert!(!is_alive(pid));
         assert_eq!(birth_and_executable(pid), None);
@@ -135,9 +152,8 @@ mod tests {
         let program = dir.path().join("Übung 録画.exe");
         std::fs::copy(ping(), &program).unwrap();
         let mut child = waiting_child(&program);
-        let (_, executable) = birth_and_executable(child.id()).unwrap();
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let (_, executable) = birth_and_executable(child.0.id()).unwrap();
+        child.end();
         assert!(executable.ends_with("Übung 録画.exe"), "{executable}");
     }
 
@@ -148,7 +164,7 @@ mod tests {
         let mut child = waiting_child(&ping());
         let script = format!(
             "$target = Get-Process -Id {}; $target.StartTime.ToUniversalTime().Ticks.ToString() + '|' + $target.Path",
-            child.id()
+            child.0.id()
         );
         let output = Command::new(system32().join(r"WindowsPowerShell\v1.0\powershell.exe"))
             .args([
@@ -159,9 +175,8 @@ mod tests {
                 &script,
             ])
             .output();
-        let identity = birth_and_executable(child.id());
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let identity = birth_and_executable(child.0.id());
+        child.end();
         let (birth, executable) = identity.unwrap();
         let printed = String::from_utf8_lossy(&output.unwrap().stdout).into_owned();
         assert_eq!(
