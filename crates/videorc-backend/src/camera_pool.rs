@@ -71,6 +71,9 @@ const MAX_BACKGROUND_EFFECTS: usize = if cfg!(target_os = "macos") {
 /// Rates within this of the last published one are not a change.
 const FPS_HYSTERESIS: u32 = 1;
 
+#[path = "camera_clock.rs"]
+pub(crate) mod clock;
+
 /// When the keeper may open a camera again. It goes with the entry, on air or
 /// off.
 #[derive(Debug, Default)]
@@ -119,6 +122,7 @@ struct PoolState {
     beside: BTreeMap<SourceKey, BesideCamera>,
     ready: Vec<SourceKey>,
     looks: BTreeMap<String, CameraLook>,
+    clock: clock::PoolClock,
     /// What cameras are opened for: the last start of the main camera, or the
     /// ready list's own value before there was one.
     canvas: Option<(VideoSettings, String)>,
@@ -289,6 +293,7 @@ impl Default for CameraPool {
                 beside: BTreeMap::new(),
                 ready: Vec::new(),
                 looks: BTreeMap::new(),
+                clock: clock::PoolClock::default(),
                 canvas: None,
                 names: BTreeMap::new(),
                 iphones: BTreeSet::new(),
@@ -572,6 +577,8 @@ impl CameraPool {
                 camera_id: numbered_fixture_device_id(number),
                 background: None,
                 mirror: false,
+                delay_ms: None,
+                trim_ms: 0,
             })
             .collect();
         let video = VideoSettings {
@@ -925,6 +932,7 @@ pub async fn set_ready_cameras(
         for camera in &params.cameras {
             entries.note_look(&camera.camera_id, camera.background.as_ref(), camera.mirror);
         }
+        entries.note_timings(&params.cameras);
         if entries.canvas.is_none() || entries.main_key.is_none() {
             entries.canvas = Some((
                 params.video.clone(),
@@ -1027,6 +1035,7 @@ async fn keep_once(state: &AppState) {
     let used = crate::compositor::cameras_in_use(state).await;
     follow_scene_camera(state, &used.all).await;
     open_and_close(state, &used.all).await;
+    state.cameras.hold_cameras(state).await;
     settle_consumers(state).await;
     publish_if_changed(state, &used).await;
 }
@@ -1402,6 +1411,10 @@ async fn read_cameras(state: &AppState, used: &CamerasInUse) -> Vec<PoolCameraSt
                 .on_air
                 .iter()
                 .any(|id| entries.same_camera(id, &key.id)),
+            held_ms: entries
+                .hold_for(&key.id)
+                .map_or(0, |hold| hold.as_millis() as u32),
+            too_slow: entries.is_too_slow(&key.id),
             camera_id: key.id,
         });
     }
@@ -1603,8 +1616,7 @@ mod tests {
                 .iter()
                 .map(|number| ReadyCamera {
                     camera_id: numbered_fixture_device_id(*number),
-                    background: None,
-                    mirror: false,
+                    ..ReadyCamera::default()
                 })
                 .collect(),
             video: video(),
@@ -1684,6 +1696,127 @@ mod tests {
         }
         // None of them is the app's preview camera.
         assert_eq!(preview_camera_status(&state).await.camera_id, None);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// Plan 279 M8: `(number, delay, trim)` of each ready camera.
+    fn timed(cameras: &[(usize, i32, i32)]) -> CamerasReadySetParams {
+        let mut params = ready(&cameras.iter().map(|(n, ..)| *n).collect::<Vec<_>>());
+        for (camera, (_, delay_ms, trim_ms)) in params.cameras.iter_mut().zip(cameras) {
+            camera.delay_ms = Some(*delay_ms);
+            camera.trim_ms = *trim_ms;
+        }
+        params
+    }
+
+    fn holds(status: &CamerasStatus) -> Vec<u32> {
+        status.cameras.iter().map(|camera| camera.held_ms).collect()
+    }
+
+    fn too_slow(status: &CamerasStatus) -> Vec<bool> {
+        status
+            .cameras
+            .iter()
+            .map(|camera| camera.too_slow)
+            .collect()
+    }
+
+    /// The age of the frame an output gets now, in ms.
+    async fn shown_age(state: &AppState, number: usize) -> u128 {
+        let id = numbered_fixture_device_id(number);
+        let source = crate::preview_camera::camera_frame_source_showing(state, Some(&id)).await;
+        let (frame, _) = source.unwrap().latest_frame_blocking().unwrap();
+        frame.captured_at.elapsed().as_millis()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn faster_cameras_are_shown_as_late_as_the_slowest() {
+        let state = test_state();
+        let cameras = [(1, 40, 0), (2, 160, 0), (3, 900, 0)];
+        set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        let status = wait_for(&state, "three running", |s| running(s) == 3).await;
+        assert_eq!(holds(&status), [120, 0, 0]);
+        assert_eq!(too_slow(&status), [false, false, true]);
+        for _ in 0..30 {
+            // The rule: never a frame newer than the delay allows.
+            assert!(shown_age(&state, 1).await >= 120);
+            tokio::time::sleep(Duration::from_millis(7)).await;
+        }
+        assert!(shown_age(&state, 2).await < 120);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// They are on by default and run whenever nothing else does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clips_alone_never_keep_the_cameras_on_an_old_clock() {
+        let state = test_state();
+        let mut audio = crate::protocol::AudioSettings::default();
+        let cameras = [(1, 40, 0), (2, 160, 0)];
+        set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        let clips = state.cameras.start_session_clock(&state, true).await;
+        clips.move_microphone(&mut audio);
+        assert_eq!(audio.microphone_sync_offset_ms, 160);
+        // A check that found other times, and a camera slower than both.
+        let cameras = [(1, 90, 0), (2, 160, 0), (3, 200, 0)];
+        let status = set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        assert_eq!(holds(&status), [110, 40, 0]);
+        assert_eq!(too_slow(&status), [false; 3]);
+        drop(clips);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_keeps_the_clock_it_started_with() {
+        let state = test_state();
+        let mut audio = crate::protocol::AudioSettings {
+            microphone_sync_offset_ms: -30,
+            ..Default::default()
+        };
+        // One clock needs two cameras: the streamer's own offset stands.
+        set_ready_cameras(&state, timed(&[(1, 40, 0)]))
+            .await
+            .unwrap();
+        let alone = state.cameras.start_session_clock(&state, false).await;
+        alone.move_microphone(&mut audio);
+        assert_eq!(audio.microphone_sync_offset_ms, -30);
+        let cameras = [(1, 40, 0), (2, 160, 0)];
+        let status = set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        assert_eq!(holds(&status), [0, 0]);
+        drop(alone);
+        assert_eq!(holds(&cameras_status(&state).await), [120, 0]);
+
+        let session = state.cameras.start_session_clock(&state, false).await;
+        session.move_microphone(&mut audio);
+        assert_eq!(audio.microphone_sync_offset_ms, 160);
+        // A new check, a new trim and a camera opened during the session.
+        let cameras = [(1, 90, 0), (2, 160, -20), (3, 100, 0), (4, 200, 0)];
+        let status = set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        assert_eq!(holds(&status), [120, 0, 60, 0]);
+        // The last one is slower than the clock that runs, and says so.
+        assert_eq!(too_slow(&status), [false, false, false, true]);
+        drop(session);
+        let status = cameras_status(&state).await;
+        assert_eq!(holds(&status), [110, 20, 100, 0]);
+        assert_eq!(too_slow(&status), [false; 4]);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_camera_is_starting_until_an_output_can_show_it() {
+        let state = test_state();
+        let cameras = [(1, 0, 0), (2, 250, 0)];
+        set_ready_cameras(&state, timed(&cameras)).await.unwrap();
+        let camera = entry(&state, 1);
+        let mut waited = false;
+        loop {
+            let view = camera_entry_view(&camera).await;
+            if view.frame_age.is_some() {
+                break;
+            }
+            waited |= view.status.state == PreviewCameraState::Live;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(waited && shown_age(&state, 1).await >= 250);
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
@@ -2468,8 +2601,7 @@ mod tests {
         let mut with_srt = ready(&[1, 2, 3, 4]).cameras;
         with_srt.push(ReadyCamera {
             camera_id: crate::srt_camera::SRT_CAMERA_ID.to_string(),
-            background: None,
-            mirror: false,
+            ..ReadyCamera::default()
         });
         assert!(
             validate_ready_list(&with_srt).is_ok(),
@@ -2477,8 +2609,7 @@ mod tests {
         );
         with_srt.push(ReadyCamera {
             camera_id: "camera:avfoundation-native:616263".to_string(),
-            background: None,
-            mirror: false,
+            ..ReadyCamera::default()
         });
         assert_eq!(
             validate_ready_list(&with_srt).unwrap_err().0,
@@ -2609,6 +2740,8 @@ mod tests {
             }),
             full_mode: None,
             background_limit: None,
+            held_ms: 0,
+            too_slow: false,
         };
         let rate = |before, now| {
             steady_rates(&[camera(before)], vec![camera(now)])[0]

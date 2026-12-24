@@ -2918,8 +2918,7 @@ async fn a_camera_that_is_only_ready_is_never_read_by_the_picture() {
                 .iter()
                 .map(|camera_id| ReadyCamera {
                     camera_id: camera_id.clone(),
-                    background: None,
-                    mirror: false,
+                    ..ReadyCamera::default()
                 })
                 .collect(),
             video: crate::protocol::VideoSettings {
