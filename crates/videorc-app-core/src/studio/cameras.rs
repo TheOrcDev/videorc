@@ -611,6 +611,39 @@ impl Inner {
         ))
     }
 
+    /// `next` is the capture config with the camera viewers see now. The scene
+    /// the app starts from is saved with it, because a start lays that one over
+    /// the config. The Preview's reload saves it too, but not before a Stop, and
+    /// not while the scene editor is open. A scene still going on saves itself.
+    fn keep_main_camera(&mut self, next: Value, now: &str, logger: &crate::log::Logger) {
+        let stored = capture_config::stored_capture_config(&next);
+        let write = SettingWrite::Put {
+            key: keys::CAPTURE_CONFIG.to_string(),
+            value: stored.clone(),
+        };
+        if self.stage_writes(&[write], logger).is_err() {
+            // As a confirmed live switch: this window follows what runs.
+            self.capture.replace_config(next);
+            return;
+        }
+        self.capture.set(next.clone(), Some(stored));
+        // Before the scenes are read, what is saved is the last run's.
+        if self.scenes.state.is_none() {
+            return;
+        }
+        let background = self.scenes.switch.working_background.clone();
+        let on_stream = self.scenes.on_stream.clone();
+        self.persist_working_visual(
+            &next["layout"],
+            &next["sources"],
+            background.as_ref(),
+            on_stream.as_deref(),
+            now,
+            logger,
+            "camera cut",
+        );
+    }
+
     /// Every camera id the app saved, moved. The ready cameras after it;
     /// `None` when none of them had moved.
     fn move_camera_ids(
@@ -889,6 +922,10 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            // With the main camera, which the switches don't name while it is
+            // alone: a cut away from it would leave a list of one camera.
+            let main = inner.main_camera_id().filter(|id| !id.is_empty());
+            let ids = list_to_send(ids, main).unwrap_or_else(|| ids.to_vec());
             let named = |id: &String| SceneCamera {
                 id: id.clone(),
                 name: ids::connected(&inner.sources.devices.devices, id)
@@ -1240,19 +1277,13 @@ impl<B: StudioBackend> Studio<B> {
     fn name_whole_camera(&self, camera_id: &str) {
         let mut guard = self.lock();
         let inner = &mut *guard;
+        // The settings may have changed while the cut was refused.
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
         let mut next = inner.capture.config.clone();
         if let Value::Object(sources) = &mut next["sources"] {
             close_up::choose(sources, camera_id, false);
         }
-        let stored = capture_config::stored_capture_config(&next);
-        let write = SettingWrite::Put {
-            key: keys::CAPTURE_CONFIG.to_string(),
-            value: stored.clone(),
-        };
-        match inner.stage_writes(&[write], &self.config.logger) {
-            Ok(()) => inner.capture.set(next, Some(stored)),
-            Err(_) => inner.capture.replace_config(next),
-        }
+        inner.keep_main_camera(next, &(self.config.clock)(), &self.config.logger);
     }
 
     /// A camera picked in Sources or the Studio, once it is the camera: the
@@ -1590,16 +1621,7 @@ impl<B: StudioBackend> Studio<B> {
             revision: cut.scene_revision,
             camera: camera.clone(),
         });
-        let stored = capture_config::stored_capture_config(&next);
-        let write = SettingWrite::Put {
-            key: keys::CAPTURE_CONFIG.to_string(),
-            value: stored.clone(),
-        };
-        match inner.stage_writes(&[write], &self.config.logger) {
-            Ok(()) => inner.capture.set(next, Some(stored)),
-            // As a confirmed live switch: this window follows what runs.
-            Err(_) => inner.capture.replace_config(next),
-        }
+        inner.keep_main_camera(next, &now, &self.config.logger);
         inner.remember_cut(cut.scene_revision, camera, previous, &now);
     }
 }
