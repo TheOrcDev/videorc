@@ -104,6 +104,7 @@ const POINTER_LEAVES_AFTER_SECONDS = 1.9
 const AWAY = { x: 0.5, y: 0.5 }
 /** The test window: 16:9, and small enough for a hosted Mac's display of 1024 x 768 points. */
 const PANEL_SIZE = { width: 960, height: 540 }
+const POINT_SWITCH = { gpui: { label: 'Point', role: 'button' } }
 
 for (const directory of [outputRoot, userDataDir]) mkdirSync(directory, { recursive: true })
 const log = (line) => console.log(`[point] ${line}`)
@@ -239,12 +240,20 @@ async function turnPointOn() {
   const before = await ask('point.get')
   assert.equal(before.enabled, false, 'Point must be off until it is turned on')
   const ui = createUiDriver(smoke)
-  await ui.click({ gpui: { label: 'Point', role: 'button' } })
+  const { element: clicked } = await ui.click(POINT_SWITCH)
   const on = await waitFor(
     () => ask('point.get'),
     (status) => status.enabled,
     'the Studio switch to turn Point on'
-  )
+  ).catch(async (error) => {
+    const now = await ui.waitFor(POINT_SWITCH).catch(String)
+    const { entries } = await ask('ui.settings.get')
+    const kept = JSON.parse(entries['videorc.settings'] ?? '{}').point
+    // Off and not kept: the click never reached the switch. On: the app took
+    // it, and the backend was not told.
+    const where = JSON.stringify({ clicked, now, kept: kept ?? null })
+    throw new Error(`${error.message}; the switch: ${where}`)
+  })
   assert.equal(on.look, 'circle', 'Circle is the default look')
 }
 
