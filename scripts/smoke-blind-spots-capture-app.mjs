@@ -61,6 +61,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 import { launchDevApp } from './lib/app-launcher.mjs'
+import { connectBackend, request } from './smoke-recording-session.mjs'
 import {
   BLIND_SPOTS_MARKER,
   PICTURE_CLOCK,
@@ -378,6 +379,20 @@ async function pass({ way, dry, screenId, display, outputDirectory, ffmpeg, ffpr
       return { way, dry, window, pass: failures.length === 0, failures }
     }
 
+    // The test window opened after the app: it lists its windows again only when
+    // someone asks, a person by opening the Screen picker.
+    if (testWindow) {
+      const ws = await connectBackend(app.connections['backend-ready'], 20000)
+      try {
+        await until('the test window to be listed', async () =>
+          (await request(ws, 20000, 'devices.list', {})).devices.some(
+            ({ id, status }) => id === sourceId && status === 'available'
+          )
+        )
+      } finally {
+        ws.close()
+      }
+    }
     // The source before anything else: only then may a scene show something.
     await command('select-screen-device', { sourceId, settleMs: 0 })
     await onlyShares(sourceId)
