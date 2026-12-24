@@ -1279,8 +1279,7 @@ async fn d3d11_benchmark_screen(
             .find(|device| {
                 device.kind == crate::protocol::DeviceKind::Screen
                     && device.status == crate::protocol::DeviceStatus::Available
-                    && crate::windows_d3d11_device::WindowsDxgiOutputSelection::parse(&device.id)
-                        .is_ok()
+                    && crate::screen_capture::is_windows_monitor_screen_id(&device.id)
             })
             .and_then(|device| {
                 let size = (device.width?, device.height?);

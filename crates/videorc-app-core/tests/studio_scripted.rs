@@ -951,6 +951,7 @@ fn devices(ids: &[&str]) -> DeviceList {
                 window_title: None,
                 display_uuid: None,
                 builtin: None,
+                only_known_display: None,
                 id: id.to_string(),
                 name: id.to_string(),
                 // S3.1c: a display the reconcile keeps (a ScreenCaptureKit
@@ -979,6 +980,7 @@ fn window_device(id: &str, name: &str) -> Device {
         window_title: None,
         display_uuid: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: name.to_string(),
         kind: DeviceKind::Window,

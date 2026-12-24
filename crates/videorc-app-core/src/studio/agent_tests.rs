@@ -127,6 +127,7 @@ impl StudioBackend for AgentFakeBackend {
                     detail: None,
                     display_uuid: None,
                     builtin: None,
+                    only_known_display: None,
                 },
                 Device {
                     id: "sys-1".into(),
@@ -140,6 +141,7 @@ impl StudioBackend for AgentFakeBackend {
                     detail: None,
                     display_uuid: None,
                     builtin: None,
+                    only_known_display: None,
                 },
             ],
             warnings: vec![],

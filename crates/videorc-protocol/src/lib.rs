@@ -348,6 +348,12 @@ pub struct Device {
     /// device and from older backends; never parsed out of `detail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<bool>,
+    /// Windows displays only, and only `true`: this computer has one monitor
+    /// and never had another, so a screen ID saved before 0.39.14 (a graphics
+    /// adapter and an output's position) can only mean this one. The app then
+    /// rewrites that ID to `id`; without it, it asks for the screen again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_known_display: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Deserialize)]

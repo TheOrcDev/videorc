@@ -315,7 +315,7 @@ test('native Windows screen selection prefers DXGI and falls back to gdigrab', (
     status: 'available'
   }
   const dxgi = {
-    id: 'screen:dxgi:00000000000003f1:2',
+    id: 'screen:dxgi:monitor:00112233445566778899aabbccddeeff',
     kind: 'screen',
     status: 'available'
   }

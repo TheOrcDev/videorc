@@ -108,7 +108,7 @@ release acceptance is complete:
   slices.
 - **Windows native discovery has first display, camera, and microphone slices.**
   `screen_capture.rs` now uses the Windows `windows` crate and DXGI to enumerate
-  attached outputs as `screen:dxgi:<adapterLuid>:<output>` devices, with a
+  attached outputs as `screen:dxgi:monitor:<digest>` devices, with a
   `screen:gdigrab:desktop` fallback when DXGI reports no outputs or discovery
   fails. `camera_capture.rs` now uses MediaFoundation to enumerate video capture
   devices and emit dshow-compatible camera IDs for the existing recording input
@@ -345,7 +345,7 @@ extracting that seam is a mac-side refactor slice that existing smokes can
 verify before any Windows code lands.
 
 - **Screen:** enumeration via DXGI outputs (`windows` crate) behind the
-  `screen_capture.rs` stub; ID scheme `screen:dxgi:<adapterLuid>:<output>`;
+  `screen_capture.rs` stub; ID scheme `screen:dxgi:monitor:<digest>`;
   input via `-f lavfi ddagrab=...,hwdownload,format=bgra` (GPU Desktop
   Duplication; the bridge consumes raw frames over a pipe, hence the
   download) with `gdigrab` fallback. Display capture only — window capture

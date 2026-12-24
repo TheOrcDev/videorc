@@ -22,6 +22,7 @@ fn device(id: &str, name: &str, kind: DeviceKind) -> Device {
         window_title: None,
         display_uuid: None,
         builtin: None,
+        only_known_display: None,
         id: id.into(),
         name: name.into(),
         kind,
