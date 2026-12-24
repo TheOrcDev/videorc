@@ -41,6 +41,8 @@ export function launchFixtureApp(
       child,
       windowNumber: null,
       windowId: null,
+      /** The window's size as AppKit really made it. */
+      frame: null,
       lines: [],
       flashWaiters: [],
       lineWaiters: [],
@@ -66,11 +68,12 @@ export function launchFixtureApp(
         for (const waiter of fixture.lineWaiters.splice(0)) {
           if (!waiter(line)) fixture.lineWaiters.push(waiter)
         }
-        const ready = /^ready pid=(\d+) window_number=(\d+)/.exec(line)
+        const ready = /^ready pid=(\d+) window_number=(\d+)(?:.* frame=(\d+)x(\d+))?/.exec(line)
         if (ready) {
           clearTimeout(timer)
           fixture.windowNumber = Number(ready[2])
           fixture.windowId = `window:screencapturekit:${ready[2]}`
+          if (ready[3]) fixture.frame = { width: Number(ready[3]), height: Number(ready[4]) }
           resolveLaunch(fixture)
         }
         const drawn = /^flash drawn_at_ms=(\d+)/.exec(line)
