@@ -6691,6 +6691,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "test.point.utterance"
         // Plan 278 F1's screen side: the debug one-frame probe.
         | "test.screenFrames.probe"
+        // Plan 278 F1's camera side: the debug reader probe.
+        | "test.cameraFrames.probe"
         // Plan 278 F3a: the debug ONNX Runtime probe.
         | "test.mlRuntime.probe"
         | "sessions.rename"
@@ -16825,6 +16827,18 @@ async fn handle_text_message_with_role(
                 Ok(params) => {
                     ServerResponse::ok(command.id, screen_frames::probe(state, params).await)
                 }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.cameraFrames.probe" => {
+            match serde_json::from_value::<protocol::CameraFramesProbeParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    preview_camera::camera_frames::probe(state, params).await,
+                ),
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

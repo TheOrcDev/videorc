@@ -259,6 +259,10 @@ async fn record_camera_source_stats(
 #[path = "camera_effect_stage.rs"]
 pub(crate) mod effect_stage;
 
+/// Plan 278 F1: reading a camera's newest frame, beside the compositor.
+#[path = "camera_frames.rs"]
+pub(crate) mod camera_frames;
+
 /// One entry of the camera pool (`camera_pool.rs`).
 pub type PreviewCameraSlot = Arc<tokio::sync::Mutex<PreviewCameraRuntime>>;
 
@@ -842,6 +846,9 @@ pub struct PreviewCameraShared {
     /// Plan 258 S3: the camera effect stage. Kept behind this lock, so the
     /// store's lock is the stage's: a raw publish and an arm never race.
     effect: effect_stage::CameraEffectStage,
+    /// Plan 278 D2: small grey copies from before the effect, made only while
+    /// somebody reads them. Never in `frame_store`, so no output can draw one.
+    grey_tap: camera_frames::GreyTap,
     /// Last monotonic capture instant published on macOS after CMIO host-PTS
     /// compensation, preventing backward timestamp jumps across callbacks.
     #[cfg(target_os = "macos")]
@@ -6414,9 +6421,11 @@ fn publish_bgra_frame_at(
 ) -> Vec<u8> {
     let callback_started_at = Instant::now();
     let frame_len = bytes.len();
+    let grey = camera_frames::pre_effect_bgra(shared, captured_at, (width, height), &bytes);
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.grey_tap.store(captured_at, grey);
     guard.record_pipe_frame_callback(callback_started_at);
     let now = Instant::now();
     guard.frames_captured = guard.frames_captured.saturating_add(1);
@@ -6485,9 +6494,22 @@ fn publish_srt_frame(
     pixel_buffer: Option<crate::frame_store::RetainedPixelBuffer>,
 ) -> bool {
     let started_at = Instant::now();
+    let grey = match (picture, pixel_buffer.as_ref()) {
+        (SrtPicture::Still, _) => None,
+        #[cfg(target_os = "macos")]
+        (SrtPicture::Sender, Some(buffer)) => {
+            camera_frames::pre_effect_grey(shared, started_at, (width, height), |max_side| {
+                macos::grey_of_pixel_buffer(buffer.pixel_buffer(), max_side)
+            })
+        }
+        (SrtPicture::Sender, _) => {
+            camera_frames::pre_effect_bgra(shared, started_at, (width, height), &bytes)
+        }
+    };
     let mut guard = shared
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.grey_tap.store(started_at, grey);
     guard.record_pipe_frame_callback(started_at);
     guard.frames_captured = guard.frames_captured.saturating_add(1);
     guard.frames_in_window = guard.frames_in_window.saturating_add(1);
@@ -9794,6 +9816,13 @@ mod macos {
             return;
         }
 
+        let grey = camera_frames::pre_effect_grey(
+            shared,
+            callback_started_at,
+            (width, height),
+            |max_side| grey_of_pixel_buffer(&pixel_buffer, max_side),
+        );
+
         let width_usize = width as usize;
         let height_usize = height as usize;
         let row_bytes = width_usize * 4;
@@ -9882,6 +9911,7 @@ mod macos {
             guard.last_captured_at,
         );
         guard.last_captured_at = Some(captured_at);
+        guard.grey_tap.store(captured_at, grey);
         if !guard.logged_host_pts_alignment {
             guard.logged_host_pts_alignment = true;
             match host_pts_lag {
@@ -10037,6 +10067,66 @@ mod macos {
             out,
         );
         true
+    }
+
+    /// Plan 278 D2: a capture buffer's grey at most `max_side` on its longer
+    /// side, read in place. Every format this capture delivers carries it:
+    /// BGRA through the shared BGRA reader's weights, Y'CbCr as its luma.
+    pub(super) fn grey_of_pixel_buffer(
+        pixel_buffer: &CVPixelBuffer,
+        max_side: u32,
+    ) -> Option<crate::screen_frames::LumaImage> {
+        use camera_frames::{LumaLayout, downscale_luma};
+        let width = CVPixelBufferGetWidth(pixel_buffer) as u32;
+        let height = CVPixelBufferGetHeight(pixel_buffer) as u32;
+        let pixel_format = CVPixelBufferGetPixelFormatType(pixel_buffer);
+        if height == 0 || !is_supported_capture_format(pixel_format) {
+            return None;
+        }
+        let layout = if pixel_format == kCVPixelFormatType_32BGRA {
+            None
+        } else if pixel_format == kCVPixelFormatType_422YpCbCr8 {
+            Some(LumaLayout::Uyvy)
+        } else if pixel_format == kCVPixelFormatType_422YpCbCr8_yuvs {
+            Some(LumaLayout::Yuy2)
+        } else {
+            Some(LumaLayout::Plane {
+                full_range: pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            })
+        };
+        // SAFETY: a read-only lock around one bounded read: `stride * height`
+        // bytes of the packed buffer, or of the first plane, whose height is
+        // the picture's.
+        unsafe {
+            if CVPixelBufferLockBaseAddress(pixel_buffer, CVPixelBufferLockFlags::ReadOnly) != 0 {
+                return None;
+            }
+            let (base, stride) = if matches!(layout, Some(LumaLayout::Plane { .. })) {
+                (
+                    CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, 0),
+                    CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, 0),
+                )
+            } else {
+                (
+                    CVPixelBufferGetBaseAddress(pixel_buffer),
+                    CVPixelBufferGetBytesPerRow(pixel_buffer),
+                )
+            };
+            let grey = (!base.is_null()).then(|| {
+                let bytes = slice::from_raw_parts(base.cast::<u8>(), stride * height as usize);
+                match layout {
+                    Some(layout) => {
+                        downscale_luma(bytes, (width, height), stride, layout, max_side)
+                    }
+                    None => {
+                        crate::screen_frames::downscale_bgra(bytes, width, height, stride, max_side)
+                            .map(|image| image.luma())
+                    }
+                }
+            });
+            CVPixelBufferUnlockBaseAddress(pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
+            grey.flatten()
+        }
     }
 
     fn cm_time_seconds(time: CMTime) -> Option<f64> {
