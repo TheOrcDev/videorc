@@ -48,6 +48,7 @@ use videorc_app_core::scenes::v2::LAYOUT_PRESET_LABELS;
 use videorc_app_core::studio::audio_mixer::{
     MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, copy::MICROPHONE_LEVEL, format_db,
 };
+use videorc_app_core::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS;
 use videorc_app_core::studio::performance_check as perf;
 use videorc_app_core::studio::settings::SettingWrite;
 use videorc_app_core::studio::source_selection::SourceKind;
@@ -1325,8 +1326,7 @@ impl FirstRunScreen {
         let vertical = self.orientation == Orientation::Vertical;
         let (camera_gap, screen_gap) = look_gaps(self, &snapshot);
         let locked = fr::replay_locked(&snapshot.session.status);
-        LAYOUT_PRESET_LABELS
-            .iter()
+        one_camera_layouts()
             .filter(|(layout, _)| layout.starts_with("vertical-") == vertical)
             .map(|(layout, label)| {
                 let reason = if needs_camera(layout) && camera_gap.is_some() {
@@ -1479,6 +1479,13 @@ fn grant_missing(status: &MediaAccessStatus) -> bool {
             | MediaAccessStatus::Denied
             | MediaAccessStatus::Restricted
     )
+}
+
+/// The layouts first-run setup offers: it sets up one camera.
+fn one_camera_layouts() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    LAYOUT_PRESET_LABELS
+        .iter()
+        .filter(|(layout, _)| !TWO_CAMERA_LAYOUT_PRESETS.contains(layout))
 }
 
 /// `shapeApplies`: only the picture-in-picture layouts draw the camera's
@@ -2535,7 +2542,7 @@ fn look_body(
     let card_w = (LOOK_WIDTH - 8. * f32::from(columns - 1)) / f32::from(columns);
     let inner = card_w - 18.;
     let mut layouts = div().grid().grid_cols(columns).gap(px(8.));
-    for (index, (layout, label)) in LAYOUT_PRESET_LABELS.iter().enumerate() {
+    for (index, (layout, label)) in one_camera_layouts().enumerate() {
         if layout.starts_with("vertical-") != vertical {
             continue;
         }

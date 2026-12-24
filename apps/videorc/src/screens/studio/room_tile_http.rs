@@ -16,7 +16,7 @@ use videorc_app_core::studio::room_frames::{
 
 /// The tiles' HTTP client: loopback only, no proxy, no redirects, a short
 /// connect; idle connections are kept a while for the next poll.
-pub(super) fn tile_client() -> Result<reqwest::Client> {
+pub(crate) fn tile_client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -31,7 +31,7 @@ pub(super) fn tile_client() -> Result<reqwest::Client> {
 /// (lowercase names, as reqwest keeps them) and the body. The whole exchange
 /// has `deadline`; a body over `max_bytes` is refused, by its length before
 /// it is read, and while it is read.
-async fn tile_get(
+pub(crate) async fn tile_get(
     client: &reqwest::Client,
     port: u16,
     path: &str,

@@ -3,20 +3,28 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import {
+  CLOSE,
   FIXTURE_COLOURS,
   SCENE_SAMPLE,
   assessCameraFile,
   assessCutOutput,
+  assessFlashLags,
   assessLayoutRuns,
+  assessOneCapture,
   assessPoolRecording,
   assessReadyCameras,
   assessSameFrameCuts,
   cameraInColour,
   cameraRuns,
   counterDistance,
+  flashLags,
   layoutRuns,
   numberedFixtureCameraId,
-  readFrames
+  pictureOffset,
+  readClicks,
+  readFlashes,
+  readFrames,
+  readFramings
 } from './multi-camera-smoke.mjs'
 import { isFixtureDeviceId } from './smoke-fixture-devices.mjs'
 
@@ -55,6 +63,28 @@ test('a frame says which camera it is and which of its frames', () => {
   assert.deepEqual(cameraRuns(frames.slice(0, 1).concat(frames.slice(0, 1))), [
     { camera: 1, start: 0, frames: 2 }
   ])
+})
+
+test('a frame says whether it is the whole camera or its close-up', () => {
+  const plain = Buffer.from(Array.from({ length: 20 }, () => FIXTURE_COLOURS[0]).flat())
+  const whole = Buffer.concat([sample(1, 5), plain])
+  const code = sample(1, 6)
+  const close = Buffer.concat([code.subarray(0, 60), plain, code.subarray(60)])
+  const other = Buffer.concat([plain, plain, plain])
+  assert.deepEqual(readFramings(Buffer.concat([whole, close, other])), [
+    frame(1, 5),
+    frame(CLOSE, 6),
+    frame(null, null)
+  ])
+})
+
+test('cuts to a close-up leave the camera open', () => {
+  const cuts = [
+    { frame: 90, counter: 100 },
+    { frame: 150, counter: 161 }
+  ]
+  assert.deepEqual(assessOneCapture(cuts), [])
+  assert.match(assessOneCapture([cuts[0], { frame: 150, counter: 12 }])[0], /opened again/)
 })
 
 test('the pool recording: one camera only, and it kept running while off air', () => {
@@ -153,4 +183,56 @@ test("a camera's own file shows that camera only, and never stands still", () =>
   assert.match(judge([...run(2, 40), frame(null, null)])[0], /shows \[2,null\]/)
   const stuck = Array.from({ length: 31 }, () => frame(2, 40))
   assert.match(judge([...run(2, 40), ...stuck])[0], /stands still for 30 frames/)
+})
+
+test('flashes and clicks are read where they begin', () => {
+  const lit = (camera, level) => [...FIXTURE_COLOURS[camera - 1], level, level, level]
+  const fading = [235, 220, 180, 120, 60]
+  const bytes = Buffer.from(
+    [
+      ...[235, 200, 32, 32].map((level) => lit(1, level)),
+      ...fading.map((level) => lit(1, level)),
+      ...[32, 32].map((level) => lit(2, level)),
+      ...fading.map((level) => lit(2, level))
+    ].flat()
+  )
+  // The one that was lit already when the file begins has no beginning.
+  assert.deepEqual(readFlashes(bytes, 10), [
+    { camera: 1, seconds: 0.4 },
+    { camera: 2, seconds: 1.1 }
+  ])
+  const samples = new Float32Array(2000)
+  for (const at of [100, 1100]) samples.set([0.6, -0.4, 0.3, -0.12], at)
+  assert.deepEqual(readClicks(samples, 1000), [0.1, 1.1])
+})
+
+test('a clap more than a frame from its click fails, early or late', () => {
+  const clicks = [1, 2, 3, 4]
+  const lags = (one, two) =>
+    flashLags(
+      [
+        { camera: 1, seconds: 1 + one },
+        { camera: 1, seconds: 2 + one },
+        { camera: 2, seconds: 3 + two },
+        { camera: 2, seconds: 4 + two }
+      ],
+      clicks,
+      [1, 2]
+    )
+  assert.deepEqual(lags(0.04, 0.16), { 1: [40, 40], 2: [160, 160] })
+  assert.deepEqual(assessFlashLags(lags(0.02, -0.03), { fps: 30 }), [])
+  assert.equal(assessFlashLags(lags(0.04, 0.02), { fps: 30 }).length, 1)
+  assert.equal(assessFlashLags(lags(0.02, -0.05), { fps: 30 }).length, 1)
+  assert.equal(assessFlashLags({ 1: [0, 0], 2: [0] }, { fps: 30 }).length, 1)
+})
+
+test('a camera file is measured against Combined at the same moments', () => {
+  const run = (camera, from, length) =>
+    Array.from({ length }, (_, index) => frame(camera, (from + index) % 65_536))
+  const combined = [...run(1, 100, 30), ...run(2, 65_530, 30)]
+  const offset = (file, camera) => pictureOffset(combined, file, { camera })
+  assert.equal(offset(run(1, 100, 60), 1), 0)
+  assert.equal(offset(run(1, 97, 60), 1), -3)
+  assert.equal(offset(run(2, 65_502, 60), 2), 2)
+  assert.equal(offset(run(3, 0, 60), 3), null)
 })

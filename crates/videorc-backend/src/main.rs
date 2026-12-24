@@ -44,13 +44,18 @@ mod buddy_pet_store;
 mod buddy_sprite;
 mod camera_background;
 mod camera_capture;
+mod camera_clap;
+mod camera_close_up;
 mod camera_cut;
 #[cfg(target_os = "macos")]
 mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
 mod camera_pool;
+mod camera_sync;
+mod camera_sync_check;
 mod camera_system_effect;
+mod camera_topology;
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod camera_yuyv;
 mod canvas_pace;
@@ -299,6 +304,8 @@ mod sound_player;
 mod sound_store;
 mod source_audio_tap;
 mod source_iso;
+#[cfg(target_os = "linux")]
+mod source_iso_linux;
 mod source_mask;
 mod source_registry;
 mod source_status;
@@ -353,6 +360,8 @@ mod windows_capture_owner;
 mod windows_com_lifetime;
 #[cfg(target_os = "windows")]
 mod windows_crash_dump;
+#[cfg(any(target_os = "windows", test))]
+mod windows_d3d11_cameras;
 #[allow(dead_code)]
 mod windows_d3d11_capture;
 #[allow(dead_code)]
@@ -6661,6 +6670,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.camera.stop"
         // Plan 279 M2b: admits the ready cameras' opens, never waits for them.
         | "cameras.ready.set"
+        // Plan 279 M8: starts or ends the Sync check, never waits for it.
+        | "cameras.syncCheck.start"
+        | "cameras.syncCheck.cancel"
         // Plan 279 M3: the hot cut.
         | "compositor.cameraCut"
         | "preview.screen.start"
@@ -6692,6 +6704,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "test.point.utterance"
         // Plan 278 F1's screen side: the debug one-frame probe.
         | "test.screenFrames.probe"
+        // Plan 278 F1's camera side: the debug reader probe.
+        | "test.cameraFrames.probe"
         // Plan 278 F3a: the debug ONNX Runtime probe.
         | "test.mlRuntime.probe"
         | "sessions.rename"
@@ -7060,6 +7074,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "preview.debug.sample"
         | "preview.camera.status"
         | "cameras.status"
+        | "cameras.syncCheck.get"
         | "preview.screen.status"
         | "audio.meter.probeNative"
         | "scene.get"
@@ -16323,7 +16338,7 @@ async fn handle_text_message_with_role(
                             refused.to_string(),
                         );
                     }
-                    match camera_cut::cut_to_camera(state, &params.camera_id).await {
+                    match camera_cut::cut_to(state, &params.camera_id, params.close_up).await {
                         Ok(result) => ServerResponse::ok(command.id, result),
                         Err(refusal) => ServerResponse::error(
                             command.id,
@@ -16344,6 +16359,23 @@ async fn handle_text_message_with_role(
         "cameras.status" => {
             ServerResponse::ok(command.id, camera_pool::cameras_status(state).await)
         }
+        "cameras.syncCheck.start" => {
+            match serde_json::from_value::<videorc_protocol::cameras::CameraSyncCheckParams>(
+                command.params,
+            ) {
+                Ok(params) => match camera_sync_check::start(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err((code, message)) => ServerResponse::error(command.id, code, message),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "cameras.syncCheck.cancel" => {
+            ServerResponse::ok(command.id, camera_sync_check::cancel(state))
+        }
+        "cameras.syncCheck.get" => ServerResponse::ok(command.id, camera_sync_check::status(state)),
         "preview.screen.start" => {
             match serde_json::from_value::<protocol::PreviewScreenStartParams>(command.params) {
                 Ok(params) => {
@@ -16826,6 +16858,18 @@ async fn handle_text_message_with_role(
                 Ok(params) => {
                     ServerResponse::ok(command.id, screen_frames::probe(state, params).await)
                 }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.cameraFrames.probe" => {
+            match serde_json::from_value::<protocol::CameraFramesProbeParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    preview_camera::camera_frames::probe(state, params).await,
+                ),
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }

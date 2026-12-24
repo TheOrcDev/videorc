@@ -149,6 +149,23 @@ After the review changes (measured row heights) and #3427, with another build ru
 
 Repeat the test-window numbers with `cargo test -p videorc-app --release -- --ignored --nocapture a_library_frame_by_rows`. The page's own facts are still worked out for every recording each frame, 1.3 to 1.8 ms at 500.
 
+## Launch: the app waited on PowerShell · 2026-12-23
+
+Seven saved launches on this PC show the backend's READY line 0.57 to 1.1 s before the app acted on it. In between, the supervisor re-read the backend's identity for the owned-process ledger (`refresh_wrapper_identity`), and on Windows that started PowerShell. It had started one already right after the spawn, before it read the backend's stdout. One PowerShell takes about 550 ms here, the first about 1,070 ms. The liveness check beside it started `tasklist`.
+
+Both now ask Windows directly (`crates/videorc-app-core/src/process_windows.rs`, `OpenProcess`, `GetProcessTimes` and `QueryFullProcessImageNameW`, about 0.2 ms). The start time is printed in the same ticks, so a ledger from an earlier version still matches. The path matches for a normal launch; it differs only for one through a junction or in another letter case. A path outside the console's code page, which PowerShell garbled, is now read whole.
+
+The app's own supervisor starting the release backend, debug build of the supervisor, no window, order before, after, after, before, four launches each:
+
+| Spawn to Ready  | Before          | After       |
+| --------------- | --------------- | ----------- |
+| A new profile   | 1,214, 978 ms   | 329, 322 ms |
+| A returning one | 923 to 1,121 ms | 63 to 70 ms |
+
+The GPUI app in release, `perf:gpui` launches, order before, after, after, before, three each. From the process start to the first Preview frame: 1,161, 1,192, 1,121 and 1,007, 1,081, 1,007 ms before; 962, 495, 499 and 499, 505, 492 ms after. The 962 is the first start of that binary, whose window also took twice as long to open.
+
+A new profile creates its database, about 250 ms. `perf:gpui` launches with a new profile each time, so its launch numbers include that, and a daily launch is quicker than it says.
+
 ## Shared performance follow-up
 
 Use [Plan 261](https://github.com/TheOrcDev/videorc/blob/b7924d69d/plans/261-make-the-app-100x-faster.md) for these existing work items. Run the same workload on each OS and compare changes within each machine. Pick the largest measured delay first. These are separate follow-ups outside the Windows recording patch.

@@ -41,6 +41,7 @@ use videorc_protocol::{
 };
 
 use super::backend::StudioBackend;
+use super::camera_sync::SyncCheckHold;
 use super::clips::{self, CameraReport, ClipsWait, WaitInput};
 use super::clips_ring::{self, ClipsCommand, ClipsRing, ClipsView, StudioFacts};
 use super::fixed_picture::ring_keeps_its_picture;
@@ -90,7 +91,7 @@ pub(super) struct ClipsCore {
     pub(super) due: Option<Instant>,
     /// Commands the pass runs (a stop, a restart), queued where they came
     /// from (a publish, an event) because they await requests.
-    queued: Vec<ClipsCommand>,
+    pub(super) queued: Vec<ClipsCommand>,
     /// `recordBlockedReason` and `replayGrantWait` at the last publish.
     record_blocked: Option<String>,
     wait: Option<ClipsWait>,
@@ -118,12 +119,20 @@ pub(super) struct ClipsCore {
     /// `roomOpenHoldRef`: Open the room is on its way, so the ring stays off
     /// as if the room already held the camera.
     room_opening: bool,
+    /// A Sync check is asked for or runs: it needs the microphone.
+    pub(super) sync_check: SyncCheckHold,
 }
 
 impl ClipsCore {
     /// The OS's grants as the app last read them (`None` until it has).
     pub(super) fn media(&self) -> Option<&MediaAccessSnapshot> {
         self.media.as_ref()
+    }
+
+    /// The backend went away, and with it its ready list and its Sync check.
+    pub(super) fn forget_backend(&mut self) {
+        self.ring.forget_camera_clock();
+        self.sync_check.forget_backend();
     }
 
     /// The replacement Record/Go Live session carries its own armed ring.
@@ -156,6 +165,7 @@ impl Default for ClipsCore {
             room_holds_camera: false,
             room_open: false,
             room_opening: false,
+            sync_check: SyncCheckHold::default(),
         }
     }
 }
@@ -266,7 +276,7 @@ impl Inner {
             start_pending: start_in_flight || self.session.start_pending(),
             stop_pending: stop_in_flight || self.session.stop_pending(),
             layout_awaiting_proof: self.scenes.switch.awaits_proof(),
-            performance_check_hold: self.performance.hold,
+            check_hold: self.performance.hold || self.clips.sync_check.held(),
             room_holds_camera: self.clips.room_holds_camera || self.clips.room_opening,
             record_blocked: self.clips.record_blocked.is_some(),
             wait: self.clips.wait,
@@ -617,6 +627,12 @@ impl<B: StudioBackend> Studio<B> {
                             None,
                         )
                         .map(|mut params| {
+                            crate::cameras::ids::say_off_at_start(
+                                &mut params.layout,
+                                &view.capture.sources,
+                                &inner.sources.devices.devices,
+                                &view.studio,
+                            );
                             // As a Record start sends it (`start_scene`), and
                             // as Electron's `startBufferOnlySession` did: the
                             // committed scene with the working background.
@@ -896,12 +912,18 @@ impl<B: StudioBackend> Studio<B> {
             // The mark with the capture config it is read with.
             let mark: ReloadMark = inner.reload_mark();
             let view = inner.settings_view();
-            let params = preview_scene::studio_scene_params(
+            let mut params = preview_scene::studio_scene_params(
                 &view.capture,
                 &view.studio,
                 &inner.sources.devices.devices,
                 false,
                 &inner.exclusion.wanted,
+            );
+            crate::cameras::ids::say_off_at_start(
+                &mut params.layout,
+                &view.capture.sources,
+                &inner.sources.devices.devices,
+                &view.studio,
             );
             let Ok(mut params) = serde_json::to_value(&params) else {
                 return Ok(());
@@ -928,7 +950,7 @@ impl<B: StudioBackend> Studio<B> {
             .clone()
             .and_then(|scene| serde_json::from_value::<videorc_protocol::Scene>(scene).ok())
         {
-            self.lock().sources.set_scene(committed);
+            self.lock().land_scene(committed);
             self.publish();
         }
         let background = scene
@@ -1052,13 +1074,47 @@ impl<B: StudioBackend> Studio<B> {
         let commands = {
             let mut inner = self.lock();
             let facts = inner.clips_facts(false, false);
-            inner.clips.ring.step_aside_for_room(&facts)
+            inner.clips.ring.step_aside(&facts)
         };
         if !commands.is_empty() {
             self.run_clips(commands).await;
             self.wait_for_recording_idle(RING_STEP_ASIDE_WAIT).await;
         }
         hold
+    }
+
+    /// A Sync check is about to be asked for: the backend refuses it beside the
+    /// ring. A start on its way is answered first; the hold lets no other go.
+    pub(super) async fn clips_step_aside_for_sync_check(&self) {
+        let deadline = Instant::now() + RING_STEP_ASIDE_WAIT;
+        while self.lock().clips.ring.start_in_flight() && Instant::now() < deadline {
+            tokio::time::sleep(IDLE_POLL).await;
+        }
+        let (runs, commands) = {
+            let mut inner = self.lock();
+            let facts = inner.clips_facts(false, false);
+            let commands = inner.clips.ring.step_aside(&facts);
+            (facts.recording_replay_only, commands)
+        };
+        // A stop on its way needs no second one, but it has to be over.
+        if runs {
+            self.run_clips(commands).await;
+            self.wait_for_recording_idle(RING_STEP_ASIDE_WAIT).await;
+        }
+    }
+
+    /// Changes the Sync check's hold on the ring; one that ends lets it pass
+    /// again. The delay leaves what the check found time to be sent first.
+    pub(super) fn change_sync_check_hold(&self, change: impl FnOnce(&mut SyncCheckHold)) {
+        let ended = {
+            let mut inner = self.lock();
+            let held = inner.clips.sync_check.held();
+            change(&mut inner.clips.sync_check);
+            held && !inner.clips.sync_check.held()
+        };
+        if ended {
+            self.schedule_clips(vec![ClipsCommand::Schedule(clips_ring::PASS_DELAY)]);
+        }
     }
 
     pub(super) fn clips_room_open(&self) -> bool {

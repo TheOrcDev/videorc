@@ -13,6 +13,7 @@
 
 pub mod backend_proof;
 pub mod buddy_pet;
+pub mod camera_timing;
 pub mod cameras;
 pub mod captions;
 pub mod cloud_recording_run;
@@ -710,6 +711,11 @@ pub struct LayoutSettings {
     /// look. Nothing renders from it until the camera effect stage (S3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_background: Option<CameraBackground>,
+    /// Plan 279 M11: the main camera box shows a closer framing of its camera.
+    /// A cut sets it with the camera; a scene that has none shows the camera
+    /// as the Lens frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_close_up: Option<cameras::CameraCloseUp>,
     #[serde(default = "default_layout_preset")]
     pub layout_preset: LayoutPreset,
     #[serde(default = "default_camera_transform_mode")]
@@ -1709,6 +1715,50 @@ pub struct ScreenFramesProbeResult {
     pub luma: Vec<u8>,
 }
 
+/// `test.cameraFrames.probe` (debug builds with the smoke switch only, plan
+/// 278 F1's camera side): read one open camera for `durationMs` (default
+/// 2000, at most 5000) at up to `hz`, as a vision worker does, and answer
+/// counts and sizes only. Never a picture.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CameraFramesProbeParams {
+    pub hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Which open camera; the main one without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraFramesProbeResult {
+    /// The camera was open when the read began. Everything else is zero
+    /// without it.
+    pub open: bool,
+    /// The capture stopped or was replaced before the time was over.
+    pub ended: bool,
+    pub elapsed_ms: u64,
+    /// The frames the outputs draw.
+    pub frames: u64,
+    pub fps: f64,
+    /// Frames the camera published in between that the reader never took.
+    pub skipped: u64,
+    pub raw: u64,
+    pub processed: u64,
+    pub cover: u64,
+    /// The newest frame's size and whether it had no CPU bytes (macOS).
+    pub width: u32,
+    pub height: u32,
+    pub zero_copy: bool,
+    /// Frames whose pixels couldn't be read.
+    pub unreadable: u64,
+    /// The small grey copies from before the background effect.
+    pub grey_frames: u64,
+    pub grey_width: u32,
+    pub grey_height: u32,
+}
+
 /// `test.mlRuntime.probe` (debug builds with the smoke switch only, plan 278
 /// F3a): load the bundled ONNX Runtime and run the committed identity model.
 /// `version` and the identity's `input`/`output` when it ran; otherwise
@@ -1842,6 +1892,7 @@ pub fn default_layout_settings() -> LayoutSettings {
         camera_aspect: default_camera_aspect(),
         camera_look: Default::default(),
         camera_background: None,
+        camera_close_up: None,
         camera_chroma_key_enabled: false,
         camera_chroma_key_color: default_camera_chroma_key_color(),
         camera_chroma_key_similarity_pct: default_camera_chroma_key_similarity_pct(),

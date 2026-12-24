@@ -47,7 +47,9 @@ use super::source_selection::{
     source_selection_change_events,
 };
 use super::{Connection, Inner, SettingWrite, Studio, StudioBackend, capture_config, keys};
+use crate::cameras::ids::name_selection;
 use crate::notices::{NoticeAction, NoticeCommand, NoticeLifetime, ToastRequest};
+use crate::scenes::cameras::SceneCamera;
 use crate::scenes::model::{SceneMicrophone, visual_sources, without_scene_app};
 use crate::scenes::v2::shows_from_sources;
 use crate::scenes::window::{AppWindowFailure, SceneAppState};
@@ -175,26 +177,42 @@ impl<B: StudioBackend> Studio<B> {
         kind: SourceKind,
         device_id: Option<&str>,
     ) -> Result<(), String> {
-        let picked = {
+        let (scene, previous, picked) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             let current = working_sources(inner);
+            let scene = inner.scene_shown();
+            let previous = SceneCamera::of_sources(&current);
             let devices = &inner.sources.devices.devices;
-            match kind {
+            let picked = match kind {
                 SourceKind::Capture => {
                     build_capture_sources(&current, &capture_picker_devices(devices), device_id)
                 }
                 SourceKind::Camera => {
-                    build_camera_sources(&current, &camera_picker_devices(devices), device_id)
+                    let id = device_id.map(|id| inner.camera_id_in_use(id));
+                    let mut picked = build_camera_sources(
+                        &current,
+                        &camera_picker_devices(devices),
+                        id.as_deref(),
+                    );
+                    name_selection(&mut picked, devices);
+                    picked
                 }
                 SourceKind::Microphone => build_microphone_sources(
                     &current,
                     &microphone_picker_devices(devices),
                     device_id,
                 ),
-            }
+            };
+            (scene, previous, picked)
         };
-        self.switch_source_device_live(kind, picked).await
+        let camera = SceneCamera::of_sources(&picked)
+            .filter(|_| kind == SourceKind::Camera && device_id.is_some());
+        self.switch_source_device_live(kind, picked).await?;
+        if let Some(camera) = camera {
+            self.camera_was_picked(camera, scene, previous).await;
+        }
+        Ok(())
     }
 
     /// A remote's screen (`sceneApply` with `screenId`): the capture
@@ -254,7 +272,12 @@ impl<B: StudioBackend> Studio<B> {
         // The Off, None and stand-in wishes are the app's: recorded before the
         // backend confirms only the device (plan 080 S4, plan 213 E1).
         let wish_fields: &[&str] = match kind {
-            SourceKind::Camera => &["cameraOff", "wantedCameraId", "wantedCameraName"],
+            SourceKind::Camera => &[
+                "cameraOff",
+                "cameraCloseUp",
+                "wantedCameraId",
+                "wantedCameraName",
+            ],
             SourceKind::Capture => &[
                 "captureOff",
                 "wantedScreenId",
@@ -347,6 +370,8 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn start_scene_captures(&self) {
         self.sync_picked_camera_capture().await;
         self.start_picked_screen_capture().await;
+        // Plan 279: the cameras beside it that stay ready.
+        let _ = self.send_ready_cameras().await;
     }
 
     /// Electron's `ensureNativePreviewCamera` after an idle Camera pick.
@@ -395,6 +420,7 @@ impl<B: StudioBackend> Studio<B> {
                         &view.capture_doc["layout"],
                         Some(&camera_id),
                         view.capture_doc["sources"]["cameraName"].as_str(),
+                        view.capture.camera_in_close_up,
                         &view.studio,
                         &inner.sources.devices.devices,
                     );
@@ -1077,6 +1103,13 @@ impl<B: StudioBackend> Studio<B> {
     /// returns. A resolver that fails changes nothing, and a newer device
     /// list drops the answer (its own reconcile runs).
     pub(super) async fn reconcile_working_sources(&self) {
+        self.reconcile_picked_sources().await;
+        let start_in_flight = self.start_in_flight();
+        self.follow_camera_ids(|inner| !start_in_flight && reconcile_allowed(inner))
+            .await;
+    }
+
+    async fn reconcile_picked_sources(&self) {
         let disconnected_camera_id = self
             .telemetry
             .borrow()

@@ -278,37 +278,9 @@ pub fn idle_scene_reload_failure_code(
     }
 }
 
-/// A second camera in the picture of a Windows session on the D3D11 media path,
-/// which draws one until plan 279 M10. Refused, never drawn wrong.
-#[derive(Debug, PartialEq, thiserror::Error)]
-#[error(
-    "This session can show one camera. Stop it and start again to use a scene with two cameras."
-)]
-pub struct TwoCamerasNeedRestart;
-
-async fn refuse_a_second_camera(state: &AppState, scene: &Scene) -> Result<()> {
-    let two = scene.sources.iter().any(|source| {
-        source.visible && videorc_protocol::cameras::is_other_camera_source_id(&source.id)
-    });
-    let one_only = two
-        && state
-            .recording
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(crate::recording::ActiveRecording::draws_one_camera);
-    if one_only {
-        return Err(TwoCamerasNeedRestart.into());
-    }
-    Ok(())
-}
-
 /// The response code for a failed layout apply: a typed refusal names its
 /// source kind, anything else keeps the route's own code.
 pub fn layout_failure_code(error: &anyhow::Error, fallback: &'static str) -> &'static str {
-    if error.downcast_ref::<TwoCamerasNeedRestart>().is_some() {
-        return videorc_protocol::cameras::TWO_CAMERAS_NEED_RESTART_CODE;
-    }
     if let Some(not_ready) = error.downcast_ref::<LayoutSourceNotReady>() {
         return not_ready.code();
     }
@@ -1259,7 +1231,6 @@ async fn apply_scene_transaction(
         .in_layout(&mut params.layout);
     let target_sources = target_sources_override.unwrap_or(&params.sources);
     let scene = scene_from_capture_config(params.clone());
-    refuse_a_second_camera(state, &scene).await?;
     // A screen the vertical leg draws is needed like a composed one: it is
     // started (or switched to) before the commit and kept after it.
     let needs = transaction_source_needs(&scene, &params.sources, screen_demand);
@@ -1446,7 +1417,6 @@ async fn apply_simulcast_leg_request(
         .await
         .in_layout(&mut params.layout);
     let scene = scene_from_capture_config(params.clone());
-    refuse_a_second_camera(state, &scene).await?;
     apply_simulcast_leg_scene(state, &params, scene, requested_intent_id).await
 }
 
@@ -4746,6 +4716,7 @@ mod tests {
             source_visibility: Default::default(),
             camera_look: Default::default(),
             camera_background: None,
+            camera_close_up: None,
             camera_chroma_key_enabled: false,
             camera_chroma_key_color: "#00FF00".to_string(),
             camera_chroma_key_similarity_pct: 40,

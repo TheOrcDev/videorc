@@ -2173,7 +2173,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2226,7 +2226,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2291,7 +2291,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2344,7 +2344,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2399,7 +2399,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2442,7 +2442,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2503,7 +2503,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2552,7 +2552,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2613,7 +2613,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2662,7 +2662,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2725,7 +2725,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2776,7 +2776,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2843,7 +2843,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2898,7 +2898,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -2933,7 +2933,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "f32le",
       "-ar",
@@ -2961,7 +2961,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -2984,7 +2984,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "f32le",
       "-ar",
@@ -3012,7 +3012,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3047,7 +3047,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "f32le",
       "-ar",
@@ -3075,7 +3075,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3098,7 +3098,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "f32le",
       "-ar",
@@ -3126,7 +3126,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3161,7 +3161,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-fflags",
       "nobuffer",
       "-flags",
@@ -3179,7 +3179,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3202,7 +3202,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-fflags",
       "nobuffer",
       "-flags",
@@ -3220,7 +3220,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3255,7 +3255,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "avfoundation",
       "-videorc_audio_uid",
@@ -3279,7 +3279,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3302,7 +3302,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "avfoundation",
       "-videorc_audio_uid",
@@ -3326,7 +3326,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3361,7 +3361,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "avfoundation",
       "-thread_queue_size",
@@ -3385,7 +3385,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3408,7 +3408,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "avfoundation",
       "-thread_queue_size",
@@ -3432,7 +3432,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3467,7 +3467,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "dshow",
       "-audio_buffer_size",
@@ -3493,7 +3493,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3516,7 +3516,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "dshow",
       "-audio_buffer_size",
@@ -3542,7 +3542,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3577,7 +3577,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "pulse",
       "-sample_rate",
@@ -3607,7 +3607,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3630,7 +3630,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-f",
       "pulse",
       "-sample_rate",
@@ -3660,7 +3660,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3719,7 +3719,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3766,7 +3766,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3825,7 +3825,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3872,7 +3872,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -3921,7 +3921,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -3958,7 +3958,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4013,7 +4013,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4056,7 +4056,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4111,7 +4111,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4154,7 +4154,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4211,7 +4211,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4256,7 +4256,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4317,7 +4317,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4366,7 +4366,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4427,7 +4427,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4476,7 +4476,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4537,7 +4537,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4586,7 +4586,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4637,7 +4637,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4676,7 +4676,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4733,7 +4733,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4778,7 +4778,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4835,7 +4835,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4880,7 +4880,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -4939,7 +4939,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -4986,7 +4986,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5049,7 +5049,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5100,7 +5100,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5150,7 +5150,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5188,7 +5188,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5238,7 +5238,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5276,7 +5276,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5321,7 +5321,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5354,7 +5354,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5400,7 +5400,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5434,7 +5434,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5480,7 +5480,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5514,7 +5514,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5562,7 +5562,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5598,7 +5598,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",
@@ -5650,7 +5650,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none"
+      "FaceTime HD Camera:none"
     ]
   ],
   [
@@ -5690,7 +5690,7 @@
       "-framerate",
       "30",
       "-i",
-      "0:none",
+      "FaceTime HD Camera:none",
       "-thread_queue_size",
       "4",
       "-f",

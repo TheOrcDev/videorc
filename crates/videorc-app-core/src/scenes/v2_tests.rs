@@ -1003,6 +1003,7 @@ fn default_scenes_wait_for_the_main_display_and_take_it_once() {
         on_stream_id: "default-screen-camera".into(),
         pending_shortcuts: None,
         vertical_layouts_repaired: false,
+        camera: None,
     };
     let first = MainDisplay {
         id: "screen:1".into(),
@@ -1332,6 +1333,7 @@ fn good_library() -> SceneLibrary {
         on_stream_id: "default-screen-only".into(),
         pending_shortcuts: None,
         vertical_layouts_repaired: false,
+        camera: None,
     }
 }
 

@@ -88,6 +88,8 @@ pub mod camera_background_migration;
 pub mod camera_background_view;
 pub mod camera_frame_rate;
 pub mod camera_low_light;
+pub mod camera_sync;
+pub mod cameras;
 pub mod captions_readiness;
 pub mod capture_config;
 pub mod chat_commands_store;
@@ -638,6 +640,9 @@ pub struct SmokeSceneBannersParitySeed {
     /// Seed 10 background slots and open the "Replace which background?"
     /// dialog on ImagesPanel without blocking on the OS file picker (P588).
     pub open_replace_background: Option<bool>,
+    /// Plan 279: the scene's sources, for a scene with several cameras before
+    /// a backend builds one.
+    pub sources: Option<Vec<videorc_protocol::SceneSource>>,
 }
 
 /// Everything the Studio knows, as one value. The other areas add their
@@ -1256,6 +1261,7 @@ impl Inner {
                 &view.capture_doc["layout"],
                 view.capture.sources.camera_id.as_deref(),
                 view.capture.camera_name.as_deref(),
+                view.capture.camera_in_close_up,
                 &view.studio,
                 &self.sources.devices.devices,
             ),
@@ -1265,7 +1271,19 @@ impl Inner {
             .on_stream
             .clone()
             .and_then(|id| self.stored_scene(&id));
-        vertical_stream::start_simulcast(&session, scene_on_stream.as_ref())
+        let mut leg = vertical_stream::start_simulcast(&session, scene_on_stream.as_ref())?;
+        let others = self.other_cameras_of(
+            &leg["layout"],
+            &view.capture_doc["sources"],
+            scene_on_stream.as_ref(),
+        );
+        leg["layout"] = crate::cameras::options::with_camera_looks(
+            &leg["layout"],
+            &others,
+            &view.studio,
+            &self.sources.devices.devices,
+        );
+        Some(leg)
     }
 
     /// Stages `writes` (S3.0d): refused as a whole before the snapshot is in
@@ -1403,6 +1421,11 @@ pub struct Studio<B: StudioBackend> {
     protected_windows_lock: tokio::sync::Mutex<()>,
     /// Idle camera requests run in order, each reading the newest pick.
     camera_pick_lock: tokio::sync::Mutex<()>,
+    /// Plan 279: cuts in the order they were pressed. Its own lock: a camera
+    /// that is opening holds the one above for seconds.
+    camera_cut_lock: tokio::sync::Mutex<()>,
+    /// Plan 279: ready lists, each built and sent before the next.
+    ready_list_lock: tokio::sync::Mutex<()>,
     /// Hide screen and Show screen go out in the order they were pressed.
     screen_privacy_presses: screen_privacy_press::ScreenPrivacyPresses,
     /// One settings batch in flight at a time.
@@ -1655,6 +1678,8 @@ impl<B: StudioBackend> Studio<B> {
             screen_stop_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
+            camera_cut_lock: tokio::sync::Mutex::new(()),
+            ready_list_lock: tokio::sync::Mutex::new(()),
             screen_privacy_presses: Default::default(),
             settings_flush: tokio::sync::Mutex::new(()),
             settings_retry: Notify::new(),
@@ -1958,6 +1983,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.connection = Connection::Connected {
                         pid: connection.pid,
                     };
+                    inner.scenes.switch.follow_backend(connection.pid);
                     inner.bootstrapped = false;
                     // #2786: this backend's bootstrap reconciles again.
                     inner.sources.working_sources_reconciled = false;
@@ -2044,7 +2070,7 @@ impl<B: StudioBackend> Studio<B> {
                 }
             }
             BackendEvent::SceneChanged(scene) => {
-                self.lock().sources.set_scene(*scene);
+                self.lock().land_scene(*scene);
                 self.publish();
             }
             BackendEvent::DevicesChanged(devices) => {
@@ -2113,6 +2139,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.sources.forget_devices();
                     inner.srt_input.forget();
                     inner.models.forget();
+                    inner.clips.forget_backend();
                 }
                 self.forget_remote_connection();
                 self.agent_lock().forget_connection();
@@ -2180,6 +2207,12 @@ impl<B: StudioBackend> Studio<B> {
             // Plan 268: the countdown ended on a scene; it goes on stream.
             BackendEvent::Untyped { event, payload } if event == countdown::FINISHED_EVENT => {
                 self.countdown_finished(&payload);
+            }
+            // Plan 279 M8: Clips stay off while a Sync check runs.
+            BackendEvent::Untyped { event, payload }
+                if event == crate::cameras::sync::CHECK_CHANGED_EVENT =>
+            {
+                self.sync_check_changed(&payload);
             }
             // A takeover went on air or ended: its microphone mute follows.
             BackendEvent::Untyped { event, payload }
@@ -2436,10 +2469,6 @@ impl<B: StudioBackend> Studio<B> {
                 Ok(devices) => inner.sources.set_devices(devices),
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
-            match scene {
-                Ok(scene) => inner.sources.set_scene(scene),
-                Err(error) => self.note_error(&mut inner, "scene.get", &error),
-            }
             match settings {
                 Ok(snapshot) => {
                     let pending = inner.journal.keys();
@@ -2452,6 +2481,11 @@ impl<B: StudioBackend> Studio<B> {
                         self.schedule_settings_retry(&mut inner);
                     }
                 }
+            }
+            // After the settings: they say by which ids the app knows the cameras.
+            match scene {
+                Ok(scene) => inner.land_scene(scene),
+                Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             match status {
                 Ok(status) => {
@@ -2856,7 +2890,7 @@ impl<B: StudioBackend> Studio<B> {
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
             match scene {
-                Ok(scene) => inner.sources.set_scene(scene),
+                Ok(scene) => inner.land_scene(scene),
                 Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             effects
@@ -2883,7 +2917,7 @@ impl<B: StudioBackend> Studio<B> {
         let result = {
             let mut inner = self.lock();
             let devices = devices.map(|devices| inner.sources.set_devices(devices));
-            let scene = scene.map(|scene| inner.sources.set_scene(scene));
+            let scene = scene.map(|scene| inner.land_scene(scene));
             if let Err(error) = &devices {
                 self.note_error(&mut inner, "devices.list", error);
             }
@@ -3365,6 +3399,12 @@ impl<B: StudioBackend> Studio<B> {
                     streaming,
                 )
                 .map(|mut params| {
+                    crate::cameras::ids::say_off_at_start(
+                        &mut params.layout,
+                        &view.capture.sources,
+                        &inner.sources.devices.devices,
+                        &view.studio,
+                    );
                     // Go Live's settled output: the recording rides the
                     // stream's one encode, or the stepped-down profile.
                     if let Some(video) = output_video {
@@ -3372,6 +3412,10 @@ impl<B: StudioBackend> Studio<B> {
                     }
                     params.requested_at_ms = Some(requested_at_ms);
                     params.scene = scene;
+                    // The session's sources serve both streams.
+                    if let Some(leg) = &simulcast {
+                        inner.add_vertical_cameras(&mut params.sources, &params.layout, leg);
+                    }
                     params.simulcast = simulcast;
                     // Electron's replayArmed: the replacement session
                     // carries the ring when Record or Go Live takes over
@@ -4583,6 +4627,7 @@ impl<B: StudioBackend> Studio<B> {
                     let pending = inner.journal.keys();
                     inner.settings.hydrate_keeping(snapshot, &pending);
                     inner.settings_retry_step = 0;
+                    inner.name_scene_again();
                     true
                 }
                 Err(error) => {
@@ -5344,8 +5389,9 @@ pub fn build_start_params(
     // the D4 migration settled (`cameraOutputLayout`).
     let layout = preview_scene::camera_output_layout(
         &capture.layout,
-        capture.sources.camera_id.as_deref(),
+        &capture.sources,
         capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
         devices,
     );

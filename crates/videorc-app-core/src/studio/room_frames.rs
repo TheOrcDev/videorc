@@ -106,7 +106,7 @@ pub fn poll_is_live(poll: &FramePoll) -> bool {
 pub const POLL_DEADLINE: Duration = Duration::from_secs(2);
 pub const MAX_FRAME_BYTES: usize = 3840 * 2160 * 4 + 1024;
 
-pub(super) fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 

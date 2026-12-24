@@ -93,7 +93,7 @@ describe('separate files encoder notice (plan 200 D4)', () => {
     expect(
       separateSourceRecordingsEncoderNotice(
         config({ separateSourceRecordings: on, video: video(3840, 2160, 60) }),
-        'linux'
+        'freebsd'
       )
     ).toBeNull()
   })
@@ -200,24 +200,24 @@ describe('separate source recordings (plan 157)', () => {
     expect(params.output.recordEnabled).toBe(true)
   })
 
-  it('never arms on Linux, and says why (release test 146, plan 0001)', () => {
+  it('arms on macOS, Windows and Linux, and refuses unsupported platforms', () => {
     const armed = config({ separateSourceRecordings: { enabled: true, keepCombined: true } })
-    expect(separateSourceRecordingsIneligibility(armed, 'linux')).toBe('unsupported-platform')
-    expect(separateSourceRecordingsForSession(armed, 'linux')).toBeUndefined()
+    expect(separateSourceRecordingsIneligibility(armed, 'freebsd')).toBe('unsupported-platform')
+    expect(separateSourceRecordingsForSession(armed, 'freebsd')).toBeUndefined()
     expect(
       buildStartSessionParams({
         captureConfig: armed,
         scene,
         settings,
         devices: [],
-        platform: 'linux'
+        platform: 'freebsd'
       }).output.separateSourceRecordings
     ).toBeUndefined()
     expect(separateSourceRecordingsIneligibilityCopy('unsupported-platform')).toContain(
-      'Mac and Windows only'
+      "This computer can't save separate files"
     )
-    // macOS, Windows (#1631), and a start before runtime info arrived arm.
-    for (const platform of ['darwin', 'win32']) {
+    // macOS, Windows (#1631), Linux (plan 279 M12), and a start before runtime info arrived arm.
+    for (const platform of ['darwin', 'win32', 'linux']) {
       expect(separateSourceRecordingsIneligibility(armed, platform)).toBeNull()
       expect(separateSourceRecordingsForSession(armed, platform)).toEqual({
         enabled: true,

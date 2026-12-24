@@ -222,7 +222,7 @@ function LocalRecordingSection(): ReactElement {
   const compatibilityMessage = compatibility.blockingReason ?? compatibility.warning
   // Plan 157: the switch stays available; when the current selection cannot
   // produce both files the copy says so and the session records Combined only.
-  // Release test 146, plan 0001: only macOS and Windows can write the Screen
+  // Release test 146, plan 0001: only macOS, Windows and Linux can write the Screen
   // and Camera files, so elsewhere the switch is off, locked and says why.
   const separateUnsupported = !separateSourceRecordingsSupported(runtimeInfo?.platform)
   const separateIneligibility = separateUnsupported
