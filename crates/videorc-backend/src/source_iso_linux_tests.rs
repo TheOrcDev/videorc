@@ -8,6 +8,8 @@ use std::io::Read;
 const SIZE: (u32, u32) = (320, 180);
 const PICTURE: usize = 320 * 180 * 3 / 2;
 const FPS: u32 = 30;
+/// What a hidden Screen, or a camera under its cover, shows.
+const STILL: u8 = 255;
 
 struct Take {
     files: Arc<LinuxFiles>,
@@ -15,25 +17,32 @@ struct Take {
     epoch: Arc<OnceLock<Instant>>,
     missed: Arc<AtomicU64>,
     main_encodes: Arc<AtomicBool>,
+    hidden: Arc<AtomicBool>,
     directory: PathBuf,
     published: Arc<AtomicBool>,
 }
 
 impl Take {
     /// A Screen file and `cameras`, with a compositor that publishes 30 new
-    /// pictures a second, each filled with its own number.
+    /// pictures a second, each filled with its own number. While hidden it
+    /// publishes [`STILL`] once.
     fn new(cameras: usize) -> Self {
+        Self::with_queue(cameras, OWED_BYTES)
+    }
+
+    fn with_queue(cameras: usize, owed_bytes: usize) -> Self {
         let directory =
             std::env::temp_dir().join(format!("videorc-iso-linux-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
         let epoch = Arc::new(OnceLock::new());
-        let files = LinuxFiles::new(
+        let mut files = LinuxFiles::new(
             std::iter::once(RecordingRole::Screen.into())
                 .chain((0..cameras).map(SourceIsoFile::camera)),
             FPS,
             epoch.clone(),
             Arc::new(SourceIsoBatchStore::new(true, cameras)),
         );
+        Arc::get_mut(&mut files).unwrap().owed_bytes = owed_bytes;
         let (missed, main_encodes) = (Arc::new(AtomicU64::new(0)), Arc::default());
         let (count, open): (_, Arc<AtomicBool>) = (missed.clone(), main_encodes);
         let encodes = open.clone();
@@ -46,20 +55,26 @@ impl Take {
             .map(|_| Arc::new(Mutex::new(FrameStore::new(2))))
             .collect();
         let published = Arc::new(AtomicBool::new(true));
-        let (running, targets) = (published.clone(), stores.clone());
+        let hidden = Arc::new(AtomicBool::new(false));
+        let (running, targets, hides) = (published.clone(), stores.clone(), hidden.clone());
         std::thread::spawn(move || {
             let started = Instant::now();
             let mut sequence = 0_u64;
+            let mut was_hidden = false;
             while running.load(Ordering::Acquire) {
                 sequence += 1;
-                for store in &targets {
+                let hidden = hides.load(Ordering::Acquire);
+                let shown = if hidden { STILL } else { sequence as u8 };
+                let unchanged = hidden && was_hidden;
+                was_hidden = hidden;
+                for store in targets.iter().filter(|_| !unchanged) {
                     store.lock().unwrap().publish(
                         sequence,
                         SIZE.0,
                         SIZE.1,
                         CompositorPixelFormat::yuv420p_cpu_buffer(),
                         Instant::now(),
-                        vec![sequence as u8; PICTURE],
+                        vec![shown; PICTURE],
                     );
                 }
                 let next = started + Duration::from_secs_f64(sequence as f64 / f64::from(FPS));
@@ -72,6 +87,7 @@ impl Take {
             epoch,
             missed,
             main_encodes: open,
+            hidden,
             directory,
             published,
         }
@@ -195,6 +211,62 @@ fn stop_waits_two_seconds_for_a_busy_encoder() {
     assert!((1..30).contains(&writer.gave_way().unwrap()));
 }
 
+/// Hide screen (or a camera's cover) comes and goes while the file's pictures
+/// wait for its encoder: the still stands over just that span.
+#[test]
+fn a_still_keeps_its_place_among_waiting_pictures() {
+    let take = Take::new(0);
+    std::thread::sleep(Duration::from_millis(100));
+    let (mut writer, reader) = take.file(0, Duration::from_millis(5));
+    let epoch = Instant::now();
+    take.epoch.set(epoch).unwrap();
+    let edge = |hidden| {
+        std::thread::sleep(Duration::from_millis(300));
+        take.hidden.store(hidden, Ordering::Release);
+        (epoch.elapsed().as_secs_f64() * f64::from(FPS)) as usize
+    };
+    let (hide, show) = (edge(true), edge(false));
+    std::thread::sleep(Duration::from_millis(200));
+    take.main_encodes.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(700));
+    writer.stop_at(Instant::now());
+    writer.join();
+    let numbers = reader.join().unwrap();
+    let first = numbers.iter().position(|number| *number == STILL).unwrap();
+    let last = numbers.iter().rposition(|number| *number == STILL).unwrap();
+    let still = &numbers[first..=last];
+    assert!(still.iter().all(|number| *number == STILL), "{numbers:?}");
+    assert!(first.abs_diff(hide) <= 3, "{hide}: {numbers:?}");
+    assert!(last.abs_diff(show) <= 3, "{show}: {numbers:?}");
+    // What comes after it is new, never a picture from before.
+    assert!(numbers[last + 1] > numbers[first - 1], "{numbers:?}");
+}
+
+/// The Screen is hidden while the queue is full. The still can't get in at once,
+/// and it is the last picture for as long as the Screen stays hidden: it follows
+/// as soon as there is room, though the file is still behind.
+#[test]
+fn a_still_a_full_queue_had_no_room_for_follows_at_once() {
+    let take = Take::with_queue(0, 5 * PICTURE);
+    let (mut writer, reader) = take.file(0, Duration::from_millis(25));
+    let epoch = Instant::now();
+    take.epoch.set(epoch).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    take.hidden.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(500));
+    take.main_encodes.store(true, Ordering::Release);
+    let opened = (epoch.elapsed().as_secs_f64() * f64::from(FPS)) as usize;
+    std::thread::sleep(Duration::from_millis(700));
+    writer.stop_at(Instant::now());
+    writer.join();
+    let numbers = reader.join().unwrap();
+    let first = numbers.iter().position(|number| *number == STILL);
+    let first = first.unwrap_or(numbers.len());
+    assert!(first <= opened + 6, "{opened}: {numbers:?}");
+    assert!(numbers[first..].iter().all(|number| *number == STILL));
+    assert!(numbers.len() >= 45, "no tick is left out: {numbers:?}");
+}
+
 /// Encoders open one after the other, Combined's first.
 #[test]
 fn each_file_waits_for_the_encoders_before_it() {
@@ -224,6 +296,7 @@ fn each_file_waits_for_the_encoders_before_it() {
 /// it, and nothing goes for one bad second.
 #[test]
 fn files_give_way_to_the_main_recording_last_camera_first() {
+    const NONE: [usize; 0] = [];
     let take = Take::new(2);
     let start = Instant::now();
     take.epoch.set(start).unwrap();
@@ -243,12 +316,12 @@ fn files_give_way_to_the_main_recording_last_camera_first() {
         take.files.check_pace(start + Duration::from_secs(at));
         gone()
     };
-    assert_eq!(second(1, 30), []);
-    assert_eq!(second(3, 0), []);
-    assert_eq!(second(4, 5), [], "a repeat now and then is normal");
-    assert_eq!(second(5, 9), [], "one bad second");
-    assert_eq!(second(6, 0), []);
-    assert_eq!(second(7, 9), []);
+    assert_eq!(second(1, 30), NONE);
+    assert_eq!(second(3, 0), NONE);
+    assert_eq!(second(4, 5), NONE, "a repeat now and then is normal");
+    assert_eq!(second(5, 9), NONE, "one bad second");
+    assert_eq!(second(6, 0), NONE);
+    assert_eq!(second(7, 9), NONE);
     assert_eq!(second(8, 9), [2]);
     assert_eq!(second(9, 9), [2]);
     assert_eq!(second(10, 9), [1, 2]);
@@ -325,9 +398,8 @@ fn a_late_start_is_caught_up_and_only_a_slow_encoder_is_given_up() {
 #[test]
 fn a_full_queue_repeats_the_last_picture_and_drops_no_tick() {
     let mut owed = Owed::new(100);
-    for number in 0..5 {
-        owed.push(Some(number), 40);
-    }
+    let queued = [0, 1, 2, 3, 4].map(|number| owed.push(Some(number), 40));
+    assert_eq!(queued, [true, true, false, false, false]);
     owed.push(None, 0);
     assert_eq!((owed.ticks, owed.bytes), (6, 80));
     let mut wrote = Vec::new();

@@ -1795,12 +1795,12 @@ async fn supervise_role(
                 drop_writer(state, session_id, &taps, writer, NoFile::EncoderLimit).await;
                 return None;
             }
+            let live = !stop.load(std::sync::atomic::Ordering::Acquire);
             if linux.gave_way() == Some(0) {
-                drop_writer(state, session_id, &taps, writer, NoFile::GaveWay).await;
+                drop_writer(state, session_id, &taps, writer, NoFile::GaveWay { live }).await;
                 return None;
             }
             if let Some((frames, origin)) = linux.gave_way().zip(epoch.get().copied()) {
-                let live = !stop.load(std::sync::atomic::Ordering::Acquire);
                 report_shed(state, session_id, &writer.name, frames, fps, live);
                 let end = crate::compositor::source_iso_batch::source_iso_frame_boundary;
                 ended_at = Some(end(origin, fps, frames));
@@ -2027,6 +2027,8 @@ async fn supervise_role(
                 let _ = tap_close.await;
                 let why = if linux.refused() {
                     NoFile::EncoderLimit
+                } else if linux.gave_way().is_some() {
+                    NoFile::GaveWay { live: false }
                 } else {
                     NoFile::TooShort
                 };
@@ -2458,7 +2460,7 @@ enum NoFile {
     EncoderLimit,
     /// It gave way before its first picture.
     #[cfg(target_os = "linux")]
-    GaveWay,
+    GaveWay { live: bool },
     /// The take ended before its first picture.
     #[cfg(target_os = "linux")]
     TooShort,
@@ -2486,7 +2488,7 @@ async fn drop_writer(
             ),
         )),
         #[cfg(target_os = "linux")]
-        NoFile::GaveWay => Some((HEALTH_SHED, shed_message(&writer.name, 0, 1, true))),
+        NoFile::GaveWay { live } => Some((HEALTH_SHED, shed_message(&writer.name, 0, 1, live))),
         #[cfg(target_os = "linux")]
         NoFile::TooShort => {
             state.emit_log(
@@ -2861,189 +2863,281 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    const STAND_IN_PICTURE: usize = 320 * 180 * 3 / 2;
+
+    /// A finished Linux take of the Screen and three cameras (Desk, Overhead and
+    /// Side), 320x180 at 30 fps.
+    #[cfg(target_os = "linux")]
+    struct LinuxTake {
+        state: AppState,
+        id: String,
+        directory: PathBuf,
+        combined: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl LinuxTake {
+        /// `encoder` is what a file's stand-in for FFmpeg does between its first
+        /// picture and the rest: shell words with the file's name in `$last`.
+        /// With `main_misses`, Combined has no new pictures while the last camera
+        /// is recorded.
+        async fn record(seconds: f64, encoder: &str, main_misses: bool) -> Self {
+            use crate::compositor::source_iso_batch::CAMERA;
+            use crate::compositor::{CompositorPixelFormat, SourceIsoCameraLeg};
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            const PICTURE: usize = STAND_IN_PICTURE;
+            let state = test_state();
+            let params = base_params();
+            let id = format!("iso-linux-{}", uuid::Uuid::new_v4());
+            let directory = std::env::temp_dir().join(&id);
+            std::fs::create_dir(&directory).unwrap();
+            let script = |name: &str, text: String| {
+                let path = directory.join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path.display().to_string()
+            };
+            let ffmpeg = script(
+                "ffmpeg",
+                format!(
+                    r#"for a; do [ "$last" = -i ] && in=$a; last=$a; done
+picture() {{ head -c {PICTURE} <&3; }}
+exec 3<"$in"
+picture >"$last"
+{encoder}
+cat <&3 >>"$last"
+"#
+                ),
+            );
+            script(
+                "ffprobe",
+                format!(
+                    r#"for a; do last=$a; done
+echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"duration\":\"%.3f\"}}}}", $1 / {PICTURE} / 30 }}'
+"#
+                ),
+            );
+            let combined = directory.join("take.mkv");
+            state
+                .database
+                .create_session(&crate::storage::NewSession {
+                    id: id.clone(),
+                    title: "Linux files".into(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    mode: "record".into(),
+                    output_path: Some(combined.display().to_string()),
+                    container: Some("mkv".into()),
+                    stream_preset: None,
+                    sources: params.sources.clone(),
+                    layout: params.layout.clone(),
+                    output: params.output.clone(),
+                })
+                .unwrap();
+            let plan = SourceIsoPlan::of_cameras(true, &["Desk", "Overhead", "Side"]);
+            state
+                .database
+                .reserve_source_iso_sessions(&id, &plan.reservations(&combined))
+                .unwrap();
+            let last_camera = CAMERA + plan.cameras.len() - 1;
+            let legs = plan.cameras.iter().map(|camera| SourceIsoCameraLeg {
+                camera_id: camera.id.clone(),
+                size: (320, 180),
+            });
+            let frame_stores = CompositorSourceIsoFrameStores::new(true, legs.collect());
+            let linux_encoder = crate::recording::select_linux_h264_encoder(
+                crate::recording::LinuxH264EncoderPreference::OpenH264,
+                None,
+                None,
+            )
+            .unwrap();
+            let video = VideoSettings {
+                width: 320,
+                height: 180,
+                fps: 30,
+                ..params.output.video.clone()
+            };
+            let video_epoch = Arc::new(std::sync::OnceLock::new());
+            let mut guard = start_source_iso_writers(
+                SourceIsoStartParams {
+                    state: &state,
+                    session_id: &id,
+                    plan,
+                    combined_mkv_path: &combined,
+                    ffmpeg_path: &ffmpeg,
+                    video: &video,
+                    video_output: EncoderBridgeVideoOutput::RawYuv420p,
+                    linux_encoder: &linux_encoder,
+                    frame_stores: frame_stores.clone(),
+                    video_epoch: video_epoch.clone(),
+                    bitrate_kbps: 8000,
+                    input_topology: Default::default(),
+                    track_shift_ms: 0,
+                    keep_original_media: true,
+                    start_barrier: None,
+                },
+                Arc::new(SourceAudioTaps::default()),
+            )
+            .unwrap();
+            let runtime = guard.runtime.as_ref().unwrap();
+            let files = runtime.writers[0].linux.as_ref().unwrap().files().clone();
+            let missed = Arc::new(AtomicU64::new(0));
+            let missed_ticks = missed.clone();
+            files.follow(MainRecording {
+                encodes: Box::new(|| true),
+                picture_age: Box::new(Duration::default),
+                missed_ticks: Box::new(move || missed_ticks.load(Ordering::Acquire)),
+            });
+            guard.wait_until_ready().await.unwrap();
+            let runtime = guard.commit();
+            let origin = Instant::now();
+            video_epoch.set(origin).unwrap();
+            let cameras = frame_stores.cameras.iter().map(|camera| &camera.store);
+            let stores: Vec<_> = std::iter::once(&frame_stores.screen)
+                .chain(cameras)
+                .collect();
+            let length = Duration::from_secs_f64(seconds);
+            let mut sequence = 0;
+            while origin.elapsed() < length {
+                sequence += 1;
+                for store in &stores {
+                    store.lock().unwrap().publish(
+                        sequence,
+                        320,
+                        180,
+                        CompositorPixelFormat::yuv420p_cpu_buffer(),
+                        Instant::now(),
+                        vec![sequence as u8; PICTURE],
+                    );
+                }
+                if main_misses && frame_stores.batches.membership().active[last_camera] {
+                    missed.fetch_add(1, Ordering::AcqRel);
+                }
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+            runtime.request_stop_at(origin + length);
+            runtime.finish(&state).await;
+            Self {
+                state,
+                id,
+                directory,
+                combined,
+            }
+        }
+
+        fn said(&self, code: &str) -> Vec<String> {
+            let events = self.state.database.list_health_events(&self.id).unwrap();
+            let events = events.into_iter().filter(|event| event.code == code);
+            events.map(|event| event.message).collect()
+        }
+
+        /// The whole pictures in a file, or `None` when nothing is left of it.
+        fn pictures(&self, file: SourceIsoFile) -> Option<usize> {
+            let row = format!("{}-{}", self.id, file.slug());
+            let kept = self.state.database.session_exists(&row).unwrap();
+            let bytes = std::fs::metadata(recording_role_mkv_path(&self.combined, file));
+            assert_eq!(bytes.is_ok(), kept, "{row}");
+            let bytes = bytes.ok()?.len() as usize;
+            assert_eq!(bytes % STAND_IN_PICTURE, 0, "{row}");
+            Some(bytes / STAND_IN_PICTURE)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LinuxTake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
     /// Plan 279 M12: on Linux one file whose encoder can't open and one whose
-    /// encoder is too slow cost the take exactly those two, by name, and the
-    /// others every bit of nothing.
+    /// encoder is too slow cost the take exactly those two, by name.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_linux_files_trouble_is_its_own() {
-        use crate::compositor::{CompositorPixelFormat, SourceIsoCameraLeg};
-        use std::os::unix::fs::PermissionsExt;
-        const PICTURE: usize = 320 * 180 * 3 / 2;
-        let state = test_state();
-        let params = base_params();
-        let id = format!("iso-linux-{}", uuid::Uuid::new_v4());
-        let directory = std::env::temp_dir().join(&id);
-        std::fs::create_dir(&directory).unwrap();
-        // Stands in for FFmpeg: camera 2 is refused after it has read a picture,
-        // as a real one is, and camera 1 needs 80 ms a picture.
-        let script = |name: &str, text: String| {
-            let path = directory.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path.display().to_string()
-        };
-        let ffmpeg = script(
-            "ffmpeg",
-            format!(
-                r#"for a; do [ "$last" = -i ] && in=$a; last=$a; done
-exec 3<"$in"
-head -c {PICTURE} <&3 >"$last"
-case "$last" in *camera-3*)
+        // Camera 3 is refused after it has read a picture, as a real one is, and
+        // camera 2 needs 80 ms a picture.
+        let take = LinuxTake::record(
+            5.0,
+            r#"case "$last" in *camera-3*)
   echo "[error] [vost#0:0/libopenh264 @ 0x1] Error while opening encoder - maybe incorrect parameters" >&2
   exit 187;;
 esac
 echo "videorc-iso-in=0" >&2
 case "$last" in *camera-2*)
-  while head -c {PICTURE} <&3 >"$last.one" && [ -s "$last.one" ]; do
+  while picture >"$last.one" && [ -s "$last.one" ]; do
     cat "$last.one" >>"$last"; sleep 0.08
   done
   rm "$last.one";;
-esac
-cat <&3 >>"$last"
-"#
-            ),
-        );
-        script(
-            "ffprobe",
-            format!(
-                r#"for a; do last=$a; done
-echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"duration\":\"%.3f\"}}}}", $1 / {PICTURE} / 30 }}'
-"#
-            ),
-        );
-        let combined = directory.join("take.mkv");
-        state
-            .database
-            .create_session(&crate::storage::NewSession {
-                id: id.clone(),
-                title: "Linux files".into(),
-                started_at: chrono::Utc::now().to_rfc3339(),
-                mode: "record".into(),
-                output_path: Some(combined.display().to_string()),
-                container: Some("mkv".into()),
-                stream_preset: None,
-                sources: params.sources.clone(),
-                layout: params.layout.clone(),
-                output: params.output.clone(),
-            })
-            .unwrap();
-        let plan = SourceIsoPlan::of_cameras(true, &["Desk", "Overhead", "Side"]);
-        state
-            .database
-            .reserve_source_iso_sessions(&id, &plan.reservations(&combined))
-            .unwrap();
-        let legs = plan.cameras.iter().map(|camera| SourceIsoCameraLeg {
-            camera_id: camera.id.clone(),
-            size: (320, 180),
-        });
-        let frame_stores = CompositorSourceIsoFrameStores::new(true, legs.collect());
-        let linux_encoder = crate::recording::select_linux_h264_encoder(
-            crate::recording::LinuxH264EncoderPreference::OpenH264,
-            None,
-            None,
+esac"#,
+            false,
         )
-        .unwrap();
-        let video = VideoSettings {
-            width: 320,
-            height: 180,
-            fps: 30,
-            ..params.output.video.clone()
-        };
-        let video_epoch = Arc::new(std::sync::OnceLock::new());
-        let mut guard = start_source_iso_writers(
-            SourceIsoStartParams {
-                state: &state,
-                session_id: &id,
-                plan,
-                combined_mkv_path: &combined,
-                ffmpeg_path: &ffmpeg,
-                video: &video,
-                video_output: EncoderBridgeVideoOutput::RawYuv420p,
-                linux_encoder: &linux_encoder,
-                frame_stores: frame_stores.clone(),
-                video_epoch: video_epoch.clone(),
-                bitrate_kbps: 8000,
-                input_topology: Default::default(),
-                track_shift_ms: 0,
-                keep_original_media: true,
-                start_barrier: None,
-            },
-            Arc::new(SourceAudioTaps::default()),
-        )
-        .unwrap();
-        let runtime = guard.runtime.as_ref().unwrap();
-        let files = runtime.writers[0].linux.as_ref().unwrap().files().clone();
-        files.follow(MainRecording {
-            encodes: Box::new(|| true),
-            picture_age: Box::new(Duration::default),
-            missed_ticks: Box::new(|| 0),
-        });
-        guard.wait_until_ready().await.unwrap();
-        let runtime = guard.commit();
-        let origin = Instant::now();
-        video_epoch.set(origin).unwrap();
-        let cameras = frame_stores.cameras.iter().map(|camera| &camera.store);
-        let stores: Vec<_> = std::iter::once(&frame_stores.screen)
-            .chain(cameras)
-            .collect();
-        let mut sequence = 0;
-        while origin.elapsed() < Duration::from_secs(5) {
-            sequence += 1;
-            for store in &stores {
-                store.lock().unwrap().publish(
-                    sequence,
-                    320,
-                    180,
-                    CompositorPixelFormat::yuv420p_cpu_buffer(),
-                    Instant::now(),
-                    vec![sequence as u8; PICTURE],
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(33)).await;
-        }
-        runtime.request_stop_at(origin + Duration::from_secs(5));
-        runtime.finish(&state).await;
-
-        let events = state.database.list_health_events(&id).unwrap();
-        let said = |code: &str| -> Vec<&str> {
-            let events = events.iter().filter(|event| event.code == code);
-            events.map(|event| event.message.as_str()).collect()
-        };
-        assert_eq!(said(HEALTH_ROLE_FAILED), [""; 0]);
-        let [limit] = said(HEALTH_ENCODER_LIMIT)[..] else {
-            panic!("{events:?}");
-        };
+        .await;
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        let limit = take.said(HEALTH_ENCODER_LIMIT);
+        assert_eq!(limit.len(), 1, "{limit:?}");
         assert!(
-            limit.starts_with("Camera (Side) has no separate file"),
-            "{limit}"
+            limit[0].starts_with("Camera (Side) has no separate file"),
+            "{limit:?}"
+        );
+        assert_eq!(take.pictures(SourceIsoFile::camera(2)), None);
+        let shed = take.said(HEALTH_SHED);
+        assert_eq!(shed.len(), 1, "{shed:?}");
+        assert!(
+            shed[0].contains("The Overhead file ends at 0:0"),
+            "{shed:?}"
         );
         assert!(
-            !state
-                .database
-                .session_exists(&format!("{id}-camera-3"))
-                .unwrap()
+            shed[0].ends_with("Your main recording keeps going."),
+            "{shed:?}"
         );
-        let [shed] = said(HEALTH_SHED)[..] else {
-            panic!("{events:?}");
-        };
-        assert!(shed.contains("The Overhead file ends at 0:0"), "{shed}");
-        assert!(shed.ends_with("Your main recording keeps going."), "{shed}");
-        let pictures = |file: SourceIsoFile| {
-            let bytes = std::fs::metadata(recording_role_mkv_path(&combined, file)).unwrap();
-            assert_eq!(bytes.len() as usize % PICTURE, 0);
-            bytes.len() as usize / PICTURE
-        };
         for whole in [RecordingRole::Screen.into(), SourceIsoFile::camera(0)] {
-            assert!(
-                (150..=151).contains(&pictures(whole)),
-                "{}",
-                pictures(whole)
-            );
+            let pictures = take.pictures(whole).unwrap();
+            assert!((150..=151).contains(&pictures), "{pictures}");
         }
-        assert!((15..120).contains(&pictures(SourceIsoFile::camera(1))));
-        assert!(!recording_role_mkv_path(&combined, SourceIsoFile::camera(2)).exists());
-        std::fs::remove_dir_all(directory).unwrap();
+        let short = take.pictures(SourceIsoFile::camera(1)).unwrap();
+        assert!((15..120).contains(&short), "{short}");
+    }
+
+    /// Plan 279 M12: a file can end before its first picture, while it waits for
+    /// the encoders before it. Its notice says 0:00 and nothing is left of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linux_file_that_ends_before_its_first_picture_says_so() {
+        // Every encoder needs 1.9 s to open, one after the other.
+        let encoder = "sleep 1.9\necho videorc-iso-in=0 >&2";
+        // Combined is in trouble, so the last camera goes at 5 s: 0.7 s before
+        // its turn. The others are late, and whole.
+        let take = LinuxTake::record(6.5, encoder, true).await;
+        assert_eq!(
+            take.said(HEALTH_SHED),
+            [
+                "Your computer couldn't keep up. The Side file ends at 0:00. Your main recording keeps going."
+            ]
+        );
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        assert_eq!(take.said(HEALTH_ENCODER_LIMIT), [""; 0]);
+        assert_eq!(take.pictures(SourceIsoFile::camera(2)), None);
+        let cameras = [0, 1].map(SourceIsoFile::camera);
+        for whole in std::iter::once(RecordingRole::Screen.into()).chain(cameras) {
+            let pictures = take.pictures(whole).unwrap();
+            assert!((195..=196).contains(&pictures), "{pictures}");
+        }
+
+        // Stop at 1 s: 2 s later two cameras still wait for their turn.
+        let take = LinuxTake::record(1.0, encoder, false).await;
+        let shed = take.said(HEALTH_SHED);
+        for camera in ["Overhead", "Side"] {
+            let notice = format!("Your computer couldn't keep up. The {camera} file ends at 0:00.");
+            assert!(shed.contains(&notice), "{shed:?}");
+        }
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        for gone in [1, 2].map(SourceIsoFile::camera) {
+            assert_eq!(take.pictures(gone), None);
+        }
+        let screen = take.pictures(RecordingRole::Screen.into()).unwrap();
+        assert!((30..=31).contains(&screen), "{screen}");
     }
 
     #[cfg(unix)]

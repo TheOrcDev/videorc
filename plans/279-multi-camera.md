@@ -962,11 +962,13 @@ recording.** So on Linux the files only follow it (`source_iso_linux.rs`):
   end one at a time, the last camera first (plan 200 D1). A computer that misses
   that many with the setting off too therefore loses all its files. The files'
   FFmpegs run at a lower CPU priority, so Combined is served first.
-- After Stop a file has 2 s to finish, then keeps what it has. One without a
-  picture is not kept.
+- After Stop a file has 2 s to finish, then keeps what it has. One that ends
+  before its first picture is not kept; when that is because the computer
+  couldn't keep up, its notice says 0:00.
 - 128 MB hold about 1.4 s of 1080p30 but only 0.3 s of 4K30, so a 4K file may
-  open on a still. A picture from just before Hide screen can stand there that
-  long; nothing captured while hidden gets in.
+  open on a still. A picture from just before Hide screen can stand there until
+  the queue has room, then the hidden still follows at once; nothing captured
+  while hidden gets in.
 - No trouble of a separate file fails the take, also not at the start: a file
   that can't start is left out, with a notice.
 

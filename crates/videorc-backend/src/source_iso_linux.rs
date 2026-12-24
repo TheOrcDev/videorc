@@ -94,6 +94,7 @@ pub(crate) struct LinuxFiles {
     files: Vec<Arc<FileState>>,
     batches: Arc<SourceIsoBatchStore>,
     pace: Mutex<Pace>,
+    owed_bytes: usize,
 }
 
 struct FileState {
@@ -204,6 +205,7 @@ impl LinuxFiles {
             }),
             files,
             batches,
+            owed_bytes: OWED_BYTES,
         })
     }
 
@@ -338,19 +340,24 @@ impl<P> Owed<P> {
     }
 
     /// One more tick. `picture` is `None` when it is the last one's again; past
-    /// the cap the last one repeats too. No tick is ever left out.
-    fn push(&mut self, picture: Option<P>, bytes: usize) {
+    /// the cap the last one repeats too, and the answer is `false`: this picture
+    /// is still to come. No tick is ever left out.
+    fn push(&mut self, picture: Option<P>, bytes: usize) -> bool {
         self.ticks += 1;
         let full = self.bytes + bytes > self.cap;
         match (self.entries.back_mut(), picture) {
             (Some(last), None) => last.2 += 1,
-            (Some(last), Some(_)) if full => last.2 += 1,
+            (Some(last), Some(_)) if full => {
+                last.2 += 1;
+                return false;
+            }
             (_, Some(picture)) => {
                 self.entries.push_back((picture, bytes, 1));
                 self.bytes += bytes;
             }
             (None, None) => unreachable!("an empty queue is given a picture"),
         }
+        true
     }
 
     fn front(&self) -> Option<&P> {
@@ -523,7 +530,7 @@ fn write_file(
         let shown_at = frame.metadata.presentation_at();
         shown_at.unwrap_or(frame.captured_at) + half_a_tick >= due_at(tick)
     };
-    let mut owed: Owed<Option<Picture>> = Owed::new(OWED_BYTES);
+    let mut owed: Owed<Option<Picture>> = Owed::new(files.owed_bytes);
     let mut last: Option<Picture> = None;
     let mut taken = 0_u64;
     let mut written = 0_u64;
@@ -570,18 +577,20 @@ fn write_file(
             }
             // One of a later tick waits for it, unless there is no other.
             let new = new.filter(|new| last.is_none() || !shown_by(new, taken + 1));
-            let picture = match new {
+            match new {
+                // One the full queue has no room for is offered again: the
+                // hidden Screen's still must not wait for the picture after it.
                 Some(new) => {
-                    last = Some(new.clone());
-                    Some(Some(new))
+                    if owed.push(Some(Some(new.clone())), byte_len) {
+                        last = Some(new);
+                    }
                 }
-                None => owed.entries.is_empty().then(|| last.clone()),
-            };
-            let bytes = picture
-                .as_ref()
-                .and_then(Option::as_ref)
-                .map_or(0, |frame| frame.bytes.len());
-            owed.push(picture, bytes);
+                None => {
+                    let again = owed.entries.is_empty().then(|| last.clone());
+                    let bytes = again.iter().flatten().map(|frame| frame.bytes.len()).sum();
+                    owed.push(again, bytes);
+                }
+            }
             taken += 1;
         }
         state.owed_ticks.store(
