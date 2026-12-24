@@ -29,7 +29,14 @@ export const CAMERA_BACKGROUND_OUTPUTS = Object.freeze([
   }
 ])
 
-export const EFFECTS = Object.freeze(['off', 'slight-blur', 'strong-blur', 'image', 'all'])
+export const EFFECTS = Object.freeze([
+  'off',
+  'slight-blur',
+  'strong-blur',
+  'image',
+  'reconnect-record',
+  'all'
+])
 
 /** The bundled picture the image pass puts behind the figure (Podcast). */
 export const IMAGE_ASSET_ID = 'builtin-bg-06'
@@ -43,6 +50,9 @@ export const IMAGE_ASSET_ID = 'builtin-bg-06'
  * - camera-switch-record: the camera stopped and started again with the
  *   effect on (a new camera store), Record pressed at once; every frame
  *   from the first is scanned.
+ * - reconnect-record: the effect turned on after the camera opened without
+ *   one, then the camera restarted by the app's own recovery during a
+ *   recording; every frame scanned, before, during and after the restart.
  * - relaunch: the app quit and started again on the same profile, the
  *   camera started with the effect on and Record pressed; every frame scanned.
  */
@@ -50,6 +60,9 @@ export function passesFor(effect) {
   if (effect === 'all') {
     return ['off', 'strong-blur', 'image', 'stall', 'camera-switch-record', 'relaunch']
   }
+  // The Off pass leaves the camera open without an effect: the restart must
+  // not bring that start's setting back.
+  if (effect === 'reconnect-record') return ['off', 'reconnect-record']
   return [effect]
 }
 
@@ -70,6 +83,7 @@ export function cameraBackgroundFor(pass) {
     case 'strong-blur':
     case 'stall':
     case 'camera-switch-record':
+    case 'reconnect-record':
     case 'relaunch':
       return { mode: 'blur', blurPct: 70, edges: 'balanced' }
     default:
@@ -104,9 +118,15 @@ export function controlsMatchPass(pass, stored) {
   return true
 }
 
-/** The layout's `cameraBackground` from the renderer's stored one: none while Off, as the renderer sends it. */
+/**
+ * The layout's `cameraBackground` from the renderer's stored one: none while
+ * Off, and without what is only kept to find the camera again (plan 279 M1),
+ * as the renderer sends it. The backend refuses a layout with those two.
+ */
 export function layoutBackgroundFromControls(stored) {
-  return stored && stored.mode !== 'off' ? stored : null
+  if (!stored || stored.mode === 'off') return null
+  const { cameraName: _name, coversIds: _ids, ...background } = stored
+  return background
 }
 
 /** `--effect <name>` (or `--effect=<name>`); Off by default. */
@@ -267,4 +287,21 @@ export function finalVerdict({ effect, effectRequest, outputs, outputIds }) {
   }
   if (judged === 0) failures.push('no output was judged')
   return { ok: failures.length === 0, judged, failures, lines }
+}
+
+/**
+ * The reconnect pass's own judgement: the app's recovery really restarted the
+ * camera (`restarting` seen, a camera running after it) and the effect was on
+ * again before the recording ended.
+ * @param {{phases:string[], live:boolean, effectMode:string|undefined}} seen
+ */
+export function judgeReconnect({ phases, live, effectMode }) {
+  const failures = []
+  if (!phases.includes('restarting')) failures.push('the camera was never restarted')
+  if (!phases.includes('verifying') && !phases.includes('recovered'))
+    failures.push('the restart never finished')
+  if (!live) failures.push('no camera pictures after the restart')
+  if (effectMode !== 'blur')
+    failures.push(`the restarted camera runs ${effectMode ?? 'no effect'}, not blur`)
+  return { ok: failures.length === 0, failures }
 }

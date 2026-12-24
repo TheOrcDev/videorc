@@ -12,6 +12,7 @@ import {
   expectationFor,
   finalVerdict,
   isFullPass,
+  judgeReconnect,
   judgeStall,
   layoutBackgroundFromControls,
   neutralGroundFraction,
@@ -100,7 +101,7 @@ describe('camera background smoke plan', () => {
     assert.equal(controlChoiceFor('strong-blur'), 'strong-blur')
     assert.equal(controlChoiceFor('slight-blur'), 'slight-blur')
     assert.equal(controlChoiceFor('image'), `image:${IMAGE_ASSET_ID}`)
-    for (const pass of ['stall', 'camera-switch-record', 'relaunch'])
+    for (const pass of ['stall', 'camera-switch-record', 'reconnect-record', 'relaunch'])
       assert.equal(controlChoiceFor(pass), 'strong-blur')
   })
 
@@ -120,7 +121,11 @@ describe('camera background smoke plan', () => {
     assert.equal(controlsMatchPass('image', { ...strong, mode: 'image', assetId: 'other' }), false)
     assert.equal(layoutBackgroundFromControls(null), null)
     assert.equal(layoutBackgroundFromControls({ ...strong, mode: 'off' }), null)
-    assert.equal(layoutBackgroundFromControls(strong), strong)
+    assert.deepEqual(layoutBackgroundFromControls(strong), strong)
+    assert.deepEqual(
+      layoutBackgroundFromControls({ ...strong, cameraName: 'Desk', coversIds: ['a'] }),
+      strong
+    )
   })
 
   it('reads whether the stage applied the background from the camera status', () => {
@@ -145,6 +150,20 @@ describe('camera background smoke plan', () => {
         .applied,
       true
     )
+  })
+
+  it('asks the reconnect for a real restart with the effect back on', () => {
+    const phases = ['degraded', 'restarting', 'verifying', 'recovered']
+    assert.equal(judgeReconnect({ phases, live: true, effectMode: 'blur' }).ok, true)
+    assert.match(
+      judgeReconnect({ phases, live: true, effectMode: undefined }).failures[0],
+      /no effect, not blur/
+    )
+    assert.match(
+      judgeReconnect({ phases: ['degraded'], live: true, effectMode: 'blur' }).failures[0],
+      /never restarted/
+    )
+    assert.deepEqual(passesFor('reconnect-record'), ['off', 'reconnect-record'])
   })
 
   it('holds the stall to D6: the cover at the first capture past 500 ms, then back', () => {

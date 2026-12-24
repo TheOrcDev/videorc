@@ -52,6 +52,7 @@ import {
   expectationFor,
   finalVerdict,
   isFullPass,
+  judgeReconnect,
   judgeStall,
   layoutBackgroundFromControls,
   neutralGroundFraction,
@@ -387,12 +388,15 @@ async function runPass(pass, appHandle, setup) {
       15_000
     )
   }
-  // Warm the camera so the session's first frames already carry it.
-  await request(ws, timeoutMs, 'preview.camera.start', {
-    sources: setup.sources,
-    layout,
-    video: VIDEO
-  })
+  // Warm the camera so the session's first frames already carry it. Not for
+  // the reconnect: it must stay open as the Off pass started it.
+  if (pass !== 'reconnect-record') {
+    await request(ws, timeoutMs, 'preview.camera.start', {
+      sources: setup.sources,
+      layout,
+      video: VIDEO
+    })
+  }
   const live = await waitFor(
     async () => {
       const status = await request(ws, 5000, 'preview.camera.status')
@@ -654,6 +658,11 @@ async function runShortSession(context) {
       stall = await holdSegmentation(ws, setup, outputDirectory, expectation)
       outputs.stall = { ok: stall.ok, failures: stall.failures }
       outputs.preview = stall.preview
+    } else if (pass === 'reconnect-record') {
+      const reconnect = await reconnectDuringRecording(context)
+      outputs.reconnect = { ok: reconnect.ok, failures: reconnect.failures }
+      outputs.preview = reconnect.preview
+      stall = reconnect
     } else {
       outputs.preview = await samplePreview(ws, setup, 6, 400, outputDirectory, expectation)
     }
@@ -669,6 +678,49 @@ async function runShortSession(context) {
   })
   log(`${pass} · Recording (every frame): ${describe(outputs.recording)}`)
   return { outputs, stage, stall }
+}
+
+/**
+ * The app's own recovery restarts the camera while the recording runs. The
+ * debug hook freezes the counters of this one camera generation, and the
+ * recovery does the rest as it would for a camera that stopped delivering.
+ */
+async function reconnectDuringRecording({ ws, events, setup, outputDirectory, expectation }) {
+  await sleep(2000)
+  const before = await request(ws, 5000, 'preview.camera.status')
+  const from = events.length
+  const armed = await request(ws, 10_000, 'test.captureRecovery.injectCameraDeliveryDegradation')
+  log(`reconnect: armed camera generation ${armed.sourceGeneration}`)
+  const phases = []
+  const note = (phase) => {
+    if (phase && phases.at(-1) !== phase) phases.push(phase)
+  }
+  const ended = await waitFor(
+    async () => {
+      const status = await request(ws, 5000, 'capture.recovery.status')
+      for (const { event, payload } of events.slice(from))
+        if (event === 'capture.recovery.status' && !phases.includes(payload?.phase))
+          note(payload?.phase)
+      note(status.phase)
+      if (!phases.includes('restarting')) return null
+      return ['recovered', 'failed', 'idle'].includes(status.phase) ? status : null
+    },
+    'the camera to be restarted by the recovery',
+    45_000
+  ).catch((error) => ({ phase: `none (${error.message})` }))
+  // The new camera, then two more seconds of it in the recording.
+  const preview = await samplePreview(ws, setup, 6, 400, outputDirectory, expectation)
+  await sleep(2000)
+  const after = await request(ws, 5000, 'preview.camera.status')
+  const judged = judgeReconnect({
+    phases,
+    live: after.state === 'live' && after.framesCaptured > 0,
+    effectMode: after.cameraBackground?.mode
+  })
+  log(
+    `reconnect: phases ${phases.join(' → ')}; ended ${ended.phase}; pictures of the camera ${before.framesCaptured} before, ${after.framesCaptured} after; effect ${after.cameraBackground?.mode ?? 'none'} (${after.cameraBackground?.state ?? '-'}) → ${judged.ok ? 'PASS' : 'FAIL'}`
+  )
+  return { ...judged, phases, before, after, preview }
 }
 
 /** D6 in the running app: hold the segment worker, watch the cover take over, release it. */
