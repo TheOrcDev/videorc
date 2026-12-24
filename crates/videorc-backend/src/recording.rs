@@ -7878,6 +7878,16 @@ async fn start_session_with_timeline(
         // only: the recording file when one is written (plan 218 S2), and
         // nothing at all (`N/A`) when that output is a fifo leg.
         let progress_describes_recording = params.output.record_enabled;
+        let mut legacy_pictures = (progress_describes_recording && !use_encoder_bridge)
+            .then(|| {
+                LegacyPictureMeter::for_capture(
+                    &capture.video,
+                    params.sources.screen_id.as_deref(),
+                    target_fps,
+                )
+            })
+            .flatten();
+        let streaming = params.output.stream_enabled;
         let stream_targets_snapshot = stream_targets_snapshot.clone();
         let ffmpeg_audio_reply_sender = ffmpeg_audio_reply_sender;
         let ffmpeg_live_audio_session = ffmpeg_live_audio_stderr_session;
@@ -7902,6 +7912,7 @@ async fn start_session_with_timeline(
             let mut last_stream_health_published_at = Instant::now();
             let mut encoded_video_meter = EncodedVideoMeter::default();
             let mut encoder_pace = MediaPaceSinceFirstOutput::default();
+            let mut progress_frames = 0_u64;
             let mut direct_pulse_microphone_loss_seen = false;
             let mut direct_pulse_microphone_loss_reported = false;
             let stderr_reached_eof = loop {
@@ -8030,9 +8041,21 @@ async fn start_session_with_timeline(
                 if let Some(delta) = parse_ffmpeg_stream_health(trimmed) {
                     pending_stream_health.merge(delta);
                 }
+                if let Some(frames) = parse_ffmpeg_progress_frames(trimmed) {
+                    progress_frames = frames;
+                }
                 let progress_report_ended = is_ffmpeg_progress_report_boundary(trimmed);
                 if progress_report_ended {
                     encoder_pace.observe(Instant::now(), progress_beacon.media_micros());
+                    if let Some(meter) = legacy_pictures.as_mut() {
+                        meter.watch(
+                            &log_state,
+                            &log_session_id,
+                            streaming,
+                            Instant::now(),
+                            progress_frames,
+                        );
+                    }
                 }
                 let publish_stream_health = progress_report_ended
                     && (trimmed == "progress=end"
@@ -26181,7 +26204,8 @@ fn ffmpeg_args_with_encoder_and_replay(
     if primary_output {
         args.extend(["-map".to_string(), "[v_main]".to_string()]);
         append_audio_output_args(&mut args, &input_layout);
-        append_h264_encoding_args_for_platform(
+        // `-r` would encode a repeat for every picture a slow computer missed.
+        append_h264_encoding_args_for_platform_preserving_input_timestamps(
             &mut args,
             &params.output.video,
             encoder.platform,
@@ -26227,7 +26251,7 @@ fn ffmpeg_args_with_encoder_and_replay(
 
     if let Some(replay) = replay {
         let mut encoder_args = Vec::new();
-        append_h264_encoding_args_for_platform(
+        append_h264_encoding_args_for_platform_preserving_input_timestamps(
             &mut encoder_args,
             &params.output.video,
             encoder.platform,
@@ -27711,6 +27735,27 @@ fn recording_video_filter_for_encoder(
     }
 }
 
+/// The black canvas of a legacy scene, one for each picture of the captured
+/// input (FFmpeg's input 0), at that picture's time.
+///
+/// A `color` source ticks at the output rate by itself, and each tick is
+/// composed, converted and encoded. A computer that can't do that in time fell
+/// into a loop: FFmpeg read no screen meanwhile, then drew a repeat for every
+/// tick of the gap, so the next gap was longer. 20 s of recording at 4K 60 left
+/// 1 to 6 s of video (hosted Macs, 2026-12-24). Linux's raw bridge had the same
+/// loop (issue #984). Paced by the capture, a slow computer draws fewer
+/// pictures and the video keeps its length.
+///
+/// The captured picture itself is cut off: two of its pixels carry the canvas,
+/// two pixels to the left of what stays.
+fn scene_canvas_filter(input_layout: &InputLayout, width: u32, height: u32) -> String {
+    format!(
+        "[{}:v]setpts=PTS-STARTPTS,crop=2:2:0:0,format=rgba,pad={}:{height}:0:0:black,crop={width}:{height}:2:0,setsar=1",
+        input_layout.video_input_index,
+        width + 2
+    )
+}
+
 fn scene_video_filter(
     scene: &Scene,
     capture: &CaptureInputs,
@@ -27720,19 +27765,17 @@ fn scene_video_filter(
     let video = &params.output.video;
     let width = video.width.max(1);
     let height = video.height.max(1);
-    let fps = video.fps.max(1);
     let background = scene
         .background
         .as_ref()
         .filter(|background| !background.managed_asset_path.trim().is_empty());
+    let canvas = scene_canvas_filter(input_layout, width, height);
     let mut graph = match background {
         Some(background) => vec![
-            format!("color=c=black:s={width}x{height}:r={fps}[scene_canvas_base]"),
-            scene_background_canvas_filter(background, width, height, fps),
+            format!("{canvas}[scene_canvas_base]"),
+            scene_background_canvas_filter(background, width, height),
         ],
-        None => vec![format!(
-            "color=c=black:s={width}x{height}:r={fps}[scene_canvas0]"
-        )],
+        None => vec![format!("{canvas}[scene_canvas0]")],
     };
     let mut canvas_label = "scene_canvas0".to_string();
     let mut layer_index = 0usize;
@@ -27782,21 +27825,24 @@ fn scene_video_filter(
     if layer_index == 0 {
         graph.push("[scene_canvas0]null[v]".to_string());
     } else {
-        graph.push(format!("[{canvas_label}]fps={fps}[v]"));
+        // No `fps=` here: on a slow computer it would draw the missing
+        // pictures again, each at the full price of an encoded one.
+        graph.push(format!("[{canvas_label}]null[v]"));
     }
     graph.join(";")
 }
 
+/// Draws the picture once and keeps it (`repeatlast`): fitting it again for
+/// every tick cost more than all the rest of a 4K picture.
 fn scene_background_canvas_filter(
     background: &EffectiveSceneBackground,
     width: u32,
     height: u32,
-    fps: u32,
 ) -> String {
     let path = escape_filter_path(&background.managed_asset_path);
     let fit = scene_background_fit_filter(&background.fit, width, height);
     format!(
-        "movie=filename='{path}',loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB,{fit},format=rgba[scene_background];[scene_canvas_base][scene_background]overlay=x=0:y=0:shortest=0:repeatlast=1[scene_canvas0]"
+        "movie=filename='{path}',trim=end_frame=1,{fit},format=rgba[scene_background];[scene_canvas_base][scene_background]overlay=x=0:y=0:shortest=0:repeatlast=1[scene_canvas0]"
     )
 }
 
@@ -28124,6 +28170,12 @@ fn idle_preview_scale_filter() -> String {
     )
 }
 
+/// The graph of a legacy session whose request carries no scene, which is
+/// every one without a background picture outside edit mode.
+///
+/// Every layout has one picture for each picture of the captured input 0, at
+/// its time, for the reason [`scene_canvas_filter`] gives: `fps=` or a `color`
+/// source would draw a repeat for every tick a slow computer missed.
 fn video_filter(
     camera_input_index: Option<usize>,
     params: &StartSessionParams,
@@ -28189,15 +28241,11 @@ fn video_filter(
         let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
 
         return format!(
-            "[0:v]setpts=PTS-STARTPTS,{base_scale},fps={}[base];{camera};[base][cam]overlay=x={x}:y={y}:format=auto{final_scale}[v]",
-            params.output.video.fps
+            "[0:v]setpts=PTS-STARTPTS,{base_scale}[base];{camera};[base][cam]overlay=x={x}:y={y}:format=auto{final_scale}[v]"
         );
     }
 
-    format!(
-        "[0:v]setpts=PTS-STARTPTS,{base_scale},fps={}[v]",
-        params.output.video.fps
-    )
+    format!("[0:v]setpts=PTS-STARTPTS,{base_scale}[v]")
 }
 
 fn camera_only_video_filter(params: &StartSessionParams, preview: bool) -> String {
@@ -28212,7 +28260,7 @@ fn camera_only_video_filter(params: &StartSessionParams, preview: bool) -> Strin
     let frame = camera_frame_filter(video.width, video.height, &params.layout);
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
     let look = camera_look_filter(&params.layout);
-    format!("{prefix}{look}{frame},fps={}{final_scale}[v]", video.fps)
+    format!("{prefix}{look}{frame}{final_scale}[v]")
 }
 
 fn side_by_side_video_filter(
@@ -28224,36 +28272,33 @@ fn side_by_side_video_filter(
     let (screen_width, camera_width) =
         side_by_side_widths(params.layout.side_by_side_split, video.width);
     let height = video.height;
-    let fps = video.fps;
 
     // Each region covers its area (scale to fill + center crop) so the two halves
-    // tile the canvas with no black gap between them.
+    // tile the canvas with no black gap between them. The camera is laid on the
+    // screen's canvas instead of stacked beside it: a stack also ticks with the
+    // camera's pictures.
+    let (screen_x, camera_x) = match params.layout.side_by_side_camera_side {
+        SideBySideCameraSide::Right => (0, screen_width),
+        SideBySideCameraSide::Left => (camera_width, 0),
+    };
     let screen = format!(
-        "[0:v]setpts=PTS-STARTPTS,scale={screen_width}:{height}:force_original_aspect_ratio=increase,crop={screen_width}:{height},fps={fps},format=yuv420p[sbs_screen]"
+        "[0:v]setpts=PTS-STARTPTS,scale={screen_width}:{height}:force_original_aspect_ratio=increase,crop={screen_width}:{height},format=yuv420p,pad={}:{height}:{screen_x}:0:black",
+        video.width
     );
-    let camera = match camera_input_index {
-        Some(index) => {
-            let mirror = if params.layout.camera_mirror {
-                "hflip,"
-            } else {
-                ""
-            };
-            let frame = camera_frame_filter(camera_width, height, &params.layout);
-            let look = camera_look_filter(&params.layout);
-            format!(
-                "[{index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},fps={fps},format=yuv420p[sbs_camera]"
-            )
-        }
-        None => {
-            format!("color=c=black:s={camera_width}x{height}:r={fps},format=yuv420p[sbs_camera]")
-        }
-    };
-    let (left, right) = match params.layout.side_by_side_camera_side {
-        SideBySideCameraSide::Right => ("sbs_screen", "sbs_camera"),
-        SideBySideCameraSide::Left => ("sbs_camera", "sbs_screen"),
-    };
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
-    format!("{screen};{camera};[{left}][{right}]hstack=inputs=2{final_scale}[v]")
+    let Some(index) = camera_input_index else {
+        return format!("{screen}{final_scale}[v]");
+    };
+    let mirror = if params.layout.camera_mirror {
+        "hflip,"
+    } else {
+        ""
+    };
+    let frame = camera_frame_filter(camera_width, height, &params.layout);
+    let look = camera_look_filter(&params.layout);
+    format!(
+        "{screen}[sbs_screen];[{index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},format=yuv420p[sbs_camera];[sbs_screen][sbs_camera]overlay=x={camera_x}:y=0{final_scale}[v]"
+    )
 }
 
 /// Band geometry for a stacked vertical preset on the legacy FFmpeg path —
@@ -28310,8 +28355,7 @@ fn vertical_video_filter(
     bands: &VerticalStackFilterBands,
 ) -> String {
     let video = &params.output.video;
-    let width = video.width;
-    let fps = video.fps;
+    let (width, height) = (video.width, video.height);
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
 
     // One active source covers the WHOLE canvas (full-canvas fill plan,
@@ -28325,7 +28369,7 @@ fn vertical_video_filter(
         } else {
             cover_scale_filter(video)
         };
-        return format!("[0:v]setpts=PTS-STARTPTS,{base_scale},fps={fps}{final_scale}[v]");
+        return format!("[0:v]setpts=PTS-STARTPTS,{base_scale}{final_scale}[v]");
     };
 
     // Fit framing: the screen band is as tall as the whole screen needs at
@@ -28343,15 +28387,24 @@ fn vertical_video_filter(
     // covers its band (scale to fill + center crop, mirroring the compositor's
     // vertical fit) and the camera band always fills too — the user's Fit
     // preference must not letterbox a band (zoom/pan still frame the crop).
-    let screen = if screen_fits {
+    let band = if screen_fits {
         format!(
-            "[0:v]setpts=PTS-STARTPTS,scale={width}:{screen_height}:force_original_aspect_ratio=decrease,pad={width}:{screen_height}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p[vt_screen]"
+            "scale={width}:{screen_height}:force_original_aspect_ratio=decrease,pad={width}:{screen_height}:(ow-iw)/2:(oh-ih)/2"
         )
     } else {
         format!(
-            "[0:v]setpts=PTS-STARTPTS,scale={width}:{screen_height}:force_original_aspect_ratio=increase,crop={width}:{screen_height},fps={fps},format=yuv420p[vt_screen]"
+            "scale={width}:{screen_height}:force_original_aspect_ratio=increase,crop={width}:{screen_height}"
         )
     };
+    // The camera is laid on the screen's canvas, as in side by side.
+    let (screen_y, camera_y) = if bands.camera_on_top {
+        (camera_height, 0)
+    } else {
+        (0, screen_height)
+    };
+    let screen = format!(
+        "[0:v]setpts=PTS-STARTPTS,{band},format=yuv420p,pad={width}:{height}:0:{screen_y}:black[vt_screen]"
+    );
     let mirror = if params.layout.camera_mirror {
         "hflip,"
     } else {
@@ -28362,14 +28415,9 @@ fn vertical_video_filter(
     let frame = camera_frame_filter(width, camera_height, &band_layout);
     let look = camera_look_filter(&params.layout);
     let camera = format!(
-        "[{camera_index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},fps={fps},format=yuv420p[vt_camera]"
+        "[{camera_index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},format=yuv420p[vt_camera]"
     );
-    let stack_order = if bands.camera_on_top {
-        "[vt_camera][vt_screen]"
-    } else {
-        "[vt_screen][vt_camera]"
-    };
-    format!("{screen};{camera};{stack_order}vstack=inputs=2{final_scale}[v]")
+    format!("{screen};{camera};[vt_screen][vt_camera]overlay=x=0:y={camera_y}{final_scale}[v]")
 }
 
 fn output_scale_filter(video: &VideoSettings) -> String {
@@ -34523,6 +34571,117 @@ impl EncodedVideoMeter {
         self.last = Some((total_bytes, media_micros));
         sample
     }
+}
+
+/// How many pictures a second FFmpeg really writes when it draws the scene
+/// itself (the legacy graph, 4K 60 on a Mac), so the encoder bridge's own watch
+/// has nothing to count. [`scene_canvas_filter`] keeps FFmpeg's media clock in
+/// step on a computer that is too slow, so the encoder's pace reads healthy
+/// there: only the pictures show it.
+#[derive(Debug)]
+struct LegacyPictureMeter {
+    /// What the recording should reach: a screen gives no more pictures than
+    /// it refreshes, and a 30 Hz one is not a slow computer.
+    target_fps: u32,
+    reports: std::collections::VecDeque<(Instant, u64)>,
+    said: bool,
+}
+
+/// Long enough that pictures written late in one burst don't read as a healthy
+/// speed: a slow Mac wrote nothing for seconds, then caught up at almost 60 a
+/// second (hosted Mac, 2026-12-24).
+const LEGACY_PICTURE_WINDOW: Duration = Duration::from_secs(8);
+
+impl LegacyPictureMeter {
+    /// `None` when nothing says how many pictures the capture should give: a
+    /// camera slows down by itself in a dark room.
+    fn for_capture(video: &VideoInput, screen_id: Option<&str>, fps: u32) -> Option<Self> {
+        if !matches!(video, VideoInput::MacScreen { .. }) {
+            return None;
+        }
+        let refresh_hz = crate::screen_capture::display_refresh_hz(screen_id?)?;
+        Some(Self::new(fps, refresh_hz))
+    }
+
+    /// `refresh_hz` is 0 for a display that doesn't say (a built-in one).
+    fn new(fps: u32, refresh_hz: f64) -> Self {
+        let target_fps = if refresh_hz >= 1.0 {
+            fps.min(refresh_hz.round() as u32)
+        } else {
+            fps
+        };
+        Self {
+            target_fps,
+            reports: std::collections::VecDeque::new(),
+            said: false,
+        }
+    }
+
+    /// Pictures a second over the last window, at a progress report's end.
+    fn sample(&mut self, at: Instant, frames: u64) -> Option<f64> {
+        // Before the first picture FFmpeg is still starting.
+        if frames == 0 {
+            return None;
+        }
+        self.reports.push_back((at, frames));
+        let age = |since: Instant| at.saturating_duration_since(since);
+        while self
+            .reports
+            .get(1)
+            .is_some_and(|(since, _)| age(*since) >= LEGACY_PICTURE_WINDOW)
+        {
+            self.reports.pop_front();
+        }
+        let (since, before) = *self.reports.front()?;
+        (age(since) >= LEGACY_PICTURE_WINDOW)
+            .then(|| frames.saturating_sub(before) as f64 / age(since).as_secs_f64())
+    }
+
+    /// Says once a session that the recording is falling behind, in the words
+    /// and at the limit the encoder bridge uses.
+    fn watch(
+        &mut self,
+        state: &AppState,
+        session_id: &str,
+        streaming: bool,
+        at: Instant,
+        frames: u64,
+    ) {
+        let Some(fps) = self.sample(at, frames) else {
+            return;
+        };
+        let healthy =
+            f64::from(self.target_fps) * crate::encoder_bridge::RECORDING_DEGRADED_FPS_RATIO;
+        if self.said || fps >= healthy {
+            return;
+        }
+        // Stopping also slows FFmpeg down, and only a kept file can end choppy.
+        if !state.recording.try_lock().is_ok_and(|active| {
+            active.as_ref().is_some_and(|active| {
+                active.session_id == session_id
+                    && !active.stop_requested
+                    && !active.performance_check
+                    && !active.replay_only
+            })
+        }) {
+            return;
+        }
+        self.said = true;
+        let _ = emit_health_event(
+            state,
+            Some(session_id),
+            HealthLevel::Warn,
+            "recording-degraded",
+            &crate::encoder_bridge::recording_degraded_message(streaming, fps, self.target_fps),
+        );
+    }
+}
+
+/// The `frame=` of a progress report. It opens the report, and the `-stats`
+/// line before it ends in `\r`, so both arrive as one line.
+fn parse_ffmpeg_progress_frames(line: &str) -> Option<u64> {
+    let report = line.trim().rsplit('\r').next()?;
+    report.strip_prefix("frame=")?.trim().parse().ok()
 }
 
 fn parse_ffmpeg_stream_health(line: &str) -> Option<ParsedStreamHealthDelta> {
@@ -48418,12 +48577,25 @@ mod tests {
         let right = video_filter(Some(1), &params, false);
         assert!(right.contains("crop=1792:1440"), "screen region: {right}");
         assert!(right.contains("[1:v]setpts=PTS-STARTPTS,"));
-        assert!(right.contains("[sbs_screen][sbs_camera]hstack=inputs=2"));
-        assert!(!right.contains("overlay"));
+        assert!(
+            right.contains("pad=2560:1440:0:0:black[sbs_screen]"),
+            "{right}"
+        );
+        assert!(right.contains("[sbs_screen][sbs_camera]overlay=x=1792:y=0[v]"));
 
         params.layout.side_by_side_camera_side = SideBySideCameraSide::Left;
         let left = video_filter(Some(1), &params, false);
-        assert!(left.contains("[sbs_camera][sbs_screen]hstack=inputs=2"));
+        assert!(
+            left.contains("pad=2560:1440:768:0:black[sbs_screen]"),
+            "{left}"
+        );
+        assert!(left.contains("[sbs_screen][sbs_camera]overlay=x=0:y=0[v]"));
+
+        let no_camera = video_filter(None, &params, false);
+        assert!(
+            no_camera.ends_with("pad=2560:1440:768:0:black[v]"),
+            "{no_camera}"
+        );
     }
 
     #[test]
@@ -48455,21 +48627,21 @@ mod tests {
         // Camera band on top, screen below; both bands COVER — fill + center
         // crop, never letterboxed (2026-07-13 fill-crop plan).
         assert!(
-            filter.contains("[vt_camera][vt_screen]vstack=inputs=2"),
+            filter.contains("pad=1080:1920:0:768:black[vt_screen]")
+                && filter.contains("[vt_screen][vt_camera]overlay=x=0:y=0[v]"),
             "stacked filter: {filter}"
         );
         assert!(
             filter.contains("scale=1080:1152:force_original_aspect_ratio=increase,crop=1080:1152"),
             "screen covers: {filter}"
         );
-        assert!(!filter.contains("pad="), "no letterbox pad: {filter}");
-        assert!(!filter.contains("overlay"));
+        assert!(!filter.contains("(ow-iw)/2"), "no letterbox pad: {filter}");
 
         // Without a camera input the bands collapse: the screen covers the
         // whole canvas — never a black camera band (full-canvas fill plan).
         let no_camera = video_filter(None, &params, false);
         assert!(!no_camera.contains("color=c=black"), "{no_camera}");
-        assert!(!no_camera.contains("vstack"), "{no_camera}");
+        assert!(!no_camera.contains("overlay"), "{no_camera}");
         assert!(
             no_camera.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48488,14 +48660,14 @@ mod tests {
         let filter = video_filter(Some(1), &params, false);
         // Screen band on top, camera below — the mirrored stack; bands cover.
         assert!(
-            filter.contains("[vt_screen][vt_camera]vstack=inputs=2"),
+            filter.contains("pad=1080:1920:0:0:black[vt_screen]")
+                && filter.contains("[vt_screen][vt_camera]overlay=x=0:y=1152[v]"),
             "stacked filter: {filter}"
         );
         assert!(
             filter.contains("scale=1080:1152:force_original_aspect_ratio=increase,crop=1080:1152"),
             "screen covers: {filter}"
         );
-        assert!(!filter.contains("overlay"));
     }
 
     #[test]
@@ -48521,7 +48693,7 @@ mod tests {
             "camera band: {filter}"
         );
         assert!(
-            filter.contains("[vt_screen][vt_camera]vstack=inputs=2"),
+            filter.contains("[vt_screen][vt_camera]overlay=x=0:y=608[v]"),
             "stack order kept: {filter}"
         );
 
@@ -48529,7 +48701,7 @@ mod tests {
         params.layout.layout_preset = LayoutPreset::VerticalCameraTop;
         let top = video_filter(Some(1), &params, false);
         assert!(
-            top.contains("[vt_camera][vt_screen]vstack=inputs=2"),
+            top.contains("[vt_screen][vt_camera]overlay=x=0:y=0[v]"),
             "{top}"
         );
         assert!(top.contains("pad=1080:608"), "{top}");
@@ -48559,7 +48731,7 @@ mod tests {
         let filter = video_filter(Some(1), &params, false);
         // 50/50: both halves cover their 960 bands.
         assert!(
-            filter.contains("[vt_screen][vt_camera]vstack=inputs=2"),
+            filter.contains("[vt_screen][vt_camera]overlay=x=0:y=960[v]"),
             "stacked filter: {filter}"
         );
         assert!(
@@ -48568,7 +48740,7 @@ mod tests {
         );
         // Camera-less split collapses to a full-canvas covered screen.
         let no_camera = video_filter(None, &params, false);
-        assert!(!no_camera.contains("vstack"), "{no_camera}");
+        assert!(!no_camera.contains("overlay"), "{no_camera}");
         assert!(
             no_camera.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48589,7 +48761,7 @@ mod tests {
 
         let filter = video_filter(Some(1), &params, false);
         assert!(filter.contains("overlay=x="), "overlay path: {filter}");
-        assert!(!filter.contains("vstack"), "no stacking: {filter}");
+        assert!(!filter.contains("[vt_"), "no bands: {filter}");
         assert!(
             filter.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48610,7 +48782,6 @@ mod tests {
         // canvas is always FILLED — Fit must not pad the frame.
         let filter = video_filter(None, &params, false);
         assert!(!filter.contains("overlay"), "no overlay: {filter}");
-        assert!(!filter.contains("vstack"), "no stacking: {filter}");
         assert!(!filter.contains("pad="), "no letterbox pad: {filter}");
         assert!(
             filter.contains("crop=w=1080:h=1920"),
@@ -48654,7 +48825,6 @@ mod tests {
         // the base path then renders the screen alone.
         let filter = video_filter(None, &params, false);
         assert!(!filter.contains("overlay"), "no overlay: {filter}");
-        assert!(!filter.contains("vstack"), "no stacking: {filter}");
         assert!(
             filter.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -56639,10 +56809,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             arg_value(&args, "-force_key_frames"),
             Some("expr:gte(t,n_forced*2)")
         );
-        let fps = arg_value(&args, "-r")
-            .and_then(|value| value.parse::<u32>().ok())
-            .expect("fps arg present");
-        let expected_gop = (fps * 2).to_string();
+        // The graph's own timestamps: `-r` would encode the ticks a slow
+        // computer left out.
+        assert_eq!(arg_value(&args, "-r"), None);
+        assert_eq!(arg_value(&args, "-fps_mode"), Some("vfr"));
+        let expected_gop = (params.output.video.fps * 2).to_string();
         assert_eq!(arg_value(&args, "-g"), Some(expected_gop.as_str()));
         assert!(args.contains(&"8000k".to_string()));
         assert!(args.iter().any(|arg| arg.contains("pad=2560:1440")));
@@ -57208,7 +57379,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let filter = arg_value(&args, "-filter_complex").unwrap();
         let camera_layer = filter.find("[1:v]setpts=PTS-STARTPTS").unwrap();
-        let screen_layer = filter.find("[0:v]setpts=PTS-STARTPTS").unwrap();
+        // The canvas reads the screen too, before every layer.
+        let screen_layer = filter.rfind("[0:v]setpts=PTS-STARTPTS").unwrap();
         let first_overlay = filter.find("[scene_canvas0][scene_layer0]").unwrap();
         let second_overlay = filter.find("[scene_canvas1][scene_layer1]").unwrap();
         assert!(camera_layer < screen_layer, "{filter}");
@@ -58866,8 +59038,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(!input_has_arg(&args, "0:none", "-capture_cursor"));
         assert!(!args.iter().any(|arg| arg.ends_with(":a?")));
         assert!(args.iter().any(|arg| arg.contains("pad=1280:720")));
-        assert!(args.iter().any(|arg| arg.contains("fps=30")));
-        assert!(args.iter().any(|arg| arg.contains("fps=10")));
+        // The preview's own speed, whatever the capture gives.
+        assert!(args.iter().any(|arg| arg.ends_with(",fps=10[preview]")));
         assert!(args.iter().any(|arg| arg.contains("setpts=PTS-STARTPTS")));
         assert!(args.iter().any(|arg| arg == "[preview]"));
         assert_eq!(arg_value(&args, "-q:v"), Some("4"));
@@ -61594,6 +61766,160 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 media_micros + half * 500_000,
             );
         }
+    }
+
+    /// A legacy scene has only the pictures of its capture: no part of the graph
+    /// or of an output may tick by itself or repeat one.
+    #[test]
+    fn a_plain_legacy_layout_takes_every_picture_from_the_capture() {
+        for preset in [
+            LayoutPreset::ScreenCamera,
+            LayoutPreset::ScreenOnly,
+            LayoutPreset::CameraOnly,
+            LayoutPreset::SideBySide,
+            LayoutPreset::VerticalScreenCamera,
+            LayoutPreset::VerticalScreenOnly,
+            LayoutPreset::VerticalCameraOnly,
+            LayoutPreset::VerticalCameraTop,
+            LayoutPreset::VerticalCameraBottom,
+            LayoutPreset::VerticalSplit,
+        ] {
+            let mut params = base_params(true, false);
+            params.output.video.fps = 60;
+            params.layout.layout_preset = preset.clone();
+            for camera in [None, Some(1)] {
+                let filter = video_filter(camera, &params, false);
+                for ticks_by_itself in ["color=c=", "loop=", "fps=", "stack="] {
+                    assert!(!filter.contains(ticks_by_itself), "{preset:?}: {filter}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_scene_takes_every_picture_from_the_capture() {
+        for background in [false, true] {
+            let mut params = base_params(true, false);
+            params.output.video.fps = 60;
+            let mut scene = scene_with_sources(vec![scene_source(
+                "screen",
+                SceneSourceKind::Screen,
+                scene_transform(0.0, 0.0, 1.0, 1.0),
+                true,
+            )]);
+            if background {
+                scene.background = Some(EffectiveSceneBackground {
+                    asset_id: "builtin-bg-01".to_string(),
+                    managed_asset_path: "/Users/me/Application Support/Videorc/code-demo.webp"
+                        .to_string(),
+                    fit: BackgroundFit::Fill,
+                    scale: 100.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_px: 0.0,
+                    dim_percent: 0.0,
+                    saturation_percent: 100.0,
+                    vignette_percent: 0.0,
+                    visibility_percent: 20.0,
+                    live: None,
+                });
+            }
+            params.scene = Some(scene);
+            let replay = ReplayOutput {
+                dir: PathBuf::from("/tmp/videorc-ring"),
+                seconds: 10,
+            };
+            let args = ffmpeg_args_with_encoder_and_replay(
+                &CaptureInputs {
+                    video: VideoInput::MacScreen { index: 3 },
+                    camera_index: None,
+                    microphone: None,
+                },
+                &params,
+                Some(Path::new("/tmp/videorc-test.mkv")),
+                &[],
+                None,
+                &ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos),
+                Some(&replay),
+            )
+            .unwrap();
+
+            let filter = arg_value(&args, "-filter_complex").unwrap();
+            let canvas = filter.split(';').next().unwrap();
+            assert!(canvas.starts_with("[0:v]setpts=PTS-STARTPTS,"), "{filter}");
+            for ticks_by_itself in ["color=c=", "loop=", "fps=60"] {
+                assert!(!filter.contains(ticks_by_itself), "{filter}");
+            }
+            // The recording and the Clips ring, each with its own encoder.
+            let modes = args.windows(2).filter(|pair| pair == &["-fps_mode", "vfr"]);
+            assert_eq!(modes.count(), 2, "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "-r"), "{args:?}");
+        }
+    }
+
+    /// Runs FFmpeg (test sources only): the canvas is black in every pixel and
+    /// has one picture for each captured one, here 40 in two seconds.
+    #[test]
+    #[ignore = "spawns ffmpeg; run on recording-studio hosts"]
+    fn the_scene_canvas_is_black_and_follows_the_capture() {
+        let input_layout = InputLayout {
+            video_input_index: 0,
+            camera_input_index: None,
+            screen_overlay_input_index: None,
+            audio_inputs: Vec::new(),
+            microphone_graph_gain: false,
+            microphone_is_linux_pulse: false,
+        };
+        let graph = format!("{}[v]", scene_canvas_filter(&input_layout, 64, 36));
+        let output = std::process::Command::new(crate::ffmpeg::default_ffmpeg_path())
+            .args(["-hide_banner", "-v", "error", "-f", "lavfi"])
+            .args(["-i", "color=c=white:s=128x72:r=20:d=2,format=nv12"])
+            .args(["-filter_complex", &graph, "-map", "[v]"])
+            .args(["-fps_mode", "vfr", "-pix_fmt", "rgb24"])
+            .args(["-f", "rawvideo", "pipe:1"])
+            .output()
+            .expect("FFmpeg runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 40 * 64 * 36 * 3);
+        assert!(output.stdout.iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn legacy_pictures_are_counted_over_the_wall_clock() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut meter = LegacyPictureMeter::new(60, 0.0);
+        assert_eq!(meter.sample(at(0), 0), None, "still starting");
+        assert_eq!(meter.sample(at(3_000), 10), None, "the first picture");
+        assert_eq!(meter.sample(at(10_000), 122), None, "too short to judge");
+        assert_eq!(meter.sample(at(11_000), 138), Some(16.0));
+        // Only the last window counts, from its nearest report.
+        assert_eq!(meter.sample(at(19_000), 618), Some(60.0));
+
+        // Four seconds of nothing, then all their pictures at once: the bursts
+        // never read as a healthy speed.
+        let mut meter = LegacyPictureMeter::new(60, 0.0);
+        for second in 1..=30_u64 {
+            let frames = 1 + second / 5 * 100;
+            if let Some(fps) = meter.sample(at(second * 1_000), frames) {
+                assert!(fps < 48.0, "{fps} at {second} s");
+            }
+        }
+        // The screen's own rate is the most a recording can reach.
+        for (refresh_hz, target) in [(0.0, 60), (30.0, 30), (59.94, 60), (120.0, 60)] {
+            let meter = LegacyPictureMeter::new(60, refresh_hz);
+            assert_eq!(meter.target_fps, target, "{refresh_hz} Hz");
+        }
+        assert_eq!(parse_ffmpeg_progress_frames("frame=162"), Some(162));
+        // As FFmpeg writes it with both `-stats` and `-progress pipe:2`.
+        assert_eq!(
+            parse_ffmpeg_progress_frames(
+                "frame=   23 fps=0.0 q=-0.0 size=N/A time=00:00:00.76 bitrate=N/A speed=3.07x elapsed=0:00:00.25    \rframe=23"
+            ),
+            Some(23)
+        );
+        assert_eq!(parse_ffmpeg_progress_frames("frame= 2224 fps= 29"), None);
+        assert_eq!(parse_ffmpeg_progress_frames("drop_frames=2"), None);
     }
 
     #[test]
