@@ -95,6 +95,7 @@ pub(crate) struct CameraReaderStats {
 pub(crate) struct CameraFrameView {
     frame: FrameHandle<PreviewCameraPixelFormat>,
     stage: CameraFrameStage,
+    arrived_at: Instant,
 }
 
 impl std::fmt::Debug for CameraFrameView {
@@ -110,6 +111,12 @@ impl std::fmt::Debug for CameraFrameView {
 impl CameraFrameView {
     pub(crate) fn captured_at(&self) -> Instant {
         self.frame.captured_at
+    }
+
+    /// When the camera delivered it, which is a little after `captured_at` where
+    /// the system says when the picture was taken (macOS).
+    pub(crate) fn arrived_at(&self) -> Instant {
+        self.arrived_at
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -387,11 +394,11 @@ impl CameraFrameReader {
     }
 
     fn look_published(&mut self) -> Option<CameraFrameView> {
-        let (frame, stage) = {
+        let (frame, stage, lag) = {
             let guard = lock(&self.source.shared);
             let frame = guard.frame_store.latest()?;
             let stage = guard.effect.stage_of(frame.storage_identity());
-            (frame, stage)
+            (frame, stage, guard.frame_store.arrival_lag())
         };
         let identity = frame.storage_identity();
         if self.last.is_some_and(|(seen, _)| identity <= seen) {
@@ -403,7 +410,11 @@ impl CameraFrameReader {
             CameraFrameStage::Processed => self.stats.processed += 1,
             CameraFrameStage::Cover => self.stats.cover += 1,
         }
-        Some(CameraFrameView { frame, stage })
+        Some(CameraFrameView {
+            arrived_at: frame.captured_at + lag,
+            frame,
+            stage,
+        })
     }
 }
 

@@ -1129,6 +1129,7 @@ pub struct AppState {
     pub preview_latest_frame: Arc<tokio::sync::RwLock<Option<PreviewFrame>>>,
     pub preview_metrics: Arc<tokio::sync::Mutex<PreviewMetricsState>>,
     pub cameras: CameraPool,
+    pub camera_sync_check: Arc<StdMutex<crate::camera_sync_check::SyncCheck>>,
     pub preview_screen: PreviewScreenSlot,
     /// Hide screen (plan 210 S7): the gate every screen capture publishes
     /// through. In memory only; a launch starts visible.
@@ -1564,6 +1565,7 @@ impl AppState {
             preview_latest_frame: Arc::new(tokio::sync::RwLock::new(None)),
             preview_metrics: Arc::new(tokio::sync::Mutex::new(PreviewMetricsState::default())),
             cameras: CameraPool::default(),
+            camera_sync_check: Arc::default(),
             preview_screen: Arc::new(tokio::sync::Mutex::new(initial_preview_screen_state())),
             screen_privacy: Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
             protected_windows: Arc::new(crate::protected_windows::ProtectedWindows::default()),
