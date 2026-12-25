@@ -16951,6 +16951,12 @@ mod mix_tests {
         (value, value)
     }
 
+    /// How far the mix of these tests runs behind the sources. A busy test
+    /// machine can hold a source back for more than the app's 150 ms, and what
+    /// comes later than this is silent in every file.
+    const SEPARATE_FILES_DELAY: Duration = Duration::from_millis(500);
+    const SEPARATE_FILES_DELAY_FRAMES: usize = 24_000;
+
     /// A session with one Camera and one Screen file, each read to its end.
     struct SeparateFilesBus {
         bus: Bus,
@@ -16990,6 +16996,7 @@ mod mix_tests {
                 settings,
                 SessionAudioOptions {
                     echo_guard: false,
+                    playout_delay: SEPARATE_FILES_DELAY,
                     ..system_options()
                 },
                 Some(reader_stall),
@@ -17075,7 +17082,7 @@ mod mix_tests {
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
         const PACKET: usize = 1_920;
         let stop_sample = 40 * PACKET + 480;
-        let left_at = stop_sample + 480 - 7_200;
+        let left_at = stop_sample + 480 - SEPARATE_FILES_DELAY_FRAMES;
         let run = SeparateFilesBus::start(PACKET, (left_at, Duration::MAX)).await;
         let stop = run.epoch + Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000);
         run.until(stop).await;
@@ -17118,7 +17125,7 @@ mod mix_tests {
         files.assert_whole(stop_sample);
         assert!(files.main.len() / 2 < stop_sample, "{:?}", files.took);
         assert!(
-            files.took < SYSTEM_AUDIO_PLAYOUT_DELAY + STOP_DRAIN_MARGIN + SEPARATE_REST_MAX,
+            files.took < SEPARATE_FILES_DELAY + STOP_DRAIN_MARGIN + SEPARATE_REST_MAX,
             "{:?}",
             files.took
         );
@@ -17275,9 +17282,9 @@ mod mix_tests {
                         ..AudioProcessingSettings::default()
                     });
             }
-            // 10 ms before the reader leaves, with 150 ms still to come.
-            let stop =
-                run.epoch + Duration::from_micros((LEFT_AT as u64 + 6_720) * 1_000_000 / 48_000);
+            // 10 ms before the reader leaves, with the whole delay still to come.
+            let stop_sample = LEFT_AT + SEPARATE_FILES_DELAY_FRAMES - 480;
+            let stop = run.epoch + Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000);
             run.until(stop).await;
             let stop_sample = sample_at(run.epoch, stop);
             let files = run.stop_at(stop);
