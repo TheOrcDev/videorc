@@ -451,6 +451,15 @@ impl FfmpegWorkCoordinator {
         }
     }
 
+    /// Videorc quits (`cancel_maintenance_for_shutdown`).
+    #[cfg(target_os = "linux")]
+    pub fn shutting_down(&self) -> bool {
+        self.state
+            .lock()
+            .expect("ffmpeg work state poisoned")
+            .shutdown_cancel
+    }
+
     #[cfg(target_os = "linux")]
     pub fn session_runs(&self) -> bool {
         let state = self.state.lock().expect("ffmpeg work state poisoned");

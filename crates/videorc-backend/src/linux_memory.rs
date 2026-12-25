@@ -21,27 +21,31 @@ use crate::state::AppState;
 const QUIET: Duration = Duration::from_secs(2);
 
 /// A camera or the Preview closed or a session ended: give freed memory back
-/// soon.
+/// soon. Not while Videorc quits: then all of it goes back anyway.
 pub fn give_back_soon(state: &AppState) {
     let work = Arc::clone(&state.ffmpeg_work);
+    if work.shutting_down() {
+        return;
+    }
     let request = ask(&work);
-    drop(state.spawn_process_task(async move {
+    state.try_spawn_process_task(async move {
         if last_and_quiet(request, &work).await {
             // Not on an async worker: the first trim takes about 10 ms.
             let _ = tokio::task::spawn_blocking(trim).await;
         }
-    }));
+    });
 }
 
 fn ask(work: &FfmpegWorkCoordinator) -> u64 {
     work.memory_requests.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-/// Waits for the quiet moment. False when a newer request took over.
+/// Waits for the quiet moment. False when a newer request took over or Videorc
+/// quits.
 async fn last_and_quiet(request: u64, work: &FfmpegWorkCoordinator) -> bool {
     loop {
         tokio::time::sleep(QUIET).await;
-        if work.memory_requests.load(Ordering::Relaxed) != request {
+        if work.memory_requests.load(Ordering::Relaxed) != request || work.shutting_down() {
             return false;
         }
         if !work.session_runs() {
@@ -134,6 +138,32 @@ mod tests {
         after(3).await;
         assert!(camera.is_finished());
         assert!(camera.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_request_ends_when_videorc_quits() {
+        let work = Arc::new(FfmpegWorkCoordinator::new());
+        let camera = asked(&work);
+        after(1).await;
+        work.cancel_maintenance_for_shutdown();
+        assert!(!camera.await.unwrap());
+    }
+
+    /// The state is made outside a runtime here, so nothing can be spawned.
+    #[test]
+    fn asking_never_panics_and_stops_when_videorc_quits() {
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState::new(
+            "test-token".to_string(),
+            1234,
+            events,
+            crate::storage::Database::open_in_memory_for_tests(),
+        );
+        give_back_soon(&state);
+        assert_eq!(requests(&state), 1);
+        state.ffmpeg_work.cancel_maintenance_for_shutdown();
+        give_back_soon(&state);
+        assert_eq!(requests(&state), 1, "not while quitting");
     }
 
     /// In the child: "plain" or "trim".
