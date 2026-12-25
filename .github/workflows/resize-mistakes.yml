@@ -1,0 +1,94 @@
+name: Resize mistakes
+
+# W211, engine plan 9. Never merged. Builds the engine's tests once with five
+# deliberate mistakes behind W211_BREAK and shows that the byte tests catch
+# each. Green: no mistake, all pass; each mistake, exactly the two picture
+# tests fail. Only the release lane starts it:
+#   git push origin <sha>:refs/heads/hosted-timing/resize-mistakes
+on:
+  push:
+    branches: [hosted-timing/resize-mistakes]
+permissions:
+  contents: read
+concurrency:
+  group: resize-mistakes
+  cancel-in-progress: true
+jobs:
+  # The id of linux.yml's job on purpose: rust-cache keys by job id.
+  gates:
+    name: Resize mistakes (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install backend and GPUI platform headers
+        # The Plan 260 workspace gate compiles GPUI as well as the backend.
+        # Keep the GPUI headers in sync with gpui-compile.yml, plus the
+        # PipeWire/SPA headers used by the Linux backend.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
+            libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libglib2.0-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: CI-only fast backend build profile
+        # Since 2026-11-10 every Linux gate run died ("The runner has received
+        # a shutdown signal", exit 143) 3-4 minutes into compiling the backend
+        # crate at the workspace dev opt-level 2 with full debuginfo: the
+        # runner VM runs out of memory (the same test build peaks above
+        # 11 GB on a local Linux box). Same CI-only profile as ci.yml's macOS
+        # Rust job: the backend crate at opt-level 0 with line tables only
+        # (dependencies keep opt 2). This is a correctness gate, not a perf
+        # gate. Written to CARGO_HOME, not the repo; release is untouched.
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+          cat "$HOME/.cargo/config.toml"
+          # At opt-level 0 the RPC dispatcher's frame outgrows the 2 MiB
+          # default thread stack (see ci.yml); give test threads 8 MiB.
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build the tests
+        env:
+          CARGO_BUILD_JOBS: 1
+        run: cargo test -p videorc-backend --bin videorc-backend --no-run
+
+      - name: The byte tests, right and with each mistake
+        run: |
+          names=("no mistake" "weights swapped" "one column off" "colour written at an odd start" "a kept row overwritten" "last pixel of a row lost")
+          caught="a_full_size_camera_gets_the_same_bytes_over_several_tasks a_resized_camera_gets_the_same_bytes_in_every_box"
+          bad=0
+          for number in 0 1 2 3 4 5; do
+            W211_BREAK=$number cargo test -p videorc-backend --bin videorc-backend linear_blit_tests > run.log 2>&1 || true
+            result=$(grep '^test result' run.log || echo "did not run")
+            failed=$(sed -n 's/^test .*linear_blit_tests::\([a-z_0-9]*\) \.\.\. FAILED$/\1/p' run.log | sort | xargs)
+            echo "RESIZE MISTAKE $number (${names[$number]}): $result"
+            echo "RESIZE MISTAKE $number failed tests: ${failed:-none}"
+            if [ "$number" = 0 ]; then expected="ok. 4 passed; 0 failed"; want=""; else expected="FAILED. 2 passed; 2 failed"; want=$caught; fi
+            case "$result" in *"$expected"*) ;; *) bad=1; tail -40 run.log ;; esac
+            [ "$failed" = "$want" ] || bad=1
+          done
+          echo "RESIZE MISTAKE as expected: $([ $bad = 0 ] && echo YES || echo NO)"
+          exit $bad
