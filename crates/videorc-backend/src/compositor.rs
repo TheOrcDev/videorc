@@ -31,7 +31,7 @@ use crate::color::{
 };
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
-    GpuCameraLook, GpuChromaKey, GpuLayer, GpuLayerMask, GpuTextureSource,
+    GpuCameraLook, GpuChromaKey, GpuLayer, GpuLayerMask, GpuTextureSource, fits_the_source_cache,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -40,11 +40,16 @@ pub(crate) mod blind_spots;
 #[path = "compositor_leg_cost.rs"]
 mod leg_cost;
 use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
+#[cfg(all(test, target_os = "linux"))]
+#[path = "compositor_linux_gl_program_tests.rs"]
+mod linux_gl_program_tests;
 #[cfg(target_os = "linux")]
 #[path = "compositor_linux_gl_slot.rs"]
 mod linux_gl_slot;
 #[cfg(target_os = "linux")]
-use linux_gl_slot::{LinuxGlComposeOutcome, LinuxGlCompositorSlot, try_linux_gl_compose};
+use linux_gl_slot::{
+    LinuxGlComposeOutcome, LinuxGlCompositorSlot, SeenCamera, render_linux_program,
+};
 #[path = "compositor_preview_frame_lease.rs"]
 pub(crate) mod preview_frame_lease;
 use preview_frame_lease::presented_frame_store_unguarded;
@@ -13565,13 +13570,21 @@ fn publish_compositor_frame(
         },
     };
     #[cfg(target_os = "linux")]
-    live_sources.linux_gl.observe_sources(
-        Instant::now(),
-        screen_privacy,
-        [screen_key, camera_key],
-        primary_screen_frame,
-        primary_camera_frame,
-    );
+    {
+        let main = (camera_binding.main)
+            .map(|(_, capture)| SeenCamera::new(capture, primary_camera_frame));
+        let others = other_camera_frames
+            .iter()
+            .filter(|other| scene_accepts_source(snapshot.as_ref(), Some(&other.key)))
+            .map(|other| SeenCamera::new(other.identity, Some(&other.frame)));
+        live_sources.linux_gl.observe_sources(
+            Instant::now(),
+            screen_privacy,
+            screen_key,
+            primary_screen_frame,
+            main.into_iter().chain(others).collect(),
+        );
+    }
     let fingerprint = evidence_fingerprint(
         primary_camera_frame.map(|frame| (frame.sequence, frame.captured_at)),
         evidence_screen,
@@ -14056,12 +14069,12 @@ fn publish_compositor_frame(
                             .or(inputs.background_image_source),
                         ..inputs
                     };
+                    #[cfg(not(target_os = "linux"))]
+                    render_compositor_yuv420p_frame_with_chrome(inputs, &editor_chrome, &mut bytes);
                     #[cfg(target_os = "linux")]
-                    let gl_tick_at = Instant::now();
-                    #[cfg(target_os = "linux")]
-                    match try_linux_gl_compose(
+                    match render_linux_program(
                         &mut live_sources.linux_gl,
-                        gl_tick_at,
+                        Instant::now(),
                         live.tick.frame_interval,
                         inputs,
                         &editor_chrome,
@@ -14070,7 +14083,6 @@ fn publish_compositor_frame(
                         LinuxGlComposeOutcome::Composed(output) => {
                             compositor_backend = CompositorBackend::Gles;
                             compositor_fallback_reason = None;
-                            bytes = output.i420;
                             let gpu_timings = GpuCompositorTimings {
                                 source_texture_ms: output.upload_us as f64 / 1000.0,
                                 command_wait_ms: output.readback_us as f64 / 1000.0,
@@ -14095,21 +14107,6 @@ fn publish_compositor_frame(
                             compositor_fallback_reason = Some(reason.to_string());
                         }
                         LinuxGlComposeOutcome::UseCpu => {}
-                    }
-                    if primary_gpu_timings.is_none() {
-                        // Counted only for a scene the chip could draw, and
-                        // those have no overlays: the time is the scene's own.
-                        #[cfg(target_os = "linux")]
-                        let drawing_since = Instant::now();
-                        render_compositor_yuv420p_frame_with_chrome(
-                            inputs,
-                            &editor_chrome,
-                            &mut bytes,
-                        );
-                        #[cfg(target_os = "linux")]
-                        live_sources
-                            .linux_gl
-                            .processor_drew(gl_tick_at, drawing_since.elapsed());
                     }
                 } else {
                     release_cpu_live_background(&mut *live.renderer);
@@ -15327,6 +15324,22 @@ fn linux_layer(
     })
 }
 
+/// Each camera's own place in the chip's memory: with one place for all, two
+/// cameras would push each other out on every picture. The top bit keeps it
+/// away from the fixed places (1 background, 2 takeover, 3 screen). Two ids
+/// that met in one place would only cost uploads: a picture is found by its
+/// own number, which no other picture ever has.
+#[cfg(target_os = "linux")]
+fn linux_camera_texture_key(camera_id: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut place = DefaultHasher::new();
+    camera_id.hash(&mut place);
+    place.finish() | 1 << 63
+}
+
+/// The scene as the chip draws it, or `None` for one that is the processor's.
+/// What lies on top is no reason to refuse: [`composite_on_top`] adds it to
+/// either picture.
 #[cfg(target_os = "linux")]
 fn linux_scene_layers(
     inputs: CompositorRenderInputs<'_>,
@@ -15338,12 +15351,6 @@ fn linux_scene_layers(
         || inputs.height == 0
         || !editor_chrome.is_empty()
         || inputs.live_background.is_some()
-        || inputs.caption_overlay.is_some()
-        || inputs.highlight_overlay.is_some()
-        || inputs.chat_overlay.is_some()
-        || inputs.buddy_overlay.is_some()
-        || inputs.buddy_leg.is_some()
-        || !inputs.banners.is_empty()
     {
         return None;
     }
@@ -15373,33 +15380,32 @@ fn linux_scene_layers(
         0.0
     };
     let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
-    // Inputs carry one screen/window capture and one camera. Two distinct
-    // devices of the same role cannot both be backed by that one frame.
+    // Inputs carry one screen/window capture, which two distinct devices
+    // cannot both be backed by. Every camera has its own frame.
     let mut screen_device = None;
-    let mut camera_device = None;
+    let mut cameras = Vec::new();
     for source in scene.sources.iter().filter(|source| {
         source.visible
             && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
     }) {
-        let (previous, texture) = match source.kind {
-            SceneSourceKind::Screen | SceneSourceKind::Window => (
-                &mut screen_device,
-                linux_frame_texture(3, inputs.screen_frame?, false)?,
-            ),
-            SceneSourceKind::Camera => (
-                &mut camera_device,
-                linux_frame_texture(
-                    4,
-                    inputs.cameras.frame_for(source, inputs.camera_frame)?.0,
-                    true,
-                )?,
-            ),
+        let device = source.device_id.as_deref()?;
+        let texture = match source.kind {
+            SceneSourceKind::Screen | SceneSourceKind::Window => {
+                let device = (&source.kind, device);
+                if *screen_device.get_or_insert(device) != device {
+                    return None;
+                }
+                linux_frame_texture(3, inputs.screen_frame?, false)?
+            }
+            SceneSourceKind::Camera => {
+                if !cameras.contains(&device) {
+                    cameras.push(device);
+                }
+                let (frame, _) = inputs.cameras.frame_for(source, inputs.camera_frame)?;
+                linux_frame_texture(linux_camera_texture_key(device), frame, true)?
+            }
             SceneSourceKind::TestPattern => return None,
         };
-        let device = (&source.kind, source.device_id.as_deref()?);
-        if *previous.get_or_insert(device) != device {
-            return None;
-        }
         let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
         let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
         layers.push(linux_layer(
@@ -15412,7 +15418,8 @@ fn linux_scene_layers(
             ),
         )?);
     }
-    Some(layers)
+    // One camera has always been the chip's, whatever its size.
+    (cameras.len() < 2 || fits_the_source_cache(&layers)).then_some(layers)
 }
 
 /// Full frame render: the scene, then the banners, then the caption overlay
@@ -15420,7 +15427,13 @@ fn linux_scene_layers(
 /// early-return path still gets them.
 fn render_compositor_yuv420p_frame(inputs: CompositorRenderInputs<'_>, bytes: &mut [u8]) {
     render_compositor_yuv420p_scene(inputs, bytes);
-    composite_banners(&inputs, bytes);
+    composite_overlays(&inputs, bytes);
+}
+
+/// Everything over the scene, bottom to top, blended onto a finished picture
+/// of it, whoever drew that.
+fn composite_overlays(inputs: &CompositorRenderInputs<'_>, bytes: &mut [u8]) {
+    composite_banners(inputs, bytes);
     if let Some(overlay) = inputs.caption_overlay {
         composite_caption_overlay(
             overlay,
@@ -15661,13 +15674,25 @@ fn primary_buddy_place(
 }
 
 /// `render_compositor_yuv420p_frame` plus the editor chrome quads blended
-/// topmost (primary output only).
+/// topmost (primary output only). Linux has the same in two halves, as the
+/// chip may draw the first ([`linux_gl_slot::render_linux_program`]).
+#[cfg(any(test, not(target_os = "linux")))]
 fn render_compositor_yuv420p_frame_with_chrome(
     inputs: CompositorRenderInputs<'_>,
     editor_chrome: &[ChromeQuad],
     bytes: &mut [u8],
 ) {
-    render_compositor_yuv420p_frame(inputs, bytes);
+    render_compositor_yuv420p_scene(inputs, bytes);
+    composite_on_top(&inputs, editor_chrome, bytes);
+}
+
+/// [`composite_overlays`] and the editor chrome over them.
+fn composite_on_top(
+    inputs: &CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+    bytes: &mut [u8],
+) {
+    composite_overlays(inputs, bytes);
     composite_editor_chrome(editor_chrome, inputs.width, inputs.height, bytes);
 }
 
@@ -23619,7 +23644,8 @@ mod tests {
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    mod linux_gl_tests {
+    pub(super) mod linux_gl_tests {
+        use super::super::linux_gl_slot::try_linux_gl_compose;
         use super::*;
         use crate::linux_gl_compositor::{
             GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
@@ -23653,7 +23679,7 @@ mod tests {
             )
         }
 
-        fn image() -> CompositorImageSource {
+        pub(in super::super) fn image() -> CompositorImageSource {
             CompositorImageSource {
                 image_path: "background.png".into(),
                 file_revision: None,
@@ -23671,7 +23697,7 @@ mod tests {
             }
         }
 
-        fn hardware_output(
+        pub(in super::super) fn hardware_output(
             slot: &mut LinuxGlCompositorSlot,
             inputs: CompositorRenderInputs<'_>,
             bytes: &mut Vec<u8>,
@@ -23872,7 +23898,7 @@ mod tests {
             for layer in layers {
                 let pointer = match layer.source.source_key {
                     3 => screen.bytes.as_ptr(),
-                    4 => camera.bytes.as_ptr(),
+                    key if key == linux_camera_texture_key("camera-1") => camera.bytes.as_ptr(),
                     _ => panic!("unexpected capture layer"),
                 };
                 assert_eq!(pointer, layer.source.pixels.as_ref().as_ref().as_ptr());
@@ -23890,12 +23916,6 @@ mod tests {
             };
             let mut pattern = scene.clone();
             pattern.scene.as_mut().unwrap().sources[0].kind = SceneSourceKind::TestPattern;
-            let overlay = test_caption_overlay(
-                4,
-                2,
-                [200; 4],
-                crate::captions::CaptionOverlayPosition::Bottom,
-            );
             let missing = CompositorImageSource {
                 rgba: None,
                 ..image()
@@ -23918,22 +23938,6 @@ mod tests {
                 },
                 CompositorRenderInputs {
                     active_image_source: Some(&missing),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    caption_overlay: Some(&overlay),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    highlight_overlay: Some(&overlay),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    chat_overlay: Some(&overlay),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    buddy_overlay: Some(&overlay),
                     ..base
                 },
                 CompositorRenderInputs {
@@ -23969,9 +23973,9 @@ mod tests {
         fn privacy_generation_tracks_camera_and_screen_even_without_pixel_demand() {
             let now = Instant::now();
             let mut slot = LinuxGlCompositorSlot::default();
-            let screen = SourceKey::screen("screen-1");
-            let camera = SourceKey::camera("camera-1");
-            let devices = [Some(&screen), Some(&camera)];
+            let key = SourceKey::screen("screen-1");
+            let screen = Some(&key);
+            let camera = |frame| vec![SeenCamera::new(1, frame)];
             let stale_at = Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER;
             let still_screen = screen_frame(stale_at);
             let fresh_camera = camera_frame(sustained_camera_fixture_time());
@@ -23979,49 +23983,48 @@ mod tests {
             slot.observe_sources(
                 now,
                 SHOWN,
-                devices,
+                screen,
                 Some(&still_screen),
-                Some(&fresh_camera),
+                camera(Some(&fresh_camera)),
             );
-            let generation = slot.seen().1;
+            let generation = slot.seen().2;
             slot.observe_sources(
                 now,
                 SHOWN,
-                devices,
+                screen,
                 Some(&still_screen),
-                Some(&stale_camera),
+                camera(Some(&stale_camera)),
             );
-            assert_eq!(slot.seen().0, [true, false]);
-            assert_eq!(slot.seen().1, generation + 1);
-            slot.observe_sources(now, SHOWN, devices, Some(&still_screen), None);
-            assert_eq!(slot.seen().1, generation + 1);
-            slot.observe_sources(now, SHOWN, devices, None, None);
-            assert_eq!(slot.seen().1, generation + 2);
+            assert_eq!(slot.seen(), (true, vec![false], generation + 1));
+            slot.observe_sources(now, SHOWN, screen, Some(&still_screen), camera(None));
+            assert_eq!(slot.seen().2, generation + 1);
+            slot.observe_sources(now, SHOWN, screen, None, camera(None));
+            assert_eq!(slot.seen().2, generation + 2);
             slot.observe_sources(
                 now,
                 SHOWN,
-                [Some(&SourceKey::screen("screen-2")), Some(&camera)],
+                Some(&SourceKey::screen("screen-2")),
                 None,
-                None,
+                camera(None),
             );
-            assert_eq!(slot.seen().1, generation + 3);
+            assert_eq!(slot.seen().2, generation + 3);
             // Hide screen keeps the device and its still in place: both of its
             // edges count all the same.
             let mut privacy = SHOWN;
             for hidden in [true, false] {
                 privacy.hidden = hidden;
                 privacy.span += u64::from(hidden);
-                let before = slot.seen().1;
+                let before = slot.seen().2;
                 for _ in 0..2 {
-                    slot.observe_sources(now, privacy, devices, Some(&still_screen), None);
-                    assert_eq!(slot.seen().1, before + 1);
+                    slot.observe_sources(now, privacy, screen, Some(&still_screen), camera(None));
+                    assert_eq!(slot.seen().2, before + 1);
                 }
             }
             assert!(slot.is_unopened());
         }
 
         /// A desktop: soft areas, window edges, and lines as thin as text.
-        fn desktop(width: u32, height: u32, shift: u32) -> Vec<u8> {
+        pub(in super::super) fn desktop(width: u32, height: u32, shift: u32) -> Vec<u8> {
             let mut pixels = Vec::with_capacity((width * height * 4) as usize);
             for y in 0..height {
                 for x in 0..width {
@@ -31500,7 +31503,7 @@ mod tests {
         assert_eq!(state.compositor.lock().await.image_sources.len(), 1);
     }
 
-    fn graded_test_background(dim_percent: f64) -> EffectiveSceneBackground {
+    pub(super) fn graded_test_background(dim_percent: f64) -> EffectiveSceneBackground {
         EffectiveSceneBackground {
             asset_id: "background-graded".to_string(),
             managed_asset_path: "/tmp/background-graded.png".to_string(),
