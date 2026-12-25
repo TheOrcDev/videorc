@@ -7018,6 +7018,10 @@ async fn start_session_with_timeline(
                             scene_source_fit(&SceneSourceKind::Camera, &params.layout),
                             SceneFit::Contain
                         ),
+                        pan: crate::compositor::source_cover_pan(
+                            &SceneSourceKind::Camera,
+                            &params.layout,
+                        ),
                         mirror_x: params.layout.camera_mirror,
                         mask: camera_mask(&params.layout),
                     })
@@ -28500,6 +28504,13 @@ fn camera_look_filter(layout: &LayoutSettings) -> String {
     )
 }
 
+/// Mirror, right after the picture was cropped and fitted: a crop is of the
+/// camera's own picture and Mirror turns what is left, the order every other
+/// path draws in (`compositor::mirrored_origin`).
+fn camera_mirror_filter(layout: &LayoutSettings) -> &'static str {
+    if layout.camera_mirror { ",hflip" } else { "" }
+}
+
 fn scene_source_layer_filter(
     input_index: usize,
     layer_label: &str,
@@ -28509,8 +28520,8 @@ fn scene_source_layer_filter(
     height: u32,
     params: &StartSessionParams,
 ) -> String {
-    let mirror = if matches!(kind, SceneSourceKind::Camera) && params.layout.camera_mirror {
-        "hflip,"
+    let mirror = if matches!(kind, SceneSourceKind::Camera) {
+        camera_mirror_filter(&params.layout)
     } else {
         ""
     };
@@ -28540,7 +28551,7 @@ fn scene_source_layer_filter(
         String::new()
     };
     format!(
-        "[{input_index}:v]setpts=PTS-STARTPTS,{mirror}{chroma}{look}{crop}{fit}{shape}[{layer_label}]"
+        "[{input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}{crop}{fit}{mirror}{shape}[{layer_label}]"
     )
 }
 
@@ -28579,7 +28590,7 @@ fn camera_chroma_key_filter(layout: &LayoutSettings) -> String {
     } else {
         String::new()
     };
-    let edges = camera_chroma_key_edges_filter(layout);
+    let edges = camera_chroma_key_edges_filter(&spec.edges);
     format!(
         "chromakey=color=0x{r:02X}{g:02X}{b:02X}:similarity={similarity:.4}:blend={blend:.4}{despill}{edges},"
     )
@@ -28588,10 +28599,8 @@ fn camera_chroma_key_filter(layout: &LayoutSettings) -> String {
 /// Hide edges (plan 227 B) on the FFmpeg leg: one transparent box per hidden
 /// side, right after the key. `drawbox`'s `replace=1` writes the box's alpha
 /// (0) instead of blending, so the edge becomes see-through like the CPU,
-/// Metal and D3D11 paths. This leg mirrors with `hflip` BEFORE keying, so it
-/// takes the edges as the streamer sees them, not the mirror-resolved spec.
-fn camera_chroma_key_edges_filter(layout: &LayoutSettings) -> String {
-    let edges = crate::scene_geometry::camera_chroma_key_edges_as_seen(layout);
+/// Metal and D3D11 paths.
+fn camera_chroma_key_edges_filter(edges: &crate::scene_geometry::ChromaKeyEdges) -> String {
     let clear = "color=black@0:t=fill:replace=1";
     let mut filters = String::new();
     if edges.left > 0.0 {
@@ -28668,8 +28677,18 @@ fn scene_source_fit_filter(
             "scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
         );
     }
+    // Position picks what stays of what Fill cuts, as `source_cover_pan` does.
+    let position = if matches!(kind, SceneSourceKind::Camera) {
+        format!(
+            ":x='{}':y='{}'",
+            crop_offset_expr(params.layout.camera_offset_x, "iw", "ow"),
+            crop_offset_expr(params.layout.camera_offset_y, "ih", "oh")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},format=rgba"
+        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}{position},format=rgba"
     )
 }
 
@@ -28829,17 +28848,13 @@ fn video_filter(
 
 fn camera_only_video_filter(params: &StartSessionParams, preview: bool) -> String {
     let video = &params.output.video;
-    let prefix = if params.layout.camera_mirror {
-        "[0:v]setpts=PTS-STARTPTS,hflip,"
-    } else {
-        "[0:v]setpts=PTS-STARTPTS,"
-    };
     // The camera fills the whole canvas as a rectangle, reusing the same
     // fit/fill/zoom/pan treatment as the overlay box so preview and output match.
     let frame = camera_frame_filter(video.width, video.height, &params.layout);
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
     let look = camera_look_filter(&params.layout);
-    format!("{prefix}{look}{frame}{final_scale}[v]")
+    let mirror = camera_mirror_filter(&params.layout);
+    format!("[0:v]setpts=PTS-STARTPTS,{look}{frame}{mirror}{final_scale}[v]")
 }
 
 fn side_by_side_video_filter(
@@ -28868,15 +28883,11 @@ fn side_by_side_video_filter(
     let Some(index) = camera_input_index else {
         return format!("{screen}{final_scale}[v]");
     };
-    let mirror = if params.layout.camera_mirror {
-        "hflip,"
-    } else {
-        ""
-    };
+    let mirror = camera_mirror_filter(&params.layout);
     let frame = camera_frame_filter(camera_width, height, &params.layout);
     let look = camera_look_filter(&params.layout);
     format!(
-        "{screen}[sbs_screen];[{index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},format=yuv420p[sbs_camera];[sbs_screen][sbs_camera]overlay=x={camera_x}:y=0{final_scale}[v]"
+        "{screen}[sbs_screen];[{index}:v]setpts=PTS-STARTPTS,{look}{frame}{mirror},format=yuv420p[sbs_camera];[sbs_screen][sbs_camera]overlay=x={camera_x}:y=0{final_scale}[v]"
     )
 }
 
@@ -28984,17 +28995,13 @@ fn vertical_video_filter(
     let screen = format!(
         "[0:v]setpts=PTS-STARTPTS,{band},format=yuv420p,pad={width}:{height}:0:{screen_y}:black[vt_screen]"
     );
-    let mirror = if params.layout.camera_mirror {
-        "hflip,"
-    } else {
-        ""
-    };
+    let mirror = camera_mirror_filter(&params.layout);
     let mut band_layout = params.layout.clone();
     band_layout.camera_fit = CameraFit::Fill;
     let frame = camera_frame_filter(width, camera_height, &band_layout);
     let look = camera_look_filter(&params.layout);
     let camera = format!(
-        "[{camera_index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},format=yuv420p[vt_camera]"
+        "[{camera_index}:v]setpts=PTS-STARTPTS,{look}{frame}{mirror},format=yuv420p[vt_camera]"
     );
     format!("{screen};{camera};[vt_screen][vt_camera]overlay=x=0:y={camera_y}{final_scale}[v]")
 }
@@ -29054,12 +29061,9 @@ fn camera_chain_filter(camera_input_index: usize, params: &StartSessionParams) -
     // ordering as scene_source_layer_filter.
     let chroma = camera_chroma_key_filter(&params.layout);
     let look = camera_look_filter(&params.layout);
-    let prefix = if params.layout.camera_mirror {
-        format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,hflip,{chroma}{look}")
-    } else {
-        format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}")
-    };
-    let frame = camera_frame_filter(width, height, &params.layout);
+    let prefix = format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}");
+    let mirror = camera_mirror_filter(&params.layout);
+    let frame = camera_frame_filter(width, height, &params.layout) + mirror;
 
     match overlay_shape {
         CameraShape::Rectangle => format!("{prefix}{frame}[cam]"),
@@ -47854,7 +47858,10 @@ mod tests {
 
         let filter = video_filter(None, &params, false);
 
-        assert!(filter.starts_with("[0:v]setpts=PTS-STARTPTS,hflip,"));
+        assert!(
+            filter.ends_with("(ih-oh)/200',hflip[v]"),
+            "cropped, then turned: {filter}"
+        );
         assert!(
             filter.contains("crop=w=2560:h=1440"),
             "expected full-canvas crop: {filter}"
@@ -49780,7 +49787,8 @@ mod tests {
             (
                 CameraFit::Fill,
                 [
-                    "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160,format=rgba",
+                    "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160:x='",
+                    "',format=rgba",
                 ]
                 .as_slice(),
             ),
@@ -53688,7 +53696,7 @@ mod tests {
     }
 
     /// Plan 227 B: Hide edges on the FFmpeg leg are transparent boxes
-    /// after the key, as the streamer sees the camera (this leg flips first).
+    /// after the key, on the camera's own sides (this leg mirrors last).
     #[test]
     fn camera_chroma_key_filter_hides_edges_with_transparent_boxes() {
         let mut layout = crate::protocol::default_layout_settings();
@@ -53704,19 +53712,19 @@ mod tests {
         assert_eq!(
             camera_chroma_key_filter(&layout),
             "chromakey=color=0x44AB43:similarity=0.1175:blend=0.0128,despill=type=green:mix=0.1000,\
-drawbox=x=0:y=0:w=iw*0.010000:h=ih:color=black@0:t=fill:replace=1,\
-drawbox=x=iw-iw*0.030000:y=0:w=iw*0.030000:h=ih:color=black@0:t=fill:replace=1,\
+drawbox=x=0:y=0:w=iw*0.030000:h=ih:color=black@0:t=fill:replace=1,\
+drawbox=x=iw-iw*0.010000:y=0:w=iw*0.010000:h=ih:color=black@0:t=fill:replace=1,\
 drawbox=x=0:y=0:w=iw:h=ih*0.020000:color=black@0:t=fill:replace=1,\
 drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,",
-            "as seen (no mirror swap: hflip runs first), bottom clamped to 25 %"
+            "mirrored: the camera's other side, bottom clamped to 25 %"
         );
         layout.camera_chroma_key_edges = crate::protocol::CameraKeyEdges {
             right_pct: 5,
             ..Default::default()
         };
         assert_eq!(
-            camera_chroma_key_edges_filter(&layout),
-            ",drawbox=x=iw-iw*0.050000:y=0:w=iw*0.050000:h=ih:color=black@0:t=fill:replace=1"
+            camera_chroma_key_edges_filter(&camera_chroma_key(&layout).unwrap().edges),
+            ",drawbox=x=0:y=0:w=iw*0.050000:h=ih:color=black@0:t=fill:replace=1"
         );
     }
 
@@ -61025,7 +61033,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         params.layout.camera_offset_y = -20;
         let filter = camera_chain_filter(1, &params);
 
-        assert!(filter.starts_with("[1:v]setpts=PTS-STARTPTS,hflip,"));
+        // Cropped, then turned: Position is of the camera's own picture.
+        assert!(
+            filter.ends_with("(-20)*(ih-oh)/200',hflip[cam]"),
+            "{filter}"
+        );
         assert!(filter.contains("scale=1080:609"));
         assert!(filter.contains("crop=w=720:h=406"));
         assert!(filter.contains("(40)*(iw-ow)/200"));

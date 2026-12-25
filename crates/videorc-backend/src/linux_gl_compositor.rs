@@ -591,6 +591,8 @@ void main() {
     if (cpuScene) {
         vec2 origin = pixelCrop.xy;
         vec2 span = pixelCrop.zw;
+        // The crop is of the unmirrored picture (compositor::mirrored_origin).
+        if (mirrorX) origin.x = size.x - origin.x - span.x;
         vec2 index = floor(local * extent);
         if (linearSample) {
             vec2 lo = clamp(origin, vec2(0), size - 1.0);

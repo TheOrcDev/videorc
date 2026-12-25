@@ -84,6 +84,7 @@ pub struct DirectD3D11CameraOverlay {
     pub destination: PixelRect,
     pub crop: SceneCrop,
     pub contain: bool,
+    pub pan: (f64, f64),
     pub mirror_x: bool,
     pub mask: SceneMask,
 }
@@ -6304,6 +6305,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                                                 config.destination.height,
                                                 config.crop,
                                                 config.contain,
+                                                config.pan,
                                                 config.mirror_x,
                                                 config.mask,
                                                 look,
