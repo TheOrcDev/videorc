@@ -95,7 +95,8 @@ fn ports_include(ports: &str, port: u16) -> bool {
         })
 }
 
-/// Windows' paths ignore case.
+/// Windows' paths ignore case, and Windows writes them in small letters. The
+/// rule's name is no help: "Videorc" once, "videorc-backend.exe" another time.
 fn same_program(rule: &str, program: &str) -> bool {
     let plain = |path: &str| {
         path.trim()

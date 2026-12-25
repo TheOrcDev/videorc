@@ -6,8 +6,9 @@ use super::remote::RemoteLanStatus;
 
 /// Microsoft's documented way to allow an app. It doesn't promise that the
 /// step lifts a block: the engine reads the rules again when Videorc's window
-/// comes back, and this stays for as long as Windows still blocks.
-pub const FIREWALL_BLOCKS: &str = "Windows' firewall blocks Videorc, so phones can't connect. To allow Videorc, open Windows Security, then Firewall & network protection, then Allow an app through firewall.";
+/// comes back, and this stays for as long as Windows still blocks. Windows'
+/// list has shown the engine under either name.
+pub const FIREWALL_BLOCKS: &str = "Windows' firewall blocks Videorc, so phones can't connect. To change that, open Windows Security, then Firewall & network protection, then Allow an app through firewall. Look for Videorc or videorc-backend.exe there.";
 
 /// What to say when Windows' rules prove that no phone gets through. A
 /// connected phone is the better proof, and a port or network problem comes
@@ -48,6 +49,8 @@ mod tests {
         let warning = firewall_warning(&blocked).expect("the block is said");
         assert!(warning.contains("Windows' firewall blocks Videorc"));
         assert!(warning.contains("Allow an app through firewall"));
+        // The signed 0.40.1 was listed by its file name.
+        assert!(warning.contains("Videorc or videorc-backend.exe"));
         let (tone, line) = phone_remote_summary(&blocked);
         assert_eq!(line, "192.168.1.20:7420 · same Wi-Fi only");
         // Pair a phone stays on: a rule read wrongly must not lock it.

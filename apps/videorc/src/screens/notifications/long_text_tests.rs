@@ -2,7 +2,7 @@
 //! computer first." was cut off after the second line on Windows, and the
 //! same code draws it on macOS and Linux.
 
-use gpui::{Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
+use gpui::{AppContext as _, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
 use videorc_app_core::notices::sources::app::{earlier_settings_held, update_not_installed};
 use videorc_app_core::notices::types::Input;
 use videorc_app_core::updater::rules::windows_install::{FailedUpdate, KeptBecause};
@@ -20,7 +20,6 @@ fn open_bell(
     Entity<Centre>,
     &mut VisualTestContext,
 ) {
-    cx.update(videorc_kit::init);
     let runtime = crate::test_backend::runtime();
     let hub = {
         let _entered = runtime.enter();
@@ -92,6 +91,7 @@ fn lines(detail: &str, width: Pixels, window: &mut VisualTestContext) -> usize {
 
 #[gpui::test]
 fn the_longest_messages_are_shown_to_the_last_word(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
     for input in [
         failed(KeptBecause::NotReplaced),
         failed(KeptBecause::NotCopied),
@@ -125,6 +125,7 @@ fn the_longest_messages_are_shown_to_the_last_word(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn many_messages_still_stop_at_the_same_height_and_scroll(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
     let many = || -> Vec<Input> {
         (0..12)
             .map(|index| Input {
