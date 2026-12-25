@@ -94,6 +94,10 @@ pub struct RemoteLanStatus {
     pub devices: Vec<RemoteLanDevice>,
     #[serde(default)]
     pub bind_error: Option<String>,
+    /// Windows' firewall blocks the engine (`phone_firewall`). An older
+    /// engine, macOS and Linux send none.
+    #[serde(default)]
+    pub firewall_blocks: bool,
     #[serde(default)]
     pub pairing_expires_at: Option<String>,
     /// Read-only Notes on paired phones. Off by default.
@@ -270,6 +274,9 @@ pub fn phone_remote_summary(status: &RemoteLanStatus) -> (SummaryTone, String) {
             "{} connected · {place}",
             plural(connected as i64, "phone", None)
         )
+    } else if super::phone_firewall::firewall_warning(status).is_some() {
+        // The alert says why nobody gets through; this is only the address.
+        format!("{place} · same Wi-Fi only")
     } else {
         format!("Listening on {place} · same Wi-Fi only")
     };

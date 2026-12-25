@@ -364,6 +364,16 @@ pub struct HandshakeSuccess {
     pub session_key: [u8; 32],
 }
 
+/// Where the read of Windows' firewall rules is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FirewallCheck {
+    #[default]
+    Idle,
+    Running,
+    /// Asked for again while one ran: its answer may already be old.
+    RunningThenAgain,
+}
+
 #[derive(Debug, Default)]
 pub struct LanRuntime {
     pub persisted: LanPersisted,
@@ -372,6 +382,9 @@ pub struct LanRuntime {
     pub connected: HashMap<String, usize>,
     pub bound_port: Option<u16>,
     pub bind_error: Option<String>,
+    /// Windows' firewall rules block this program (`remote_lan_firewall`).
+    pub firewall_blocks: bool,
+    pub firewall_check: FirewallCheck,
     failures: HashMap<IpAddr, VecDeque<Instant>>,
 }
 
