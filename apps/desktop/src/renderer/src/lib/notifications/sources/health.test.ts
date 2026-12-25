@@ -135,6 +135,7 @@ describe('health events as notifications (plan 250 S5)', () => {
       'open'
     ],
     ['recording-degraded', 'warn', 'session-notice:recording-degraded', 'warning', 'open'],
+    ['sound-missing', 'warn', 'session-notice:sound-missing', 'warning', 'open'],
     [
       'microphone-capture-worker-fallback',
       'warn',

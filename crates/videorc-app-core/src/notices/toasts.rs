@@ -1152,6 +1152,13 @@ pub fn recording_startup_health_toast(event: &HealthEvent) -> Option<Notice> {
             event.message.clone(),
             20_000,
         )),
+        // Sent again when it gets worse: the words follow.
+        "sound-missing" => Some(warning(
+            "sound-missing",
+            "Sound is missing",
+            event.message.clone(),
+            20_000,
+        )),
         "microphone-capture-worker-fallback" => Some(warning(
             "microphone-capture-worker-fallback",
             "Microphone can't be changed until you stop",
