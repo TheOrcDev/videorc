@@ -7341,7 +7341,7 @@ mod tests {
         assert_eq!(room.phase, crate::cloud_talk::CloudRoomPhase::Open);
         assert_eq!(
             room.invite_url.as_deref(),
-            Some("https://videorc.com/guest/k7m2k7m2k7m2k7m2")
+            Some("https://www.videorc.app/guest/k7m2k7m2k7m2k7m2")
         );
         assert!(!room.door_open, "the door is closed by default (D4)");
         assert_eq!(room.limits.map(|limits| limits.guests_on_stage), Some(5));

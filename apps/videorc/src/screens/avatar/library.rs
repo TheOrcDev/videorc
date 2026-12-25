@@ -193,7 +193,10 @@ pub fn render_library(
                     div()
                         .type_scale(text::META)
                         .text_color(hsla(t.muted_foreground))
-                        .child(static_text(words::LIBRARY_SIGNED_OUT)),
+                        .child(static_text(crate::app::accounts::videorc_words(
+                            words::LIBRARY_SIGNED_OUT,
+                            cx,
+                        ))),
                 )
                 .child(
                     Button::new("avatar-library-sign-in")

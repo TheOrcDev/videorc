@@ -259,6 +259,10 @@ pub struct CamerasReadySetParams {
     pub video: VideoSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffmpeg_path: Option<String>,
+    /// The streamer turned the camera off: the list stays, and none of it is
+    /// open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub camera_off: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -312,6 +316,8 @@ pub enum PoolCameraReason {
     },
     /// A talk-show room holds the camera.
     LentToTalkShow,
+    /// Closed with the rest while the streamer has the camera off.
+    CameraOff,
     /// Kept off: it has a background effect, and as many run already as this
     /// computer can take. It is never shown without its effect instead.
     BackgroundLimit {
@@ -746,6 +752,7 @@ mod tests {
                 PoolCameraReason::LentToTalkShow,
                 json!({ "code": "lent-to-talk-show" }),
             ),
+            (PoolCameraReason::CameraOff, json!({ "code": "camera-off" })),
             (
                 PoolCameraReason::BackgroundLimit { limit: 1 },
                 json!({ "code": "background-limit", "limit": 1 }),

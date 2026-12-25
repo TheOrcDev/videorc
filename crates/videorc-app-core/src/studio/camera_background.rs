@@ -496,6 +496,31 @@ pub fn save_camera_background(
     Some(Value::Object(map))
 }
 
+/// The saved backgrounds with a name beside each blur, picture or cutout that
+/// has none (saved before 0.40.0). A Mac gives a USB camera a new id in another
+/// port, and then only the name finds its effect. `None` when nothing is missing
+/// or no name is known.
+pub fn name_camera_backgrounds(
+    backgrounds: Option<&Value>,
+    devices: &[Device],
+    saved_name: impl Fn(&str) -> Option<String>,
+) -> Option<Value> {
+    let mut all = normalize_camera_backgrounds(backgrounds)?;
+    let mut named = false;
+    for (id, stored) in all.as_object_mut()? {
+        if stored.get("cameraName").is_some()
+            || !string(stored.get("mode")).is_some_and(is_privacy_effect_mode)
+        {
+            continue;
+        }
+        if let Some(name) = camera_identity(id, saved_name(id).as_deref(), devices).base_name {
+            stored["cameraName"] = json!(name);
+            named = true;
+        }
+    }
+    named.then_some(all)
+}
+
 /// `DEFAULT_CAMERA_BACKGROUND`: what a camera has before anything is
 /// picked: Off, with Strong blur ready.
 pub fn default_camera_background() -> Value {
@@ -1085,6 +1110,45 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn a_blur_saved_without_a_name_gets_one() {
+        let desk: Device = serde_json::from_value(json!({
+            "id": "camera:1", "name": "USB Camera", "kind": "camera", "status": "available"
+        }))
+        .unwrap();
+        let blur = json!({"mode": "blur", "blurPct": 40, "edges": "balanced"});
+        let mut other = blur.clone();
+        other["cameraName"] = json!("Brio");
+        let saved = json!({
+            "camera:1": blur, "camera:2": blur, "camera:3": blur, "camera:4": other,
+            "camera:5": {"mode": "off", "blurPct": 40, "edges": "balanced"},
+        });
+        let known = |id: &str| (id == "camera:2").then(|| "Desk Camera".to_string());
+        let named =
+            name_camera_backgrounds(Some(&saved), std::slice::from_ref(&desk), known).unwrap();
+        let names = ["1", "2", "3", "4", "5"]
+            .map(|id| named[format!("camera:{id}")]["cameraName"].as_str());
+        // From the list, from what the app saved, unknown, its own, and an Off,
+        // which is never found by name.
+        assert_eq!(
+            names,
+            [
+                Some("USB Camera"),
+                Some("Desk Camera"),
+                None,
+                Some("Brio"),
+                None
+            ]
+        );
+        assert_eq!(named["camera:3"], saved["camera:3"]);
+        assert_eq!(
+            name_camera_backgrounds(Some(&named), &[desk], known),
+            None,
+            "once"
+        );
+        assert_eq!(name_camera_backgrounds(None, &[], known), None);
     }
 
     #[test]

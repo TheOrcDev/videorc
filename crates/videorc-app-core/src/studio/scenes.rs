@@ -166,8 +166,8 @@ pub(super) struct ScenesCore {
     pub(super) state: Option<ScenesState>,
     /// `activeSavedSceneId`.
     pub(super) on_stream: Option<String>,
-    /// The second camera of each scene that saved none, by scene, until the app
-    /// quits.
+    /// The second camera of each scene that saved none, by scene
+    /// ([`Inner::save_second_cameras`]).
     pub(super) seconds: std::collections::BTreeMap<String, String>,
     /// The app memory, as last stored.
     pub(super) apps: RememberedSceneApps,
@@ -323,6 +323,7 @@ impl Inner {
         }
         self.scenes.apps = RememberedSceneApps(Vec::new());
         self.scenes.state = Some(state);
+        self.load_second_cameras();
         self.set_scene_on_stream(&on_stream);
     }
 
@@ -498,6 +499,7 @@ impl Inner {
             self.scenes
                 .seconds
                 .insert(id.to_string(), before.id.clone());
+            self.save_second_cameras();
         }
         let library = self.scenes.state.as_ref().and_then(|state| {
             remember_scene_camera(&state.library, id, previous, picked, &ready, now)

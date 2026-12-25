@@ -105,6 +105,29 @@ pub fn ensure_toast_identity(app_id: &str) {
     }
 }
 
+/// Why the last update did not install, as the installer left it, once: both
+/// values go as they are read (`videorc_updater::windows_install`).
+pub fn take_failed_update(
+    current: &str,
+) -> Option<videorc_app_core::updater::rules::windows_install::FailedUpdate> {
+    use videorc_app_core::updater::rules::windows_install::{
+        INSTALL_REG_KEY, UPDATE_FAILURE_CODE_VALUE, UPDATE_FAILURE_VERSION_VALUE, failed_update,
+    };
+
+    let key = windows_registry::CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(INSTALL_REG_KEY)
+        .ok()?;
+    let code = key.get_u32(UPDATE_FAILURE_CODE_VALUE).ok();
+    let version = key.get_string(UPDATE_FAILURE_VERSION_VALUE).ok();
+    for name in [UPDATE_FAILURE_CODE_VALUE, UPDATE_FAILURE_VERSION_VALUE] {
+        let _ = key.remove_value(name);
+    }
+    failed_update(code, version.as_deref(), current)
+}
+
 /// How long this process has existed, in milliseconds: from its creation
 /// (`GetProcessTimes`) to now (`GetSystemTimePreciseAsFileTime`), so the
 /// loader's time before `main` counts. `None` when Windows does not answer.

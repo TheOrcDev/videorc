@@ -350,6 +350,7 @@ impl<B: StudioBackend> Studio<B> {
             self.start_picked_screen_capture().await;
         } else if kind == SourceKind::Camera {
             self.sync_picked_camera_capture().await;
+            self.follow_camera_off().await;
         }
         // Part 5e (`switchSourceDeviceLive`): the scene editor holds the idle
         // reload, so a screen or camera pick made while it is open loads the
@@ -914,6 +915,7 @@ impl<B: StudioBackend> Studio<B> {
             )
         };
         self.note_session_sources_confirmed(selected).await;
+        self.follow_camera_off().await;
     }
 
     fn toast_switch_failure(&self, failure: &SwitchFailure) {
@@ -1106,10 +1108,38 @@ impl<B: StudioBackend> Studio<B> {
     /// returns. A resolver that fails changes nothing, and a newer device
     /// list drops the answer (its own reconcile runs).
     pub(super) async fn reconcile_working_sources(&self) {
+        // Before a camera is looked for in another port.
+        self.name_saved_backgrounds().await;
         self.reconcile_picked_sources().await;
         let start_in_flight = self.start_in_flight();
         self.follow_camera_ids(|inner| !start_in_flight && reconcile_allowed(inner))
             .await;
+    }
+
+    /// [`super::camera_background::name_camera_backgrounds`], while nothing
+    /// runs: a name can give an identical camera without a choice the same
+    /// effect.
+    async fn name_saved_backgrounds(&self) {
+        let start_in_flight = self.start_in_flight();
+        let named = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if start_in_flight || !reconcile_allowed(inner) {
+                return;
+            }
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            super::camera_background::name_camera_backgrounds(
+                super::settings::StudioSettings::load(inner.settings.get(keys::SETTINGS))
+                    .get("cameraBackgrounds"),
+                &inner.sources.devices.devices,
+                |id| inner.saved_camera_name(id),
+            )
+        };
+        if let Some(named) = named {
+            let _ = self
+                .update_studio_settings(|settings| settings.set("cameraBackgrounds", named))
+                .await;
+        }
     }
 
     async fn reconcile_picked_sources(&self) {

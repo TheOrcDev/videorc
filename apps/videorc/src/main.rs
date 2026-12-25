@@ -290,6 +290,21 @@ fn main() -> Result<()> {
             ),
         );
     }
+    // W118: an update the installer could not finish says so, once. Only the
+    // installed app reads it, never a development run on the same computer.
+    #[cfg(target_os = "windows")]
+    let failed_update = app::update_feed::installed_version()
+        .and_then(|current| platform::windows::take_failed_update(&current));
+    #[cfg(target_os = "windows")]
+    if let Some(failed) = &failed_update {
+        logger.log(
+            Level::Warn,
+            &format!(
+                "[updater] {} was not installed, {} kept: {:?}",
+                failed.version, failed.current, failed.because
+            ),
+        );
+    }
     eprintln!(
         "[videorc-app] pid {} · data {} ({}) · log {}",
         std::process::id(),
@@ -707,6 +722,9 @@ fn main() -> Result<()> {
     // Taken by the quit: the shutdown handshake runs once.
     let supervisor = Rc::new(RefCell::new(Some(supervisor)));
     let quit_supervisor = supervisor.clone();
+    // What the quit sent and Linux still waits for, after its windows closed.
+    let sent_at_quit = Rc::new(RefCell::new(app::undo::Sent::default()));
+    let quit_sent = sent_at_quit.clone();
     let runtime_handle = runtime.handle().clone();
     let core_handle = runtime.handle().clone();
     let quit_after = args.quit_after;
@@ -846,6 +864,10 @@ fn main() -> Result<()> {
             )
         });
         notices.update(cx, |hub, cx| hub.attach_library(library.notices(), cx));
+        #[cfg(target_os = "windows")]
+        if let Some(failed) = &failed_update {
+            notices.update(cx, |hub, cx| hub.update_not_installed(failed, cx));
+        }
         cx.set_global(screens::notifications::Shared(notices.clone()));
 
         // Hide from stream: content protection and the capture filter's
@@ -933,6 +955,9 @@ fn main() -> Result<()> {
         // here, on the main thread, as Electron's `before-quit` holds the
         // quit until the backend confirms.
         cx.on_app_quit(move |cx| {
+            // A removal still waiting for its Undo goes out while the
+            // backend can take it; the answer is waited for without windows.
+            let sent = app::undo::send_waiting(cx);
             // The ring light's panel goes at once, before anything slower.
             ring_light::quit(cx);
             blind_spots::quit(cx);
@@ -952,7 +977,10 @@ fn main() -> Result<()> {
             // `removeStatusItem:`, which would forget its ⌘-drag position
             // (plan 265).
             sleep::release(&quit_guard);
-            if !cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") {
+                *quit_sent.borrow_mut() = sent;
+            } else {
+                sent.wait(&runtime_handle);
                 let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
                 quit_instance.borrow_mut().take();
                 quit_permissions.relaunch_if_requested();
@@ -1756,6 +1784,7 @@ fn main() -> Result<()> {
     // Where the platform's run loop returns (not on macOS, which exits from
     // `terminate:`), stop the backend if the quit hook didn't.
     sleep::release(&sleep_guard);
+    sent_at_quit.take().wait(runtime.handle());
     let backend_stopped = stop_backend(&supervisor, runtime.handle());
     instance.borrow_mut().take();
     permissions_after_run.relaunch_if_requested();
