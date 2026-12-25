@@ -682,7 +682,7 @@ mod tests {
                     let odd: Vec<u32> = shown.filter(|index| index % 2 == 1).collect();
                     assert!(
                         odd.is_empty(),
-                        "{fps} fps, started {after_clap} ms after a clap: frames {odd:?}"
+                        "{fps} fps, {delay:?} late, started {after_clap} ms after a clap: frames {odd:?}"
                     );
                 }
             }
