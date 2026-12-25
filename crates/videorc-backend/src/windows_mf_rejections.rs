@@ -10,9 +10,11 @@
 //! change the answer: the GPU driver identity and the app version
 //! invalidate the whole set, the encoder preference, profile and topology
 //! select an entry, and an entry expires after a week. Successes are never
-//! stored; a driver that starts working is found by probing again. Neither is
-//! an encoder that only answered too slowly ([`is_slow_answer`]): a busy PC
-//! looks the same, so that is asked again after ten minutes.
+//! stored; a driver that starts working is found by probing again.
+//!
+//! An encoder that only answered too slowly ([`is_slow_answer`]) is stored
+//! with how often that happened in a row: Record uses it at once, and
+//! `windows_encoder_recheck` asks again in the background.
 //!
 //! Pure: `recording.rs` owns the database handle and the Windows wiring.
 use std::collections::HashMap;
@@ -53,6 +55,10 @@ pub(crate) struct StoredRejection {
     pub reason: String,
     /// RFC 3339; an unparsable stamp reads as expired.
     pub rejected_at: String,
+    /// How many times in a row the encoder was only too slow; 0 for a real
+    /// rejection.
+    #[serde(default)]
+    pub slow_in_a_row: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,7 +82,7 @@ impl StoredRejections {
     /// The stored set when it was written for this driver and app version,
     /// with expired entries dropped; otherwise a fresh empty set, so a driver
     /// update or an app update probes everything again. A slow answer an older
-    /// build stored for the week is dropped too.
+    /// build stored as a rejection for the week is dropped too.
     pub(crate) fn adopt(
         stored: Option<Self>,
         driver_identity: &str,
@@ -91,7 +97,7 @@ impl StoredRejections {
                 stored.prune(now);
                 stored
                     .entries
-                    .retain(|entry| !is_slow_answer(&entry.reason));
+                    .retain(|entry| entry.slow_in_a_row > 0 || !is_slow_answer(&entry.reason));
                 stored
             }
             _ => Self::empty(driver_identity, app_version),
@@ -107,17 +113,53 @@ impl StoredRejections {
     }
 
     /// Remembers a rejection, replacing an earlier one for the same key.
+    #[cfg(test)]
     pub(crate) fn remember(&mut self, key: RejectionKey, reason: &str, now: DateTime<Utc>) {
+        self.remember_slow(key, reason, 0, now);
+    }
+
+    /// Remembers that the encoder was too slow, `slow_in_a_row` times now.
+    pub(crate) fn remember_slow(
+        &mut self,
+        key: RejectionKey,
+        reason: &str,
+        slow_in_a_row: u32,
+        now: DateTime<Utc>,
+    ) {
         self.prune(now);
         self.entries.retain(|entry| entry.key != key);
         self.entries.push(StoredRejection {
             key,
             reason: reason.chars().take(MAX_REASON_CHARS).collect(),
             rejected_at: now.to_rfc3339(),
+            slow_in_a_row,
         });
         while self.entries.len() > MAX_ENTRIES {
             self.entries.remove(0);
         }
+    }
+
+    /// Forgets `key`; says whether there was something to forget.
+    pub(crate) fn forget(&mut self, key: &RejectionKey) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| &entry.key != key);
+        self.entries.len() != before
+    }
+
+    /// The slow answers to ask again about: key, when it was asked, and how
+    /// many in a row. A driver that never came back may be free after the
+    /// restart, so that one is due at once.
+    pub(crate) fn slow_answers(&self) -> impl Iterator<Item = (&RejectionKey, DateTime<Utc>, u32)> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.slow_in_a_row > 0)
+            .map(|entry| {
+                let asked_at = DateTime::parse_from_rfc3339(&entry.rejected_at)
+                    .ok()
+                    .filter(|_| !entry.reason.contains("stage=deadline"))
+                    .map_or(DateTime::UNIX_EPOCH, |at| at.with_timezone(&Utc));
+                (&entry.key, asked_at, entry.slow_in_a_row)
+            })
     }
 
     fn prune(&mut self, now: DateTime<Utc>) {
@@ -185,14 +227,14 @@ pub(crate) fn is_slow_answer(failure: &str) -> bool {
     false
 }
 
-/// How long a failed probe answers for the next one.
+/// What a failed probe says about the encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) enum FailureMemory {
-    /// Every encoder session was taken: ask again at the next start.
+    /// Every encoder session was taken: nothing is remembered.
     None,
-    /// Too slow: the ten minutes in memory, never the store.
-    TenMinutes,
+    /// Too slow: remembered until the background check has a better answer.
+    UntilRecheck,
     /// The encoder can't: the store, for [`REJECTION_TTL`].
     Week,
 }
@@ -202,7 +244,7 @@ pub(crate) fn failure_memory(failure: &str) -> FailureMemory {
     if is_encoder_session_exhaustion(failure) {
         FailureMemory::None
     } else if is_slow_answer(failure) {
-        FailureMemory::TenMinutes
+        FailureMemory::UntilRecheck
     } else {
         FailureMemory::Week
     }
@@ -282,6 +324,7 @@ mod tests {
             key: key(720),
             reason: "rejected".into(),
             rejected_at: (at(2) - chrono::Duration::days(8)).to_rfc3339(),
+            slow_in_a_row: 0,
         });
         let same = StoredRejections::adopt(Some(stored.clone()), "driver-a", "0.9.151", at(2));
         assert_eq!(
@@ -355,7 +398,7 @@ mod tests {
             ] {
                 assert_eq!(
                     failure_memory(&reason),
-                    FailureMemory::TenMinutes,
+                    FailureMemory::UntilRecheck,
                     "{reason}"
                 );
             }
@@ -400,6 +443,43 @@ mod tests {
         let adopted = StoredRejections::adopt(Some(stored), "driver-a", "0.40.0", at(2));
         assert_eq!(adopted.lookup(&key(1080), at(2)), None);
         assert!(adopted.lookup(&key(720), at(2)).is_some());
+        assert_eq!(adopted.slow_answers().count(), 0);
+    }
+
+    #[test]
+    fn record_gets_the_last_slow_answer_at_once_also_when_it_is_due_again() {
+        const SLOW: &str = "Media Foundation probe stage=need-input encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps: no input credit within 3000ms";
+        const STUCK: &str = "Media Foundation hardware probe stage=deadline: the GPU encoder did not answer within 30 s";
+        let mut stored = StoredRejections::empty("driver-a", "0.40.0");
+        stored.remember_slow(key(1080), SLOW, 2, at(1));
+        stored.remember_slow(key(1440), STUCK, 1, at(1));
+        stored.remember(key(720), HARD, at(1));
+        // The next app run, a day later: both are long due.
+        let json = serde_json::to_string(&stored).unwrap();
+        let stored = serde_json::from_str(&json).unwrap();
+        let mut store = StoredRejections::adopt(Some(stored), "driver-a", "0.40.0", at(2));
+        assert_eq!(store.lookup(&key(1080), at(2)), Some(SLOW));
+        assert_eq!(store.lookup(&key(1440), at(2)), Some(STUCK));
+        assert_eq!(
+            store.slow_answers().collect::<Vec<_>>(),
+            [
+                (&key(1080), at(1), 2),
+                (&key(1440), DateTime::UNIX_EPOCH, 1)
+            ]
+        );
+        // The background check found it working.
+        assert!(store.forget(&key(1080)));
+        assert!(!store.forget(&key(1080)));
+        assert_eq!(store.lookup(&key(1080), at(2)), None);
+        assert!(store.lookup(&key(720), at(2)).is_some());
+    }
+
+    #[test]
+    fn a_store_an_older_build_wrote_still_loads() {
+        let old = r#"{"driverIdentity":"d","appVersion":"1","entries":[{"encoderPreference":"auto","topology":"record","width":1920,"height":1080,"fps":30,"bitrateKbps":6000,"reason":"stage=process-output HRESULT=0x8000FFFF","rejectedAt":"2026-10-01T12:00:00+00:00"}]}"#;
+        let store: StoredRejections = serde_json::from_str(old).unwrap();
+        assert_eq!(store.entries[0].slow_in_a_row, 0);
+        assert!(store.lookup(&key(1080), at(2)).is_some());
     }
 
     #[test]

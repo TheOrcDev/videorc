@@ -10,7 +10,7 @@ use std::mem::ManuallyDrop;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -277,6 +277,9 @@ pub struct MediaFoundationProbe {
     /// Input topology the probe validated (plan 065, B2); the session encoder
     /// must be built with the same one for the same reason as the bitrate.
     pub input_topology: MediaFoundationInputTopology,
+    /// A better topology was only too slow to answer, so this pass is worth
+    /// asking again about.
+    pub passed_after_slow_topology: bool,
 }
 
 pub struct MediaFoundationH264Encoder {
@@ -4079,9 +4082,11 @@ pub fn diagnostic_attempt(
 /// Probes the hardware H.264 MFT for `config`, walking the input topology
 /// ladder (plan 065, B2) and, inside each topology, the Intel bitrate ladder.
 /// The first combination that produces an IDR wins; its topology and bitrate
-/// are what the session must encode with.
+/// are what the session must encode with. `stop` ends it at the next frame:
+/// a background check gives way to a session that starts.
 pub fn probe_hardware_encoder(
     config: MediaFoundationEncoderConfig,
+    stop: &AtomicBool,
 ) -> Result<MediaFoundationProbe> {
     let mut failures: Vec<(MediaFoundationInputTopology, anyhow::Error)> = Vec::new();
     for topology in MediaFoundationInputTopology::LADDER {
@@ -4089,8 +4094,11 @@ pub fn probe_hardware_encoder(
             input_topology: topology,
             ..config.clone()
         };
-        match probe_hardware_encoder_bitrates(candidate) {
-            Ok(probe) => {
+        match probe_hardware_encoder_bitrates(candidate, stop) {
+            Ok(mut probe) => {
+                probe.passed_after_slow_topology = failures.iter().any(|(_, error)| {
+                    crate::windows_mf_rejections::is_slow_answer(&format!("{error:#}"))
+                });
                 if let Some((_, first)) = failures.first() {
                     tracing::warn!(
                         "Media Foundation hardware probe passed with {} input after {} input failed: {first:#}",
@@ -4121,6 +4129,7 @@ pub fn probe_hardware_encoder(
 
 fn probe_hardware_encoder_bitrates(
     config: MediaFoundationEncoderConfig,
+    stop: &AtomicBool,
 ) -> Result<MediaFoundationProbe> {
     // Iris Xe iGPUs can E_UNEXPECTED at 1080p30 / 6000 CBR (see support bundle
     // 20260826-190155Z). Retry the probe with the AI-recommended fallback
@@ -4132,7 +4141,7 @@ fn probe_hardware_encoder_bitrates(
             bitrate_kbps: bitrate,
             ..config.clone()
         };
-        match try_probe_once(candidate) {
+        match try_probe_once(candidate, stop) {
             Ok(probe) => {
                 if bitrate != config.bitrate_kbps {
                     tracing::warn!(
@@ -4192,13 +4201,25 @@ fn probe_fallback_bitrates(requested: u32) -> Vec<u32> {
     candidates
 }
 
-fn try_probe_once(config: MediaFoundationEncoderConfig) -> Result<MediaFoundationProbe> {
+fn try_probe_once(
+    config: MediaFoundationEncoderConfig,
+    stop: &AtomicBool,
+) -> Result<MediaFoundationProbe> {
+    let go_on = || {
+        ensure!(
+            !stop.load(Ordering::Acquire),
+            "the encoder check was stopped"
+        );
+        Ok(())
+    };
+    go_on()?;
     let frame_len = config.i420_len()?;
     let mut encoder = MediaFoundationH264Encoder::new(config.clone())?;
     let identity = encoder.identity().to_string();
     let input_subtype = encoder.input_subtype();
     let mut frames = Vec::new();
     for frame_index in 0..config.fps.clamp(3, 6) as u64 {
+        go_on()?;
         let mut i420 = vec![0x10; frame_len];
         let y_len = usize::try_from(u64::from(config.width) * u64::from(config.height))?;
         i420[..y_len].fill(16_u8.saturating_add(frame_index as u8));
@@ -4224,6 +4245,7 @@ fn try_probe_once(config: MediaFoundationEncoderConfig) -> Result<MediaFoundatio
         frames,
         effective_bitrate_kbps: config.bitrate_kbps,
         input_topology: config.input_topology,
+        passed_after_slow_topology: false,
     })
 }
 

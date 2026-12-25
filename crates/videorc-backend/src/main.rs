@@ -386,6 +386,8 @@ mod windows_d3d11_stage_timing;
 #[allow(dead_code)]
 mod windows_d3d11_test_pattern;
 mod windows_displays;
+#[cfg(any(test, target_os = "windows"))]
+mod windows_encoder_recheck;
 #[cfg(target_os = "windows")]
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]
@@ -1010,6 +1012,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // already failed: the launch replay ring's encoder probes, off the lane.
     #[cfg(target_os = "windows")]
     recording::spawn_windows_replay_ring_prewarm(&state);
+    #[cfg(target_os = "windows")]
+    recording::spawn_windows_encoder_rechecks(&state);
     // Plan 166 S1: the metrics journal, off unless the setting or
     // VIDEORC_METRICS_JOURNAL=1 turns it on. Nothing is running yet, so there
     // is no state to seed.
@@ -17081,8 +17085,7 @@ async fn handle_text_message_with_role(
                     // long did the output check take and what did it find"
                     // without a reproduction (plan 090 B2).
                     let started = std::time::Instant::now();
-                    let recheck = recording::encoder_recheck(&state).await;
-                    let outcome = probe_stream_output_topology(params, recheck).await;
+                    let outcome = probe_stream_output_topology(params).await;
                     state.emit_log(
                         "info",
                         stream_output_topology_probe_log_line(
