@@ -100,6 +100,22 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Fetch the pinned Windows FFmpeg for the backend tests
+        # The runner has no FFmpeg, so the tests that need one (posters, sounds,
+        # video takeovers, clips, freeze search, screen crop, noise cleanup)
+        # returned at once and still counted as passed. Every test step below
+        # now uses this one. Required, so a missing FFmpeg or encoder fails.
+        # Before the first compile: a failed download ends the job early.
+        shell: pwsh
+        run: |
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $ffmpeg = Join-Path $env:GITHUB_WORKSPACE 'vendor\ffmpeg\windows-x64\bin\ffmpeg.exe'
+          Add-Content -Path $env:GITHUB_ENV -Value "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg"
+          Add-Content -Path $env:GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'
+
       - name: Clippy
         # cfg(windows) code is invisible to the macOS clippy job; this is the
         # only lint pass that sees the named-pipe/Job-Object/dshow arms. No
@@ -227,7 +243,9 @@ jobs:
         shell: pwsh
         # Executes the Windows-only unit tests (named pipes, process Job
         # Objects, dshow input builders) that `pnpm check:windows` can only
-        # compile. ffmpeg-spawning tests are #[ignore]d, same as macOS CI.
+        # compile. Tests that need FFmpeg use the one fetched above; the long
+        # ones that write whole recordings are #[ignore]d; the Linux gates run
+        # those by name.
         #
         # Process and lifecycle races have previously passed once on a fork
         # before failing on the identical upstream commit (and under full-suite

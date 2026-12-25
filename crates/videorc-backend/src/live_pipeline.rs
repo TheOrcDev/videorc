@@ -345,9 +345,7 @@ mod tests {
         // The encoder `ffmpeg` ships: no bundled build has VideoToolbox off
         // macOS or libx264 anywhere (#1635).
         let Some(encoder) = crate::repair::probe_repair_encoder("ffmpeg") else {
-            eprintln!(
-                "pipeline_runs_and_applies_a_live_edit: skipped, ffmpeg on PATH has no H.264 encoder"
-            );
+            crate::ffmpeg::for_tests::skip("ffmpeg on PATH is missing or has no H.264 encoder");
             return;
         };
         let config = RenderConfig {

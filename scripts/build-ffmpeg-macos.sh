@@ -149,9 +149,11 @@ fi
 # Fail closed on the 0.38.4 class: both tools must start on MACOS_TARGET.
 node "${REPO_ROOT}/scripts/check-macos-minos.mjs" "${INSTALL_DIR}/bin/ffmpeg" "${INSTALL_DIR}/bin/ffprobe"
 for tool in ffmpeg ffprobe; do
-  if otool -L "${INSTALL_DIR}/bin/${tool}" | grep -Eq '/(opt/homebrew|usr/local)/'; then
+  # Read first: inside the `if`, a failing otool would count as "no such link".
+  LINKED="$(otool -L "${INSTALL_DIR}/bin/${tool}")"
+  if grep -Eq '/(opt/homebrew|usr/local)/' <<<"${LINKED}"; then
     echo "Refusing to stage FFmpeg build: ${tool} is linked against Homebrew/local dylibs:" >&2
-    otool -L "${INSTALL_DIR}/bin/${tool}" >&2
+    echo "${LINKED}" >&2
     exit 1
   fi
 done

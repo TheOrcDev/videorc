@@ -10,9 +10,11 @@ import { ffmpegAvailable } from './ffmpeg-available.mjs'
 const ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
 const ffprobePath = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
 const available = ffmpegAvailable(ffmpegPath) && ffmpegAvailable(ffprobePath)
+// Where FFmpeg is required, a missing encoder fails the test below.
 const fixtureEncoder =
   available &&
-  /\bffv1\b/.test(spawnSync(ffmpegPath, ['-encoders'], { encoding: 'utf8' }).stdout ?? '')
+  (process.env.VIDEORC_REQUIRE_FFMPEG === '1' ||
+    /\bffv1\b/.test(spawnSync(ffmpegPath, ['-encoders'], { encoding: 'utf8' }).stdout ?? ''))
 
 test(
   'a timestamp gap does not duplicate pixels or shift the next scene cut',
