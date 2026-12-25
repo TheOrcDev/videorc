@@ -931,7 +931,14 @@ impl Writer {
         }
         let previous_evidence = previous.and_then(|last| last.evidence);
         let captured_at_micros = previous_evidence.map_or_else(
-            || captured_at_micros(frame.captured_at),
+            || {
+                captured_at_micros(
+                    frame
+                        .metadata
+                        .content_current_at()
+                        .unwrap_or(frame.captured_at),
+                )
+            },
             |evidence| evidence.captured_at_micros,
         );
         let Some(mut slot) = ring.begin() else {
@@ -2287,8 +2294,11 @@ mod tests {
             16,
             8,
             CompositorPixelFormat::yuv420p_cpu_buffer(),
-            CompositorFrameExportHandle::default().with_held_total_ms(967),
-            Instant::now(),
+            // Captured nine seconds ago, and known to be right now.
+            CompositorFrameExportHandle::default()
+                .with_held_total_ms(967)
+                .with_content_current_at(Instant::now()),
+            Instant::now() - Duration::from_secs(9),
             vec![128; i420_len(16, 8)],
         );
         let service = Arc::new(PreviewCpuRingService::default());
@@ -2334,6 +2344,8 @@ mod tests {
         assert_eq!(old_lease.scene_revision, Some(5000));
         assert_eq!(old_lease.held_total_ms, Some(967));
         let captured_at = old_lease.captured_at_micros;
+        let age = videorc_preview_ring::now_micros().saturating_sub(captured_at);
+        assert!(age < 9_000_000, "aged from its last confirmation: {age} us");
 
         service.set_target_size(8, 4);
         let (resized, reader, _) = wait_ring((8, 4));
