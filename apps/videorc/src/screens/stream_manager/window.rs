@@ -562,6 +562,10 @@ pub struct StreamManager {
     /// The invisibility smoke's marker: the window painted edge to edge in
     /// one colour the artifact gate looks for (`comments-window-set-smoke-marker`).
     smoke_marker: Option<gpui::Hsla>,
+    /// How often this window was drawn since it opened: its root view renders
+    /// once a draw. `comments-window-state` reports it, as
+    /// `main-window-state` reports `shellRenders` for the main window.
+    renders: u64,
     focus: FocusHandle,
     _tab_focus: Subscription,
     _bounds: Subscription,
@@ -816,6 +820,7 @@ impl StreamManager {
             banners: None,
             sounds: None,
             smoke_marker: None,
+            renders: 0,
             focus,
             _bounds: bounds,
             _screen_frame_settle: None,
@@ -1033,6 +1038,7 @@ impl StreamManager {
             "captureProtectionMarkerInstalled": self.smoke_marker.is_some(),
             "windowId": platform::current().capture_window_id(window),
             "highlightAnchor": self.chat.read(cx).anchor().id(),
+            "streamManagerRenders": self.renders,
         })
     }
 
@@ -1473,6 +1479,7 @@ fn marker_context_from_studio(studio: &SharedStudio) -> MarkerContextState {
 
 impl Render for StreamManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         let width = f32::from(window.viewport_size().width);
         let tier = Tier::of(width);
         let t = theme::resolve(None, window, cx);
