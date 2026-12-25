@@ -42070,17 +42070,88 @@ mod tests {
             camera_publish_stage_us: [u64; 4],
             screen_publish_stage_us: [u64; 4],
         }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SoundTiming {
+            sequence: u64,
+            captured_ms: f64,
+            delivered_ms: f64,
+        }
         crate::encoder_bridge::test_source_iso_trace_ms(Instant::now());
+        let source_origin = Instant::now();
+        let pulse_at = |sequence: u64| {
+            if matches!(sequence % 290, 0..=49 | 80..=119 | 190..=209 | 250..=289) {
+                255
+            } else {
+                100
+            }
+        };
+        // Real devices hand over sound on a thread of their own. In the
+        // pictures' loop, 4K pictures held it back by up to 1.3 s and the bus
+        // rightly dropped it: whole takes were silent.
+        let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sound_stopping = sound_stop.clone();
+        let sound_producer = std::thread::spawn(move || {
+            let mut timing_trace = Vec::with_capacity(1024);
+            let mut captured_at = source_origin;
+            while !sound_stopping.load(std::sync::atomic::Ordering::Acquire) {
+                captured_at += Duration::from_millis(10);
+                std::thread::sleep(captured_at.saturating_duration_since(Instant::now()));
+                // AudioFrame.captured_at is the last sample's clock boundary,
+                // not when an asynchronously scheduled callback delivered it.
+                let delivered_at = Instant::now();
+                let source_tick =
+                    SourceIsoFixtureTick::at(source_origin, captured_at, Duration::ZERO);
+                let sequence = source_tick.sequence;
+                let loud = live_controls || pulse_at(sequence - 1) == 255;
+                let tone = |frequency: f64, amplitude: f32| -> Vec<f32> {
+                    (0..480)
+                        .flat_map(|index| {
+                            let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
+                            let value = if loud {
+                                (time * frequency * std::f64::consts::TAU).sin() as f32 * amplitude
+                            } else {
+                                0.0
+                            };
+                            [value, value * stereo_right_gain]
+                        })
+                        .collect()
+                };
+                let frame = |samples: Vec<f32>| crate::audio::AudioFrame {
+                    timestamp_micros: (sequence - 1) * 10_000,
+                    captured_at,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples,
+                };
+                if producer_system_sender
+                    .lock()
+                    .unwrap()
+                    .try_send(frame(tone(317.0, 0.2)))
+                    .is_ok()
+                {
+                    producer_system_stats.record_captured_frames(480);
+                }
+                if microphone_tx.try_send(frame(tone(997.0, 0.25))).is_ok() {
+                    microphone_stats.record_captured_frames(480);
+                }
+                if timing_trace.len() < 4096 {
+                    timing_trace.push(SoundTiming {
+                        sequence,
+                        captured_ms: crate::encoder_bridge::test_source_iso_trace_ms(captured_at),
+                        delivered_ms: crate::encoder_bridge::test_source_iso_trace_ms(delivered_at),
+                    });
+                }
+            }
+            timing_trace
+        });
         let producer = tokio::spawn(async move {
             let mut timing_trace = Vec::with_capacity(512);
-            let source_origin = Instant::now();
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::from_std(source_origin + Duration::from_millis(10)),
                 Duration::from_millis(10),
             );
             loop {
-                // AudioFrame.captured_at is the last sample's clock boundary,
-                // not when an asynchronously scheduled callback delivered it.
                 let captured_at = tokio::select! {
                     _ = &mut producer_stopping => break,
                     at = tick.tick() => at.into_std(),
@@ -42092,65 +42163,6 @@ mod tests {
                     Duration::from_millis(capture_latency_ms),
                 );
                 let sequence = source_tick.sequence;
-                let pulse_at = |sequence: u64| {
-                    if matches!(sequence % 290, 0..=49 | 80..=119 | 190..=209 | 250..=289) {
-                        255
-                    } else {
-                        100
-                    }
-                };
-                let pulse = if live_controls {
-                    255
-                } else {
-                    pulse_at(sequence - 1)
-                };
-                let samples = (0..480)
-                    .flat_map(|index| {
-                        let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
-                        let value = if pulse == 255 {
-                            (time * 997.0 * std::f64::consts::TAU).sin() as f32 * 0.25
-                        } else {
-                            0.0
-                        };
-                        [value, value * stereo_right_gain]
-                    })
-                    .collect();
-                let system_samples = (0..480)
-                    .flat_map(|index| {
-                        let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
-                        let value = if pulse == 255 {
-                            (time * 317.0 * std::f64::consts::TAU).sin() as f32 * 0.2
-                        } else {
-                            0.0
-                        };
-                        [value, value * stereo_right_gain]
-                    })
-                    .collect();
-                if producer_system_sender
-                    .lock()
-                    .unwrap()
-                    .try_send(crate::audio::AudioFrame {
-                        timestamp_micros: (sequence - 1) * 10_000,
-                        captured_at,
-                        sample_rate: 48_000,
-                        channels: 2,
-                        samples: system_samples,
-                    })
-                    .is_ok()
-                {
-                    producer_system_stats.record_captured_frames(480);
-                }
-                let frame = crate::audio::AudioFrame {
-                    timestamp_micros: (sequence - 1) * 10_000,
-                    captured_at,
-                    sample_rate: 48_000,
-                    channels: 2,
-                    samples,
-                };
-                if microphone_tx.try_send(frame).is_ok() {
-                    microphone_stats.record_captured_frames(480);
-                }
-
                 let video_sequence = source_tick.video_sequence;
                 let video_pulse = pulse_at(video_sequence);
                 let video_captured_at = source_tick.video_captured_at;
@@ -42461,7 +42473,9 @@ mod tests {
         })).unwrap()).unwrap();
         }).catch_unwind().await;
         let _ = producer_stop.send(());
+        sound_stop.store(true, std::sync::atomic::Ordering::Release);
         let producer_result = producer.await;
+        let sound_timing = sound_producer.join().expect("sound producer retired");
         shutdown_capture_processes(state.clone()).await;
         assert!(
             crate::compositor::shutdown_compositor(&state).await,
@@ -42483,6 +42497,28 @@ mod tests {
         std::fs::write(
             directory.join("producer-timing.json"),
             serde_json::to_vec_pretty(&producer_timing).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("sound-timing.json"),
+            serde_json::to_vec_pretty(&sound_timing).unwrap(),
+        )
+        .unwrap();
+        // What the app told the user, also for a take that failed.
+        let notices: serde_json::Map<String, serde_json::Value> = state
+            .database
+            .list_session_items_page(None, 20)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| {
+                let events = state.database.list_health_events(&item.id).unwrap();
+                (item.id, serde_json::json!(events))
+            })
+            .collect();
+        std::fs::write(
+            directory.join("notices.json"),
+            serde_json::to_vec_pretty(&notices).unwrap(),
         )
         .unwrap();
         if let Err(panic) = outcome {
@@ -60731,6 +60767,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     /// Runs the production microphone filter/duration policy through real
     /// FFmpeg: a one-second mic EOF must become silence until the three-second
     /// video EOF, then `-shortest` must terminate the padded output.
+    ///
+    /// FFmpeg ends the padded silence up to 0.6 s after the video, by chance:
+    /// 600 runs by hand gave 3.007 to 3.605 s. The same command
+    /// without the padding ends with the sound, at 1.021 s in 100 runs; it
+    /// runs here too, so the test shows that it can tell the two apart.
     #[test]
     #[ignore = "spawns ffmpeg and ffprobe; run on recording-studio hosts"]
     fn real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock() {
@@ -60739,6 +60780,28 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             Uuid::new_v4()
         ));
         std::fs::create_dir_all(&directory).unwrap();
+        let padded = microphone_eof_output_seconds(&directory, true);
+        let unpadded = microphone_eof_output_seconds(&directory, false);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            padded >= 2.9,
+            "the file ends at {padded:.3}s, before the 3 s of video: the microphone's EOF cut it"
+        );
+        assert!(
+            padded <= 4.0,
+            "the file ends at {padded:.3}s, long after the 3 s of video: the padding ran on"
+        );
+        assert!(
+            unpadded < 2.9,
+            "without padding the file must end with the 1 s of sound, not at {unpadded:.3}s"
+        );
+    }
+
+    /// Three seconds of video and one of microphone through real FFmpeg with
+    /// the production audio arguments, or with their padding taken out: how
+    /// long the file is.
+    fn microphone_eof_output_seconds(directory: &Path, padded: bool) -> f64 {
         let output = directory.join("microphone-continuity.mkv");
         let input_layout = microphone_input_layout(false);
         let audio = AudioSettings::default();
@@ -60767,6 +60830,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             OutputAudioCodec::StreamAac,
             OutputVideoSource::Legacy,
         );
+        if !padded {
+            let filter = args.iter_mut().find(|arg| arg.ends_with(",apad"));
+            let filter = filter.expect("the production filter pads the microphone");
+            filter.truncate(filter.len() - ",apad".len());
+        }
         args.push(output.display().to_string());
 
         let status = std::process::Command::new("ffmpeg")
@@ -60788,17 +60856,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .output()
             .expect("ffprobe should be on PATH for this ignored test");
         assert!(probe.status.success(), "microphone continuity probe failed");
-        let duration = String::from_utf8(probe.stdout)
+        String::from_utf8(probe.stdout)
             .unwrap()
             .trim()
-            .parse::<f64>()
-            .unwrap();
-        assert!(
-            (2.9..=3.1).contains(&duration),
-            "audio EOF shortened the {duration:.3}s output instead of padding to video EOF"
-        );
-
-        std::fs::remove_dir_all(directory).unwrap();
+            .parse()
+            .unwrap()
     }
 
     #[test]
