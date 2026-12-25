@@ -16219,7 +16219,7 @@ mod mix_tests {
         };
         bus.wait_for_frames(4_800).await;
         let mut heard = Vec::new();
-        for round in 0..6 {
+        for round in 0..12 {
             let slow = round % 2 == 0;
             let (target, age_ms) = if slow {
                 ("microphone:coreaudio:7", 210)
@@ -16238,7 +16238,10 @@ mod mix_tests {
                     let opened_at = opened_at.clone();
                     prepare_producer_with(
                         move || {
-                            let origin = Instant::now();
+                            // The change is asked for as the reader takes a chunk,
+                            // so without this every packet comes as a pass begins
+                            // and none while the output blocks it.
+                            let origin = Instant::now() + Duration::from_millis(5);
                             *opened_at.lock().unwrap() = Some(origin);
                             let source = timed_source(
                                 &id,
