@@ -5,7 +5,7 @@
 // test microphone. It plays a quarter second of tone every half second. No real device is opened.
 // Accessibility stays off: with it on, a level draws the window on purpose.
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
@@ -28,8 +28,9 @@ const { values: a } = parseArgs({
     new: { type: 'string' },
     out: { type: 'string' },
     seconds: { type: 'string', default: '15' },
-    shots: { type: 'string', default: '60' },
-    turns: { type: 'string', default: 'old,new,new,old' }
+    shots: { type: 'string', default: '120' },
+    turns: { type: 'string', default: 'old,new,new,old' },
+    judge: { type: 'boolean', default: false }
   }
 })
 const MIC = 'microphone:coreaudio:4294967295'
@@ -76,7 +77,7 @@ async function pictures(dir, count) {
         $g = [System.Drawing.Graphics]::FromImage($m)
         $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
         $m.Save(('${dir.replaceAll("'", "''")}\\{0:d3}.png' -f $i)); $g.Dispose(); $m.Dispose()
-        Start-Sleep -Milliseconds 35
+        Start-Sleep -Milliseconds (Get-Random -Minimum 15 -Maximum 75)
       }`
     const run = spawnSync('powershell', ['-NoProfile', '-Command', script], {
       encoding: 'utf8',
@@ -90,7 +91,7 @@ async function pictures(dir, count) {
       platform === 'darwin' ? ['screencapture', ['-x', file(i)]] : ['grim', [file(i)]]
     const run = spawnSync(tool, args, { encoding: 'utf8' })
     if (run.status !== 0) throw new Error(`pictures: ${String(run.stderr).slice(0, 300)}`)
-    await sleep(35)
+    await sleep(15 + Math.random() * 60)
   }
 }
 
@@ -144,16 +145,16 @@ function findMeter(dir) {
   return { width, height, frames, bands: bands.slice(0, 12), meter }
 }
 
-/** What each pixel of the meter was seen to show, and how many different meters there were. */
-function looks({ width, frames, meter: m }) {
-  const pixels = Array.from({ length: (m.x1 - m.x0) * (m.y1 - m.y0) }, () => new Set())
+/** The colours each pixel of `box` was seen to show, and how many different meters there were. */
+function looks({ width, frames }, box) {
+  const pixels = Array.from({ length: (box.x1 - box.x0) * (box.y1 - box.y0) }, () => new Set())
   const whole = new Set()
   for (const frame of frames) {
     const rows = []
     let i = 0
-    for (let y = m.y0; y < m.y1; y += 1) {
-      rows.push(frame.subarray((y * width + m.x0) * 3, (y * width + m.x1) * 3))
-      for (let x = m.x0; x < m.x1; x += 1, i += 1)
+    for (let y = box.y0; y < box.y1; y += 1) {
+      rows.push(frame.subarray((y * width + box.x0) * 3, (y * width + box.x1) * 3))
+      for (let x = box.x0; x < box.x1; x += 1, i += 1)
         pixels[i].add(frame.readUIntBE((y * width + x) * 3, 3))
     }
     whole.add(Buffer.concat(rows).toString('base64'))
@@ -230,19 +231,40 @@ async function turn(which, index) {
     await command('studio-capture-configure', { config: { sources: { microphoneId: MIC } } })
     await sleep(3000)
     row.speaking = await measure()
-    await pictures(join(dir, 'pictures'), Number(a.shots))
+    // The numbers count without them, but the run doesn't pass.
+    await pictures(join(dir, 'pictures'), Number(a.shots)).catch((error) => {
+      row.pictures = String(error.message).slice(0, 300)
+    })
     row.speakingAgain = await measure()
     ws.close()
   } finally {
     await app.stop()
   }
-  const seen = findMeter(join(dir, 'pictures'))
-  row.meter = seen.meter ?? null
-  row.bands = seen.bands
-  if (seen.meter) {
-    const m = seen.meter
-    const { pixels, different } = looks(seen)
-    row.differentMeters = different
+  return row
+}
+
+/** Reads the turns' pictures again: all meters in one box, as the window opens in the same place. */
+function judge(turns, problems) {
+  const refused = turns.find((row) => row.pictures)
+  if (refused) return problems.push(`no pictures: ${refused.pictures}`)
+  const seen = turns.map((row) => findMeter(join(out, `${row.index}-${row.which}`, 'pictures')))
+  turns.forEach((row, i) =>
+    Object.assign(row, { meter: seen[i].meter ?? null, bands: seen[i].bands })
+  )
+  if (seen.some(({ meter }) => !meter)) return problems.push('a meter did not move in the pictures')
+  const boxes = seen.map(({ meter }) => meter)
+  const box = {
+    x0: Math.min(...boxes.map((b) => b.x0)),
+    x1: Math.max(...boxes.map((b) => b.x1)),
+    y0: Math.min(...boxes.map((b) => b.y0)),
+    y1: Math.max(...boxes.map((b) => b.y1))
+  }
+  // Which segments change depends on the loudest and quietest moment a run saw; where they are does not.
+  if (box.y1 - box.y0 > 24 || boxes.some((b) => b.y0 !== box.y0 || b.y1 !== box.y1))
+    return problems.push(`the meters are not in the same place: ${JSON.stringify(boxes)}`)
+  const all = seen.map((one) => looks(one, box))
+  turns.forEach((row, i) => {
+    row.differentMeters = all[i].different
     // For a person: twelve pictures of the meter below each other, four times larger.
     spawnSync(FFMPEG, [
       '-y',
@@ -251,60 +273,65 @@ async function turn(which, index) {
       '-framerate',
       '1',
       '-i',
-      join(dir, 'pictures', '%03d.png'),
+      join(out, `${row.index}-${row.which}`, 'pictures', '%03d.png'),
       '-frames:v',
       '1',
       '-vf',
-      `crop=${m.x1 - m.x0}:${m.y1 - m.y0}:${m.x0}:${m.y0}:exact=1,scale=iw*4:ih*4:flags=neighbor,tile=1x12:padding=8`,
-      join(out, `${index}-${which}-meter.png`)
+      `crop=${box.x1 - box.x0}:${box.y1 - box.y0}:${box.x0}:${box.y0}:exact=1,scale=iw*4:ih*4:flags=neighbor,tile=1x12:padding=8`,
+      join(out, `${row.index}-${row.which}-meter.png`)
     ])
-    return { row, pixels }
+  })
+  if (turns.some((row) => row.differentMeters < 4))
+    problems.push('a meter hardly moved in the pictures')
+  const side = (which) => all.filter((_, i) => turns[i].which === which)
+  const palette = (which) =>
+    new Set(side(which).flatMap(({ pixels }) => pixels.flatMap((set) => [...set])))
+  const strange = [...palette('new')].filter((colour) => !palette('old').has(colour))
+  const unseen = side('old')[0].pixels.filter((_, i) => {
+    const old = new Set(side('old').flatMap(({ pixels }) => [...pixels[i]]))
+    return side('new').some(({ pixels }) => [...pixels[i]].some((colour) => !old.has(colour)))
+  }).length
+  console.log(
+    `PIXELS ${all[0].pixels.length} in the meter; colours old ${palette('old').size}, new ${palette('new').size}, only in new ${strange.length}; pixels with a look the old run did not catch ${unseen}`
+  )
+  for (const colour of strange) {
+    const at = new Set()
+    side('new').forEach(({ pixels }) =>
+      pixels.forEach(
+        (set, i) =>
+          set.has(colour) && at.add(`${i % (box.x1 - box.x0)},${Math.floor(i / (box.x1 - box.x0))}`)
+      )
+    )
+    console.log(
+      `ONLY IN NEW #${colour.toString(16).padStart(6, '0')} at ${[...at].slice(0, 12).join(' ')}`
+    )
   }
-  return { row, pixels: null }
+  if (strange.length)
+    problems.push(`the new meter shows ${strange.length} colours the old one never had`)
 }
 
 const turns = []
-for (const [index, which] of a.turns.split(',').entries()) {
-  turns.push(await turn(which, index + 1))
-  const { row } = turns.at(-1)
-  console.log(`TURN ${JSON.stringify(row)}`)
-}
-const of = (which) => turns.filter((t) => t.row.which === which)
-const speaking = (which) => of(which).flatMap(({ row }) => [row.speaking, row.speakingAgain])
+if (a.judge) turns.push(...JSON.parse(readFileSync(join(out, 'result.json'), 'utf8')).turns)
+else
+  for (const [index, which] of a.turns.split(',').entries()) {
+    turns.push(await turn(which, index + 1))
+    console.log(`TURN ${JSON.stringify(turns.at(-1))}`)
+  }
+const of = (which) => turns.filter((row) => row.which === which)
+const speaking = (which) => of(which).flatMap((row) => [row.speaking, row.speakingAgain])
 const problems = []
 if (speaking('old').some((s) => s.drawsPerSecond < 2))
   problems.push('the old build does not show the fault here: this run proves nothing')
 if (speaking('new').some((s) => s.drawsPerSecond > 1))
   problems.push('the new build still draws the window while somebody speaks')
-if (turns.some(({ row }) => row.speaking.loudestDb < -20))
+if (turns.some((row) => row.speaking.loudestDb < -20))
   problems.push('the test microphone was not heard')
-if (turns.some(({ row }) => !row.meter || row.differentMeters < 4))
-  problems.push('a meter did not move in the pictures')
-else {
-  const size = turns.map(({ pixels }) => pixels.length)
-  if (new Set(size).size > 1) problems.push(`the meters are not the same size: ${size}`)
-  else {
-    const known = of('old')[0].pixels.map(
-      (_, i) => new Set(of('old').flatMap(({ pixels }) => [...pixels[i]]))
-    )
-    const foreign = known.filter((set, i) =>
-      of('new').some(({ pixels }) => [...pixels[i]].some((c) => !set.has(c)))
-    ).length
-    console.log(
-      `PIXELS ${known.length} in the meter, ${foreign} showed something in the new build that the old one never showed there`
-    )
-    if (foreign)
-      problems.push(`${foreign} pixels of the new meter look like nothing the old one showed`)
-  }
-}
+judge(turns, problems)
 const mean = (list) => Number((list.reduce((x, y) => x + y, 0) / list.length).toFixed(2))
 for (const which of ['old', 'new'])
   console.log(
-    `${which}: speaking ${mean(speaking(which).map((s) => s.drawsPerSecond))} draws/s, app ${mean(speaking(which).map((s) => s.app))} % of a core; quiet ${mean(of(which).map(({ row }) => row.quiet.drawsPerSecond))} draws/s, app ${mean(of(which).map(({ row }) => row.quiet.app))} %; different meters ${of(which).map(({ row }) => row.differentMeters)}`
+    `${which}: speaking ${mean(speaking(which).map((s) => s.drawsPerSecond))} draws/s, app ${mean(speaking(which).map((s) => s.app))} % of a core; quiet ${mean(of(which).map((row) => row.quiet.drawsPerSecond))} draws/s, app ${mean(of(which).map((row) => row.quiet.app))} %; different meters ${of(which).map((row) => row.differentMeters)}`
   )
-writeFileSync(
-  join(out, 'result.json'),
-  JSON.stringify({ platform, problems, turns: turns.map((t) => t.row) }, null, 1)
-)
+writeFileSync(join(out, 'result.json'), JSON.stringify({ platform, problems, turns }, null, 1))
 console.log(problems.length ? `FAIL ${problems.join('; ')}` : 'PASS')
 process.exit(problems.length ? 1 : 0)
