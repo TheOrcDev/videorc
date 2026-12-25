@@ -26250,7 +26250,7 @@ mod tests {
                 );
                 let now = Instant::now();
                 last = Some(point.hear(PointCommand::Point(None), now, now));
-                if last == Some(heard) {
+                if last == Some(heard) || heard == Heard::NoPointer {
                     break;
                 }
             }
