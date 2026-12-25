@@ -21,6 +21,7 @@ use crate::camera_capture::{
 };
 #[cfg(target_os = "macos")]
 use crate::camera_capture::{CameraFrameRateEndpoint, resolve_camera_frame_rate};
+use crate::camera_pool::room::PortRoom;
 #[cfg(any(target_os = "macos", test))]
 use crate::color::{ycbcr_bt709_full_to_bgr, ycbcr_bt709_video_to_bgr};
 use crate::diagnostics::{
@@ -2084,6 +2085,24 @@ async fn start_registered_preview_camera(
     state: AppState,
     prepared: PreparedCameraStart,
 ) -> PreviewCameraStatus {
+    let mut room = PortRoom::new(&state, &prepared.camera_id);
+    loop {
+        let status =
+            try_registered_preview_camera(state.clone(), prepared.clone(), &mut room).await;
+        if !room.take_try_again() {
+            room.settle(status.state == PreviewCameraState::Live).await;
+            return status;
+        }
+    }
+}
+
+/// One try. When a ready camera gave way to this one on a full USB port, `room`
+/// asks for another, and the status says only that the camera is starting.
+async fn try_registered_preview_camera(
+    state: AppState,
+    prepared: PreparedCameraStart,
+    room: &mut PortRoom,
+) -> PreviewCameraStatus {
     if !prepared_camera_admission_is_current(&state, &prepared) {
         return retire_superseded_camera_start(&state, &prepared).await;
     }
@@ -2527,6 +2546,15 @@ async fn start_registered_preview_camera(
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 (guard.bandwidth_reason.clone(), guard.bandwidth_full_mode)
             };
+            if let Some(reason) = bandwidth_reason.as_ref()
+                && start_lease.consumer != SourceConsumerReason::Ready
+                && camera_start_lease_is_current(&start_lease).await
+                && room
+                    .make(&start_lease.camera, reason, recovery_epoch.is_some())
+                    .await
+            {
+                return preview_camera_status(&state).await;
+            }
             let status = failed_status(Some(camera_id), Some(unique_id), target_fps, message);
             if set_camera_status_for_start(&state, &start_lease, recovery_epoch, status.clone())
                 .await
@@ -7222,6 +7250,13 @@ fn run_fixture_frames(
             port_path: Some(path),
             ..
         } if path == "test-refuse-usb-full"
+            || path.strip_prefix("test-room-for-").is_some_and(|room| {
+                let peers = config.bandwidth.reservations.open_peer_ids_for_topology(
+                    &config.bandwidth.topology,
+                    config.bandwidth.slot_id,
+                );
+                peers.len() >= room.parse::<usize>().unwrap()
+            })
     ) {
         let open_peer_ids = config
             .bandwidth
@@ -11519,12 +11554,12 @@ pub(crate) async fn close_ready_camera(state: &AppState, camera: &PreviewCameraS
     .await;
 }
 
-/// Plan 279 M4 (macOS): stop a ready camera that delivered zero frames on a
-/// shared USB 1/2 bucket, wait for the stop supervisor to join the capture
-/// thread and clear transient fields, and only then mark the slot `Failed`
-/// with `UsbFull` at the post-teardown reservation revision (G13dw M4b
+/// Plan 279 M4: stop a ready camera that has no room on its USB port (macOS:
+/// it delivered zero frames on a shared USB 1/2 bucket; everywhere: it gives
+/// way to the camera going on air), wait for the stop supervisor to join the
+/// capture thread and clear transient fields, and only then mark the slot
+/// `Failed` with `UsbFull` at the post-teardown reservation revision (G13dw M4b
 /// blocker 4). Never touches the main camera.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) async fn pause_ready_camera_usb_full(
     state: &AppState,
     camera: &PreviewCameraSlot,
@@ -11588,6 +11623,23 @@ pub(crate) async fn pause_ready_camera_usb_full(
         state.cameras.wake();
     }
     updated
+}
+
+/// The camera that `paused` gave way to runs now: the port is full for certain,
+/// and nothing that closed since then made room on it.
+pub(crate) async fn confirm_usb_full(
+    state: &AppState,
+    paused: &PreviewCameraSlot,
+    on_air_camera_id: &str,
+) {
+    let mut slot = paused.lock().await;
+    if slot.status.state == PreviewCameraState::Failed && !camera_slot_is_busy(&slot) {
+        slot.bandwidth_reason = Some(videorc_protocol::cameras::PoolCameraReason::UsbFull {
+            other_camera_ids: vec![on_air_camera_id.to_string()],
+            suspected: false,
+        });
+        slot.usb_full_revision = Some(state.camera_reservations.revision());
+    }
 }
 
 /// Put a ready camera's own background and mirror on its running session.
