@@ -15314,7 +15314,11 @@ mod tests {
     /// the disk (`synchronous = FULL`). The file format is SQLite's own
     /// (<https://www.sqlite.org/fileformat2.html#walformat>).
     fn commits_in_wal(path: &Path) -> usize {
-        let wal = std::fs::read(path.with_extension("sqlite3-wal")).unwrap();
+        // No log, or an empty one: nothing was committed since the open.
+        let wal = std::fs::read(path.with_extension("sqlite3-wal")).unwrap_or_default();
+        if wal.len() < 32 {
+            return 0;
+        }
         let number = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
         let frame = 24 + number(8) as usize;
         (32..wal.len())
