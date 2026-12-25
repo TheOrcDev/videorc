@@ -62,6 +62,12 @@ use crate::state::AppState;
 /// compositor can stop without sending another tick).
 const IDLE_WAIT: Duration = Duration::from_millis(250);
 
+fn trial_gap(name: &str, ms: u64) {
+    if std::env::var("TRIAL_GAP").as_deref() == Ok(name) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 /// Plan 272: the Preview's CPU ring asks the compositor for pixels to show.
 ///
 /// One word, so a reader sees both halves of one moment: the low 32 bits
@@ -444,6 +450,9 @@ impl PreviewCpuRingService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        if ring.is_none() {
+            trial_gap("status", 400);
+        }
         let last_sequence = counters.last_source_sequence.load(Ordering::Relaxed);
         PreviewCpuRingStatus {
             open: true,
@@ -850,6 +859,7 @@ impl Writer {
         });
         let counters = &self.shared.counters;
         counters.frames_written.fetch_add(1, Ordering::Relaxed);
+        trial_gap("stores", 40);
         counters
             .convert_us_last
             .store(convert_us, Ordering::Relaxed);
@@ -1102,6 +1112,7 @@ impl Writer {
         });
         let counters = &self.shared.counters;
         counters.frames_written.fetch_add(1, Ordering::Relaxed);
+        trial_gap("stores", 40);
         counters
             .convert_us_last
             .store(convert_us, Ordering::Relaxed);
@@ -1131,6 +1142,7 @@ impl Writer {
         if self.fail_replace {
             return false;
         }
+        trial_gap("status", 15);
         self.generation += 1;
         match RingWriter::create(self.generation, width, height, PREVIEW_RING_SLOTS) {
             Ok(ring) => {
@@ -2836,5 +2848,316 @@ mod tests {
         wait_ring(8);
         drop(owner);
         assert!(!readback.wanted(), "the close let go of the read-back");
+    }
+
+    #[test]
+    fn old_playback_ring_keeps_the_decoder_resolution_on_linux() {
+        let store = Arc::new(StdMutex::new(FrameStore::new(2)));
+        publish_i420(&store, 1, 1920, 1080);
+        let service = Arc::new(PreviewCpuRingService::default());
+        let (_, _owner) = service
+            .open_without_demand(1, Box::new(move || Some(store.clone())))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ring = loop {
+            let status = service.status();
+            if status.frames_written > 0 {
+                break status.ring.unwrap();
+            }
+            assert!(Instant::now() < deadline, "no playback frame within 5 s");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((ring.width, ring.height), (1920, 1080));
+    }
+
+    #[test]
+    fn old_the_writer_publishes_the_stores_cpu_frames_and_retires_on_close() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        let (width, height) = (8_u32, 4_u32);
+        let publish = |sequence: u64, fill: u8| {
+            let bytes = vec![fill; i420_len(width, height)];
+            store.lock().unwrap().publish_with_metadata(
+                sequence,
+                width,
+                height,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                // Held for 967 ms between the two.
+                CompositorFrameExportHandle::default().with_held_total_ms(if sequence == 2 {
+                    967
+                } else {
+                    0
+                }),
+                Instant::now(),
+                bytes,
+            );
+        };
+        publish(1, 128);
+        let service = Arc::new(PreviewCpuRingService::default());
+        let demand = DisplayDemand::default();
+        let picker_store = store.clone();
+        let (status, owner) = service
+            .open(
+                7,
+                demand.clone(),
+                Box::new(move || Some(picker_store.clone())),
+                // Frame 1 was drawn from scene 5000, frame 2 from none known.
+                Box::new(|sequence| (sequence == 1).then_some(5000)),
+                None,
+                HeldTotal::default(),
+            )
+            .unwrap();
+        assert!(status.open);
+        assert!(demand.view().demanded, "an open ring demands pixels");
+        // The thread's first tick runs at once; the ring appears with the
+        // frame's size.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ring = loop {
+            if let Some(ring) = service.status().ring {
+                break ring;
+            }
+            assert!(Instant::now() < deadline, "no ring within 5 s");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((ring.width, ring.height, ring.stride), (8, 4, 32));
+        assert_eq!(ring.pixel_format, "bgra8");
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+            name: ring.handle.clone(),
+            bytes: ring.bytes,
+        })
+        .unwrap();
+        assert!(matches!(
+            reader.wait_newer(0, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::NewFrame(1)
+        ));
+        {
+            let leased = reader.lease_latest().unwrap();
+            assert_eq!(leased.source_sequence, 1);
+            assert_eq!(leased.scene_revision, Some(5000));
+            assert_eq!(leased.held_total_ms, Some(0));
+            // Y=U=V=128 is mid grey in video range: 1.1644*112 = 130.4.
+            assert_eq!(&leased.pixels()[..4], &[130, 130, 130, 255]);
+        }
+        // A second frame wakes the thread through the tick notify.
+        publish(2, 16);
+        service.notify_frame();
+        assert!(matches!(
+            reader.wait_newer(1, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::NewFrame(2)
+        ));
+        {
+            let leased = reader.lease_latest().unwrap();
+            assert_eq!(leased.source_sequence, 2);
+            assert_eq!(leased.scene_revision, None);
+            // Known without the evidence: that lookup fails while the
+            // compositor's lock is busy.
+            assert_eq!(leased.held_total_ms, Some(967));
+            // Y=U=V=16: black luma, chroma at -112 each: G = 0.2132*112 +
+            // 0.5329*112 = 83.6 (the float reference rounds to 84).
+            assert_eq!(&leased.pixels()[..4], &[0, 84, 0, 255]);
+        }
+        // The writer publishes a frame before it counts it, so a reader can
+        // see frame 2 a moment before the status does: wait for the count.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = service.status();
+            if status.frames_written >= 2 || Instant::now() >= deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status.frames_written, 2);
+        assert_eq!(status.rings_created, 1);
+        assert_eq!(status.last_source_sequence, Some(2));
+        // Another owner is refused; the same owner gets the status.
+        assert!(
+            service
+                .open(
+                    8,
+                    DisplayDemand::default(),
+                    Box::new(|| None),
+                    Box::new(|_| None),
+                    None,
+                    HeldTotal::default(),
+                )
+                .is_err()
+        );
+        drop(owner);
+        assert!(!service.is_open());
+        assert!(
+            !demand.view().demanded,
+            "the close released the display demand"
+        );
+        assert!(matches!(
+            reader.wait_newer(2, Duration::from_secs(5)),
+            videorc_preview_ring::Wait::Retired
+        ));
+    }
+
+    #[test]
+    fn old_the_app_gets_no_picture_it_already_has() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
+        let service = Arc::new(PreviewCpuRingService::default());
+        let readback = Arc::new(CpuPreviewReadback::default());
+        let picker_store = store.clone();
+        let (_, _owner) = service
+            .open_with(
+                12,
+                Some(DisplayDemand::default()),
+                Box::new(move || Some(picker_store.clone())),
+                // Scene 5000 up to frame 9, 5001 from frame 10.
+                Some(Box::new(|sequence| Some(5000 + sequence / 10))),
+                Some(readback.clone()),
+                WriterOptions {
+                    viewport_scaling: false,
+                    unchanged: UnchangedPictures::enabled_for_test(HeldTotal::default()),
+                },
+            )
+            .unwrap();
+        let wait_until = |what: &str, done: &dyn Fn(&PreviewCpuRingStatus) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let status = service.status();
+                if done(&status) {
+                    break status;
+                }
+                assert!(Instant::now() < deadline, "{what}: {status:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let publish = |sequence: u64, fill: u8| {
+            store.lock().unwrap().publish(
+                sequence,
+                8,
+                4,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                Instant::now(),
+                vec![fill; i420_len(8, 4)],
+            );
+            service.notify_frame();
+        };
+        publish(1, 128);
+        let ring = wait_until("the first picture", &|status| status.frames_written == 1)
+            .ring
+            .unwrap();
+        let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+            kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+            name: ring.handle.clone(),
+            bytes: ring.bytes,
+        })
+        .unwrap();
+
+        let idle = service.status().frames_idle;
+        publish(2, 128);
+        let status = wait_until("the same picture", &|status| status.frames_idle > idle);
+        assert_eq!(status.frames_written, 1, "the app has it already");
+        assert_eq!(reader.latest_frame_id(), 1);
+
+        publish(3, 16);
+        wait_until("a new picture", &|status| status.frames_written == 2);
+        assert_eq!(reader.lease_latest().unwrap().source_sequence, 3);
+
+        // The same pixels, but the app waits to see scene 5001.
+        publish(10, 16);
+        wait_until("a new scene", &|status| status.frames_written == 3);
+        assert_eq!(reader.lease_latest().unwrap().scene_revision, Some(5001));
+
+        // A D3D11 session's frames, read back: the same rule.
+        let read_back = |sequence: u64, source_live: bool| {
+            readback.publish(ReadbackFrame {
+                id: 0,
+                sequence,
+                width: 8,
+                height: 4,
+                bgra: vec![200; 8 * 4 * 4],
+                at_ring_size: false,
+                scene_revision: Some(5001),
+                source_live,
+                captured_at: Instant::now(),
+            });
+        };
+        read_back(40, false);
+        wait_until("a read-back picture", &|status| status.frames_written == 4);
+        let idle = service.status().frames_idle;
+        read_back(41, false);
+        let status = wait_until("the same, read back", &|status| status.frames_idle > idle);
+        assert_eq!(status.frames_written, 4);
+        read_back(42, true);
+        wait_until("live sources", &|status| status.frames_written == 5);
+        assert_eq!(reader.lease_latest().unwrap().source_live, Some(true));
+    }
+
+    /// Trial only, never merged. Runs each test ten times in a process of its
+    /// own, with a sleep planted at one of the two gaps.
+    #[test]
+    fn ring_trial_old_tests_fail_and_new_tests_pass() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let run = |gap: &str, args: &[&str]| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("TRIAL_GAP", gap)
+                .args(args)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            (output.status.success(), text)
+        };
+        let writer = "the_writer_publishes_the_stores_cpu_frames_and_retires_on_close";
+        let playback = "playback_ring_keeps_the_decoder_resolution_on_linux";
+        let pictures = "the_app_gets_no_picture_it_already_has";
+        let mut wrong = Vec::new();
+        for (gap, test) in [
+            ("stores", writer),
+            ("status", playback),
+            ("status", pictures),
+            ("none", writer),
+            ("none", playback),
+            ("none", pictures),
+        ] {
+            for age in ["old_", ""] {
+                let name = format!("{module}::{age}{test}");
+                let mut passed = 0;
+                let mut why = String::new();
+                for _ in 0..10 {
+                    let (ok, text) = run(gap, &["--exact", &name]);
+                    assert!(
+                        text.contains("running 1 test"),
+                        "{name} did not run: {text}"
+                    );
+                    passed += usize::from(ok);
+                    if let (false, Some(at)) = (ok, text.find("panicked at")) {
+                        why = text[at..].lines().take(4).collect::<Vec<_>>().join(" | ");
+                    }
+                }
+                println!("TRIAL gap={gap} {age}{test}: {passed} of 10 passed {why}");
+                let expected = if age == "old_" && gap != "none" {
+                    0
+                } else {
+                    10
+                };
+                if passed != expected {
+                    wrong.push(format!("gap={gap} {name}: {passed}, expected {expected}"));
+                }
+            }
+        }
+        for gap in ["none", "stores", "status"] {
+            let all = format!("{module}::");
+            let (ok, text) = run(gap, &[&all, "--skip", "old_", "--skip", "ring_trial_"]);
+            let result = text.lines().find(|line| line.starts_with("test result"));
+            println!("TRIAL gap={gap} whole file: {result:?}");
+            if !ok {
+                wrong.push(format!("gap={gap} whole file: {text}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
