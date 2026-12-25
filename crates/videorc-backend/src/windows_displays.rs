@@ -247,31 +247,28 @@ fn is_basic_display_parent(parent: &str) -> bool {
 /// unattached, non-present `Default_Monitor` placeholders under
 /// `ROOT\BasicDisplay\`.
 ///
-/// Every currently attached display must also be accounted for: an attached
-/// display whose registry instance is not among the counted `Enum\DISPLAY`
-/// entries (or that has no `DISPLAY` registry instance) still counts as its
-/// own monitor so an unplugged monitor in the registry is never mistaken for
-/// a different attached display.
+/// Returns `None` when any currently attached display is not represented among
+/// the counted `Enum\DISPLAY` entries (including an empty or placeholder-only
+/// registry, or a display with no `DISPLAY` registry instance), so Videorc
+/// treats the count as unknown and asks instead of guessing.
 pub(crate) fn count_remembered_monitors(
     entries: &[RememberedMonitor],
     attached_instances: &[Option<String>],
-) -> usize {
+) -> Option<usize> {
     let attached_known: Vec<String> = attached_instances.iter().flatten().cloned().collect();
     let counted: Vec<String> = entries
         .iter()
         .filter(|entry| !entry.is_unattached_basic_display_placeholder(&attached_known))
         .map(RememberedMonitor::registry_instance)
         .collect();
-    let missing_attached = attached_instances
-        .iter()
-        .filter(|attached| match attached {
-            Some(instance) => !counted
+    let all_attached_accounted_for = attached_instances.iter().all(|attached| {
+        attached.as_deref().is_some_and(|instance| {
+            counted
                 .iter()
-                .any(|seen| seen.eq_ignore_ascii_case(instance)),
-            None => true,
+                .any(|seen| seen.eq_ignore_ascii_case(instance))
         })
-        .count();
-    counted.len() + missing_attached
+    });
+    all_attached_accounted_for.then_some(counted.len())
 }
 
 /// The displays attached at one moment.
@@ -912,12 +909,15 @@ mod platform {
                 });
             }
         }
-        Some(count_remembered_monitors(&entries, attached_instances))
+        count_remembered_monitors(&entries, attached_instances)
     }
 
-    /// Reads whether a remembered monitor is present in PnP and, when it is
-    /// not present, its `DEVPKEY_Device_Parent`. Any unreadable answer returns
-    /// `None` so the caller counts the monitor rather than guessing.
+    /// Reads whether a remembered monitor is present in PnP and, when
+    /// `CM_LOCATE_DEVNODE_NORMAL` reports it absent (`CR_NO_SUCH_DEVNODE`),
+    /// reads its `DEVPKEY_Device_Parent` from the phantom devnode. If
+    /// `DEVPKEY_Device_IsPresent` still says present, it reports `Some(true)`.
+    /// Any unreadable locate or parent answer returns `None` so the caller
+    /// counts the monitor rather than guessing.
     fn pnp_monitor_presence_and_parent(device_instance_id: &str) -> (Option<bool>, Option<String>) {
         let wide_id: Vec<u16> = device_instance_id.encode_utf16().chain(Some(0)).collect();
         let mut devinst: u32 = 0;
