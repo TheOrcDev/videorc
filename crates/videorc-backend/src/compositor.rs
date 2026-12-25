@@ -17421,7 +17421,7 @@ fn blit_rgba_to_yuv420p(
         && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
         && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
     {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_resized_rgba_to_yuv420p(
                 source,
                 dest,
