@@ -743,8 +743,8 @@ links home.
   General → Chat, off by default; ⌘K mirrors it), the Studio inspector
   shows a Chat section under Session while on air (plan 204): a small
   avatar, the name, the words and the platform mark per row, a click that
-  shows the message on stream through the same highlight, and nothing
-  else.
+  shows the message on stream through the same highlight, and on a link the
+  Stream Manager's right-click menu and its address on hover. Nothing else.
 - **Health**: no sidebar row. The status bar state, "Open Health" on a
   degraded alert or an error toast, Settings → About and ⌘K open it. The
   support bundle's one home is Health (`SupportBundleButton`).

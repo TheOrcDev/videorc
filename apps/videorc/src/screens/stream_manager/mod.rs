@@ -19,6 +19,7 @@ use std::sync::Arc;
 use videorc_app_core::{BackendClient, Studio};
 
 pub mod activity;
+pub mod bot;
 pub mod chat;
 pub mod cohost;
 mod cohost_avatar;
