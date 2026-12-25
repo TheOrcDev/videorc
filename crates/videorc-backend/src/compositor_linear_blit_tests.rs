@@ -135,6 +135,11 @@ fn rect(x: i64, y: i64, width: u32, height: u32) -> SignedPixelRect {
     }
 }
 
+fn covers(at: SignedPixelRect, (width, height): (u32, u32)) -> bool {
+    at.intersect_canvas(width, height)
+        .is_some_and(|cut| (cut.visible.width, cut.visible.height) == (width, height))
+}
+
 /// Edges in the finished brightness that lie on (even, odd) columns and rows.
 fn edges(picture: &[u8], width: usize, height: usize) -> [usize; 4] {
     let mut found = [0; 4];
@@ -213,7 +218,8 @@ fn a_resized_camera_gets_the_same_bytes_in_every_box() {
                             {
                                 compared += 1;
                                 let found = edges(&picture, canvas.0 as usize, canvas.1 as usize);
-                                if at.width >= 60 && source_w == 127 {
+                                if source_w == 127 && mask == SceneMask::None && covers(at, canvas)
+                                {
                                     for (sum, found) in odd_and_even.iter_mut().zip(found) {
                                         *sum += found;
                                     }
