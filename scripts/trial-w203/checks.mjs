@@ -292,7 +292,7 @@ async function turn(which, index) {
         }
         if (stuck === 4) {
           tried = 'a taller window'
-          const height = Math.min(2000, Math.ceil(at + 200))
+          const height = Math.min(4000, Math.ceil(at + 200))
           await command('resize-window', { width: Math.round(view.width), height })
           await sleep(1000)
         }
