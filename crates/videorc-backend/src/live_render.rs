@@ -830,11 +830,13 @@ mod tests {
     const ENCODER_FINALIZE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// The H.264 encoder `ffmpeg` on PATH ships, or `None` (with a skip line
-    /// naming `test`) when it has none.
+    /// naming `test`, or a failure where FFmpeg is required) when it has none.
     fn probed_render_encoder(test: &str) -> Option<RepairVideoEncoder> {
         let encoder = crate::repair::probe_repair_encoder("ffmpeg");
         if encoder.is_none() {
-            eprintln!("{test}: skipped, ffmpeg on PATH has no H.264 encoder");
+            crate::ffmpeg::for_tests::skip(&format!(
+                "{test}: ffmpeg on PATH is missing or has no H.264 encoder"
+            ));
         }
         encoder
     }
