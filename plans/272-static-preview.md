@@ -75,6 +75,26 @@ Hide screen decides first: a picture with the same pixels is never taken as conf
 
 Not covered: the FFmpeg fallback capture (it sends every frame, changed or not) and Linux.
 
+## Follow-up: a still picture while Clips, a recording or a stream runs · 2026-12-23
+
+The compositor holds nothing while something else needs every frame, and the Clips ring, on by default, is one of those. So with Clips on a still picture still reached the app 30 times a second, and GPUI rebuilt the window for each (the last two rows of the first table).
+
+The CPU ring's writer now leaves out a picture that is pixel for pixel the last one it wrote (`preview_cpu_unchanged.rs`). It compares the source bytes before converting them: the CPU compositor's I420, or a D3D11 session's read-back. The recording, the stream and the Clips ring take their frames before this point, so they are untouched. A picture is still written when the ring, the scene revision or the sources' liveness changed, when its scene is not known, and at least every 900 ms, which keeps the presenting watch fed. The time held goes to the compositor's `HeldTotal`, less what the compositor counted itself, so Health takes it off the presenter's gap. Windows only; a playback's ring never holds. `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns it off.
+
+Backend alone (no app), same PC and release build, Clips on, an empty 1080p30 scene on the CPU compositor, 12 s windows in the order off, on, on, off. One core = 100%, both runs:
+
+|                              | Off        | On       |
+| ---------------------------- | ---------- | -------- |
+| Backend                      | 11.2, 10.2 | 9.3, 8.5 |
+| Of it, the ring's own thread | 3.1, 2.6   | 1.1, 1.1 |
+| Pictures written /s          | 30         | 1.1      |
+
+What is left of the thread is mostly the comparison, about 1% of a core for 1080p. A moving picture pays at most that, and less the earlier in the frame it differs.
+
+A picture left out is no lag. The writer notes in the ring's header the newest frame its latest picture still stands for, and the app measures `previewCompositorFrameLag` from there. Without it the CPU compositor's route read up to 27 on a still screen, and Health says "App busy" from 3.
+
+The two holds never add up. When the compositor goes quiet right after a picture the writer left out, the writer writes that one at its own 900 ms, dated by the time the compositor has held it on purpose; without that the app could wait 1.85 s.
+
 ## Proposed acceptance and rollback
 
 For a settled 60 s static window require 55–62 fresh publications with no watchdog recovery, a visible first frame and changed pixels on the next eligible tick. Target at least 20% lower median combined app and backend CPU versus forced composition, beyond run-to-run variation. For moving controls require no loss of unique frames beyond baseline variation and no new file analyzer failures. Do not count a blank, hidden or disconnected preview as a saving.

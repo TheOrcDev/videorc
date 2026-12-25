@@ -105,6 +105,7 @@ use crate::windows_d3d11_device::{
     WindowsD3d11TextureLeaseTicket,
 };
 pub(crate) use preview_frame_lease::{CompositorPreviewFrameLease, acquire_preview_frame};
+pub(crate) use unchanged_tick::{HeldTotal, always_compose as unchanged_hold_disabled};
 use videorc_protocol::cameras::is_other_camera_source_id;
 
 #[cfg(test)]
@@ -7340,6 +7341,11 @@ pub(crate) async fn pixel_demand(state: &AppState) -> crate::virtual_camera::Pix
 /// for the runtime, like the pixel demand.
 pub(crate) async fn display_demand(state: &AppState) -> crate::preview_cpu_ring::DisplayDemand {
     state.compositor.lock().await.display_demand.clone()
+}
+
+/// How long pictures were held on purpose, for the Preview ring to add to.
+pub(crate) async fn held_total(state: &AppState) -> HeldTotal {
+    state.compositor.lock().await.held_total.clone()
 }
 
 /// The newest program frame's sequence, without reading its pixels.
