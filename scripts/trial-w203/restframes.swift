@@ -2,8 +2,8 @@
 // It draws only in its own 300x200 window for about 50 seconds and ends by itself, after 80 at the latest. It takes
 // no focus and no clicks, sends no events, and uses no screen recording, camera, microphone, network or file.
 // Once a second it asks for a picture, as the app does: its CAMetalDisplayLink is paused while there is nothing to
-// draw and woken for the next one. It prints the milliseconds each picture took, or "-" where none came in that second.
-// "h" is a second in which macOS counted the window as hidden or a display slept: that one says nothing.
+// draw and woken for the next one. A picture has the whole second, so 30, 60 or 120 Hz make no difference. It prints the milliseconds each picture took, or "-" where none came in that second.
+// "h" is a second in which macOS counted the window as hidden or its display slept: that one says nothing.
 import AppKit
 import Metal
 import QuartzCore
@@ -70,22 +70,33 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let info = ProcessInfo.processInfo
 print("system: macOS \(info.operatingSystemVersionString), \(fact("hw.model")), \(fact("machdep.cpu.brand_string")), virtual machine: \(fact("kern.hv_vmm_present")), low power mode: \(info.isLowPowerModeEnabled)")
-for screen in NSScreen.screens {
-    let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
-    let rate = CGDisplayCopyDisplayMode(id)?.refreshRate ?? -1
-    print("display: \(Int(screen.frame.width))x\(Int(screen.frame.height)) at \(screen.backingScaleFactor)x, \(rate) Hz (0 = not told), at most \(screen.maximumFramesPerSecond) a second, built in: \(CGDisplayIsBuiltin(id) != 0), asleep: \(CGDisplayIsAsleep(id) != 0)")
+func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
+    (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
 }
+func about(_ screen: NSScreen) -> String {
+    let id = displayID(screen)
+    let rate = CGDisplayCopyDisplayMode(id)?.refreshRate ?? -1
+    return "\(Int(screen.frame.width))x\(Int(screen.frame.height)) at \(screen.backingScaleFactor)x, \(rate) Hz (0 = not told), at most \(screen.maximumFramesPerSecond) a second, built in: \(CGDisplayIsBuiltin(id) != 0), asleep: \(CGDisplayIsAsleep(id) != 0)"
+}
+for screen in NSScreen.screens { print("display: \(about(screen))") }
+// The built-in display where there is one.
+guard let home = NSScreen.screens.first(where: { CGDisplayIsBuiltin(displayID($0)) != 0 }) ?? NSScreen.screens.first else {
+    print("RESULT: NO ANSWER, no display")
+    exit(1)
+}
+let homeID = displayID(home)
 
-let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 300, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+let window = NSWindow(contentRect: NSRect(x: home.frame.minX + 200, y: home.frame.minY + 200, width: 300, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
 window.level = .floating
 window.ignoresMouseEvents = true
 window.isReleasedWhenClosed = false
 let view = window.contentView!
 view.wantsLayer = true
 window.orderFrontRegardless()
+print("the window is on: \(window.screen.map(about) ?? "no display")")
 let probe = Probe()
 func hiddenNow() -> Bool {
-    !window.occlusionState.contains(.visible) || CGDisplayIsAsleep(CGMainDisplayID()) != 0
+    !window.occlusionState.contains(.visible) || CGDisplayIsAsleep(homeID) != 0 || window.screen.map(displayID) != homeID
 }
 probe.start(in: view)
 
