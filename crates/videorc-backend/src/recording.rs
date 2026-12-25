@@ -15913,6 +15913,10 @@ async fn run_quality_check_when_idle(
     loop {
         sleep(idle_delay).await;
         let maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
+        if state.process_shutdown_requested() {
+            // The job stays queued for the next launch.
+            return;
+        }
         // A check was once seen starting beside an FFmpeg five minutes old
         // (0.39.16): most likely the Clips buffer's, not proven. So the running
         // session itself is asked too, and the log says which it was.

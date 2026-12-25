@@ -842,6 +842,9 @@ pub fn long_freezes(segments: &[FreezeSegment], min_freeze_seconds: f64) -> Vec<
 /// holds. On macOS and Linux nothing else ends this FFmpeg when the engine is
 /// killed, and it would go on decoding on a full core beside the next
 /// recording. With the pipe gone its next frame cannot be written, and it stops.
+///
+/// Only the last `-progress` report is read. `-stats_period` keeps the others
+/// away, so that none lands inside a freeze line on the same pipe.
 fn read_picture_command(
     ffmpeg_path: &str,
     file_path: &str,
@@ -853,6 +856,7 @@ fn read_picture_command(
     let mut command = background_media_command(ffmpeg_path);
     command.args(["-hide_banner", "-nostats", "-threads", "1"]);
     command.args(["-filter_threads", "1", "-progress", "pipe:2"]);
+    command.args(["-stats_period", "86400"]);
     command.args(ffmpeg_window_input_args(window));
     command.args([
         "-i",
