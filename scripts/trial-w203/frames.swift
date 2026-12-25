@@ -11,7 +11,7 @@ let mode = CommandLine.arguments.dropFirst().first ?? "probe"
 let app = NSApplication.shared
 app.setActivationPolicy(mode == "mover" ? .accessory : .regular)
 
-func sysctl(_ name: String) -> String {
+func fact(_ name: String) -> String {
     var size = 0
     guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "unknown" }
     var bytes = [UInt8](repeating: 0, count: size)
@@ -23,8 +23,8 @@ func sysctl(_ name: String) -> String {
 
 if mode == "facts" {
     let info = ProcessInfo.processInfo
-    print("system: macOS \(info.operatingSystemVersionString), model \(sysctl("hw.model")), chip \(sysctl("machdep.cpu.brand_string"))")
-    print("virtual machine: \(sysctl("kern.hv_vmm_present")), low power mode: \(info.isLowPowerModeEnabled)")
+    print("system: macOS \(info.operatingSystemVersionString), model \(fact("hw.model")), chip \(fact("machdep.cpu.brand_string"))")
+    print("virtual machine: \(fact("kern.hv_vmm_present")), low power mode: \(info.isLowPowerModeEnabled)")
     print("graphics: \(MTLCreateSystemDefaultDevice()?.name ?? "none")")
     for screen in NSScreen.screens {
         let key = NSDeviceDescriptionKey("NSScreenNumber")
