@@ -17876,6 +17876,12 @@ mod keyed_plane_reference;
 #[cfg(test)]
 #[path = "compositor_keyed_plane_tests.rs"]
 mod keyed_plane_tests;
+#[cfg(test)]
+#[path = "compositor_linear_blit_reference.rs"]
+mod linear_blit_reference;
+#[cfg(test)]
+#[path = "compositor_linear_blit_tests.rs"]
+mod linear_blit_tests;
 
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
