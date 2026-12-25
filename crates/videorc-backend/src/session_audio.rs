@@ -3850,7 +3850,7 @@ fn ingest_pending(
     clock: &mut Option<SourceClock>,
     generation: u64,
     placement: Placement,
-    delay_frames: u64,
+    delay_frames: impl Fn() -> u64,
     stats: &AudioCaptureStats,
     totals: &AudioCaptureStats,
     activity: &mut SourceActivity,
@@ -3873,6 +3873,10 @@ fn ingest_pending(
                 let Some(frame) = trimmed.frame else {
                     continue;
                 };
+                // Read for this very frame: the capture tells its age before it
+                // hands the frame over, and the microphone may have changed
+                // since the pass began.
+                let delay_frames = delay_frames();
                 let clock = clock.get_or_insert_with(|| {
                     let clock = SourceClock::new(&frame, epoch).with_delay(delay_frames);
                     tracing::info!(
@@ -6749,7 +6753,12 @@ fn run_bus_owned(
                 == crate::protocol::MicrophoneNoiseSuppression::Rnnoise,
         )
     };
-    // What the microphone's delay was when it was last logged as raised.
+    let hand_over_age = |stats: &Option<Arc<AudioCaptureStats>>| {
+        stats
+            .as_ref()
+            .map_or(Duration::ZERO, |stats| stats.hand_over_age())
+    };
+    // The microphone's delay as last seen, to log it when it rises.
     let mut logged_delay = timing.microphone_delay_frames;
     loop {
         if stop.load(Ordering::Acquire) {
@@ -6869,18 +6878,6 @@ fn run_bus_owned(
             kept_pace: stall.kept_pace,
         };
         let mut loss_reason = None;
-        let microphone_delay = microphone_room().delay_frames_for(
-            producer_stats
-                .as_ref()
-                .map_or(Duration::ZERO, |stats| stats.hand_over_age()),
-        );
-        if microphone_delay > logged_delay {
-            logged_delay = microphone_delay;
-            tracing::info!(
-                later_ms = (microphone_delay - timing.microphone_delay_frames) as f64 / 48.0,
-                "Microphone buffers older than the mix waits are placed this much later."
-            );
-        }
         if let Some(receiver) = receiver.as_ref() {
             let disconnected = ingest_pending(
                 receiver,
@@ -6888,11 +6885,20 @@ fn run_bus_owned(
                 &mut clock,
                 generation,
                 placement,
-                microphone_delay,
+                || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
                 &stats,
                 &totals,
                 &mut activity,
             );
+            let microphone_delay =
+                microphone_room().delay_frames_for(hand_over_age(&producer_stats));
+            if microphone_delay > logged_delay {
+                tracing::info!(
+                    later_ms = (microphone_delay - timing.microphone_delay_frames) as f64 / 48.0,
+                    "Microphone buffers older than the mix waits are placed this much later."
+                );
+            }
+            logged_delay = microphone_delay;
             loss_reason = microphone_loss_reason(
                 disconnected,
                 activity.arrival.elapsed(),
@@ -7474,7 +7480,7 @@ fn run_bus_owned(
                     &mut clock,
                     generation,
                     placement,
-                    microphone_delay,
+                    || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
                     &stats,
                     &totals,
                     &mut activity,
@@ -8816,7 +8822,7 @@ mod tests {
                 output_behind: false,
                 kept_pace: false,
             },
-            0,
+            || 0,
             &stats,
             &totals,
             &mut SourceActivity::new(now),
@@ -8862,7 +8868,7 @@ mod tests {
                 output_behind: false,
                 kept_pace: false,
             },
-            0,
+            || 0,
             &stats,
             &AudioCaptureStats::default(),
             &mut activity,
@@ -9057,7 +9063,13 @@ mod tests {
         holes: u64,
     }
 
-    fn hear(reported_ms: u64, buffer: usize, denoise: bool, with_room: bool) -> Heard {
+    fn hear(
+        reported_ms: u64,
+        buffer: usize,
+        denoise: bool,
+        with_room: bool,
+        phase_ms: u64,
+    ) -> Heard {
         let epoch = Instant::now();
         let age = Duration::from_millis(reported_ms.min(250)) + frame(0.0, buffer).duration();
         let room = MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, denoise);
@@ -9084,9 +9096,9 @@ mod tests {
             let at = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + CHUNK_DURATION * pass as u32;
             loop {
                 let done = (callback + 1) * buffer as u64;
-                // 3 ms off the bus's own 10 ms grid.
+                // `phase_ms` off the bus's own 10 ms grid.
                 let callback_at = epoch
-                    + Duration::from_millis(303)
+                    + Duration::from_millis(300 + phase_ms)
                     + Duration::from_micros(done * 1_000_000 / 48_000);
                 if callback_at > at {
                     break;
@@ -9125,12 +9137,16 @@ mod tests {
     fn a_microphone_that_reports_a_long_latency_is_still_heard() {
         for denoise in [false, true] {
             for buffer in [128, 480, 512, 1_024] {
-                for reported in (0..=250).step_by(5).chain([129, 134, 136, 149, 151, 5_000]) {
-                    let heard = hear(reported, buffer, denoise, true);
+                for (phase_ms, reported) in (0..=250)
+                    .step_by(10)
+                    .chain([114, 116, 134, 136, 149, 151, 5_000])
+                    .flat_map(|reported| [0, 3, 5, 9].map(|phase_ms| (phase_ms, reported)))
+                {
+                    let heard = hear(reported, buffer, denoise, true, phase_ms);
                     assert!(
                         heard.placed > 48_000 && heard.cut == 0 && heard.holes == 0,
-                        "{reported} ms, {buffer} frames, denoise {denoise}: placed {}, cut {}, \
-                         holes {}",
+                        "{reported} ms, {buffer} frames, denoise {denoise}, phase {phase_ms}: \
+                         placed {}, cut {}, holes {}",
                         heard.placed,
                         heard.cut,
                         heard.holes
@@ -9139,10 +9155,10 @@ mod tests {
             }
         }
         // The fault: without the room the same microphone is silent.
-        assert_eq!(hear(165, 480, false, false).placed, 0);
-        assert_eq!(hear(145, 480, true, false).placed, 0);
+        assert_eq!(hear(165, 480, false, false, 3).placed, 0);
+        assert_eq!(hear(145, 480, true, false, 3).placed, 0);
         // And one that fits is whole without it, so it needs no change.
-        let fits = hear(135, 480, false, false);
+        let fits = hear(135, 480, false, false, 3);
         assert!(fits.placed > 48_000 && fits.cut == 0 && fits.holes == 0);
     }
 
@@ -9152,8 +9168,14 @@ mod tests {
     fn a_microphone_is_placed_later_only_by_what_does_not_fit() {
         for denoise in [false, true] {
             for buffer in [128, 480, 512, 1_024] {
-                for reported in 0..=80 {
-                    assert_eq!(hear(reported, buffer, denoise, true).delay_frames, 0);
+                let room = MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, denoise);
+                for reported in (0..=80).map(Duration::from_millis) {
+                    let age = reported + frame(0.0, buffer).duration();
+                    assert_eq!(
+                        room.delay_frames_for(age),
+                        0,
+                        "{reported:?}, {buffer} frames"
+                    );
                 }
             }
         }
@@ -9169,7 +9191,7 @@ mod tests {
                 (5_000, 250 - edge),
             ] {
                 assert_eq!(
-                    hear(reported, 480, denoise, true).delay_frames,
+                    hear(reported, 480, denoise, true, 3).delay_frames,
                     later_ms * 48,
                     "{reported} ms reported, denoise {denoise}"
                 );
@@ -9184,6 +9206,46 @@ mod tests {
         assert_eq!(room(100 * 48).delay_frames_for(age), 100 * 48);
         // A capture that doesn't say (Windows, Linux) keeps its delay.
         assert_eq!(room(7).delay_frames_for(Duration::ZERO), 7);
+    }
+
+    /// The delay is asked for once a frame is taken in, never before: the
+    /// capture tells its age just before it hands over its first frame.
+    #[test]
+    fn the_microphone_delay_is_read_with_each_frame_it_is_for() {
+        let now = Instant::now();
+        let epoch = now - Duration::from_millis(500);
+        let (sender, receiver) = mpsc::channel();
+        for (index, ago_ms) in [(0, 100), (1, 90)] {
+            let mut packet = frame(0.25, 480);
+            packet.timestamp_micros = index * 10_000;
+            packet.captured_at = now - Duration::from_millis(ago_ms);
+            sender.send(packet).unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let mut timeline = AudioTimeline::new();
+        timeline.cursor = 350 * 48;
+        ingest_pending(
+            &receiver,
+            &mut timeline,
+            &mut None,
+            0,
+            Placement {
+                epoch,
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                output_behind: false,
+                kept_pace: true,
+            },
+            || {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 { 0 } else { 65 * 48 }
+            },
+            &AudioCaptureStats::default(),
+            &AudioCaptureStats::default(),
+            &mut SourceActivity::new(now),
+        );
+        assert_eq!(asked.get(), 2, "once for each frame, and not without one");
+        let starts: Vec<_> = timeline.packets.iter().map(|packet| packet.start).collect();
+        assert_eq!(starts, [390 * 48, (400 + 65) * 48]);
     }
 
     #[test]
@@ -15918,6 +15980,141 @@ mod mix_tests {
                     "delay 0 swaps as before: {took:?}"
                 );
             }
+        }
+    }
+
+    /// A reader 100 ms behind the bus that takes one chunk every 10 ms from a
+    /// pipe that holds one: every chunk waits for it, so the bus takes in
+    /// sound while it waits, in the pass that changes the microphone too.
+    #[cfg(target_os = "linux")]
+    fn spawn_reader_of_a_full_pipe(
+        path: PathBuf,
+        epoch: Instant,
+    ) -> (
+        thread::JoinHandle<Vec<u8>>,
+        tokio::sync::watch::Receiver<usize>,
+    ) {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (progress_tx, progress_rx) = tokio::sync::watch::channel(0_usize);
+        let reader = thread::spawn(move || {
+            let mut file = std::fs::File::open(path).unwrap();
+            // SAFETY: fcntl on a descriptor this thread owns.
+            assert!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETPIPE_SZ, 4_096) } >= 0);
+            let mut due = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + Duration::from_millis(100);
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; CHUNK_FRAMES * 8];
+            loop {
+                due += CHUNK_DURATION;
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                let mut filled = 0;
+                while filled < chunk.len() {
+                    match file.read(&mut chunk[filled..]).unwrap() {
+                        0 => {
+                            bytes.extend_from_slice(&chunk[..filled]);
+                            return bytes;
+                        }
+                        count => filled += count,
+                    }
+                }
+                bytes.extend_from_slice(&chunk);
+                progress_tx.send_replace(bytes.len() / 8);
+            }
+        });
+        (reader, progress_rx)
+    }
+
+    /// Changing from a microphone that reports a long latency to a normal one:
+    /// the normal one must not inherit the other's delay, also when the output
+    /// is blocked in the pass that changes them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_normal_microphone_does_not_inherit_a_slow_ones_delay() {
+        let level = |packet: usize| 0.1 + packet as f32 * 0.000_5;
+        let epoch = Instant::now();
+        let path =
+            crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
+        crate::audio::create_native_audio_fifo(&path).unwrap();
+        let (reader, progress) = spawn_reader_of_a_full_pipe(path.clone(), epoch);
+        let video_epoch = Arc::new(OnceLock::new());
+        video_epoch.set(epoch).unwrap();
+        let bus = Bus {
+            session: attach_prepared_with(
+                None,
+                path,
+                Some(video_epoch),
+                AudioProcessingSettings::default(),
+                crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT,
+                SessionAudioOptions {
+                    playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                    ..SessionAudioOptions::default()
+                },
+            ),
+            reader,
+            progress,
+            observation: None,
+        };
+        bus.wait_for_frames(4_800).await;
+        let mut heard = Vec::new();
+        for round in 0..6 {
+            let slow = round % 2 == 0;
+            let (target, age_ms) = if slow {
+                ("microphone:coreaudio:7", 210)
+            } else {
+                ("microphone:coreaudio:8", 15)
+            };
+            let (request, coordinator, cancelled) =
+                microphone_switch(&format!("round-{round}"), target);
+            let count = bus.session.handle.producer_count.clone();
+            let opened = Arc::new(std::sync::Mutex::new(None));
+            let opened_at = opened.clone();
+            let receipt = bus
+                .session
+                .switch_handle()
+                .replace_with(request, coordinator, cancelled, move |id| {
+                    let opened_at = opened_at.clone();
+                    prepare_producer_with(
+                        move || {
+                            let origin = Instant::now();
+                            *opened_at.lock().unwrap() = Some(origin);
+                            let source = timed_source(
+                                &id,
+                                signal_packets(origin, 0, 480_000, 480, move |position| {
+                                    (level(position / 480), level(position / 480))
+                                }),
+                                None,
+                            );
+                            source
+                                .stats
+                                .record_hand_over_age(Duration::from_millis(age_ms));
+                            Ok(source)
+                        },
+                        Arc::new(AtomicBool::new(false)),
+                        count.clone(),
+                        spawn_owner,
+                        |_| {},
+                        true,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: the change failed: {error}"));
+            let position = receipt.cutover_sample as usize + 7_200;
+            bus.wait_for_frames(position + 480).await;
+            let origin = opened.lock().unwrap().expect("opened");
+            let offset = origin.duration_since(epoch).as_secs_f64() * 48_000.0;
+            heard.push((slow, position, offset));
+        }
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        for (slow, position, offset) in heard {
+            let packet = ((samples[position * 2] - level(0)) / 0.000_5).round() as f64;
+            let late_ms = (position as f64 - offset - packet * 480.0) / 48.0;
+            // Where in its 10 ms packet the sample lies is not known.
+            let expected = if slow { 75.0 } else { 0.0 };
+            assert!(
+                (expected - 1.0..=expected + 11.0).contains(&late_ms),
+                "slow {slow}: {late_ms} ms late"
+            );
         }
     }
 
