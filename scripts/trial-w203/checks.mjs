@@ -458,7 +458,8 @@ for (const row of turns) {
   if (row.busy.messagesPerSecond < 5) problems.push(`${at}: too few messages arrived`)
   if (row.memory.check - row.memory.page < 40) problems.push(`${at}: Check drew no sheet`)
   if (row.which === 'old') {
-    if (row.busy.drawsPerSecond < row.quiet.drawsPerSecond + 3)
+    // A slow machine puts several messages into one draw: 4.4 a second in a lab turn, 4.9 on the hosted Mac.
+    if (row.busy.drawsPerSecond < row.quiet.drawsPerSecond + 2)
       problems.push(`${at}: ${noFault('the draws')}`)
     if (row.neverOpened !== 'Chat, 0 new') problems.push(`${at}: ${noFault('the "0 new" row')}`)
     if (left < 200) problems.push(`${at}: ${noFault('the kept sheets')}`)
