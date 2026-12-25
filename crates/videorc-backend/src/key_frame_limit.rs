@@ -20,6 +20,7 @@ pub(crate) struct KeyFrameLimit {
     /// asked: a few lost frames would give two key frames in a row.
     near_frames: u32,
     asked: u32,
+    answered: u32,
 }
 
 impl KeyFrameLimit {
@@ -31,6 +32,7 @@ impl KeyFrameLimit {
             frames_since: 0,
             near_frames: every_frames / 8,
             asked: 0,
+            answered: 0,
         }
     }
 
@@ -57,6 +59,9 @@ impl KeyFrameLimit {
 
     /// The encoder put out a key frame, with `pending` later frames still in it.
     pub(crate) fn key_frame_out(&mut self, pts_100ns: i64, pending: usize) {
+        if self.last_key_asked_for && self.last_key_100ns == Some(pts_100ns) {
+            self.answered += 1;
+        }
         if self.last_key_100ns.is_none_or(|last| pts_100ns > last) {
             let pending = u32::try_from(pending).unwrap_or(u32::MAX);
             let apart = self.frames_since.saturating_sub(pending);
@@ -79,7 +84,12 @@ impl KeyFrameLimit {
         self.asked
     }
 
-    /// Whether the encoder's own count went on through one of them.
+    /// How many of them it made. An encoder that ignores requests makes none.
+    pub(crate) const fn answered(&self) -> u32 {
+        self.answered
+    }
+
+    /// Whether the encoder's own key frame came as if it had not been asked.
     pub(crate) const fn count_went_on(&self) -> bool {
         self.near_frames > self.every_frames / 8
     }
@@ -97,6 +107,8 @@ mod tests {
         delay: usize,
         /// Whether its count starts again after a key frame it was asked for.
         restarts: bool,
+        /// Whether it takes no notice of a request.
+        ignores: bool,
         count: u32,
         pending: VecDeque<(i64, bool)>,
         keys: Vec<u64>,
@@ -110,6 +122,7 @@ mod tests {
                 fps,
                 delay,
                 restarts,
+                ignores: false,
                 count: 0,
                 pending: VecDeque::new(),
                 keys: Vec::new(),
@@ -122,10 +135,11 @@ mod tests {
                 let pts = i64::try_from(frame * 10_000_000 / u64::from(self.fps)).unwrap();
                 let forced = self.limit.as_ref().is_some_and(|limit| limit.is_due(pts));
                 self.asked += usize::from(forced);
-                if forced && self.restarts {
+                let answers = forced && !self.ignores;
+                if answers && self.restarts {
                     self.count = 0;
                 }
-                let key = forced || self.count.is_multiple_of(self.fps * 2);
+                let key = answers || self.count.is_multiple_of(self.fps * 2);
                 self.count += 1;
                 if key {
                     self.keys.push(frame);
@@ -247,6 +261,25 @@ mod tests {
                         "{longest} s after a stall of {stall} frames"
                     );
                 }
+            }
+        }
+    }
+
+    /// What the log says about each kind of encoder after one stall.
+    #[test]
+    fn the_log_tells_the_kinds_of_encoder_apart() {
+        for (restarts, ignores, said) in [
+            (true, false, (1, 1, false)),
+            (false, false, (1, 1, true)),
+            (false, true, (1, 0, true)),
+        ] {
+            for delay in [0, 1, 3] {
+                let mut encoder = Encoder::new(30, delay, restarts);
+                encoder.ignores = ignores;
+                encoder.encode((0..70).chain(100..600));
+                let limit = encoder.limit.unwrap();
+                let says = (limit.asked(), limit.answered(), limit.count_went_on());
+                assert_eq!(says, said, "restarts {restarts}, ignores {ignores}");
             }
         }
     }

@@ -3629,6 +3629,7 @@ fn log_key_frame_requests(key_frames: &KeyFrameLimit, identity: &str) {
     if key_frames.asked() > 0 {
         tracing::info!(
             asked = key_frames.asked(),
+            answered = key_frames.answered(),
             count_went_on = key_frames.count_went_on(),
             "Media Foundation encoder {identity:?} was asked for a key frame after a stall."
         );
