@@ -294,6 +294,10 @@ Re-verified on `d19eb914e`.
   (`videorc-app-core` `studio/camera_background.rs`). The layout values
   stay as the default for a camera with none of its own, so old layouts
   load unchanged.
+- **A camera that is away keeps its box** (24 December 2026): unplugged,
+  opening or failed, a ready camera's box is black, without words, in its own
+  shape. Nothing under it shows, no other camera takes it, and it fills by
+  itself when the picture is there. One off the ready list has no box.
 - **Freeform (M6):** the scene editor's "Add camera" picks any Ready
   camera; each camera source has its own inspector (Lens, shape, effects).
   Plan 269's transitions already glide two cameras by id.
