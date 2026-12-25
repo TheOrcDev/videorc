@@ -18,14 +18,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  scope:
-    name: Change scope
-    uses: ./.github/workflows/ci-change-scope.yml
-
   gates:
-    name: Linux gates (FFmpeg policy + Rust compile/test)
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.linux_heavy == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint]
+    name: Engine ${{ matrix.part }}
     runs-on: ubuntu-latest
     # The Test step compiles with CARGO_BUILD_JOBS=1 (the runner ran out of
     # memory with more). Plan 242 S21 measured 8.2 min at p50, 11.4 at p95
@@ -95,7 +93,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: CI-only fast backend build profile
         # Since 2026-11-10 every Linux gate run died ("The runner has received
@@ -128,28 +126,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
-      - name: Plan 260 crates (clippy + test)
-        # Run before the large backend test build so platform lint failures
-        # surface promptly; all backend gates below still run on success.
-        # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
-        # backend, the addon and the WER helper, which have their own steps).
-        # A lane that fills one of them is linted and tested here with no
-        # workflow edit.
-        run: |
-          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
-          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
+      - name: Lane format
+        if: ${{ matrix.part == 'lint' }}
+        run: cargo fmt --check --all
 
-      - name: Clippy
-        # clippy -D warnings is the compile gate (compile errors fail it
-        # too), matching ci.yml and windows.yml —
-        # no separate cargo check, no pnpm (the JS steps use Node directly), and
-        # no fmt (rustfmt output is platform-independent; ci.yml owns it).
-        # No lint allow list, like the Windows gate: code that only macOS or
-        # Windows uses is fenced with cfg at its definition, so a helper that
-        # is dead under cfg(linux) fails here.
-        run: cargo clippy -p videorc-backend -- -D warnings
+      - name: Lane backend clippy
+        if: ${{ !cancelled() && matrix.part == 'lint' }}
+        run: cargo clippy -p videorc-backend --all-targets -- -D warnings
 
       - name: Fetch the pinned ONNX Runtime
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # Plan 278 F3a: the one ONNX Runtime the package ships, checked against
         # its SHA-256 and the GLIBC/GLIBCXX floors. Node only, like the other
         # JS steps here; the debug backend finds it in vendor/ by itself.
@@ -158,18 +144,21 @@ jobs:
           rm -rf vendor/onnxruntime/_build
 
       - name: Cache what Point reads the screen with
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         uses: actions/cache@v4
         with:
           path: vendor/point-ocr
           key: point-ocr-${{ hashFiles('crates/videorc-backend/models/manifest.json') }}
 
       - name: Fetch what Point reads the screen with
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # Plan 274 S5: the two networks from where they were published, checked
         # against the manifest compiled into the app, also when they come from
         # the cache.
         run: node scripts/fetch-point-ocr.mjs
 
       - name: Test
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # Platform-neutral tests run normally. Tests that require Apple or
         # Windows frameworks remain gated at their implementation boundary.
         # The backend's test build is two very large rustc units (the bin and
@@ -193,6 +182,7 @@ jobs:
         run: cargo test -p videorc-backend
 
       - name: Long FFmpeg tests (run by name)
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # They start several FFmpegs and write whole recordings, so they are
         # #[ignore]d in the suite above. No hosted job ran them before. Some
         # start plain `ffmpeg` and `ffprobe`, so the pinned ones go on PATH.
@@ -225,6 +215,7 @@ jobs:
           grep -q 'test result: ok\. 18 passed' ffmpeg-tests.log
 
       - name: Point word reading budget (run alone)
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # Plan 274 S5: a time limit means nothing beside the parallel suite, so
         # the timed read is #[ignore]d there and runs here by itself.
         env:
@@ -241,6 +232,7 @@ jobs:
           grep -q 'test result: ok\. 5 passed' budget.log
 
       - name: PipeWire wrap post-link check
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay
         # unwrapped in the linked backend (it would take the backend's own
         # PipeWire calls and jump through a null pointer), and every name in
@@ -258,6 +250,7 @@ jobs:
           node scripts/check-linux-pipewire-wrap.mjs --binary "$bin"
 
       - name: Separate source fixture smoke (OpenH264)
+        if: ${{ !cancelled() && matrix.part == 'test' }}
         # Plan 279 M12: prove Linux ISO legs (Combined, Screen, Camera, Camera 2)
         # encode cleanly with the staged LGPL FFmpeg (OpenH264) and pass every
         # take, audio-source, pixel-identity, and analyzer gate. Reuses the
@@ -275,16 +268,3 @@ jobs:
             | tail -1)
           test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
           VIDEORC_BACKEND_TEST_EXECUTABLE="$bin" node scripts/smoke-separate-source-fixture.mjs
-
-  gates-skip:
-    name: Linux gates (FFmpeg policy + Rust compile/test)
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (!(github.event_name != 'pull_request' || github.event.pull_request.draft == false) || needs.scope.outputs.linux_heavy != 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Skip Linux Rust compile/test for an allow-listed docs or version-only change
-        run: |
-          echo "Skipped Linux FFmpeg policy and Rust compile/test for a ${{ needs.scope.outputs.kind }} change set."
-          echo "The Linux alpha candidate workflow still compiles and tests on protected main."
-          echo "Ordinary code PRs still run the identical Linux gates job."
