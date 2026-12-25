@@ -554,9 +554,23 @@ Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
 | Ship | $0.12 per GB after 250 GB a month | $0.33 | $1.00 | about 90 channel hours, shared with everything else |
 | Scale | $0.10 per GB after 3 TB a month | $0.28 | $0.83 | about 1,080 channel hours, shared with everything else |
 
-- To settle it: ask LiveKit's support, or compare the usage page before and
-  after one test show. Do that before the switch goes on for everyone.
 - New settings: the key and the switch above. No new service.
+
+### Launch checklist (before `VIDEORC_CLOUD_GUEST_CHANNELS` goes on)
+
+- [ ] **Open cost decision for the owner:** may guest channels cost up to $1.00
+  per show hour at three channels, past the included traffic (Ship; $0.83 on
+  Scale)? That is the worst case. It is $0 if LiveKit does not bill the traffic,
+  and LiveKit's support, or the usage page before and after one test show,
+  settles which. The web repo's cost file counts it as **not billed today: an
+  assumption, not a fact**. Correct it once it is settled.
+- [ ] The owner approved the guest page.
+- [ ] The web is deployed with the switch off, and migration `0050` ran.
+- [ ] `VIDEORC_CLOUD_GUEST_CHANNEL_KEY` is set (32 random bytes). Changing it
+  later makes saved addresses unreadable, so change it only while no show runs.
+- [ ] One test show against a test channel: start, stop, End livestream, and
+  the row is gone afterwards.
+- [ ] Rolling back the web: turn the switch off first and wait a minute.
 
 ### What W4 to W6 need from this
 
