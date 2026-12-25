@@ -71,16 +71,22 @@ test('only main stores the pinned Linux FFmpeg of the Linux gates', () => {
   assert.ok(save.if.includes(MAIN_ONLY_SAVE_IF.slice(4, -3)), save.if)
 })
 
-test('the Linux gates run the backend tests with the pinned FFmpeg, and require it', () => {
-  const { steps } = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8')).jobs.gates
-  const fetched = steps.findIndex((step) => step.run === 'node scripts/fetch-ffmpeg-linux.mjs')
-  const tested = steps.findIndex((step) => step.run === 'cargo test -p videorc-backend')
-  assert.ok(fetched >= 0 && fetched < tested, 'FFmpeg is fetched before the tests')
-  assert.equal(
-    steps[tested].env.VIDEORC_BUNDLED_FFMPEG_PATH,
-    '${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg'
-  )
-  assert.equal(steps[tested].env.VIDEORC_REQUIRE_FFMPEG, '1')
+test('the Linux gates and the Linux release run the backend tests with the pinned FFmpeg, and require it', () => {
+  for (const [file, job] of [
+    ['linux.yml', 'gates'],
+    ['release-linux-alpha.yml', 'candidate']
+  ]) {
+    const { steps } = load(readFileSync(new URL(file, workflowsDir), 'utf8')).jobs[job]
+    const fetched = steps.findIndex((step) => step.run === 'node scripts/fetch-ffmpeg-linux.mjs')
+    const tested = steps.findIndex((step) => step.run?.includes('cargo test -p videorc-backend'))
+    assert.ok(fetched >= 0 && fetched < tested, `${file}: FFmpeg is fetched before the tests`)
+    const { env } = steps[tested]
+    assert.equal(
+      env.VIDEORC_BUNDLED_FFMPEG_PATH,
+      '${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg'
+    )
+    assert.equal(env.VIDEORC_REQUIRE_FFMPEG, '1', file)
+  }
 })
 
 test('the Linux gates run the long FFmpeg tests by name, each of them ignored in the suite', () => {
