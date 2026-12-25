@@ -712,7 +712,9 @@ fn a_notice_never_lies_over_load_more(cx: &mut TestAppContext) {
     let _entered = runtime.enter();
     let mut data = recordings(50);
     data.next_cursor = Some("more".into());
-    data.totals = Some((12_345, 1_200_000_000_000));
+    // A count too long for the room beside the notice: it gives way, not the
+    // button.
+    data.totals = Some((i64::MAX, i64::MAX));
     let (view, window) = cx.add_window_view(|window, cx| MainWindow {
         page: cx.new(|cx| screen(&runtime, data, window, cx)),
         notices: cx.new(Toaster::new),
