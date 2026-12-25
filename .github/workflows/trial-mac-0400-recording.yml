@@ -1,9 +1,9 @@
 # Trial (0.40.0), never merged: smoke:recording-studio and smoke:recording-matrix on a hosted Mac, on the
 # tree that is about to be released, with the matrix on main without #3442 beside it.
-name: Trial Mac 0.40.0 recording
+name: Trial Mac 0.40.0 matrix
 on:
   push:
-    branches: [trial/0400-mac-recording]
+    branches: [trial/0400-mac-matrix]
 permissions:
   contents: read
 jobs:
@@ -15,15 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: matrix-final, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: matrix }
+          - { name: matrix-final, ref: 8e1b7f936307c3268408cf71a2020f58ee617645, part: matrix }
           - {
               name: matrix-main-without-3442,
-              ref: de7e14aff2fc317645827c75674490c6cbd88bd3,
+              ref: 01d02abaf6283ed818a22b0ca9383ae9326fadc8,
               part: matrix
             }
-          - { name: studio-app-1, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: app1 }
-          - { name: studio-app-2, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: app2 }
-          - { name: studio-headless, ref: d36539369202fef86a5472c6f4d0684e1d54fad3, part: headless }
     env:
       RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
