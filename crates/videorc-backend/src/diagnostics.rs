@@ -3639,16 +3639,48 @@ mod tests {
     /// assertion fails first.
     struct OwnedTestChild {
         child: std::process::Child,
-        scratch_dir: Option<std::path::PathBuf>,
+        /// Removed after `drop` has reaped the child.
+        _scratch_dir: Option<ScratchDir>,
+    }
+
+    /// Removes its folder on every way out, also when a step before the child
+    /// starts fails.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// This test program under the bundled binary's file name, in a folder of
+    /// its own. With its debuginfo the program is far over 1 GB, and a copy in
+    /// a `/tmp` held in memory filled it for the whole computer. So Linux gets
+    /// a hard link beside the program, which takes no space. macOS copies: its
+    /// copy is an APFS clone, and a path read back from a hard link there may
+    /// be the other name.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn this_program_named(name: &str) -> (std::path::PathBuf, ScratchDir) {
+        let program = std::env::current_exe().unwrap();
+        let folder = format!("videorc-native-sampler-{}", uuid::Uuid::new_v4());
+        let parent = if cfg!(target_os = "linux") {
+            program.parent().unwrap().to_path_buf()
+        } else {
+            std::env::temp_dir()
+        };
+        let scratch_dir = ScratchDir(parent.join(folder));
+        std::fs::create_dir_all(&scratch_dir.0).unwrap();
+        let named = scratch_dir.0.join(name);
+        if !cfg!(target_os = "linux") || std::fs::hard_link(&program, &named).is_err() {
+            std::fs::copy(&program, &named).unwrap();
+        }
+        (named, scratch_dir)
     }
 
     impl Drop for OwnedTestChild {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            if let Some(dir) = self.scratch_dir.take() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
     }
 
@@ -3701,7 +3733,7 @@ mod tests {
                 .arg("30")
                 .spawn()
                 .expect("spawn /bin/sleep"),
-            scratch_dir: None,
+            _scratch_dir: None,
         };
         let own_pid = std::process::id();
 
@@ -3733,11 +3765,7 @@ mod tests {
         // A copied /bin/sleep is killed at launch (platform binaries carry launch
         // constraints), so this ad-hoc signed test binary runs its fixture under the
         // bundled binary's file name instead.
-        let scratch_dir =
-            std::env::temp_dir().join(format!("videorc-native-sampler-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&scratch_dir).unwrap();
-        let ffmpeg = scratch_dir.join("ffmpeg");
-        std::fs::copy(std::env::current_exe().unwrap(), &ffmpeg).unwrap();
+        let (ffmpeg, scratch_dir) = this_program_named("ffmpeg");
         let fixture = OwnedTestChild {
             child: Command::new(&ffmpeg)
                 .args([
@@ -3751,7 +3779,7 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn the ffmpeg-named fixture"),
-            scratch_dir: Some(scratch_dir),
+            _scratch_dir: Some(scratch_dir),
         };
         let own_pid = std::process::id();
         let fixture_pid = fixture.child.id();
@@ -3794,10 +3822,11 @@ mod tests {
             version.dwBuildNumber
         }
 
-        let scratch_dir =
-            std::env::temp_dir().join(format!("videorc-windows-sampler-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&scratch_dir).unwrap();
-        let ffmpeg = scratch_dir.join("ffmpeg.exe");
+        let scratch_dir = ScratchDir(
+            std::env::temp_dir().join(format!("videorc-windows-sampler-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&scratch_dir.0).unwrap();
+        let ffmpeg = scratch_dir.0.join("ffmpeg.exe");
         std::fs::copy(std::env::current_exe().unwrap(), &ffmpeg).unwrap();
         let fixture = OwnedTestChild {
             child: Command::new(&ffmpeg)
@@ -3812,7 +3841,7 @@ mod tests {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .expect("spawn the ffmpeg.exe fixture"),
-            scratch_dir: Some(scratch_dir),
+            _scratch_dir: Some(scratch_dir),
         };
         let own_pid = std::process::id();
         let fixture_pid = fixture.child.id();
