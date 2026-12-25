@@ -1705,6 +1705,10 @@ fn source_iso_short_end(
     (end < ended_at).then(|| (frames, end.saturating_duration_since(epoch)))
 }
 
+/// Waits for the bus to bring the file's sound up to its end. Also over when
+/// the bus has ended: [`SourceAudioTap::missing_at_end`] then says what never
+/// came. The bus has a limit of its own after Stop and says so when it ends,
+/// so only one that is silent for longer than that limit is stuck.
 pub(crate) async fn wait_for_source_iso_audio_boundary(
     tap: &SourceAudioTap,
     required_frames: u64,
@@ -1712,25 +1716,45 @@ pub(crate) async fn wait_for_source_iso_audio_boundary(
 ) -> std::result::Result<(), String> {
     tap.end_at_frame(required_frames);
     tap.file_needs_frames(needed_frames());
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let mut readiness = tokio::time::interval(Duration::from_millis(5));
-        while tap.offered_frames() < required_frames {
-            if tap.failure_after_end().is_some() {
-                // The file may have ended short since the last look.
-                tap.file_needs_frames(needed_frames());
-                if let Some(error) = tap.failure_after_end() {
-                    return Err(error);
-                }
-            }
-            readiness.tick().await;
+    let mut readiness = tokio::time::interval(Duration::from_millis(5));
+    let mut heard = (tap.offered_frames(), tokio::time::Instant::now());
+    loop {
+        // The end first: whatever the bus offered before it is counted below.
+        let ended = tap.sound_ended();
+        let offered = tap.offered_frames();
+        if offered >= required_frames {
+            return Ok(());
         }
-        Ok(())
-    })
-    .await
-    .unwrap_or_else(|_| {
-        Err("Audio bus ended before the role's required stop samples arrived".into())
-    })
+        if tap.failure_after_end().is_some() {
+            // The file may have ended short since the last look.
+            tap.file_needs_frames(needed_frames());
+            if let Some(error) = tap.failure_after_end() {
+                return Err(error);
+            }
+        }
+        if ended {
+            return Ok(());
+        }
+        if offered > heard.0 {
+            heard = (offered, tokio::time::Instant::now());
+        } else if heard.1.elapsed() >= SILENT_BUS_LIMIT {
+            return Err(SOUND_NEVER_CAME.into());
+        }
+        readiness.tick().await;
+    }
 }
+
+/// On Linux the bus may wait this long for a main FFmpeg that reads nothing,
+/// and still bring all of the sound afterwards.
+#[cfg(target_os = "linux")]
+pub(crate) const SILENT_BUS_LIMIT: Duration =
+    crate::session_audio::STOP_BACKLOG_DRAIN_MAX.saturating_add(Duration::from_secs(5));
+#[cfg(not(target_os = "linux"))]
+pub(crate) const SILENT_BUS_LIMIT: Duration = Duration::from_secs(2);
+const SOUND_NEVER_CAME: &str = "Audio bus ended before the role's required stop samples arrived";
+/// The longest part of its sound, up to its own end, a file may lack because
+/// the bus ended early. It counts bus samples, so a sync offset is in it.
+const UNREACHED_SOUND_LIMIT: u64 = 2 * 48_000;
 
 /// Watches for the streamer taking a camera off the ready list, which ends its
 /// file and lets the camera go. A scene switch that leaves the camera out, or
@@ -2007,6 +2031,8 @@ async fn supervise_role(
             .saturating_duration_since(*epoch)
     });
     let mut duration_ms = elapsed.map(|elapsed| elapsed.as_millis() as i64);
+    // How far the file's picture goes, once every encoder has stopped.
+    let mut file_elapsed = elapsed;
     #[cfg(target_os = "linux")]
     if let Some(linux) = writer.linux.as_ref() {
         let now = main_ended_alone.then(Instant::now);
@@ -2090,6 +2116,7 @@ async fn supervise_role(
         }
         if let Some((frames, elapsed)) = short_end().filter(|_| failure.is_none()) {
             duration_ms = Some(elapsed.as_millis() as i64);
+            file_elapsed = Some(elapsed);
             if let Some(tap) = role_audio_tap(&taps, file) {
                 tap.file_needs_frames(source_iso_file_sound_frames(elapsed, track_shift_ms));
             }
@@ -2150,6 +2177,7 @@ async fn supervise_role(
                     early_end = Some(early);
                     end_reason = Some(early.reason(&subject));
                     duration_ms = Some(length.as_millis() as i64);
+                    file_elapsed = Some(length);
                 }
             }
             Err(error) => {
@@ -2159,6 +2187,40 @@ async fn supervise_role(
     }
     #[cfg(test)]
     test_trace_teardown(session_id, file, "after-bridge-reap");
+    // What the bus could not bring before it ended is silent at the file's end.
+    if failure.is_none()
+        && !main_ended_alone
+        && let (Some(tap), Some(elapsed)) = (role_audio_tap(&taps, file), file_elapsed)
+    {
+        let end = source_iso_audio_boundary_frames(file.role, elapsed, track_shift_ms);
+        let missing = tap.missing_at_end(end);
+        if missing.frames() > 0 {
+            tracing::warn!(
+                file = %subject,
+                not_reached_ms = missing.not_reached / 48,
+                lost_ms = missing.lost / 48,
+                "a separate source file has no sound for its last moment"
+            );
+        }
+        if missing.not_reached > UNREACHED_SOUND_LIMIT {
+            failure = Some(SOUND_NEVER_CAME.into());
+        } else if missing.frames() > 0
+            && matches!(early_end, None | Some(SourceIsoEarlyEnd::JustBeforeStop))
+            && let Some(origin) = epoch.get().copied()
+        {
+            let sound = elapsed.saturating_sub(Duration::from_millis(missing.frames() / 48));
+            let (end, stop) = (origin + sound, stop_at.get().copied());
+            // Up to half a second nobody hears, so the log above is enough.
+            if shed_or_just_before_stop(end, stop) == SourceIsoEarlyEnd::Shed {
+                let frames = (sound.as_millis() as u64 * u64::from(fps) / 1_000).max(1);
+                let name = &writer.name;
+                let early =
+                    report_early_end(state, session_id, name, frames, fps, end, stop, false);
+                early_end = Some(early);
+                end_reason = Some(early.reason(&subject));
+            }
+        }
+    }
     if let Err(error) = tap_close.await {
         failure.get_or_insert(format!("Audio teardown failed: {error}"));
     }
@@ -3335,9 +3397,15 @@ echo "videorc-iso-in=0" >&2"#;
     async fn a_file_waits_for_sound_only_after_a_stop() {
         use std::os::unix::fs::PermissionsExt;
         let file = SourceIsoFile::camera(0);
-        for stopped in [false, true] {
+        // When Stop came, and whether the file is kept. The bus has ended and
+        // no sound ever comes.
+        for (stop_ms, whole) in [
+            (None, true),
+            (Some(400), true),
+            (Some(1_000), true),
+            (Some(2_100), false),
+        ] {
             let state = test_state();
-            let params = base_params();
             let id = format!("iso-end-{}", uuid::Uuid::new_v4());
             let directory = std::env::temp_dir().join(&id);
             std::fs::create_dir(&directory).unwrap();
@@ -3349,21 +3417,8 @@ echo "videorc-iso-in=0" >&2"#;
             std::fs::write(&ffprobe, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
             std::fs::set_permissions(&ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
             let row = file.session_id(&id);
-            state
-                .database
-                .create_session(&crate::storage::NewSession {
-                    id: row.clone(),
-                    title: "Camera".into(),
-                    started_at: chrono::Utc::now().to_rfc3339(),
-                    mode: "record".into(),
-                    output_path: Some(captured.display().to_string()),
-                    container: Some("mkv".into()),
-                    stream_preset: None,
-                    sources: params.sources.clone(),
-                    layout: params.layout.clone(),
-                    output: params.output.clone(),
-                })
-                .unwrap();
+            session_row(&state, &id, "Take", &directory.join("take.mkv"));
+            session_row(&state, &row, "Camera", &captured);
             state
                 .database
                 .set_session_take_role(&row, &id, "camera")
@@ -3375,6 +3430,8 @@ echo "videorc-iso-in=0" >&2"#;
                 microphones: vec![SourceAudioTap::spawn(sound.clone(), file.slug())],
                 system: None,
             });
+            taps.end_sound();
+            let mut events = state.events.subscribe();
             let muxer = tokio::process::Command::new("cat")
                 .arg(&sound)
                 .stdout(Stdio::null())
@@ -3407,9 +3464,9 @@ echo "videorc-iso-in=0" >&2"#;
                 &id,
                 taps,
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
-                match stopped {
-                    true => set(origin + Duration::from_secs(1)),
-                    false => Arc::default(),
+                match stop_ms {
+                    Some(stop) => set(origin + Duration::from_millis(stop)),
+                    None => Arc::default(),
                 },
                 set(origin),
                 30,
@@ -3418,13 +3475,27 @@ echo "videorc-iso-in=0" >&2"#;
             )
             .await
             .unwrap();
-            if stopped {
+            let took = origin.elapsed();
+            if whole {
+                assert_eq!(role.outcome, Ok(()));
+            } else {
                 let failure = role.outcome.unwrap_err();
                 assert!(failure.starts_with("Audio bus ended"), "{failure}");
-            } else {
-                assert_eq!(role.outcome, Ok(()));
             }
-            assert_eq!((captured.exists(), kept.exists()), (stopped, !stopped));
+            assert_eq!((captured.exists(), kept.exists()), (!whole, whole));
+            assert!(
+                took < Duration::from_secs(1),
+                "nothing to wait for: {took:?}"
+            );
+            // More than half a second without sound at the end is said once; the
+            // file is as long as its picture.
+            let said = whole && stop_ms == Some(1_000);
+            assert_eq!(role.early_end, said.then_some(SourceIsoEarlyEnd::Shed));
+            let mut told = 0;
+            while let Ok(event) = events.try_recv() {
+                told += usize::from(format!("{event:?}").contains("The Camera file ends at 0:00"));
+            }
+            assert_eq!(told, usize::from(said), "Stop at {stop_ms:?} ms");
             std::fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -3510,6 +3581,7 @@ echo "videorc-iso-in=0" >&2"#;
     /// Every event the user would see for a file that ends `short_ms` early.
     fn told_about_a_file_that_ends(short_ms: Option<u64>) -> (SourceIsoEarlyEnd, Vec<String>) {
         let state = test_state();
+        session_row(&state, "take", "Take", Path::new("take.mkv"));
         let mut events = state.events.subscribe();
         let end = Instant::now();
         let stop = short_ms.map(|short| end + Duration::from_millis(short));
@@ -3702,6 +3774,26 @@ echo "videorc-iso-in=0" >&2"#;
                 "out.mkv"
             ]
         );
+    }
+
+    /// The Library's row for one file. A health event needs its take's row.
+    fn session_row(state: &AppState, id: &str, title: &str, file: &Path) {
+        let params = base_params();
+        state
+            .database
+            .create_session(&crate::storage::NewSession {
+                id: id.into(),
+                title: title.into(),
+                started_at: chrono::Utc::now().to_rfc3339(),
+                mode: "record".into(),
+                output_path: Some(file.display().to_string()),
+                container: Some("mkv".into()),
+                stream_preset: None,
+                sources: params.sources,
+                layout: params.layout,
+                output: params.output,
+            })
+            .unwrap();
     }
 
     fn base_params() -> StartSessionParams {
