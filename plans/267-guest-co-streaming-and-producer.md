@@ -461,7 +461,9 @@ Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
 - The host's stop is final for that guest in that show. A guest's own Stop is
   not: they can save again.
 - A guest who is out of the room for two minutes (a closed tab says nothing)
-  loses the channel as if they had left.
+  loses the channel as if they had left, on both kinds of show.
+- When every platform of the host's has failed, guests come off too, and return
+  with the host's Reconnect: a guest never streams alone.
 
 ### Routes (web)
 
@@ -480,20 +482,18 @@ Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
 - **The cap of 3** is part of the insert, under a lock per show, so four saves
   at once leave three.
 - **The address.** YouTube, Twitch, Kick and X must name that platform's own
-  ingest hosts. Custom RTMP must be a public DNS name (no IP address, no
+  ingest hosts. Custom RTMP (own nodes only) must be a public DNS name (no IP address, no
   `localhost` or internal name) on a streaming port, and every address the name
   resolves to must be public, checked on save and again before each start.
   Errors to the guest are fixed sentences, so the page can't be used to probe
   a network.
 
-**A limit on managed shows, accepted for the first version.** We check a Custom
-RTMP name when it is saved and again right before each start. LiveKit then looks
-the name up itself. A name that changes after our check, or a redirect LiveKit's
-client may follow, is therefore not refused by us. It can reach LiveKit's own
-network only, never our servers or a key, and LiveKit takes any address from any
-of its customers. If a review finds a way from there to our servers or keys,
-Custom RTMP is left out of the first version. On our own nodes this limit does
-not exist: the runner connects only to the addresses it has just checked.
+**No Custom RTMP on managed shows in the first version** (after the review of
+2026-12-25). We can check a name, but LiveKit looks it up again itself, so a name
+a stranger controls could lead somewhere else by then. The four platforms' names
+are their own. On our own nodes Custom RTMP stays: there the runner connects to
+exactly the addresses it has just checked. The guest page lists only what the
+show takes, and the web refuses the rest.
 
 ### Managed shows (web)
 
