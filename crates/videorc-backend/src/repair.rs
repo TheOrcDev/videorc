@@ -984,12 +984,17 @@ pub fn explain_long_picture_holes(
     else {
         return;
     };
-    if fps <= 0.0 {
+    // Times that go back would count as holes that are not there.
+    if fps <= 0.0 || !shown_at.is_sorted() {
         return;
     }
     let holes = long_picture_holes(shown_at, fps);
     let expected = (duration - holes.iter().sum::<f64>()) * fps;
-    let steady = (pictures as f64 - expected).abs() <= expected * thresholds.frame_count_tolerance;
+    // Both issues go, so the rest has to pass the stricter of their two limits.
+    let tolerance = thresholds
+        .vfr_tolerance
+        .min(thresholds.frame_count_tolerance);
+    let steady = (pictures as f64 - expected).abs() <= expected * tolerance;
     if holes.is_empty() || !steady {
         return;
     }
@@ -1002,6 +1007,7 @@ pub fn explain_long_picture_holes(
             count: holes.len(),
             longest_seconds: holes.into_iter().fold(0.0, f64::max),
         });
+        report.verdict = verdict_for(&report.issues);
     }
 }
 
@@ -2379,13 +2385,16 @@ pub fn repair_recording(
 }
 
 /// Whether a repaired file can take the original's place: it is clean, or only
-/// has the holes no repair fills, which must not cost it the sound repair.
-fn nothing_left_to_repair(report: &QualityReport) -> bool {
-    report.issues.iter().all(|issue| {
-        matches!(
-            issue,
-            QualityIssue::PictureHoles { .. } | QualityIssue::LowMotionSegments { .. }
-        )
+/// has what no repair changes, which must not cost it the sound repair. A
+/// picture that stands still counts as that only where the picture was copied:
+/// a new encoding could have made it.
+fn nothing_left_to_repair(report: &QualityReport, video: VideoRepair) -> bool {
+    report.issues.iter().all(|issue| match issue {
+        QualityIssue::PictureHoles { .. } | QualityIssue::LowMotionSegments { .. } => true,
+        QualityIssue::FrozenSegments { .. } | QualityIssue::RepeatedFrames { .. } => {
+            video == VideoRepair::Copy
+        }
+        _ => false,
     })
 }
 
@@ -2441,7 +2450,7 @@ pub fn repair_recording_cancellable(
             expectations,
             is_cancelled,
         )?;
-        if nothing_left_to_repair(&report) {
+        if nothing_left_to_repair(&report, plan.video) {
             Ok(())
         } else {
             Err(format!(
@@ -4174,6 +4183,11 @@ mod tests {
             })
             .map(|picture| picture as f64 / 30.0)
             .collect();
+        plan_for_times(seconds, &shown_at)
+    }
+
+    /// The report on pictures shown at these times, and whether it starts a repair.
+    fn plan_for_times(seconds: usize, shown_at: &[f64]) -> (QualityReport, bool) {
         let mut probe = probe_for_strategy();
         let video = probe.video.as_mut().unwrap();
         video.duration = Some(seconds as f64);
@@ -4183,7 +4197,8 @@ mod tests {
         let thresholds = QualityThresholds::default();
         let expectations = QualityExpectations::default();
         let mut report = classify_quality(&probe, &thresholds, &expectations);
-        explain_long_picture_holes(&mut report, &probe, &thresholds, &expectations, &shown_at);
+        explain_long_picture_holes(&mut report, &probe, &thresholds, &expectations, shown_at);
+        assert_eq!(report.verdict, verdict_for(&report.issues));
         let encoder = Some(RepairVideoEncoder::Libx264);
         let plan = select_repair_plan(&report, &probe, &expectations, encoder);
         (report, plan.is_some())
@@ -4212,28 +4227,53 @@ mod tests {
         assert!(plan_for_holes(12, &stutter).1);
         let both: Vec<_> = stutter.into_iter().chain([(341, 15)]).collect();
         assert!(plan_for_holes(12, &both).1);
+        // So few that only the frame rate shows them: 1.8 % beside the hole.
+        let few = (0..16).map(|at| (10 + at * 11, 1)).chain([(341, 15)]);
+        assert!(plan_for_holes(30, &few.collect::<Vec<_>>()).1);
         // A hole too small for the take's length was never repaired, nor named.
         let (report, repaired) = plan_for_holes(120, &[(100, 21)]);
         assert!(!repaired && report.issues.is_empty(), "{:?}", report.issues);
     }
 
-    /// A long hole does not cost a recording the repair of its sound.
+    /// Times that go back are no holes: these pictures lack a tenth all over.
     #[test]
-    fn a_long_hole_does_not_refuse_the_repaired_sound() {
+    fn times_that_go_back_explain_no_missing_pictures() {
+        let mut shown_at: Vec<f64> = (0..324).map(|at| f64::from(at) / 27.0).collect();
+        assert!(plan_for_times(12, &shown_at).1);
+        shown_at[100] += 1.2;
+        assert!(plan_for_times(12, &shown_at).1);
+    }
+
+    /// A picture that stood still does not cost a recording the repair of its
+    /// sound, unless a new encoding could have made it stand.
+    #[test]
+    fn a_standing_picture_does_not_refuse_the_repaired_sound() {
         let hole = QualityIssue::PictureHoles {
             count: 1,
             longest_seconds: 0.7,
         };
-        let one_sided = QualityIssue::OneSidedAudio { silent_channel: 2 };
-        let report = report_with(vec![hole.clone(), one_sided.clone()]);
-        let encoder = Some(RepairVideoEncoder::Libx264);
-        let expectations = QualityExpectations::default();
-        let plan = select_repair_plan(&report, &probe_for_strategy(), &expectations, encoder);
-        let plan = plan.unwrap();
-        assert_eq!(plan.video, VideoRepair::Copy);
-        assert!(!nothing_left_to_repair(&report));
-        assert!(nothing_left_to_repair(&report_with(vec![hole])));
-        assert!(nothing_left_to_repair(&report_with(Vec::new())));
+        let frozen = QualityIssue::FrozenSegments {
+            count: 1,
+            longest_seconds: 0.7,
+        };
+        let repeated = QualityIssue::RepeatedFrames {
+            bursts: 1,
+            max_run: 7,
+        };
+        let (copy, encoded) = (VideoRepair::Copy, VideoRepair::Interpolate);
+        assert!(nothing_left_to_repair(&report_with(Vec::new()), encoded));
+        for (issue, fine_when_encoded) in [(hole, true), (frozen, false), (repeated, false)] {
+            let one_sided = QualityIssue::OneSidedAudio { silent_channel: 2 };
+            let report = report_with(vec![issue.clone(), one_sided]);
+            let encoder = Some(RepairVideoEncoder::Libx264);
+            let expectations = QualityExpectations::default();
+            let plan = select_repair_plan(&report, &probe_for_strategy(), &expectations, encoder);
+            assert_eq!(plan.unwrap().video, copy);
+            assert!(!nothing_left_to_repair(&report, copy));
+            let left = report_with(vec![issue]);
+            assert!(nothing_left_to_repair(&left, copy));
+            assert_eq!(nothing_left_to_repair(&left, encoded), fine_when_encoded);
+        }
     }
 
     #[test]
