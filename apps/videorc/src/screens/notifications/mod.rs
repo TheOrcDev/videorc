@@ -1116,6 +1116,8 @@ fn opens_studio_audio(id: &str, action: &NoticeAction) -> bool {
 }
 
 #[cfg(test)]
+mod long_text_tests;
+#[cfg(test)]
 mod tests {
     use super::{hub_reads, opens_studio_audio, thumbnail_retry, with_error_copy};
     use std::time::Duration;
