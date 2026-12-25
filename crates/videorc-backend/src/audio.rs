@@ -396,6 +396,10 @@ pub struct AudioCaptureStats {
     // Plan 200 A3: the device-side sample rate read when the input opened
     // (f64 bits; 0 = not read). Never reset: it describes the device.
     device_sample_rate_bits: AtomicU64,
+    // How old the first sample of a buffer is when the capture hands it over,
+    // by its own stamp, in microseconds: the delay the driver reports and the
+    // buffer's length. 0 = not known. Never reset: it describes the device.
+    hand_over_age_micros: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -419,6 +423,20 @@ impl AudioCaptureStats {
     pub(crate) fn record_device_sample_rate(&self, rate: f64) {
         self.device_sample_rate_bits
             .store(rate.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The most a buffer's first sample was old when it was handed over.
+    /// Zero where the capture doesn't know it.
+    pub(crate) fn hand_over_age(&self) -> Duration {
+        Duration::from_micros(self.hand_over_age_micros.load(Ordering::Relaxed))
+    }
+
+    /// Lock-free, for the realtime callback. `age` is what the driver reports
+    /// plus the buffer, never a measured time: a busy computer must not count.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn record_hand_over_age(&self, age: Duration) {
+        self.hand_over_age_micros
+            .fetch_max(age.as_micros() as u64, Ordering::Relaxed);
     }
 
     pub fn dropped_frames(&self) -> u64 {
@@ -1223,20 +1241,12 @@ impl FoldPlan {
 
 /// Upper bound for CoreAudio input HAL latency compensation
 /// (`kAudioDevicePropertyLatency` + `kAudioDevicePropertySafetyOffset` +
-/// `kAudioStreamPropertyLatency`). Every Mac session's mix writes a moment
-/// [`SYSTEM_AUDIO_PLAYOUT_DELAY`] after it passes, and a buffer stamped back
-/// past that is dropped: a driver that reports more (or reports
-/// nonsense) would record silence. The bound leaves a buffer the time to
-/// arrive that every other microphone has, with noise reduction on. A
-/// microphone that really is later is heard that much late.
-///
-/// [`SYSTEM_AUDIO_PLAYOUT_DELAY`]: crate::session_audio::SYSTEM_AUDIO_PLAYOUT_DELAY
+/// `kAudioStreamPropertyLatency`). Clamping guards against misreporting
+/// virtual audio drivers while covering real USB, built-in, and Bluetooth
+/// mics. A microphone whose sound is then too old for the session's mix is
+/// placed later there, by what is missing (`MicrophoneRoom`).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_micros(
-    (crate::session_audio::SYSTEM_AUDIO_PLAYOUT_DELAY.as_micros()
-        - crate::session_audio::PLAYOUT_DELAY.as_micros()
-        - crate::session_audio::MICROPHONE_DENOISE_PLAYOUT_HEADROOM.as_micros()) as u64,
-);
+const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_millis(250);
 
 /// CoreAudio input HAL latency components queried from the hardware device.
 /// Only the macOS query builds it (tests use the duration helper), so test
@@ -1856,6 +1866,7 @@ fn start_platform_audio_source(
             let frame_count = frame.samples.len() / usize::from(NATIVE_AUDIO_CHANNELS);
             frame_cursor = frame_cursor.saturating_add(frame_count as u64);
             callback_stats.record_captured_frames(frame_count as u64);
+            callback_stats.record_hand_over_age(callback_hal_latency + frame.duration());
             // Plan 092: the standby meter's window. One pass, no allocation.
             let (peak, sum_squares) = frame
                 .samples
@@ -3422,8 +3433,8 @@ mod tests {
         // The log gets what a driver reports, past the bound too, and
         // nonsense converts without overflow.
         assert_eq!(
-            coreaudio_input_hal_latency_duration(9_600, 0, 0, 48_000.0),
-            Duration::from_millis(200)
+            coreaudio_input_hal_latency_duration(14_400, 0, 0, 48_000.0),
+            Duration::from_millis(300)
         );
         assert!(
             coreaudio_input_hal_latency_duration(u32::MAX, u32::MAX, u32::MAX, 48_000.0)
@@ -3444,16 +3455,10 @@ mod tests {
         let callback_at = base + Duration::from_secs(1);
         // A microphone that reports less than the bound is stamped back by
         // exactly what it reports.
-        assert_eq!(MAX_COREAUDIO_INPUT_HAL_LATENCY, Duration::from_millis(80));
-        for reported in (0..=80).map(Duration::from_millis) {
+        for reported in (0..=250).map(Duration::from_millis) {
             let compensated = compensate_capture_instant(callback_at, reported);
             assert_eq!(callback_at.duration_since(compensated), reported);
         }
-        let past_bound = compensate_capture_instant(callback_at, Duration::from_millis(81));
-        assert_eq!(
-            callback_at.duration_since(past_bound),
-            Duration::from_millis(80)
-        );
         let clamped = compensate_capture_instant(callback_at, Duration::from_secs(5));
         assert_eq!(
             callback_at.duration_since(clamped),
