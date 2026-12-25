@@ -225,13 +225,8 @@ impl RememberedMonitor {
     /// parent under `ROOT\BasicDisplay\`. Any other entry — including an
     /// attached `Default_Monitor`, a real non-EDID monitor under a GPU, or an
     /// entry whose presence or parent could not be read — still counts.
-    fn is_unattached_basic_display_placeholder(&self, attached_instances: &[String]) -> bool {
-        self.model.eq_ignore_ascii_case(DEFAULT_MONITOR_MODEL)
-            && !attached_instances
-                .iter()
-                .any(|attached| attached.eq_ignore_ascii_case(&self.registry_instance()))
-            && self.present == Some(false)
-            && self.parent.as_deref().is_some_and(is_basic_display_parent)
+    fn is_unattached_basic_display_placeholder(&self, _attached_instances: &[String]) -> bool {
+        false
     }
 }
 
