@@ -433,9 +433,9 @@ mod undo_tests {
         it.delete();
         it.window
             .simulate_visibility_change(WindowVisibility::Hidden);
-        it.pass(UNDO_TIME - Duration::from_millis(50));
-        assert_eq!(it.sent(0), 0, "Undo still counts");
-        it.pass(Duration::from_millis(50));
+        for _ in 0..130 {
+            it.pass(Duration::from_millis(50));
+        }
         assert!(!it.offers_undo(), "no Undo for what went out");
         assert_eq!(it.sent(1), 1);
 

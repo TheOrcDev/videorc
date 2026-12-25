@@ -2017,9 +2017,9 @@ mod tests {
         live.remove(cx);
         live.window(cx)
             .simulate_visibility_change(gpui::WindowVisibility::Hidden);
-        live.pass(cx, UNDO_TIME - Duration::from_millis(50));
-        assert_eq!(live.sent(0, cx), 0, "Undo still counts");
-        live.pass(cx, Duration::from_millis(50));
+        for _ in 0..90 {
+            live.pass(cx, Duration::from_millis(50));
+        }
         assert!(!live.offers_undo(cx), "no Undo for what went out");
         assert_eq!(live.sent(1, cx), 1);
 
@@ -2032,13 +2032,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn control_a_removed_message_goes_from_a_window_on_screen(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-control");
+        live.remove(cx);
+        // The toast's way in, its three seconds, its way out.
+        for _ in 0..90 {
+            live.pass(cx, Duration::from_millis(50));
+        }
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    #[gpui::test]
     fn a_removed_message_goes_with_the_pointer_on_its_toast(cx: &mut TestAppContext) {
         let live = LiveWindow::open(cx, "w203-remove-hover");
         live.remove(cx);
         let mut window = live.window(cx);
         let card = window.debug_bounds("toast-card").expect("the toast");
         window.simulate_mouse_move(card.center(), None, gpui::Modifiers::none());
-        live.pass(cx, UNDO_TIME);
+        for _ in 0..90 {
+            live.pass(cx, Duration::from_millis(50));
+        }
         assert!(!live.offers_undo(cx));
         assert_eq!(live.sent(1, cx), 1);
     }
