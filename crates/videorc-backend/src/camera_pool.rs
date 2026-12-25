@@ -35,9 +35,9 @@ use crate::live_source_switch::PickedCamera;
 #[cfg(any(target_os = "macos", test))]
 use crate::preview_camera::pause_ready_camera_usb_full;
 use crate::preview_camera::{
-    CameraEntryView, PreviewCameraRuntime, PreviewCameraSlot, PreviewCameraStartKey,
-    apply_ready_camera_background, camera_entry_view, camera_slot_is_busy, close_ready_camera,
-    initial_preview_camera_state, start_ready_camera,
+    CameraEntryView, PreviewCameraFrameSource, PreviewCameraRuntime, PreviewCameraSlot,
+    PreviewCameraStartKey, apply_ready_camera_background, camera_entry_view, camera_slot_is_busy,
+    close_ready_camera, frame_source_locked, initial_preview_camera_state, start_ready_camera,
 };
 use crate::protocol::{
     CameraBackground, CameraBackgroundMode, LayoutSettings, PreviewCameraStartParams,
@@ -148,6 +148,9 @@ struct PoolState {
     /// iPhones, by the device list's word.
     iphones: BTreeSet<String>,
     keeper_running: bool,
+    /// The newest scene's other cameras, each as read when that scene was put
+    /// together ([`CameraPool::scene_handle`]).
+    scene_handles: Vec<PreviewCameraFrameSource>,
     /// [`MAX_BACKGROUND_EFFECTS`]; a test sets its own.
     max_effects: usize,
     #[cfg(test)]
@@ -351,6 +354,7 @@ impl Default for CameraPool {
                 names: BTreeMap::new(),
                 iphones: BTreeSet::new(),
                 keeper_running: false,
+                scene_handles: Vec::new(),
                 max_effects: MAX_BACKGROUND_EFFECTS,
                 #[cfg(test)]
                 aliases: Vec::new(),
@@ -529,6 +533,23 @@ impl CameraPool {
     /// caller holds it, and the compositor.
     pub(crate) fn cut_main(&self, camera: &PreviewCameraSlot, key: &SourceKey) {
         move_main(&mut self.lock(), camera, key);
+    }
+
+    /// The camera a new scene shows beside its main one, for the tick that has
+    /// to draw its box first and finds its entry held by a reader: without this
+    /// the box stays empty until the entry is free. Only as long as nothing has
+    /// happened to that camera since.
+    pub(crate) fn scene_handle(&self, camera_id: &str) -> Option<PreviewCameraFrameSource> {
+        let pool = self.lock();
+        let mut handles = pool.scene_handles.iter();
+        handles
+            .find(|source| {
+                source
+                    .source_key()
+                    .is_some_and(|key| pool.same_camera(&key.id, camera_id))
+                    && source.publication_unchanged()
+            })
+            .cloned()
     }
 
     /// The entry of a camera that is delivering frames and the key it is held
@@ -1032,8 +1053,10 @@ pub(crate) async fn keep_running_cameras(
     layout: &LayoutSettings,
 ) -> RenamedCameras {
     let mut running: Vec<String> = Vec::new();
+    let mut handles = Vec::new();
     let mut renamed = RenamedCameras::default();
     if sources.cameras.is_empty() {
+        state.cameras.lock().scene_handles.clear();
         return renamed;
     }
     let main = sources.camera_id.as_ref().map(|main| {
@@ -1052,13 +1075,14 @@ pub(crate) async fn keep_running_cameras(
         if is_main {
             continue;
         }
-        let Ok((key, _)) = state.cameras.running_entry(&asked).await else {
+        let Ok((key, camera)) = state.cameras.running_entry(&asked).await else {
             continue;
         };
         if turns.keep_off(&state.cameras.lock(), &key) {
             continue;
         }
         if !running.contains(&key.id) {
+            handles.extend(frame_source_locked(&*camera.lock().await));
             running.push(key.id.clone());
         }
         if key.id != asked {
@@ -1066,6 +1090,7 @@ pub(crate) async fn keep_running_cameras(
         }
     }
     sources.cameras = running;
+    state.cameras.lock().scene_handles = handles;
     renamed
 }
 
@@ -2868,6 +2893,37 @@ mod tests {
         assert!(shows_its_room(&state, 1).await, "Off, after a recovery");
         reopen(&state, show_with_blur(1), 30).await;
         assert!(shows_its_room(&state, 1).await, "an older layout's blur");
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// What the first tick of a new scene reads a second camera through while
+    /// its entry is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_scene_hands_its_second_camera_over_until_something_happens_to_it() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let [first, second] = [1, 2].map(numbered_fixture_device_id);
+        let handed = |id: &str| {
+            let handle = state.cameras.scene_handle(id)?;
+            Some(handle.source_key().unwrap().id.clone())
+        };
+        let scene = async |cameras: &[&String]| {
+            let mut scene = show(1);
+            scene.sources.cameras = cameras.iter().map(ToString::to_string).collect();
+            let _ = keep_running_cameras(&state, &mut scene.sources, &scene.layout).await;
+        };
+        assert_eq!(handed(&second), None);
+        scene(&[&second]).await;
+        assert_eq!(handed(&second), Some(second.clone()));
+        assert_eq!(handed(&first), None, "the main one has its own way");
+        reconnect(&state, 2).await;
+        assert_eq!(handed(&second), None, "never the session before");
+        scene(&[&second]).await;
+        assert_eq!(handed(&second), Some(second.clone()));
+        scene(&[]).await;
+        assert_eq!(handed(&second), None, "nor one no scene shows");
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
