@@ -22,6 +22,7 @@ use videorc_protocol::{
 use super::camera_background::{ResolvedCameraBackground, read_camera_background};
 use super::camera_background_view::is_effect;
 use super::fixed_picture::{SCENE_CHANGE_REFUSED_CODE, scene_notice};
+use super::live_sources::SwitchRequest;
 use super::scene_switch::{LastCut, LayoutTarget, TransactionOptions};
 use super::settings::{SettingWrite, StudioSettings, keys};
 use super::source_selection::{
@@ -205,6 +206,20 @@ pub fn list_to_send(saved: &[String], main: Option<&str>) -> Option<Vec<String>>
         .then_some(ids)
 }
 
+/// What the backend is told about a camera's background; `None` says nothing.
+fn saved_background(
+    id: &str,
+    name: Option<&str>,
+    devices: &[Device],
+    backgrounds: Option<&Value>,
+) -> Option<Value> {
+    match read_camera_background(Some(id), name, devices, backgrounds) {
+        ResolvedCameraBackground::Effect(background)
+        | ResolvedCameraBackground::CoveredOff(background) => Some(background),
+        ResolvedCameraBackground::NothingSaved => None,
+    }
+}
+
 /// `cameras.ready.set`'s params: each camera with its own background, which
 /// runs while the camera is only ready, so a cut never shows a raw frame.
 /// Nothing is said for a camera without a saved choice, or with an Off that may
@@ -222,13 +237,10 @@ fn ready_params(
         .iter()
         .map(|id| {
             let mut camera = json!({ "cameraId": id, "mirror": mirror });
-            let name = name(id);
-            match read_camera_background(Some(id), name.as_deref(), devices, backgrounds) {
-                ResolvedCameraBackground::Effect(background)
-                | ResolvedCameraBackground::CoveredOff(background) => {
-                    camera["background"] = background;
-                }
-                ResolvedCameraBackground::NothingSaved => {}
+            if let Some(background) =
+                saved_background(id, name(id).as_deref(), devices, backgrounds)
+            {
+                camera["background"] = background;
             }
             camera
         })
@@ -258,6 +270,28 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 impl Inner {
+    /// `session.source.switch`'s params. A picked camera's own background goes
+    /// with the pick, as saved now: the backend may not know it, and would take
+    /// the one of the camera before.
+    pub(super) fn source_switch_params(&self, request: &SwitchRequest) -> Value {
+        let mut params = serde_json::to_value(request).unwrap_or(Value::Null);
+        if SourceKind::parse(&request.kind) == Some(SourceKind::Camera)
+            && let Some(id) = request.device_id.as_deref()
+        {
+            let background = saved_background(
+                id,
+                self.saved_camera_name(id).as_deref(),
+                &self.sources.devices.devices,
+                StudioSettings::load(self.settings.get(keys::SETTINGS)).get("cameraBackgrounds"),
+            );
+            params["camera"] = match background {
+                Some(background) => json!({ "background": background }),
+                None => json!({}),
+            };
+        }
+        params
+    }
+
     /// The cameras `scene` shows in `layout` beside the main one of
     /// `sources` (plan 279 M5).
     pub(super) fn other_cameras_of(

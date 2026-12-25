@@ -625,8 +625,11 @@ impl<B: StudioBackend> Studio<B> {
     async fn send_source_switch(&self, request: SwitchRequest, epoch: u64) -> bool {
         // `closeVisualMicrophoneStreams` has nothing to close: app-core opens
         // no meter stream of its own (it reads the backend's levels).
-        let generation = self.lock().live_sources.begin_send();
-        let params = serde_json::to_value(&request).unwrap_or(Value::Null);
+        let (generation, params) = {
+            let mut inner = self.lock();
+            let params = inner.source_switch_params(&request);
+            (inner.live_sources.begin_send(), params)
+        };
         let dropped = SendDropped {
             studio: self,
             epoch,

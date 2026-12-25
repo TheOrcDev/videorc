@@ -220,6 +220,31 @@ impl ContentPlace {
     }
 }
 
+/// Whether one camera's plain picture is hidden: it has a background effect, or
+/// the app has not said yet whether it has one. The pool writes it, and every
+/// plain frame handed out carries it (`camera_guard.rs`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlainPicture(Arc<AtomicBool>);
+
+impl PlainPicture {
+    pub(crate) fn set_hidden(&self, hidden: bool) {
+        self.0.store(hidden, Ordering::Release);
+    }
+
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// What a camera's frame shows, set once.
+#[derive(Debug)]
+pub(crate) enum CameraPicture {
+    /// Made by the effect stage, or Videorc's own: anybody may see it.
+    Safe,
+    /// The camera's own picture, and whether that is hidden now.
+    Plain(PlainPicture),
+}
+
 #[derive(Debug)]
 pub(crate) struct FrameStorage {
     identity: u64,
@@ -227,6 +252,8 @@ pub(crate) struct FrameStorage {
     content: Option<ContentPlace>,
     /// Set once the frame of a camera on the common clock is on show.
     due_at: OnceLock<Instant>,
+    /// A camera's frame: see `camera_guard.rs`.
+    camera_picture: OnceLock<CameraPicture>,
 }
 
 impl FrameStorage {
@@ -244,6 +271,7 @@ impl FrameStorage {
             surface_backing,
             content,
             due_at: OnceLock::new(),
+            camera_picture: OnceLock::new(),
         }
     }
 
@@ -275,6 +303,7 @@ impl FrameStorage {
             surface_backing: None,
             content: None,
             due_at: OnceLock::new(),
+            camera_picture: OnceLock::new(),
         }
     }
 }
@@ -514,6 +543,15 @@ impl<P, M> StoredFrame<P, M> {
     /// delivered it, or on the common clock when it was due.
     pub(crate) fn content_at(&self) -> Instant {
         *self.storage.due_at.get().unwrap_or(&self.captured_at)
+    }
+
+    /// Says what a camera's frame shows. The first word stays.
+    pub(crate) fn mark_camera_picture(&self, picture: CameraPicture) {
+        let _ = self.storage.camera_picture.set(picture);
+    }
+
+    pub(crate) fn camera_picture(&self) -> Option<&CameraPicture> {
+        self.storage.camera_picture.get()
     }
 
     /// Where the picture sits in this frame, when the capture said so (macOS).

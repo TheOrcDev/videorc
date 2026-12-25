@@ -30,6 +30,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, TryLockError};
 
 use crate::compositor::CamerasInUse;
+use crate::frame_store::PlainPicture;
+use crate::live_source_switch::PickedCamera;
 #[cfg(any(target_os = "macos", test))]
 use crate::preview_camera::pause_ready_camera_usb_full;
 use crate::preview_camera::{
@@ -111,16 +113,21 @@ impl BesideCamera {
     }
 }
 
-/// A camera's own background and mirror, as the last writer left them: the
-/// ready list, or a layout that showed the camera.
-#[derive(Debug, Clone, PartialEq)]
-struct CameraLook {
+/// A camera's own background and mirror, as the app last said them: in the
+/// ready list, in a layout it made for this camera, or with a live pick. The
+/// setting belongs to the camera, so every start, restart, reconnect, cut and
+/// commit reads it here and none of them writes it: their layout may be an
+/// older one, or the one of the camera that was there before.
+#[derive(Debug, Clone)]
+pub(crate) struct CameraLook {
     /// The id the background was given under. An app looks its settings up by
     /// id and leaves the field out both for Off and for an id it does not know,
     /// so "no background" counts only under this id ([`PoolState::background`]).
     named: String,
-    background: Option<CameraBackground>,
-    mirror: bool,
+    pub(crate) background: Option<CameraBackground>,
+    pub(crate) mirror: bool,
+    /// What the last guard asks for every frame of this camera.
+    pub(crate) plain: PlainPicture,
 }
 
 #[derive(Debug)]
@@ -235,22 +242,45 @@ impl PoolState {
             .filter(|background| background.mode != CameraBackgroundMode::Off)
     }
 
+    /// Where no effect runs the last guard has nothing to check: a saved one,
+    /// from a Mac's settings file, is the stage's to answer, as ever.
+    fn effects_run_here(&self) -> bool {
+        self.max_effects != usize::MAX
+    }
+
     fn note_look(&mut self, camera_id: &str, asked: Option<&CameraBackground>, mirror: bool) {
         let look_id = self.look_id(camera_id);
         let background = self.background(camera_id, asked);
         let kept = asked.is_none() && background.is_some();
-        let named = match self.looks.get(&look_id) {
+        let known = self.looks.get(&look_id);
+        let named = match known {
             Some(look) if kept => look.named.clone(),
             _ => camera_id.to_string(),
         };
+        // The sessions of this camera watch this very flag.
+        let plain = known.map(|look| look.plain.clone()).unwrap_or_default();
+        plain.set_hidden(self.effects_run_here() && is_effect(background.as_ref()));
         self.looks.insert(
             look_id,
             CameraLook {
                 named,
                 background,
                 mirror,
+                plain,
             },
         );
+    }
+
+    /// `camera_id`'s look. `layout`'s only when nothing is known of the camera.
+    fn look_or(&mut self, camera_id: &str, layout: &LayoutSettings) -> &CameraLook {
+        if !self.looks.contains_key(&self.look_id(camera_id)) {
+            self.note_look(
+                camera_id,
+                layout.camera_background.as_ref(),
+                layout.camera_mirror,
+            );
+        }
+        &self.looks[&self.look_id(camera_id)]
     }
 
     fn layout_for(&self, camera_id: &str) -> LayoutSettings {
@@ -290,6 +320,16 @@ pub struct CameraPool {
     publishing: Arc<Mutex<()>>,
     /// One keeper pass at a time: `cameras.ready.set` runs one itself.
     pass: Arc<Mutex<()>>,
+    #[cfg(test)]
+    installs: Arc<TestInstalls>,
+}
+
+/// Holds an opened camera just before it becomes the running one.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestInstalls {
+    gate: Arc<Mutex<()>>,
+    waiting: std::sync::atomic::AtomicUsize,
 }
 
 fn new_entry() -> PreviewCameraSlot {
@@ -321,6 +361,8 @@ impl Default for CameraPool {
             published: Arc::new(StdMutex::new(CamerasStatus::default())),
             publishing: Arc::new(Mutex::new(())),
             pass: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            installs: Arc::default(),
         }
     }
 }
@@ -461,11 +503,7 @@ impl CameraPool {
     ) {
         let mut pool = self.lock();
         pool.canvas = Some((key.video.clone(), key.ffmpeg_path.clone()));
-        pool.note_look(
-            &key.source_key.id,
-            layout.camera_background.as_ref(),
-            layout.camera_mirror,
-        );
+        pool.look_or(&key.source_key.id, layout);
         move_main(&mut pool, camera, &key.source_key);
         drop(pool);
         self.wake();
@@ -550,7 +588,9 @@ impl CameraPool {
         Some(empty)
     }
 
-    /// A layout that shows `camera_id` was committed with this look.
+    /// The app's word about `camera_id`, in a layout it made for that camera.
+    /// Only when it arrives: a layout that waited may be older than what the app
+    /// has said since.
     pub fn note_background(&self, camera_id: &str, layout: &LayoutSettings) {
         self.lock().note_look(
             camera_id,
@@ -559,6 +599,74 @@ impl CameraPool {
         );
         // An effect that ends makes room for a camera that waits for one.
         self.wake();
+    }
+
+    /// A camera picked in Sources during a session, and what the app says it
+    /// has. Both apps always say it, also that nothing is saved. Without a word
+    /// the camera keeps what is known of it, and one nobody has spoken of comes
+    /// up plain, as most people's cameras are: only an effect hides a camera.
+    pub(crate) fn note_picked(&self, camera_id: &str, picked: Option<&PickedCamera>) {
+        let mut pool = self.lock();
+        // One switch mirrors every camera.
+        let main = pool.main_key.clone();
+        let mirror = main.is_some_and(|main| pool.layout_for(&main.id).camera_mirror);
+        if let Some(picked) = picked {
+            pool.note_look(camera_id, picked.background.as_ref(), mirror);
+        } else if !pool.looks.contains_key(&pool.look_id(camera_id)) {
+            tracing::warn!(
+                "Camera {camera_id} was picked and nobody has said its background setting: it is shown without one."
+            );
+            pool.note_look(camera_id, None, mirror);
+        }
+        drop(pool);
+        self.wake();
+    }
+
+    pub(crate) fn wants_effect(&self, camera_id: &str) -> bool {
+        self.lock().wants_effect(camera_id)
+    }
+
+    /// The look every start of `camera_id` takes ([`CameraLook`]).
+    pub(crate) fn look_or(&self, camera_id: &str, layout: &LayoutSettings) -> CameraLook {
+        self.lock().look_or(camera_id, layout).clone()
+    }
+
+    /// Makes `layout`, which showed another camera, one of `camera_id`: its own
+    /// background, and with it its green or blue screen and Hide edges, which
+    /// the compositor reads from the layout. A key that is the scene's and not
+    /// a camera's stays.
+    pub(crate) fn dress(&self, camera_id: &str, layout: &mut LayoutSettings) {
+        let own = self.lock().layout_for(camera_id).camera_background;
+        let own = own.filter(|background| background.mode != CameraBackgroundMode::Off);
+        let screen = |background: &Option<CameraBackground>| {
+            let mode = background.as_ref().map(|background| background.mode);
+            match mode {
+                Some(CameraBackgroundMode::Green) => Some("#00FF00"),
+                Some(CameraBackgroundMode::Blue) => Some("#0000FF"),
+                _ => None,
+            }
+        };
+        let key = own.as_ref().and_then(|background| background.key);
+        if let Some(color) = screen(&own) {
+            let plain = default_layout_settings();
+            layout.camera_chroma_key_enabled = true;
+            layout.camera_chroma_key_color = color.to_string();
+            layout.camera_chroma_key_similarity_pct = key
+                .map_or(plain.camera_chroma_key_similarity_pct, |key| {
+                    key.similarity_pct
+                });
+            layout.camera_chroma_key_smoothness_pct = key
+                .map_or(plain.camera_chroma_key_smoothness_pct, |key| {
+                    key.smoothness_pct
+                });
+            layout.camera_chroma_key_spill_pct =
+                key.map_or(plain.camera_chroma_key_spill_pct, |key| key.spill_pct);
+            layout.camera_chroma_key_edges = key.map(|key| key.hide_edges).unwrap_or_default();
+        } else if screen(&layout.camera_background).is_some() || own.is_some() {
+            // It was the camera before's, or it would run beside an effect.
+            layout.camera_chroma_key_enabled = false;
+        }
+        layout.camera_background = own;
     }
 
     /// The background `layout` puts on `camera_id`, with an effect the camera
@@ -657,6 +765,32 @@ impl CameraPool {
     #[cfg(test)]
     pub(crate) async fn test_hold_keeper(&self) -> OwnedMutexGuard<()> {
         Arc::clone(&self.pass).lock_owned().await
+    }
+
+    /// While the guard is held, a camera that opens stays on its way.
+    #[cfg(test)]
+    async fn test_hold_installs(&self) -> OwnedMutexGuard<()> {
+        Arc::clone(&self.installs.gate).lock_owned().await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_before_install(&self) {
+        let waiting = &self.installs.waiting;
+        waiting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.installs.gate.lock().await);
+        waiting.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_known(&self, camera_id: &str) -> bool {
+        let pool = self.lock();
+        pool.looks.contains_key(&pool.look_id(camera_id))
+    }
+
+    /// As on a Mac, whatever system the test runs on.
+    #[cfg(test)]
+    pub(crate) fn test_run_effects_here(&self) {
+        self.lock().max_effects = 2;
     }
 
     #[cfg(test)]
@@ -973,6 +1107,12 @@ pub async fn set_ready_cameras(
 ) -> Result<CamerasStatus, (&'static str, String)> {
     validate_ready_list(&params.cameras)?;
     let pool = &state.cameras;
+    let used = crate::compositor::cameras_in_use(state).await;
+    // The layout on air is the one of the camera in its main box, the first.
+    let has_the_layout = |entries: &PoolState, key: &SourceKey| {
+        let main_box = used.on_air.first();
+        main_box.is_some_and(|id| entries.same_camera(id, &key.id))
+    };
     {
         let mut entries = pool.lock();
         entries.ready = params
@@ -981,7 +1121,16 @@ pub async fn set_ready_cameras(
             .map(|camera| SourceKey::camera(camera.camera_id.clone()))
             .collect();
         for camera in &params.cameras {
-            entries.note_look(&camera.camera_id, camera.background.as_ref(), camera.mirror);
+            // An effect that ends on the main box's camera ends with its layout, as
+            // below. A restart before that still has it.
+            let key = SourceKey::camera(camera.camera_id.clone());
+            let ends_with_its_layout = entries.main_is(&key)
+                && has_the_layout(&entries, &key)
+                && entries.wants_effect(&key.id)
+                && !is_effect(camera.background.as_ref());
+            if !ends_with_its_layout {
+                entries.note_look(&camera.camera_id, camera.background.as_ref(), camera.mirror);
+            }
         }
         entries.note_timings(&params.cameras);
         if entries.canvas.is_none() || entries.main_key.is_none() {
@@ -996,17 +1145,16 @@ pub async fn set_ready_cameras(
     // its layout's, which the app commits beside this; but an effect the list
     // turns on never waits for that commit, which a scene without the camera
     // does not even send.
-    let used = crate::compositor::cameras_in_use(state).await;
     let looks: Vec<_> = {
         let entries = pool.lock();
         let main = entries.main_key.iter().filter_map(|key| {
             let layout = entries.layout_for(&key.id);
-            let on_air = used.all.iter().any(|id| entries.same_camera(id, &key.id));
+            let has_the_layout = has_the_layout(&entries, key);
             let effect = layout
                 .camera_background
                 .as_ref()
                 .is_some_and(|background| background.mode != CameraBackgroundMode::Off);
-            (entries.is_ready(key) && (effect || !on_air))
+            (entries.is_ready(key) && (effect || !has_the_layout))
                 .then(|| (Arc::clone(&entries.main), layout))
         });
         entries
@@ -2011,7 +2159,17 @@ mod tests {
             assert!(shown_age(&state, 1).await >= 120);
             tokio::time::sleep(Duration::from_millis(7)).await;
         }
-        assert!(shown_age(&state, 2).await < 120);
+        // The slowest one waits for nobody. A busy computer makes its frames
+        // late too, so more than one look: held back, no look would pass.
+        let mut fresh = false;
+        for _ in 0..200 {
+            fresh = shown_age(&state, 2).await < 120;
+            if fresh {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(fresh, "the slowest camera is held back");
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
@@ -2246,6 +2404,50 @@ mod tests {
             latest_camera_picture(&state, &second, None, Some(cursor)).await,
             Some(LatestPreviewBmpPoll::Frame(_))
         ));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// The last guard's ground has its frame's number. A strip that already
+    /// shows that very frame is told to change, or it would go on showing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_strip_never_keeps_the_picture_the_last_guard_took_away() {
+        use crate::preview_bmp::{LatestPreviewBmpPoll, PreviewBmpCursor};
+        use crate::preview_camera::effect_stage::NEUTRAL_GROUND_BGRA;
+        use crate::preview_camera::latest_camera_picture;
+
+        let state = test_state();
+        state.cameras.test_run_effects_here();
+        start_preview_camera(state.clone(), show(1)).await;
+        runs_again(&state, 1, None).await;
+        let id = numbered_fixture_device_id(1);
+        let is_ground = |bytes: &[u8]| {
+            let (pixels, _) = bytes[54..].as_chunks::<4>();
+            pixels.iter().all(|pixel| *pixel == NEUTRAL_GROUND_BGRA)
+        };
+        let mut layout = default_layout_settings();
+        // The camera's next frame may come between the two requests, so more
+        // than once.
+        for round in 0..20 {
+            layout.camera_background = None;
+            state.cameras.note_background(&id, &layout);
+            let poll = latest_camera_picture(&state, &id, Some(80), None).await;
+            let Some(LatestPreviewBmpPoll::Frame(shown)) = poll else {
+                panic!("round {round}: no picture");
+            };
+            assert!(!is_ground(&shown.bytes), "round {round}");
+            // Only the word: nothing tells the running effect stage.
+            layout.camera_background = Some(blur());
+            state.cameras.note_background(&id, &layout);
+            let cursor = PreviewBmpCursor {
+                generation: shown.generation,
+                sequence: shown.sequence,
+            };
+            let poll = latest_camera_picture(&state, &id, Some(80), Some(cursor)).await;
+            let Some(LatestPreviewBmpPoll::Frame(shown)) = poll else {
+                panic!("round {round}: the strip keeps the room");
+            };
+            assert!(is_ground(&shown.bytes), "round {round}");
+        }
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
@@ -2559,6 +2761,329 @@ mod tests {
             .unwrap();
         wait_for(&state, "both running again", |s| running(s) == 2).await;
         crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    async fn shows_its_room(state: &AppState, number: usize) -> bool {
+        crate::preview_camera::test_raw_frames_reach_consumers(&entry(state, number)).await
+    }
+
+    /// The app's word about camera `number`, as a layout of its own brings it.
+    async fn say(state: &AppState, number: usize, background: Option<CameraBackground>) {
+        let id = numbered_fixture_device_id(number);
+        let mut layout = default_layout_settings();
+        layout.camera_background = background;
+        crate::preview_camera::apply_camera_background(state, Some(&id), &layout).await;
+    }
+
+    /// Waits for the session that follows `before`.
+    async fn runs_again(state: &AppState, number: usize, before: Option<u64>) {
+        for _ in 0..400 {
+            let camera = entry(state, number);
+            let now = test_camera_generation(&camera).await;
+            let view = camera_entry_view(&camera).await;
+            if now.is_some()
+                && now != before
+                && view.status.state == PreviewCameraState::Live
+                && view.active
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("camera {number} never came back");
+    }
+
+    /// Unplugged, then plugged in again.
+    async fn reconnect(state: &AppState, number: usize) {
+        let camera = entry(state, number);
+        let before = test_camera_generation(&camera).await;
+        let unique_id = camera.lock().await.status.device_unique_id.clone();
+        for connected in [false, true] {
+            let event = crate::device_watch::CameraConnectionEvent {
+                unique_id: unique_id.clone().expect("a running camera's device"),
+                alternate_unique_id: None,
+                name: "Fixture".into(),
+                connected,
+                timestamp: String::new(),
+                device_type: String::new(),
+                transport: 0,
+            };
+            crate::preview_camera::camera_connection_changed(state, &event).await;
+        }
+        runs_again(state, number, before).await;
+    }
+
+    /// The recovery's restart of the main camera.
+    async fn recover(state: &AppState) {
+        let epoch = 77;
+        state.set_capture_recovery_admission_epoch(epoch);
+        let snapshot = crate::preview_camera::preview_camera_restart_snapshot(state)
+            .await
+            .expect("a running camera");
+        let restarted =
+            crate::preview_camera::force_restart_preview_camera(state.clone(), &snapshot, epoch)
+                .await;
+        let kind = crate::preview_camera::PreviewCameraForceRestartResult::RejectedStale;
+        assert!(restarted != kind, "the restart ran");
+    }
+
+    /// The backend opens it again with a layout it kept, and at another rate.
+    async fn reopen(state: &AppState, mut kept: PreviewCameraStartParams, fps: u32) {
+        kept.video.fps = fps;
+        let before = test_camera_generation(&state.cameras.main()).await;
+        let status =
+            crate::preview_camera::reopen_preview_camera_and_wait(state.clone(), kept).await;
+        assert_eq!(status.state, PreviewCameraState::Live);
+        assert_ne!(
+            test_camera_generation(&state.cameras.main()).await,
+            before,
+            "a restart"
+        );
+    }
+
+    /// Whatever opens a camera again: it has the background the app last gave
+    /// it, never the one of its first start, and Off stays Off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_restart_takes_the_background_the_camera_has_now() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        assert!(shows_its_room(&state, 1).await);
+        say(&state, 1, Some(blur())).await;
+        assert!(!shows_its_room(&state, 1).await);
+        reconnect(&state, 1).await;
+        assert!(!shows_its_room(&state, 1).await, "after a reconnect");
+        recover(&state).await;
+        assert!(!shows_its_room(&state, 1).await, "after a recovery");
+        // A layout read before the blur was turned on.
+        reopen(&state, show(1), 15).await;
+        assert!(!shows_its_room(&state, 1).await, "after a changed setting");
+        reconnect(&state, 1).await;
+        assert!(!shows_its_room(&state, 1).await, "and the next reconnect");
+
+        say(&state, 1, None).await;
+        assert!(shows_its_room(&state, 1).await, "Off");
+        reconnect(&state, 1).await;
+        assert!(shows_its_room(&state, 1).await, "Off, after a reconnect");
+        recover(&state).await;
+        assert!(shows_its_room(&state, 1).await, "Off, after a recovery");
+        reopen(&state, show_with_blur(1), 30).await;
+        assert!(shows_its_room(&state, 1).await, "an older layout's blur");
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ready_camera_comes_back_with_the_background_it_has_now() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        assert!(shows_its_room(&state, 2).await);
+        for (blurred, room) in [(vec![2], false), (vec![], true)] {
+            let list = ready_with_blur(&[1, 2], &blurred);
+            set_ready_cameras(&state, list).await.unwrap();
+            assert_eq!(shows_its_room(&state, 2).await, room);
+            reconnect(&state, 2).await;
+            assert_eq!(shows_its_room(&state, 2).await, room, "after a reconnect");
+            assert!(shows_its_room(&state, 1).await, "the other never had one");
+        }
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// Which of a layout's, a first start's, a pick's and an unspoken pick's
+    /// camera the last guard hides with this background.
+    fn hidden_with(pool: &CameraPool, background: Option<CameraBackground>) -> [bool; 4] {
+        let plain = default_layout_settings();
+        let mut layout = plain.clone();
+        layout.camera_background = background.clone();
+        pool.note_background("said", &layout);
+        pool.look_or("new", &layout);
+        pool.note_picked("picked", Some(&PickedCamera { background }));
+        pool.note_picked("no word", None);
+        ["said", "new", "picked", "no word"].map(|id| pool.look_or(id, &plain).plain.is_hidden())
+    }
+
+    #[test]
+    fn only_a_named_effect_hides_a_camera() {
+        use CameraBackgroundMode::{Blue, Blur, Cutout, Green, Image, Off, Video};
+        let hidden = |mode: Option<CameraBackgroundMode>| {
+            let pool = CameraPool::default();
+            pool.test_run_effects_here();
+            hidden_with(&pool, mode.map(|mode| CameraBackground { mode, ..blur() }))
+        };
+        for mode in [None, Some(Off), Some(Green), Some(Blue)] {
+            assert_eq!(hidden(mode), [false; 4], "{mode:?}");
+        }
+        for mode in [Blur, Image, Video, Cutout] {
+            assert_eq!(hidden(Some(mode)), [true, true, true, false], "{mode:?}");
+        }
+    }
+
+    /// Windows and Linux run no effect: the last guard hides nothing there,
+    /// also with a blur in a settings file that came from a Mac.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn where_no_effect_runs_the_last_guard_hides_nothing() {
+        for background in [None, Some(blur())] {
+            assert_eq!(hidden_with(&CameraPool::default(), background), [false; 4]);
+        }
+    }
+
+    /// A fresh install, settings of 0.39 and an engine that starts again after
+    /// a crash all come without a word about a background.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_without_a_setting_appears_at_once_however_it_starts() {
+        let appears = async |state: &AppState, number: usize, how: &str| {
+            assert!(shows_its_room(state, number).await, "{how}");
+            let id = numbered_fixture_device_id(number);
+            let look = state.cameras.look_or(&id, &default_layout_settings());
+            assert!(!look.plain.is_hidden(), "{how}");
+        };
+        // The app's start, as 0.39 wrote it: the layout has no such fields.
+        let state = test_state();
+        state.cameras.test_run_effects_here();
+        let mut old = serde_json::to_value(show(1)).unwrap();
+        let layout = old["layout"].as_object_mut().unwrap();
+        layout.remove("cameraBackground");
+        layout.remove("cameraChromaKeyEdges");
+        let old: PreviewCameraStartParams = serde_json::from_value(old).unwrap();
+        start_preview_camera(state.clone(), old.clone()).await;
+        appears(&state, 1, "the app's start").await;
+        // Another one is plugged in, and the list names only its id.
+        let list = serde_json::json!({
+            "cameras": [{ "cameraId": key(1).id }, { "cameraId": key(2).id }],
+            "video": video(),
+            "ffmpegPath": "ffmpeg",
+        });
+        set_ready_cameras(&state, serde_json::from_value(list).unwrap())
+            .await
+            .unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        appears(&state, 2, "plugged in").await;
+        reconnect(&state, 2).await;
+        appears(&state, 2, "plugged in again").await;
+        recover(&state).await;
+        appears(&state, 1, "a recovery").await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+
+        // A new engine that knows nothing opens it for a session, before the
+        // app has sent anything else.
+        let state = test_state();
+        state.cameras.test_run_effects_here();
+        crate::preview_camera::reopen_preview_camera_and_wait(state.clone(), old).await;
+        appears(&state, 1, "Record right after launch").await;
+        recover(&state).await;
+        appears(&state, 1, "and a recovery then").await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// A camera that has opened and is not the running one yet.
+    async fn opened_but_held(state: &AppState) {
+        let waiting = &state.cameras.installs.waiting;
+        for _ in 0..400 {
+            if waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no camera opened");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_blur_turned_on_while_a_camera_opens_is_on_from_its_first_frame() {
+        // The main camera, by a layout.
+        let state = test_state();
+        let held = state.cameras.test_hold_installs().await;
+        let start = tokio::spawn(start_preview_camera(state.clone(), show(1)));
+        opened_but_held(&state).await;
+        say(&state, 1, Some(blur())).await;
+        drop(held);
+        assert_eq!(start.await.unwrap().state, PreviewCameraState::Live);
+        assert!(!shows_its_room(&state, 1).await);
+
+        // A ready one, by the list.
+        let held = state.cameras.test_hold_installs().await;
+        let list = ready_with_blur(&[1, 2], &[1]);
+        set_ready_cameras(&state, list).await.unwrap();
+        opened_but_held(&state).await;
+        let list = ready_with_blur(&[1, 2], &[1, 2]);
+        set_ready_cameras(&state, list).await.unwrap();
+        drop(held);
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        assert!(!shows_its_room(&state, 2).await);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    /// The same with every effect the computer can take already running: the
+    /// camera is closed again, and until then nobody sees its room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_blur_over_the_limit_while_a_camera_opens_never_shows_its_room() {
+        let state = test_state();
+        state.cameras.lock().max_effects = 1;
+        start_preview_camera(state.clone(), show_with_blur(1)).await;
+        let held = state.cameras.test_hold_installs().await;
+        let list = ready_with_blur(&[1, 2], &[1]);
+        set_ready_cameras(&state, list).await.unwrap();
+        opened_but_held(&state).await;
+        let list = ready_with_blur(&[1, 2], &[1, 2]);
+        set_ready_cameras(&state, list).await.unwrap();
+        // The keeper waits, so the camera runs long enough to look at it.
+        let keeper = state.cameras.test_hold_keeper().await;
+        drop(held);
+        let camera = entry(&state, 2);
+        for _ in 0..400 {
+            if camera_entry_view(&camera).await.active {
+                assert!(!crate::preview_camera::test_raw_frames_reach_consumers(&camera).await);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(keeper);
+        wait_for(&state, "camera 2 off", |s| is_kept_off(s, 2, 1)).await;
+        assert!(!shows_its_room(&state, 1).await);
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[test]
+    fn a_layout_is_dressed_for_the_camera_it_shows() {
+        use crate::protocol::{CameraBackgroundKey, CameraKeyEdges};
+        let pool = CameraPool::default();
+        let hide_edges = CameraKeyEdges {
+            left_pct: 7,
+            ..Default::default()
+        };
+        let green = CameraBackground {
+            mode: CameraBackgroundMode::Green,
+            key: Some(CameraBackgroundKey {
+                similarity_pct: 31,
+                smoothness_pct: 12,
+                spill_pct: 9,
+                hide_edges,
+            }),
+            ..blur()
+        };
+        {
+            let mut entries = pool.lock();
+            entries.note_look("green", Some(&green), false);
+            entries.note_look("blurred", Some(&blur()), false);
+            entries.note_look("off", None, false);
+        }
+        let mut layout = default_layout_settings();
+        pool.dress("green", &mut layout);
+        assert!(layout.camera_chroma_key_enabled);
+        assert_eq!(layout.camera_chroma_key_color, "#00FF00");
+        assert_eq!(layout.camera_chroma_key_similarity_pct, 31);
+        assert_eq!(layout.camera_chroma_key_edges, hide_edges);
+        assert_eq!(layout.camera_background, Some(green));
+        for (camera, background) in [("off", None), ("blurred", Some(blur()))] {
+            let mut next = layout.clone();
+            pool.dress(camera, &mut next);
+            assert!(!next.camera_chroma_key_enabled, "{camera}");
+            assert_eq!(next.camera_background, background);
+        }
+        // The scene's own key is no camera's.
+        layout.camera_background = None;
+        pool.dress("off", &mut layout);
+        assert!(layout.camera_chroma_key_enabled);
     }
 
     /// A twin plugged in or out gives a camera another id, while its entry

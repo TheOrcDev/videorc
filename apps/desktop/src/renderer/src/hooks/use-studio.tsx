@@ -46,6 +46,7 @@ import {
   cameraOutputLayout,
   moveCameraSettingsOnReconcile,
   saveCameraBackground,
+  savedCameraName,
   withCameraAliasesResolved
 } from '@/lib/camera-background'
 import type { ChatOverlayDriver } from '@/lib/chat-overlay'
@@ -5695,7 +5696,20 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         switch: async (request) => {
           if (request.kind === 'microphone') closeVisualMicrophoneStreams()
           if (!clientRef.current) throw offlineError()
-          return clientRef.current.requestTyped('session.source.switch', request)
+          if (request.kind !== 'camera' || !request.deviceId)
+            return clientRef.current.requestTyped('session.source.switch', request)
+          // Plan 279: the picked camera's own background goes with the pick,
+          // as saved now, or the camera would come up without it.
+          const background = cameraBackgroundForRoom(
+            request.deviceId,
+            deviceListRef.current.devices,
+            settingsRef.current.cameraBackgrounds,
+            savedCameraName(request.deviceId, captureConfigRef.current.sources)
+          )
+          return clientRef.current.requestTyped('session.source.switch', {
+            ...request,
+            camera: background ? { background } : {}
+          })
         },
         changed: (next) => {
           sourceSelectionStateRef.current = next
