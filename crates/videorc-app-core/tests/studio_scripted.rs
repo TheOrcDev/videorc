@@ -13101,6 +13101,57 @@ async fn an_unplugged_second_camera_keeps_its_box() {
     }
 }
 
+/// The app starts anew on another scene, with the second camera of this one
+/// away. The scene never saved a camera, and its box is still nobody else's.
+/// Also after its two cameras changed places.
+#[tokio::test]
+async fn a_scene_knows_its_second_camera_after_a_new_start() {
+    let all = ["camera:1", "camera:2", "camera:3"];
+    for swapped in [false, true] {
+        let (backend, studio) = cameras_studio(&["camera:1", "camera:3", "camera:2"]).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert!(studio.apply_layout_preset("dual-split").await);
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:3"]));
+        if swapped {
+            studio
+                .select_source_device(SourceKind::Camera, Some("camera:3"))
+                .await
+                .unwrap();
+            assert!(change_mirror(&studio, true).await);
+            assert_eq!(sent_cameras(&backend), json!(["camera:1"]));
+        }
+        let saved = scene_names(&backend, "default-camera-only");
+        assert!(saved.len() < 2, "nobody picked a second one: {saved:?}");
+        assert!(apply(&studio, "default-screen-camera").await);
+        settled(&studio).await;
+
+        let (away, there) = if swapped {
+            ("camera:1", ["camera:2", "camera:3"])
+        } else {
+            ("camera:3", ["camera:1", "camera:2"])
+        };
+        backend.with(|script| {
+            let list = std::iter::once("screen:screencapturekit:1").chain(there);
+            script.device_ids = Some(list.map(str::to_string).collect());
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert_eq!(sent_cameras(&backend), json!([away]), "swapped: {swapped}");
+
+        // The user's own pick ends it, for the next start too.
+        let other = "camera:2";
+        assert!(studio.choose_second_camera(other).await);
+        settled(&studio).await;
+        plug_in(&backend, &studio, &all).await;
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert!(change_mirror(&studio, false).await);
+        assert_eq!(sent_cameras(&backend), json!([other]), "swapped: {swapped}");
+    }
+}
+
 /// The scene's second camera picked as the main one: the camera viewers saw
 /// before takes the other box, not one that was only ready.
 #[tokio::test]
