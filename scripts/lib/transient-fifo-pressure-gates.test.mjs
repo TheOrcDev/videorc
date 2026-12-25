@@ -14,7 +14,7 @@ describe('transient VideoToolbox FIFO pressure gate', () => {
       evaluateTransientFifoPressure({
         activeStatus: { state: 'recording' },
         stoppedStatus: { state: 'idle', outputPath: '/tmp/recording.mp4' },
-        qualityMetrics: { expectedFrames: 181, observedFrames: 174 },
+        qualityMetrics: { intendedFps: 30, expectedFrames: 181, observedFrames: 174 },
         testPauseFiredCount: 1,
         cleanFfmpegExitCount: 1,
         diagnostics: {
@@ -38,7 +38,7 @@ describe('transient VideoToolbox FIFO pressure gate', () => {
     const failures = evaluateTransientFifoPressure({
       activeStatus: { state: 'recording' },
       stoppedStatus: { state: 'idle', outputPath: '/tmp/recording.mp4' },
-      qualityMetrics: { expectedFrames: 181, observedFrames: 174 },
+      qualityMetrics: { intendedFps: 30, expectedFrames: 181, observedFrames: 174 },
       testPauseFiredCount: 1,
       cleanFfmpegExitCount: 1,
       diagnostics: {
@@ -57,6 +57,30 @@ describe('transient VideoToolbox FIFO pressure gate', () => {
 
     assert.ok(failures.some((failure) => failure.includes('expected at most 16')))
     assert.ok(failures.some((failure) => failure.includes('artifact gap 7 did not match 17')))
+  })
+
+  it('names a stall gap and still fails the take that has one', () => {
+    const failures = evaluateTransientFifoPressure({
+      activeStatus: { state: 'recording' },
+      stoppedStatus: { state: 'idle', outputPath: '/tmp/recording.mp4' },
+      qualityMetrics: { intendedFps: 30, expectedFrames: 181, observedFrames: 114 },
+      testPauseFiredCount: 1,
+      cleanFfmpegExitCount: 1,
+      diagnostics: {
+        encoderBridgeOutputQueueCapacityPressureEvents: 7,
+        encoderBridgeOutputQueueHighWaterFrames: 16,
+        encoderBridgeOutputQueueOldestFrameAgeHighWaterMs: 528,
+        encoderBridgeOutputPressureRecoveryEvents: 1,
+        encoderBridgeOutputPreEncodeSkippedFrames: 7,
+        encoderBridgeScheduleSkippedMs: 2000
+      }
+    })
+
+    // The 60 pictures of the gap are explained, so the only failure is the gap.
+    assert.deepEqual(failures, [
+      'transient FIFO pressure let the recording fall 2 s behind: ' +
+        '2000ms of pictures were left out in one gap'
+    ])
   })
 
   it('counts only the explicit backend pause-fired marker', () => {

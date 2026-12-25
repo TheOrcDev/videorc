@@ -1,5 +1,7 @@
 import { extname } from 'node:path'
 
+import { explainMissingPictures } from './recording-final-counters.mjs'
+
 export const TRANSIENT_FIFO_PAUSE_FIRED_MARKER = 'VIDEORC_TEST_VT_FIFO_PAUSE_FIRED'
 
 const INCIDENT_QUEUE_CAPACITY_FRAMES = 16
@@ -12,6 +14,11 @@ export function countTransientFifoPauseMarkers(line) {
   return line.split(TRANSIENT_FIFO_PAUSE_FIRED_MARKER).length - 1
 }
 
+/**
+ * `diagnostics` carries the take's final counters (read after Stop,
+ * `recording-final-counters.mjs`): a report from before Stop misses the end of
+ * the take, and its artifact gap would never match.
+ */
 export function evaluateTransientFifoPressure({
   // The MP4 is published by the background finalization job after the
   // terminal `idle` (instant-record P2); callers pass the resolved final path.
@@ -90,17 +97,25 @@ export function evaluateTransientFifoPressure({
         `expected at most ${INCIDENT_MAX_PRE_ENCODE_SKIPPED_FRAMES}`
     )
   }
-  const expectedFrames = qualityMetrics?.expectedFrames
-  const observedFrames = qualityMetrics?.observedFrames
-  if (!(Number.isInteger(expectedFrames) && Number.isInteger(observedFrames))) {
-    failures.push('transient FIFO pressure artifact frame-count evidence was missing')
-  } else if (
-    Number.isInteger(preEncodeSkippedFrames) &&
-    Math.abs(expectedFrames - observedFrames - preEncodeSkippedFrames) > 1
-  ) {
+  const scheduleSkippedMs = diagnostics?.encoderBridgeScheduleSkippedMs ?? 0
+  if (scheduleSkippedMs > 0) {
     failures.push(
-      `transient FIFO pressure artifact gap ${expectedFrames - observedFrames} did not match ` +
-        `${preEncodeSkippedFrames} pre-encode skips`
+      `transient FIFO pressure let the recording fall 2 s behind: ` +
+        `${scheduleSkippedMs}ms of pictures were left out in one gap`
+    )
+  }
+  const loss = explainMissingPictures({
+    metrics: qualityMetrics,
+    counters: diagnostics,
+    fps: qualityMetrics?.intendedFps
+  })
+  if (!loss) {
+    failures.push('transient FIFO pressure artifact frame-count evidence was missing')
+  } else if (Number.isInteger(preEncodeSkippedFrames) && Math.abs(loss.notCounted) > 1) {
+    failures.push(
+      `transient FIFO pressure artifact gap ${loss.missing} did not match ` +
+        `${loss.skipped} pre-encode skips` +
+        (loss.stallGapMs > 0 ? ` and ${loss.stallGapPictures} pictures in stall gaps` : '')
     )
   }
   if ((diagnostics?.encoderBridgeOutputQueueDroppedFrames ?? 0) !== 0) {

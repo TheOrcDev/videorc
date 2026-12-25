@@ -222,6 +222,19 @@ describe('Health page', () => {
     expect(text).toContain('Stream bitrate target4.8 of 6 Mbps')
   })
 
+  it('says what a slow computer left out of the video (W196)', async () => {
+    mocked.stats = healthyStats({
+      bottleneck: 'encoder',
+      encoderBridgeOutputPreEncodeSkippedFrames: 43,
+      encoderBridgeScheduleSkippedMs: 2_016
+    })
+    await render()
+    await act(async () => button('Technical details')!.click())
+    const text = container.querySelector('[data-testid="health-technical-details"]')?.textContent
+    expect(text).toContain('Skipped, encoder busy43 frames')
+    expect(text).toContain('Skipped after a stall2016 ms')
+  })
+
   it('keeps the support bundle on top and the numbers in one closed Technical details', async () => {
     mocked.stats = healthyStats({ bottleneck: 'encoder' })
     await render()
