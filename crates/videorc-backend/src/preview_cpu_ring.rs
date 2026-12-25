@@ -2039,8 +2039,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let ring = loop {
             let status = service.status();
-            if status.frames_written > 0 {
-                break status.ring.unwrap();
+            // The status reads the ring before the count, so it can have the
+            // count of a frame whose ring it missed.
+            if status.frames_written > 0
+                && let Some(ring) = status.ring
+            {
+                break ring;
             }
             assert!(Instant::now() < deadline, "no playback frame within 5 s");
             std::thread::sleep(Duration::from_millis(5));
@@ -2364,12 +2368,14 @@ mod tests {
             // 0.5329*112 = 83.6 (the float reference rounds to 84).
             assert_eq!(&leased.pixels()[..4], &[0, 84, 0, 255]);
         }
-        // The writer publishes a frame before it counts it, so a reader can
-        // see frame 2 a moment before the status does: wait for the count.
+        // The writer publishes a frame before it counts it, and names its
+        // sequence last, so a reader can see frame 2 a moment before the
+        // status does: wait for both.
         let deadline = Instant::now() + Duration::from_secs(5);
         let status = loop {
             let status = service.status();
-            if status.frames_written >= 2 || Instant::now() >= deadline {
+            let counted = status.frames_written >= 2 && status.last_source_sequence == Some(2);
+            if counted || Instant::now() >= deadline {
                 break status;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -2543,9 +2549,13 @@ mod tests {
             service.notify_frame();
         };
         publish(1, 128);
-        let ring = wait_until("the first picture", &|status| status.frames_written == 1)
-            .ring
-            .unwrap();
+        // The status reads the ring before the count, so it can have the count
+        // of a frame whose ring it missed.
+        let ring = wait_until("the first picture", &|status| {
+            status.frames_written == 1 && status.ring.is_some()
+        })
+        .ring
+        .unwrap();
         let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
             kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
             name: ring.handle.clone(),
