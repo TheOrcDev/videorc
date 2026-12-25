@@ -17,8 +17,24 @@ pub const UNNAMED: &str = "Camera";
 pub const SCENE_HAS_NO_CAMERA: &str = "This scene shows no camera";
 
 pub const TWO_CAMERAS: &str = "Two cameras";
-pub const TWO_CAMERAS_DESCRIPTION: &str = "Next to each other, or one in a corner of the other.";
-/// Which camera stands beside the main one, with three or more ready.
+const TWO_CAMERAS_DESCRIPTION: &str =
+    "Each takes half of the picture, or one sits in a corner of the other.";
+
+/// `turns_on`: the camera that picking a layout opens, so no light comes on as
+/// a surprise.
+pub fn two_cameras_description(turns_on: Option<&str>) -> String {
+    match turns_on {
+        Some(name) => {
+            format!("{TWO_CAMERAS_DESCRIPTION} Picking one turns on {name} and keeps it ready.")
+        }
+        None => TWO_CAMERAS_DESCRIPTION.to_string(),
+    }
+}
+
+/// Under the two layouts with one camera connected.
+pub const ONE_CAMERA: &str = "Connect a second camera to use these.";
+pub const NO_MAIN_CAMERA: &str = "Choose a camera in Sources first.";
+/// Which camera stands beside the main one, with three or more connected.
 pub const SECOND_CAMERA: &str = "Second camera";
 pub const ADD_CAMERA: &str = "Add camera";
 /// Takes an added camera off a Freeform canvas.

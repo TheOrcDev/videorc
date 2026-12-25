@@ -641,9 +641,13 @@ links home.
   shows once a second camera is connected), the
   Studio gains the Cameras strip under the Preview (small live pictures, a
   bright frame and "On stream" on the one viewers see) with the scene's own
-  layout, Dual split and Picture in picture under them, and the Scene page
-  gains Two cameras and, in Freeform, Add camera. With one camera none of
-  that shows. The screen belongs to the scene (D2): Sources → Screen is
+  layout, Dual split and Picture in picture under them, and Second camera
+  while there is a choice. The Scene page has Two cameras as soon as two are
+  connected, and in Freeform Add camera with every connected camera: a press
+  turns a camera on that isn't ready, waits for its first picture and only
+  then changes the scene. With one camera connected the Scene page's Two
+  cameras is disabled with its reason, and the Studio shows none of
+  this. The screen belongs to the scene (D2): Sources → Screen is
   a mirror that changes the screen of the scene on stream and says so
   ("Shown by “Figma”, the scene on stream. Each scene keeps its own
   screen.", with Open Scenes). The Studio inspector mirrors the few devices
