@@ -1644,6 +1644,11 @@ impl Drop for SourceIsoWriter {
     }
 }
 
+/// FFmpeg's own verdict on a separate file, whatever its sound tap saw.
+fn muxer_exit_failure(subject: &str, status: std::process::ExitStatus) -> Option<String> {
+    (!status.success()).then(|| format!("{subject} muxer exited with {status}"))
+}
+
 fn role_audio_tap(taps: &SourceAudioTaps, file: SourceIsoFile) -> Option<&SourceAudioTap> {
     match file.role {
         RecordingRole::Camera => taps.microphones.get(file.camera),
@@ -1667,11 +1672,21 @@ pub(crate) fn source_iso_audio_boundary_frames(
     ((elapsed + buffered_delay).as_nanos() * 48_000).div_ceil(1_000_000_000) as u64
 }
 
+/// Sound the muxer must have read to reach `elapsed` in its file: a positive
+/// shift opens the track with silence of its own, a negative one trims its start.
+fn source_iso_file_sound_frames(elapsed: Duration, track_shift_ms: i32) -> u64 {
+    let shift = i128::from(track_shift_ms) * 1_000_000;
+    let nanos = u128::try_from(elapsed.as_nanos() as i128 - shift).unwrap_or(0);
+    (nanos * 48_000).div_ceil(1_000_000_000) as u64
+}
+
 pub(crate) async fn wait_for_source_iso_audio_boundary(
     tap: &SourceAudioTap,
     required_frames: u64,
+    needed_frames: u64,
 ) -> std::result::Result<(), String> {
     tap.end_at_frame(required_frames);
+    tap.file_needs_frames(needed_frames);
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut readiness = tokio::time::interval(Duration::from_millis(5));
         while tap.offered_frames() < required_frames {
@@ -1993,7 +2008,10 @@ async fn supervise_role(
     {
         let required_frames =
             source_iso_audio_boundary_frames(writer.file.role, elapsed, track_shift_ms);
-        if let Err(error) = wait_for_source_iso_audio_boundary(tap, required_frames).await {
+        let needed_frames = source_iso_file_sound_frames(elapsed, track_shift_ms);
+        if let Err(error) =
+            wait_for_source_iso_audio_boundary(tap, required_frames, needed_frames).await
+        {
             failure.get_or_insert(error);
         }
     }
@@ -2087,12 +2105,11 @@ async fn supervise_role(
     let mut muxer_exit_code = None;
     if let Some(child) = writer.child.as_mut() {
         match tokio::time::timeout(ISO_MUXER_EXIT_GRACE, child.wait()).await {
-            Ok(Ok(status)) if status.success() => {
-                muxer_exit_code = status.code();
-            }
             Ok(Ok(status)) => {
                 muxer_exit_code = status.code();
-                failure.get_or_insert(format!("{} muxer exited with {status}", subject));
+                if let Some(error) = muxer_exit_failure(&subject, status) {
+                    failure.get_or_insert(error);
+                }
             }
             Ok(Err(error)) => {
                 failure.get_or_insert(format!("Could not reap {} muxer: {error}", subject));
@@ -3374,6 +3391,30 @@ echo "videorc-iso-in=0" >&2"#;
             .expect("bounded child readiness")
             .expect("explicit child readiness");
         child
+    }
+
+    #[test]
+    fn the_sound_a_file_needs_follows_its_track_shift() {
+        let elapsed = Duration::from_millis(1_100);
+        assert_eq!(source_iso_file_sound_frames(elapsed, 0), 52_800);
+        assert_eq!(source_iso_file_sound_frames(elapsed, 200), 43_200);
+        assert_eq!(source_iso_file_sound_frames(elapsed, -200), 62_400);
+        assert_eq!(source_iso_file_sound_frames(elapsed, 2_000), 0);
+    }
+
+    /// A muxer that dies closes the sound pipe too. Its exit code still fails
+    /// the file, also when it had all the sound the file needs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_muxer_that_dies_fails_its_file_whatever_the_sound_tap_says() {
+        let mut child = fixture_child().await;
+        child.start_kill().unwrap();
+        let killed = child.wait().await.unwrap();
+        assert!(muxer_exit_failure("Camera", killed).is_some());
+        let mut child = fixture_child().await;
+        drop(child.stdin.take());
+        let ended = child.wait().await.unwrap();
+        assert_eq!(muxer_exit_failure("Camera", ended), None);
     }
 
     #[tokio::test]

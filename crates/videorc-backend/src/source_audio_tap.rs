@@ -33,6 +33,8 @@ const TAP_QUEUE_CHUNKS: usize = 300;
 /// 279 M12): 8 s, about 3 MB.
 #[cfg(target_os = "linux")]
 const TAP_QUEUE_CHUNKS: usize = 800;
+/// One stereo sample pair as the FIFO carries it.
+const STEREO_F32_FRAME_BYTES: u64 = 8;
 /// Wait for the FIFO reader this long before the tap gives up. Mirrors the
 /// bus's own epoch deadline spirit: a muxer that never opened is a failed
 /// writer, not a reason to block.
@@ -59,6 +61,8 @@ pub struct SourceAudioTap {
     offered: Arc<AtomicU64>,
     offered_samples: AtomicU64,
     end_frame: AtomicU64,
+    /// Sound the finished file needs, from its start to its last picture.
+    needed_frames: AtomicU64,
     dropped: Arc<AtomicU64>,
     /// Samples dropped at `offer` that the writer still owes as silence.
     owed_silence: Arc<AtomicU64>,
@@ -135,6 +139,7 @@ impl SourceAudioTap {
             offered,
             offered_samples: AtomicU64::new(0),
             end_frame: AtomicU64::new(u64::MAX),
+            needed_frames: AtomicU64::new(u64::MAX),
             dropped,
             owed_silence,
             failure,
@@ -149,6 +154,12 @@ impl SourceAudioTap {
         self.end_frame.fetch_min(frame, Ordering::AcqRel);
     }
 
+    /// Set with the file's end: from here on a muxer that has this much sound
+    /// may leave.
+    pub fn file_needs_frames(&self, frames: u64) {
+        self.needed_frames.store(frames, Ordering::Release);
+    }
+
     pub fn offered_frames(&self) -> u64 {
         self.offered_samples.load(Ordering::Acquire) / 2
     }
@@ -160,14 +171,24 @@ impl SourceAudioTap {
             .clone()
     }
 
-    /// The failure once the file's end is set. On Linux FFmpeg leaves as soon as
-    /// it has the sound for the last picture, often before the tap has written
-    /// all of its own, and on a computer that can't keep up it may read too
-    /// slowly for `close`. Its exit status and the file's length then tell
-    /// whether the file is whole.
+    /// The failure once the file's end is set. FFmpeg leaves as soon as it has
+    /// the sound for the last picture, often before the tap has written all of
+    /// its own. Its exit status and the file's length then tell whether the file
+    /// is whole. A muxer that leaves before it has that sound failed. On Linux
+    /// those two judge every end, also a forced one: on a computer that can't
+    /// keep up FFmpeg may read too slowly for `close`.
     pub fn failure_after_end(&self) -> Option<String> {
-        let ffmpeg_tells = cfg!(target_os = "linux")
-            && (self.reader_left.load(Ordering::Acquire) || self.forced.load(Ordering::Acquire));
+        self.failure_after_end_on(cfg!(target_os = "linux"))
+    }
+
+    fn failure_after_end_on(&self, linux: bool) -> Option<String> {
+        let left = self.reader_left.load(Ordering::Acquire);
+        let ffmpeg_tells = if linux {
+            left || self.forced.load(Ordering::Acquire)
+        } else {
+            left && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
+                >= self.needed_frames.load(Ordering::Acquire)
+        };
         self.terminal_failure().filter(|_| !ffmpeg_tells)
     }
 
@@ -409,6 +430,7 @@ mod tests {
             offered: Arc::new(AtomicU64::new(0)),
             offered_samples: AtomicU64::new(0),
             end_frame: AtomicU64::new(u64::MAX),
+            needed_frames: AtomicU64::new(u64::MAX),
             dropped: Arc::new(AtomicU64::new(0)),
             owed_silence: Arc::new(AtomicU64::new(0)),
             writer: Mutex::new(None),
@@ -438,7 +460,7 @@ mod tests {
             assert_eq!(required, expected);
             tap.offer(&vec![0.25; (required as usize - 480) * 2]);
             let mut wait = std::pin::pin!(crate::source_iso::wait_for_source_iso_audio_boundary(
-                &tap, required
+                &tap, required, required
             ));
             assert!(
                 futures_util::poll!(wait.as_mut()).is_pending(),
@@ -652,6 +674,59 @@ mod tests {
         assert_eq!(tap.failure_after_end().is_none(), cfg!(target_os = "linux"));
         drop(reader);
         let _ = crate::fifo::cleanup(&path);
+    }
+
+    /// Lets a muxer take `takes_ms` of sound and leave, with the rest of the
+    /// tap's sound still to come. Answers the failure for Linux and for the
+    /// other systems.
+    #[cfg(unix)]
+    fn after_the_reader_left(takes_ms: u64, needs_ms: u64) -> [Option<String>; 2] {
+        let path = crate::fifo::transport_path(&format!(
+            "videorc-source-audio-tap-left-{}.f32le",
+            uuid::Uuid::new_v4()
+        ));
+        crate::fifo::create_audio(&path).unwrap();
+        let tap = SourceAudioTap::spawn(path.clone(), "test-left");
+        tap.file_needs_frames(needs_ms * 48);
+        let reader_path = path.clone();
+        let reader = thread::spawn(move || {
+            let mut file = std::fs::File::open(reader_path).unwrap();
+            let mut bytes = vec![0; (takes_ms * 48 * STEREO_F32_FRAME_BYTES) as usize];
+            file.read_exact(&mut bytes).unwrap();
+        });
+        // 2 s of sound: far more than the pipe holds beyond what the reader takes.
+        for _ in 0..200 {
+            tap.offer(&[0.1; 960]);
+        }
+        reader.join().unwrap();
+        let _ = tap.close();
+        assert!(tap.terminal_failure().is_some(), "the pipe broke");
+        let _ = crate::fifo::cleanup(&path);
+        [
+            tap.failure_after_end_on(true),
+            tap.failure_after_end_on(false),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_muxer_that_has_the_sound_for_its_last_picture_may_leave() {
+        assert_eq!(after_the_reader_left(1_000, 1_000), [None, None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_muxer_that_leaves_before_it_has_the_files_sound_failed() {
+        // The pipe itself holds up to 171 ms that the reader never took.
+        let [linux, others] = after_the_reader_left(200, 1_000);
+        assert_eq!(linux, None, "FFmpeg's exit and the length tell on Linux");
+        assert!(others.is_some());
+        // Before the file's end is set, no muxer may leave.
+        let (tap, _receiver) = queued_test_tap();
+        tap.taken_bytes.store(u64::MAX, Ordering::Release);
+        tap.reader_left.store(true, Ordering::Release);
+        *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+        assert!(tap.failure_after_end_on(false).is_some());
     }
 
     /// An FFmpeg on a computer that can't keep up reads in bursts, and needs
