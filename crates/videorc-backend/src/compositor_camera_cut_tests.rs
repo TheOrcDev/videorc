@@ -630,7 +630,7 @@ async fn a_cut_during_a_scene_change_lands_on_the_scene_it_goes_to() {
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
-fn two_camera_config(
+pub(super) fn two_camera_config(
     preset: LayoutPreset,
     main: &str,
     others: &[&str],
