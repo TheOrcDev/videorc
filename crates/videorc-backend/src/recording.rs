@@ -63050,7 +63050,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let args = ffmpeg_args_with_encoder_and_replay(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_device_name: None,
+                    camera_index: None,
                     microphone: None,
                 },
                 &params,
