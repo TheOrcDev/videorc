@@ -1807,29 +1807,24 @@ mod tests {
 
     use super::*;
     use crate::screens::notifications;
+    use crate::test_backend;
 
-    /// Each opening left its four listeners on the backend's events behind,
-    /// and each of them read every event from then on (W199).
-    #[gpui::test]
-    fn a_closed_window_gives_its_listeners_back(cx: &mut TestAppContext) {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _entered = runtime.enter();
-        // A backend that never starts: no read of the window's is answered.
-        let (_backend, state) = watch::channel(BackendState::Starting {
-            generation: 0,
-            attempt: None,
-        });
-        let (client, _) = BackendClient::start(state.clone(), ClientConfig::default());
-        let client = Arc::new(client);
-        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
-        let handle = runtime.handle().clone();
-        let accounts =
-            crate::app::accounts::start(&handle, client.clone(), state.clone(), studio.clone());
-        let dir =
-            std::env::temp_dir().join(format!("videorc-w199-listeners-{}", std::process::id()));
+    /// The app around the window, as far as the window needs it, and the
+    /// window's own files.
+    fn install_app(
+        cx: &mut TestAppContext,
+        studio: &SharedStudio,
+        state: watch::Receiver<BackendState>,
+        handle: tokio::runtime::Handle,
+        name: &str,
+    ) -> std::path::PathBuf {
+        let accounts = crate::app::accounts::start(
+            &handle,
+            studio.backend().clone(),
+            state.clone(),
+            studio.clone(),
+        );
+        let dir = std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
         cx.update(|cx| {
             videorc_kit::init(cx);
             crate::app::tab_focus::init(cx);
@@ -1859,6 +1854,33 @@ mod tests {
             );
         });
         cx.run_until_parked();
+        dir
+    }
+
+    /// Each opening left its four listeners on the backend's events behind,
+    /// and each of them read every event from then on (W199).
+    #[gpui::test]
+    fn a_closed_window_gives_its_listeners_back(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // A backend that never starts: no read of the window's is answered.
+        let (_backend, state) = watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state.clone(), ClientConfig::default());
+        let client = Arc::new(client);
+        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
+        let dir = install_app(
+            cx,
+            &studio,
+            state,
+            runtime.handle().clone(),
+            "w199-listeners",
+        );
 
         let closed = client.subscriber_count();
         for opening in 1..=20 {
@@ -1883,5 +1905,222 @@ mod tests {
             assert_eq!(client.subscriber_count(), closed, "opening {opening}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live chat with one message, open in the Stream Manager.
+    struct LiveWindow {
+        backend: test_backend::Counting,
+        manager: WindowHandle<StreamManager>,
+        dir: std::path::PathBuf,
+    }
+
+    const MESSAGE: &str = "m1";
+
+    impl LiveWindow {
+        fn open(cx: &mut TestAppContext, name: &str) -> Self {
+            cx.executor().allow_parking();
+            let backend = test_backend::Counting::start("liveChat.moderation.request", "messageId");
+            let _entered = backend.runtime.enter();
+            let dir = install_app(
+                cx,
+                &backend.studio,
+                backend.state.subscribe(),
+                backend.runtime.handle().clone(),
+                name,
+            );
+            let chat = videorc_app_core::BackendEvent::Untyped {
+                event: "liveChat.snapshot".into(),
+                payload: serde_json::json!({
+                    "sessionId": "s",
+                    "providers": [{ "id": "tw", "platform": "twitch", "targetId": "tw" }],
+                    "messages": [{
+                        "id": MESSAGE,
+                        "platform": "twitch",
+                        "targetId": "tw",
+                        "sessionId": "s",
+                        "authorName": "Ada",
+                        "messageText": "hello",
+                        "eventType": "message",
+                        "receivedAt": "2026-12-25T10:00:00Z",
+                    }],
+                }),
+            };
+            test_backend::land(&backend.studio, chat);
+            cx.update(show);
+            cx.run_until_parked();
+            let manager = cx.update(|cx| view(cx)).expect("the window opened");
+            drop(_entered);
+            Self {
+                backend,
+                manager,
+                dir,
+            }
+        }
+
+        fn window(&self, cx: &TestAppContext) -> VisualTestContext {
+            VisualTestContext::from_window(self.manager.into(), cx)
+        }
+
+        /// Remove from chat, as the row's menu presses it.
+        fn remove(&self, cx: &mut TestAppContext) {
+            let _entered = self.backend.runtime.enter();
+            self.manager
+                .update(cx, |manager, window, cx| {
+                    manager.chat.update(cx, |chat, cx| {
+                        assert!(chat.can_remove(MESSAGE));
+                        chat.remove_from_chat(MESSAGE, window, cx);
+                        assert!(!chat.can_remove(MESSAGE), "it waits for Undo");
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(self.offers_undo(cx));
+        }
+
+        fn offers_undo(&self, cx: &mut TestAppContext) -> bool {
+            self.manager
+                .read_with(cx, |manager, cx| {
+                    let toast =
+                        videorc_app_core::stream_manager::removal::undo_toast_id(MESSAGE).into();
+                    manager.notices.read(cx).toasts().read(cx).contains(&toast)
+                })
+                .unwrap()
+        }
+
+        fn pass(&self, cx: &mut TestAppContext, time: Duration) {
+            let _entered = self.backend.runtime.enter();
+            cx.executor().advance_clock(time);
+            cx.run_until_parked();
+        }
+
+        /// The removals the backend was asked for, once `count` came.
+        fn sent(&self, count: usize, cx: &mut TestAppContext) -> usize {
+            let asked = self.backend.asked(count, cx);
+            assert!(asked.iter().all(|id| id == MESSAGE), "{asked:?}");
+            asked.len()
+        }
+    }
+
+    impl Drop for LiveWindow {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const UNDO_TIME: Duration = videorc_app_core::stream_manager::removal::REMOVE_UNDO;
+
+    /// The removal hung on its toast, whose time stands still in a window
+    /// nobody sees: the message stayed in the chat until the streamer looked.
+    #[gpui::test]
+    fn a_removed_message_goes_behind_a_covered_window(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-covered");
+        live.remove(cx);
+        live.window(cx)
+            .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        live.pass(cx, UNDO_TIME - Duration::from_millis(50));
+        assert_eq!(live.sent(0, cx), 0, "Undo still counts");
+        live.pass(cx, Duration::from_millis(50));
+        assert!(!live.offers_undo(cx), "no Undo for what went out");
+        assert_eq!(live.sent(1, cx), 1);
+
+        // Back on screen, much later: neither a second one nor an Undo.
+        live.window(cx)
+            .simulate_visibility_change(gpui::WindowVisibility::Visible);
+        live.pass(cx, UNDO_TIME * 5);
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_removed_message_goes_with_the_pointer_on_its_toast(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-hover");
+        live.remove(cx);
+        let mut window = live.window(cx);
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        window.simulate_mouse_move(card.center(), None, gpui::Modifiers::none());
+        live.pass(cx, UNDO_TIME);
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    #[gpui::test]
+    fn undo_in_time_keeps_the_message(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-undo");
+        live.remove(cx);
+        let mut window = live.window(cx);
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        // The Undo chip ends 17 px in from the card's right edge.
+        window.simulate_click(
+            gpui::point(card.right() - px(30.), card.center().y),
+            gpui::Modifiers::none(),
+        );
+        live.pass(cx, UNDO_TIME * 2);
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(0, cx), 0);
+        live.manager
+            .read_with(cx, |manager, cx| {
+                assert!(manager.chat.read(cx).can_remove(MESSAGE), "it is back");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn closing_the_window_sends_a_waiting_removal_once(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-close");
+        live.remove(cx);
+        {
+            let _entered = live.backend.runtime.enter();
+            cx.update(toggle);
+            cx.run_until_parked();
+        }
+        assert!(cx.update(|cx| view(cx)).is_none(), "the window closed");
+        assert_eq!(live.sent(1, cx), 1);
+        live.pass(cx, UNDO_TIME * 2);
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    /// The same livestream's transcript, which keeps the session.
+    #[gpui::test]
+    fn opening_history_sends_a_waiting_removal_once(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-history");
+        live.remove(cx);
+        {
+            let _entered = live.backend.runtime.enter();
+            live.manager
+                .update(cx, |manager, _, cx| {
+                    manager
+                        .chat
+                        .update(cx, |chat, cx| chat.show_history("s".into(), Vec::new(), cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(1, cx), 1);
+        live.pass(cx, UNDO_TIME * 2);
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    /// The toast's X, its time and the quit, all in the same moment.
+    #[gpui::test]
+    fn a_removal_that_ends_in_every_way_at_once_goes_once(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-once");
+        live.remove(cx);
+        let mut window = live.window(cx);
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        {
+            let _entered = live.backend.runtime.enter();
+            cx.executor().advance_clock(UNDO_TIME);
+            // Its close button stands on the card's top-left corner.
+            window.simulate_click(
+                gpui::point(card.left() + px(3.), card.top() + px(3.)),
+                gpui::Modifiers::none(),
+            );
+            let handle = live.backend.runtime.handle().clone();
+            cx.update(crate::app::undo::send_waiting).wait(&handle);
+            cx.update(toggle);
+            cx.run_until_parked();
+        }
+        assert_eq!(live.sent(1, cx), 1);
     }
 }
