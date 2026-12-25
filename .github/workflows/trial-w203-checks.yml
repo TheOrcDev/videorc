@@ -127,6 +127,7 @@ jobs:
           $frames = Join-Path $env:RUNNER_TEMP 'frames'
           swiftc -O -target arm64-apple-macos14.0 scripts/trial-w203/frames.swift -o $frames
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $frames facts
           "alone:          $(& $frames probe)"
           $awake = Start-Process caffeinate -ArgumentList '-d', '-i', '-u', '-t', '60' -PassThru
           Start-Sleep 2
