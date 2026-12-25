@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 use crate::audio::{AudioFrame, NATIVE_AUDIO_CHANNELS, NATIVE_AUDIO_SAMPLE_RATE};
+use crate::source_audio_tap::LostSound;
 
 pub(crate) mod room_tap;
 
@@ -120,6 +121,11 @@ pub struct AudioTimeline {
     /// further ahead (plan 069 decision 8). Without it a microphone offset
     /// near its +1000 ms ceiling would land beyond the cap and record silence.
     ahead_limit: u64,
+    /// What the source lost of the sound the cursor has yet to reach; from Stop
+    /// on, of all the sound that was still owed then.
+    lost_ahead: LostSound,
+    /// The source's last sample, once Stop has come.
+    stops_at: Option<u64>,
 }
 
 /// What [`AudioTimeline::push_outcome`] did with one packet.
@@ -189,7 +195,26 @@ impl AudioTimeline {
             counters: AudioBusCounters::default(),
             losses: BusLosses::default(),
             ahead_limit: MAX_BUFFERED_FRAMES,
+            lost_ahead: LostSound::default(),
+            stops_at: None,
         }
+    }
+
+    /// Stop has come, at the source's sample `end`.
+    fn stop_at(&mut self, end: u64) {
+        if self
+            .stops_at
+            .replace(self.stops_at.unwrap_or(end))
+            .is_none()
+        {
+            self.lost_ahead = self.lost_ahead.within(self.cursor, end);
+        }
+    }
+
+    fn note_lost(&mut self, start: u64, frames: u64) {
+        let end = self.stops_at.unwrap_or(u64::MAX);
+        self.lost_ahead
+            .add(start, frames.min(end.saturating_sub(start)));
     }
 
     /// Widens the ahead-of-cursor cap by the source's bus delay.
@@ -239,6 +264,9 @@ impl AudioTimeline {
                 break;
             }
             let frames = floor.saturating_sub(packet.start).min(packet.frames());
+            let end = self.stops_at.unwrap_or(u64::MAX);
+            self.lost_ahead
+                .add(packet.start, frames.min(end.saturating_sub(packet.start)));
             self.counters.discarded_frames += frames;
             self.losses.discarded_behind_cap += frames;
             if frames == packet.frames() {
@@ -319,6 +347,7 @@ impl AudioTimeline {
         if end > ceiling {
             self.counters.dropped_frames += frames;
             self.losses.dropped_ahead_of_cap += frames;
+            self.note_lost(start, frames);
             return PushOutcome::AheadOfCap { end, frames };
         }
         let samples = &frame.samples[(trim as usize * 2)..];
@@ -406,6 +435,9 @@ impl AudioTimeline {
     }
 
     fn render_with_provenance(&mut self) -> RenderedPcm {
+        if self.stops_at.is_none() && self.lost_ahead.passed_by(self.cursor) {
+            self.lost_ahead = LostSound::default();
+        }
         let end = self.cursor + CHUNK_FRAMES as u64;
         let mut output = vec![0.0; CHUNK_FRAMES * 2];
         let mut provenance = vec![false; CHUNK_FRAMES];
@@ -1918,6 +1950,8 @@ struct AudioShared {
     /// Plan 157: per-source PCM taps (microphone → Camera file, system →
     /// Screen file). `None` on every session without separate recordings.
     source_taps: Option<Arc<crate::source_audio_tap::SourceAudioTaps>>,
+    /// The bus has offered its last sample.
+    sound_ended: bool,
     /// #1068: where the microphone goes when this bus ends, instead of
     /// closing. Set by [`SessionAudio::offer_microphone_handover`].
     microphone_handover: Option<HandoverOffer>,
@@ -2501,11 +2535,11 @@ impl SessionAudio {
     /// first chunk (it waits for the video epoch, so right after attach is
     /// early enough). Replaces any previous taps.
     pub fn set_source_taps(&self, taps: Arc<crate::source_audio_tap::SourceAudioTaps>) {
-        self.handle
-            .shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .source_taps = Some(taps);
+        let mut shared = self.handle.shared.lock().unwrap_or_else(|p| p.into_inner());
+        if shared.sound_ended {
+            taps.end_sound();
+        }
+        shared.source_taps = Some(taps);
     }
 
     /// #1068: opens a hand-over window on `slot` and asks this bus to park its
@@ -2999,6 +3033,7 @@ pub fn attach_prepared_with(
         mix_clipped_samples: 0,
         levels: BusLevelWindows::default(),
         source_taps: None,
+        sound_ended: false,
         microphone_handover: None,
         microphone_carried: false,
         #[cfg(test)]
@@ -3077,6 +3112,7 @@ pub fn attach_prepared_with(
             }
         }
         let _owner = Owner;
+        let sound_end = SoundEnd(shared.clone());
         // Even a failed owner spawn is cleaned up on this bounded writer owner,
         // never on the dispatcher/recording mutex thread.
         let result = source
@@ -3105,6 +3141,7 @@ pub fn attach_prepared_with(
                     },
                 )
             });
+        drop(sound_end);
         if let Err(error) = result {
             let stats = shared
                 .lock()
@@ -3145,6 +3182,20 @@ pub fn attach_prepared_with(
         processing_settings,
         writer: Some(writer),
         finished,
+    }
+}
+
+/// Tells the separate files that the bus has ended, on every way out of its
+/// thread, a panic included.
+struct SoundEnd(Arc<std::sync::Mutex<AudioShared>>);
+
+impl Drop for SoundEnd {
+    fn drop(&mut self) {
+        let mut shared = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        shared.sound_ended = true;
+        if let Some(taps) = shared.source_taps.as_ref() {
+            taps.end_sound();
+        }
     }
 }
 
@@ -3865,6 +3916,8 @@ fn ingest_pending(
                     let frames = frame.frame_count() as u64;
                     timeline.counters.discarded_frames += frames;
                     timeline.losses.discarded_stale += frames;
+                    let end = wall_cursor_at(frame.captured_at, epoch, Duration::ZERO);
+                    timeline.note_lost((end + delay_frames()).saturating_sub(frames), frames);
                     continue;
                 }
                 let trimmed = crate::audio::trim_audio_frame_before_epoch(frame, epoch);
@@ -6101,6 +6154,11 @@ impl SourceSlot {
             let frames = frame.frame_count() as u64;
             self.timeline.counters.discarded_frames += frames;
             self.timeline.losses.discarded_stale += frames;
+            if frame.captured_at <= now {
+                let end = wall_cursor_at(frame.captured_at, epoch, Duration::ZERO);
+                let start = (end + self.delay_frames).saturating_sub(frames);
+                self.timeline.note_lost(start, frames);
+            }
             return PlaceOutcome::Refused;
         }
         let trimmed = crate::audio::trim_audio_frame_before_epoch(frame, epoch);
@@ -6417,7 +6475,7 @@ impl StopDrain {
 const STOP_DELAYED_TAIL_MAX: Duration = Duration::from_secs(1);
 /// Bounds [`StopDrain::with_backlog`], inside the recording's quit grace for an
 /// FFmpeg that keeps advancing (`STOP_TERM_DRAIN_MAX`, 18 s).
-const STOP_BACKLOG_DRAIN_MAX: Duration = Duration::from_secs(15);
+pub(crate) const STOP_BACKLOG_DRAIN_MAX: Duration = Duration::from_secs(15);
 
 // Stereo PCM after this source-clock boundary would be future capture, not
 // buffered pre-Stop content. Keep the corrected tail truthful while flushing.
@@ -6427,6 +6485,171 @@ fn silence_after_source_boundary(samples: &mut [f32], start: u64, end: u64) {
         .saturating_mul(2)
         .min(samples.len() as u64) as usize;
     samples[keep..].fill(0.0);
+}
+
+/// Where the bus writes.
+enum BusOutput {
+    /// The main recording's pipe.
+    Main(std::fs::File),
+    /// The main recording has its end; the bus goes on only for the separate
+    /// files, which are not behind this.
+    SeparateFilesOnly,
+}
+
+impl Write for BusOutput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Main(file) => file.write(bytes),
+            Self::SeparateFilesOnly => Ok(bytes.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The rest of the sound for separate source recordings. The main recording
+/// can have its end before the mix reaches Stop: its FFmpeg left as soon as it
+/// had enough, or the [`StopDrain`] ran out of time. Its pipe is closed at that
+/// moment, as without separate files, and none of what follows counts as
+/// written to it. The bus goes on, unpaced once [`StopDrain::flush_at`] has
+/// passed, until the Camera and Screen files have their sound up to Stop too.
+struct SeparateRest {
+    taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
+    /// How the bus ended for the main recording.
+    main_end: io::Result<()>,
+    begun: Instant,
+    from: u64,
+    dropped_before: u64,
+}
+
+/// Rendering the rest takes milliseconds; this only stops a computer that can't
+/// even do that. Linux may owe the capture of a long stall
+/// ([`OUTPUT_BACKLOG_FRAMES`]).
+const SEPARATE_REST_MAX: Duration = if OUTPUT_BACKLOG_FRAMES == 0 {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(2)
+};
+
+impl SeparateRest {
+    /// `None` when no separate file waits for sound.
+    fn begin(
+        shared: &std::sync::Mutex<AudioShared>,
+        main_end: io::Result<()>,
+        from: u64,
+    ) -> Result<Self, io::Result<()>> {
+        let taps = shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .source_taps
+            .clone()
+            .filter(|taps| taps.any_open());
+        let Some(taps) = taps else {
+            return Err(main_end);
+        };
+        Ok(Self {
+            dropped_before: taps.dropped_chunks(),
+            taps,
+            main_end,
+            begun: Instant::now(),
+            from,
+        })
+    }
+
+    fn over(&self) -> bool {
+        self.begun.elapsed() >= SEPARATE_REST_MAX || !self.taps.any_open()
+    }
+
+    fn log(&self, cursor: u64, target: u64) {
+        let ms = |frames: u64| frames * 1_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE);
+        tracing::info!(
+            main_end = %match &self.main_end {
+                Ok(()) => "its time after Stop ran out".to_string(),
+                Err(error) => error.to_string(),
+            },
+            only_separate_ms = ms(cursor.saturating_sub(self.from)),
+            not_reached_ms = ms(target.saturating_sub(cursor)),
+            took_ms = self.begun.elapsed().as_millis() as u64,
+            dropped_chunks = self.taps.dropped_chunks() - self.dropped_before,
+            "The main recording had its sound; the separate files got the rest up to Stop."
+        );
+    }
+}
+
+/// One rendered chunk, ready to be written.
+struct BusChunk<'a> {
+    microphone: &'a [f32],
+    settings: &'a AudioProcessingSettingsHandle,
+    /// The microphone is noise reduced and has its gain.
+    prepared: bool,
+    fold: FoldPlan,
+    /// `Some` whenever more than the microphone plays.
+    system: Option<&'a [f32]>,
+    system_settings: &'a AudioProcessingSettingsHandle,
+    sounds: Option<&'a [f32]>,
+    limiter: PeakLimiter,
+}
+
+impl BusChunk<'_> {
+    fn write(
+        &self,
+        scratch: &mut WriterScratch,
+        output: &mut BusOutput,
+        stop: &AtomicBool,
+        draining: &AtomicBool,
+        wait: impl FnMut(),
+    ) -> io::Result<ChunkOutcome> {
+        // Only a pipe can be late: with no main file a chunk is never stale.
+        let still = matches!(output, BusOutput::SeparateFilesOnly).then(Instant::now);
+        let now = || still.unwrap_or_else(Instant::now);
+        if let Some(system) = self.system {
+            write_prepared_mixed_chunk_into(
+                scratch,
+                output,
+                self.microphone,
+                self.settings,
+                self.prepared,
+                self.fold,
+                system,
+                self.system_settings,
+                self.sounds,
+                self.limiter,
+                stop,
+                draining,
+                now,
+                wait,
+            )
+            .map(ChunkOutcome::Mixed)
+        } else {
+            write_prepared_chunk_into(
+                scratch,
+                output,
+                self.microphone,
+                self.settings,
+                self.prepared,
+                self.fold,
+                self.limiter,
+                stop,
+                draining,
+                now,
+                wait,
+            )
+            .map(ChunkOutcome::Microphone)
+        }
+    }
+
+    /// The chunk as the separate files get it when the main file could not take
+    /// it whole. A silent drain and a mute still silence it.
+    fn write_for_separate_files(
+        &self,
+        scratch: &mut WriterScratch,
+        draining: &AtomicBool,
+    ) -> io::Result<ChunkOutcome> {
+        let output = &mut BusOutput::SeparateFilesOnly;
+        self.write(scratch, output, &AtomicBool::new(false), draining, || {})
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6630,6 +6853,8 @@ fn run_bus_owned(
     // PERF-04: the writer's buffers, reused by every chunk (and a mixed
     // chunk's zero system input while only the soundboard plays).
     let mut writer = WriterScratch::default();
+    // The same for a chunk the separate files get in another shape.
+    let mut separate_writer = WriterScratch::default();
     let mut silence = Vec::new();
     // Plan 200 A1: the microphone fold's level detector, across chunks.
     let mut voice_fold = VoiceFold::default();
@@ -6651,12 +6876,12 @@ fn run_bus_owned(
         .unwrap_or_else(|p| p.into_inner())
         .stats
         .clone();
-    let mut file = crate::fifo::open_audio_writer(
+    let mut output = BusOutput::Main(crate::fifo::open_audio_writer(
         path,
         stop,
         Duration::from_millis(5),
         "Session audio stopped before the reader opened",
-    )?;
+    )?);
     let wait_started = Instant::now();
     let epoch = match video_epoch {
         Some(epoch) => loop {
@@ -6707,7 +6932,7 @@ fn run_bus_owned(
             gate.arm();
         }
     }
-    let totals = shared
+    let mut totals = shared
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .totals
@@ -6758,6 +6983,17 @@ fn run_bus_owned(
             drain
         }
     };
+    let mut separate_rest: Option<SeparateRest> = None;
+    let mut system_lost = LostSound::default();
+    // What each source has captured by Stop, on the bus.
+    let note_stop = |microphone: &mut AudioTimeline, system: Option<&mut SourceSlot>| {
+        let end = StopDrain::at(stop_requested_at, epoch, playout_delay).target;
+        microphone.stop_at(end.saturating_add(timing.microphone_delay_frames));
+        if let Some(slot) = system {
+            slot.timeline
+                .stop_at(end.saturating_add(timing.system_delay_frames));
+        }
+    };
     let microphone_room = || {
         MicrophoneRoom::new(
             playout_delay,
@@ -6778,8 +7014,31 @@ fn run_bus_owned(
             let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
             cursor_at_stop.set(Some(at_stop));
             let drain = drain.get_or_insert_with(|| stop_drain(at_stop));
-            if drain.done(timeline.cursor(), Instant::now()) {
-                break;
+            note_stop(&mut timeline, system.as_mut());
+            let cursor = timeline.cursor();
+            if let Some(rest) = separate_rest.as_ref() {
+                if cursor >= drain.target || rest.over() {
+                    break;
+                }
+            } else if drain.done(cursor, Instant::now()) {
+                if cursor >= drain.target {
+                    break;
+                }
+                let Ok(rest) = SeparateRest::begin(shared, Ok(()), cursor) else {
+                    break;
+                };
+                // The main recording ends here, with its last word on stalls.
+                if let Some(report) = stall.finish(
+                    Instant::now(),
+                    BusWritten::so_far(&timeline, system.as_ref(), retired_system),
+                ) {
+                    publish_output_stall(shared, report);
+                }
+                log_bus_summary(&timeline, &diagnostics, "stopped");
+                output = BusOutput::SeparateFilesOnly;
+                separate_rest = Some(rest);
+                observe = None;
+                (stats, totals) = Default::default();
             }
         }
         if draining.load(Ordering::Acquire) {
@@ -6920,6 +7179,13 @@ fn run_bus_owned(
             );
         }
         match loss_reason {
+            // After the main recording's end no loss is news. Without its
+            // receiver a stopped microphone is not handed to the next recording.
+            Some(reason) if separate_rest.is_some() => {
+                if matches!(reason, SourceLossReason::CaptureStopped) {
+                    *receiver = None;
+                }
+            }
             Some(SourceLossReason::CaptureStopped) => {
                 *receiver = None;
                 microphone_fault = TimelineFault::default();
@@ -6969,7 +7235,9 @@ fn run_bus_owned(
             }
             None => {}
         }
-        if let Some(gap) = microphone_fault.recovered(activity.placed) {
+        if separate_rest.is_none()
+            && let Some(gap) = microphone_fault.recovered(activity.placed)
+        {
             stats.mark_recovered();
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
             let recovery = SourceRecovery {
@@ -6992,7 +7260,9 @@ fn run_bus_owned(
             // No stall rule here (decision 11): only the platform's failure
             // signal or the end of the stream retires a system source.
             let health = slot.ingest_health(epoch);
-            handle_slot_health(slot, health, timeline.cursor(), shared);
+            if separate_rest.is_none() {
+                handle_slot_health(slot, health, timeline.cursor(), shared);
+            }
         }
         if echo_slot != system.is_some() {
             echo_slot = system.is_some();
@@ -7022,21 +7292,25 @@ fn run_bus_owned(
                 );
             }
         }
-        let now = Instant::now();
-        let wall_cursor = wall_cursor_at(now, epoch, playout_delay);
-        if let Some(report) = stall.observe(
-            now,
-            wall_cursor.saturating_sub(timeline.cursor()),
-            BusWritten::so_far(&timeline, system.as_ref(), retired_system),
-        ) {
-            publish_output_stall(shared, report);
-        }
-        // Queued capture the trailing cursor has yet to reach is not stale
-        // (plan 257 S1); the floor moves back by the backlog it may hold.
-        let floor = wall_cursor.saturating_sub(MAX_BUFFERED_FRAMES + OUTPUT_BACKLOG_FRAMES);
-        timeline.discard_before(floor);
-        if let Some(slot) = system.as_mut() {
-            slot.timeline.discard_before(floor);
+        // With the main recording at its end nothing stalls any more, and what
+        // is still queued is owed to the separate files.
+        if separate_rest.is_none() {
+            let now = Instant::now();
+            let wall_cursor = wall_cursor_at(now, epoch, playout_delay);
+            if let Some(report) = stall.observe(
+                now,
+                wall_cursor.saturating_sub(timeline.cursor()),
+                BusWritten::so_far(&timeline, system.as_ref(), retired_system),
+            ) {
+                publish_output_stall(shared, report);
+            }
+            // Queued capture the trailing cursor has yet to reach is not stale
+            // (plan 257 S1); the floor moves back by the backlog it may hold.
+            let floor = wall_cursor.saturating_sub(MAX_BUFFERED_FRAMES + OUTPUT_BACKLOG_FRAMES);
+            timeline.discard_before(floor);
+            if let Some(slot) = system.as_mut() {
+                slot.timeline.discard_before(floor);
+            }
         }
         let next = epoch
             + playout_delay
@@ -7270,7 +7544,7 @@ fn run_bus_owned(
         // chunk and the stage re-syncs; nothing else on the bus notices.
         // Reported once per episode, through the sampler like the silence
         // watchdog's events (and claimed by the finalizer after the join).
-        if let Some(reason) = prepared.report {
+        if let Some(reason) = prepared.report.filter(|_| separate_rest.is_none()) {
             let after_ms =
                 (stats.recording_window_elapsed_secs().unwrap_or_default() * 1_000.0) as u64;
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -7354,6 +7628,7 @@ fn run_bus_owned(
             let active_generation =
                 (producer.is_some() && !draining.load(Ordering::Acquire)).then_some(generation);
             let eligible = active_generation.is_some()
+                && separate_rest.is_none()
                 && !ramp_in
                 && !ramp_old
                 && !settings.load().muted
@@ -7433,7 +7708,38 @@ fn run_bus_owned(
                 timeline.account_prepared_chunk(&mut raw, &selected.captured);
                 selected.samples
             });
-        let mixing = system_raw.is_some() || sounds_raw.is_some();
+        let system_samples = match system_raw.as_ref() {
+            Some(system_raw) => Some(system_raw.samples.as_slice()),
+            None if sounds_raw.is_some() => {
+                silence.clear();
+                silence.resize(raw.samples.len(), 0.0);
+                Some(silence.as_slice())
+            }
+            None => None,
+        };
+        let chunk = BusChunk {
+            microphone: prepared_samples.as_deref().unwrap_or(&raw.samples),
+            settings,
+            prepared: prepared_samples.is_some(),
+            fold: microphone_fold,
+            system: system_samples,
+            system_settings,
+            sounds: sounds_raw.as_deref(),
+            limiter,
+        };
+        if let Some(rest) = separate_rest.as_ref() {
+            chunk.write_for_separate_files(&mut separate_writer, draining)?;
+            rest.taps.offer_rest(
+                &separate_writer.microphone,
+                system_samples.map(|_| separate_writer.system.as_slice()),
+            );
+            if system.as_ref().is_some_and(|slot| slot.ramp.closed()) {
+                let slot = system.take().expect("closed system slot");
+                system_lost.merge(slot.timeline.lost_ahead);
+                retire_system_slot(slot, shared, &system_stats, system_retired, &diagnostics);
+            }
+            continue;
+        }
         let write_started = Instant::now();
         let mut deferred_health = Vec::new();
         let mut wait = || {
@@ -7441,6 +7747,7 @@ fn run_bus_owned(
             if stop.load(Ordering::Acquire) && {
                 let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
                 cursor_at_stop.set(Some(at_stop));
+                note_stop(&mut timeline, system.as_mut());
                 stop_drain(at_stop).done(0, Instant::now())
             } {
                 write_stop.store(true, Ordering::Release);
@@ -7512,55 +7819,45 @@ fn run_bus_owned(
             }
             thread::sleep(Duration::from_millis(1));
         };
-        let outcome = if mixing {
-            let system_samples = match system_raw.as_ref() {
-                Some(system_raw) => system_raw.samples.as_slice(),
-                None => {
-                    silence.clear();
-                    silence.resize(raw.samples.len(), 0.0);
-                    silence.as_slice()
-                }
-            };
-            write_prepared_mixed_chunk_into(
-                &mut writer,
-                &mut file,
-                prepared_samples.as_deref().unwrap_or(&raw.samples),
-                settings,
-                prepared_samples.is_some(),
-                microphone_fold,
-                system_samples,
-                system_settings,
-                sounds_raw.as_deref(),
-                limiter,
-                &write_stop,
-                draining,
-                Instant::now,
-                &mut wait,
-            )
-            .map(ChunkOutcome::Mixed)
-        } else {
-            write_prepared_chunk_into(
-                &mut writer,
-                &mut file,
-                prepared_samples.as_deref().unwrap_or(&raw.samples),
-                settings,
-                prepared_samples.is_some(),
-                microphone_fold,
-                limiter,
-                &write_stop,
-                draining,
-                Instant::now,
-                &mut wait,
-            )
-            .map(ChunkOutcome::Microphone)
-        };
+        let outcome = chunk.write(&mut writer, &mut output, &write_stop, draining, &mut wait);
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 log_bus_summary(&timeline, &diagnostics, &format!("ended ({error})"));
-                return Err(error);
+                // Whatever ended it: after Stop the separate files still get
+                // theirs. This chunk first, whole; the main file may have half.
+                if !stop.load(Ordering::Acquire) {
+                    return Err(error);
+                }
+                let rest = match SeparateRest::begin(shared, Err(error), start) {
+                    Ok(rest) => rest,
+                    Err(main_end) => return main_end,
+                };
+                output = BusOutput::SeparateFilesOnly;
+                chunk.write_for_separate_files(&mut separate_writer, draining)?;
+                rest.taps.offer_rest(
+                    &separate_writer.microphone,
+                    system_samples.map(|_| separate_writer.system.as_slice()),
+                );
+                separate_rest = Some(rest);
+                observe = None;
+                (stats, totals) = Default::default();
+                continue;
             }
         };
+        // Stop's last chunks can find the pipe full, and the main file gets
+        // silence for the late part. The separate files wait for nobody then, so
+        // they get the sound.
+        let whole_for_separate = outcome.stale_from().is_some()
+            && stop.load(Ordering::Acquire)
+            && shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .source_taps
+                .is_some();
+        if whole_for_separate {
+            chunk.write_for_separate_files(&mut separate_writer, draining)?;
+        }
         // The microphone tap (captions, Buddy voice activity, the mic meter)
         // is the processed microphone chunk as written, before any sum
         // (decision 5). On both paths it is the clamped ingredient, not the
@@ -7592,17 +7889,25 @@ fn run_bus_owned(
             }
         };
         // Plan 157: the ISO files get the SAME written ingredients the Combined
-        // sum was built from — a stale or draining suffix is zeros in both.
+        // sum was built from — a stale or draining suffix is zeros in both,
+        // except a stale one after Stop.
         if let Some(taps) = shared
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .source_taps
             .clone()
         {
-            taps.offer_chunk(
-                &microphone_samples,
-                mixed.map(|(system_samples, _)| system_samples),
-            );
+            if whole_for_separate {
+                taps.offer_chunk(
+                    &separate_writer.microphone,
+                    mixed.map(|_| separate_writer.system.as_slice()),
+                );
+            } else {
+                taps.offer_chunk(
+                    &microphone_samples,
+                    mixed.map(|(system_samples, _)| system_samples),
+                );
+            }
         }
         let microphone_levels = ChunkLevels::of(&microphone_samples);
         let system_levels = mixed
@@ -7783,10 +8088,26 @@ fn run_bus_owned(
         if system.as_ref().is_some_and(|slot| slot.ramp.closed()) {
             let slot = system.take().expect("closed system slot");
             retired_system = retired_system.with(&slot.timeline);
+            system_lost.merge(slot.timeline.lost_ahead);
             retire_system_slot(slot, shared, &system_stats, system_retired, &diagnostics);
         }
         retired.retain(CompletionTicket::running);
         system_retired.retain(CompletionTicket::running);
+    }
+    if let Some(slot) = system.as_ref() {
+        system_lost.merge(slot.timeline.lost_ahead);
+    }
+    note_lost_at_stop(shared, timeline.lost_ahead, system_lost);
+    if let Some(rest) = separate_rest {
+        rest.log(
+            timeline.cursor(),
+            drain.map_or(timeline.cursor(), |drain| drain.target),
+        );
+        rest.main_end?;
+        if let Some(slot) = system.take() {
+            retire_system_slot(slot, shared, &system_stats, system_retired, &diagnostics);
+        }
+        return Ok(());
     }
     if let Some(report) = stall.finish(
         Instant::now(),
@@ -7800,6 +8121,31 @@ fn run_bus_owned(
     log_bus_summary(&timeline, &diagnostics, "stopped");
 
     Ok(())
+}
+
+/// Tells the separate files what each source lost of the sound owed at Stop.
+fn note_lost_at_stop(
+    shared: &std::sync::Mutex<AudioShared>,
+    microphone: LostSound,
+    system: LostSound,
+) {
+    let taps = shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .source_taps
+        .clone();
+    let Some(taps) = taps else {
+        return;
+    };
+    if microphone.frames() + system.frames() > 0 {
+        let ms = |lost: LostSound| lost.frames() * 1_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE);
+        tracing::warn!(
+            microphone_ms = ms(microphone),
+            system_ms = ms(system),
+            "The mix ran too far behind at Stop; the separate files are silent where it lost sound."
+        );
+    }
+    taps.note_lost(microphone, system);
 }
 
 /// What the denoise stage hands the bus for one output chunk.
@@ -8085,6 +8431,15 @@ struct WrittenChunk {
     /// The frame from which a silent drain replaced the chunk with zeros.
     /// Intentional stop silence, never stale capture.
     silent_from: Option<usize>,
+}
+
+impl ChunkOutcome {
+    fn stale_from(&self) -> Option<usize> {
+        match self {
+            Self::Microphone(write) => write.written.stale_from,
+            Self::Mixed(write) => write.written.stale_from,
+        }
+    }
 }
 
 impl WrittenChunk {
@@ -12925,7 +13280,8 @@ mod mix_tests {
 
     /// A reader that, once it has read `stall.0` frames, stops draining the
     /// FIFO for `stall.1`: FFmpeg pausing its audio input while its video
-    /// input is late (plan 076).
+    /// input is late (plan 076). One that pauses for ever ([`Duration::MAX`])
+    /// leaves: FFmpeg with all the sound it needs.
     fn spawn_fifo_reader_with_stall(
         path: PathBuf,
         mut stall: Option<(usize, Duration)>,
@@ -12961,6 +13317,9 @@ mod mix_tests {
                 if let Some((after, pause)) = stall
                     && bytes.len() / 8 >= after
                 {
+                    if pause == Duration::MAX {
+                        return bytes;
+                    }
                     stall = None;
                     thread::sleep(pause);
                     last_data = Instant::now();
@@ -16750,6 +17109,442 @@ mod mix_tests {
         );
     }
 
+    /// Every sample names its place, and none is silent.
+    fn placed_microphone(position: usize) -> (f32, f32) {
+        let value = 0.1 + 0.2 * (position % 997) as f32 / 997.0;
+        (value, value)
+    }
+
+    fn placed_system(position: usize) -> (f32, f32) {
+        let value = 0.1 + 0.3 * (position % 1_009) as f32 / 1_009.0;
+        (value, value)
+    }
+
+    /// How far the mix of these tests runs behind the sources. A busy test
+    /// machine can hold a source back for more than the app's 150 ms, and what
+    /// comes later than this is silent in every file.
+    const SEPARATE_FILES_DELAY: Duration = Duration::from_millis(500);
+    const SEPARATE_FILES_DELAY_FRAMES: usize = 24_000;
+
+    /// A Stop 40 ms before the main FFmpeg takes that sample and leaves, with
+    /// the mix's whole delay still to come.
+    fn stop_before_the_reader_leaves_at(sample: usize) -> Duration {
+        let stop_sample = sample + SEPARATE_FILES_DELAY_FRAMES - 1_920;
+        Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000)
+    }
+
+    /// A session with one Camera and one Screen file, each read to its end.
+    struct SeparateFilesBus {
+        bus: Bus,
+        taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
+        camera: thread::JoinHandle<Vec<u8>>,
+        screen: thread::JoinHandle<Vec<u8>>,
+        epoch: Instant,
+    }
+
+    /// What each file got.
+    struct SeparateFiles {
+        main: Vec<f32>,
+        camera: Vec<f32>,
+        screen: Vec<f32>,
+        taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
+        /// From Stop until the bus was gone.
+        took: Duration,
+    }
+
+    impl SeparateFilesBus {
+        async fn start(packet_frames: usize, reader_stall: (usize, Duration)) -> Self {
+            let settings = AudioProcessingSettings::default();
+            let delay = SEPARATE_FILES_DELAY;
+            Self::start_with(
+                settings,
+                placed_microphone,
+                packet_frames,
+                reader_stall,
+                delay,
+            )
+            .await
+        }
+
+        async fn start_with(
+            settings: AudioProcessingSettings,
+            microphone: impl Fn(usize) -> (f32, f32),
+            packet_frames: usize,
+            reader_stall: (usize, Duration),
+            playout_delay: Duration,
+        ) -> Self {
+            use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
+            // Before the start is set: computing a voice can take a second, and a
+            // mix that starts later than that refuses what waits beyond its first
+            // second.
+            let sound: Vec<_> = (0..480_000).map(microphone).collect();
+            let epoch = Instant::now() + Duration::from_millis(200);
+            let packets = signal_packets(epoch, 0, sound.len(), packet_frames, |at| sound[at]);
+            let bus = start_bus_with_stall(
+                epoch,
+                Some(packets),
+                settings,
+                SessionAudioOptions {
+                    echo_guard: false,
+                    playout_delay,
+                    ..system_options()
+                },
+                Some(reader_stall),
+            )
+            .await;
+            let file = |name: &'static str| {
+                let path = crate::audio::native_audio_fifo_path(&format!(
+                    "rest-{name}-{}",
+                    uuid::Uuid::new_v4()
+                ));
+                crate::fifo::create_audio(&path).unwrap();
+                let tap = SourceAudioTap::spawn(path.clone(), name);
+                (tap, spawn_fifo_reader(path).0)
+            };
+            let ((microphone, camera), (system, screen)) = (file("camera"), file("screen"));
+            let taps = Arc::new(SourceAudioTaps {
+                microphones: vec![microphone],
+                system: Some(system),
+            });
+            bus.session.set_source_taps(taps.clone());
+            let handle = bus.session.system_audio();
+            let packets = signal_packets(epoch, 0, 480_000, packet_frames, placed_system);
+            let source = prepare_system(&handle, packets, quiet_failure()).await;
+            bus.session.attach_system(source).await.unwrap();
+            Self {
+                bus,
+                taps,
+                camera,
+                screen,
+                epoch,
+            }
+        }
+
+        async fn until(&self, instant: Instant) {
+            tokio::time::sleep(instant.saturating_duration_since(Instant::now())).await;
+        }
+
+        fn stop_at(self, stop: Instant) -> SeparateFiles {
+            self.bus.session.request_stop_at(stop);
+            drop(self.bus.session);
+            let took = stop.elapsed();
+            println!("the bus was gone {took:?} after Stop");
+            assert!(self.taps.iter().all(|tap| tap.sound_ended()));
+            self.taps.close_all();
+            SeparateFiles {
+                main: decode(&self.bus.reader.join().unwrap()),
+                camera: decode(&self.camera.join().unwrap()),
+                screen: decode(&self.screen.join().unwrap()),
+                taps: self.taps,
+                took,
+            }
+        }
+    }
+
+    impl SeparateFiles {
+        /// Past the system slot's start, every sample up to `end` is its own.
+        fn assert_whole(&self, end: usize) {
+            type Placed = fn(usize) -> (f32, f32);
+            let files: [(&str, &[f32], Placed); 2] = [
+                ("Camera", &self.camera, placed_microphone),
+                ("Screen", &self.screen, placed_system),
+            ];
+            for (name, samples, placed) in files {
+                assert!(samples.len() / 2 >= end, "{name}: {}", samples.len() / 2);
+                for position in 36_000..end {
+                    let (got, wanted) = (samples[position * 2], placed(position).0);
+                    assert!(
+                        (got - wanted).abs() < 1.0e-5,
+                        "{name} at {position} of {end}: {got}, not {wanted}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn sample_at(epoch: Instant, at: Instant) -> usize {
+        (at.duration_since(epoch).as_nanos() * 48_000 / 1_000_000_000) as usize
+    }
+
+    /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
+    /// The buffer that covers Stop arrives 20 ms later still.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
+        const PACKET: usize = 2_400;
+        let stop_sample = 40 * PACKET + 480;
+        let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
+        let run = SeparateFilesBus::start(PACKET, (left_at, Duration::MAX)).await;
+        let stop = run.epoch + Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000);
+        run.until(stop).await;
+        let written = run.bus.session.switch_handle();
+        let files = run.stop_at(stop);
+        files.assert_whole(stop_sample);
+        assert!(
+            files.main.len() / 2 < stop_sample,
+            "the main file ended before the mix reached Stop: {}",
+            files.main.len() / 2
+        );
+        assert!(
+            files.took < Duration::from_millis(400),
+            "the rest is rendered, not played: {:?}",
+            files.took
+        );
+        for tap in files.taps.iter() {
+            assert_eq!(tap.missing_at_end(stop_sample as u64).frames(), 0);
+        }
+        // Nothing after the main file's end counts as written to it.
+        let status = written.shared.lock().unwrap().status.clone();
+        assert!(
+            (status.sample_cursor as usize) < stop_sample,
+            "{}",
+            status.sample_cursor
+        );
+    }
+
+    /// The main FFmpeg takes no sound when Stop comes, so the mix runs out of
+    /// its time for it. The chunk that waited goes to the separate files whole.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_takes_none() {
+        const STALLS_AT: usize = 72_000;
+        // Linux gives the main file 15 s more when the mix is a quarter second
+        // behind at Stop, so there the mix runs as close as in the app.
+        let delay = if OUTPUT_BACKLOG_FRAMES == 0 {
+            SEPARATE_FILES_DELAY
+        } else {
+            SYSTEM_AUDIO_PLAYOUT_DELAY
+        };
+        let run = SeparateFilesBus::start_with(
+            AudioProcessingSettings::default(),
+            placed_microphone,
+            480,
+            (STALLS_AT, Duration::from_secs(2)),
+            delay,
+        )
+        .await;
+        run.bus.wait_for_frames(STALLS_AT).await;
+        run.until(Instant::now() + Duration::from_millis(20)).await;
+        let stop = Instant::now();
+        let stop_sample = sample_at(run.epoch, stop);
+        let files = run.stop_at(stop);
+        files.assert_whole(stop_sample);
+        assert!(files.main.len() / 2 < stop_sample, "{:?}", files.took);
+        assert!(
+            files.took < delay + STOP_DRAIN_MARGIN + SEPARATE_REST_MAX,
+            "{:?}",
+            files.took
+        );
+        // What the main file got is what it always got.
+        for position in 36_000..files.main.len() / 2 {
+            let wanted = placed_microphone(position).0 + placed_system(position).0;
+            assert!((files.main[position * 2] - wanted).abs() < 1.0e-5);
+        }
+    }
+
+    /// The same with noise reduction on: the chunk the main file no longer takes
+    /// has already gone through the filter, which must not hear it twice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_rest_for_the_separate_files_is_noise_reduced_only_once() {
+        const LEFT_AT: usize = 72_000;
+        // Speech enough for the filter to let it through: a pitch that glides and
+        // three resonances, two of which move as between two vowels.
+        let voice = |position: usize| {
+            const TURN: f32 = std::f32::consts::TAU;
+            let seconds = position as f32 / 48_000.0;
+            let pitch = TURN * 140.0 * seconds + 6.0 * (TURN * 3.0 * seconds).sin();
+            let vowel = 0.5 + 0.5 * (TURN * 2.5 * seconds).sin();
+            let resonances = [
+                (300.0 + 500.0 * vowel, 90.0),
+                (2_200.0 - 1_000.0 * vowel, 140.0),
+                (2_700.0, 200.0),
+            ];
+            let tone: f32 = (1..=28)
+                .map(|harmonic| {
+                    let harmonic = harmonic as f32;
+                    let gain: f32 = resonances
+                        .iter()
+                        .map(|(center, width)| {
+                            1.0 / (1.0 + ((140.0 * harmonic - center) / width).powi(2))
+                        })
+                        .sum();
+                    (pitch * harmonic).sin() * (gain + 0.02) / harmonic.sqrt()
+                })
+                .sum();
+            let value = 0.12 * tone * (0.6 + 0.4 * (TURN * 4.0 * seconds).sin());
+            (value, value)
+        };
+        let run = SeparateFilesBus::start_with(
+            AudioProcessingSettings {
+                noise_suppression: crate::protocol::MicrophoneNoiseSuppression::Rnnoise,
+                ..AudioProcessingSettings::default()
+            },
+            voice,
+            480,
+            (LEFT_AT, Duration::MAX),
+            SEPARATE_FILES_DELAY,
+        )
+        .await;
+        let stop = run.epoch + stop_before_the_reader_leaves_at(LEFT_AT);
+        run.until(stop).await;
+        let stop_sample = sample_at(run.epoch, stop);
+        let files = run.stop_at(stop);
+        assert!(files.main.len() / 2 < stop_sample, "{:?}", files.took);
+        // The filter alone over the same sound. It answers 960 samples late.
+        let mut filter = crate::microphone_denoise::RnnoiseProcessor::new();
+        let mut wanted = Vec::new();
+        for start in (0..stop_sample + 960).step_by(480) {
+            let input = std::array::from_fn(|offset| match start + offset {
+                position if position < stop_sample => voice(position).0,
+                _ => 0.0,
+            });
+            wanted.extend(filter.process_frame(&input).unwrap());
+        }
+        let wanted = &wanted[960..];
+        // The last 20 ms look ahead of Stop, whose exact sample may round.
+        let compared = 36_000..stop_sample - 1_440;
+        assert!(compared.end > files.main.len() / 2, "the rest is in it");
+        for position in compared {
+            let (got, wanted) = (files.camera[position * 2], wanted[position]);
+            assert!(
+                (got - wanted).abs() < 1.0e-4,
+                "at {position} of {stop_sample}, main ends at {}: {got}, not {wanted}",
+                files.main.len() / 2
+            );
+        }
+        let heard = &wanted[files.main.len() / 2..stop_sample - 1_440];
+        assert!(
+            heard.iter().any(|sample| sample.abs() > 0.01),
+            "the filter lets this voice through"
+        );
+    }
+
+    /// Without a Stop the bus ends with the main FFmpeg, as it always did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_main_recording_that_leaves_before_stop_still_ends_the_sound() {
+        const LEFT_AT: usize = 48_000;
+        let run = SeparateFilesBus::start(480, (LEFT_AT, Duration::MAX)).await;
+        run.bus.wait_for_frames(LEFT_AT).await;
+        let ended = run.taps.clone();
+        wait_until(
+            || ended.iter().all(|tap| tap.sound_ended()),
+            "the bus to end",
+        )
+        .await;
+        let offered = ended.microphones[0].offered_frames();
+        assert!(offered < LEFT_AT as u64 + 24_000, "{offered}");
+        let files = run.stop_at(Instant::now());
+        assert_eq!(files.camera.len() as u64 / 2, offered);
+    }
+
+    /// The mix is more than a second behind at Stop. Linux keeps that sound for
+    /// a reader that comes back; elsewhere the oldest is thrown away, as ever.
+    /// Each file knows exactly how much of its sound is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_knows_how_much_sound_a_mix_far_behind_at_stop_lost() {
+        const STALLS_AT: usize = 48_000;
+        let run = SeparateFilesBus::start(480, (STALLS_AT, Duration::from_millis(3_500))).await;
+        run.bus.wait_for_frames(STALLS_AT).await;
+        run.until(Instant::now() + Duration::from_millis(1_700))
+            .await;
+        let stop = Instant::now();
+        let stop_sample = sample_at(run.epoch, stop);
+        let files = run.stop_at(stop);
+        let missing = files.taps.microphones[0].missing_at_end(stop_sample as u64);
+        let silent = (36_000..stop_sample)
+            .filter(|position| {
+                files
+                    .camera
+                    .get(position * 2)
+                    .is_none_or(|sample| *sample == 0.0)
+            })
+            .count() as u64;
+        if OUTPUT_BACKLOG_FRAMES != 0 {
+            assert_eq!((missing.frames(), silent), (0, 0));
+        } else {
+            assert!(silent > 0, "the mix was not far enough behind");
+            assert!(
+                missing.frames().abs_diff(silent) <= 960,
+                "{missing:?}, silent {silent}"
+            );
+        }
+    }
+
+    /// Nothing the user muted, and nothing after a silent drain, gets into the
+    /// separate files while only they still take sound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_rest_for_the_separate_files_keeps_a_mute_and_a_silent_drain() {
+        const LEFT_AT: usize = 72_000;
+        for drained in [false, true] {
+            let run = SeparateFilesBus::start(480, (LEFT_AT, Duration::MAX)).await;
+            run.bus.wait_for_frames(LEFT_AT - 4_800).await;
+            if drained {
+                assert!(run.bus.session.request_silent_drain());
+            } else {
+                run.bus
+                    .session
+                    .update_processing_settings(AudioProcessingSettings {
+                        muted: true,
+                        ..AudioProcessingSettings::default()
+                    });
+            }
+            let stop = run.epoch + stop_before_the_reader_leaves_at(LEFT_AT);
+            run.until(stop).await;
+            let stop_sample = sample_at(run.epoch, stop);
+            let files = run.stop_at(stop);
+            assert!(files.main.len() / 2 < stop_sample);
+            let quiet = LEFT_AT..stop_sample;
+            let heard = |samples: &[f32]| {
+                samples[quiet.start * 2..quiet.end * 2]
+                    .iter()
+                    .filter(|sample| **sample != 0.0)
+                    .count()
+            };
+            assert_eq!(heard(&files.camera), 0, "drained: {drained}");
+            let system = heard(&files.screen);
+            assert_eq!(system > 0, !drained, "drained: {drained}, {system}");
+        }
+    }
+
+    #[test]
+    fn a_timeline_counts_what_it_lost_of_the_sound_owed_at_stop() {
+        let packet = |frames: usize| AudioFrame {
+            timestamp_micros: 0,
+            captured_at: Instant::now(),
+            sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
+            channels: NATIVE_AUDIO_CHANNELS,
+            samples: vec![0.1; frames * 2],
+        };
+        let mut timeline = AudioTimeline::new();
+        assert!(timeline.push(0, 0, packet(4_800)));
+        timeline.discard_before(480);
+        timeline.render_with_provenance();
+        assert_eq!(timeline.lost_ahead.frames(), 480, "not passed yet");
+        timeline.render_with_provenance();
+        assert_eq!(timeline.lost_ahead.frames(), 0, "in the past at Stop");
+        timeline.discard_before(1_920);
+        assert_eq!(timeline.lost_ahead.frames(), 960, "still owed at Stop");
+        timeline.stop_at(49_440);
+        for _ in 0..4 {
+            timeline.render_with_provenance();
+        }
+        assert_eq!(
+            timeline.lost_ahead.frames(),
+            960,
+            "from now on it all counts"
+        );
+        timeline.cursor = 960;
+        // Too far ahead of the cursor: the part before Stop is lost sound.
+        assert!(!timeline.push(0, 48_720, packet(960)));
+        assert_eq!(timeline.lost_ahead.frames(), 960 + 720);
+        assert!(!timeline.push(0, 49_440, packet(960)));
+        timeline.stop_at(u64::MAX);
+        assert!(!timeline.push(0, 50_000, packet(960)));
+        assert_eq!(
+            timeline.lost_ahead.frames(),
+            960 + 720,
+            "nothing after the first Stop"
+        );
+    }
+
     #[test]
     fn a_stop_drain_targets_the_stop_instant_and_is_bounded() {
         let epoch = Instant::now();
@@ -17433,6 +18228,20 @@ mod mix_tests {
         let chunk = slot.render();
         assert!(chunk.captured.iter().all(|captured| *captured));
         assert_eq!(&chunk.samples[..], &packets[0].samples[960..]);
+    }
+
+    #[test]
+    fn system_sound_too_old_to_place_counts_as_lost() {
+        let now = Instant::now();
+        let epoch = now - Duration::from_secs(5);
+        let (mut slot, _sender, _failure) = test_slot(0);
+        let packets = signal_packets(now - MAX_FRAME_AGE * 2, 0, 960, 960, system_signal);
+        assert!(matches!(
+            slot.place(packets[0].clone(), epoch, now),
+            PlaceOutcome::Refused
+        ));
+        assert_eq!(slot.timeline.losses().discarded_stale, 960);
+        assert_eq!(slot.timeline.lost_ahead.frames(), 960);
     }
 
     #[test]
