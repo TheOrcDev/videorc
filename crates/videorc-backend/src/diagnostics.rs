@@ -2727,7 +2727,7 @@ fn collect_runtime_resource_snapshot() -> RuntimeResourceSnapshot {
     // the same rows for the backend's own process tree in ~35 µs, with `ps` kept as
     // the fallback for any sample libproc cannot take. Windows has no `ps` (every
     // sample read zero FFmpeg processes and no memory, and a 0.36.0 tester's support
-    // bundle carried exactly that), so it reads Toolhelp instead and never forks.
+    // bundle carried exactly that), so it asks the system for its list and never forks.
     // Linux reads `/proc` for the same tree (plan 280): `ps` cost ~7 ms of CPU a
     // second there with 700 processes, and stays the fallback.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2865,8 +2865,8 @@ fn parse_process_sample_row(line: &str) -> Option<ProcessSampleRow> {
 }
 
 /// This process and its live descendants on Windows, as the rows the `ps` collector
-/// parses. One Toolhelp snapshot lists every process with its parent pid and
-/// executable name (`ffmpeg.exe`). Only the backend's own row carries a resident
+/// parses. One list ([`list_windows_processes`]) names every process with its
+/// parent pid and executable name (`ffmpeg.exe`). Only the backend's own row carries a resident
 /// size (its working set), the one size the snapshot needs. A Windows parent pid
 /// is never cleared when the parent exits, and the number can be reused, so a
 /// process joins the tree only when it is still running and started no earlier
@@ -2874,13 +2874,155 @@ fn parse_process_sample_row(line: &str) -> Option<ProcessSampleRow> {
 /// row cannot be read.
 #[cfg(target_os = "windows")]
 fn collect_windows_process_rows() -> Result<Vec<ProcessSampleRow>, String> {
+    let backend_pid = std::process::id();
+    let listed = list_windows_processes()?;
+    let rss_kib = windows_own_working_set_bytes()
+        .map_err(|error| format!("reading the backend's working set failed: {error}"))?
+        / 1024;
+    windows_tree_rows(&listed, backend_pid, rss_kib, windows_running_process_start).ok_or_else(
+        || {
+            format!(
+                "the backend (pid {backend_pid}) is missing from the {} listed processes, or its start time could not be read",
+                listed.len()
+            )
+        },
+    )
+}
+
+/// Every process as (pid, parent pid, executable name).
+///
+/// Windows 11 24H2 (26100.4770) added a list with only these fields, which
+/// Microsoft recommends over the older ones. With 460 processes it takes
+/// 0.3 ms of CPU. A Toolhelp snapshot, which also gathers every thread and its
+/// times, takes 13 to 17 ms: 1.7% of a core at one a second, for as long as
+/// the app is open. Older Windows refuses the class, and keeps Toolhelp.
+#[cfg(target_os = "windows")]
+fn list_windows_processes() -> Result<Vec<(u32, u32, String)>, String> {
+    match list_windows_processes_basic() {
+        Some(listed) => Ok(listed),
+        None => list_windows_processes_toolhelp(),
+    }
+}
+
+/// `None` when this Windows does not have the basic list, or it could not be
+/// read this time. A list that is not the documented one, or leaves this
+/// process out, is not asked for again.
+#[cfg(target_os = "windows")]
+fn list_windows_processes_basic() -> Option<Vec<(u32, u32, String)>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
+    };
+    use windows::Win32::Foundation::{
+        STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS, STATUS_NOT_IMPLEMENTED,
+    };
+
+    const SYSTEM_BASIC_PROCESS_INFORMATION: SYSTEM_INFORMATION_CLASS =
+        SYSTEM_INFORMATION_CLASS(252);
+    /// Room for some 100,000 processes: a larger answer is not a real one.
+    const MAX_WORDS: usize = 16 * 1024 * 1024 / 8;
+    static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+    // The parser reads the 64-bit layout.
+    if usize::BITS != 64 || UNSUPPORTED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // Eight-byte words, because the entries hold pointers.
+    let mut words = vec![0_u64; 8 * 1024];
+    // The list can grow between the refusal that names its size and the next
+    // call, so ask again a few times with room to spare.
+    for _ in 0..4 {
+        let capacity = u32::try_from(words.len() * 8).ok()?;
+        let mut written = 0_u32;
+        // SAFETY: `words` is writable for `capacity` bytes.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_BASIC_PROCESS_INFORMATION,
+                words.as_mut_ptr().cast(),
+                capacity,
+                &mut written,
+            )
+        };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let wanted = words.len().max(written as usize / 8) + 2 * 1024;
+            if wanted > MAX_WORDS {
+                return None;
+            }
+            words.resize(wanted, 0);
+            continue;
+        }
+        if status == STATUS_INVALID_INFO_CLASS || status == STATUS_NOT_IMPLEMENTED {
+            UNSUPPORTED.store(true, Ordering::Relaxed);
+        }
+        if status.is_err() {
+            return None;
+        }
+        // SAFETY: the words are initialized, and every byte value is a `u8`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), capacity.min(written) as usize)
+        };
+        let own_pid = std::process::id();
+        let listed = parse_basic_processes(bytes, words.as_ptr() as u64)
+            .filter(|listed| listed.iter().any(|(pid, _, _)| *pid == own_pid));
+        if listed.is_none() {
+            UNSUPPORTED.store(true, Ordering::Relaxed);
+        }
+        return listed;
+    }
+    None
+}
+
+/// Reads a 64-bit `SYSTEM_BASICPROCESS_INFORMATION` list which the system wrote
+/// at address `base`. `None` when an entry or its name lies outside `list`:
+/// the layout is not the documented one, so nothing in it can be trusted.
+#[cfg(any(target_os = "windows", test))]
+fn parse_basic_processes(list: &[u8], base: u64) -> Option<Vec<(u32, u32, String)>> {
+    const ENTRY_LEN: usize = 48;
+    let mut listed = Vec::new();
+    let mut at = 0_usize;
+    loop {
+        let entry = list.get(at..at.checked_add(ENTRY_LEN)?)?;
+        let long = |offset: usize| {
+            u64::from_ne_bytes(entry[offset..offset + 8].try_into().expect("eight bytes"))
+        };
+        let next = u32::from_ne_bytes(entry[..4].try_into().expect("four bytes")) as usize;
+        let name_len = usize::from(u16::from_ne_bytes([entry[32], entry[33]]));
+        if name_len % 2 != 0 {
+            return None;
+        }
+        // The idle process has no name.
+        let name = if name_len == 0 {
+            String::new()
+        } else {
+            let start = usize::try_from(long(40).checked_sub(base)?).ok()?;
+            let units = list
+                .get(start..start.checked_add(name_len)?)?
+                .chunks_exact(2)
+                .map(|unit| u16::from_ne_bytes([unit[0], unit[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16_lossy(&units)
+        };
+        listed.push((
+            u32::try_from(long(8)).ok()?,
+            u32::try_from(long(16)).ok()?,
+            name,
+        ));
+        if next == 0 {
+            return Some(listed);
+        }
+        at = at.checked_add(next)?;
+    }
+}
+
+/// [`list_windows_processes`] on a Windows without the basic list.
+#[cfg(target_os = "windows")]
+fn list_windows_processes_toolhelp() -> Result<Vec<(u32, u32, String)>, String> {
     use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
-    let backend_pid = std::process::id();
     // SAFETY: a process snapshot has no preconditions; the handle is closed below.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .map_err(|error| format!("the Toolhelp process snapshot failed: {error}"))?;
@@ -2919,18 +3061,7 @@ fn collect_windows_process_rows() -> Result<Vec<ProcessSampleRow>, String> {
     // SAFETY: the snapshot handle is owned here and closed once, on every path.
     let _ = unsafe { CloseHandle(snapshot) };
     done?;
-
-    let rss_kib = windows_own_working_set_bytes()
-        .map_err(|error| format!("reading the backend's working set failed: {error}"))?
-        / 1024;
-    windows_tree_rows(&listed, backend_pid, rss_kib, windows_running_process_start).ok_or_else(
-        || {
-            format!(
-                "the backend (pid {backend_pid}) is missing from the {} listed processes, or its start time could not be read",
-                listed.len()
-            )
-        },
-    )
+    Ok(listed)
 }
 
 /// The Windows sampler runs every second; a failure that persists would
@@ -3393,6 +3524,53 @@ mod tests {
         );
     }
 
+    /// One entry of the system's basic process list, its name right after it.
+    fn basic_process_entry(at: u64, next: u32, pid: u64, parent: u64, name: &str) -> Vec<u8> {
+        let units = name.encode_utf16().collect::<Vec<_>>();
+        let name_len = u16::try_from(units.len() * 2).unwrap();
+        let mut entry = Vec::new();
+        entry.extend(next.to_ne_bytes());
+        entry.extend([0; 4]);
+        entry.extend(pid.to_ne_bytes());
+        entry.extend(parent.to_ne_bytes());
+        entry.extend(7_u64.to_ne_bytes()); // the sequence number
+        entry.extend(name_len.to_ne_bytes());
+        entry.extend(name_len.to_ne_bytes());
+        entry.extend([0; 4]);
+        entry.extend((if units.is_empty() { 0 } else { at + 48 }).to_ne_bytes());
+        entry.extend(units.iter().flat_map(|unit| unit.to_ne_bytes()));
+        entry.resize(entry.len().next_multiple_of(8), 0);
+        entry
+    }
+
+    #[test]
+    fn a_basic_process_list_is_read_whole_or_not_at_all() {
+        let base = 0x7ff0_0000_1000_u64;
+        let mut list = basic_process_entry(base, 48, 0, 0, "");
+        list.extend(basic_process_entry(base + 48, 72, 100, 4, "ffmpeg.exe"));
+        list.extend(basic_process_entry(base + 120, 0, 101, 100, "ä.exe"));
+        assert_eq!(
+            parse_basic_processes(&list, base),
+            Some(vec![
+                (0, 0, String::new()),
+                (100, 4, "ffmpeg.exe".into()),
+                (101, 100, "ä.exe".into()),
+            ])
+        );
+        // Cut short, a name outside the list, and a next entry outside it.
+        assert_eq!(parse_basic_processes(&[], base), None);
+        assert_eq!(parse_basic_processes(&list[..150], base), None);
+        assert_eq!(parse_basic_processes(&list, base + 0x1000), None);
+        assert_eq!(parse_basic_processes(&list, base - 0x1000), None);
+        // Names are UTF-16: an odd length is not one.
+        let mut odd = list.clone();
+        odd[48 + 32] -= 1;
+        assert_eq!(parse_basic_processes(&odd, base), None);
+        let mut wild = list.clone();
+        wild[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert_eq!(parse_basic_processes(&wild, base), None);
+    }
+
     #[test]
     fn windows_tree_rows_leave_out_reused_parent_pids_and_exited_processes() {
         let listed = [
@@ -3605,6 +3783,16 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_process_rows_read_own_working_set_and_count_an_ffmpeg_exe_child() {
+        fn windows_build() -> u32 {
+            let mut version = windows::Win32::System::SystemInformation::OSVERSIONINFOW::default();
+            version.dwOSVersionInfoSize = size_of_val(&version) as u32;
+            // SAFETY: a live local of the size it names.
+            let status =
+                unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+            assert!(status.is_ok());
+            version.dwBuildNumber
+        }
+
         let scratch_dir =
             std::env::temp_dir().join(format!("videorc-windows-sampler-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&scratch_dir).unwrap();
@@ -3629,7 +3817,31 @@ mod tests {
         let fixture_pid = fixture.child.id();
 
         // CreateProcess has returned, so the child is already in the process list.
-        let rows = collect_windows_process_rows().expect("Toolhelp samples this process");
+        let rows = collect_windows_process_rows().expect("this process is sampled");
+
+        // The light list, where this Windows has it, names both processes as
+        // Toolhelp does.
+        let toolhelp = list_windows_processes_toolhelp().expect("Toolhelp lists processes");
+        let basic = list_windows_processes_basic();
+        // 24H2 got the list in an update; every later Windows has it.
+        assert!(
+            basic.is_some() || windows_build() <= 26_100,
+            "this Windows has the light list"
+        );
+        for listed in basic.iter().chain([&toolhelp]) {
+            let entry = |pid| {
+                let found = listed.iter().find(|(listed, ..)| *listed == pid);
+                found.cloned().expect("listed")
+            };
+            assert_eq!(
+                entry(fixture_pid),
+                (fixture_pid, own_pid, "ffmpeg.exe".into())
+            );
+            assert_eq!(
+                Some(&entry(own_pid)),
+                toolhelp.iter().find(|(pid, ..)| *pid == own_pid)
+            );
+        }
 
         let own = rows.iter().find(|row| row.pid == own_pid).expect("own row");
         assert!(own.rss_kib > 0, "own working set is sampled");
