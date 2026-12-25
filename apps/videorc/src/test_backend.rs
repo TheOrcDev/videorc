@@ -28,6 +28,14 @@ pub fn not_here() -> Value {
     json!({ "code": "not-here", "message": "Not in this test." })
 }
 
+/// A runtime that runs nothing by itself: a request a page sends stays out.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 /// A studio with no backend behind it: only [`land`] changes it. Keep the
 /// sender for as long as the studio is used.
 pub fn studio_alone() -> (watch::Sender<BackendState>, Arc<Studio<BackendClient>>) {

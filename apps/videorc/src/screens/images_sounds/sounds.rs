@@ -97,9 +97,7 @@ impl SoundsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look below: a receiver made in its task counts
-        // what changed until that task's first turn as seen, and with nothing
-        // after it the page would keep showing what was.
+        // Before the first look ([`Studio::watch`] says why).
         let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
             loop {
@@ -1292,10 +1290,7 @@ mod playback_tests {
         use crate::test_backend;
 
         cx.update(videorc_kit::init);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = test_backend::runtime();
         let _entered = runtime.enter();
         let (backend, studio) = test_backend::studio_alone();
         let window = cx.add_empty_window();

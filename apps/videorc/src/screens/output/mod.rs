@@ -383,12 +383,12 @@ impl OutputPanel {
         hotkeys: Hotkeys,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
+        let mut cloud_rx = studio.cloud();
+        let mut events = studio.backend().subscribe();
         let model = OutputModel::of(&studio.watch().borrow(), None);
-        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut cloud_rx = studio_watch.cloud();
-            let mut events = studio_watch.backend().subscribe();
             loop {
                 let event = tokio::select! {
                     changed = studio_rx.changed() => {
@@ -2419,5 +2419,26 @@ mod tests {
         assert!(!pending);
         assert_eq!(error, None);
         assert_eq!(status, Some(next));
+    }
+
+    /// The connection lands while the page shows, before its task's first
+    /// turn, and nothing changes after that.
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut gpui::TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (_backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let hotkeys = Hotkeys::noop_for_test(videorc_app_core::Logger::silent());
+            let mut panel = OutputPanel::new(studio.clone(), runtime.handle().clone(), hotkeys, cx);
+            panel.active = true;
+            assert!(!panel.model.connected);
+            test_backend::land(&studio, test_backend::ready());
+            panel
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.model.connected));
     }
 }

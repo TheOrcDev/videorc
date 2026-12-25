@@ -239,9 +239,7 @@ impl ImagesPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::cameras::on_background_limits(cx, |panel, cx| panel.rebuild(cx));
-        // Before the first look below: a receiver made in its task counts
-        // what changed until that task's first turn as seen, and with nothing
-        // after it the page would keep showing what was.
+        // Before the first look ([`Studio::watch`] says why).
         let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
             loop {
@@ -254,9 +252,8 @@ impl ImagesPanel {
         .detach();
         #[cfg(debug_assertions)]
         {
-            let smoke_studio = studio.clone();
+            let mut seeds = studio.smoke_scene_banners_parity();
             cx.spawn(async move |this, cx| {
-                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this
@@ -2988,10 +2985,7 @@ mod tests {
     fn a_connection_made_before_the_page_listened_still_shows(cx: &mut gpui::TestAppContext) {
         use crate::test_backend;
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = test_backend::runtime();
         let _entered = runtime.enter();
         let (backend, studio) = test_backend::studio_alone();
         let panel = cx.new(|cx| {

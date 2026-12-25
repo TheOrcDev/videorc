@@ -206,9 +206,7 @@ impl ScenePage {
     ) -> Self {
         // The canvas follows the preview between docked and its own window.
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
-        // Before the first look below: a receiver made in its task counts
-        // what changed until that task's first turn as seen, and with nothing
-        // after it the page would keep showing what was.
+        // Before the first look ([`Studio::watch`] says why).
         let mut states = studio.cloud();
         let mut snapshots = studio.watch();
         let model = SceneModel::of(
@@ -260,9 +258,8 @@ impl ScenePage {
 
         #[cfg(debug_assertions)]
         {
-            let smoke_studio = studio.clone();
+            let mut seeds = studio.smoke_scene_banners_parity();
             cx.spawn(async move |this, cx| {
-                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this

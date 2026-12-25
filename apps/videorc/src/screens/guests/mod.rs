@@ -223,9 +223,7 @@ impl GuestsPanel {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look below: a receiver made in its task counts
-        // what changed until that task's first turn as seen, and with nothing
-        // after it the page would keep showing what was.
+        // Before the first look ([`Studio::watch`] says why).
         let mut cloud_rx = studio.cloud();
         let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
@@ -1588,23 +1586,16 @@ mod tests {
         panel
     }
 
-    fn test_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    }
-
     #[gpui::test]
     fn a_connection_made_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
-        let runtime = test_runtime();
+        let runtime = test_backend::runtime();
         let panel = panel_then(cx, &runtime, test_backend::ready());
         assert!(panel.read_with(cx, |panel, _| panel.connected));
     }
 
     #[gpui::test]
     fn a_cloud_status_sent_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
-        let runtime = test_runtime();
+        let runtime = test_backend::runtime();
         let status = BackendEvent::Untyped {
             event: "cloud.state".into(),
             payload: json!({ "phase": "off", "entitled": true, "plan": "max" }),
