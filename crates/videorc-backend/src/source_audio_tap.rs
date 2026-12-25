@@ -186,7 +186,7 @@ impl SourceAudioTap {
         let ffmpeg_tells = if linux {
             left || self.forced.load(Ordering::Acquire)
         } else {
-            left && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
+            left && linux && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
                 >= self.needed_frames.load(Ordering::Acquire)
         };
         self.terminal_failure().filter(|_| !ffmpeg_tells)
