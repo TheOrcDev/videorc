@@ -371,7 +371,25 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Restore pinned Linux FFmpeg
+        # The copy linux.yml stores on main; without it the next step downloads.
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/ffmpeg/_build
+            vendor/ffmpeg/linux-x64
+          key: linux-ffmpeg-${{ hashFiles('vendor/ffmpeg/linux-pin.json') }}
+
+      - name: Fetch and verify pinned Linux FFmpeg
+        run: node scripts/fetch-ffmpeg-linux.mjs
+
       - name: Node logic tests
+        # The runner has no FFmpeg, so the tests that read real media were
+        # skipped here. Required: without one they fail.
+        env:
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffprobe
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: pnpm test:scripts
 
       - name: Source reconciliation smoke

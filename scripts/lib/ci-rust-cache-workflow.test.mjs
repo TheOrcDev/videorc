@@ -3,6 +3,8 @@ import { readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { load } from 'js-yaml'
 
+import { ffmpegAvailable } from './ffmpeg-available.mjs'
+
 const workflowsDir = new URL('../../.github/workflows/', import.meta.url)
 const MAIN_ONLY_SAVE_IF =
   "${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}"
@@ -93,6 +95,21 @@ test('the Linux gates run the long FFmpeg tests by name, each of them ignored in
     const source = readFileSync(url, 'utf8')
     assert.match(source, new RegExp(`#\\[ignore[^\\n]*\\n\\s*(async )?fn ${name}\\(`))
   }
+})
+
+test('the hosted Node tests run with the pinned FFmpeg, and require it', () => {
+  const { steps } = load(readFileSync(new URL('ci.yml', workflowsDir), 'utf8')).jobs['js-node']
+  const fetched = steps.findIndex((step) => step.run === 'node scripts/fetch-ffmpeg-linux.mjs')
+  const tested = steps.findIndex((step) => step.run === 'pnpm test:scripts')
+  assert.ok(fetched >= 0 && fetched < tested, 'FFmpeg is fetched before the tests')
+  const bin = '${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin'
+  assert.deepEqual(steps[tested].env, {
+    VIDEORC_SMOKE_FFMPEG_PATH: `${bin}/ffmpeg`,
+    VIDEORC_SMOKE_FFPROBE_PATH: `${bin}/ffprobe`,
+    VIDEORC_REQUIRE_FFMPEG: '1'
+  })
+  assert.equal(ffmpegAvailable('/no/such/ffmpeg', false), false)
+  assert.throws(() => ffmpegAvailable('/no/such/ffmpeg', true), /VIDEORC_REQUIRE_FFMPEG is set/)
 })
 
 test('the Windows gates fetch the pinned FFmpeg before any backend test, and require it', () => {
