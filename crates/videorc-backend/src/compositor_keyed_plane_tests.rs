@@ -46,7 +46,11 @@ fn camera(width: u32, height: u32, screen: [u8; 3], seed: u32) -> Vec<u8> {
                 let wobble = (noise.next() % 25) as i32 - 12;
                 pixels.push((i32::from(channel) * shade / 100 + wobble).clamp(0, 255) as u8);
             }
-            pixels.push(if noise.next() % 997 == 0 { 3 } else { 255 });
+            pixels.push(if noise.next().is_multiple_of(997) {
+                3
+            } else {
+                255
+            });
         }
     }
     pixels
