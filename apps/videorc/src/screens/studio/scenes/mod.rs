@@ -318,6 +318,8 @@ pub struct ScenesSection {
     alert_pending: bool,
     /// The last Hide screen state the backend gave (`screen.privacy.*`).
     privacy: HeardScreenPrivacy,
+    /// Hears Hide screen for as long as the section lives.
+    _privacy_follow: Option<gpui::Task<()>>,
     /// The cards' still pictures.
     stills: Stills,
     /// Each card's focus, by scene: it follows the card when it moves.
@@ -396,6 +398,7 @@ impl ScenesSection {
             screen_alert: None,
             alert_pending: false,
             privacy: HeardScreenPrivacy::default(),
+            _privacy_follow: None,
             stills: Stills::default(),
             focus: HashMap::new(),
             text_room: HashMap::new(),
@@ -406,7 +409,8 @@ impl ScenesSection {
             dialogs,
         };
         let (studio, runtime) = (section.studio.clone(), section.runtime.clone());
-        crate::screens::screen_privacy::watch(&mut section, studio, runtime, cx);
+        let follow = crate::screens::screen_privacy::watch(&mut section, studio, runtime, cx);
+        section._privacy_follow = Some(follow);
         section.refresh(cx);
         section
     }

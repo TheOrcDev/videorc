@@ -1417,6 +1417,11 @@ impl Shell {
             "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
             "firstRunOpen": self.first_run.read(cx).is_open(),
             "shellRenders": SHELL_RENDERS.load(std::sync::atomic::Ordering::Relaxed),
+            // Listeners on the backend's events: a window that was opened and
+            // closed leaves the number as it was.
+            "backendSubscribers": cx
+                .try_global::<super::accounts::Shared>()
+                .map(|shared| shared.studio.backend().subscriber_count()),
             "pageFrameMs": PAGE_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
             "pageFrames": PAGE_FRAMES.load(std::sync::atomic::Ordering::Relaxed),
         })

@@ -117,6 +117,10 @@ pub struct ActivityPane {
     overlay_layout: Option<Value>,
     /// The rows' relative-time timer ([`ActivityPane::schedule_time_tick`]).
     time_tick: Option<Task<()>>,
+    /// What the pane listens to. It ends with the pane: detached, each
+    /// opening of the window left its listeners behind, reading every
+    /// backend event until one they wanted came.
+    _follows: Vec<Task<()>>,
 }
 
 impl EventEmitter<ActivityEvent> for ActivityPane {}
@@ -142,9 +146,10 @@ impl ActivityPane {
         let destination_events = board.destination_events.clone();
         let audience = board.audience.clone();
         let items = activity_items(&messages, &destination_events);
+        let mut follows = Vec::new();
         if let Some(studio) = studio.as_ref() {
             let mut events = studio.backend().subscribe();
-            cx.spawn(async move |this, cx| {
+            follows.push(cx.spawn(async move |this, cx| {
                 loop {
                     let event = match events.recv().await {
                         Ok(event) => event,
@@ -167,12 +172,11 @@ impl ActivityPane {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
             #[cfg(debug_assertions)]
             {
                 let mut smoke_highlight = studio.smoke_chat_highlight();
-                cx.spawn(async move |this, cx| {
+                follows.push(cx.spawn(async move |this, cx| {
                     while smoke_highlight.changed().await.is_ok() {
                         let seed = smoke_highlight.borrow_and_update().clone();
                         if this
@@ -182,11 +186,10 @@ impl ActivityPane {
                             break;
                         }
                     }
-                })
-                .detach();
+                }));
             }
         }
-        cx.spawn(async move |this, cx| {
+        follows.push(cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
                     changed = live_chat.changed() => {
@@ -220,8 +223,7 @@ impl ActivityPane {
                     }
                 }
             }
-        })
-        .detach();
+        }));
         let mut pane = Self {
             studio,
             runtime,
@@ -237,6 +239,7 @@ impl ActivityPane {
             highlight: ChatHighlight::default(),
             overlay_layout: None,
             time_tick: None,
+            _follows: follows,
         };
         pane.read_backend(cx);
         pane.schedule_time_tick(cx);
