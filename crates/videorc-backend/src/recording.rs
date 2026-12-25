@@ -157,6 +157,10 @@ use crate::windows_d3d11_session::{
 };
 use crate::windows_displays::WindowsScreenId;
 #[cfg(target_os = "windows")]
+use crate::windows_encoder_recheck::{
+    CheckedEncoder, EncoderAnswer, EncoderCheck, EncoderRechecks,
+};
+#[cfg(target_os = "windows")]
 use crate::windows_media_foundation_encoder::{
     MediaFoundationEncoderConfig, probe_hardware_encoder,
 };
@@ -19254,6 +19258,25 @@ enum WindowsQsvVerdict {
     Rejected(String),
 }
 
+/// Why a Quick Sync check failed. `NoAnswer` (it ran out of time, or FFmpeg
+/// could not start) says nothing about the encoder and is asked again in the
+/// background (`windows_encoder_recheck`).
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsQsvProbeFailure {
+    NoAnswer(String),
+    Rejected(String),
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsQsvProbeFailure {
+    fn reason(&self) -> &str {
+        match self {
+            Self::NoAnswer(reason) | Self::Rejected(reason) => reason,
+        }
+    }
+}
+
 /// The raw-path encoder a verdict selects, or `None` to leave the decision
 /// as the pre-090 OpenH264 fallback.
 #[cfg(any(test, target_os = "windows"))]
@@ -19365,7 +19388,7 @@ async fn run_windows_qsv_probe(
     ffmpeg_path: &str,
     args: &[String],
     deadline: Duration,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), WindowsQsvProbeFailure> {
     let mut command = Command::new(ffmpeg_path);
     command
         .args(args)
@@ -19375,23 +19398,27 @@ async fn run_windows_qsv_probe(
         // Dropping the timed-out future kills and reaps the owned child.
         .kill_on_drop(true);
     match timeout(deadline, command.output()).await {
-        Err(_) => Err(format!(
+        Err(_) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
             "the encoder did not answer within {} s",
             deadline.as_secs()
-        )),
-        Ok(Err(error)) => Err(format!("FFmpeg could not start: {error}")),
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(bounded_stream_output_topology_fallback_reason(&format!(
-            "{}: {}",
-            match output.status.code() {
-                Some(code) => format!("exit code {code}"),
-                None => "terminated".to_string(),
-            },
-            String::from_utf8_lossy(&output.stderr)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
         ))),
+        Ok(Err(error)) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
+            "FFmpeg could not start: {error}"
+        ))),
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(WindowsQsvProbeFailure::Rejected(
+            bounded_stream_output_topology_fallback_reason(&format!(
+                "{}: {}",
+                match output.status.code() {
+                    Some(code) => format!("exit code {code}"),
+                    None => "terminated".to_string(),
+                },
+                String::from_utf8_lossy(&output.stderr)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+        )),
     }
 }
 
@@ -19406,34 +19433,46 @@ const WINDOWS_QSV_LADDER: [FfmpegH264Platform; 2] = [
 #[cfg(any(test, target_os = "windows"))]
 async fn walk_windows_qsv_ladder<Probe, Outcome>(
     mut probe: Probe,
-) -> std::result::Result<FfmpegH264Platform, String>
+) -> std::result::Result<FfmpegH264Platform, WindowsQsvProbeFailure>
 where
     Probe: FnMut(FfmpegH264Platform) -> Outcome,
-    Outcome: std::future::Future<Output = std::result::Result<(), String>>,
+    Outcome: std::future::Future<Output = std::result::Result<(), WindowsQsvProbeFailure>>,
 {
     let mut rejections = Vec::new();
+    let mut unanswered = false;
     for platform in WINDOWS_QSV_LADDER {
         match probe(platform).await {
             Ok(()) => return Ok(platform),
-            Err(reason) => rejections.push(format!(
-                "{}: {reason}",
-                if platform == FfmpegH264Platform::WindowsQsv {
-                    "default"
-                } else {
-                    "low-power off"
-                }
-            )),
+            Err(failure) => {
+                unanswered |= matches!(failure, WindowsQsvProbeFailure::NoAnswer(_));
+                rejections.push(format!(
+                    "{}: {}",
+                    if platform == FfmpegH264Platform::WindowsQsv {
+                        "default"
+                    } else {
+                        "low-power off"
+                    },
+                    failure.reason()
+                ));
+            }
         }
     }
-    Err(rejections.join("; "))
+    let reason = rejections.join("; ");
+    // The step that never answered may be the one that works.
+    Err(if unanswered {
+        WindowsQsvProbeFailure::NoAnswer(reason)
+    } else {
+        WindowsQsvProbeFailure::Rejected(reason)
+    })
 }
 
 /// One Quick Sync decision per backend lifetime per FFmpeg binary, adapter +
 /// driver and profile: the topology probe RPC and session start both resolve
-/// through here, and a rejecting PC must not pay for the ladder twice.
+/// through here, and a rejecting PC must not pay for the ladder twice. Only
+/// the background recheck asks again, after a check that got no answer.
 #[cfg(target_os = "windows")]
 static WINDOWS_QSV_DECISIONS: std::sync::OnceLock<
-    StdMutex<std::collections::HashMap<String, std::result::Result<FfmpegH264Platform, String>>>,
+    StdMutex<std::collections::HashMap<String, WindowsQsvVerdict>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
@@ -19455,42 +19494,66 @@ async fn windows_qsv_verdict(
         .lock()
         .ok()
         .and_then(|cache| cache.get(&key).cloned());
-    let resolved = match cached {
-        Some(resolved) => resolved,
-        None => {
-            let started = Instant::now();
-            let resolved =
-                walk_windows_qsv_ladder(|platform| {
-                    let args = windows_qsv_probe_args(video, platform);
-                    async move {
-                        run_windows_qsv_probe(ffmpeg_path, &args, WINDOWS_QSV_PROBE_TIMEOUT).await
-                    }
-                })
-                .await;
-            tracing::info!(
-                "Quick Sync probe for {}x{}@{} {}kbps finished in {}ms: {}",
-                video.width,
-                video.height,
-                video.fps,
-                video.bitrate_kbps,
-                started.elapsed().as_millis(),
-                match &resolved {
-                    Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
-                        "passed with low-power off".to_string(),
-                    Ok(_) => "passed".to_string(),
-                    Err(reason) => format!("rejected ({reason})"),
-                }
-            );
-            if let Ok(mut cache) = decisions.lock() {
-                cache.insert(key, resolved.clone());
-            }
-            resolved
-        }
-    };
-    match resolved {
-        Ok(platform) => WindowsQsvVerdict::Passed(platform),
-        Err(reason) => WindowsQsvVerdict::Rejected(reason),
+    match cached {
+        Some(verdict) => verdict,
+        None => ask_windows_quick_sync(ffmpeg_path, video, graphics_adapter_driver_identity).await,
     }
+}
+
+/// Really asks Quick Sync, and remembers what it said.
+#[cfg(target_os = "windows")]
+async fn ask_windows_quick_sync(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    graphics_adapter_driver_identity: &str,
+) -> WindowsQsvVerdict {
+    let probe_key = windows_media_foundation_probe_key(ffmpeg_path, video);
+    let key = format!("{probe_key:?}|{graphics_adapter_driver_identity}");
+    let started = Instant::now();
+    let resolved = walk_windows_qsv_ladder(|platform| {
+        let args = windows_qsv_probe_args(video, platform);
+        async move { run_windows_qsv_probe(ffmpeg_path, &args, WINDOWS_QSV_PROBE_TIMEOUT).await }
+    })
+    .await;
+    tracing::info!(
+        "Quick Sync probe for {}x{}@{} {}kbps finished in {}ms: {}",
+        video.width,
+        video.height,
+        video.fps,
+        video.bitrate_kbps,
+        started.elapsed().as_millis(),
+        match &resolved {
+            Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
+                "passed with low-power off".to_string(),
+            Ok(_) => "passed".to_string(),
+            Err(WindowsQsvProbeFailure::Rejected(reason)) => format!("rejected ({reason})"),
+            Err(WindowsQsvProbeFailure::NoAnswer(reason)) => format!("no answer ({reason})"),
+        }
+    );
+    note_windows_encoder_answer(
+        &windows_encoder_check(
+            CheckedEncoder::QuickSync,
+            ffmpeg_path,
+            video,
+            graphics_adapter_driver_identity,
+        ),
+        if matches!(resolved, Err(WindowsQsvProbeFailure::NoAnswer(_))) {
+            EncoderAnswer::Unclear
+        } else {
+            EncoderAnswer::Clear
+        },
+    );
+    let verdict = match resolved {
+        Ok(platform) => WindowsQsvVerdict::Passed(platform),
+        Err(failure) => WindowsQsvVerdict::Rejected(failure.reason().to_string()),
+    };
+    if let Ok(mut cache) = WINDOWS_QSV_DECISIONS
+        .get_or_init(|| StdMutex::new(Default::default()))
+        .lock()
+    {
+        cache.insert(key, verdict.clone());
+    }
+    verdict
 }
 
 /// The real-args VAAPI probe (Plan 052): the session's own H.264 arguments
@@ -22127,6 +22190,36 @@ fn select_windows_recordable_video(
     }
 }
 
+/// Moves a remembered canvas up to `works` when the hardware encoder now
+/// takes that rung of `requested` and the canvas was picked smaller, or for
+/// the software encoder.
+#[cfg(any(test, target_os = "windows"))]
+fn step_up_recordable_video(
+    requested: &VideoSettings,
+    selected: &mut WindowsRecordableVideo,
+    works: &VideoSettings,
+) {
+    let rungs = windows_recordable_video_rungs(requested);
+    let Some(better) = rungs.iter().position(|rung| rung == works) else {
+        return;
+    };
+    let is_better = match selected.reason {
+        // The requested canvas itself: nothing to gain.
+        None => false,
+        Some(WindowsRecordableVideoReason::SoftwareCap) => true,
+        Some(WindowsRecordableVideoReason::HardwareStepDown) => rungs
+            .iter()
+            .position(|rung| *rung == selected.video)
+            .is_none_or(|current| better < current),
+    };
+    if is_better {
+        *selected = WindowsRecordableVideo {
+            video: works.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+    }
+}
+
 #[cfg(any(test, target_os = "windows"))]
 fn windows_recordable_video_health_message(
     requested: &VideoSettings,
@@ -22629,9 +22722,8 @@ static WINDOWS_MF_PROBE_REJECTIONS: std::sync::OnceLock<StdMutex<MediaFoundation
 /// Plan 195 S5: Media Foundation rejections remembered across app runs
 /// (`windows_mf_rejections`), so a PC whose MFT rejects everything stops
 /// paying seconds of probes on the first start of every run. Loaded once at
-/// backend start; written through on every real rejection. A probe that
-/// timed out or was refused behind a wedged driver is NOT stored: a reboot
-/// may clear that, and the process-lifetime cache above already covers it.
+/// backend start; written through on every real rejection, and on every slow
+/// answer with how often it came in a row (`windows_encoder_recheck`).
 #[cfg(target_os = "windows")]
 struct WindowsMfRejectionStore {
     database: Database,
@@ -22721,6 +22813,7 @@ pub(crate) fn load_windows_mf_rejection_store(database: &Database) {
         remembered = adopted.entries.len(),
         "Media Foundation rejection store loaded"
     );
+    resume_windows_encoder_rechecks(&adopted);
     if WINDOWS_MF_PERSISTED_REJECTIONS
         .set(WindowsMfRejectionStore {
             database: database.clone(),
@@ -22750,6 +22843,20 @@ fn remember_mf_rejection(
     key: crate::windows_mf_rejections::RejectionKey,
     graphics_adapter_driver_identity: &str,
     reason: &str,
+    slow_in_a_row: u32,
+) {
+    change_mf_rejection_store(graphics_adapter_driver_identity, |store| {
+        store.remember_slow(key, reason, slow_in_a_row, Utc::now());
+        true
+    });
+}
+
+/// Applies `change` to the stored rejections of this driver and saves them
+/// when it says they changed.
+#[cfg(target_os = "windows")]
+fn change_mf_rejection_store(
+    graphics_adapter_driver_identity: &str,
+    change: impl FnOnce(&mut crate::windows_mf_rejections::StoredRejections) -> bool,
 ) {
     let Some(handle) = WINDOWS_MF_PERSISTED_REJECTIONS.get() else {
         return;
@@ -22758,10 +22865,9 @@ fn remember_mf_rejection(
         let Ok(mut store) = handle.store.lock() else {
             return;
         };
-        if store.driver_identity != graphics_adapter_driver_identity {
+        if store.driver_identity != graphics_adapter_driver_identity || !change(&mut store) {
             return;
         }
-        store.remember(key, reason, Utc::now());
         store.clone()
     };
     if let Err(error) = handle
@@ -22770,6 +22876,225 @@ fn remember_mf_rejection(
     {
         tracing::warn!("Could not save the remembered Media Foundation rejections: {error:#}");
     }
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_ENCODER_RECHECKS: std::sync::OnceLock<StdMutex<EncoderRechecks>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn windows_encoder_check(
+    encoder: CheckedEncoder,
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    graphics_adapter_driver_identity: &str,
+) -> EncoderCheck {
+    EncoderCheck {
+        encoder,
+        adapter_driver: graphics_adapter_driver_identity.to_string(),
+        preference: windows_h264_encoder_preference_label(windows_h264_encoder_preference().0)
+            .to_string(),
+        ffmpeg_path: ffmpeg_path.to_string(),
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        bitrate_kbps: video.bitrate_kbps,
+    }
+}
+
+/// Notes a real answer for the background recheck; returns the unclear ones
+/// in a row.
+#[cfg(target_os = "windows")]
+fn note_windows_encoder_answer(check: &EncoderCheck, answer: EncoderAnswer) -> u32 {
+    let in_a_row = WINDOWS_ENCODER_RECHECKS
+        .get_or_init(Default::default)
+        .lock()
+        .map_or(1, |mut rechecks| rechecks.note(check, answer, Utc::now()));
+    if in_a_row > 0 {
+        tracing::warn!(
+            in_a_row,
+            "The GPU encoder check for {}x{}@{} had no clear answer; it is asked again in the background after {} minutes",
+            check.width,
+            check.height,
+            check.fps,
+            crate::windows_encoder_recheck::pause_after(in_a_row).as_secs() / 60
+        );
+    }
+    in_a_row
+}
+
+/// Goes on with the slow answers an earlier app run stored.
+#[cfg(target_os = "windows")]
+fn resume_windows_encoder_rechecks(store: &crate::windows_mf_rejections::StoredRejections) {
+    let ffmpeg_path = resolve_ffmpeg_path(None);
+    let Ok(mut rechecks) = WINDOWS_ENCODER_RECHECKS
+        .get_or_init(Default::default)
+        .lock()
+    else {
+        return;
+    };
+    for (key, asked_at, in_a_row) in store.slow_answers() {
+        let Some(role) = [
+            EncoderOutputTopologyProbeRole::Shared,
+            EncoderOutputTopologyProbeRole::Recording,
+            EncoderOutputTopologyProbeRole::Stream,
+        ]
+        .into_iter()
+        .find(|role| role.capability_label() == key.topology) else {
+            continue;
+        };
+        rechecks.resume(
+            EncoderCheck {
+                encoder: CheckedEncoder::MediaFoundation(role.capability_label()),
+                adapter_driver: store.driver_identity.clone(),
+                preference: key.encoder_preference.clone(),
+                ffmpeg_path: ffmpeg_path.clone(),
+                width: key.width,
+                height: key.height,
+                fps: key.fps,
+                bitrate_kbps: key.bitrate_kbps,
+            },
+            asked_at,
+            in_a_row,
+        );
+    }
+}
+
+/// Whether the encoder may be asked in the background: no recording or
+/// stream starts, runs or ends, and no performance check measures. The Clips
+/// buffer alone does not forbid it: with Clips on it runs whenever the app is
+/// open, and the encoder would never be asked again.
+#[cfg(any(test, target_os = "windows"))]
+async fn encoder_is_idle(state: &AppState) -> bool {
+    let clips_buffer_only = state
+        .recording
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|active| active.replay_only);
+    (clips_buffer_only || state.capture_interruption.capture_admission_is_idle())
+        && !state.performance_check.is_running()
+}
+
+/// The background recheck (`windows_encoder_recheck`): the only place that
+/// asks an encoder again after an unclear answer.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_windows_encoder_rechecks(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        // The last check's stop flag. Its encoder thread holds it until it
+        // ends, also after the check was dropped or ran out of time: a thread
+        // stuck in the driver never gets a second one beside it.
+        let mut last_stop = std::sync::Weak::<std::sync::atomic::AtomicBool>::new();
+        loop {
+            tokio::time::sleep(crate::windows_encoder_recheck::LOOK_EVERY).await;
+            if last_stop.strong_count() > 0 {
+                continue;
+            }
+            let identity = graphics_adapter_driver_identity();
+            let preference =
+                windows_h264_encoder_preference_label(windows_h264_encoder_preference().0);
+            let due = WINDOWS_ENCODER_RECHECKS
+                .get_or_init(Default::default)
+                .lock()
+                .ok()
+                .and_then(|rechecks| {
+                    rechecks.next_due(Utc::now(), |check| {
+                        check.adapter_driver == identity && check.preference == preference
+                    })
+                });
+            let Some(check) = due else {
+                continue;
+            };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            last_stop = Arc::downgrade(&stop);
+            let finished = crate::windows_encoder_recheck::ask_while_idle(
+                || encoder_is_idle(&state),
+                &stop,
+                ask_windows_encoder_again(&check, stop.clone()),
+            )
+            .await;
+            // `None`: a session runs or came in between, so it stays due.
+            if finished.is_some()
+                && let Some(rechecks) = WINDOWS_ENCODER_RECHECKS.get()
+                && let Ok(mut rechecks) = rechecks.lock()
+            {
+                rechecks.note_if_still_due(&check, Utc::now());
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+async fn ask_windows_encoder_again(check: &EncoderCheck, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let video = VideoSettings {
+        preset: VideoPreset::Custom,
+        width: check.width,
+        height: check.height,
+        fps: check.fps,
+        bitrate_kbps: check.bitrate_kbps,
+    };
+    let works = match check.encoder {
+        CheckedEncoder::MediaFoundation(topology) => ask_windows_native_encoded_bridge(
+            &check.ffmpeg_path,
+            &video,
+            topology,
+            &check.adapter_driver,
+            stop,
+        )
+        .await
+        .is_ok(),
+        CheckedEncoder::QuickSync => matches!(
+            ask_windows_quick_sync(&check.ffmpeg_path, &video, &check.adapter_driver).await,
+            WindowsQsvVerdict::Passed(_)
+        ),
+    };
+    if works {
+        use_encoder_for_remembered_canvases(check, &video);
+    }
+}
+
+/// A recording size picked without this encoder gets better now that it
+/// works, without the next Record asking anything.
+#[cfg(target_os = "windows")]
+fn use_encoder_for_remembered_canvases(check: &EncoderCheck, works: &VideoSettings) {
+    // A record-only session asks Media Foundation as the shared role.
+    if !matches!(
+        check.encoder,
+        CheckedEncoder::QuickSync | CheckedEncoder::MediaFoundation("shared")
+    ) {
+        return;
+    }
+    let Some(Ok(mut cache)) = WINDOWS_RECORDABLE_VIDEO_CACHE
+        .get()
+        .map(|cache| cache.lock())
+    else {
+        return;
+    };
+    let asked_as = format!("{}|h264={}|", check.adapter_driver, check.preference);
+    cache.retain(
+        |(host, ffmpeg_path, width, height, fps, bitrate_kbps), selected| {
+            if !host.starts_with(&asked_as) || *ffmpeg_path != check.ffmpeg_path {
+                return true;
+            }
+            let requested = VideoSettings {
+                preset: VideoPreset::Custom,
+                width: *width,
+                height: *height,
+                fps: *fps,
+                bitrate_kbps: *bitrate_kbps,
+            };
+            if requested == *works {
+                // Picked anew from the answer now in memory, with the preset the
+                // user has.
+                return false;
+            }
+            if check.encoder != CheckedEncoder::QuickSync {
+                step_up_recordable_video(&requested, selected, works);
+            }
+            true
+        },
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -22828,35 +23153,6 @@ async fn probe_windows_native_encoded_bridge(
     {
         return Ok(probe);
     }
-    let probe = probe_windows_native_encoded_bridge_uncached(
-        ffmpeg_path,
-        video,
-        topology,
-        graphics_adapter_driver_identity,
-    )
-    .await?;
-    if let Ok(mut cache) = successes.lock() {
-        cache.insert(success_key, probe.clone());
-    }
-    Ok(probe)
-}
-
-#[cfg(target_os = "windows")]
-async fn probe_windows_native_encoded_bridge_uncached(
-    ffmpeg_path: &str,
-    video: &VideoSettings,
-    topology: &'static str,
-    graphics_adapter_driver_identity: &str,
-) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
-    let config = MediaFoundationEncoderConfig {
-        width: video.width,
-        height: video.height,
-        fps: video.fps,
-        bitrate_kbps: video.bitrate_kbps,
-        low_latency: true,
-        // The probe walks the topology ladder itself (plan 065, B2).
-        input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology::Auto,
-    };
     let rejection_key = (
         graphics_adapter_driver_identity.to_string(),
         video.width,
@@ -22874,7 +23170,28 @@ async fn probe_windows_native_encoded_bridge_uncached(
         bail!("{reason} (remembered from an earlier probe)");
     }
     // Plan 195 S5: a rejection remembered from an earlier app run.
-    let remembered_key = crate::windows_mf_rejections::RejectionKey {
+    if let Some(reason) = remembered_mf_rejection(
+        &windows_mf_rejection_key(video, topology),
+        graphics_adapter_driver_identity,
+    ) {
+        bail!("{reason} (remembered from an earlier app run)");
+    }
+    ask_windows_native_encoded_bridge(
+        ffmpeg_path,
+        video,
+        topology,
+        graphics_adapter_driver_identity,
+        Arc::default(),
+    )
+    .await
+}
+
+#[cfg(target_os = "windows")]
+fn windows_mf_rejection_key(
+    video: &VideoSettings,
+    topology: &'static str,
+) -> crate::windows_mf_rejections::RejectionKey {
+    crate::windows_mf_rejections::RejectionKey {
         encoder_preference: windows_h264_encoder_preference_label(
             windows_h264_encoder_preference().0,
         )
@@ -22884,28 +23201,155 @@ async fn probe_windows_native_encoded_bridge_uncached(
         height: video.height,
         fps: video.fps,
         bitrate_kbps: video.bitrate_kbps,
-    };
-    if let Some(reason) = remembered_mf_rejection(&remembered_key, graphics_adapter_driver_identity)
-    {
-        bail!("{reason} (remembered from an earlier app run)");
     }
+}
+
+/// Really asks the encoder, and remembers what it said. `stop` ends the check
+/// early; a stopped check says nothing and nothing is remembered.
+#[cfg(target_os = "windows")]
+async fn ask_windows_native_encoded_bridge(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    topology: &'static str,
+    graphics_adapter_driver_identity: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
+    let check = windows_encoder_check(
+        CheckedEncoder::MediaFoundation(topology),
+        ffmpeg_path,
+        video,
+        graphics_adapter_driver_identity,
+    );
+    let probe =
+        run_windows_native_encoded_check(ffmpeg_path, video, topology, &check, stop).await?;
+    note_windows_encoder_answer(
+        &check,
+        if probe.passed_after_slow_topology {
+            EncoderAnswer::Unclear
+        } else {
+            EncoderAnswer::Clear
+        },
+    );
+    if let Some(rejections) = WINDOWS_MF_PROBE_REJECTIONS.get()
+        && let Ok(mut cache) = rejections.lock()
+    {
+        cache.entries.remove(&(
+            graphics_adapter_driver_identity.to_string(),
+            video.width,
+            video.height,
+            video.fps,
+            video.bitrate_kbps,
+        ));
+    }
+    let remembered_key = windows_mf_rejection_key(video, topology);
+    change_mf_rejection_store(graphics_adapter_driver_identity, |store| {
+        store.forget(&remembered_key)
+    });
+    if let Ok(mut cache) = WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+        .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        cache.insert(
+            (
+                graphics_adapter_driver_identity.to_string(),
+                ffmpeg_path.to_string(),
+                topology,
+                video.width,
+                video.height,
+                video.fps,
+                video.bitrate_kbps,
+            ),
+            probe.clone(),
+        );
+    }
+    Ok(probe)
+}
+
+/// One real check: the encoder, then FFmpeg copying what it made. Failures
+/// are remembered here, where what failed is still known. An encoder that
+/// already passed in this app run keeps that answer: it is only asked again
+/// for a better one, and a bad moment must not be stored against it.
+#[cfg(target_os = "windows")]
+async fn run_windows_native_encoded_check(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    topology: &'static str,
+    check: &EncoderCheck,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
+    use crate::windows_mf_rejections::{FailureMemory, failure_memory};
+    let graphics_adapter_driver_identity = check.adapter_driver.as_str();
+    let config = MediaFoundationEncoderConfig {
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        bitrate_kbps: video.bitrate_kbps,
+        low_latency: true,
+        // The probe walks the topology ladder itself (plan 065, B2).
+        input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology::Auto,
+    };
+    let rejection_key = (
+        graphics_adapter_driver_identity.to_string(),
+        video.width,
+        video.height,
+        video.fps,
+        video.bitrate_kbps,
+    );
+    let remembered_key = windows_mf_rejection_key(video, topology);
+    let rejections = WINDOWS_MF_PROBE_REJECTIONS
+        .get_or_init(|| StdMutex::new(MediaFoundationProbeRejections::default()));
+    // Looked up when a failure is written: a session may have passed since.
+    let has_passed = || {
+        WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+            .get()
+            .and_then(|successes| successes.lock().ok())
+            .is_some_and(|cache| {
+                cache.contains_key(&(
+                    graphics_adapter_driver_identity.to_string(),
+                    ffmpeg_path.to_string(),
+                    topology,
+                    video.width,
+                    video.height,
+                    video.fps,
+                    video.bitrate_kbps,
+                ))
+            })
+    };
+    let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
         &WINDOWS_MF_WEDGED_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
-        move || probe_hardware_encoder(config),
+        move || probe_hardware_encoder(config, &stop),
     )
     .await
     {
         BlockingProbeOutcome::Finished(Ok(probe)) => probe,
         BlockingProbeOutcome::Finished(Err(error)) => {
+            if stopped.load(Ordering::Acquire) {
+                return Err(error);
+            }
             let reason = format!("{error:#}");
             // A GPU with every encoder session taken can encode this profile
             // once one frees up; remembering it would downgrade it for a week.
-            if !crate::windows_mf_rejections::is_encoder_session_exhaustion(&reason) {
+            let memory = failure_memory(&reason);
+            let in_a_row = note_windows_encoder_answer(
+                check,
+                if memory == FailureMemory::Week {
+                    EncoderAnswer::Clear
+                } else {
+                    EncoderAnswer::Unclear
+                },
+            );
+            if memory != FailureMemory::None && !has_passed() {
                 if let Ok(mut cache) = rejections.lock() {
                     cache.insert(rejection_key, reason.clone(), Instant::now());
                 }
-                remember_mf_rejection(remembered_key, graphics_adapter_driver_identity, &reason);
+                remember_mf_rejection(
+                    remembered_key,
+                    graphics_adapter_driver_identity,
+                    &reason,
+                    in_a_row,
+                );
             }
             return Err(error);
         }
@@ -22925,8 +23369,17 @@ async fn probe_windows_native_encoded_bridge_uncached(
                     .to_string()
             };
             tracing::warn!("{reason}");
-            if let Ok(mut cache) = rejections.lock() {
-                cache.insert(rejection_key, reason.clone(), Instant::now());
+            let in_a_row = note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+            if !has_passed() {
+                if let Ok(mut cache) = rejections.lock() {
+                    cache.insert(rejection_key, reason.clone(), Instant::now());
+                }
+                remember_mf_rejection(
+                    remembered_key,
+                    graphics_adapter_driver_identity,
+                    &reason,
+                    in_a_row,
+                );
             }
             bail!("{reason}");
         }
@@ -22994,6 +23447,9 @@ async fn probe_windows_native_encoded_bridge_uncached(
         .kill_on_drop(true);
     let mut child = command
         .spawn()
+        .inspect_err(|_| {
+            note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+        })
         .context("native encoded bridge probe could not start FFmpeg")?;
     let mut stdin = child
         .stdin
@@ -23010,6 +23466,9 @@ async fn probe_windows_native_encoded_bridge_uncached(
         child.wait_with_output(),
     )
     .await
+    .inspect_err(|_| {
+        note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+    })
     .context("native encoded bridge copy-topology probe timed out")??;
     let outcome = ensure_probe_status(output.status, &output.stderr)
         .err()
@@ -38456,9 +38915,10 @@ mod tests {
 
         let map = args.iter().position(|arg| arg == "-map").unwrap();
         args.drain(map..map + 2);
-        let reason = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
+        let failure = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
             .await
             .unwrap_err();
+        let reason = failure.reason();
         assert!(
             reason.contains("does not contain any stream"),
             "an unmapped tee output is what broke the probe: {reason}"
@@ -38481,7 +38941,7 @@ mod tests {
             attempts.borrow_mut().push(platform);
             async move {
                 if platform == FfmpegH264Platform::WindowsQsv {
-                    Err("unsupported".to_string())
+                    Err(WindowsQsvProbeFailure::Rejected("unsupported".to_string()))
                 } else {
                     Ok(())
                 }
@@ -38494,10 +38954,88 @@ mod tests {
         );
         assert_eq!(attempts.borrow().len(), 2);
 
-        let rejected = walk_windows_qsv_ladder(|_| async { Err("no runtime".to_string()) }).await;
-        let reason = rejected.unwrap_err();
-        assert!(reason.contains("default: no runtime"), "{reason}");
-        assert!(reason.contains("low-power off: no runtime"), "{reason}");
+        let rejected = walk_windows_qsv_ladder(|_| async {
+            Err(WindowsQsvProbeFailure::Rejected("no runtime".to_string()))
+        })
+        .await;
+        assert_eq!(
+            rejected,
+            Err(WindowsQsvProbeFailure::Rejected(
+                "default: no runtime; low-power off: no runtime".to_string()
+            ))
+        );
+
+        // The first step never answered: it may be the one that works.
+        let unanswered = walk_windows_qsv_ladder(|platform| async move {
+            Err(if platform == FfmpegH264Platform::WindowsQsv {
+                WindowsQsvProbeFailure::NoAnswer("did not answer".to_string())
+            } else {
+                WindowsQsvProbeFailure::Rejected("exit code 187".to_string())
+            })
+        })
+        .await;
+        assert_eq!(
+            unanswered,
+            Err(WindowsQsvProbeFailure::NoAnswer(
+                "default: did not answer; low-power off: exit code 187".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_remembered_recording_size_steps_up_when_the_encoder_answers() {
+        let requested = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let rungs = windows_recordable_video_rungs(&requested);
+        assert!(rungs.len() >= 2, "{rungs:?}");
+        let step_down = |video: &VideoSettings| WindowsRecordableVideo {
+            video: video.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+        let after = |mut selected: WindowsRecordableVideo, works: &VideoSettings| {
+            step_up_recordable_video(&requested, &mut selected, works);
+            selected
+        };
+        let software = WindowsRecordableVideo {
+            video: rungs[1].clone(),
+            reason: Some(WindowsRecordableVideoReason::SoftwareCap),
+        };
+        // The slow rung works now: up from a smaller one, and off the
+        // software encoder at any size.
+        assert_eq!(after(step_down(&rungs[1]), &rungs[0]), step_down(&rungs[0]));
+        assert_eq!(after(software, &rungs[1]), step_down(&rungs[1]));
+        // Never down, and not from a profile that is no rung of this one.
+        assert_eq!(after(step_down(&rungs[0]), &rungs[1]), step_down(&rungs[0]));
+        let other = VideoSettings {
+            fps: 60,
+            ..rungs[0].clone()
+        };
+        assert_eq!(after(step_down(&rungs[1]), &other), step_down(&rungs[1]));
+        let full = WindowsRecordableVideo {
+            video: requested.clone(),
+            reason: None,
+        };
+        assert_eq!(after(full.clone(), &rungs[0]), full);
+    }
+
+    #[tokio::test]
+    async fn the_encoder_is_only_asked_in_the_background_without_a_session() {
+        let state = test_state();
+        assert!(encoder_is_idle(&state).await);
+        let starting = state
+            .capture_interruption
+            .try_begin_session_start()
+            .unwrap();
+        assert!(!encoder_is_idle(&state).await, "a session starts");
+        starting.commit();
+        assert!(!encoder_is_idle(&state).await, "a session runs or ends");
+        state.capture_interruption.capture_finished();
+        assert!(encoder_is_idle(&state).await);
     }
 
     #[cfg(unix)]
@@ -38548,9 +39086,11 @@ mod tests {
             directory.path(),
             "echo 'Error creating a MFX session: -9.' >&2\nexit 187",
         );
-        let reason = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
+        let failure = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::Rejected(_)));
+        let reason = failure.reason();
         assert!(reason.contains("exit code 187"), "{reason}");
         assert!(reason.contains("MFX session"), "{reason}");
         assert!(!reason.contains('\n'), "{reason}");
@@ -38560,17 +39100,21 @@ mod tests {
         // dropping the timed-out future kills it rather than a wrapper.
         let hanging = fake_ffmpeg(directory.path(), "exec sleep 600");
         let started = Instant::now();
-        let reason = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
+        let failure = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("did not answer"), "{reason}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let missing = directory.path().join("no-such-ffmpeg");
-        let reason =
+        let failure =
             run_windows_qsv_probe(&missing.to_string_lossy(), &args, Duration::from_secs(5))
                 .await
                 .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("could not start"), "{reason}");
     }
 
