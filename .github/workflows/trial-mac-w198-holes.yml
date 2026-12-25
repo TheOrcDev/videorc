@@ -1,5 +1,5 @@
 # Trial (W198), never merged: holes in two ordinary checks, five runs each on main (2 s), the change (500 ms)
-# and the change with a limit of 1 s, taking turns on one hosted Mac.
+# and the change with a limit of 1 s, taking turns on one hosted Mac. Then start and stop on main and the change.
 name: Trial Mac W198 holes
 on:
   push:
@@ -10,7 +10,7 @@ jobs:
   smoke:
     name: holes
     runs-on: macos-15
-    timeout-minutes: 260
+    timeout-minutes: 320
     env:
       RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
@@ -60,7 +60,45 @@ jobs:
             echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
           } >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
-      - name: The two engines
+      - name: The stand-in that picks the engine, tested before anything is built
+        run: |
+          set -euo pipefail
+          # The dev app asks ~/.cargo/bin/rustup (or rustup) for the path of cargo and starts its engine with "cargo run".
+          mkdir -p "$HOME/.cargo/bin" "$RUNNER_TEMP/stand-in" "$RUNNER_TEMP/engine" "$RUNNER_TEMP/try"
+          real_rustup="$(command -v rustup)"; real="$("$real_rustup" which cargo)"
+          shim="$HOME/.cargo/bin/rustup"; stub="$RUNNER_TEMP/stand-in/cargo"
+          [ ! -e "$shim" ] || { echo "a real rustup is already there"; exit 1; }
+          cat > "$shim" <<SH
+          #!/bin/bash
+          if [ "\$*" = "which cargo" ]; then echo "$stub"; else exec "$real_rustup" "\$@"; fi
+          SH
+          cat > "$stub" <<SH
+          #!/bin/bash
+          case " \$* " in
+            *" run "*" --bin videorc-backend "*)
+              which="\$(cat "$RUNNER_TEMP/which")"; echo "\$which" >> "$RUNNER_TEMP/used.txt"
+              if [ -s "$RUNNER_TEMP/trace-dir" ]; then
+                export TRIAL_TRACE_DIR="\$(cat "$RUNNER_TEMP/trace-dir")"
+                exec "$RUNNER_TEMP/engine/\$which" > >(tee -a "\$TRIAL_TRACE_DIR/engine.txt") 2> >(tee -a "\$TRIAL_TRACE_DIR/engine.txt" >&2)
+              fi
+              exec "$RUNNER_TEMP/engine/\$which" ;;
+          esac
+          exec "$real" "\$@"
+          SH
+          chmod +x "$shim" "$stub"; cat "$shim" "$stub"
+          printf '#!/bin/bash\necho "engine try, notes in $TRIAL_TRACE_DIR"\n' > "$RUNNER_TEMP/engine/try"; chmod +x "$RUNNER_TEMP/engine/try"
+          echo try > "$RUNNER_TEMP/which"; echo "$RUNNER_TEMP/try" > "$RUNNER_TEMP/trace-dir"
+          # The same lookup as resolveCargoBinary in the app.
+          node -e '
+            const { execFileSync } = require("node:child_process"), { existsSync } = require("node:fs"), own = `${require("node:os").homedir()}/.cargo/bin/rustup`
+            const cargo = execFileSync(existsSync(own) ? own : "rustup", ["which", "cargo"], { encoding: "utf8" }).trim()
+            const said = execFileSync(cargo, ["run", "--quiet", "-p", "videorc-backend", "--bin", "videorc-backend"], { encoding: "utf8" }).trim()
+            console.log(cargo, "->", said)
+            if (said !== `engine try, notes in ${process.env.RUNNER_TEMP}/try`) process.exit(1)'
+          [ "$(cat "$RUNNER_TEMP/used.txt")" = try ]
+          "$stub" --version; cargo --version; rustup --version
+          : > "$RUNNER_TEMP/used.txt"; : > "$RUNNER_TEMP/trace-dir"
+      - name: The three engines
         timeout-minutes: 120
         env:
           # The second build reuses what the first one made.
@@ -126,6 +164,11 @@ jobs:
           # The checks themselves are main's.
           git checkout --quiet --force --detach 06c713eb4e6b3d5169def503e3a98dc76e7c3734
           pnpm build:native-preview-addon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-w198-engines
+          path: ${{ runner.temp }}/engine/*
+          retention-days: 3
       - name: Takes
         timeout-minutes: 80
         env:
@@ -133,29 +176,13 @@ jobs:
           VIDEORC_SMOKE_SKIP_PREBUILD: '1'
         run: |
           mkdir -p "$EVIDENCE"
-          # The dev app starts its engine with "cargo run": here that is the engine named in this file.
-          real="$(rustup which cargo)"; stub="$HOME/.cargo/bin/cargo"
-          rm "$stub"
-          cat > "$stub" <<SH
-          #!/bin/bash
-          case " \$* " in
-            *" run "*" --bin videorc-backend "*)
-              which="\$(cat "$RUNNER_TEMP/which")"; echo "\$which" >> "$RUNNER_TEMP/used.txt"
-              if [ -s "$RUNNER_TEMP/trace-dir" ]; then
-                export TRIAL_TRACE_DIR="\$(cat "$RUNNER_TEMP/trace-dir")"
-                exec "$RUNNER_TEMP/engine/\$which" > >(tee -a "\$TRIAL_TRACE_DIR/engine.txt") 2> >(tee -a "\$TRIAL_TRACE_DIR/engine.txt" >&2)
-              fi
-              exec "$RUNNER_TEMP/engine/\$which" ;;
-          esac
-          exec "$real" "\$@"
-          SH
-          chmod +x "$stub"; cat "$stub"
           n=0
           for side in main change mid mid change main change main mid mid main change main mid change; do
             n=$((n+1)); echo "$side" > "$RUNNER_TEMP/which"
             for check in live-layout-switch-recording comment-highlight-stream; do
-              dir="$EVIDENCE/$(printf %02d $n)-$side-$check"; mkdir -p "$dir"; code=0; echo "$dir" > "$RUNNER_TEMP/trace-dir"
+              dir="$EVIDENCE/$(printf %02d $n)-$side-$check"; mkdir -p "$dir"; code=0; : > "$RUNNER_TEMP/used.txt"; echo "$dir" > "$RUNNER_TEMP/trace-dir"
               VIDEORC_SMOKE_OUTPUT_DIR="$dir" node "scripts/smoke-$check-app.mjs" > "$dir/log.txt" 2>&1 || code=$?
+              [ "$(sort -u "$RUNNER_TEMP/used.txt")" = "$side" ] || { echo "the app did not start the engine $side"; tail -40 "$dir/log.txt"; exit 1; }
               echo "RUN $n $side ($(tail -1 "$RUNNER_TEMP/used.txt")) $check: exit $code, load $(sysctl -n vm.loadavg)"
               grep -E "^Error|quality gate failed" "$dir/log.txt" | cut -c1-300 || true
               echo "  engine log: $(grep -c "explicit gap" "$dir/engine.txt") holes, $(grep -c "recovered after bounded" "$dir/engine.txt") times a full queue"
@@ -188,8 +215,8 @@ jobs:
             ;((still[kind] ??= { main: [], change: [], mid: [] })[f.slice(3).split('-')[0]]).push(m)
           }
           console.log('=== RESULT')
-          // The automatic repair of a recording starts at more than 1 % off the rate, or at three equal pictures in a row.
-          const repair = (m) => (m.expectedFrames - m.observedFrames > m.expectedFrames * 0.01 ? 'missing' : (m.maxRepeatedFrameRun ?? 0) > 2 ? 'equal pictures' : 'no')
+          // The automatic repair of a recording starts at more than 1 % off the rate, at three equal pictures in a row, or at a still picture that equal pictures confirm.
+          const repair = (m) => (m.expectedFrames - m.observedFrames > m.expectedFrames * 0.01 ? 'missing' : (m.maxRepeatedFrameRun ?? 0) > 2 ? 'equal pictures' : (m.corroboratedFreezeCount ?? 0) > 0 ? 'confirmed still picture' : 'no')
           for (const [kind, sides] of Object.entries(still)) for (const side of ['main', 'change', 'mid']) {
             const v = sides[side]
             console.log(`${kind} | ${side}: longest still picture ${v.map((m) => Math.round(m.longestFreezeMs ?? 0)).join(', ')} ms; missing ${v.map((m) => m.expectedFrames - m.observedFrames).join(', ')}; equal pictures in a row ${v.map((m) => m.maxRepeatedFrameRun).join(', ')}; ${kind.includes('recording') ? `repair would start: ${v.map(repair).join(', ')}` : 'a stream has no repair'}`)
@@ -234,6 +261,66 @@ jobs:
           for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change', 'mid']) console.log(`${kind} | ${side}: ${sides[side].map((v) => `[${v.join(', ')}]`).join(' ')}`)
           JS
           node "$RUNNER_TEMP/late.mjs"
+      - name: Start and stop, main and the change
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        env:
+          EVIDENCE: ${{ runner.temp }}/evidence-latency
+          VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+          # The engine's own lines go into the log: the report misses the stop steps of some records.
+          VIDEORC_RECORD_LATENCY_DEBUG: '1'
+        run: |
+          mkdir -p "$EVIDENCE"
+          n=0; : > "$RUNNER_TEMP/trace-dir"
+          # The first run of each side warms the Mac up and is not counted.
+          for side in main change main change change main main change change main main change; do
+            n=$((n+1)); echo "$side" > "$RUNNER_TEMP/which"; : > "$RUNNER_TEMP/used.txt"
+            dir="$EVIDENCE/$(printf %02d $n)-$side"; mkdir -p "$dir"
+            VIDEORC_SMOKE_OUTPUT_DIR="$dir" node scripts/smoke-record-latency-app.mjs --enforce > "$dir/log.txt" 2>&1 || true
+            [ "$(sort -u "$RUNNER_TEMP/used.txt")" = "$side" ] || { echo "the app did not start the engine $side"; tail -40 "$dir/log.txt"; exit 1; }
+            echo "RUN $n $side ($(tail -1 "$RUNNER_TEMP/used.txt")), load $(sysctl -n vm.loadavg)"; grep -E "record-latency: (cycle|budget:|outcome)" "$dir/log.txt" | cut -c1-240
+          done
+          cat > "$RUNNER_TEMP/sum.mjs" <<'JS'
+          import { existsSync, readFileSync, readdirSync } from 'node:fs'
+          const root = process.env.EVIDENCE
+          const all = { main: [], change: [] }
+          const steps = { main: {}, change: {} }
+          const stops = { main: 0, change: 0 }
+          for (const name of readdirSync(root).sort().slice(2)) {
+            const file = `${root}/${name}/record-latency-report.json`
+            if (!existsSync(file)) { console.log(`${name}: no report`); continue }
+            all[name.slice(3)].push(...JSON.parse(readFileSync(file, 'utf8')).cycles)
+            const side = name.slice(3)
+            const marks = {}
+            for (const raw of readFileSync(`${root}/${name}/log.txt`, 'utf8').split('\n')) {
+              const m = /recording timeline mark kind="stop" session="([^"]+)" phase="([^"]+)" at_ms=(\d+)/.exec(raw.replace(/\x1b\[[0-9;]*m/g, ''))
+              if (m && m[1] !== '-') (marks[m[1]] ??= new Map()).set(m[2], Number(m[3]))
+            }
+            for (const list of Object.values(marks)) {
+              stops[side]++
+              let before = 0
+              for (const [phase, at] of list) { (steps[side][phase] ??= []).push(at - before); before = at }
+              ;(steps[side]['whole stop'] ??= []).push(before)
+            }
+          }
+          const line = (values) => {
+            const v = values.filter(Number.isFinite).sort((a, b) => a - b)
+            const p = (q) => v[Math.min(v.length - 1, Math.ceil(v.length * q) - 1)]
+            return `n ${v.length}, median ${p(0.5)}, p95 ${p(0.95)}, max ${v.at(-1)}, mean ${Math.round(v.reduce((a, b) => a + b, 0) / v.length)}`
+          }
+          console.log('=== RESULT')
+          for (const [label, key, pick] of [
+            ['warm start to recording', 'clickToRecordingMs', (c) => !c.cold],
+            ['cold start to recording', 'clickToRecordingMs', (c) => c.cold],
+            ['stop to idle', 'stopClickToIdleMs', () => true],
+            ['idle to finished file', 'idleToFinalizedMs', () => true]
+          ]) for (const side of ['main', 'change']) console.log(`${label} | ${side}: ${line(all[side].filter(pick).map((c) => c[key]))}`)
+          for (const side of ['main', 'change']) {
+            console.log(`stop steps | ${side}, ${stops[side]} stops read from the engine's log`)
+            for (const [phase, v] of Object.entries(steps[side])) console.log(`  ${phase}: ${line(v)}`)
+          }
+          JS
+          node "$RUNNER_TEMP/sum.mjs"
       - name: The eight other red checks, once on main
         if: ${{ !cancelled() }}
         timeout-minutes: 45
@@ -263,6 +350,7 @@ jobs:
             console.log(`##[group]${step.label}\n${log.slice(-5000)}\n##[endgroup]`)
             const said = log.split('\n').filter((l) => /^\s*(FAIL|✗|Error:|\w[\w-]*: +- )|\bSKIP(S|PED)?\b/.test(l) && !l.includes('[backend:')).slice(0, 6)
             rows.push([`${r.status === 0 ? 'PASS' : `FAIL(${r.status ?? r.signal})`} ${Math.round((Date.now() - at) / 1000)}s ${step.label}`, ...said.map((l) => `    ${l.trim().slice(0, 300)}`)].join('\n'))
+            console.log(`=== ${rows.at(-1)}`)
           }
           console.log(`=== RESULT RED ON MAIN\n${rows.join('\n')}`)
           JS
@@ -278,5 +366,7 @@ jobs:
             ${{ runner.temp }}/evidence/**/log.txt
             ${{ runner.temp }}/evidence/**/trace-*.txt
             ${{ runner.temp }}/evidence/**/engine.txt
+            ${{ runner.temp }}/evidence-latency/**/record-latency-*.json
+            ${{ runner.temp }}/evidence-latency/**/log.txt
           if-no-files-found: warn
           retention-days: 14
