@@ -41864,16 +41864,22 @@ mod tests {
         let directory = crate::test_temp_dir::TestTempDir::new("quality-check-waits");
         let runs = directory.join("runs");
         // The first check runs until it is stopped; the second one ends.
-        let probe = directory.join("ffprobe");
+        let script = directory.join("ffprobe.sh");
         std::fs::write(
-            &probe,
+            &script,
             format!(
                 "#!/bin/sh\necho run >> '{0}'\n[ \"$(wc -l < '{0}')\" -gt 1 ] && exit 1\nexec sleep 600\n",
                 runs.display()
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copied by a child: a process another test starts meanwhile can hold
+        // a file this one wrote open, and then it does not run (ETXTBSY).
+        let copied = std::process::Command::new("cp")
+            .args([&script, &directory.join("ffprobe")])
+            .status();
+        assert!(copied.is_ok_and(|copied| copied.success()));
         let recording = directory.join("take.mp4");
         std::fs::write(&recording, b"take").unwrap();
         let count = || std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
