@@ -1,9 +1,9 @@
-# Trial (0.40.0), never merged: smoke:recording-studio and smoke:recording-matrix on a hosted Mac, on the
-# tree that is about to be released, with the matrix on main without #3442 beside it.
-name: Trial Mac 0.40.0 matrix
+# Trial (0.40.0), never merged: 1080p60 with noise and 4K30 with a forced pause, 0.39.16 and 0.40.0 on one
+# hosted Mac, four rounds each in mixed order.
+name: Trial Mac 0.40.0 against 0.39.16
 on:
   push:
-    branches: [trial/0400-mac-matrix]
+    branches: [trial/0400-mac-ab]
 permissions:
   contents: read
 jobs:
@@ -15,14 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: matrix-final, ref: 8e1b7f936307c3268408cf71a2020f58ee617645, part: matrix }
-          - {
-              name: matrix-main-without-3442,
-              ref: 01d02abaf6283ed818a22b0ca9383ae9326fadc8,
-              part: matrix
-            }
+          - { name: ab, ref: 3740ba0d146a8ab038fd24004f257dee58523451 }
     env:
       RUST_MIN_STACK: '8388608'
+      # Both versions with the same compiler: 0.39.16 only says stable.
+      RUSTUP_TOOLCHAIN: '1.100.1'
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
       VIDEORC_SMOKE_BUILD_SLOTS: '0'
@@ -32,6 +29,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.ref }}
+          fetch-depth: 100
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: CI-only fast backend build profile
         run: |
@@ -69,59 +67,39 @@ jobs:
             echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
             echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
           } >> "$GITHUB_ENV"
-      - run: pnpm install --frozen-lockfile
-      - name: Backend and Preview helper
-        timeout-minutes: 80
+      - name: Both versions
+        timeout-minutes: 100
         run: |
           set -euo pipefail
-          cargo build -p videorc-backend --bin videorc-backend
-          if [ "${{ matrix.part }}" = headless ]; then cargo test -p videorc-backend --bin videorc-backend --no-run; fi
-          pnpm build:native-preview-addon
-      - name: Checks
-        timeout-minutes: 125
+          NEW="$GITHUB_WORKSPACE"; OLD="$(dirname "$GITHUB_WORKSPACE")/old"
+          git cat-file -e e28c51407fedf02b1c74bce770a8a13dc6a4a5d3 || git fetch -q --depth 1 origin e28c51407fedf02b1c74bce770a8a13dc6a4a5d3
+          cp -cR "$NEW" "$OLD"
+          git -C "$OLD" checkout -q -f e28c51407fedf02b1c74bce770a8a13dc6a4a5d3
+          for d in "$NEW" "$OLD"; do
+            ( cd "$d"; git log -1 --format='%H %s'; pnpm install --frozen-lockfile
+              cargo build -p videorc-backend --bin videorc-backend; pnpm build:native-preview-addon )
+          done
+      - name: Four rounds each
+        timeout-minutes: 60
         env:
-          PART: ${{ matrix.part }}
           EVIDENCE: ${{ runner.temp }}/evidence
         run: |
+          set +e
+          NEW="$GITHUB_WORKSPACE"; OLD="$(dirname "$GITHUB_WORKSPACE")/old"
           mkdir -p "$EVIDENCE"
-          if [ "$PART" = matrix ]; then
-            VIDEORC_SMOKE_OUTPUT_DIR="$EVIDENCE" VIDEORC_MATRIX_PRINT_BRIDGE_DIAGNOSTICS=1 pnpm smoke:recording-matrix
-            exit
-          fi
-          cat > "$RUNNER_TEMP/part.mjs" <<'JS'
-          import { spawn } from 'node:child_process'
-          import { mkdirSync } from 'node:fs'
-          const { buildRecordingStudioGateSteps: plan, recordingStudioStepEnv } = await import(`${process.cwd()}/scripts/lib/recording-studio-gates.mjs`)
-          const headless = plan({ includeAppSmoke: false })
-          const names = new Set(headless.map((s) => s.label))
-          const app = plan({ includeAppSmoke: true }).filter((s) => !names.has(s.label))
-          const steps = { headless, app1: app.slice(0, 14), app2: app.slice(14) }[process.env.PART]
-          const rows = []
-          for (const [i, step] of steps.entries()) {
-            // Runs on its own in trial/0400-mac-sepsrc.
-            if (step.args.includes('smoke:separate-source-runtime')) { rows.push(`SKIPPED ${step.label}`); continue }
-            const dir = `${process.env.EVIDENCE}/${String(i + 1).padStart(2, '0')}-${step.args.at(-1).replace(/[^a-zA-Z0-9-]+/g, '-')}`
-            mkdirSync(dir, { recursive: true })
-            console.log(`\n##[group]${step.label}`)
-            const at = Date.now()
-            const code = await new Promise((done) => {
-              const child = spawn(step.command, step.args, {
-                stdio: 'inherit',
-                detached: true,
-                env: recordingStudioStepEnv(step, process.env, { VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir })
-              })
-              const late = setTimeout(() => { console.log('OVER 20 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 20 * 60_000)
-              child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
-              child.on('close', (c, s) => { clearTimeout(late); done(c ?? s) })
-            })
-            console.log('##[endgroup]')
-            rows.push(`${code === 0 ? 'PASS' : `FAIL(${code})`} ${Math.round((Date.now() - at) / 1000)}s ${step.label}`)
-            console.log(`STEP ${rows.at(-1)}`)
-          }
-          console.log(`\n=== RESULT ${process.env.PART}\n${rows.join('\n')}`)
-          process.exit(rows.some((r) => r.startsWith('FAIL')) ? 1 : 0)
-          JS
-          node "$RUNNER_TEMP/part.mjs"
+          n=0
+          for v in OLD NEW NEW OLD OLD NEW NEW OLD; do
+            n=$((n+1)); d="${!v}"; e="$EVIDENCE/$n-$v"; mkdir -p "$e"
+            echo "##[group]ROUND $n $v"
+            ( cd "$d"
+              VIDEORC_BUNDLED_FFMPEG_PATH="$NEW/vendor/ffmpeg/current/bin/ffmpeg" VIDEORC_BUNDLED_FFPROBE_PATH="$NEW/vendor/ffmpeg/current/bin/ffprobe" \
+              VIDEORC_MATRIX_ONLY=1080p60,4K30 VIDEORC_SMOKE_OUTPUT_DIR="$e" VIDEORC_MATRIX_PRINT_BRIDGE_DIAGNOSTICS=1 \
+                pnpm smoke:recording-matrix ) > "$e/log.txt" 2>&1
+            echo "rc $?"; uptime; cat "$e/log.txt"
+            echo "##[endgroup]"
+            grep -E "Recording matrix \[|❌" "$e/log.txt" | sed "s/^/RESULT $n $v /"
+          done
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -129,5 +107,6 @@ jobs:
           path: |
             ${{ runner.temp }}/evidence/**/*.json
             ${{ runner.temp }}/evidence/**/*.md
+            ${{ runner.temp }}/evidence/**/log.txt
           if-no-files-found: warn
           retention-days: 14
