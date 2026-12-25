@@ -644,7 +644,7 @@ function OverviewMetrics({
       />
       {/* What a computer that can't keep up leaves out of the video: frames
           skipped while the encoder is full (one by one or many in a row),
-          then everything owed once the recording is 2 s behind. */}
+          then everything owed once it is half a second behind. */}
       <DiagnosticMetric
         label="Skipped, encoder busy"
         value={formatFrameLag(stats.encoderBridgeOutputPreEncodeSkippedFrames)}
