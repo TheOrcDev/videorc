@@ -3938,6 +3938,12 @@ fn ingest_pending(
                         cursor = timeline.cursor(),
                         "Microphone timeline initialized"
                     );
+                    #[cfg(test)]
+                    println!(
+                        "TRIAL the mix takes its first microphone packet {} ms after the start, cursor {}",
+                        now.saturating_duration_since(epoch).as_millis(),
+                        timeline.cursor()
+                    );
                     clock
                 });
                 clock.raise_delay(delay_frames);
@@ -3968,6 +3974,13 @@ fn ingest_pending(
                         stats.mark_live();
                     }
                     PushOutcome::AheadOfCap { end, frames } => {
+                        #[cfg(test)]
+                        println!(
+                            "TRIAL refused {}..{end} at cursor {}, {} ms after the start",
+                            end - frames,
+                            timeline.cursor(),
+                            now.saturating_duration_since(epoch).as_millis()
+                        );
                         if placement.output_behind
                             && timeline.on_time_by_wall_clock(
                                 end,
@@ -17008,8 +17021,20 @@ mod mix_tests {
             // Before the start is set: computing a voice can take a second, and a
             // mix that starts later than that refuses what waits beyond its first
             // second.
-            let sound: Vec<_> = (0..480_000).map(microphone).collect();
+            let old_order = std::env::var_os("VIDEORC_TRIAL_OLD_ORDER").is_some();
             let epoch = Instant::now() + Duration::from_millis(200);
+            let computing = Instant::now();
+            let sound: Vec<_> = (0..480_000).map(microphone).collect();
+            println!("TRIAL the sound took {:?}", computing.elapsed());
+            let epoch = if old_order {
+                epoch
+            } else {
+                Instant::now() + Duration::from_millis(200)
+            };
+            if let Ok(ms) = std::env::var("VIDEORC_TRIAL_LATE_START_MS") {
+                let start = epoch + Duration::from_millis(ms.parse().unwrap());
+                thread::sleep(start.saturating_duration_since(Instant::now()));
+            }
             let packets = signal_packets(epoch, 0, sound.len(), packet_frames, |at| sound[at]);
             let bus = start_bus_with_stall(
                 epoch,
@@ -17246,6 +17271,32 @@ mod mix_tests {
             heard.iter().any(|sample| sample.abs() > 0.01),
             "the filter lets this voice through"
         );
+    }
+
+    /// Trial only: which samples each file misses when the mix starts late,
+    /// without noise reduction.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn trial_what_a_late_start_costs() {
+        let run = SeparateFilesBus::start(480, (usize::MAX, Duration::ZERO)).await;
+        run.bus.wait_for_frames(120_000).await;
+        let files = run.stop_at(Instant::now());
+        let missing = |name: &str, samples: &[f32], wanted: &dyn Fn(usize) -> f32| {
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for position in 36_000..110_000 {
+                if (samples[position * 2] - wanted(position)).abs() > 1.0e-5 {
+                    match ranges.last_mut() {
+                        Some(last) if last.1 == position => last.1 += 1,
+                        _ => ranges.push((position, position + 1)),
+                    }
+                }
+            }
+            println!("TRIAL {name} differs in {ranges:?}");
+        };
+        missing("Camera", &files.camera, &|at| placed_microphone(at).0);
+        missing("Screen", &files.screen, &|at| placed_system(at).0);
+        missing("Main", &files.main, &|at| {
+            placed_microphone(at).0 + placed_system(at).0
+        });
     }
 
     /// Without a Stop the bus ends with the main FFmpeg, as it always did.
