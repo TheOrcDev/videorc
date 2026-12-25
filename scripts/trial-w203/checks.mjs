@@ -8,7 +8,14 @@
 // its chat, and answers for the avatar. Nothing goes live, no device is opened, no account is used.
 // Accessibility stays off until check 1 is over: with it on, every draw is dearer.
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync
+} from 'node:fs'
 import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -17,7 +24,12 @@ import { parseArgs } from 'node:util'
 
 import { launchDevApp } from '../lib/app-launcher.mjs'
 import { createMitmControl } from '../lib/backend-mitm.mjs'
-import { cpuBetween, isCargoProfileBinary, parsePsRows, processTree } from '../lib/perf-gpui-bench.mjs'
+import {
+  cpuBetween,
+  isCargoProfileBinary,
+  parsePsRows,
+  processTree
+} from '../lib/perf-gpui-bench.mjs'
 import { linuxMeasurement, linuxSnapshot } from '../lib/perf-gpui-linux.mjs'
 import { windowsMeasurement, windowsSnapshot } from '../lib/perf-gpui-windows.mjs'
 import { requestSmokeCommand } from '../lib/smoke-command-client.mjs'
@@ -29,7 +41,9 @@ const { values: a } = parseArgs({
     new: { type: 'string' },
     out: { type: 'string' },
     seconds: { type: 'string', default: '10' },
-    turns: { type: 'string', default: 'old,new,new,old' }
+    turns: { type: 'string', default: 'old,new,new,old' },
+    // The main window in points, as `1008x681`: a hosted Windows screen has no more.
+    size: { type: 'string' }
   }
 })
 const { platform } = process
@@ -82,7 +96,10 @@ function writeSheet(profile, redo) {
   mkdirSync(pack, { recursive: true })
   copyFileSync(join(PACK, 'manifest.json'), join(pack, 'manifest.json'))
   const sheet = readFileSync(join(PACK, 'mascot.webp'))
-  writeFileSync(join(pack, 'mascot.webp'), redo ? Buffer.concat([sheet, Buffer.alloc(2 * redo)]) : sheet)
+  writeFileSync(
+    join(pack, 'mascot.webp'),
+    redo ? Buffer.concat([sheet, Buffer.alloc(2 * redo)]) : sheet
+  )
 }
 
 async function processor(pids, ms) {
@@ -169,7 +186,10 @@ async function turn(which, index) {
   mkdirSync(join(dir, 'app-data'), { recursive: true })
   writeSheet(profile, 0)
   const app = resolve(a[which])
-  const engine = join(dirname(app), platform === 'win32' ? 'videorc-backend.exe' : 'videorc-backend')
+  const engine = join(
+    dirname(app),
+    platform === 'win32' ? 'videorc-backend.exe' : 'videorc-backend'
+  )
   // As parity-proof.mjs: Windows can't start a script as a program, so there Node is the backend and loads it first.
   const relay = join(REPO, 'scripts', 'backend-mitm.mjs')
   const [program, relayEnv] =
@@ -233,7 +253,36 @@ async function turn(which, index) {
         page: last.page
       }
     }
+    // Presses a control where a person could: a short window has it above or below, or behind the page's header or
+    // its bar at the bottom, where a press would hit something else.
+    const press = async (name) => {
+      for (let steps = 0; ; steps += 1) {
+        const { bounds } = await ui.waitFor({ name, role: 'button' }, { timeoutMs: 15000 })
+        const answer = await command('ui-tree', { depth: 0 })
+        const view = (answer.tree ?? answer).bounds
+        const at = bounds.y + bounds.height / 2 - view.y
+        const [top, bottom] = [130, view.height - 130]
+        if (at >= top && at <= bottom) return ui.click({ name, role: 'button' })
+        if (steps >= 25) throw new Error(`${name} never came into view: ${at} of ${view.height}`)
+        const off = at - view.height / 2
+        await ui.scroll(null, { dy: Math.max(-300, Math.min(300, off)) })
+        await sleep(400)
+        const { bounds: now } = await ui.waitFor({ name, role: 'button' })
+        // The page's end: it comes no nearer, and is pressed where it is if the window shows it.
+        if (Math.abs(now.y - bounds.y) < 1) return ui.click({ name, role: 'button' })
+      }
+    }
+    if (a.size) {
+      const [width, height] = a.size.split('x').map(Number)
+      await command('resize-window', { width, height })
+    }
     await command('main-window-focus').catch(() => undefined)
+    // The Preview shows this machine's screen, 30 pictures a second: they would hide what the chat draws.
+    await command('preview-toggle-open')
+    for (let tries = 40; !(await command('preview-window-state')).closed; tries -= 1) {
+      if (tries <= 0) throw new Error('the Preview never closed')
+      await sleep(250)
+    }
     // The app arms Clips by itself at launch.
     for (let i = 0; i < 8; i += 1) {
       await command('studio-replay-buffer', { armed: false }).catch(() => undefined)
@@ -251,7 +300,14 @@ async function turn(which, index) {
     await link.push('liveChat.snapshot', {
       sessionId: SHOW,
       providers: [
-        { id: 'tw', platform: 'twitch', targetId: 'tw', state: 'connected', read: 'ready', write: 'ready' }
+        {
+          id: 'tw',
+          platform: 'twitch',
+          targetId: 'tw',
+          state: 'connected',
+          read: 'ready',
+          write: 'ready'
+        }
       ],
       messages: [],
       updatedAt: '2026-12-25T10:00:00Z'
@@ -265,7 +321,10 @@ async function turn(which, index) {
     const chatRow = async () => {
       await sleep(2000)
       const label = (node) =>
-        node && (/^Chat, /.test(node.label ?? '') ? node.label : (node.children ?? []).map(label).find(Boolean))
+        node &&
+        (/^Chat, /.test(node.label ?? '')
+          ? node.label
+          : (node.children ?? []).map(label).find(Boolean))
       // The first question only switches accessibility on: the tree comes with a later draw.
       let answer
       for (let tries = 20; !answer; tries -= 1) {
@@ -287,6 +346,9 @@ async function turn(which, index) {
     await sleep(1000)
     await say(4)
     row.afterClosing = await chatRow()
+    console.log(
+      `ROW ${which} sent ${row.sent}: ${[row.neverOpened, row.whileOpen, row.afterClosing].join(' | ')}`
+    )
     await link.push('liveChat.cleared', {})
     await link.push('recording.status', { state: 'idle' })
     await sleep(1000)
@@ -295,18 +357,8 @@ async function turn(which, index) {
     await command('open-tab', { tab: 'avatar' })
     await sleep(6000)
     row.memory = { page: memory(pids.appPid) }
-    // The Look sits below the avatar's card.
-    for (let steps = 0; ; steps += 1) {
-      const refused = await ui.click({ name: 'Make it Alive', role: 'button' }).then(
-        () => null,
-        (error) => error
-      )
-      if (!refused) break
-      if (steps >= 12 || !/outside the window/.test(refused.message)) throw refused
-      await ui.scroll(null, { dy: 300 })
-      await sleep(400)
-    }
-    await ui.waitFor({ name: 'Looks right' }, { timeoutMs: 15000 }).catch(() => undefined)
+    await press('Make it Alive')
+    await ui.waitFor({ name: 'Looks right' }, { timeoutMs: 15000 })
     await sleep(3000)
     row.memory.check = memory(pids.appPid)
     picture(`${index}-${which}-check`)
@@ -318,9 +370,16 @@ async function turn(which, index) {
     }
     row.memory.redone = memory(pids.appPid)
     picture(`${index}-${which}-check-redone`)
-    await ui.click({ name: 'Back', role: 'button' })
+    await press('Back')
+    await ui.waitForGone({ name: 'Looks right' }, { timeoutMs: 15000 })
     await sleep(5000)
     row.memory.closed = memory(pids.appPid)
+    console.log(`MEMORY ${which} ${JSON.stringify(row.memory)}`)
+  } catch (error) {
+    // The other turns still say what they can.
+    picture(`${index}-${which}-stopped`)
+    row.stopped = String(error.message ?? error).slice(0, 400)
+    console.log(`STOPPED ${which} ${row.stopped}`)
   } finally {
     await started.stop()
   }
@@ -336,12 +395,19 @@ const problems = []
 const noFault = (what) => `the old build does not show ${what} here: this run proves nothing`
 for (const row of turns) {
   const at = `turn ${row.index} (${row.which})`
+  if (row.stopped) {
+    problems.push(`${at}: the trial stopped: ${row.stopped}`)
+    continue
+  }
   const left = row.memory.closed - row.memory.page
   row.sheetsLeftMb = left
+  if (row.quiet.drawsPerSecond > 5)
+    problems.push(`${at}: something else draws the window, the draws prove nothing`)
   if (row.busy.messagesPerSecond < 5) problems.push(`${at}: too few messages arrived`)
   if (row.memory.check - row.memory.page < 40) problems.push(`${at}: Check drew no sheet`)
   if (row.which === 'old') {
-    if (row.busy.drawsPerSecond < row.quiet.drawsPerSecond + 3) problems.push(`${at}: ${noFault('the draws')}`)
+    if (row.busy.drawsPerSecond < row.quiet.drawsPerSecond + 3)
+      problems.push(`${at}: ${noFault('the draws')}`)
     if (row.neverOpened !== 'Chat, 0 new') problems.push(`${at}: ${noFault('the "0 new" row')}`)
     if (left < 200) problems.push(`${at}: ${noFault('the kept sheets')}`)
   } else {
@@ -355,7 +421,8 @@ for (const row of turns) {
 }
 const mean = (list) => Number((list.reduce((x, y) => x + y, 0) / list.length).toFixed(2))
 for (const which of new Set(turns.map((row) => row.which))) {
-  const of = turns.filter((row) => row.which === which)
+  const of = turns.filter((row) => row.which === which && !row.stopped)
+  if (!of.length) continue
   const m = (read) => mean(of.map(read))
   console.log(
     `${which}: quiet ${m((r) => r.quiet.drawsPerSecond)} draws/s ${m((r) => r.quiet.app)} %; busy ${m((r) => r.busy.drawsPerSecond)} draws/s ${m((r) => r.busy.app)} %; row ${of.map((r) => [r.neverOpened, r.whileOpen, r.afterClosing].join(' | '))}; memory MB page ${m((r) => r.memory.page)}, check ${m((r) => r.memory.check)}, redone ${m((r) => r.memory.redone)}, closed ${m((r) => r.memory.closed)}`

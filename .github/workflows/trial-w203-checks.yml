@@ -7,11 +7,14 @@ on:
     branches: [trial/w203-checks]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: trial-w203-checks
   cancel-in-progress: true
 env:
   OLD: 621fba33f
+  # A run of this workflow whose built apps are used again. Empty: build them.
+  APPS_RUN: ''
   VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
   VIDEORC_SMOKE_HOST_LOCK: '0'
   VIDEORC_SMOKE_MEMORY_CHECK: '0'
@@ -62,16 +65,30 @@ jobs:
           }
           & $ffmpeg -version | Select-Object -First 1
           "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: The apps of an earlier run
+        if: env.APPS_RUN != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: w203-apps-${{ matrix.system }}
+          path: ${{ runner.temp }}/w203
+          run-id: ${{ env.APPS_RUN }}
+          github-token: ${{ github.token }}
+      - name: They may run
+        if: env.APPS_RUN != '' && matrix.system == 'Mac'
+        run: chmod +x $env:RUNNER_TEMP/w203/old/target/release/* $env:RUNNER_TEMP/w203/new/target/release/*
       - uses: Swatinem/rust-cache@v2
+        if: env.APPS_RUN == ''
         with:
           shared-key: ${{ matrix.cache }}
           save-if: false
       - name: The engine
+        if: env.APPS_RUN == ''
         run: |
           rustc --version
           cargo build --locked -p videorc-backend --bin videorc-backend
           exit $LASTEXITCODE
       - name: The new app, then the old one, both release
+        if: env.APPS_RUN == ''
         run: |
           $ErrorActionPreference = 'Stop'
           $parts = 'apps/videorc', 'crates', 'patches', 'Cargo.toml', 'Cargo.lock'
@@ -93,6 +110,16 @@ jobs:
           }
           $hashes = 'old', 'new' | ForEach-Object { (Get-FileHash (Join-Path $T "$_/target/release/Videorc${{ matrix.exe }}")).Hash }
           if ($hashes[0] -eq $hashes[1]) { throw 'the same program twice' }
+      - name: Keep the apps for a next run
+        if: env.APPS_RUN == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: w203-apps-${{ matrix.system }}
+          path: |
+            ${{ runner.temp }}/w203/old/target
+            ${{ runner.temp }}/w203/new/target
+          if-no-files-found: error
+          retention-days: 2
       - name: Old against new, taking turns
         timeout-minutes: 25
         run: |
