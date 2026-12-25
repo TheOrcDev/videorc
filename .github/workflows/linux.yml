@@ -81,7 +81,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.100.1
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: CI-only fast backend build profile
         # Since 2026-11-10 every Linux gate run died ("The runner has received
@@ -114,7 +114,16 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
-      - name: Plan 260 crates (clippy + test)
+      - name: Lane format
+        if: ${{ !cancelled() }}
+        run: cargo fmt --check --all
+
+      - name: Lane crates clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
+
+      - name: Lane crates test
+        if: ${{ !cancelled() }}
         # Run before the large backend test build so platform lint failures
         # surface promptly; all backend gates below still run on success.
         # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
@@ -122,10 +131,10 @@ jobs:
         # A lane that fills one of them is linted and tested here with no
         # workflow edit.
         run: |
-          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
-          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
+          cargo test --no-fail-fast --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
 
-      - name: Clippy
+      - name: Lane backend clippy
+        if: ${{ !cancelled() }}
         # clippy -D warnings is the compile gate (compile errors fail it
         # too), matching ci.yml and windows.yml —
         # no separate cargo check, no pnpm (the JS steps use Node directly), and
@@ -133,9 +142,10 @@ jobs:
         # No lint allow list, like the Windows gate: code that only macOS or
         # Windows uses is fenced with cfg at its definition, so a helper that
         # is dead under cfg(linux) fails here.
-        run: cargo clippy -p videorc-backend -- -D warnings
+        run: cargo clippy -p videorc-backend --all-targets -- -D warnings
 
       - name: Fetch the pinned ONNX Runtime
+        if: ${{ !cancelled() }}
         # Plan 278 F3a: the one ONNX Runtime the package ships, checked against
         # its SHA-256 and the GLIBC/GLIBCXX floors. Node only, like the other
         # JS steps here; the debug backend finds it in vendor/ by itself.
@@ -144,18 +154,21 @@ jobs:
           rm -rf vendor/onnxruntime/_build
 
       - name: Cache what Point reads the screen with
+        if: ${{ !cancelled() }}
         uses: actions/cache@v4
         with:
           path: vendor/point-ocr
           key: point-ocr-${{ hashFiles('crates/videorc-backend/models/manifest.json') }}
 
       - name: Fetch what Point reads the screen with
+        if: ${{ !cancelled() }}
         # Plan 274 S5: the two networks from where they were published, checked
         # against the manifest compiled into the app, also when they come from
         # the cache.
         run: node scripts/fetch-point-ocr.mjs
 
       - name: Test
+        if: ${{ !cancelled() }}
         # Platform-neutral tests run normally. Tests that require Apple or
         # Windows frameworks remain gated at their implementation boundary.
         # The backend's test build is two very large rustc units (the bin and
@@ -170,7 +183,7 @@ jobs:
           # here; elsewhere a missing runtime skips that one test.
           VIDEORC_REQUIRE_ONNXRUNTIME: '1'
           VIDEORC_REQUIRE_POINT_OCR: '1'
-        run: cargo test -p videorc-backend
+        run: cargo test -p videorc-backend --no-fail-fast
 
       - name: Point word reading budget (run alone)
         # Plan 274 S5: a time limit means nothing beside the parallel suite, so
