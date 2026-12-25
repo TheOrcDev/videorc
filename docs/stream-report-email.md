@@ -14,6 +14,7 @@ The web side (route, email, unsubscribe, privacy copy) is videorc-web's
 | Piece                                                                  | File                                                                                 |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | The numbers, from the session's own rows (pure builder + SQLite reads) | `crates/videorc-backend/src/stream_report.rs`                                        |
+| The busiest moments in chat (times and counts, never text)             | `crates/videorc-backend/src/chat_moments.rs`                                         |
 | The queue, the sender, the RPCs                                        | `crates/videorc-backend/src/stream_report_email.rs`                                  |
 | The pending reports (`stream_report_emails`)                           | `crates/videorc-backend/src/storage.rs`                                              |
 | Livestream → After the stream                                          | `apps/desktop/src/renderer/src/components/streaming/stream-report-email-section.tsx` |
