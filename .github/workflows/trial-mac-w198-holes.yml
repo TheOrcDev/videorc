@@ -1,4 +1,5 @@
-# Trial (W198), never merged: holes in two ordinary checks, five runs on main and five on the change, turn about on one hosted Mac.
+# Trial (W198), never merged: holes in two ordinary checks, five runs each on main (2 s), the change (500 ms)
+# and the change with a limit of 1 s, taking turns on one hosted Mac.
 name: Trial Mac W198 holes
 on:
   push:
@@ -9,7 +10,7 @@ jobs:
   smoke:
     name: holes
     runs-on: macos-15
-    timeout-minutes: 200
+    timeout-minutes: 260
     env:
       RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
@@ -60,7 +61,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - name: The two engines
-        timeout-minutes: 100
+        timeout-minutes: 120
         env:
           # The second build reuses what the first one made.
           CARGO_INCREMENTAL: '1'
@@ -114,12 +115,19 @@ jobs:
           python3 "$RUNNER_TEMP/trace.py"
           cargo build -p videorc-backend --bin videorc-backend
           cp target/debug/videorc-backend "$RUNNER_TEMP/engine/change"
+          f=crates/videorc-backend/src/encoder_bridge.rs
+          l='const ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD: Duration = Duration::from_millis('
+          [ "$(grep -cF "${l}500);" "$f")" = 1 ]
+          sed -i '' "s/^${l}500);/${l}1000);/" "$f"
+          grep -F "$l" "$f"
+          cargo build -p videorc-backend --bin videorc-backend
+          cp target/debug/videorc-backend "$RUNNER_TEMP/engine/mid"
           shasum -a 256 "$RUNNER_TEMP"/engine/*
           # The checks themselves are main's.
           git checkout --quiet --force --detach 06c713eb4e6b3d5169def503e3a98dc76e7c3734
           pnpm build:native-preview-addon
       - name: Takes
-        timeout-minutes: 40
+        timeout-minutes: 80
         env:
           EVIDENCE: ${{ runner.temp }}/evidence
           VIDEORC_SMOKE_SKIP_PREBUILD: '1'
@@ -133,20 +141,25 @@ jobs:
           case " \$* " in
             *" run "*" --bin videorc-backend "*)
               which="\$(cat "$RUNNER_TEMP/which")"; echo "\$which" >> "$RUNNER_TEMP/used.txt"
-              [ ! -s "$RUNNER_TEMP/trace-dir" ] || export TRIAL_TRACE_DIR="\$(cat "$RUNNER_TEMP/trace-dir")"
+              if [ -s "$RUNNER_TEMP/trace-dir" ]; then
+                export TRIAL_TRACE_DIR="\$(cat "$RUNNER_TEMP/trace-dir")"
+                exec "$RUNNER_TEMP/engine/\$which" > >(tee -a "\$TRIAL_TRACE_DIR/engine.txt") 2> >(tee -a "\$TRIAL_TRACE_DIR/engine.txt" >&2)
+              fi
               exec "$RUNNER_TEMP/engine/\$which" ;;
           esac
           exec "$real" "\$@"
           SH
           chmod +x "$stub"; cat "$stub"
           n=0
-          for side in main change change main main change change main main change; do
+          for side in main change mid mid change main change main mid mid main change main mid change; do
             n=$((n+1)); echo "$side" > "$RUNNER_TEMP/which"
             for check in live-layout-switch-recording comment-highlight-stream; do
               dir="$EVIDENCE/$(printf %02d $n)-$side-$check"; mkdir -p "$dir"; code=0; echo "$dir" > "$RUNNER_TEMP/trace-dir"
               VIDEORC_SMOKE_OUTPUT_DIR="$dir" node "scripts/smoke-$check-app.mjs" > "$dir/log.txt" 2>&1 || code=$?
               echo "RUN $n $side ($(tail -1 "$RUNNER_TEMP/used.txt")) $check: exit $code, load $(sysctl -n vm.loadavg)"
               grep -E "^Error|quality gate failed" "$dir/log.txt" | cut -c1-300 || true
+              echo "  engine log: $(grep -c "explicit gap" "$dir/engine.txt") holes, $(grep -c "recovered after bounded" "$dir/engine.txt") times a full queue"
+              grep -h "explicit gap" "$dir/engine.txt" | sed $'s/\x1b\\[[0-9;]*m//g' | cut -c1-240 || true
             done
           done
           cat > "$RUNNER_TEMP/holes.mjs" <<'JS'
@@ -164,7 +177,7 @@ jobs:
               const long = gaps.filter(([g]) => g >= 500)
               const side = file.split('/')[0].slice(3).split('-')[0]
               const kind = file.replace(/^[^/]+\//, '').replace(/videorc-session-[\w-]+/, 'recording')
-              ;((kinds[kind] ??= { main: [], change: [] })[side] ??= []).push({ missing, long: long.length, max: Math.max(...gaps.map((g) => g[0])) })
+              ;((kinds[kind] ??= { main: [], change: [], mid: [] })[side] ??= []).push({ missing, long: long.length, max: Math.max(...gaps.map((g) => g[0])) })
               console.log(`${file.split('/')[0]} ${kind}: ${at.length} pictures, ${missing} missing, longest step ${Math.max(...gaps.map((g) => g[0]))} ms, holes of 500 ms or more: ${long.map(([g, t]) => `${g} ms at ${t.toFixed(2)} s`).join(', ') || 'none'}`)
             } catch (error) { console.log(`${file}: NOT READ ${String(error).slice(0, 160)}`) }
           }
@@ -172,11 +185,16 @@ jobs:
           for (const f of readdirSync(root, { recursive: true }).map(String).filter((f) => f.endsWith('.quality.json')).sort()) {
             const m = JSON.parse(readFileSync(`${root}/${f}`, 'utf8')).metrics ?? {}
             const kind = f.replace(/^[^/]+\//, '').replace(/videorc-session-[\w-]+/, 'recording')
-            ;((still[kind] ??= { main: [], change: [] })[f.slice(3).split('-')[0]]).push(Math.round(m.longestFreezeMs ?? 0))
+            ;((still[kind] ??= { main: [], change: [], mid: [] })[f.slice(3).split('-')[0]]).push(m)
           }
           console.log('=== RESULT')
-          for (const [kind, sides] of Object.entries(still)) for (const side of ['main', 'change']) console.log(`longest still picture, ${kind} | ${side}: ${sides[side].join(', ')} ms`)
-          for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change']) {
+          // The automatic repair of a recording starts at more than 1 % off the rate, or at three equal pictures in a row.
+          const repair = (m) => (m.expectedFrames - m.observedFrames > m.expectedFrames * 0.01 ? 'missing' : (m.maxRepeatedFrameRun ?? 0) > 2 ? 'equal pictures' : 'no')
+          for (const [kind, sides] of Object.entries(still)) for (const side of ['main', 'change', 'mid']) {
+            const v = sides[side]
+            console.log(`${kind} | ${side}: longest still picture ${v.map((m) => Math.round(m.longestFreezeMs ?? 0)).join(', ')} ms; missing ${v.map((m) => m.expectedFrames - m.observedFrames).join(', ')}; equal pictures in a row ${v.map((m) => m.maxRepeatedFrameRun).join(', ')}; ${kind.includes('recording') ? `repair would start: ${v.map(repair).join(', ')}` : 'a stream has no repair'}`)
+          }
+          for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change', 'mid']) {
             const v = sides[side]
             console.log(`${kind} | ${side}: ${v.length} files, ${v.filter((x) => x.long).length} with a hole of 500 ms or more, missing pictures ${v.map((x) => x.missing).join(', ')}, longest step ${v.map((x) => x.max).join(', ')} ms`)
           }
@@ -196,23 +214,24 @@ jobs:
             const holes = at.slice(1).map((x, i) => [x.index - at[i].index - 1, at[i].t]).filter(([n]) => n > 0)
             const behind = Math.max(...at.map((x) => x.taken - x.t))
             const over = { 100: 0, 200: 0, 300: 0, 500: 0 }
-            let ahead = 0, late = 0, i = 0
+            let ahead = 0, late = 0, i = 0, run = 0, stretch = 0
             for (let ms = 0; ms < at.at(-1).t + slot; ms++) {
               while (i + 1 < at.length && at[i + 1].t <= ms) i++
               const off = at[i].made - at[i].t - Math.max(0, ms - at[i].t - slot)
               ahead = Math.max(ahead, off); late = Math.min(late, off)
               for (const k of Object.keys(over)) if (Math.abs(off) > Number(k)) over[k]++
+              run = Math.abs(off) > 200 ? run + 1 : 0; stretch = Math.max(stretch, run)
             }
             let still = 0, stillAt = 0, from = 0
             for (let j = 1; j < at.length; j++) if (at[j].picture !== at[from].picture) { if (at[j].t - at[from].t > still) [still, stillAt] = [at[j].t - at[from].t, at[from].t]; from = j }
             const [folder, name] = [file.split('/')[0], file.split('/').at(-1)]
-            const [, side, check] = /^\d+-(main|change)-(.*)$/.exec(folder)
+            const [, side, check] = /^\d+-(main|change|mid)-(.*)$/.exec(folder)
             const role = /trace-(.*?)-?[0-9a-f]{8}-/.exec(name)?.[1] ?? name
-            console.log(`${folder} ${role} ${(at.at(-1).t / 1000).toFixed(1)} s: writer at most ${Math.round(behind)} ms behind; holes ${holes.map(([n, t]) => `${n} pictures at ${(t / 1000).toFixed(2)} s`).join(', ') || 'none'}; picture stands still at most ${Math.round(still)} ms (at ${(stillAt / 1000).toFixed(2)} s); against the sound at most +${Math.round(ahead)} / ${Math.round(late)} ms; more than 100/200/300/500 ms off for ${Object.values(over).join('/')} ms`)
-            ;(((kinds[`${check} ${role}`] ??= { main: [], change: [] })[side]) ??= []).push([Math.round(behind), holes.length, Math.round(still), Math.round(ahead), Math.round(late), over[200]])
+            console.log(`${folder} ${role} ${(at.at(-1).t / 1000).toFixed(1)} s: writer at most ${Math.round(behind)} ms behind; holes ${holes.map(([n, t]) => `${n} pictures at ${(t / 1000).toFixed(2)} s`).join(', ') || 'none'}; picture stands still at most ${Math.round(still)} ms (at ${(stillAt / 1000).toFixed(2)} s); against the sound at most +${Math.round(ahead)} / ${Math.round(late)} ms; more than 100/200/300/500 ms off for ${Object.values(over).join('/')} ms, longest stretch over 200 ms ${stretch} ms`)
+            ;(((kinds[`${check} ${role}`] ??= { main: [], change: [], mid: [] })[side]) ??= []).push([Math.round(behind), holes.length, Math.round(still), Math.round(ahead), Math.round(late), over[200], stretch, over[500]])
           }
-          console.log('=== RESULT LATE (writer behind ms, holes, picture still ms, ahead ms, behind ms, ms more than 200 ms off)')
-          for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change']) console.log(`${kind} | ${side}: ${sides[side].map((v) => `[${v.join(', ')}]`).join(' ')}`)
+          console.log('=== RESULT LATE (writer behind ms, holes, picture still ms, ahead ms, behind ms, ms more than 200 ms off, longest stretch of that, ms more than 500 ms off)')
+          for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change', 'mid']) console.log(`${kind} | ${side}: ${sides[side].map((v) => `[${v.join(', ')}]`).join(' ')}`)
           JS
           node "$RUNNER_TEMP/late.mjs"
       - name: The eight other red checks, once on main
@@ -258,5 +277,6 @@ jobs:
             ${{ runner.temp }}/evidence/**/*.flv
             ${{ runner.temp }}/evidence/**/log.txt
             ${{ runner.temp }}/evidence/**/trace-*.txt
+            ${{ runner.temp }}/evidence/**/engine.txt
           if-no-files-found: warn
           retention-days: 14
