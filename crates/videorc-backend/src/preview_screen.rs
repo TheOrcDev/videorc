@@ -1902,7 +1902,10 @@ fn confirm_cpu_store_current(
 /// A swap counts as over once the next target's generation began. Its
 /// [`SwapAttribution`] lives on for some frames, which a still window never
 /// sends.
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
 fn note_picture_current(guard: &mut PreviewScreenShared, evidence_at: Instant) {
     let swap_in_flight = guard
         .swap_attribution
@@ -8078,6 +8081,7 @@ mod windows {
         let mut last_cpu_readback_at: Option<Instant> = None;
         let mut last_picture_at = Instant::now();
         let mut moved = false;
+        let mut quiet = QuietDisplay::default();
 
         loop {
             if capture_stop_asked(stop_rx) {
@@ -8113,6 +8117,9 @@ mod windows {
                 cadence_gate = WindowsCaptureCadenceGate::new(fps);
                 first_frame_deadline = Instant::now() + Duration::from_secs(8);
                 last_capture_drops = 0;
+                // What the old capture proved says nothing about the black
+                // picture that took its place.
+                quiet = QuietDisplay::default();
                 moved = false;
             }
             // Right after a picture the monitor is asked for more often: a
@@ -8121,10 +8128,18 @@ mod windows {
             let patience = if last_picture_at.elapsed() < Duration::from_millis(100) {
                 Duration::from_millis(10)
             } else {
-                Duration::from_millis(50)
+                QUIET_DISPLAY_POLL
             };
-            let frame = match capture.recv_timeout(patience) {
-                Ok(Some(frame)) => frame,
+            let delivered = match capture.recv_timeout(patience) {
+                Ok(None) if startup_sent => {
+                    quiet_display_picture(&mut capture, shared, &mut quiet, &mut buffer)
+                }
+                delivered => delivered.map(|frame| frame.map(|frame| (frame, None))),
+            };
+            // `checked` is how long the check took to copy its picture, which
+            // is then already in `buffer`.
+            let (frame, checked) = match delivered {
+                Ok(Some(delivered)) => delivered,
                 Ok(None) if !startup_sent && Instant::now() >= first_frame_deadline => {
                     return Err(
                         "Windows Graphics Capture did not deliver its first frame within 8 seconds"
@@ -8147,10 +8162,12 @@ mod windows {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+                quiet.missed_a_frame();
                 continue;
             }
             let capture_drops = capture.dropped_frames();
-            if capture_drops > last_capture_drops {
+            let newest_dropped = capture_drops > last_capture_drops;
+            if newest_dropped {
                 let dropped = capture_drops - last_capture_drops;
                 let mut guard = shared
                     .lock()
@@ -8179,6 +8196,7 @@ mod windows {
                 last_cpu_readback_at.map(|last| last.elapsed()),
             );
             if !cpu_readback_due {
+                quiet.missed_a_frame();
                 continue;
             }
             let expected_len = bgra_frame_len(frame.width, frame.height)
@@ -8190,7 +8208,11 @@ mod windows {
                     .frame_store
                     .checkout_overwrite_buffer(expected_len);
             }
-            let readback_duration = match capture.read_bgra(&frame, &mut buffer) {
+            let copied = match checked {
+                Some(took) => Ok(took),
+                None => capture.read_bgra(&frame, &mut buffer),
+            };
+            let readback_duration = match copied {
                 Ok(duration) => duration,
                 Err(error) if !startup_sent => return Err(error.to_string()),
                 Err(error) => {
@@ -8212,6 +8234,13 @@ mod windows {
                 continue;
             }
             last_cpu_readback_at = Some(Instant::now());
+            // A picture only the check found says nothing good about the
+            // capture: a hung one would pass for a still display.
+            if newest_dropped || checked.is_some() {
+                quiet.missed_a_frame();
+            } else {
+                quiet.delivered(Instant::now());
+            }
             buffer = publish_bgra_readback_frame(
                 shared,
                 sequence,
@@ -8533,6 +8562,203 @@ mod windows {
         sequence
     }
 
+    /// How long a frame, or a check that found the same picture, vouches for
+    /// a quiet display.
+    const QUIET_DISPLAY_PROOF: Duration = Duration::from_secs(5);
+    /// How often a quiet display's picture is said to be current. Health calls a
+    /// Preview late from 50 ms, and a picture waits up to a tick after this.
+    const QUIET_DISPLAY_POLL: Duration = Duration::from_millis(25);
+    /// The least time between two checks.
+    const QUIET_DISPLAY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    const QUIET_DISPLAY_CHECK_TIMEOUT: Duration = Duration::from_millis(250);
+
+    /// Windows Graphics Capture says nothing while a display is still, and
+    /// nothing either when it hangs. So the capture's silence stands for "the
+    /// picture is still right" only for [`QUIET_DISPLAY_PROOF`]; then a check
+    /// has to say so ([`WindowsGraphicsCapture::current_frame`]).
+    ///
+    /// [`WindowsGraphicsCapture::current_frame`]: crate::windows_graphics_capture::WindowsGraphicsCapture::current_frame
+    #[derive(Debug, Default)]
+    struct QuietDisplay {
+        proven_at: Option<Instant>,
+        checked_at: Option<Instant>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum QuietVerdict {
+        /// The stored picture is what the display shows.
+        Current,
+        CheckDue,
+        /// Not known, and too soon to check again.
+        Unknown,
+    }
+
+    impl QuietDisplay {
+        /// The newest frame is the stored picture.
+        fn delivered(&mut self, now: Instant) {
+            self.proven_at = Some(now);
+        }
+
+        /// A frame came and was not stored: the display may look different.
+        fn missed_a_frame(&mut self) {
+            self.proven_at = None;
+        }
+
+        fn checked(&mut self, now: Instant, same: bool) {
+            self.checked_at = Some(now);
+            self.proven_at = same.then_some(now);
+        }
+
+        fn verdict(&self, now: Instant) -> QuietVerdict {
+            let within = |at: Option<Instant>, limit| {
+                at.is_some_and(|at| now.saturating_duration_since(at) < limit)
+            };
+            if within(self.proven_at, QUIET_DISPLAY_PROOF) {
+                QuietVerdict::Current
+            } else if within(self.checked_at, QUIET_DISPLAY_CHECK_INTERVAL) {
+                QuietVerdict::Unknown
+            } else {
+                QuietVerdict::CheckDue
+            }
+        }
+    }
+
+    /// The capture sent nothing for a while: say the stored picture is current
+    /// when that is known. Whether a check has to say so.
+    ///
+    /// Not while hidden or until the first frame after a Show (that wait is the
+    /// gate's), nor beside a direct recording, whose readbacks lag on purpose,
+    /// nor once a reader withdrew the picture: the capture opens again then.
+    fn quiet_display_check_due(
+        guard: &mut PreviewScreenShared,
+        quiet: &QuietDisplay,
+        now: Instant,
+    ) -> bool {
+        if guard.reopen_wanted {
+            return false;
+        }
+        if guard.privacy.view().hidden {
+            note_picture_current(guard, now);
+            return false;
+        }
+        if guard.show_pending_since.is_some() || guard.direct_d3d11_consumers > 0 {
+            return false;
+        }
+        let verdict = quiet.verdict(now);
+        if verdict == QuietVerdict::Current {
+            note_picture_current(guard, now);
+        }
+        verdict == QuietVerdict::CheckDue
+    }
+
+    /// Checks a quiet display when that is due. Returns the display's picture,
+    /// copied into `buffer`, and how long the copy took, when it is not the
+    /// stored one: the capture missed it, and it takes the usual way in,
+    /// through the Hide screen gate. Fails only when the monitor moved or is
+    /// gone.
+    fn quiet_display_picture(
+        capture: &mut crate::windows_graphics_capture::WindowsGraphicsCapture,
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+        quiet: &mut QuietDisplay,
+        buffer: &mut Vec<u8>,
+    ) -> anyhow::Result<
+        Option<(
+            crate::windows_graphics_capture::WindowsCaptureFrame,
+            Option<Duration>,
+        )>,
+    > {
+        use crate::windows_graphics_capture::{ScreenGone, ScreenMoved};
+        let now = Instant::now();
+        if !quiet_display_check_due(
+            &mut shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            quiet,
+            now,
+        ) {
+            return Ok(None);
+        }
+        let checked = capture
+            .current_frame(QUIET_DISPLAY_CHECK_TIMEOUT)
+            .and_then(|frame| {
+                let Some(frame) = frame else { return Ok(None) };
+                let length = bgra_frame_len(frame.width, frame.height).unwrap_or_default();
+                buffer.resize(length, 0);
+                let took = capture.read_bgra(&frame, buffer)?;
+                if !capture.still_on_its_monitor() {
+                    return Err(ScreenMoved.into());
+                }
+                Ok(Some((frame, Some(took))))
+            });
+        let picture = match checked {
+            Ok(picture) => picture,
+            Err(error) if error.is::<ScreenMoved>() || error.is::<ScreenGone>() => {
+                return Err(error);
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "Could not check a quiet Windows display");
+                None
+            }
+        };
+        let same = picture.as_ref().is_some_and(|(frame, _)| {
+            same_picture(shared, frame.width, frame.height, buffer).is_some_and(|same| {
+                confirm_same_picture(
+                    &mut shared
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                    &same,
+                    ScreenFrameTime::DeliveredFrom(now),
+                )
+            })
+        });
+        quiet.checked(Instant::now(), same);
+        Ok(picture.filter(|_| !same))
+    }
+
+    /// The stored frame this one repeats pixel for pixel, if it does. A display
+    /// that shows the Preview redraws for every picture the Preview shows, so
+    /// taking its unchanged frames for new ones would keep both going for ever.
+    fn same_picture(
+        shared: &Arc<StdMutex<PreviewScreenShared>>,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Option<FrameHandle<PreviewScreenPixelFormat>> {
+        let latest = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .frame_store
+            .latest()?;
+        (latest.width == width && latest.height == height && latest.bytes == bytes)
+            .then_some(latest)
+    }
+
+    /// The screen still looks like `same`: says so instead of storing it again.
+    /// Not when Hide screen is on, was on since, or `same` is no longer the
+    /// stored frame; the frame then takes the usual way through the gate.
+    fn confirm_same_picture(
+        guard: &mut PreviewScreenShared,
+        same: &FrameHandle<PreviewScreenPixelFormat>,
+        time: ScreenFrameTime,
+    ) -> bool {
+        let stored = guard
+            .frame_store
+            .latest()
+            .is_some_and(|latest| latest.as_ptr() == same.as_ptr());
+        if !stored
+            || guard.latest_frame_generation != guard.capture_generation
+            || Some(same.storage_identity()) == guard.still_identity
+            || guard.privacy.view().hidden
+            || guard.show_pending_since.is_some()
+        {
+            return false;
+        }
+        let (ScreenFrameTime::Captured(at) | ScreenFrameTime::DeliveredFrom(at)) = time;
+        guard.newest_frame_lost = false;
+        note_picture_current(guard, at);
+        true
+    }
+
     fn publish_bgra_readback_frame(
         shared: &Arc<StdMutex<PreviewScreenShared>>,
         sequence: u64,
@@ -8545,9 +8771,24 @@ mod windows {
         let publish_started_at = Instant::now();
         let frame_len = bytes.len();
         let frame_bytes = frame_len as u64;
+        // Compared outside the lock: a full 1080p picture takes about half a
+        // millisecond, and the compositor reads this store.
+        let same_as = same_picture(shared, width, height, &bytes);
         let mut guard = shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(same) = same_as
+            && confirm_same_picture(&mut guard, &same, time)
+        {
+            let publish_ms = publish_started_at.elapsed().as_secs_f64() * 1000.0;
+            guard.capture_timings.record_valid_frame(
+                0.0,
+                readback_duration.as_secs_f64() * 1000.0,
+                publish_ms,
+                frame_bytes,
+            );
+            return bytes;
+        }
         // Plan 210 S7: through the Hide screen gate, with the WGC frame's time.
         let next_buffer = publish_gated_bgra_frame_at(
             &mut guard,
@@ -8681,6 +8922,153 @@ mod windows {
         }
 
         /// A texture of its own on WARP, as the capture hands them over.
+        /// A display that shows the Preview redraws for each picture of it:
+        /// the same pixels are no new frame, and say the stored one is current.
+        #[test]
+        fn a_frame_with_the_same_pixels_keeps_the_stored_picture() {
+            let shared = Arc::new(StdMutex::new(PreviewScreenShared::with_privacy(Arc::new(
+                ScreenPrivacyGate::default(),
+            ))));
+            let publish = |sequence, bytes, at| {
+                publish_bgra_readback_frame(
+                    &shared,
+                    sequence,
+                    W,
+                    H,
+                    bytes,
+                    Duration::ZERO,
+                    ScreenFrameTime::Captured(at),
+                );
+                let guard = shared.lock().unwrap();
+                (
+                    guard.frame_store.latest().unwrap().sequence,
+                    guard.confirmed_current_at,
+                )
+            };
+            let start = Instant::now();
+            let after = |ms| start + Duration::from_millis(ms);
+            assert_eq!(publish(1, live(10), start), (1, None));
+            assert_eq!(publish(2, live(10), after(33)), (1, Some(after(33))));
+            assert_eq!(publish(3, live(11), after(66)).0, 3, "one changed pixel");
+            assert_eq!(publish(4, live(11), after(99)), (3, Some(after(99))));
+            // A lost frame in between: the next one with these pixels proves
+            // the stored picture right again.
+            shared.lock().unwrap().newest_frame_lost = true;
+            assert_eq!(publish(5, live(11), after(132)), (3, Some(after(132))));
+            assert!(!shared.lock().unwrap().newest_frame_lost);
+        }
+
+        /// The Hide screen gate decides alone while hidden and until the first
+        /// frame after a Show, even when a frame has the still's own pixels.
+        #[test]
+        fn the_same_pixels_never_bypass_the_hide_screen_gate() {
+            let (gate, shared) = hidden_store();
+            let publish = |sequence, bytes| {
+                publish_bgra_readback_frame(
+                    &shared,
+                    sequence,
+                    W,
+                    H,
+                    bytes,
+                    Duration::ZERO,
+                    ScreenFrameTime::Captured(Instant::now()),
+                );
+            };
+            publish(1, live(10));
+            gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+            assert!(frost_cpu_store_now(&mut shared.lock().unwrap()));
+            let confirm = |at| {
+                let stored = shared.lock().unwrap().frame_store.latest().unwrap();
+                let same = same_picture(&shared, W, H, &stored.bytes).expect("its own pixels");
+                confirm_same_picture(
+                    &mut shared.lock().unwrap(),
+                    &same,
+                    ScreenFrameTime::Captured(at),
+                )
+            };
+            assert!(!confirm(Instant::now()), "hidden");
+            gate.show();
+            assert!(!confirm(Instant::now()), "the still after a Show");
+            std::thread::sleep(Duration::from_millis(2));
+            publish(2, live(10));
+            assert_eq!(on_air(&shared).bytes, live(10));
+            assert!(confirm(Instant::now()), "live again");
+        }
+
+        /// W141: a reader withdrew the picture when the displays changed. The
+        /// black one in its place is not what the monitor shows, whatever the
+        /// capture or a check that was under way proved about the one before.
+        #[test]
+        fn nothing_vouches_for_the_black_picture_after_a_display_change() {
+            let (gate, shared) = hidden_store();
+            let start = Instant::now();
+            publish_bgra_readback_frame(
+                &shared,
+                1,
+                W,
+                H,
+                live(10),
+                Duration::ZERO,
+                ScreenFrameTime::Captured(start),
+            );
+            let mut quiet = QuietDisplay::default();
+            quiet.delivered(start);
+            let due = |quiet: &QuietDisplay, at| {
+                let mut guard = shared.lock().unwrap();
+                let due = quiet_display_check_due(&mut guard, quiet, at);
+                (due, guard.confirmed_current_at)
+            };
+            let after = |ms| start + Duration::from_millis(ms);
+            assert_eq!(due(&quiet, after(25)), (false, Some(after(25))));
+
+            let same = same_picture(&shared, W, H, &live(10)).expect("its own pixels");
+            {
+                let mut guard = shared.lock().unwrap();
+                assert!(withdraw_unproven_picture(&mut guard, after(30)));
+                guard.reopen_wanted = true;
+                assert!(
+                    !confirm_same_picture(
+                        &mut guard,
+                        &same,
+                        ScreenFrameTime::DeliveredFrom(after(40))
+                    ),
+                    "a check that began before the change"
+                );
+            }
+            let before = shared.lock().unwrap().confirmed_current_at;
+            assert_eq!(due(&quiet, after(50)), (false, before), "not reopened yet");
+
+            // The capture opened again and has not sent a picture yet.
+            shared.lock().unwrap().reopen_wanted = false;
+            assert_eq!(
+                due(&QuietDisplay::default(), after(60)),
+                (true, before),
+                "only a check may say what the monitor shows"
+            );
+            gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+            assert!(!due(&quiet, after(70)).0, "no check while hidden");
+        }
+
+        #[test]
+        fn a_quiet_display_is_current_only_while_something_vouches_for_it() {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let mut quiet = QuietDisplay::default();
+            assert_eq!(quiet.verdict(start), QuietVerdict::CheckDue);
+            quiet.delivered(start);
+            assert_eq!(quiet.verdict(at(4_999)), QuietVerdict::Current);
+            assert_eq!(quiet.verdict(at(5_000)), QuietVerdict::CheckDue);
+            quiet.checked(at(5_000), true);
+            assert_eq!(quiet.verdict(at(9_999)), QuietVerdict::Current);
+            // Another picture, or no answer: not current, and one check a second.
+            quiet.checked(at(10_000), false);
+            assert_eq!(quiet.verdict(at(10_001)), QuietVerdict::Unknown);
+            assert_eq!(quiet.verdict(at(11_000)), QuietVerdict::CheckDue);
+            quiet.delivered(at(11_000));
+            quiet.missed_a_frame();
+            assert_ne!(quiet.verdict(at(11_001)), QuietVerdict::Current);
+        }
+
         fn texture() -> crate::frame_store::RetainedD3D11Texture {
             use ::windows::Win32::Foundation::HMODULE;
             use ::windows::Win32::Graphics::Direct3D::{
