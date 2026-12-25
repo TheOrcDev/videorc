@@ -17005,10 +17005,15 @@ mod mix_tests {
             playout_delay: Duration,
         ) -> Self {
             use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
+            // Before the start is set: computing a voice can take a second, and a
+            // mix that starts later than that refuses what waits beyond its first
+            // second.
+            let sound: Vec<_> = (0..480_000).map(microphone).collect();
             let epoch = Instant::now() + Duration::from_millis(200);
+            let packets = signal_packets(epoch, 0, sound.len(), packet_frames, |at| sound[at]);
             let bus = start_bus_with_stall(
                 epoch,
-                Some(signal_packets(epoch, 0, 480_000, packet_frames, microphone)),
+                Some(packets),
                 settings,
                 SessionAudioOptions {
                     echo_guard: false,
@@ -17093,10 +17098,10 @@ mod mix_tests {
     }
 
     /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
-    /// The buffer that covers Stop arrives 10 ms later still.
+    /// The buffer that covers Stop arrives 20 ms later still.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
-        const PACKET: usize = 1_920;
+        const PACKET: usize = 2_400;
         let stop_sample = 40 * PACKET + 480;
         let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
         let run = SeparateFilesBus::start(PACKET, (left_at, Duration::MAX)).await;
