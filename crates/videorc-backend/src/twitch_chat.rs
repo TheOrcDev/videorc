@@ -587,6 +587,7 @@ impl TwitchAvatarCache {
             .query(&[("id", user_id)])
             .bearer_auth(access_token)
             .header("Client-Id", &config.client_id)
+            .timeout(Duration::from_secs(5))
             .send()
             .await
             .ok()
@@ -980,14 +981,7 @@ fn normalize_notification(
             timestamp,
             received_at,
         )),
-        "channel.follow" => normalize_follow(
-            event,
-            message_id,
-            session_id,
-            target_id,
-            timestamp,
-            received_at,
-        ),
+        "channel.follow" => normalize_follow(event, session_id, target_id, timestamp, received_at),
         BITS_USE_TYPE => normalize_bits_use(
             event,
             message_id,
@@ -1104,24 +1098,31 @@ fn follow_subscription_body(broadcaster_user_id: &str, session_id: &str) -> Valu
     })
 }
 
-/// A follow as an Activity row; it never shows in the chat list.
+/// A follow as an Activity row; it never shows in the chat list. `event` is
+/// a `channel.follow` event or one entry of Get Channel Followers: both name
+/// the follower with the same fields. The row's id is the person, so the two
+/// ways never make two rows, and neither does an unfollow and a refollow. A
+/// follow that names nobody makes no row.
 fn normalize_follow(
     event: &Value,
-    message_id: &str,
     session_id: &str,
     target_id: Option<&str>,
     timestamp: Option<&str>,
     received_at: &str,
 ) -> Option<LiveChatMessage> {
-    let user_id = event["user_id"].as_str()?.to_string();
-    let name = event["user_name"]
-        .as_str()
-        .or_else(|| event["user_login"].as_str())
-        .unwrap_or("Someone")
-        .to_string();
+    let text = |field: &str| {
+        event[field]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    let user_id = text("user_id")?;
+    let handle = text("user_login");
+    let name = text("user_name").or_else(|| handle.clone())?;
     let followed_at = event["followed_at"].as_str().or(timestamp);
     let mut message = base_message(
-        format!("follow:{message_id}"),
+        format!("follow:{user_id}"),
         session_id,
         target_id,
         followed_at,
@@ -1131,15 +1132,129 @@ fn normalize_follow(
     message.author_id = Some(user_id);
     message.author_name = name;
     message.event_type = LiveChatEventType::Follow;
-    message.details = Some(LiveChatEventDetails::Follow {
-        handle: event["user_login"]
-            .as_str()
-            .map(str::trim)
-            .filter(|login| !login.is_empty())
-            .map(ToOwned::to_owned),
-    });
+    message.details = Some(LiveChatEventDetails::Follow { handle });
     message.raw_provider_type = Some("channel.follow".to_string());
     Some(message)
+}
+
+/// How often the connector reads Twitch's follower list for follows whose
+/// event never came.
+#[cfg(not(test))]
+const FOLLOWER_CATCH_UP: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const FOLLOWER_CATCH_UP: Duration = Duration::from_millis(50);
+/// Followers named per read; the next read names the rest, so a wave of
+/// follows never keeps the socket waiting long.
+const FOLLOWER_CATCH_UP_MAX: usize = 20;
+
+/// Names the followers `channel.follow` missed. Twitch replays nothing that
+/// happened while a socket was down and sometimes sends no event for a follow
+/// its own list shows, so the newest followers are read from Get Channel
+/// Followers, which names them under the same `moderator:read:followers`
+/// permission. The first read only says who was there already.
+#[derive(Default)]
+struct FollowerCatchUp {
+    /// The newest follow the first read saw, by Twitch's clock; `None` until
+    /// a read succeeds.
+    since: Option<chrono::DateTime<chrono::Utc>>,
+    checked_at: Option<Instant>,
+    /// Everyone this stream has named, by the event or the list. Kept apart
+    /// from [`SeenMessages`], which a busy chat empties while the list still
+    /// shows the same people.
+    named: HashSet<String>,
+}
+
+impl FollowerCatchUp {
+    fn due(&self) -> bool {
+        self.checked_at
+            .is_none_or(|checked_at| checked_at.elapsed() >= FOLLOWER_CATCH_UP)
+    }
+
+    /// `true` the first time this stream names `message`'s author.
+    fn claim(&mut self, message: &LiveChatMessage) -> bool {
+        message
+            .author_id
+            .as_ref()
+            .is_some_and(|follower| self.named.insert(follower.clone()))
+    }
+
+    /// The follows of one list read that began after the first read, oldest
+    /// first.
+    fn new_follows(&mut self, body: &Value) -> Vec<Value> {
+        let Some(entries) = body["data"].as_array() else {
+            return Vec::new();
+        };
+        let mut follows: Vec<(chrono::DateTime<chrono::Utc>, &Value)> = entries
+            .iter()
+            .filter_map(|entry| {
+                let at = chrono::DateTime::parse_from_rfc3339(entry["followed_at"].as_str()?);
+                Some((at.ok()?.with_timezone(&chrono::Utc), entry))
+            })
+            .collect();
+        follows.sort_by_key(|(at, _)| *at);
+        let Some(since) = self.since else {
+            let newest = follows
+                .last()
+                .map_or(chrono::DateTime::<chrono::Utc>::MIN_UTC, |(at, _)| *at);
+            self.since = Some(newest);
+            // The list counts in whole seconds: these were there already,
+            // anyone else of the same second is new.
+            self.named.extend(
+                follows
+                    .iter()
+                    .filter(|(at, _)| *at == newest)
+                    .filter_map(|(_, entry)| entry["user_id"].as_str())
+                    .map(ToOwned::to_owned),
+            );
+            return Vec::new();
+        };
+        follows
+            .into_iter()
+            .filter(|(at, entry)| {
+                *at >= since
+                    && entry["user_id"]
+                        .as_str()
+                        .is_some_and(|follower| !self.named.contains(follower))
+            })
+            .take(FOLLOWER_CATCH_UP_MAX)
+            .map(|(_, entry)| entry.clone())
+            .collect()
+    }
+
+    /// One read. A failure names nobody and the next read tries again.
+    async fn read(
+        &mut self,
+        client: &reqwest::Client,
+        config: &TwitchChatConfig,
+        access_token: &str,
+    ) -> Vec<Value> {
+        self.checked_at = Some(Instant::now());
+        let base = config
+            .api_base_url
+            .as_deref()
+            .unwrap_or(TWITCH_API_BASE_URL)
+            .trim_end_matches('/');
+        let Some(response) = client
+            .get(format!("{base}/helix/channels/followers"))
+            .query(&[
+                ("broadcaster_id", config.broadcaster_user_id.as_str()),
+                ("first", "100"),
+            ])
+            .bearer_auth(access_token)
+            .header("Client-Id", &config.client_id)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .ok()
+            .filter(|response| response.status().is_success())
+        else {
+            return Vec::new();
+        };
+        match response.json::<Value>().await {
+            Ok(body) => self.new_follows(&body),
+            Err(_) => Vec::new(),
+        }
+    }
 }
 
 /// Twitch Power-ups paid with bits, and cheers (plan 162).
@@ -1774,6 +1889,72 @@ async fn subscribe_socket(
 pub const TWITCH_SIGN_IN_EXPIRED: &str =
     "Twitch sign-in expired. Reconnect Twitch to keep live comments.";
 
+/// Delivers one row with its author's avatar (EventSub carries none: one
+/// Helix read per chatter), holding it until comments storage takes it.
+async fn deliver_with_avatar(
+    state: &AppState,
+    (session_id, session_generation): (&str, u64),
+    config: &TwitchChatConfig,
+    access_token: &str,
+    client: &reqwest::Client,
+    avatars: &mut TwitchAvatarCache,
+    mut message: LiveChatMessage,
+) -> std::result::Result<(), SessionOutcome> {
+    if message.author_avatar_url.is_none()
+        && let Some(author_id) = message.author_id.clone()
+    {
+        message.author_avatar_url = avatars
+            .lookup(client, config, access_token, &author_id)
+            .await;
+    }
+    let mut persistence_backoff_ms = MIN_BACKOFF_MS;
+    let mut waited_for_storage = false;
+    loop {
+        match try_deliver_message(state, session_generation, message.clone()).await {
+            Ok(()) => break,
+            Err(error) if error.is_terminal() => {
+                return Err(SessionOutcome::Fatal(format!(
+                    "Twitch live chat stopped because comments storage failed: {error}"
+                )));
+            }
+            Err(error) => {
+                // EventSub WebSockets do not guarantee notification
+                // replay. Retain this exact normalized message locally,
+                // release global delivery ordering between attempts, and
+                // retry it before reading a later Twitch frame.
+                waited_for_storage = true;
+                set_provider_and_emit(
+                    state,
+                    session_id,
+                    session_generation,
+                    StreamPlatform::Twitch,
+                    config.target_id.as_deref(),
+                    LiveChatProviderConnectionState::Waiting,
+                    &format!(
+                        "Waiting for comments storage before accepting more Twitch messages: {error}"
+                    ),
+                )
+                .await;
+                sleep(Duration::from_millis(persistence_backoff_ms)).await;
+                persistence_backoff_ms = next_backoff_ms(persistence_backoff_ms);
+            }
+        }
+    }
+    if waited_for_storage {
+        set_provider_and_emit(
+            state,
+            session_id,
+            session_generation,
+            StreamPlatform::Twitch,
+            config.target_id.as_deref(),
+            LiveChatProviderConnectionState::Connected,
+            "Twitch live chat connected; comments storage recovered.",
+        )
+        .await;
+    }
+    Ok(())
+}
+
 /// One EventSub socket. `subscribe` is false for a socket opened from a
 /// Twitch `session_reconnect` URL: its subscriptions carry over, and making
 /// them again would be refused.
@@ -1826,6 +2007,7 @@ async fn run_eventsub_session(
     avatars: &mut TwitchAvatarCache,
     points_name: &mut ChannelPointsName,
     extras_live: &mut ExtraEvents,
+    catch_up: &mut FollowerCatchUp,
     welcomed_at: &mut Option<std::time::Instant>,
 ) -> SessionOutcome {
     let (session_id, session_generation) = session_owner;
@@ -1868,6 +2050,8 @@ async fn run_eventsub_session(
                         }
                     }
                     socket_session_id = Some(socket_session);
+                    // Read at once: a follow while no socket was open has no event.
+                    catch_up.checked_at = None;
                     extra_scopes_checked_at = std::time::Instant::now();
                     set_provider_and_emit(
                         state,
@@ -1897,6 +2081,8 @@ async fn run_eventsub_session(
                         config.target_id.as_deref(),
                         &now,
                     ) && !seen.contains(&message.provider_message_id)
+                        && (message.event_type != LiveChatEventType::Follow
+                            || catch_up.claim(&message))
                     {
                         // A redemption says the channel's own name for its
                         // points (plan 163): read once, on the first one.
@@ -1907,63 +2093,19 @@ async fn run_eventsub_session(
                             let name = points_name.get(state, client, config).await;
                             stamp_points_name(&mut message, name);
                         }
-                        // EventSub carries no avatar; backfill once per chatter
-                        // (Comments window upgrade S1).
-                        if message.author_avatar_url.is_none()
-                            && let Some(author_id) = message.author_id.clone()
-                        {
-                            message.author_avatar_url = avatars
-                                .lookup(client, config, token.current(), &author_id)
-                                .await;
-                        }
                         let provider_message_id = message.provider_message_id.clone();
-                        let mut persistence_backoff_ms = MIN_BACKOFF_MS;
-                        let mut waited_for_storage = false;
-                        loop {
-                            match try_deliver_message(state, session_generation, message.clone())
-                                .await
-                            {
-                                Ok(()) => break,
-                                Err(error) if error.is_terminal() => {
-                                    return SessionOutcome::Fatal(format!(
-                                        "Twitch live chat stopped because comments storage failed: {error}"
-                                    ));
-                                }
-                                Err(error) => {
-                                    // EventSub WebSockets do not guarantee notification
-                                    // replay. Retain this exact normalized message locally,
-                                    // release global delivery ordering between attempts, and
-                                    // retry it before reading a later Twitch frame.
-                                    waited_for_storage = true;
-                                    set_provider_and_emit(
-                                        state,
-                                        session_id,
-                                        session_generation,
-                                        StreamPlatform::Twitch,
-                                        config.target_id.as_deref(),
-                                        LiveChatProviderConnectionState::Waiting,
-                                        &format!(
-                                            "Waiting for comments storage before accepting more Twitch messages: {error}"
-                                        ),
-                                    )
-                                    .await;
-                                    sleep(Duration::from_millis(persistence_backoff_ms)).await;
-                                    persistence_backoff_ms =
-                                        next_backoff_ms(persistence_backoff_ms);
-                                }
-                            }
-                        }
-                        if waited_for_storage {
-                            set_provider_and_emit(
-                                state,
-                                session_id,
-                                session_generation,
-                                StreamPlatform::Twitch,
-                                config.target_id.as_deref(),
-                                LiveChatProviderConnectionState::Connected,
-                                "Twitch live chat connected; comments storage recovered.",
-                            )
-                            .await;
+                        if let Err(outcome) = deliver_with_avatar(
+                            state,
+                            session_owner,
+                            config,
+                            token.current(),
+                            client,
+                            avatars,
+                            message,
+                        )
+                        .await
+                        {
+                            return outcome;
                         }
                         seen.insert(provider_message_id);
                     }
@@ -1986,6 +2128,32 @@ async fn run_eventsub_session(
             }
             Message::Close(_) => return SessionOutcome::Reconnect(None),
             _ => {}
+        }
+        // Followers the event missed, by name (Twitch's own list).
+        if extras_live.follows && socket_session_id.is_some() && catch_up.due() {
+            let access_token = token.ensure_fresh(state, client).await.to_string();
+            for follow in catch_up.read(client, config, &access_token).await {
+                let now = chrono::Utc::now().to_rfc3339();
+                let Some(message) =
+                    normalize_follow(&follow, session_id, config.target_id.as_deref(), None, &now)
+                        .filter(|message| catch_up.claim(message))
+                else {
+                    continue;
+                };
+                if let Err(outcome) = deliver_with_avatar(
+                    state,
+                    session_owner,
+                    config,
+                    &access_token,
+                    client,
+                    avatars,
+                    message,
+                )
+                .await
+                {
+                    return outcome;
+                }
+            }
         }
         // A scope can arrive mid-stream (Show who followed, the Activity
         // reconnect): add its events to this socket without a new Go Live.
@@ -2077,6 +2245,7 @@ pub async fn run_twitch_chat_connector(
     let mut avatars = TwitchAvatarCache::default();
     let mut points_name = ChannelPointsName::default();
     let mut extras_live = ExtraEvents::default();
+    let mut catch_up = FollowerCatchUp::default();
     loop {
         let mut welcomed_at = None;
         match run_eventsub_session(
@@ -2091,6 +2260,7 @@ pub async fn run_twitch_chat_connector(
             &mut avatars,
             &mut points_name,
             &mut extras_live,
+            &mut catch_up,
             &mut welcomed_at,
         )
         .await
@@ -2120,7 +2290,7 @@ pub async fn run_twitch_chat_connector(
             }
             SessionOutcome::Fatal(message) => {
                 if extras_live.follows {
-                    // No named follows from here on: counts show again.
+                    // No named follows from here on.
                     crate::audience::set_named_follows(
                         &state,
                         &session_id,
@@ -2800,7 +2970,7 @@ mod tests {
         assert_eq!(row.author_id.as_deref(), Some("1234"));
         assert_eq!(row.message_text, "Cool_User followed");
         assert_eq!(row.published_at, "2026-09-24T10:04:00.123456789Z");
-        assert_eq!(row.provider_message_id, "follow:delivery-9");
+        assert_eq!(row.provider_message_id, "follow:1234");
     }
 
     #[tokio::test]
@@ -3352,6 +3522,159 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    #[test]
+    fn a_wave_of_follows_is_named_over_several_reads() {
+        let list = |count: usize| {
+            let data: Vec<Value> = (0..count)
+                .map(|id| {
+                    json!({
+                        "user_id": id.to_string(),
+                        "user_login": format!("fan{id}"),
+                        "user_name": format!("Fan{id}"),
+                        "followed_at": format!("2026-12-24T17:00:{:02}Z", id),
+                    })
+                })
+                .rev()
+                .collect();
+            json!({ "total": count, "data": data })
+        };
+        let mut catch_up = FollowerCatchUp::default();
+        assert!(catch_up.new_follows(&list(0)).is_empty(), "the first read");
+        let mut named = Vec::new();
+        for _ in 0..3 {
+            for follow in catch_up.new_follows(&list(30)) {
+                let row = normalize_follow(&follow, "session-1", None, None, "now").unwrap();
+                assert!(catch_up.claim(&row));
+                named.push(row.author_name);
+            }
+        }
+        let everyone: Vec<String> = (0..30).map(|id| format!("Fan{id}")).collect();
+        assert_eq!(named, everyone, "oldest first, once each");
+    }
+
+    #[test]
+    fn a_follow_without_a_name_makes_no_row() {
+        for event in [
+            json!({ "user_id": "987", "followed_at": "2026-12-24T17:00:00Z" }),
+            json!({ "user_id": "987", "user_login": "", "user_name": " " }),
+        ] {
+            assert!(
+                normalize_test("channel.follow", &event).is_none(),
+                "{event}"
+            );
+        }
+    }
+
+    /// Twitch as the owner's stream met it (24 Dec 2026): the list names
+    /// followers the event never announced. The first read already holds
+    /// `EarlyBird`; then `QuietFan` follows with no event, and `CoolViewer`
+    /// is on the list before their own event arrives.
+    #[tokio::test]
+    async fn a_follower_the_event_missed_is_named_from_the_list_and_nobody_twice() {
+        let entry = |id: &str, login: &str, name: &str, at: &str| json!({ "user_id": id, "user_login": login, "user_name": name, "followed_at": at });
+        let early = entry("1", "earlybird", "EarlyBird", "2026-09-28T09:00:00Z");
+        // The same second as the newest one of the first read.
+        let quiet = entry("2", "quietfan", "QuietFan", "2026-09-28T09:00:00Z");
+        let cool = entry("987", "coolviewer", "CoolViewer", "2026-09-28T10:00:00Z");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let list_reads = reads.clone();
+        let app = Router::new()
+            .route(
+                "/eventsub",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let welcome = json!({
+                            "metadata": { "message_type": "session_welcome" },
+                            "payload": { "session": { "id": "socket-1" } }
+                        });
+                        let keepalive = json!({
+                            "metadata": { "message_type": "session_keepalive" },
+                            "payload": {}
+                        });
+                        let _ = socket
+                            .send(AxumMessage::Text(welcome.to_string().into()))
+                            .await;
+                        for tick in 0..400 {
+                            sleep(Duration::from_millis(20)).await;
+                            let frame = if tick == 25 {
+                                follow_frame()
+                            } else {
+                                keepalive.to_string()
+                            };
+                            if socket.send(AxumMessage::Text(frame.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    })
+                }),
+            )
+            .route(
+                "/helix/eventsub/subscriptions",
+                post(|| async { (StatusCode::ACCEPTED, Json(json!({ "data": [] }))) }),
+            )
+            .route("/helix/users", get(mock_users))
+            .route(
+                "/helix/channels/followers",
+                get(move || {
+                    let first = list_reads.fetch_add(1, Ordering::SeqCst) == 0;
+                    let data = if first {
+                        vec![early.clone()]
+                    } else {
+                        vec![cool.clone(), quiet.clone(), early.clone()]
+                    };
+                    async move { Json(json!({ "total": data.len(), "data": data })) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let state = test_state();
+        state
+            .database
+            .ensure_fake_live_chat_session("session-1")
+            .unwrap();
+        let session_generation = {
+            let mut coordinator = state.live_chat.lock().await;
+            coordinator.start_session("session-1".to_string(), vec![twitch_provider_row()]);
+            coordinator.session_generation()
+        };
+        let mut config = expiring_config(
+            format!("http://{addr}"),
+            format!("ws://{addr}/eventsub"),
+            crate::session_token::SessionTokenSource::Fixed,
+        );
+        config.follow_events = true;
+        let connector = tokio::spawn(run_twitch_chat_connector(
+            state.clone(),
+            "session-1".to_string(),
+            session_generation,
+            config,
+        ));
+        // At most one read per frame, so these outlast the event (frame 26).
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while reads.load(Ordering::SeqCst) < 30 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the follower list reads"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+        connector.abort();
+
+        let names: Vec<String> = current_status(&state)
+            .await
+            .messages
+            .iter()
+            .filter(|message| message.event_type == LiveChatEventType::Follow)
+            .map(|message| message.author_name.clone())
+            .collect();
+        assert_eq!(names, ["QuietFan", "CoolViewer"]);
     }
 
     // Plan 071, S2: a follow is a named row with the follower's Helix avatar,

@@ -2296,6 +2296,8 @@ impl<B: StudioBackend> Studio<B> {
                 &self.config.logger,
                 "transaction committed",
             );
+            let armed = capture_config::simulcast_armed(&inner.capture.config);
+            inner.note_second_camera(armed);
             restore
         };
         self.publish();

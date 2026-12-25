@@ -221,7 +221,9 @@ async fn commit_cut(
 pub(crate) mod tests {
     use std::time::Duration;
 
-    use videorc_protocol::cameras::{CamerasReadySetParams, PoolCameraState, ReadyCamera};
+    use videorc_protocol::cameras::{
+        CamerasReadySetParams, CamerasStatus, PoolCameraState, ReadyCamera,
+    };
 
     use super::*;
     use crate::camera_fixture::numbered_fixture_device_id;
@@ -397,6 +399,51 @@ pub(crate) mod tests {
             ],
             "a cut never opens a camera"
         );
+        shutdown_preview_camera(&state).await;
+    }
+
+    /// A look at the cameras that began before a cut is never told after one
+    /// that began after it: the list would name the camera that has just left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_cut_nobody_is_told_that_the_camera_before_is_on_stream() {
+        let (state, first, second) = two_cameras_on_air().await;
+        let on_stream = |status: &CamerasStatus| -> Vec<String> {
+            let cameras = status.cameras.iter().filter(|camera| camera.on_stream);
+            cameras.map(|camera| camera.camera_id.clone()).collect()
+        };
+        let mut events = state.events.subscribe();
+        let looks: Vec<_> = (0..6)
+            .map(|_| {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    loop {
+                        cameras_status(&state).await;
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+        for round in 0..60 {
+            let camera_id = if round % 2 == 0 { &second } else { &first };
+            cut_to_camera(&state, camera_id).await.unwrap();
+            for _ in 0..5 {
+                let told = on_stream(&cameras_status(&state).await);
+                assert_eq!(told, [camera_id.as_str()], "round {round}: the answer");
+            }
+            let mut told = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if event.event == "cameras.status.changed" {
+                    told.push(on_stream(&serde_json::from_value(event.payload).unwrap()));
+                }
+            }
+            // The camera before may be told until the first word of the cut.
+            told.dedup();
+            assert!(told.len() <= 2, "round {round}: the events {told:?}");
+            assert_eq!(told.last().unwrap(), &[camera_id.as_str()], "round {round}");
+        }
+        for look in looks {
+            look.abort();
+        }
         shutdown_preview_camera(&state).await;
     }
 

@@ -315,6 +315,9 @@ pub struct CameraPool {
     state: Arc<StdMutex<PoolState>>,
     changed: Arc<Notify>,
     published: Arc<StdMutex<CamerasStatus>>,
+    /// One look at a time, from asking who is on air to publishing it: an
+    /// older look never replaces a newer one.
+    publishing: Arc<Mutex<()>>,
     /// One keeper pass at a time: `cameras.ready.set` runs one itself.
     pass: Arc<Mutex<()>>,
     #[cfg(test)]
@@ -356,6 +359,7 @@ impl Default for CameraPool {
             })),
             changed: Arc::new(Notify::new()),
             published: Arc::new(StdMutex::new(CamerasStatus::default())),
+            publishing: Arc::new(Mutex::new(())),
             pass: Arc::new(Mutex::new(())),
             #[cfg(test)]
             installs: Arc::default(),
@@ -1233,7 +1237,7 @@ async fn keep_once(state: &AppState) {
     open_and_close(state, &used.all).await;
     state.cameras.hold_cameras(state).await;
     settle_consumers(state).await;
-    publish_if_changed(state, &used).await;
+    publish_if_changed(state).await;
 }
 
 /// A switch to another camera that came to nothing leaves the scene on a
@@ -1664,8 +1668,7 @@ async fn settle_consumers(state: &AppState) {
 
 /// `cameras.status`.
 pub async fn cameras_status(state: &AppState) -> CamerasStatus {
-    let used = crate::compositor::cameras_in_use(state).await;
-    publish_if_changed(state, &used).await;
+    publish_if_changed(state).await;
     state
         .cameras
         .published
@@ -1674,8 +1677,11 @@ pub async fn cameras_status(state: &AppState) -> CamerasStatus {
         .clone()
 }
 
-async fn publish_if_changed(state: &AppState, used: &CamerasInUse) {
-    let cameras = read_cameras(state, used).await;
+async fn publish_if_changed(state: &AppState) {
+    let _publishing = state.cameras.publishing.lock().await;
+    // Asked again here: a cut may have landed since the caller's own look.
+    let used = crate::compositor::cameras_in_use(state).await;
+    let cameras = read_cameras(state, &used).await;
     let changed = {
         let mut published = state
             .cameras

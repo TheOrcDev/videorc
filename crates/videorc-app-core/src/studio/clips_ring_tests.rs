@@ -115,6 +115,31 @@ fn waits_without_trying_while_record_is_blocked_or_a_source_isnt_ready() {
     assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
 }
 
+/// Plan 279: a scene the ring can't record at this setting. It stays off, the
+/// bell says why once, and it starts by itself with one plain camera again.
+#[test]
+fn a_scene_it_cannot_record_keeps_it_off_and_says_why_once() {
+    let mut ring = armed();
+    let refused = StudioFacts {
+        wait: Some(ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA)),
+        ..facts()
+    };
+    ring.note_gate(false, refused.wait, true);
+    assert_eq!(
+        ring.pass(&refused),
+        Some(ClipsCommand::NotifyCouldNotStart(
+            clips::copy::RECORDS_ONE_CAMERA.to_string()
+        ))
+    );
+    assert_eq!(ring.pass(&refused), None, "once");
+    assert!(!ring.start_in_flight());
+    assert_eq!(
+        ring.note_gate(false, None, true),
+        [ClipsCommand::Schedule(PASS_DELAY)]
+    );
+    assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+}
+
 #[test]
 fn never_starts_while_a_layout_transaction_awaits_its_proof() {
     // #1640, the first order: a scene change goes out, then the ring would
