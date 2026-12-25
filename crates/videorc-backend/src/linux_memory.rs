@@ -2,10 +2,11 @@
 //!
 //! glibc keeps freed blocks in its heaps, one heap for each busy thread. After
 //! cameras, scene changes and recordings that was 130 to 250 MB, with only
-//! about 15 MB in use. So a trim follows when a camera or the Preview closed
-//! or a recording or live session ended: once, [`QUIET`] after the last of
-//! them, and never while a recording or live session runs or finalizes. Clips
-//! doesn't hold it back, since it runs whenever Videorc is open.
+//! about 15 MB in use. So a trim follows when a camera, the Preview or the
+//! Library's player closed, or a recording or live session ended: once,
+//! [`QUIET`] after the last of them, and never while a recording or live
+//! session runs or finalizes. Clips doesn't hold it back, since it runs
+//! whenever Videorc is open.
 //!
 //! `M_ARENA_MAX` would make glibc keep less from the start. It isn't used:
 //! in three comparisons recording took more processor time with it.
@@ -20,8 +21,8 @@ use crate::state::AppState;
 /// Cameras close and sessions end in groups; one trim serves them all.
 const QUIET: Duration = Duration::from_secs(2);
 
-/// A camera or the Preview closed or a session ended: give freed memory back
-/// soon. Not while Videorc quits: then all of it goes back anyway.
+/// Something that held pictures closed, or a session ended: give freed memory
+/// back soon. Not while Videorc quits: then all of it goes back anyway.
 pub fn give_back_soon(state: &AppState) {
     let work = Arc::clone(&state.ffmpeg_work);
     if work.shutting_down() {
@@ -43,15 +44,19 @@ fn ask(work: &FfmpegWorkCoordinator) -> u64 {
 /// Waits for the quiet moment. False when a newer request took over or Videorc
 /// quits.
 async fn last_and_quiet(request: u64, work: &FfmpegWorkCoordinator) -> bool {
+    let over = || work.memory_requests.load(Ordering::Relaxed) != request || work.shutting_down();
     loop {
         tokio::time::sleep(QUIET).await;
-        if work.memory_requests.load(Ordering::Relaxed) != request || work.shutting_down() {
+        if over() {
             return false;
         }
         if !work.session_runs() {
             return true;
         }
         work.wait_until_no_session().await;
+        if over() {
+            return false;
+        }
     }
 }
 
@@ -128,6 +133,20 @@ mod tests {
         assert!(!cut.is_finished(), "not during a cloud show");
         drop(live);
         assert!(cut.await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_overtaken_request_ends_with_the_session() {
+        let work = Arc::new(FfmpegWorkCoordinator::new());
+        let recording = work.begin_capture_when_available().await;
+        let first = asked(&work);
+        after(3).await;
+        let second = asked(&work);
+        drop(recording);
+        after(1).await;
+        assert!(first.is_finished(), "it doesn't wait another {QUIET:?}");
+        assert!(!first.await.unwrap());
+        assert!(second.await.unwrap());
     }
 
     #[tokio::test(start_paused = true)]
