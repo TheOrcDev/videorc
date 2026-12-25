@@ -1915,3 +1915,30 @@ fn what_a_scene_shows_is_said_in_words() {
         "Display 1"
     );
 }
+
+/// W162: a screen hidden in a layout that has one reads as Off to whatever
+/// waits for its capture. A layout with no screen keeps its choice (D18).
+#[test]
+fn a_hidden_screen_is_not_in_use() {
+    let sources = json!({ "screenId": "screen:1", "cameraId": "camera:1" });
+    let layout = |preset: &str, arrangement: &str, capture: bool| {
+        json!({
+            "layoutPreset": preset, "arrangementMode": arrangement,
+            "sourceVisibility": { "camera": true, "capture": capture }
+        })
+    };
+    for (layout, hidden) in [
+        (layout("screen-camera", "preset", false), true),
+        (layout("camera-only", "freeform", false), true),
+        (layout("screen-camera", "preset", true), false),
+        (layout("camera-only", "preset", false), false),
+        (json!({ "layoutPreset": "screen-only" }), false),
+    ] {
+        assert_eq!(layout_hides_screen(&layout), hidden, "{layout}");
+        let mut expected = sources.clone();
+        if hidden {
+            expected["captureOff"] = json!(true);
+        }
+        assert_eq!(sources_in_use(&sources, &layout), expected, "{layout}");
+    }
+}
