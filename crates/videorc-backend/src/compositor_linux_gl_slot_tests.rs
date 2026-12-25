@@ -406,7 +406,7 @@ fn a_lost_chip_rests_and_comes_back_after_three_quick_practice_pictures() {
 #[test]
 fn a_chip_that_stays_slow_is_never_used_and_its_pauses_grow() {
     let mut run = Loop::new();
-    run.bench.chip().practice_takes = ms(150);
+    run.bench.chip().practice_takes = ms(250);
     run.tick();
     run.bench.answer_opening(Ok(()));
     // A run starts on the processor; it is a fallback once the chip failed.
@@ -453,9 +453,11 @@ fn practice_is_measured_against_the_frame_and_the_processor() {
         // 4K: over half a frame, yet the chip is the quicker of the two.
         (ms(20), ms(30), true),
         (ms(31), ms(30), false),
+        // A busy machine: both are slow, and the chip still is the way out.
+        (ms(150), ms(220), true),
         // Never one that comes near the limits, however slow the processor.
-        (ms(100), ms(400), true),
-        (ms(101), ms(400), false),
+        (ms(200), ms(400), true),
+        (ms(201), ms(400), false),
     ] {
         let mut run = Loop::new();
         run.bench.chip().practice_takes = chip;

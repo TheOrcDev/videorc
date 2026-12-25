@@ -179,6 +179,10 @@ struct Warming<W> {
     outdone: Option<Outdone>,
     /// It has drawn a picture, however long that took.
     proven: bool,
+    /// For the log: since when, how many it drew, and the slowest one.
+    since: Instant,
+    drawn: u32,
+    slowest: Duration,
     /// When it was last without a practice picture to draw.
     idle_since: Instant,
     /// Spent on slow practice pictures of this round.
@@ -384,6 +388,9 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         outdone_pictures: 0,
                         outdone: None,
                         proven: false,
+                        since: opening.asked_at,
+                        drawn: 0,
+                        slowest: Duration::ZERO,
                         idle_since: now,
                         spent: Duration::ZERO,
                         owes_clear: opening.stale,
@@ -437,6 +444,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     if matches!(answer.outcome, PracticeOutcome::Drawn) {
                         warming.idle_since = now;
                         warming.proven = true;
+                        warming.drawn += 1;
+                        warming.slowest = warming.slowest.max(answer.took);
                     }
                     match answer.outcome {
                         PracticeOutcome::Drawn if stale => {}
@@ -514,7 +523,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 now.saturating_duration_since(lost.at).as_secs_f64(),
                 lost.tries
             ),
-            None => tracing::info!("Linux compositor using hardware EGL/GLES"),
+            None => tracing::info!(
+                after_ms = now.saturating_duration_since(warming.since).as_millis() as u64,
+                practice_pictures = warming.drawn,
+                slowest_ms = warming.slowest.as_millis() as u64,
+                processor_ms = warming.processor_took.as_millis() as u64,
+                "Linux compositor using hardware EGL/GLES"
+            ),
         }
         self.state = ChipState::On {
             worker: warming.worker,

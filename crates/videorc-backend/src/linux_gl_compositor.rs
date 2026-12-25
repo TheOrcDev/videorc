@@ -271,8 +271,10 @@ const FENCE_TIMEOUT: Duration = Duration::from_millis(250);
 /// come, and for slow ones together.
 pub(crate) const PRACTICE_LIMIT: Duration = Duration::from_secs(5);
 /// A practice picture slower than this is a slow chip, however slow the
-/// processor is: one wait inside a shown picture may take 250 ms.
-pub(crate) const PRACTICE_SLOW: Duration = Duration::from_millis(100);
+/// processor is: one wait inside a shown picture may take 250 ms. Not much
+/// less, as the processor draws beside it, and on a busy machine both are slow
+/// for the same reason.
+pub(crate) const PRACTICE_SLOW: Duration = Duration::from_millis(200);
 /// A practice picture waits in slices of this, and looks in between whether
 /// it is still wanted. The driver's own limit is 2.1 s in one go.
 const PRACTICE_SLICE: Duration = Duration::from_millis(100);
