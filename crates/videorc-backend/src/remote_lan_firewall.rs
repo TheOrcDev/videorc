@@ -26,10 +26,14 @@ pub struct BlockRule {
     pub protocol: i32,
     /// "*", or ports and ranges with commas; empty reads as any.
     pub local_ports: String,
+    /// The phone's port, which it picks at random.
+    pub remote_ports: String,
     pub local_addresses: String,
     pub remote_addresses: String,
     /// "All", or some of Wireless, Lan and RemoteAccess.
     pub interface_types: String,
+    /// Only for some adapters by name, some users, computers or a Store app.
+    pub narrowed: bool,
     /// The network types it is for: Domain 1, Private 2, Public 4.
     pub networks: i32,
 }
@@ -39,7 +43,7 @@ pub struct BlockRule {
 pub struct WindowsFirewall {
     /// The network types this computer is connected to.
     pub networks_in_use: i32,
-    /// The network types the firewall is switched on for.
+    /// The network types the firewall is switched on for, on every adapter.
     pub networks_guarded: i32,
     /// False when an administrator's policy replaces this computer's rules.
     pub own_rules_count: bool,
@@ -66,8 +70,10 @@ impl BlockRule {
     fn stops(&self, program: &str, port: u16) -> bool {
         same_program(&self.program, program)
             && self.service.is_empty()
+            && !self.narrowed
             && matches!(self.protocol, PROTOCOL_ANY | PROTOCOL_TCP)
             && ports_include(&self.local_ports, port)
+            && is_any(&self.remote_ports)
             && is_any(&self.local_addresses)
             && is_any(&self.remote_addresses)
             && (self.interface_types.is_empty() || self.interface_types.eq_ignore_ascii_case("all"))
@@ -127,16 +133,16 @@ pub fn blocks_this_program(_port: u16) -> bool {
 mod windows_rules {
     use windows::Win32::Foundation::VARIANT_TRUE;
     use windows::Win32::NetworkManagement::WindowsFirewall::{
-        INetFwPolicy2, INetFwRule, NET_FW_ACTION_BLOCK, NET_FW_MODIFY_STATE_GP_OVERRIDE,
-        NET_FW_PROFILE_TYPE2, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE,
-        NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NetFwPolicy2,
+        INetFwPolicy2, INetFwRule, INetFwRule3, NET_FW_ACTION_BLOCK,
+        NET_FW_MODIFY_STATE_GP_OVERRIDE, NET_FW_PROFILE_TYPE2, NET_FW_PROFILE2_DOMAIN,
+        NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN, NetFwPolicy2,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::Ole::IEnumVARIANT;
     use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_UNKNOWN};
     use windows::core::{BSTR, Interface, Result};
 
-    use super::{BlockRule, WindowsFirewall};
+    use super::{BlockRule, PROTOCOL_ANY, WindowsFirewall};
 
     /// Windows' rules as they are now. Reading needs no administrator rights.
     /// COM is ready on every thread (`windows_com_lifetime`).
@@ -166,7 +172,11 @@ mod windows_rules {
     }
 
     unsafe fn guarded(policy: &INetFwPolicy2, network: NET_FW_PROFILE_TYPE2) -> Result<bool> {
-        Ok(unsafe { policy.get_FirewallEnabled(network)? } == VARIANT_TRUE)
+        // An adapter can be left out of the firewall that is on.
+        unsafe {
+            Ok(policy.get_FirewallEnabled(network)? == VARIANT_TRUE
+                && policy.get_ExcludedInterfaces(network)?.is_empty())
+        }
     }
 
     unsafe fn block_rules(policy: &INetFwPolicy2) -> Result<Vec<BlockRule>> {
@@ -202,6 +212,18 @@ mod windows_rules {
         }
     }
 
+    /// Whether the rule names users, computers or a Store app.
+    unsafe fn for_some_only(rule: &INetFwRule) -> Result<bool> {
+        unsafe {
+            let rule: INetFwRule3 = rule.cast()?;
+            Ok(!(rule.LocalUserOwner()?.is_empty()
+                && rule.LocalUserAuthorizedList()?.is_empty()
+                && rule.RemoteUserAuthorizedList()?.is_empty()
+                && rule.RemoteMachineAuthorizedList()?.is_empty()
+                && rule.LocalAppPackageId()?.is_empty()))
+        }
+    }
+
     /// `None` for a rule that is off, outbound or allows.
     unsafe fn block_rule(rule: &INetFwRule) -> Result<Option<BlockRule>> {
         unsafe {
@@ -211,16 +233,24 @@ mod windows_rules {
             {
                 return Ok(None);
             }
-            // A rule without ports or a service may answer with an error.
-            let text = |value: Result<BSTR>| value.unwrap_or_default().to_string();
+            // What can't be read may narrow the rule, so an error skips it. A
+            // rule for any protocol has no ports to read.
+            let protocol = rule.Protocol()?;
+            let (local_ports, remote_ports) = if protocol == PROTOCOL_ANY {
+                (BSTR::new(), BSTR::new())
+            } else {
+                (rule.LocalPorts()?, rule.RemotePorts()?)
+            };
             Ok(Some(BlockRule {
-                program: text(rule.ApplicationName()),
-                service: text(rule.ServiceName()),
-                protocol: rule.Protocol()?,
-                local_ports: text(rule.LocalPorts()),
+                program: rule.ApplicationName()?.to_string(),
+                service: rule.ServiceName()?.to_string(),
+                protocol,
+                local_ports: local_ports.to_string(),
+                remote_ports: remote_ports.to_string(),
                 local_addresses: rule.LocalAddresses()?.to_string(),
                 remote_addresses: rule.RemoteAddresses()?.to_string(),
                 interface_types: rule.InterfaceTypes()?.to_string(),
+                narrowed: !rule.Interfaces()?.is_empty() || for_some_only(rule)?,
                 networks: rule.Profiles()?,
             }))
         }
@@ -244,9 +274,11 @@ mod tests {
             service: String::new(),
             protocol,
             local_ports: "*".into(),
+            remote_ports: "*".into(),
             local_addresses: "*".into(),
             remote_addresses: "*".into(),
             interface_types: "All".into(),
+            narrowed: false,
             networks: PUBLIC,
         }
     }
@@ -297,6 +329,8 @@ mod tests {
             |f| f.block_rules[0].local_addresses = "10.0.0.9".into()
         ));
         assert!(!with(|f| f.block_rules[0].interface_types = "Lan".into()));
+        assert!(!with(|f| f.block_rules[0].remote_ports = "80".into()));
+        assert!(!with(|f| f.block_rules[0].narrowed = true), "for some only");
         assert!(!with(
             |f| f.block_rules[0].local_ports = "80,8000-8100".into()
         ));
