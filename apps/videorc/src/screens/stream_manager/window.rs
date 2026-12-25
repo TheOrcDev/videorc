@@ -1854,5 +1854,6 @@ mod tests {
             assert!(cx.update(|cx| view(cx)).is_none(), "the window closed");
             assert_eq!(client.subscriber_count(), closed, "opening {opening}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
