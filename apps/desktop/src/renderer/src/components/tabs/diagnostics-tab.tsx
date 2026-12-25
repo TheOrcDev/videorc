@@ -642,9 +642,9 @@ function OverviewMetrics({
         label="Dropped frames"
         value={formatDroppedFrames(stats.droppedFrames || streamHealth?.droppedFrames)}
       />
-      {/* What a computer that can't keep up leaves out of the video: single
-          frames while the encoder is full, then the whole gap once the
-          recording is 2 s behind. */}
+      {/* What a computer that can't keep up leaves out of the video: frames
+          skipped while the encoder is full (one by one or many in a row),
+          then everything owed once the recording is 2 s behind. */}
       <DiagnosticMetric
         label="Skipped, encoder busy"
         value={formatFrameLag(stats.encoderBridgeOutputPreEncodeSkippedFrames)}
