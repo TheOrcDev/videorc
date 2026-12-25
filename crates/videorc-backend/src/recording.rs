@@ -60731,6 +60731,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     /// Runs the production microphone filter/duration policy through real
     /// FFmpeg: a one-second mic EOF must become silence until the three-second
     /// video EOF, then `-shortest` must terminate the padded output.
+    ///
+    /// FFmpeg ends the padded silence up to 0.6 s after the video, by chance:
+    /// 600 runs by hand gave 3.007 to 3.605 s. The same command
+    /// without the padding ends with the sound, at 1.021 s in 100 runs; it
+    /// runs here too, so the test shows that it can tell the two apart.
     #[test]
     #[ignore = "spawns ffmpeg and ffprobe; run on recording-studio hosts"]
     fn real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock() {
@@ -60739,6 +60744,28 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             Uuid::new_v4()
         ));
         std::fs::create_dir_all(&directory).unwrap();
+        let padded = microphone_eof_output_seconds(&directory, true);
+        let unpadded = microphone_eof_output_seconds(&directory, false);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            padded >= 2.9,
+            "the file ends at {padded:.3}s, before the 3 s of video: the microphone's EOF cut it"
+        );
+        assert!(
+            padded <= 4.0,
+            "the file ends at {padded:.3}s, long after the 3 s of video: the padding ran on"
+        );
+        assert!(
+            unpadded < 2.9,
+            "without padding the file must end with the 1 s of sound, not at {unpadded:.3}s"
+        );
+    }
+
+    /// Three seconds of video and one of microphone through real FFmpeg with
+    /// the production audio arguments, or with their padding taken out: how
+    /// long the file is.
+    fn microphone_eof_output_seconds(directory: &Path, padded: bool) -> f64 {
         let output = directory.join("microphone-continuity.mkv");
         let input_layout = microphone_input_layout(false);
         let audio = AudioSettings::default();
@@ -60767,6 +60794,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             OutputAudioCodec::StreamAac,
             OutputVideoSource::Legacy,
         );
+        if !padded {
+            let filter = args.iter_mut().find(|arg| arg.ends_with(",apad"));
+            let filter = filter.expect("the production filter pads the microphone");
+            filter.truncate(filter.len() - ",apad".len());
+        }
         args.push(output.display().to_string());
 
         let status = std::process::Command::new("ffmpeg")
@@ -60788,17 +60820,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .output()
             .expect("ffprobe should be on PATH for this ignored test");
         assert!(probe.status.success(), "microphone continuity probe failed");
-        let duration = String::from_utf8(probe.stdout)
+        String::from_utf8(probe.stdout)
             .unwrap()
             .trim()
-            .parse::<f64>()
-            .unwrap();
-        assert!(
-            (2.9..=3.1).contains(&duration),
-            "audio EOF shortened the {duration:.3}s output instead of padding to video EOF"
-        );
-
-        std::fs::remove_dir_all(directory).unwrap();
+            .parse()
+            .unwrap()
     }
 
     #[test]
