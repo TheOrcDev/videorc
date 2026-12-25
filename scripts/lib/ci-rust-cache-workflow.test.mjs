@@ -7,11 +7,8 @@ const workflowsDir = new URL('../../.github/workflows/', import.meta.url)
 const MAIN_ONLY_SAVE_IF =
   "${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}"
 
-// Untouched here to avoid overlap with in-flight PRs:
-// - release-windows-gates.yml moves from event_name != 'pull_request' to MAIN_ONLY_SAVE_IF in #3345.
-// - release-linux-alpha.yml is touched by #3300; it already fails closed on
-//   GITHUB_REF != refs/heads/main before rust-cache with cache-on-failure: false.
-const PRE_3345_WINDOWS_GATES_SAVE_IF = "${{ github.event_name != 'pull_request' }}"
+// release-linux-alpha.yml sets no save-if: it fails closed on
+// GITHUB_REF != refs/heads/main before rust-cache, with cache-on-failure: false.
 
 test('every Rust build cache only saves on main (or never saves)', () => {
   const checked = []
@@ -27,13 +24,6 @@ test('every Rust build cache only saves on main (or never saves)', () => {
         if (!step.uses?.startsWith('Swatinem/rust-cache@')) continue
         checked.push(`${file}:${jobId}`)
         const saveIf = step.with?.['save-if']
-        if (file === 'release-windows-gates.yml') {
-          assert.ok(
-            saveIf === MAIN_ONLY_SAVE_IF || saveIf === PRE_3345_WINDOWS_GATES_SAVE_IF,
-            `${file} job "${jobId}" rust-cache save-if drifted: ${JSON.stringify(saveIf)}`
-          )
-          continue
-        }
         if (file === 'release-linux-alpha.yml' && saveIf === undefined) {
           const guardedBeforeCache = steps
             .slice(0, i)
@@ -66,6 +56,17 @@ test('every Rust build cache only saves on main (or never saves)', () => {
     'windows.yml:installer',
     'windows.yml:incident'
   ])
+})
+
+test('only main stores the pinned Linux FFmpeg of the Linux gates', () => {
+  const { steps } = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8')).jobs.gates
+  const holdsFfmpeg = (step) => step.with?.path?.includes('vendor/ffmpeg/linux-x64')
+  assert.deepEqual(
+    steps.filter(holdsFfmpeg).map((step) => step.uses.split('@')[0]),
+    ['actions/cache/restore', 'actions/cache/save']
+  )
+  const save = steps.findLast(holdsFfmpeg)
+  assert.ok(save.if.includes(MAIN_ONLY_SAVE_IF.slice(4, -3)), save.if)
 })
 
 test('Linux Rust gates job timeout leaves headroom for a cold build', () => {
