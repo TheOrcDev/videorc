@@ -33,6 +33,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 
+use super::cameras::SecondCameraView;
 use super::capture_config::{coerce_video_to_orientation, simulcast_armed};
 use super::preview_scene::LayoutCommit;
 use super::scene_switch::{LayoutTarget, ReloadMark, SwitchCore};
@@ -99,6 +100,10 @@ pub struct ScenesView {
     pub remembered_apps: RememberedSceneApps,
     /// Part 3b: the layout a switch is applying (`layoutSwitchPending`).
     pub pending_layout: Option<LayoutTarget>,
+    /// The layout with two cameras that waits for its camera to turn on.
+    pub opening_layout: Option<LayoutTarget>,
+    /// Who stands beside the main camera of the scene on stream, and who could.
+    pub second_camera: SecondCameraView,
     /// The scene a switch is putting on stream (`savedScenePendingId`).
     pub pending_scene_id: Option<String>,
     /// A transaction is on its way (`visualTransactionPending`).
@@ -555,6 +560,8 @@ impl Inner {
             app_states,
             remembered_apps: self.scenes.apps.clone(),
             pending_layout: self.scenes.switch.pending_layout.clone(),
+            opening_layout: self.scenes.switch.second_camera.layout().cloned(),
+            second_camera: self.second_camera_view(),
             pending_scene_id: self.scenes.switch.pending_id.clone(),
             transaction_pending: self.scenes.switch.transaction_pending,
             layout_commit: self.scenes.switch.layout_commit(),

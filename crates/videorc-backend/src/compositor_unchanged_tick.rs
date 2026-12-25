@@ -24,9 +24,11 @@
 //!
 //! Plan 272 adds Windows, where GPUI reads the picture from the CPU preview
 //! ring. The ring only shows frames, so its demand is counted apart from the
-//! cadence readers' (`DisplayDemand`). The first Windows rollout is narrow
-//! ([`HoldPlatform`]): a run the ring reads, whose scene draws no camera,
-//! screen or window. Elsewhere the hold is off (unmeasured there).
+//! cadence readers' (`DisplayDemand`), and only a run the ring reads holds
+//! ([`HoldPlatform`]). A display that shows the Preview would see every picture
+//! it presents as a change, so the Windows capture stores no picture that is
+//! pixel for pixel the one before (`preview_screen.rs`). Elsewhere the hold is
+//! off (unmeasured there).
 //!
 //! `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns the hold off (A/B, diagnosis).
 
@@ -70,9 +72,6 @@ pub(super) struct HoldEligibility {
     pub picture_waiters: bool,
     /// The Preview reads its pixels from the CPU ring.
     pub display_demanded: bool,
-    /// The scene draws a camera, a screen or a window, whether or not it has
-    /// a frame yet.
-    pub live_source: bool,
 }
 
 /// Where the hold runs, and with what limits.
@@ -80,7 +79,7 @@ pub(super) struct HoldEligibility {
 pub(super) enum HoldPlatform {
     /// The native layer: any scene, never while the CPU ring reads.
     MacOs,
-    /// The CPU ring (plan 272): static scenes only.
+    /// The CPU ring (plan 272): any scene, only while the ring reads.
     Windows,
     Unmeasured,
 }
@@ -104,7 +103,7 @@ impl HoldEligibility {
             && !self.picture_waiters
             && match platform {
                 HoldPlatform::MacOs => !self.display_demanded,
-                HoldPlatform::Windows => self.display_demanded && !self.live_source,
+                HoldPlatform::Windows => self.display_demanded,
                 HoldPlatform::Unmeasured => false,
             }
     }
@@ -461,7 +460,6 @@ mod tests {
             pixel_demanded: false,
             picture_waiters: false,
             display_demanded: false,
-            live_source: false,
         }
     }
 
@@ -698,18 +696,14 @@ mod tests {
 
     #[test]
     fn each_platform_holds_only_for_its_own_preview_route() {
-        let live = |eligibility| HoldEligibility {
-            live_source: true,
-            ..eligibility
-        };
         // macOS draws the native layer: a CPU ring reads every frame there,
-        // as before plan 272, and a still camera or screen may hold.
+        // as before plan 272.
         assert!(!ring_read().allows_hold(HoldPlatform::MacOs));
-        assert!(live(eligible()).allows_hold(HoldPlatform::MacOs));
+        assert!(eligible().allows_hold(HoldPlatform::MacOs));
         // Windows holds for the ring only (Electron's proof surface draws
-        // from metadata frames), and never with a live source in the scene.
+        // from metadata frames).
         assert!(!eligible().allows_hold(HoldPlatform::Windows));
-        assert!(!live(ring_read()).allows_hold(HoldPlatform::Windows));
+        assert!(ring_read().allows_hold(HoldPlatform::Windows));
         for eligibility in [eligible(), ring_read()] {
             assert!(!eligibility.allows_hold(HoldPlatform::Unmeasured));
         }

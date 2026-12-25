@@ -460,6 +460,8 @@ pub(super) struct SwitchCore {
     /// The layout each scene had before it showed two cameras, for the way
     /// back, 16:9 and vertical (true) apart; for the app's lifetime.
     pub(super) before_two_cameras: HashMap<(String, bool), Value>,
+    /// The camera a press is turning on beside the main one.
+    pub(super) second_camera: super::cameras::SecondCamera,
     /// `sceneSwitchProgress` (#1275).
     pub(super) progress: Option<SceneSwitchProgress>,
     /// `confirmedVisualRef`: the look last persisted (`None`: the launch's,
@@ -2653,6 +2655,12 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `applyCameraPreset({layoutPreset})`.
     pub async fn apply_layout_preset(self: &Arc<Self>, preset: &str) -> bool {
+        // The newer press, also when it is the layout that is on already.
+        self.stop_opening().await;
+        self.apply_preset(preset).await
+    }
+
+    pub(super) async fn apply_preset(self: &Arc<Self>, preset: &str) -> bool {
         let mut patch = Map::new();
         patch.insert("layoutPreset".into(), json!(preset));
         self.apply_camera_preset(patch, false).await

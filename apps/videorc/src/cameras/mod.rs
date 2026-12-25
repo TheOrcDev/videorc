@@ -7,6 +7,7 @@
 //! draws nothing, so a Studio with one camera looks as it always did.
 
 pub mod ready;
+pub mod second;
 pub mod strip;
 pub mod sync;
 
@@ -219,6 +220,13 @@ impl CamerasController {
                 None => studio.leave_two_cameras().await,
             }
         });
+    }
+
+    /// Puts another camera beside the main one.
+    fn choose_second_camera(&self, camera: String) {
+        let studio = self.studio.clone();
+        self.runtime
+            .spawn(async move { studio.choose_second_camera(&camera).await });
     }
 
     pub fn strip(&self) -> StripView {
@@ -510,23 +518,6 @@ pub fn studio_strip(cx: &App) -> Option<Entity<strip::Strip>> {
         .strip()
         .shown()
         .then(|| global.strip.clone())
-}
-
-/// The ready cameras and their names, in the strip's order; empty with fewer
-/// than two.
-pub fn ready_names(cx: &App) -> Vec<(String, String)> {
-    let Some(controller) = controller(cx) else {
-        return Vec::new();
-    };
-    let strip = controller.read(cx).strip();
-    if !strip.has_two_cameras() {
-        return Vec::new();
-    }
-    let cameras = strip.cameras.into_iter();
-    cameras
-        .filter(|camera| camera.close_up.is_none())
-        .map(|camera| (camera.id, camera.name))
-        .collect()
 }
 
 #[cfg(debug_assertions)]

@@ -1,7 +1,8 @@
 //! The Cameras strip under the Preview (plan 279 M3): one card per ready
 //! camera, in the ready list's order, then one per close-up (M11). A click cuts to it; the one on stream
 //! wears the chrome plate. A camera that can't be cut to says why. Under them,
-//! with two or more cameras, the scene's layout and the ones that show two.
+//! with two or more cameras, the scene's layout, the ones that show two, and
+//! which camera is the second one.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -212,17 +213,22 @@ impl Strip {
             )))
             .flex_none()
             .w(px(width))
+            // A card that can't be pressed is no button: the reason is read
+            // out with the camera's name.
             .when_some(camera.detail.clone(), |card, detail| {
-                card.tooltip(tooltip(detail))
+                card.role(Role::Group)
+                    .aria_label(camera.name.clone())
+                    .aria_description(detail.clone())
+                    .tooltip(tooltip(detail))
             })
             .child(card.child(body))
             .into_any_element()
     }
 
     /// The scene's own layout, then Dual split and Picture in picture: what
-    /// Scene's Two cameras does, with the way back beside it. None with one
-    /// camera and its close-up.
-    fn layouts(&self, view: &StripView, cx: &App) -> Option<SegmentedControl> {
+    /// Scene's Two cameras does, with the way back beside it. Then the second
+    /// camera, while there is a choice. None with one camera and its close-up.
+    fn layouts(&self, view: &StripView, t: &Theme, cx: &App) -> Option<AnyElement> {
         if !view.has_two_cameras() {
             return None;
         }
@@ -245,10 +251,50 @@ impl Strip {
                 let two_cameras = (value.as_ref() != OWN).then(|| value.to_string());
                 controller.read(cx).choose_layout(two_cameras);
             });
-        for option in std::iter::once(&own).chain(&layouts.two_cameras) {
-            control = control.option(layout_segment(option));
+        // The way back stays: only the layouts with two cameras are off.
+        let locked = layouts.second.locked;
+        control = control.option(layout_segment(&own));
+        for option in &layouts.two_cameras {
+            let off = option.disabled || locked.is_some();
+            control = control.option(layout_segment(option).disabled(off));
         }
-        Some(control)
+        let why = locked.map(|reason| {
+            div()
+                .type_scale(text::META)
+                .text_color(hsla(t.muted_foreground))
+                .child(static_text_with_id("studio-two-cameras-reason", reason))
+        });
+        let second = layouts.second.has_choice().then(|| {
+            let controller = self.controller.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(GAP))
+                .min_w_0()
+                .child(
+                    div()
+                        .type_scale(text::META)
+                        .text_color(hsla(t.muted_foreground))
+                        .child(copy::SECOND_CAMERA),
+                )
+                .child(super::second::control(
+                    "studio-second-camera",
+                    &layouts.second,
+                    move |camera, cx| controller.read(cx).choose_second_camera(camera),
+                ))
+        });
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(16.))
+            .gap_y(px(GAP))
+            .w_full()
+            .child(control)
+            .children(why)
+            .children(second);
+        Some(row.into_any_element())
     }
 
     /// Asks for the pictures while something shows them: the strip, or the
@@ -441,6 +487,6 @@ impl Render for Strip {
             .gap(px(GAP))
             .w_full()
             .child(row)
-            .children(self.layouts(&view, cx))
+            .children(self.layouts(&view, t, cx))
     }
 }

@@ -26,7 +26,6 @@ use videorc_app_core::editor::stage::{
 };
 use videorc_app_core::editor::stage_copy::{self, LayoutOnlyAction, layout_only_note};
 use videorc_app_core::nav::PageId;
-use videorc_app_core::studio::cameras::cameras_to_add;
 use videorc_app_core::studio::scene_editor::{
     freeform_entry_overrides, layout_orientation, source_override,
 };
@@ -39,6 +38,7 @@ use videorc_kit::label::{Label, static_text, static_text_with_id};
 use videorc_kit::panel_section::PanelSection;
 use videorc_kit::segmented_control::{Segment, SegmentedControl};
 use videorc_kit::shortcut_keys::{self, ShortcutKeys};
+use videorc_kit::spinner::Spinner;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tokens::{radius, text};
@@ -225,50 +225,61 @@ impl ScenePage {
         section.into_any_element()
     }
 
-    /// Plan 279 M6: another ready camera onto a Freeform canvas; which one,
-    /// with more than one to add. Nothing when there is none.
+    /// Plan 279 M6, W169: another connected camera onto a Freeform canvas;
+    /// which one, with more than one to add. One that isn't ready is turned on
+    /// by the press. Nothing when there is none.
     fn add_camera(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ready = crate::cameras::ready_names(cx);
-        let ids: Vec<String> = ready.iter().map(|(id, _)| id.clone()).collect();
-        let snapshot = self.studio.snapshot();
-        let to_add = cameras_to_add(&snapshot.settings.capture_doc, &ids);
-        let cameras: Vec<(String, String)> = ready
-            .into_iter()
-            .filter(|(id, _)| to_add.contains(id))
-            .collect();
+        let second = self.studio.watch().borrow().scenes.second_camera.clone();
+        let cameras = second.to_add;
         let button = Button::new("scene-add-camera")
             .label(cameras_copy::ADD_CAMERA)
             .variant(ButtonVariant::Outline)
-            .disabled(self.stage.phase() != StagePhase::Idle);
+            .disabled(self.stage.phase() != StagePhase::Idle || second.opening.is_some());
+        // The camera is on its way: the button waits with it.
+        let row = |button: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .when(second.opening.is_some(), |row| {
+                    row.child(Spinner::new("scene-add-camera-spinner").size(14.))
+                })
+                .child(button)
+                .into_any_element()
+        };
         match cameras.as_slice() {
             [] => None,
-            [(id, _)] => {
-                let id = id.clone();
-                Some(
-                    button
-                        .on_click(cx.listener(move |this, _, _, cx| {
+            [camera] => {
+                let id = camera.id.clone();
+                let button =
+                    match camera.locked {
+                        Some(reason) => button.disabled(true).tooltip(reason),
+                        None => button.on_click(cx.listener(move |this, _, _, cx| {
                             this.add_camera_to_canvas(id.clone(), cx)
-                        }))
-                        .into_any_element(),
-                )
+                        })),
+                    };
+                Some(row(button.into_any_element()))
             }
             _ => {
                 let page = cx.entity().downgrade();
-                Some(
-                    DropdownMenu::new("scene-add-camera-menu")
-                        .trigger(button)
-                        .menu(move |_, _| {
-                            cameras.iter().fold(Menu::new(), |menu, (id, name)| {
-                                let (page, id) = (page.clone(), id.clone());
-                                menu.item(MenuItem::new(name.clone()).on_select(move |_, cx| {
+                let menu = DropdownMenu::new("scene-add-camera-menu")
+                    .trigger(button)
+                    .menu(move |_, _| {
+                        cameras.iter().fold(Menu::new(), |menu, camera| {
+                            let (page, id) = (page.clone(), camera.id.clone());
+                            let mut item =
+                                MenuItem::new(camera.name.clone()).on_select(move |_, cx| {
                                     let _ = page.update(cx, |page, cx| {
                                         page.add_camera_to_canvas(id.clone(), cx)
                                     });
-                                }))
-                            })
+                                });
+                            if let Some(reason) = camera.locked {
+                                item = item.disabled(true).disabled_reason(reason);
+                            }
+                            menu.item(item)
                         })
-                        .into_any_element(),
-                )
+                    });
+                Some(row(menu.into_any_element()))
             }
         }
     }

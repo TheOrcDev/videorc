@@ -8,6 +8,11 @@ use crate::audio::{AudioFrame, NATIVE_AUDIO_CHANNELS, NATIVE_AUDIO_SAMPLE_RATE};
 pub(crate) mod room_tap;
 
 pub const CHUNK_FRAMES: usize = 480;
+/// How long one chunk plays, and the longest the idle bus sleeps.
+const CHUNK_DURATION: Duration = Duration::from_millis(10);
+const _: () = assert!(
+    CHUNK_FRAMES as u128 * 1_000 == CHUNK_DURATION.as_millis() * NATIVE_AUDIO_SAMPLE_RATE as u128
+);
 /// How far ahead of the cursor captured audio may wait, sized in TIME rather
 /// than packets so a 128-frame CoreAudio callback (Shure MV7+) gets the same
 /// headroom as a 512-frame one (built-in microphone). One second absorbs a
@@ -6818,7 +6823,11 @@ fn run_bus_owned(
             );
         let next = drain.map_or(next, |drain| next.min(drain.flush_at));
         if let Some(remaining) = next.checked_duration_since(Instant::now()) {
-            thread::sleep(remaining.min(Duration::from_millis(2)));
+            // Nothing happens between chunks: capture is placed by its own
+            // timestamps, and every command takes effect at a chunk's start,
+            // read at the top of the pass that writes it. So one wake a chunk
+            // is enough; a 2 ms poll cost five (plan 280 A5).
+            thread::sleep(remaining.min(CHUNK_DURATION));
             continue;
         }
         diagnostics.max_lateness = diagnostics

@@ -9,7 +9,7 @@ use serde_json::{Map, json};
 use videorc_app_core::cameras::copy as cameras_copy;
 use videorc_app_core::editor::inspector::{PresetOptionView, copy as inspector_copy};
 use videorc_app_core::nav::PageId;
-use videorc_app_core::studio::cameras::second_camera_choices;
+use videorc_app_core::studio::cameras::SecondCameraView;
 use videorc_app_core::studio::settings::SCENE_TRANSITION_SPEEDS;
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::icon::{IconName, icon};
@@ -35,20 +35,18 @@ pub(crate) fn layout_segment(option: &PresetOptionView) -> Segment {
     if !option.pending {
         return segment;
     }
-    segment.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(
-                Spinner::new(SharedString::from(format!(
-                    "scene-layout-pending-{}",
-                    option.id
-                )))
-                .size(14.),
-            )
-            .child(option.label.clone()),
-    )
+    segment.child(pending_body(option.id, option.label.clone().into()))
+}
+
+/// A segment's name with the pending mark before it.
+pub(crate) fn pending_body(id: &str, label: SharedString) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(Spinner::new(SharedString::from(format!("scene-layout-pending-{id}"))).size(14.))
+        .child(label)
+        .into_any_element()
 }
 
 impl ScenePage {
@@ -160,16 +158,17 @@ impl ScenePage {
                     .child(freeform),
             );
 
-        // Plan 279 M5: two cameras in one scene, once two are ready. A scene
-        // that has such a layout keeps the control.
-        let ready = crate::cameras::ready_names(cx);
-        if ready.len() > 1 || view.two_cameras_index.is_some() {
+        // Plan 279 M5, W169: two cameras in one scene, as soon as two are
+        // connected; the press turns the second one on. With one connected the
+        // choice says what it needs.
+        let second = self.studio.watch().borrow().scenes.second_camera.clone();
+        if second.connected || view.two_cameras_index.is_some() {
             let two_page = page.clone();
             let mut two = SegmentedControl::new("scene-layout-two-cameras")
                 .accessibility_label(cameras_copy::TWO_CAMERAS)
                 .manual(true)
                 .fit(true)
-                .disabled(!view.presets_enabled)
+                .disabled(!view.presets_enabled || second.locked.is_some())
                 .value(
                     view.two_cameras_index
                         .and_then(|index| view.two_cameras.get(index))
@@ -179,16 +178,21 @@ impl ScenePage {
                     let preset = value.to_string();
                     let _ = two_page.update(cx, |page, _| page.show_two_cameras(preset));
                 });
+            if let Some(reason) = second.locked {
+                two = two.disabled_reason(reason);
+            }
             for option in &view.two_cameras {
                 two = two.option(layout_segment(option));
             }
             section = section.child(
                 SettingsRow::new("scene-layout-two-cameras-row", cameras_copy::TWO_CAMERAS)
                     .flush(true)
-                    .description(cameras_copy::TWO_CAMERAS_DESCRIPTION)
+                    .description(static_text(cameras_copy::two_cameras_description(
+                        second.turns_on.as_deref(),
+                    )))
                     .child(two),
             );
-            section = section.children(self.second_camera_row(&ready, view.presets_enabled, cx));
+            section = section.children(self.second_camera_row(&second, view.presets_enabled, cx));
         }
 
         // P506: the switch's status line, 1.5 s after it starts.
@@ -332,22 +336,16 @@ impl ScenePage {
     /// Which camera stands beside the main one, while there is a choice.
     fn second_camera_row(
         &self,
-        ready: &[(String, String)],
+        second: &SecondCameraView,
         enabled: bool,
         cx: &mut Context<Self>,
     ) -> Option<SettingsRow> {
-        let ids: Vec<String> = ready.iter().map(|(id, _)| id.clone()).collect();
-        let snapshot = self.studio.snapshot();
-        let (choices, shown) = second_camera_choices(&snapshot.settings.capture_doc, &ids)?;
+        if !second.has_choice() {
+            return None;
+        }
         let page = cx.entity().downgrade();
-        let mut control = SegmentedControl::new("scene-second-camera")
-            .accessibility_label(cameras_copy::SECOND_CAMERA)
-            .manual(true)
-            .fit(true)
-            .disabled(!enabled)
-            .value(Some(shown))
-            .on_change(move |value, _, cx| {
-                let camera = value.to_string();
+        let control =
+            crate::cameras::second::control("scene-second-camera", second, move |camera, cx| {
                 let _ = page.update(cx, |page, _| {
                     let studio = page.studio.clone();
                     page.run(async move {
@@ -355,13 +353,10 @@ impl ScenePage {
                     });
                 });
             });
-        for (id, name) in ready.iter().filter(|(id, _)| choices.contains(id)) {
-            control = control.option(Segment::new(id.clone(), name.clone()));
-        }
         Some(
             SettingsRow::new("scene-second-camera-row", cameras_copy::SECOND_CAMERA)
                 .flush(true)
-                .child(control),
+                .child(control.disabled(!enabled)),
         )
     }
 
