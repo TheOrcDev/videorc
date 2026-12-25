@@ -184,6 +184,12 @@ jobs:
           # here; elsewhere a missing runtime skips that one test.
           VIDEORC_REQUIRE_ONNXRUNTIME: '1'
           VIDEORC_REQUIRE_POINT_OCR: '1'
+          # The runner has no FFmpeg of its own. Without the pinned one, the
+          # tests that need it (posters, sounds, video takeovers, clips, freeze
+          # search) returned at once and still counted as passed. Required, so a
+          # missing FFmpeg or encoder fails here.
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: cargo test -p videorc-backend
 
       - name: Point word reading budget (run alone)

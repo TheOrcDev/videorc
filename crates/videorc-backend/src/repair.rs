@@ -1368,12 +1368,12 @@ pub fn probe_repair_encoder(ffmpeg_path: &str) -> Option<RepairVideoEncoder> {
 /// bundles is LGPL with no libx264, so a hardcoded `-c:v libx264` failed
 /// "Unknown encoder" before the test proved anything. libx264 keeps the old
 /// fixtures' fast preset; the others take the repair encode, which never skips
-/// a frame. `None`, with `test` named on stderr, when the binary has no H.264
-/// encoder at all: the caller skips.
+/// a frame. `None` when the binary has no H.264 encoder at all: the caller
+/// skips, or has failed already where FFmpeg is required.
 #[cfg(test)]
 pub(crate) fn test_h264_encode_args(ffmpeg_path: &str, test: &str) -> Option<Vec<String>> {
     let Some(encoder) = probe_repair_encoder(ffmpeg_path) else {
-        eprintln!("{test}: skipped, {ffmpeg_path} has no H.264 encoder");
+        crate::ffmpeg::for_tests::skip(&format!("{test}: {ffmpeg_path} has no H.264 encoder"));
         return None;
     };
     Some(match encoder {
@@ -3316,7 +3316,9 @@ mod tests {
     /// their picture ends. Each moves for 2 s and is then frozen.
     #[test]
     fn a_freeze_to_the_end_ends_with_the_picture_whatever_the_file_states() {
-        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
+            return;
+        };
         let temp = crate::test_temp_dir::TestTempDir::new("freeze-timelines");
         const FROZEN: &str = "tpad=stop_mode=clone:stop_duration=3";
         let late = format!("{FROZEN},setpts=PTS+2/TB");
@@ -3349,11 +3351,9 @@ mod tests {
                 .args(["-c:v", "ffv1", "-c:a", "aac"])
                 .args(output)
                 .arg(&file)
-                .output();
-            if !made.is_ok_and(|made| made.status.success()) {
-                eprintln!("skipping {name}: no FFmpeg at {ffmpeg} that can make it");
-                continue;
-            }
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{name}: {made:?}");
             let near = |segment: &FreezeSegment, (start, end): (f64, f64)| {
                 (segment.start - start).abs() < 0.05
                     && (segment.start + segment.duration - end).abs() < 0.05
@@ -3394,7 +3394,9 @@ mod tests {
     /// differ a little, is only low motion unless the pipeline reported one.
     #[test]
     fn a_recording_that_ends_frozen_says_so_and_a_still_scene_stays_clean() {
-        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
+            return;
+        };
         let ffprobe = crate::ffmpeg::ffprobe_path_for(&ffmpeg);
         let temp = crate::test_temp_dir::TestTempDir::new("freeze-to-end");
         let file = temp.join("take.mkv").display().to_string();
@@ -3410,11 +3412,9 @@ mod tests {
                     "testsrc2=s=320x180:r=30:d=2,tpad=stop_mode=clone:stop_duration=3{ending}"
                 ))
                 .args(["-pix_fmt", "yuv420p", "-c:v", "ffv1", &file])
-                .output();
-            if !made.is_ok_and(|made| made.status.success()) {
-                eprintln!("skipping: no FFmpeg at {ffmpeg} on this machine");
-                return;
-            }
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "[{ending}]: {made:?}");
             let (_, report) = assess_recording_after_capture_cancellable(
                 &ffmpeg,
                 &ffprobe,
