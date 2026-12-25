@@ -9,7 +9,7 @@ jobs:
   smoke:
     name: holes
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 200
     env:
       RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
@@ -67,12 +67,56 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/engine"
+          cat > "$RUNNER_TEMP/trace.py" <<'PY'
+          # Trial (W198), never merged: with TRIAL_TRACE_DIR set, each writer notes which picture it put in which place.
+          p = 'crates/videorc-backend/src/encoder_bridge.rs'
+          s = open(p).read()
+          def after(old, new):
+              global s
+              assert s.count(old) == 1, (s.count(old), old)
+              s = s.replace(old, old + new)
+          def before(old, new):
+              global s
+              assert s.count(old) == 1, (s.count(old), old)
+              s = s.replace(old, new + old)
+          after('    let mut iso_content_clock_missed_ticks = 0_u64;\n', '''    let trial_directory = std::env::var_os("TRIAL_TRACE_DIR").map(PathBuf::from);
+              let trial_start = Instant::now();
+              let mut trial_trace = String::new();
+          ''')
+          before('        compositor_wait_times_ms.push(compositor_wait_started_at.elapsed().as_secs_f64() * 1000.0);\n', '''        if trial_directory.is_some()
+                      && let Some(frame) = fed.as_ref()
+                  {
+                      let taken_ms = trial_start.elapsed().as_secs_f64() * 1000.0;
+                      let age_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
+                      trial_trace.push_str(&format!(
+                          "{} {} {:.1} {:.1}\\n",
+                          sequence.saturating_sub(1),
+                          frame.sequence,
+                          taken_ms - age_ms,
+                          taken_ms
+                      ));
+                  }
+          ''')
+          before('    if iso_content_clock_missed_ticks > 0 {\n', '''    if let Some(directory) = trial_directory {
+                  let name = fifo_path.file_name().unwrap_or_default().to_string_lossy();
+                  let _ = std::fs::write(
+                      directory.join(format!("trace-{name}.txt")),
+                      format!("{target_fps}\\n{trial_trace}"),
+                  );
+              }
+          ''')
+          open(p, 'w').write(s)
+          PY
+          python3 "$RUNNER_TEMP/trace.py"
           cargo build -p videorc-backend --bin videorc-backend
           cp target/debug/videorc-backend "$RUNNER_TEMP/engine/main"
-          git checkout --quiet --detach 3d5c569a18357393de3a378278e43a5b44baae2e
+          git checkout --quiet --force --detach 3d5c569a18357393de3a378278e43a5b44baae2e
+          python3 "$RUNNER_TEMP/trace.py"
           cargo build -p videorc-backend --bin videorc-backend
           cp target/debug/videorc-backend "$RUNNER_TEMP/engine/change"
           shasum -a 256 "$RUNNER_TEMP"/engine/*
+          # The checks themselves are main's.
+          git checkout --quiet --force --detach 06c713eb4e6b3d5169def503e3a98dc76e7c3734
           pnpm build:native-preview-addon
       - name: Takes
         timeout-minutes: 40
@@ -89,6 +133,7 @@ jobs:
           case " \$* " in
             *" run "*" --bin videorc-backend "*)
               which="\$(cat "$RUNNER_TEMP/which")"; echo "\$which" >> "$RUNNER_TEMP/used.txt"
+              [ ! -s "$RUNNER_TEMP/trace-dir" ] || export TRIAL_TRACE_DIR="\$(cat "$RUNNER_TEMP/trace-dir")"
               exec "$RUNNER_TEMP/engine/\$which" ;;
           esac
           exec "$real" "\$@"
@@ -98,7 +143,7 @@ jobs:
           for side in main change change main main change change main main change; do
             n=$((n+1)); echo "$side" > "$RUNNER_TEMP/which"
             for check in live-layout-switch-recording comment-highlight-stream; do
-              dir="$EVIDENCE/$(printf %02d $n)-$side-$check"; mkdir -p "$dir"; code=0
+              dir="$EVIDENCE/$(printf %02d $n)-$side-$check"; mkdir -p "$dir"; code=0; echo "$dir" > "$RUNNER_TEMP/trace-dir"
               VIDEORC_SMOKE_OUTPUT_DIR="$dir" node "scripts/smoke-$check-app.mjs" > "$dir/log.txt" 2>&1 || code=$?
               echo "RUN $n $side ($(tail -1 "$RUNNER_TEMP/used.txt")) $check: exit $code, load $(sysctl -n vm.loadavg)"
               grep -E "^Error|quality gate failed" "$dir/log.txt" | cut -c1-300 || true
@@ -106,7 +151,7 @@ jobs:
           done
           cat > "$RUNNER_TEMP/holes.mjs" <<'JS'
           import { execFileSync } from 'node:child_process'
-          import { readdirSync } from 'node:fs'
+          import { readFileSync, readdirSync } from 'node:fs'
           const [root, probe] = [process.env.EVIDENCE, process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe']
           const files = readdirSync(root, { recursive: true }).map(String).filter((f) => /\.(mp4|flv)$/.test(f)).sort()
           const kinds = {}
@@ -123,13 +168,86 @@ jobs:
               console.log(`${file.split('/')[0]} ${kind}: ${at.length} pictures, ${missing} missing, longest step ${Math.max(...gaps.map((g) => g[0]))} ms, holes of 500 ms or more: ${long.map(([g, t]) => `${g} ms at ${t.toFixed(2)} s`).join(', ') || 'none'}`)
             } catch (error) { console.log(`${file}: NOT READ ${String(error).slice(0, 160)}`) }
           }
+          const still = {}
+          for (const f of readdirSync(root, { recursive: true }).map(String).filter((f) => f.endsWith('.quality.json')).sort()) {
+            const m = JSON.parse(readFileSync(`${root}/${f}`, 'utf8')).metrics ?? {}
+            const kind = f.replace(/^[^/]+\//, '').replace(/videorc-session-[\w-]+/, 'recording')
+            ;((still[kind] ??= { main: [], change: [] })[f.slice(3).split('-')[0]]).push(Math.round(m.longestFreezeMs ?? 0))
+          }
           console.log('=== RESULT')
+          for (const [kind, sides] of Object.entries(still)) for (const side of ['main', 'change']) console.log(`longest still picture, ${kind} | ${side}: ${sides[side].join(', ')} ms`)
           for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change']) {
             const v = sides[side]
             console.log(`${kind} | ${side}: ${v.length} files, ${v.filter((x) => x.long).length} with a hole of 500 ms or more, missing pictures ${v.map((x) => x.missing).join(', ')}, longest step ${v.map((x) => x.max).join(', ')} ms`)
           }
           JS
           node "$RUNNER_TEMP/holes.mjs"
+          cat > "$RUNNER_TEMP/late.mjs" <<'JS'
+          // Which picture stands in which place of the file, from the writer's own notes. Plus = the picture is ahead of
+          // the sound, minus = behind it. A viewer keeps the last picture through a hole or a run of the same picture.
+          import { readdirSync, readFileSync } from 'node:fs'
+          const root = process.env.EVIDENCE
+          const kinds = {}
+          for (const file of readdirSync(root, { recursive: true }).map(String).filter((f) => /trace-.*\.txt$/.test(f)).sort()) {
+            const [fps, ...rows] = readFileSync(`${root}/${file}`, 'utf8').trim().split('\n').map((l) => l.split(' ').map(Number))
+            if (rows.length < 45) continue
+            const slot = 1000 / fps[0]
+            const at = rows.map(([index, picture, made, taken]) => ({ t: (index - rows[0][0]) * slot, index, picture, made: made - rows[0][2], taken: taken - rows[0][3] }))
+            const holes = at.slice(1).map((x, i) => [x.index - at[i].index - 1, at[i].t]).filter(([n]) => n > 0)
+            const behind = Math.max(...at.map((x) => x.taken - x.t))
+            const over = { 100: 0, 200: 0, 300: 0, 500: 0 }
+            let ahead = 0, late = 0, i = 0
+            for (let ms = 0; ms < at.at(-1).t + slot; ms++) {
+              while (i + 1 < at.length && at[i + 1].t <= ms) i++
+              const off = at[i].made - at[i].t - Math.max(0, ms - at[i].t - slot)
+              ahead = Math.max(ahead, off); late = Math.min(late, off)
+              for (const k of Object.keys(over)) if (Math.abs(off) > Number(k)) over[k]++
+            }
+            let still = 0, stillAt = 0, from = 0
+            for (let j = 1; j < at.length; j++) if (at[j].picture !== at[from].picture) { if (at[j].t - at[from].t > still) [still, stillAt] = [at[j].t - at[from].t, at[from].t]; from = j }
+            const [folder, name] = [file.split('/')[0], file.split('/').at(-1)]
+            const [, side, check] = /^\d+-(main|change)-(.*)$/.exec(folder)
+            const role = /trace-(.*?)-?[0-9a-f]{8}-/.exec(name)?.[1] ?? name
+            console.log(`${folder} ${role} ${(at.at(-1).t / 1000).toFixed(1)} s: writer at most ${Math.round(behind)} ms behind; holes ${holes.map(([n, t]) => `${n} pictures at ${(t / 1000).toFixed(2)} s`).join(', ') || 'none'}; picture stands still at most ${Math.round(still)} ms (at ${(stillAt / 1000).toFixed(2)} s); against the sound at most +${Math.round(ahead)} / ${Math.round(late)} ms; more than 100/200/300/500 ms off for ${Object.values(over).join('/')} ms`)
+            ;(((kinds[`${check} ${role}`] ??= { main: [], change: [] })[side]) ??= []).push([Math.round(behind), holes.length, Math.round(still), Math.round(ahead), Math.round(late), over[200]])
+          }
+          console.log('=== RESULT LATE (writer behind ms, holes, picture still ms, ahead ms, behind ms, ms more than 200 ms off)')
+          for (const [kind, sides] of Object.entries(kinds)) for (const side of ['main', 'change']) console.log(`${kind} | ${side}: ${sides[side].map((v) => `[${v.join(', ')}]`).join(' ')}`)
+          JS
+          node "$RUNNER_TEMP/late.mjs"
+      - name: The eight other red checks, once on main
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        env:
+          EVIDENCE: ${{ runner.temp }}/evidence/red-on-main
+          VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+        run: |
+          mkdir -p "$EVIDENCE"
+          echo main > "$RUNNER_TEMP/which"; : > "$RUNNER_TEMP/trace-dir"
+          cat > "$RUNNER_TEMP/red.mjs" <<'JS'
+          import { spawnSync } from 'node:child_process'
+          import { mkdirSync, writeFileSync } from 'node:fs'
+          const { buildRecordingStudioGateSteps: plan, recordingStudioStepEnv } = await import(`${process.cwd()}/scripts/lib/recording-studio-gates.mjs`)
+          const names = ['smoke:buddy-pet', 'probe:comments-window', 'probe:preview-window', 'smoke:preview-surface', 'smoke:preview-check-invisible', 'smoke:screen-recording-real', 'smoke:notes-window-invisible', 'smoke:system-audio']
+          const all = plan({ includeAppSmoke: true })
+          const rows = []
+          for (const name of names) {
+            const step = all.find((s) => s.args.includes(name))
+            const dir = `${process.env.EVIDENCE}/${name.replace(':', '-')}`
+            mkdirSync(dir, { recursive: true })
+            // This one would build the engine again first.
+            const [command, args] = name === 'smoke:preview-check-invisible' ? ['node', ['scripts/smoke-preview-check-invisible-app.mjs']] : [step.command, step.args]
+            const at = Date.now()
+            const r = spawnSync(command, args, { encoding: 'utf8', maxBuffer: 1 << 28, timeout: 8 * 60_000, killSignal: 'SIGKILL', env: recordingStudioStepEnv(step, process.env, { VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }) })
+            const log = `${r.stdout}\n${r.stderr}`.replace(/\x1b\[[0-9;]*m/g, '')
+            writeFileSync(`${dir}/log.txt`, log)
+            console.log(`##[group]${step.label}\n${log.slice(-5000)}\n##[endgroup]`)
+            const said = log.split('\n').filter((l) => /^\s*(FAIL|✗|Error:|\w[\w-]*: +- )|\bSKIP(S|PED)?\b/.test(l) && !l.includes('[backend:')).slice(0, 6)
+            rows.push([`${r.status === 0 ? 'PASS' : `FAIL(${r.status ?? r.signal})`} ${Math.round((Date.now() - at) / 1000)}s ${step.label}`, ...said.map((l) => `    ${l.trim().slice(0, 300)}`)].join('\n'))
+          }
+          console.log(`=== RESULT RED ON MAIN\n${rows.join('\n')}`)
+          JS
+          node "$RUNNER_TEMP/red.mjs"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -139,5 +257,6 @@ jobs:
             ${{ runner.temp }}/evidence/**/*.mp4
             ${{ runner.temp }}/evidence/**/*.flv
             ${{ runner.temp }}/evidence/**/log.txt
+            ${{ runner.temp }}/evidence/**/trace-*.txt
           if-no-files-found: warn
           retention-days: 14
