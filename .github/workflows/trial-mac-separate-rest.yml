@@ -1,4 +1,5 @@
-# Trial, never merged: separate files at a late Stop, before and after, with three 4K files on one hosted Mac.
+# Trial, never merged: how long a late Stop takes on the last commit, with three 4K files on one hosted Mac.
+# Only the side after the change: before it was measured in run 51813898169.
 name: Trial Mac separate files at Stop
 on:
   push:
@@ -9,7 +10,7 @@ jobs:
   smoke:
     name: stop-faults
     runs-on: macos-15
-    timeout-minutes: 350
+    timeout-minutes: 240
     env:
       RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
@@ -19,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5aa9a02cc6652cd133bacc8e7a4c30f070669f35
+          ref: e4ae119029988a52195816388dac066a56e27ee7
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: CI-only fast backend build profile
@@ -59,11 +60,10 @@ jobs:
             echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
           } >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
-      - name: The two test builds
-        timeout-minutes: 280
+      - name: The test build
+        timeout-minutes: 180
         env:
-          # The second build reuses what the first one made.
-          CARGO_INCREMENTAL: '1'
+          CARGO_INCREMENTAL: '0'
           TOOLS: ${{ runner.temp }}/tools
         run: |
           set -euo pipefail
@@ -334,30 +334,13 @@ jobs:
             }
           }
           const uhd = { VIDEORC_SOURCE_ISO_RUNTIME_QUICK: '1', VIDEORC_SOURCE_ISO_RUNTIME_WIDTH: '3840' }
-          // Files that are really broken must still fail, and an ordinary 1080p take must still pass.
-          for (const [name, env, args] of [
-            ['1080p', { VIDEORC_SOURCE_ISO_RUNTIME_QUICK: '1' }],
-            ['bridge-failure', { VIDEORC_SOURCE_ISO_RUNTIME_CASE: 'bridge-failure' }, ['--lifecycle-only']],
-            ['early-eof', { VIDEORC_SOURCE_ISO_RUNTIME_CASE: 'early-eof' }, ['--lifecycle-only']]
-          ]) for (const side of ['main', 'change']) say(`CASE ${side} ${name}: ${verdict(smoke(side, `${side}-${name}`, env, args))}`)
-          const count = { main: 0, change: 0 }
-          for (const side of ['main', 'change', 'change', 'main']) {
-            const label = `${side}-4k-${++count[side]}`
-            const r = smoke(side, label, uhd)
-            say(`\n${label}: ${verdict(r)}`)
-            const dir = evidenceDir(label)
-            if (dir) { say(`  test sound at most ${lateSound(dir)} ms late`); for (const e of noticeLines(dir)) say(`  notice ${e.level} ${e.code}: ${String(e.message).slice(0, 200)}`); files(dir) }
-            if (!r.take) { say('  no take to read'); continue }
-            const m = spawnSync(process.execPath, [join(tools, 'measure.mjs'), r.take, label, join(root, label, 'measure.json')], { encoding: 'utf8', maxBuffer: 1 << 28 })
-            say((m.stdout + (m.status ? m.stderr.slice(-800) : '')).trimEnd())
-          }
           // Stopped at the moment the main file is 400 ms, or only a picture or two, behind.
           const all = []
           for (const behind of ['400', '40']) {
           const stops = { main: [], change: [] }
           const took = { main: [], change: [] }
           const lost = { main: 0, change: 0 }
-          for (const side of ['main', 'change', 'change', 'main', 'main', 'change', 'change', 'main', 'main', 'change']) {
+          for (const side of ['change', 'change', 'change', 'change', 'change']) {
             const label = `${side}-stop-${behind}-${stops[side].length + 1}`
             const r = smoke(side, label, { ...uhd, TRIAL_STOP_BEHIND_MS: behind })
             if (!r.behind) { stops[side].push('no report'); say(`\nSTOP ${label}: no report; ${verdict(r)}`); continue }
@@ -373,9 +356,9 @@ jobs:
             say(`  test sound at most ${lateSound(r.behind)} ms late`)
             files(r.behind, side, b.stopAtMs)
           }
-          for (const side of ['main', 'change']) all.push(`STOPS ${behind} ms, ${side === 'main' ? 'before' : 'after'}: ${stops[side].join(', ')}; separate files failed ${lost[side]} of ${2 * stops[side].length}; Stop to main recording done ${took[side].sort((x, y) => x - y).join(', ')} ms`)
+          for (const side of ['change']) all.push(`STOPS ${behind} ms, ${side === 'main' ? 'before' : 'after'}: ${stops[side].join(', ')}; separate files failed ${lost[side]} of ${2 * stops[side].length}; Stop to main recording done ${took[side].sort((x, y) => x - y).join(', ')} ms`)
           }
-          for (const side of ['main', 'change']) all.push(`SOUND ${side === 'main' ? 'before' : 'after'}: picture goes on this many ms after the last heard test sound: ${ends[side].join(', ')}`)
+          for (const side of ['change']) all.push(`SOUND ${side === 'main' ? 'before' : 'after'}: picture goes on this many ms after the last heard test sound: ${ends[side].join(', ')}`)
           say(`\n${all.join('\n')}`)
           writeFileSync(join(root, 'summary.txt'), summary.join('\n'))
           console.log(`\n=== RESULT\n${summary.join('\n')}`)
@@ -389,8 +372,7 @@ jobs:
             echo "EXE_$(echo "$1" | tr a-z A-Z)=$(dirname "$exe")/stopfail-$1" >> "$GITHUB_ENV"
             shasum -a 256 "$(dirname "$exe")/stopfail-$1"; df -h . | tail -1; date
           }
-          one main 5aa9a02cc6652cd133bacc8e7a4c30f070669f35
-          one change 9c5cf8deae51e68457448eaf8b24ef18abc1b70b
+          one change e4ae119029988a52195816388dac066a56e27ee7
       - name: Takes
         timeout-minutes: 75
         env:

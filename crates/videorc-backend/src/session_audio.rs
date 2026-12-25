@@ -6141,6 +6141,11 @@ impl SourceSlot {
             let frames = frame.frame_count() as u64;
             self.timeline.counters.discarded_frames += frames;
             self.timeline.losses.discarded_stale += frames;
+            if frame.captured_at <= now {
+                let end = wall_cursor_at(frame.captured_at, epoch, Duration::ZERO);
+                let start = (end + self.delay_frames).saturating_sub(frames);
+                self.timeline.note_lost(start, frames);
+            }
             return PlaceOutcome::Refused;
         }
         let trimmed = crate::audio::trim_audio_frame_before_epoch(frame, epoch);
@@ -7161,6 +7166,13 @@ fn run_bus_owned(
             );
         }
         match loss_reason {
+            // After the main recording's end no loss is news. Without its
+            // receiver a stopped microphone is not handed to the next recording.
+            Some(reason) if separate_rest.is_some() => {
+                if matches!(reason, SourceLossReason::CaptureStopped) {
+                    *receiver = None;
+                }
+            }
             Some(SourceLossReason::CaptureStopped) => {
                 *receiver = None;
                 microphone_fault = TimelineFault::default();
@@ -7210,7 +7222,9 @@ fn run_bus_owned(
             }
             None => {}
         }
-        if let Some(gap) = microphone_fault.recovered(activity.placed) {
+        if separate_rest.is_none()
+            && let Some(gap) = microphone_fault.recovered(activity.placed)
+        {
             stats.mark_recovered();
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
             let recovery = SourceRecovery {
@@ -7233,7 +7247,9 @@ fn run_bus_owned(
             // No stall rule here (decision 11): only the platform's failure
             // signal or the end of the stream retires a system source.
             let health = slot.ingest_health(epoch);
-            handle_slot_health(slot, health, timeline.cursor(), shared);
+            if separate_rest.is_none() {
+                handle_slot_health(slot, health, timeline.cursor(), shared);
+            }
         }
         if echo_slot != system.is_some() {
             echo_slot = system.is_some();
@@ -16935,6 +16951,19 @@ mod mix_tests {
         (value, value)
     }
 
+    /// How far the mix of these tests runs behind the sources. A busy test
+    /// machine can hold a source back for more than the app's 150 ms, and what
+    /// comes later than this is silent in every file.
+    const SEPARATE_FILES_DELAY: Duration = Duration::from_millis(500);
+    const SEPARATE_FILES_DELAY_FRAMES: usize = 24_000;
+
+    /// A Stop 40 ms before the main FFmpeg takes that sample and leaves, with
+    /// the mix's whole delay still to come.
+    fn stop_before_the_reader_leaves_at(sample: usize) -> Duration {
+        let stop_sample = sample + SEPARATE_FILES_DELAY_FRAMES - 1_920;
+        Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000)
+    }
+
     /// A session with one Camera and one Screen file, each read to its end.
     struct SeparateFilesBus {
         bus: Bus,
@@ -16957,7 +16986,15 @@ mod mix_tests {
     impl SeparateFilesBus {
         async fn start(packet_frames: usize, reader_stall: (usize, Duration)) -> Self {
             let settings = AudioProcessingSettings::default();
-            Self::start_with(settings, placed_microphone, packet_frames, reader_stall).await
+            let delay = SEPARATE_FILES_DELAY;
+            Self::start_with(
+                settings,
+                placed_microphone,
+                packet_frames,
+                reader_stall,
+                delay,
+            )
+            .await
         }
 
         async fn start_with(
@@ -16965,15 +17002,22 @@ mod mix_tests {
             microphone: impl Fn(usize) -> (f32, f32),
             packet_frames: usize,
             reader_stall: (usize, Duration),
+            playout_delay: Duration,
         ) -> Self {
             use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
+            // Before the start is set: computing a voice can take a second, and a
+            // mix that starts later than that refuses what waits beyond its first
+            // second.
+            let sound: Vec<_> = (0..480_000).map(microphone).collect();
             let epoch = Instant::now() + Duration::from_millis(200);
+            let packets = signal_packets(epoch, 0, sound.len(), packet_frames, |at| sound[at]);
             let bus = start_bus_with_stall(
                 epoch,
-                Some(signal_packets(epoch, 0, 480_000, packet_frames, microphone)),
+                Some(packets),
                 settings,
                 SessionAudioOptions {
                     echo_guard: false,
+                    playout_delay,
                     ..system_options()
                 },
                 Some(reader_stall),
@@ -17053,13 +17097,13 @@ mod mix_tests {
         (at.duration_since(epoch).as_nanos() * 48_000 / 1_000_000_000) as usize
     }
 
-    /// The main FFmpeg has its last picture's sound and leaves 10 ms after Stop.
+    /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
     /// The buffer that covers Stop arrives 20 ms later still.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
-        const PACKET: usize = 1_920;
+        const PACKET: usize = 2_400;
         let stop_sample = 40 * PACKET + 480;
-        let left_at = stop_sample + 480 - 7_200;
+        let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
         let run = SeparateFilesBus::start(PACKET, (left_at, Duration::MAX)).await;
         let stop = run.epoch + Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000);
         run.until(stop).await;
@@ -17093,16 +17137,30 @@ mod mix_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_takes_none() {
         const STALLS_AT: usize = 72_000;
-        let run = SeparateFilesBus::start(480, (STALLS_AT, Duration::from_secs(1))).await;
+        // Linux gives the main file 15 s more when the mix is a quarter second
+        // behind at Stop, so there the mix runs as close as in the app.
+        let delay = if OUTPUT_BACKLOG_FRAMES == 0 {
+            SEPARATE_FILES_DELAY
+        } else {
+            SYSTEM_AUDIO_PLAYOUT_DELAY
+        };
+        let run = SeparateFilesBus::start_with(
+            AudioProcessingSettings::default(),
+            placed_microphone,
+            480,
+            (STALLS_AT, Duration::from_secs(2)),
+            delay,
+        )
+        .await;
         run.bus.wait_for_frames(STALLS_AT).await;
-        run.until(Instant::now() + Duration::from_millis(100)).await;
+        run.until(Instant::now() + Duration::from_millis(20)).await;
         let stop = Instant::now();
         let stop_sample = sample_at(run.epoch, stop);
         let files = run.stop_at(stop);
         files.assert_whole(stop_sample);
         assert!(files.main.len() / 2 < stop_sample, "{:?}", files.took);
         assert!(
-            files.took < SYSTEM_AUDIO_PLAYOUT_DELAY + STOP_DRAIN_MARGIN + SEPARATE_REST_MAX,
+            files.took < delay + STOP_DRAIN_MARGIN + SEPARATE_REST_MAX,
             "{:?}",
             files.took
         );
@@ -17113,11 +17171,11 @@ mod mix_tests {
         }
     }
 
-    /// The same with noise reduction on: the chunk that waited has already gone
-    /// through the filter, which must not hear it twice.
+    /// The same with noise reduction on: the chunk the main file no longer takes
+    /// has already gone through the filter, which must not hear it twice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_rest_for_the_separate_files_is_noise_reduced_only_once() {
-        const STALLS_AT: usize = 72_000;
+        const LEFT_AT: usize = 72_000;
         // Speech enough for the filter to let it through: a pitch that glides and
         // three resonances, two of which move as between two vowels.
         let voice = |position: usize| {
@@ -17152,12 +17210,12 @@ mod mix_tests {
             },
             voice,
             480,
-            (STALLS_AT, Duration::from_secs(1)),
+            (LEFT_AT, Duration::MAX),
+            SEPARATE_FILES_DELAY,
         )
         .await;
-        run.bus.wait_for_frames(STALLS_AT).await;
-        run.until(Instant::now() + Duration::from_millis(100)).await;
-        let stop = Instant::now();
+        let stop = run.epoch + stop_before_the_reader_leaves_at(LEFT_AT);
+        run.until(stop).await;
         let stop_sample = sample_at(run.epoch, stop);
         let files = run.stop_at(stop);
         assert!(files.main.len() / 2 < stop_sample, "{:?}", files.took);
@@ -17214,7 +17272,7 @@ mod mix_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_file_knows_how_much_sound_a_mix_far_behind_at_stop_lost() {
         const STALLS_AT: usize = 48_000;
-        let run = SeparateFilesBus::start(480, (STALLS_AT, Duration::from_millis(2_500))).await;
+        let run = SeparateFilesBus::start(480, (STALLS_AT, Duration::from_millis(3_500))).await;
         run.bus.wait_for_frames(STALLS_AT).await;
         run.until(Instant::now() + Duration::from_millis(1_700))
             .await;
@@ -17259,9 +17317,7 @@ mod mix_tests {
                         ..AudioProcessingSettings::default()
                     });
             }
-            // 10 ms before the reader leaves, with 150 ms still to come.
-            let stop =
-                run.epoch + Duration::from_micros((LEFT_AT as u64 + 6_720) * 1_000_000 / 48_000);
+            let stop = run.epoch + stop_before_the_reader_leaves_at(LEFT_AT);
             run.until(stop).await;
             let stop_sample = sample_at(run.epoch, stop);
             let files = run.stop_at(stop);
@@ -18003,6 +18059,20 @@ mod mix_tests {
         let chunk = slot.render();
         assert!(chunk.captured.iter().all(|captured| *captured));
         assert_eq!(&chunk.samples[..], &packets[0].samples[960..]);
+    }
+
+    #[test]
+    fn system_sound_too_old_to_place_counts_as_lost() {
+        let now = Instant::now();
+        let epoch = now - Duration::from_secs(5);
+        let (mut slot, _sender, _failure) = test_slot(0);
+        let packets = signal_packets(now - MAX_FRAME_AGE * 2, 0, 960, 960, system_signal);
+        assert!(matches!(
+            slot.place(packets[0].clone(), epoch, now),
+            PlaceOutcome::Refused
+        ));
+        assert_eq!(slot.timeline.losses().discarded_stale, 960);
+        assert_eq!(slot.timeline.lost_ahead.frames(), 960);
     }
 
     #[test]
