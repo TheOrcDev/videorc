@@ -239,9 +239,9 @@ impl ImagesPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::cameras::on_background_limits(cx, |panel, cx| panel.rebuild(cx));
-        let studio_watch = studio.clone();
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
             loop {
                 if studio_rx.changed().await.is_err() {
                     break;
@@ -252,9 +252,8 @@ impl ImagesPanel {
         .detach();
         #[cfg(debug_assertions)]
         {
-            let smoke_studio = studio.clone();
+            let mut seeds = studio.smoke_scene_banners_parity();
             cx.spawn(async move |this, cx| {
-                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this
@@ -2979,6 +2978,31 @@ fn banner_move_step(event: &KeyDownEvent) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The connection lands after the page's first look and before its
+    /// task's first turn, and nothing changes after that.
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut gpui::TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let panel = ImagesPanel::new(
+                studio.clone(),
+                runtime.handle().clone(),
+                backend.subscribe(),
+                std::env::temp_dir().join("videorc-images-listen"),
+                cx,
+            );
+            assert!(!panel.connected);
+            test_backend::land(&studio, test_backend::ready());
+            panel
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.connected));
+    }
 
     #[test]
     fn reorder_banner_ids_moves_forward_and_backward() {

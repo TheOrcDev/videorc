@@ -100,6 +100,20 @@ jobs:
           node-version: '24.6.0'
           cache: pnpm
 
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Mac update feed script tests
+        # The tests that make the update zip and its feed need macOS (ditto,
+        # plutil, lipo). The Node logic tests run on Linux and Windows, where
+        # these are skipped, so without this step they ran only on somebody's
+        # own Mac. A skipped test here fails the step: it would prove nothing.
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          pnpm --silent test:mac-update-feed | tee "$RUNNER_TEMP/mac-update-feed.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/mac-update-feed.tap"
+
       - name: Install cargo-audit
         # Fetch the prebuilt binary from GitHub releases instead of building it
         # from source. `cargo install cargo-audit --locked` compiles the whole
@@ -164,9 +178,6 @@ jobs:
         env:
           VIDEORC_REQUIRE_LIBSRT: '1'
         run: cargo test -p videorc-backend
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
 
       - name: Videorc Camera extension build and Swift tests
         # Plan 214: without this the Swift extension first compiles inside a

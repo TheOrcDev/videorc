@@ -145,3 +145,4 @@ Every agent checkout is a git worktree (`~/.t3/worktrees/videorc/*`, `~/projects
 - Match existing TypeScript and Rust style. Prefer small pure helpers for behavior that needs tests.
 - Keep frontend controls dense and work-focused. Use the existing component system and icon set.
 - Prefer explicit status and diagnostics over silent fallbacks.
+- Native app screens (`apps/videorc`): make every Studio receiver (`watch()`, `cloud()` and the others) before the first look at the state and before `cx.spawn`, then move it into the task. Made inside the task it misses what changes in between, and the screen keeps showing what was (#3474). A task that looks first and waits then is fine. Test it with `test_backend::land` right after the constructor.
