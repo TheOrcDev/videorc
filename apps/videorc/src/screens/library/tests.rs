@@ -12,9 +12,10 @@ use videorc_app_core::{
 
 use super::*;
 
+/// Never driven, so what the page starts on it stays undone: a thread of its
+/// own would wake the page beside the test, which gpui's test scheduler stops.
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
@@ -215,6 +216,117 @@ fn the_arrow_keys_and_a_shown_recording_bring_their_row_into_view(cx: &mut TestA
     }
     settle(window);
     assert!(in_view(window, 40), "Down past the foot of the view");
+}
+
+/// A refresh while the user is down the list: the rows they look at, the
+/// selection and the open row menu stay, whatever came in or went above.
+#[gpui::test]
+fn a_refresh_leaves_the_view_the_selection_and_an_open_menu(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let mut all = recordings(203);
+    // Two rows above the view with a note, so they are not all as tall.
+    end_early(&mut all, 100);
+    end_early(&mut all, 101);
+    let with = |rows: &dyn Fn(usize) -> bool| {
+        let mut data = all.clone();
+        let mut index = 0..;
+        data.sessions.retain(|_| rows(index.next().unwrap()));
+        data
+    };
+    // rec-0 to rec-2 are still to come.
+    let (page, window) = library(&runtime, with(&|index| index > 2), cx);
+    let refresh = |window: &mut VisualTestContext, data: LibraryData| {
+        page.update(window, |page, cx| {
+            page.test_data = Some(data);
+            cx.notify();
+        });
+        window.run_until_parked();
+    };
+    page.update(window, |page, cx| {
+        page.scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-97. * 57. - 20.)));
+        cx.notify();
+    });
+    settle(window);
+    let click = |window: &mut VisualTestContext, index: usize, button| {
+        let at = row(window, index).unwrap().center();
+        window.simulate_mouse_down(at, button, gpui::Modifiers::default());
+        window.simulate_mouse_up(at, button, gpui::Modifiers::default());
+        window.run_until_parked();
+    };
+    click(window, 105, gpui::MouseButton::Left);
+    settle(window);
+    click(window, 106, gpui::MouseButton::Right);
+    settle(window);
+    let menu = |window: &mut VisualTestContext| window.debug_bounds("menu-separator");
+    let open = menu(window).expect("the row menu is open");
+    let state = |window: &mut VisualTestContext| {
+        page.read_with(window, |page, _| {
+            (page.ui.selection.selected.clone(), page.ui.active.clone())
+        })
+    };
+    let picked = state(window);
+    assert_eq!(picked.1.as_deref(), Some("rec-105"));
+    let at = row(window, 105).unwrap();
+
+    // Three new ones at the top.
+    refresh(window, with(&|_| true));
+    assert_eq!(row(window, 105).unwrap(), at, "in the first frame");
+    assert!(drawn(window, 110) && !drawn(window, 1));
+    // Two deleted above the view, one of them the taller kind.
+    refresh(window, with(&|index| index != 50 && index != 100));
+    settle(window);
+    assert_eq!(row(window, 105).unwrap(), at);
+    assert_eq!(menu(window), Some(open));
+    assert_eq!(state(window), picked);
+
+    // A list at its top shows what is new.
+    page.update(window, |page, cx| {
+        page.scroll.set_offset(gpui::Point::default());
+        cx.notify();
+    });
+    refresh(window, with(&|index| index > 0));
+    let view = page.read_with(window, |page, _| page.scroll.bounds());
+    assert_eq!(row(window, 1).unwrap().top(), view.top());
+    refresh(window, with(&|_| true));
+    assert_eq!(row(window, 0).unwrap().top(), view.top());
+}
+
+/// A refresh while a recording asked for is still to come moves the list
+/// itself; the recording is shown all the same once it is listed.
+#[gpui::test]
+fn a_refresh_does_not_end_the_wait_for_a_shown_recording(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let all = recordings(200);
+    let from = |first: usize| {
+        let mut data = all.clone();
+        data.sessions.drain(..first);
+        data
+    };
+    let (page, window) = library(&runtime, from(2), cx);
+    page.update(window, |page, cx| {
+        page.scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-3000.)));
+        cx.notify();
+    });
+    settle(window);
+    window.update(|window, cx| {
+        page.update(cx, |page, cx| page.focus_session(Some("rec-0"), window, cx))
+    });
+    settle(window);
+    for first in [1, 0] {
+        page.update(window, |page, cx| {
+            page.test_data = Some(from(first));
+            cx.notify();
+        });
+        settle(window);
+    }
+    let view = page.read_with(window, |page, _| page.scroll.bounds());
+    assert_eq!(row(window, 0).expect("drawn").top(), view.top());
 }
 
 /// The Library reopens at its top, and a recording shown as it opens is in

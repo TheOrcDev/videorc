@@ -45,6 +45,29 @@ impl Heights {
         Places { tops }
     }
 
+    /// How far the list moves under a view `scrolled` down when its rows
+    /// change from `before` to `after`: as far as the first row in view that
+    /// is still there. Nothing at the top, where new rows are to be seen.
+    pub(super) fn moved(&self, before: &[String], after: &[String], scrolled: f32) -> f32 {
+        if scrolled < 1. {
+            return 0.;
+        }
+        let old = self.places(before.iter().map(String::as_str));
+        let new = self.places(after.iter().map(String::as_str));
+        let now: HashMap<&str, usize> = after
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect();
+        let first = old.tops.partition_point(|top| *top <= scrolled) - 1;
+        (first..before.len())
+            .find_map(|index| {
+                let at = now.get(before[index].as_str())?;
+                Some(new.top(*at) - old.top(index))
+            })
+            .unwrap_or(0.)
+    }
+
     /// Takes the heights a frame gave its rows; `last` is the list's last
     /// row. Whether the list needs another frame to stand right.
     pub(super) fn measured<'a>(
@@ -180,6 +203,25 @@ mod tests {
         assert!(!heights.measured(rows(89., 56.), Some("3")));
         // A wider window unwraps the note.
         assert!(heights.measured(rows(73., 56.), Some("3")));
+    }
+
+    #[test]
+    fn rows_new_or_gone_above_the_view_move_it_by_their_height() {
+        let rows = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut heights = Heights::default();
+        heights.measured([("a", 57.), ("b", 89.), ("c", 57.)].into_iter(), None);
+        let before = rows(&["a", "b", "c", "d", "e"]);
+        // At `c`, 146 px down.
+        let moved = |after: &[&str], scrolled: f32| heights.moved(&before, &rows(after), scrolled);
+        assert_eq!(moved(&["new", "a", "b", "c", "d", "e"], 150.), 57.);
+        assert_eq!(moved(&["a", "c", "d", "e"], 150.), -89.);
+        // Below the view nothing moves it; nor when the list is at its top.
+        assert_eq!(moved(&["a", "b", "c", "new", "e"], 150.), 0.);
+        assert_eq!(moved(&["new", "a", "b", "c", "d", "e"], 0.), 0.);
+        // The row at the top of the view is gone: the next one speaks for it.
+        assert_eq!(moved(&["new", "a", "b", "d", "e"], 150.), 0.);
+        // None of the rows in view is left.
+        assert_eq!(moved(&["a", "b"], 150.), 0.);
     }
 
     #[test]

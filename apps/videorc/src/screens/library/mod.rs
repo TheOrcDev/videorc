@@ -66,6 +66,9 @@ pub struct LibraryScreen {
     scroll: ScrollHandle,
     /// How tall each row was when it was last drawn.
     row_heights: Rc<RefCell<rows::Heights>>,
+    /// The last frame's rows, and what chose them: when the recordings
+    /// themselves changed since, the rows in view keep their place.
+    listed: (v::LibraryFilter, v::LibrarySort, String, Vec<String>),
     /// The row the next frame scrolls to: the arrow keys' or "show this
     /// recording"'s.
     show_row: Option<String>,
@@ -361,6 +364,7 @@ impl LibraryScreen {
             cloud_iso_shows: Vec::new(),
             scroll: ScrollHandle::new(),
             row_heights: Rc::default(),
+            listed: Default::default(),
             show_row: None,
             show_tries: 0,
             show_from: None,

@@ -778,6 +778,7 @@ impl Render for LibraryScreen {
                 .use_keyed_state("library-rows-scroll", cx, |_, _| ScrollHandle::new())
                 .read(cx)
                 .clone();
+            self.keep_place(&view.rows);
             let places = self
                 .row_heights
                 .borrow()
@@ -944,6 +945,34 @@ impl Render for LibraryScreen {
 }
 
 impl LibraryScreen {
+    /// A refresh puts new recordings in above the view and takes deleted ones
+    /// out: the list scrolls by their height, so what the user looks at stays
+    /// where it is. A list at its top stays there and shows what is new.
+    fn keep_place(&mut self, rows: &[p::RowView]) {
+        let (filter, sort, query, before) = &self.listed;
+        let same_view = (*filter, *sort, query) == (self.ui.filter, self.ui.sort, &self.ui.query);
+        if same_view && before.iter().eq(rows.iter().map(|row| &row.id)) {
+            return;
+        }
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        // A new filter, sort or search is another list, with no place to keep.
+        if same_view {
+            let offset = self.scroll.offset();
+            let scrolled = -f32::from(offset.y);
+            let moved = self.row_heights.borrow().moved(before, &ids, scrolled);
+            if moved != 0. {
+                let to = px(-(scrolled + moved).max(0.));
+                self.scroll.set_offset(gpui::point(offset.x, to));
+                // Not the user's scrolling, which would end the wait for a
+                // row still to be shown.
+                if let Some(from) = &mut self.show_from {
+                    *from += to - offset.y;
+                }
+            }
+        }
+        self.listed = (self.ui.filter, self.ui.sort, self.ui.query.clone(), ids);
+    }
+
     /// Scrolls to the row asked for: when the list has been laid out, so its
     /// height is known, and has the row (a recording just finished may not be
     /// listed yet). Then looks again, until the row stands in view.
