@@ -68,6 +68,7 @@ mod capture_recovery;
 mod capture_resize;
 mod chat_commands;
 mod chat_images;
+mod chat_moments;
 mod chat_overlay;
 mod chat_spam_rule;
 mod clean_cut;
@@ -195,6 +196,8 @@ mod kick_chat;
 mod linux_desktop_check;
 #[cfg(target_os = "linux")]
 mod linux_gl_compositor;
+#[cfg(target_os = "linux")]
+mod linux_memory;
 mod linux_pipewire_shim;
 #[cfg(any(test, target_os = "linux"))]
 mod linux_pipewire_stream;
@@ -257,6 +260,7 @@ mod preview_camera;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod preview_cpu_readback;
 mod preview_cpu_ring;
+mod preview_cpu_unchanged;
 mod preview_handover;
 mod preview_screen;
 mod preview_surface;
@@ -384,6 +388,8 @@ mod windows_d3d11_stage_timing;
 #[allow(dead_code)]
 mod windows_d3d11_test_pattern;
 mod windows_displays;
+#[cfg(any(test, target_os = "windows"))]
+mod windows_encoder_recheck;
 #[cfg(target_os = "windows")]
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]
@@ -1011,6 +1017,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // already failed: the launch replay ring's encoder probes, off the lane.
     #[cfg(target_os = "windows")]
     recording::spawn_windows_replay_ring_prewarm(&state);
+    #[cfg(target_os = "windows")]
+    recording::spawn_windows_encoder_rechecks(&state);
     // Plan 166 S1: the metrics journal, off unless the setting or
     // VIDEORC_METRICS_JOURNAL=1 turns it on. Nothing is running yet, so there
     // is no state to seed.
@@ -21311,6 +21319,8 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                         room_camera_source::set_kept_for_room(false);
                         preview_camera::return_camera_from_talk_show(&state).await;
                         captions::sync_point_after_room(&state).await;
+                        #[cfg(target_os = "linux")]
+                        linux_memory::give_back_soon(&state);
                         Ok(())
                     }
                 }

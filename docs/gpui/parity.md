@@ -1115,8 +1115,8 @@ the debug fixture camera, put back to none afterwards. The Background row opens 
 Chat row read "Stream Manager · Ctrl+Shift+J" while idle in that run; since the UI audit's U14 it reads "In Stream
 Manager" with Ctrl+Shift+J as a key chip, and the proof's row reads "Chat, In Stream Manager". On air it reads
 "{n} new", as Electron's `chatDoorNewLabel` does. On air here is a pushed live session (`recording.status` streaming, so nothing streams) with a pushed
-`liveChat.snapshot`; both are cleared afterwards. The snapshot's messages are the starting point, so the proof reads
-"Chat, 0 new".
+`liveChat.snapshot`; both are cleared afterwards. The row counts the livestream's chat until the Stream Manager shows,
+as Electron's does, so the proof reads "Chat, 2 new".
 
 ## Windows Notes window lines (2026-12-11, #2786)
 
@@ -1990,7 +1990,7 @@ until the runtime, visual and accessibility checks above can run.
 | P192 | No-chat / empty text | No chat destinations or no messages yet | `renderer/components/studio/studio-chat.tsx:146` | [x] | [x] | [x] |
 | P193 | "Chat messages" list | Virtualized, auto-follow newest; fixed height | `renderer/components/studio/studio-chat.tsx:252` | [x] | [x] | [x] |
 | P194 | Jump chip | Resume following; unread count | `renderer/components/studio/studio-chat.tsx:289` | [x] | [x] | [x] |
-| P195 | Row click | Puts message on stream / takes it off | `renderer/components/studio/studio-chat.tsx:349` | [x] | [x] | [x] |
+| P195 | Row click | Puts message on stream / takes it off *(a right-click on a link opens the Stream Manager's menu for it, see P967, and the pointer resting on it shows its address; `StudioChatRow` had the link's part, and this list missed it)* | `renderer/components/studio/studio-chat.tsx:349` | [x] | [x] | [x] |
 | P196 | Keys ↑ ↓ Home End | Move between rows | `renderer/components/studio/studio-chat.tsx:223` | [x] | [x] | [x] |
 | P197 | Key C | Copies "Name: message" | `renderer/components/studio/studio-chat.tsx:230` | [x] | [x] | [x] |
 | P198 | Row parts | Avatar, name, text, amount badge, arrival chip, highlight status, platform icon | `renderer/components/studio/studio-chat.tsx:404` | [x] | [x] | [x] |

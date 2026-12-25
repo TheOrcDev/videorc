@@ -14,7 +14,9 @@ use videorc_protocol::camera_timing::{CameraTiming, CommonClock};
 pub use videorc_protocol::cameras::{
     CameraSyncCheckStatus, CameraSyncFailure, CameraSyncPhase, CameraSyncResult,
 };
-use videorc_protocol::cameras::{SYNC_CHECK_BUSY_CODE, SYNC_CHECK_TOO_FEW_CAMERAS_CODE};
+use videorc_protocol::cameras::{
+    CameraSyncMiss, SYNC_CHECK_BUSY_CODE, SYNC_CHECK_TOO_FEW_CAMERAS_CODE,
+};
 
 use super::{CameraEntry, State, ids, sync_copy as words};
 use crate::stream_manager::format::relative_time;
@@ -537,13 +539,22 @@ pub fn check_view(
             let found = found(results, cameras, syncs, devices);
             let (title, again_first) = if !found.missed.is_empty() {
                 (words::MISSED_TITLE, true)
+            } else if !found.unmeasured.is_empty() {
+                (words::UNMEASURED_TITLE, true)
             } else if !found.too_slow.is_empty() {
                 (words::TOO_SLOW_TITLE, false)
             } else {
                 (words::DONE_TITLE, false)
             };
-            let missed = (!found.missed.is_empty())
-                .then(|| words::missed(&found.missed, found.lined_up >= 2));
+            let missed = (!found.missed.is_empty()).then(|| words::missed(&found.missed));
+            let unmeasured =
+                (!found.unmeasured.is_empty()).then(|| words::unmeasured(&found.unmeasured));
+            let mut alerts: Vec<_> = missed.into_iter().chain(unmeasured).collect();
+            if let Some(last) = alerts.last_mut()
+                && found.lined_up >= 2
+            {
+                last.push_str(words::OTHERS_LINED_UP);
+            }
             let too_slow = (!found.too_slow.is_empty()).then(|| words::too_slow(&found.too_slow));
             let (again, done) = (start(words::CHECK_AGAIN), close(words::DONE));
             let (secondary, primary) = if again_first {
@@ -560,7 +571,7 @@ pub fn check_view(
                         ..camera
                     })
                     .collect(),
-                alerts: missed.into_iter().chain(too_slow).collect(),
+                alerts: alerts.into_iter().chain(too_slow).collect(),
                 secondary: Some(secondary),
                 primary: Some(primary),
                 ..blank
@@ -593,6 +604,8 @@ struct Found {
     /// Under each camera of the check.
     lines: BTreeMap<String, String>,
     missed: Vec<String>,
+    /// They saw something, but no delay that can be trusted.
+    unmeasured: Vec<String>,
     too_slow: Vec<String>,
     lined_up: usize,
 }
@@ -615,7 +628,10 @@ fn found(
         let Some(result) = result else {
             continue;
         };
-        let line = if result.delay_ms.is_none() {
+        let line = if result.miss == Some(CameraSyncMiss::Unclear) {
+            found.unmeasured.push(camera.name.clone());
+            words::UNCLEAR.to_string()
+        } else if result.delay_ms.is_none() {
             found.missed.push(camera.name.clone());
             words::MISSED.to_string()
         } else {

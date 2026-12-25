@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     FollowMode, IntoElement, KeyBinding, ListAlignment, ListState, ScrollHandle, SharedString,
-    Subscription, Window, actions, div, list, prelude::*, px,
+    Subscription, Task, Window, actions, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -44,8 +44,7 @@ use videorc_app_core::stream_manager::pane::{
     self, ChatFilter, ChatRowMove, chat_pane_messages, filter_platforms,
 };
 use videorc_app_core::stream_manager::removal::{
-    self, ModerationOperation, OutcomeKind, latest_by_message, removal_outcome_toast,
-    remove_from_chat_available,
+    self, ModerationOperation, latest_by_message, remove_from_chat_available,
 };
 use videorc_app_core::stream_manager::send::{
     CommentsSendOperation, chat_draft_max_chars, destination_badges, destination_notes,
@@ -80,12 +79,14 @@ use videorc_kit::{
 };
 
 use super::SharedStudio;
+use super::bot;
 use super::layout::{Tier, Unseen, full_labels};
 use super::person_card::PersonCardTarget;
 use super::rows::{
     OnCopy, OnHighlight, OnMarkAsBot, OnOpenLink, OnPerson, OnRemove, OnReply, OnSelectRow,
     RowCallbacks, chat_row,
 };
+use crate::app::undo::Undoable;
 use crate::screens::chat_media::{self, Picture};
 
 /// How many emote/GIF pictures to keep for the visible chat.
@@ -335,6 +336,8 @@ pub struct ChatPane {
     operations: Vec<ModerationOperation>,
     /// Message ids with Remove in flight (Undo toast or the RPC).
     requesting: Vec<String>,
+    /// The removals whose Undo still counts, by message id.
+    removals: HashMap<String, Undoable>,
     toaster: Entity<Toaster>,
     /// P962: the destinations whose chat only a sign-in brings.
     sign_in_rows: Vec<pane::SignInRow>,
@@ -436,6 +439,10 @@ pub struct ChatPane {
     on_person: OnPerson,
     _search: Subscription,
     _draft: Subscription,
+    /// What the pane listens to. It ends with the pane: detached, each
+    /// opening of the window left its listeners behind, reading every
+    /// backend event until one they wanted came.
+    _follows: [Task<()>; 4],
 }
 
 impl ChatPane {
@@ -506,7 +513,7 @@ impl ChatPane {
         let command_failures = initial_commands.failures;
         let list_focus = cx.focus_handle().tab_stop(true);
         let mut events = studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
+        let follow_events = cx.spawn(async move |this, cx| {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -526,9 +533,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_commands = cx.spawn(async move |this, cx| {
             while chat_commands_rx.changed().await.is_ok() {
                 let store = chat_commands_rx.borrow().clone();
                 let summary = store.summary();
@@ -542,9 +548,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_chat = cx.spawn(async move |this, cx| {
             loop {
                 if live_chat.changed().await.is_err() {
                     break;
@@ -559,9 +564,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_operations = cx.spawn(async move |this, cx| {
             loop {
                 if moderation.changed().await.is_err() {
                     break;
@@ -575,10 +579,12 @@ impl ChatPane {
                     break;
                 }
             }
+        });
+        cx.on_release(|pane, cx| {
+            pane.send_removals(cx);
+            pane.drop_all_pictures(cx);
         })
         .detach();
-        cx.on_release(|pane, cx| pane.drop_all_pictures(cx))
-            .detach();
         let mut pane = Self {
             studio,
             runtime,
@@ -591,6 +597,7 @@ impl ChatPane {
             can_send,
             operations,
             requesting: Vec::new(),
+            removals: HashMap::new(),
             toaster,
             sign_in_rows,
             live_question_messages: Vec::new(),
@@ -645,6 +652,12 @@ impl ChatPane {
             on_person,
             _search: search_sub,
             _draft: draft_sub,
+            _follows: [
+                follow_events,
+                follow_commands,
+                follow_chat,
+                follow_operations,
+            ],
         };
         pane.read_backend(cx);
         pane
@@ -1226,6 +1239,9 @@ impl ChatPane {
         // P973: composer mounts whenever not in history (live or local commands).
         self.composer = !self.history;
         if session_changed {
+            // The next livestream takes no Undo for the last one's chat:
+            // what the streamer removed goes out.
+            self.send_removals(cx);
             self.requesting.clear();
             self.dismissed_failures.clear();
             self.send_operation = None;
@@ -1354,8 +1370,9 @@ impl ChatPane {
             && removal::remove_from_chat_blocked_reason(message, &self.providers).is_none()
     }
 
-    /// Manual Remove from chat (⋯ menu or Co-host Shift+Backspace): 3 s Undo
-    /// toast, then `liveChat.moderation.request`.
+    /// Manual Remove from chat (⋯ menu or Co-host Shift+Backspace): the row
+    /// waits `REMOVE_UNDO` for Undo, then `liveChat.moderation.request`. The
+    /// time is the removal's own (`app::undo`); the toast only offers Undo.
     pub fn remove_from_chat(
         &mut self,
         message_id: &str,
@@ -1370,92 +1387,102 @@ impl ChatPane {
         };
         self.requesting.push(message.id.clone());
         let toast_id = SharedString::from(removal::undo_toast_id(&message.id));
-        let title = removal::undo_toast_title(&message.author_name);
-        let message_id = message.id.clone();
-        let toaster = self.toaster.clone();
-        let entity = cx.entity();
-        let mut toast = ToastData::new(ToastKind::Plain, title);
-        toast.timeout = Some(Some(removal::REMOVE_UNDO));
-        toast = toast.action(UNDO, {
-            let message_id = message_id.clone();
+        let send = {
+            let pane = cx.weak_entity();
+            let studio = self.studio.clone();
+            let runtime = self.runtime.clone();
+            let toaster = self.toaster.downgrade();
+            let window = window.window_handle();
             let toast_id = toast_id.clone();
-            let toaster = toaster.clone();
-            let entity = entity.clone();
-            move |window, cx| {
-                entity.update(cx, |pane, cx| {
+            let message_id = message.id.clone();
+            move |cx: &mut App| {
+                // It goes out: Undo leaves with it.
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = toaster
+                            .update(cx, |toaster, cx| toaster.dismiss(&toast_id, window, cx));
+                    });
+                });
+                let (done, answered) = tokio::sync::oneshot::channel();
+                let job = {
+                    let message_id = message_id.clone();
+                    runtime.spawn(async move {
+                        let result = studio.request_chat_removal(&message_id).await;
+                        let _ = done.send(());
+                        result
+                    })
+                };
+                cx.spawn(async move |cx| {
+                    let result = job.await;
+                    let _ = pane.update(cx, |pane, cx| {
+                        pane.removals.remove(&message_id);
+                        pane.requesting.retain(|id| id != &message_id);
+                        if let Ok(Err(error)) = result {
+                            pane.removal_failed(&message_id, &error);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                answered
+            }
+        };
+        let removal = Undoable::after(removal::REMOVE_UNDO, cx, send);
+        let mut toast = ToastData::new(
+            ToastKind::Plain,
+            removal::undo_toast_title(&message.author_name),
+        )
+        .action(UNDO, {
+            let pane = cx.weak_entity();
+            let removal = removal.clone();
+            let message_id = message.id.clone();
+            move |_, cx| {
+                // Pressed as it went out: the message is on its way off.
+                if !removal.undo() {
+                    return;
+                }
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.removals.remove(&message_id);
                     pane.requesting.retain(|id| id != &message_id);
                     cx.notify();
                 });
-                toaster.update(cx, |toaster, cx| toaster.dismiss(&toast_id, window, cx));
             }
         });
-        let flush = Rc::new({
-            let message_id = message_id.clone();
-            let entity = entity.clone();
+        toast.timeout = Some(None);
+        toast.on_close = Some(Rc::new({
+            let removal = removal.clone();
             move |_: &mut Window, cx: &mut App| {
-                entity.update(cx, |pane, cx| {
-                    pane.flush_removal(&message_id, cx);
-                });
+                removal.now(cx);
             }
-        });
-        toast.on_auto_close = Some(flush.clone());
-        toast.on_close = Some(flush);
+        }));
+        self.removals.insert(message.id.clone(), removal);
         self.toaster.update(cx, |toaster, cx| {
             toaster.show(toast_id, toast, window, cx);
         });
         cx.notify();
     }
 
-    fn flush_removal(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        if !self.requesting.iter().any(|id| id == message_id) {
-            return;
+    /// Sends every removal that still waits for Undo.
+    fn send_removals(&mut self, cx: &mut App) {
+        for (_, removal) in self.removals.drain() {
+            removal.now(cx);
         }
-        let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
-        let message_id = message_id.to_string();
-        let job = {
-            let message_id = message_id.clone();
-            runtime.spawn(async move { studio.request_chat_removal(&message_id).await })
-        };
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |pane, cx| {
-                pane.requesting.retain(|id| id != &message_id);
-                match result {
-                    Ok(Ok(operation)) => {
-                        if let Some((kind, text)) = removal_outcome_toast(&operation, false) {
-                            let toast_kind = match kind {
-                                OutcomeKind::Success => ToastKind::Success,
-                                OutcomeKind::Warning => ToastKind::Warning,
-                                OutcomeKind::Error => ToastKind::Error,
-                                OutcomeKind::Message => ToastKind::Plain,
-                            };
-                            let id = format!("chat-removal:{}", operation.operation_id);
-                            // Outcome toasts go through the notice store on
-                            // the main window; the Stream Manager only needs
-                            // the row chip from the ledger.
-                            let _ = (toast_kind, text, id);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        let toast_id = format!("chat-removal:{message_id}");
-                        if let Some(command) = toast_user_error(
-                            Failure::Sentence {
-                                text: &error.message,
-                                warning: false,
-                            },
-                            REMOVE_THE_MESSAGE,
-                            &toast_id,
-                        ) {
-                            pane.studio.post_press_answers(vec![command]);
-                        }
-                    }
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    }
+
+    /// The outcome of a removal that went through is the row's chip, from the
+    /// ledger; only a refusal says something here.
+    fn removal_failed(&self, message_id: &str, error: &videorc_app_core::client::RpcError) {
+        let toast_id = format!("chat-removal:{message_id}");
+        if let Some(command) = toast_user_error(
+            Failure::Sentence {
+                text: &error.message,
+                warning: false,
+            },
+            REMOVE_THE_MESSAGE,
+            &toast_id,
+        ) {
+            self.studio.post_press_answers(vec![command]);
+        }
     }
 
     /// Tells the list which rows came, went or changed since the last
@@ -1541,6 +1568,9 @@ impl ChatPane {
             },
             true,
         );
+        // The live chat leaves the screen, and its Undo with it; the same
+        // livestream's History would keep the session.
+        self.send_removals(cx);
         self.history = true;
         self.following = true;
         self.filter.questions = false;
@@ -2360,83 +2390,34 @@ impl ChatPane {
         let runtime = self.runtime.clone();
         let toaster = self.toaster.clone();
         let name = target.name.clone();
-        let params = json!({
-            "platform": target.platform,
-            "authorId": target.author_id,
-            "name": target.name,
-        });
         let job = runtime.spawn({
             let backend = backend.clone();
-            async move {
-                let person = backend.request("cohost.community.person", params).await?;
-                let id = person
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if id.is_empty() {
-                    return Ok::<Option<String>, _>(None);
-                }
-                backend
-                    .request(
-                        "cohost.community.update",
-                        json!({ "personId": id, "status": "bot" }),
-                    )
-                    .await?;
-                Ok(Some(id))
-            }
+            async move { bot::mark(&backend, &target).await }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = cx.update(|window, cx| match result {
                 Ok(Ok(None)) => {
-                    let toast = ToastData::new(
-                        ToastKind::Warning,
-                        format!("Videorc starts remembering {name} from their next message."),
-                    );
-                    toaster.update(cx, |t, cx| t.show("community-bot", toast, window, cx));
+                    let toast = bot::not_remembered_toast(&name);
+                    toaster.update(cx, |t, cx| t.show(bot::TOAST_ID, toast, window, cx));
                 }
                 Ok(Ok(Some(person_id))) => {
-                    let toast_id = SharedString::from(format!("community-bot:{person_id}"));
-                    let undo_backend = backend.clone();
-                    let undo_runtime = runtime.clone();
+                    let toast_id = bot::marked_toast_id(&person_id);
                     let undo_toaster = toaster.clone();
                     let undo_toast_id = toast_id.clone();
-                    let undo_person_id = person_id.clone();
-                    let toast =
-                        ToastData::new(ToastKind::Success, format!("{name} is marked as a bot"))
-                            .description("Bots get no welcome and never count as regulars.")
-                            .action(UNDO, move |window, app| {
-                                let backend = undo_backend.clone();
-                                let person_id = undo_person_id.clone();
-                                undo_runtime.spawn(async move {
-                                    let _ = backend
-                                        .request(
-                                            "cohost.community.update",
-                                            json!({ "personId": person_id, "status": "normal" }),
-                                        )
-                                        .await;
-                                });
-                                undo_toaster
-                                    .update(app, |t, cx| t.dismiss(&undo_toast_id, window, cx));
-                            });
+                    let toast = bot::marked_toast(&name, move |window, app| {
+                        let backend = backend.clone();
+                        let person_id = person_id.clone();
+                        runtime.spawn(async move { bot::unmark(&backend, &person_id).await });
+                        undo_toaster.update(app, |t, cx| t.dismiss(&undo_toast_id, window, cx));
+                    });
                     toaster.update(cx, |t, cx| t.show(toast_id, toast, window, cx));
                 }
                 Ok(Err(error)) => {
-                    if let Some(pane) = this.upgrade() {
-                        pane.update(cx, |pane, _| {
-                            if let Some(cmd) = toast_user_error(
-                                Failure::Rpc(&error),
-                                videorc_app_core::user_error::UserErrorContext {
-                                    action: "mark",
-                                    object: "this viewer as a bot",
-                                },
-                                "community-bot",
-                            ) {
-                                pane.studio.post_press_answers(vec![cmd]);
-                            }
-                        });
+                    if let Some(pane) = this.upgrade()
+                        && let Some(command) = bot::failed(&error)
+                    {
+                        pane.read(cx).studio.post_press_answers(vec![command]);
                     }
                 }
                 Err(_) => {}

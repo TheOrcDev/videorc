@@ -193,7 +193,7 @@ fn fragment_text(
 
 /// S3.2b: a message's words as the rows draw them (`MessageBody` without
 /// its notice line): the pieces (with `links`, the viewer's links as their
-/// own pieces) and the GIFs. The Studio's rows take them without links.
+/// own pieces) and the GIFs.
 pub fn message_pieces(message: &LiveChatMessage, links: bool) -> (Vec<Piece>, Vec<Gif>) {
     match notice_viewer_words(message) {
         Some(words) => fragment_text(&words, &message.fragments, links && !message.is_deleted),

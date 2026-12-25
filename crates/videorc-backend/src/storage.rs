@@ -5361,9 +5361,13 @@ impl Database {
         }
     }
 
+    /// Stores one note. A note without a session (Clips, live captions, a
+    /// talk show) goes with no session's delete, so storing one also removes
+    /// the oldest beyond [`SESSIONLESS_HEALTH_EVENTS_MAX_ROWS`].
     pub fn insert_health_event(&self, event: &HealthEvent) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        transaction.execute(
             "INSERT INTO health_events (id, session_id, level, code, message, permission_pane, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -5380,6 +5384,10 @@ impl Database {
                 event.created_at,
             ],
         )?;
+        if event.session_id.is_none() {
+            prune_sessionless_health_events_locked(&transaction)?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -11453,6 +11461,28 @@ fn prune_agent_activity_locked(conn: &Connection, now: chrono::DateTime<Utc>) ->
     Ok(())
 }
 
+/// Notes without a session that are kept. Nothing in the app lists them;
+/// they are there for reading a database by hand after a problem.
+const SESSIONLESS_HEALTH_EVENTS_MAX_ROWS: usize = 500;
+/// The most one new note removes. An older version kept them all, and
+/// removing 100,000 at once holds the only database lock for half a second.
+const SESSIONLESS_HEALTH_EVENTS_PRUNE_ROWS: usize = 1_000;
+
+/// Never touches a note that has a session.
+fn prune_sessionless_health_events_locked(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM health_events WHERE id IN (
+            SELECT id FROM health_events WHERE session_id IS NULL
+            ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2
+        )",
+        params![
+            i64::try_from(SESSIONLESS_HEALTH_EVENTS_PRUNE_ROWS).unwrap_or(1_000),
+            i64::try_from(SESSIONLESS_HEALTH_EVENTS_MAX_ROWS).unwrap_or(500),
+        ],
+    )?;
+    Ok(())
+}
+
 fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -15739,6 +15769,97 @@ mod tests {
         );
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// How many notes there are without a session, the oldest one's code and
+    /// the newest one's.
+    fn sessionless_notes(database: &Database) -> (usize, String, String) {
+        let conn = database.lock().unwrap();
+        let codes: Vec<String> = conn
+            .prepare(
+                "SELECT code FROM health_events WHERE session_id IS NULL
+                 ORDER BY created_at, id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (
+            codes.len(),
+            codes.first().cloned().unwrap_or_default(),
+            codes.last().cloned().unwrap_or_default(),
+        )
+    }
+
+    fn numbered_note(session_id: Option<&str>, number: usize) -> HealthEvent {
+        let mut note = Database::new_health_event(
+            session_id,
+            HealthLevel::Info,
+            &format!("note-{number}"),
+            "Health fixture.",
+        );
+        note.created_at = (chrono::DateTime::UNIX_EPOCH
+            + chrono::Duration::seconds(i64::try_from(number).unwrap()))
+        .to_rfc3339();
+        note
+    }
+
+    #[test]
+    fn only_the_newest_notes_without_a_session_are_kept() {
+        let database = test_database();
+        database
+            .create_session(&sample_session("session-beside-clips"))
+            .unwrap();
+        for number in 0..600 {
+            for session_id in [None, Some("session-beside-clips")] {
+                database
+                    .insert_health_event(&numbered_note(session_id, number))
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(
+            sessionless_notes(&database),
+            (500, "note-100".to_string(), "note-599".to_string())
+        );
+        let of_session = database.list_health_events("session-beside-clips").unwrap();
+        assert_eq!(of_session.len(), 600, "a session keeps every note");
+    }
+
+    /// An older version kept every note. They go in steps, so that no single
+    /// note holds the database for long.
+    #[test]
+    fn notes_an_older_version_kept_go_in_steps() {
+        let database = test_database();
+        {
+            let mut conn = database.lock().unwrap();
+            let transaction = conn.transaction().unwrap();
+            for number in 0..2_700 {
+                let note = numbered_note(None, number);
+                transaction
+                    .execute(
+                        "INSERT INTO health_events (id, session_id, level, code, message, created_at)
+                         VALUES (?1, NULL, '\"info\"', ?2, ?3, ?4)",
+                        params![note.id, note.code, note.message, note.created_at],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+
+        let mut left = Vec::new();
+        for number in 2_700..2_704 {
+            database
+                .insert_health_event(&numbered_note(None, number))
+                .unwrap();
+            left.push(sessionless_notes(&database).0);
+        }
+        assert_eq!(left, [1_701, 702, 500, 500]);
+        assert_eq!(
+            sessionless_notes(&database),
+            (500, "note-2204".to_string(), "note-2703".to_string())
+        );
     }
 
     #[test]

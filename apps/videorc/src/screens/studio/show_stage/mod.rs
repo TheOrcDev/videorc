@@ -200,6 +200,8 @@ pub struct ShowStage {
     moderation: Entity<GuestModeration>,
     /// Hide screen's backend state (`useScreenPrivacy`), mirrored here.
     privacy: HeardScreenPrivacy,
+    /// Hears Hide screen for as long as the stage lives.
+    _privacy_follow: Option<Task<()>>,
     /// The takeover on air, by its picture (`screens.active`): the managed
     /// Program's "Muted for takeover" badge and its picture over the stage.
     takeover_image: Option<std::path::PathBuf>,
@@ -273,6 +275,7 @@ impl ShowStage {
         cx.observe(&moderation, |_, _, cx| cx.notify()).detach();
         let mut stage = Self {
             privacy: HeardScreenPrivacy::default(),
+            _privacy_follow: None,
             takeover_image: None,
             takeover_revision: 0,
             portraits: PortraitFills::default(),
@@ -297,7 +300,8 @@ impl ShowStage {
             close_confirm: DialogHandle::new(false),
         };
         let (studio, runtime) = (stage.studio.clone(), stage.runtime.clone());
-        crate::screens::screen_privacy::watch(&mut stage, studio, runtime, cx);
+        let follow = crate::screens::screen_privacy::watch(&mut stage, studio, runtime, cx);
+        stage._privacy_follow = Some(follow);
         stage.watch_takeover(cx);
         stage.watch_program_graphics(cx);
         stage.watch_program_avatar(cx);

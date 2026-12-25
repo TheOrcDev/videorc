@@ -13,7 +13,9 @@
 //!   225 D15).
 //! - New followers: one count per platform ([`new_followers`]) from the saved
 //!   follower totals and the named follows; the support line's follows are
-//!   their sum. YouTube's subscribers are the change of its total.
+//!   their sum. YouTube's subscribers are the change of its total, with
+//!   whether YouTube gave both readings unrounded.
+//! - Busiest moments in chat: [`crate::chat_moments`], as times and counts.
 //! - Total views: each platform's own cumulative view count (`stream-views`
 //!   logs; today YouTube's `statistics.viewCount`), the latest valid read.
 //!   Views, not people: never added across platforms, never "unique".
@@ -28,6 +30,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::audience::{AudienceChange, AudienceMetric};
+use crate::chat_moments::{ReportChatMoments, busiest_moments, session_chat_lines};
 use crate::protocol::CohostReportCommunity;
 use crate::storage::{Database, SessionChatTotals};
 use crate::streaming::{StreamPlatform, stream_platform_from_id};
@@ -70,6 +73,9 @@ pub struct StreamReport {
     pub viewers: Option<ReportViewers>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat: Option<ReportChat>,
+    /// Absent when nothing in chat stood out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_moments: Option<ReportChatMoments>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub audience: Vec<ReportAudience>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +161,10 @@ pub struct ReportAudience {
     /// New followers, never negative; for subscribers the change of the
     /// total, negative when people left.
     pub delta: i64,
+    /// Subscribers only: whether both totals behind `delta` were below 1,000,
+    /// where YouTube doesn't round them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -215,6 +225,7 @@ pub struct ReportInput {
     pub samples: Vec<ViewerSample>,
     /// `session_chat_authors` rows: the `<platform>:<id>` key and its count.
     pub authors: Vec<(String, u64)>,
+    pub chat_moments: Option<ReportChatMoments>,
     pub people: Option<u64>,
     pub totals: Option<SessionChatTotals>,
     pub audience: Vec<AudienceChange>,
@@ -553,6 +564,7 @@ pub fn build_report(input: ReportInput) -> StreamReport {
         platforms,
         viewers,
         chat,
+        chat_moments: input.chat_moments,
         audience,
         support,
         community,
@@ -579,6 +591,7 @@ fn new_followers(
                 AudienceMetric::Subscribers => entry.change,
                 AudienceMetric::Followers => entry.change.max(0),
             },
+            exact: (entry.metric == AudienceMetric::Subscribers).then_some(entry.exact),
         })
         .collect();
     for (platform, count) in named {
@@ -592,6 +605,7 @@ fn new_followers(
                 platform: *platform,
                 metric: AudienceMetric::Followers,
                 delta: count,
+                exact: None,
             }),
         }
     }
@@ -636,6 +650,8 @@ pub struct SessionFacts {
     pub ended_at: Option<DateTime<Utc>>,
     pub mode: String,
     pub duration_ms: Option<i64>,
+    /// It has a recording that didn't fail; it began with the session.
+    pub recorded: bool,
 }
 
 impl SessionFacts {
@@ -671,7 +687,10 @@ pub fn session_facts(
     let conn = database.lock()?;
     let row = conn
         .query_row(
-            "SELECT title, started_at, ended_at, mode, duration_ms FROM sessions WHERE id = ?1",
+            "SELECT title, started_at, ended_at, mode, duration_ms,
+                    TRIM(COALESCE(output_path, '')) != '' AND status != 'failed'
+                        AND COALESCE(finalization_state, '') != 'failed'
+             FROM sessions WHERE id = ?1",
             params![session_id],
             |row| {
                 Ok((
@@ -680,21 +699,23 @@ pub fn session_facts(
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
         .optional()?;
-    Ok(
-        row.and_then(|(title, started_at, ended_at, mode, duration_ms)| {
+    Ok(row.and_then(
+        |(title, started_at, ended_at, mode, duration_ms, recorded)| {
             Some(SessionFacts {
                 title,
                 started_at: parse_utc(&started_at)?,
                 ended_at: ended_at.as_deref().and_then(parse_utc),
                 mode,
                 duration_ms,
+                recorded,
             })
-        }),
-    )
+        },
+    ))
 }
 
 /// The latest live session that has ended, for "Send the last one". A
@@ -867,6 +888,12 @@ pub fn load_report(
     let previous = raw_started_at(database, session_id)
         .and_then(|raw| previous_stream(database, &facts, &raw));
     let ended_at = facts.end();
+    let chat_moments = busiest_moments(
+        &session_chat_lines(database, &[session_id.to_string()])?,
+        facts.started_at,
+        ended_at,
+        facts.recorded,
+    );
     Ok(Some(build_report(ReportInput {
         report_id,
         started_at: facts.started_at,
@@ -876,6 +903,7 @@ pub fn load_report(
         platforms,
         samples,
         authors,
+        chat_moments,
         people,
         totals,
         audience,
@@ -965,10 +993,23 @@ pub fn load_interval_report(
         authors.clear();
     }
     let single = whole.then(|| sources[0].as_str());
-    let title = sources
+    let facts = sources
         .iter()
-        .find_map(|id| session_facts(database, id).ok().flatten())
-        .map(|facts| facts.title);
+        .find_map(|id| session_facts(database, id).ok().flatten());
+    // The recording began with its session, which can be earlier than the
+    // interval: the times match it only when both began together.
+    let recorded = !room
+        && sources.len() == 1
+        && facts.as_ref().is_some_and(|facts| {
+            facts.recorded && (facts.started_at - source.started_at).num_seconds().abs() <= 2
+        });
+    let chat_moments = busiest_moments(
+        &session_chat_lines(database, &sources)?,
+        source.started_at,
+        source.ended_at,
+        recorded,
+    );
+    let title = facts.map(|facts| facts.title);
     let (totals, audience, named_follows, community, people) = match single {
         Some(id) => (
             database.session_chat_totals(id)?,
@@ -990,6 +1031,7 @@ pub fn load_interval_report(
         platforms,
         samples,
         authors,
+        chat_moments,
         people,
         totals,
         audience,
@@ -1040,6 +1082,7 @@ mod tests {
             platforms: vec![StreamPlatform::Twitch, StreamPlatform::Youtube],
             samples: Vec::new(),
             authors: Vec::new(),
+            chat_moments: None,
             people: None,
             totals: None,
             audience: Vec::new(),
@@ -1219,6 +1262,7 @@ mod tests {
             platform,
             metric,
             change,
+            exact: true,
         }
     }
 
@@ -1318,6 +1362,12 @@ mod tests {
         assert_eq!(gained(Twitch), Some(5));
         assert_eq!(gained(X), Some(0));
         assert_eq!(gained(Youtube), Some(0));
+        // Only YouTube's row says whether its totals were exact.
+        let wire = serde_json::to_value(&report.audience).unwrap();
+        for row in wire.as_array().unwrap() {
+            let exact = (row["platform"] == "youtube").then_some(serde_json::json!(false));
+            assert_eq!(row.get("exact"), exact.as_ref(), "{row}");
+        }
         assert_eq!(report.support.unwrap().follows, 5);
     }
 
@@ -1462,6 +1512,78 @@ mod tests {
             load_report(&database, "missing", "r".to_string(), vec![]).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn the_report_names_the_busiest_moment_of_the_saved_chat() {
+        let database = Database::open_in_memory_for_tests();
+        crate::stream_report_email::tests_support::seed_live_session(
+            &database,
+            "live-1",
+            "2026-11-14T18:00:00Z",
+            "2026-11-14T19:00:00Z",
+        );
+        let save = |platform: &str, id: String, author: &str, role: &str, text: &str, sent: i64| {
+            let message: crate::live_chat::LiveChatMessage =
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("live-1:{platform}:{id}"), "providerMessageId": id,
+                    "platform": platform, "sessionId": "live-1",
+                    "authorId": author, "authorName": author, "authorRoles": [role],
+                    "publishedAt": at(sent).to_rfc3339(),
+                    "receivedAt": at(sent + 1).to_rfc3339(),
+                    "messageText": text, "eventType": "message",
+                }))
+                .unwrap();
+            database.save_live_chat_message(&message).unwrap();
+        };
+        for index in 0..24 {
+            let sent = 1_200 + index;
+            let viewer = format!("viewer-{}", index % 6);
+            let platform = if index % 2 == 0 { "twitch" } else { "kick" };
+            save(platform, format!("m{index}"), &viewer, "", "hello", sent);
+            // None of these is a viewer talking.
+            save("twitch", format!("b{index}"), "Nightbot", "", "hi", sent);
+            save("twitch", format!("c{index}"), &viewer, "", "!points", sent);
+            save(
+                "twitch",
+                format!("s{index}"),
+                "me",
+                "broadcaster",
+                "hi",
+                sent,
+            );
+        }
+        let load = || {
+            load_report(&database, "live-1", "r".to_string(), vec![Twitch, Kick])
+                .unwrap()
+                .unwrap()
+        };
+        let wire = serde_json::to_value(load()).unwrap();
+        assert_eq!(
+            wire["chatMoments"],
+            serde_json::json!({
+                "moments": [{ "atSeconds": 1_181, "messages": 24 }],
+                "recorded": false,
+                "usualPerMinute": 0,
+            })
+        );
+        database
+            .lock()
+            .unwrap()
+            .execute("UPDATE sessions SET output_path = '/x/take.mp4'", [])
+            .unwrap();
+        assert!(load().chat_moments.unwrap().recorded);
+        for change in [
+            "finalization_state = 'failed'",
+            "finalization_state = NULL, output_path = ' '",
+        ] {
+            database
+                .lock()
+                .unwrap()
+                .execute(&format!("UPDATE sessions SET {change}"), [])
+                .unwrap();
+            assert!(!load().chat_moments.unwrap().recorded, "{change}");
+        }
     }
 
     #[test]

@@ -3,12 +3,18 @@
 
 use std::sync::{Arc, Mutex};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use videorc_app_core::process::BackendBootstrap;
+use videorc_app_core::studio::StudioConfig;
+use videorc_app_core::{
+    BackendClient, BackendEvent, BackendState, ClientConfig, ConnectionState, Studio,
+};
+use videorc_protocol::BackendConnection;
 use videorc_protocol::backend_proof::{ProofKey, prove_answer};
 
 const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
@@ -22,6 +28,118 @@ pub type Answers = Arc<Mutex<dyn FnMut(&str, &Value) -> Result<Value, Value> + S
 /// The refusal for everything a test doesn't care about.
 pub fn not_here() -> Value {
     json!({ "code": "not-here", "message": "Not in this test." })
+}
+
+/// A runtime that runs nothing by itself: a request a page sends stays out.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A studio with no backend behind it: only [`land`] changes it. Keep the
+/// sender for as long as the studio is used.
+pub fn studio_alone() -> (watch::Sender<BackendState>, Arc<Studio<BackendClient>>) {
+    let (state, backend) = watch::channel(BackendState::Starting {
+        generation: 0,
+        attempt: None,
+    });
+    let (client, _) = BackendClient::start(backend, ClientConfig::default());
+    let studio = Studio::new(Arc::new(client), StudioConfig::default());
+    (state, Arc::new(studio))
+}
+
+/// What the studio does with `event` at once, before it waits for anything.
+/// It never yields, so a page built right before has had no turn yet.
+pub fn land(studio: &Studio<BackendClient>, event: BackendEvent) {
+    let _ = studio.handle_event(event).now_or_never();
+}
+
+/// The backend's first word on a connection: the studio reads as connected.
+pub fn ready() -> BackendEvent {
+    BackendEvent::Ready(BackendConnection {
+        host: "127.0.0.1".into(),
+        port: 1,
+        token: TOKEN.into(),
+        pid: PID,
+        parent_pid: None,
+    })
+}
+
+/// A studio over a backend that writes down the requests called `method`, by
+/// their `key`, and answers everything else with [`not_here`].
+pub struct Counting {
+    pub studio: Arc<Studio<BackendClient>>,
+    pub state: watch::Sender<BackendState>,
+    pub runtime: tokio::runtime::Runtime,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Counting {
+    pub fn start(method: &'static str, key: &'static str) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let wrote = asked.clone();
+        let bootstrap = runtime.block_on(start(Arc::new(Mutex::new(
+            move |called: &str, params: &Value| {
+                if called == method {
+                    let of = params[key].as_str().unwrap_or_default().to_string();
+                    wrote.lock().unwrap().push(of);
+                }
+                Err(not_here())
+            },
+        ))));
+        let (state, backend) = watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, _) = {
+            let _entered = runtime.enter();
+            BackendClient::start(backend, ClientConfig::default())
+        };
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let backend = studio.backend().clone();
+        until("the backend is connected", || {
+            matches!(backend.current_state(), ConnectionState::Connected { .. })
+        });
+        Self {
+            studio,
+            state,
+            runtime,
+            asked,
+        }
+    }
+
+    /// What was asked for, once `count` of them came and nothing more is on
+    /// its way.
+    pub fn asked(&self, count: usize, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        let _entered = self.runtime.enter();
+        until("the requests came", || {
+            cx.run_until_parked();
+            self.asked.lock().unwrap().len() >= count
+        });
+        // One too many would be right behind them; then a request of our own,
+        // answered after everything sent before it.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        let _ = self
+            .runtime
+            .block_on(self.studio.backend().request("test.after", json!({})));
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "not in time: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// Serves on a free loopback port of its own, on the current runtime.

@@ -11,6 +11,8 @@
 use super::highlight::{self, HighlightFailure, RowHighlight, RowPhase, StatusChip};
 use super::model::{CommentHighlightState, LiveChatMessage, LiveChatProviderState};
 use super::store::LiveChat;
+use crate::buddy::community::{RowPerson, chat_row_person};
+use crate::stream_manager::rows::Piece;
 
 /// The section's words (`studio-chat.tsx`, `studio-chat-view.ts`).
 pub mod copy {
@@ -140,6 +142,40 @@ pub fn studio_chat_counts(message: &LiveChatMessage) -> bool {
     !message.is_activity_only()
 }
 
+/// `ChatSeenMark`: the newest message the last time the Stream Manager came
+/// or went, on that livestream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSeenMark {
+    pub session_id: Option<String>,
+    pub last_seen_id: Option<String>,
+}
+
+impl ChatSeenMark {
+    pub fn of(chat: &LiveChat) -> Self {
+        Self {
+            session_id: chat.session_id.clone(),
+            last_seen_id: chat.messages.last().map(|message| message.id.clone()),
+        }
+    }
+}
+
+/// `chatNewSinceSeen`: the messages after the mark. A mark from another
+/// livestream, or one whose message has left the view, counts the whole view.
+pub fn chat_new_since_seen(chat: &LiveChat, mark: Option<&ChatSeenMark>) -> usize {
+    if chat.session_id.is_none() {
+        return 0;
+    }
+    let last_seen = mark
+        .filter(|mark| mark.session_id == chat.session_id)
+        .and_then(|mark| mark.last_seen_id.as_deref());
+    chat.messages
+        .iter()
+        .rev()
+        .take_while(|message| Some(message.id.as_str()) != last_seen)
+        .filter(|message| studio_chat_counts(message))
+        .count()
+}
+
 /// `commentCanHighlight`: a deleted or moderation row never goes on stream;
 /// a notice (system, membership or activity) only as an activity card.
 pub fn comment_can_highlight(message: &LiveChatMessage) -> bool {
@@ -247,10 +283,12 @@ pub struct ChatRowView {
     pub arrival: Option<super::arrival::ArrivalChip>,
     /// S3.2b: the words as pieces, each emote its picture, and the GIFs as
     /// blocks (`CommentMessageBody`, the Stream Manager's message body).
-    pub pieces: Vec<crate::stream_manager::rows::Piece>,
+    pub pieces: Vec<Piece>,
     pub gifs: Vec<crate::stream_manager::rows::Gif>,
     /// What C copies (`${authorName}: ${messageText}`).
     pub copy: String,
+    /// The viewer the row is about, for a link's right-click menu.
+    pub person: Option<RowPerson>,
 }
 
 /// The words a row shows (`MessageBody`'s text, the emotes as their names).
@@ -321,12 +359,13 @@ impl ChatRowView {
             pieces: Vec::new(),
             gifs: Vec::new(),
             copy: format!("{}: {}", message.author_name, message.message_text),
+            person: chat_row_person(message),
         }
         .with_pieces(message)
     }
 
     fn with_pieces(mut self, message: &LiveChatMessage) -> Self {
-        let (pieces, gifs) = crate::stream_manager::rows::message_pieces(message, false);
+        let (pieces, gifs) = crate::stream_manager::rows::message_pieces(message, true);
         self.pieces = pieces;
         self.gifs = gifs;
         self
@@ -446,6 +485,13 @@ pub fn row_focus_ring(list_focused: bool, last_input_was_keyboard: bool, active:
 }
 
 impl ChatRowView {
+    /// A viewer's link in the words: drawn on its own, with its menu.
+    pub fn has_link(&self) -> bool {
+        self.pieces
+            .iter()
+            .any(|piece| matches!(piece, Piece::Link(_)))
+    }
+
     /// The row is a button: a click (Enter, Space) shows it on stream or
     /// takes it off. While its click is on the way it takes no other
     /// (`disabled={highlight.phase === 'applying'}`).
@@ -592,6 +638,53 @@ mod tests {
             event_type: "message".into(),
             ..LiveChatMessage::default()
         }
+    }
+
+    // `studio-chat.test.ts`, `chatNewSinceSeen`.
+    #[test]
+    fn new_chat_counts_from_the_mark_or_from_the_start_of_the_livestream() {
+        let chat = |session: Option<&str>, rows: &[(&str, &str)]| LiveChat {
+            session_id: session.map(str::to_string),
+            messages: std::sync::Arc::new(
+                rows.iter()
+                    .map(|(id, event)| {
+                        std::sync::Arc::new(LiveChatMessage {
+                            event_type: (*event).into(),
+                            ..message(id)
+                        })
+                    })
+                    .collect(),
+            ),
+            ..LiveChat::default()
+        };
+        let mark = |session: &str, id: &str| ChatSeenMark {
+            session_id: Some(session.into()),
+            last_seen_id: Some(id.into()),
+        };
+        let (m1, m2, m3, f1) = (
+            ("m1", "message"),
+            ("m2", "message"),
+            ("m3", "message"),
+            ("f1", "follow"),
+        );
+        // Before the Stream Manager ever showed: all of it, never activity.
+        assert_eq!(
+            chat_new_since_seen(&chat(Some("s1"), &[m1, m2, f1]), None),
+            2
+        );
+        let seen = ChatSeenMark::of(&chat(Some("s1"), &[m1, m2]));
+        assert_eq!(seen, mark("s1", "m2"));
+        let later = chat(Some("s1"), &[m1, m2, m3, f1]);
+        assert_eq!(chat_new_since_seen(&later, Some(&seen)), 1);
+        assert_eq!(
+            chat_new_since_seen(&chat(Some("s1"), &[m1, m2]), Some(&seen)),
+            0
+        );
+        // Another livestream's mark, or a message that left the view.
+        let now = chat(Some("s1"), &[m2, m3]);
+        assert_eq!(chat_new_since_seen(&now, Some(&mark("s0", "m3"))), 2);
+        assert_eq!(chat_new_since_seen(&now, Some(&mark("s1", "gone"))), 2);
+        assert_eq!(chat_new_since_seen(&chat(None, &[m1]), None), 0);
     }
 
     // `studio-chat.test.ts`.
@@ -855,6 +948,28 @@ mod tests {
             runs,
             [(0..12, RunStyle::Author), (13..27, RunStyle::Notice)]
         );
+    }
+
+    #[test]
+    fn a_viewers_link_is_its_own_piece_and_a_removed_one_is_not() {
+        let mut linked = message("01");
+        linked.author_id = Some("u1".into());
+        linked.message_text = "see videorc.com/a now".into();
+        let row = ChatRowView::new(&linked, RowHighlight::default(), true);
+        assert!(row.has_link());
+        assert!(
+            matches!(&row.pieces[1], Piece::Link(link) if link.href == "https://videorc.com/a")
+        );
+        assert_eq!(
+            row.person.as_ref().map(|p| p.author_id.as_str()),
+            Some("u1")
+        );
+        // The line the row says and copies is unchanged.
+        assert_eq!(row_line(&row).0, "Ada Lovelace see videorc.com/a now");
+
+        linked.is_deleted = true;
+        assert!(!ChatRowView::new(&linked, RowHighlight::default(), true).has_link());
+        assert!(!ChatRowView::new(&message("02"), RowHighlight::default(), true).has_link());
     }
 
     #[test]

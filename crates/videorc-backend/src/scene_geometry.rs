@@ -848,9 +848,9 @@ pub fn camera_chroma_key(layout: &LayoutSettings) -> Option<ChromaKeySpec> {
         );
         [0, 255, 0]
     });
-    // Hide edges are set as the streamer sees the camera; the CPU, Metal and
-    // D3D11 paths sample the unmirrored source, so resolve the mirror here.
-    let as_seen = camera_chroma_key_edges_as_seen(layout);
+    // Hide edges are set as the streamer sees the camera; every path keys the
+    // unmirrored source, so resolve the mirror here.
+    let as_seen = ChromaKeyEdges::from_as_seen_pct(&layout.camera_chroma_key_edges);
     let edges = if layout.camera_mirror {
         as_seen.mirrored()
     } else {
@@ -865,13 +865,6 @@ pub fn camera_chroma_key(layout: &LayoutSettings) -> Option<ChromaKeySpec> {
         spill: f64::from(layout.camera_chroma_key_spill_pct.min(100)) / 100.0,
         edges,
     })
-}
-
-/// Hide edges as the streamer sees the camera (mirror applied), for paths
-/// that mirror BEFORE keying (the FFmpeg leg runs `hflip` first). Every
-/// other path uses the mirror-resolved [`ChromaKeySpec::edges`].
-pub fn camera_chroma_key_edges_as_seen(layout: &LayoutSettings) -> ChromaKeyEdges {
-    ChromaKeyEdges::from_as_seen_pct(&layout.camera_chroma_key_edges)
 }
 
 /// Alpha for one colour. Angle model: θ = angle between the colour's CbCr
@@ -3172,12 +3165,10 @@ mod tests {
             },
             "each side clamps to 25 %"
         );
-        assert_eq!(camera_chroma_key_edges_as_seen(&layout), spec.edges);
         // Mirrored, "left as you see it" is the source's right side.
         layout.camera_mirror = true;
         let mirrored = camera_chroma_key(&layout).expect("keying enabled");
         assert_eq!((mirrored.edges.left, mirrored.edges.right), (0.25, 0.02));
-        assert_eq!(camera_chroma_key_edges_as_seen(&layout).left, 0.02);
         assert_eq!(mirrored.edges.kept_uv(), [0.25, 0.0, 0.98, 0.95]);
     }
 

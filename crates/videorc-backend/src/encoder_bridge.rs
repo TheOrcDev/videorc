@@ -84,6 +84,7 @@ pub struct DirectD3D11CameraOverlay {
     pub destination: PixelRect,
     pub crop: SceneCrop,
     pub contain: bool,
+    pub pan: (f64, f64),
     pub mirror_x: bool,
     pub mask: SceneMask,
 }
@@ -1429,14 +1430,18 @@ pub struct EncoderBridgeOutputProfile {
 
 /// A record-only session has no stream to reassure the user about, and the
 /// only fix within their reach is a smaller output, so say that.
-fn recording_degraded_message(streaming: bool, produced_fps: f64, target_fps: u32) -> String {
+pub(crate) fn recording_degraded_message(
+    streaming: bool,
+    produced_fps: f64,
+    target_fps: u32,
+) -> String {
     if streaming {
         format!(
             "Recording quality is degraded while streaming: the recording leg is producing {produced_fps:.0} fps against the selected {target_fps} fps. The saved file may be choppy. Check each destination for stream health."
         )
     } else {
         format!(
-            "This PC can't keep up with the selected output: the recording is producing {produced_fps:.0} fps against the selected {target_fps} fps, so the saved file will be choppy. Choose a lower resolution in Output settings."
+            "This computer can't keep up with the selected output: the recording is producing {produced_fps:.0} fps against the selected {target_fps} fps, so the saved file will be choppy. Choose a lower resolution in Output settings."
         )
     }
 }
@@ -6300,6 +6305,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                                                 config.destination.height,
                                                 config.crop,
                                                 config.contain,
+                                                config.pan,
                                                 config.mirror_x,
                                                 config.mask,
                                                 look,
@@ -10280,7 +10286,7 @@ fn is_ffmpeg_error_line(line: &str) -> bool {
 // stream): say so while there is still time to act, like the mic-silent
 // warning. Pure decision core; the diagnostics consumer drives it.
 
-const RECORDING_DEGRADED_FPS_RATIO: f64 = 0.8;
+pub(crate) const RECORDING_DEGRADED_FPS_RATIO: f64 = 0.8;
 const RECORDING_DEGRADED_HOLD_MS: u128 = 5_000;
 
 #[derive(Default)]

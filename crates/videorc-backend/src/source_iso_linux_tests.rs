@@ -147,6 +147,7 @@ fn a_file_whose_encoder_opens_late_keeps_every_moment() {
     let (mut writer, reader) = take.file(0, Duration::from_millis(10));
     let epoch = Instant::now();
     take.epoch.set(epoch).unwrap();
+    let on_show = take.stores[0].lock().unwrap().latest().unwrap().sequence;
     std::thread::sleep(Duration::from_millis(800));
     take.main_encodes.store(true, Ordering::Release);
     std::thread::sleep(Duration::from_millis(1200));
@@ -156,7 +157,13 @@ fn a_file_whose_encoder_opens_late_keeps_every_moment() {
     assert!((60..=61).contains(&numbers.len()), "{}", numbers.len());
     assert_eq!(writer.gave_way(), None);
     assert_eq!(writer.failure(), None);
-    assert!(numbers[0] <= 5, "it starts with the take: {numbers:?}");
+    // On a busy computer the take itself begins late, so its first picture is
+    // told from the one on show then. A file that waited for its encoder would
+    // start about 24 pictures later.
+    assert!(
+        u64::from(numbers[0]) <= on_show + 4,
+        "it starts with the take ({on_show}): {numbers:?}"
+    );
     // Each picture stands at its own moment, all through the file.
     let first = usize::from(numbers[0]);
     let late = |(tick, number): (usize, &u8)| (first + tick).abs_diff(usize::from(*number));

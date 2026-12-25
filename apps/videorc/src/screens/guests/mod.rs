@@ -223,10 +223,10 @@ impl GuestsPanel {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
+        // Before the first look ([`Studio::watch`] says why).
+        let mut cloud_rx = studio.cloud();
+        let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
-            let mut cloud_rx = studio_watch.cloud();
-            let mut studio_rx = studio_watch.watch();
             loop {
                 tokio::select! {
                     changed = cloud_rx.changed() => if changed.is_err() { break },
@@ -1557,4 +1557,52 @@ fn person_row(
         BACKSTAGE
     })
     .child(trailing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_backend;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use videorc_app_core::BackendEvent;
+
+    /// The page, with `change` landing after its first look and before its
+    /// task's first turn, and nothing after that.
+    fn panel_then(
+        cx: &mut TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+        change: BackendEvent,
+    ) -> Entity<GuestsPanel> {
+        let _entered = runtime.enter();
+        let (_backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let panel = GuestsPanel::new(studio.clone(), runtime.handle().clone(), cx);
+            assert!(!panel.connected && panel.facts.is_none());
+            test_backend::land(&studio, change);
+            panel
+        });
+        cx.run_until_parked();
+        panel
+    }
+
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
+        let runtime = test_backend::runtime();
+        let panel = panel_then(cx, &runtime, test_backend::ready());
+        assert!(panel.read_with(cx, |panel, _| panel.connected));
+    }
+
+    #[gpui::test]
+    fn a_cloud_status_sent_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
+        let runtime = test_backend::runtime();
+        let status = BackendEvent::Untyped {
+            event: "cloud.state".into(),
+            payload: json!({ "phase": "off", "entitled": true, "plan": "max" }),
+        };
+        let panel = panel_then(cx, &runtime, status);
+        assert!(panel.read_with(cx, |panel, _| {
+            panel.facts.as_ref().is_some_and(|facts| facts.entitled)
+        }));
+    }
 }
