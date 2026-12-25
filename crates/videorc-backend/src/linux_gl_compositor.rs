@@ -270,6 +270,9 @@ const FENCE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Time for practice pictures before the chip rests: for one that does not
 /// come, and for slow ones together.
 pub(crate) const PRACTICE_LIMIT: Duration = Duration::from_secs(5);
+/// A practice picture slower than this is a slow chip, however slow the
+/// processor is: one wait inside a shown picture may take 250 ms.
+pub(crate) const PRACTICE_SLOW: Duration = Duration::from_millis(100);
 /// A practice picture waits in slices of this, and looks in between whether
 /// it is still wanted. The driver's own limit is 2.1 s in one go.
 const PRACTICE_SLICE: Duration = Duration::from_millis(100);
@@ -505,9 +508,21 @@ pub(crate) enum OpenFailure {
 /// worker.
 #[derive(Debug)]
 pub(crate) struct PracticeAnswer {
-    /// From handing the picture over to its last byte being read back.
+    /// Until its last byte was read back: from handing it over, or from the
+    /// end of the picture before it.
     pub(crate) took: Duration,
     pub(crate) outcome: PracticeOutcome,
+    /// The last one of those that were asked for together.
+    pub(crate) last: bool,
+}
+
+/// What a look at a practising worker finds.
+#[derive(Debug)]
+pub(crate) enum PracticeNews {
+    Waiting,
+    Answer(PracticeAnswer),
+    /// It stopped before the last one, as it was told to clear its pictures.
+    Over,
 }
 
 #[derive(Debug)]
@@ -578,6 +593,46 @@ impl ChipWait {
     }
 }
 
+impl PracticeRequest {
+    /// Draw until the last one, or until one shows that the chip is not quick
+    /// now. Only how each went is told; the pictures are dropped here. True
+    /// once the chip was lost.
+    fn run(
+        mut self,
+        mut draw: impl FnMut(&mut GpuCompositeRequest, ChipWait, bool) -> Result<(), RenderFault>,
+    ) -> bool {
+        let mut since = self.asked_at;
+        for nth in 1..=self.pictures {
+            let stopped =
+                || self.cut.load(Ordering::Relaxed) || self.let_go.load(Ordering::Relaxed);
+            if nth > 1 && stopped() {
+                break;
+            }
+            let wait = ChipWait::Practice {
+                asked_at: self.asked_at,
+                let_go: self.let_go.clone(),
+            };
+            let drawn = draw(&mut self.scene, wait, nth == 1);
+            let took = since.elapsed();
+            since = Instant::now();
+            let outcome = practice_outcome(drawn, took);
+            let lost = matches!(outcome, PracticeOutcome::Lost(_));
+            let last = nth == self.pictures
+                || took > PRACTICE_SLOW
+                || !matches!(outcome, PracticeOutcome::Drawn);
+            let _ = self.reply.send(PracticeAnswer {
+                took,
+                outcome,
+                last,
+            });
+            if last {
+                return lost;
+            }
+        }
+        false
+    }
+}
+
 struct WorkerFailure {
     reason: GpuFallbackReason,
     recycled: Vec<u8>,
@@ -588,15 +643,29 @@ type WorkerResult = Result<GpuCompositeOutput, WorkerFailure>;
 type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
     Composite(GpuCompositeRequest, mpsc::Sender<WorkerResult>),
-    /// With the time it was handed over, and whether the worker was let go.
-    Practise(
-        GpuCompositeRequest,
-        Instant,
-        Arc<AtomicBool>,
-        mpsc::Sender<PracticeAnswer>,
-    ),
+    Practise(PracticeRequest),
     Invalidate(mpsc::Sender<()>),
     Stop,
+}
+
+/// One scene, drawn `pictures` times one after the other.
+struct PracticeRequest {
+    scene: GpuCompositeRequest,
+    pictures: u32,
+    asked_at: Instant,
+    /// The worker was let go.
+    let_go: Arc<AtomicBool>,
+    /// Its sources have to be cleared: no other picture after this one.
+    cut: Arc<AtomicBool>,
+    reply: mpsc::Sender<PracticeAnswer>,
+}
+
+/// The practice pictures a worker has been asked for.
+#[derive(Debug)]
+struct Practice {
+    answers: mpsc::Receiver<PracticeAnswer>,
+    answered: bool,
+    cut: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -608,7 +677,7 @@ pub(crate) struct LinuxGlCompositor {
     max_texture_size: u32,
     healthy: bool,
     loss: Option<ChipLoss>,
-    practice: Option<mpsc::Receiver<PracticeAnswer>>,
+    practice: Option<Practice>,
     /// The clearing the worker has not got to yet.
     clearing: Option<mpsc::Receiver<()>>,
     /// Set when this handle goes: a practice picture stops waiting.
@@ -625,10 +694,19 @@ impl LinuxGlCompositor {
         Self::start()
     }
 
-    /// Open a worker on a thread of its own. A caller that stopped listening
-    /// has the worker closed on that thread too.
-    pub(crate) fn open_aside() -> mpsc::Receiver<Result<Self, OpenFailure>> {
-        Self::aside(Self::open)
+    /// Open a worker on a thread of its own, and have it practise on `scene`
+    /// at once: the drawing thread may be busy with one picture for longer
+    /// than all of that takes. A caller that stopped listening has the worker
+    /// closed on that thread too.
+    pub(crate) fn open_aside(
+        scene: GpuCompositeRequest,
+        pictures: u32,
+    ) -> mpsc::Receiver<Result<Self, OpenFailure>> {
+        Self::aside(move || {
+            let mut worker = Self::open()?;
+            worker.practise(scene, pictures);
+            Ok(worker)
+        })
     }
 
     fn aside(
@@ -771,42 +849,71 @@ impl LinuxGlCompositor {
             .unwrap_or_else(|| ChipLoss::error(WORKER_ENDED))
     }
 
-    /// Hand a practice picture over without waiting. False while the worker
-    /// has one, or has no room; try again on a later tick.
-    pub(crate) fn practise(&mut self, request: GpuCompositeRequest) -> bool {
+    /// Hand practice pictures over without waiting. False while the worker has
+    /// some, or has no room; try again on a later tick.
+    pub(crate) fn practise(&mut self, scene: GpuCompositeRequest, pictures: u32) -> bool {
         let Some(commands) = self.commands.as_ref().filter(|_| self.practice.is_none()) else {
             return false;
         };
-        let (reply, answer) = mpsc::channel();
-        let let_go = self.let_go.clone();
-        match commands.try_send(Command::Practise(request, Instant::now(), let_go, reply)) {
+        let (reply, answers) = mpsc::channel();
+        let cut = Arc::<AtomicBool>::default();
+        match commands.try_send(Command::Practise(PracticeRequest {
+            scene,
+            pictures,
+            asked_at: Instant::now(),
+            let_go: self.let_go.clone(),
+            cut: cut.clone(),
+            reply,
+        })) {
             Err(mpsc::TrySendError::Full(_)) => false,
             // A worker that ended drops `reply`: the next look says so.
             Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {
-                self.practice = Some(answer);
+                self.practice = Some(Practice {
+                    answers,
+                    answered: false,
+                    cut,
+                });
                 true
             }
         }
     }
 
-    /// The answer to [`Self::practise`], if it is there. Never waits.
-    pub(crate) fn practice_answer(&mut self) -> Option<PracticeAnswer> {
-        let answer = match self.practice.as_ref()?.try_recv() {
-            Ok(answer) => answer,
-            Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => PracticeAnswer {
-                took: Duration::ZERO,
-                outcome: PracticeOutcome::Lost(ChipLoss::error(WORKER_ENDED)),
-            },
+    /// The next answer to [`Self::practise`], if it is there. Never waits.
+    pub(crate) fn practice_news(&mut self) -> PracticeNews {
+        let Some(practice) = &mut self.practice else {
+            return PracticeNews::Over;
         };
-        self.practice = None;
-        Some(answer)
+        match practice.answers.try_recv() {
+            Ok(answer) => {
+                practice.answered = true;
+                if answer.last {
+                    self.practice = None;
+                }
+                PracticeNews::Answer(answer)
+            }
+            Err(mpsc::TryRecvError::Empty) => PracticeNews::Waiting,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let answered = practice.answered;
+                self.practice = None;
+                if answered {
+                    return PracticeNews::Over;
+                }
+                PracticeNews::Answer(PracticeAnswer {
+                    took: Duration::ZERO,
+                    outcome: PracticeOutcome::Lost(ChipLoss::error(WORKER_ENDED)),
+                    last: true,
+                })
+            }
+        }
     }
 
     /// Have the worker forget every picture it holds, before the next one it
     /// draws. Never waits. False while it has not got to the clearing before
     /// this one; ask again on a later tick.
     pub(crate) fn forget_sources(&mut self) -> bool {
+        if let Some(practice) = &self.practice {
+            practice.cut.store(true, Ordering::Relaxed);
+        }
         if let Some(clearing) = &self.clearing
             && matches!(clearing.try_recv(), Err(mpsc::TryRecvError::Empty))
         {
@@ -965,14 +1072,14 @@ fn run_worker(
                     break;
                 }
             }
-            Command::Practise(mut request, asked_at, let_go, reply) => {
-                let wait = ChipWait::Practice { asked_at, let_go };
-                // Only how it went is told; the picture is dropped here.
-                let drawn = draw(&mut state, &mut request, wait).map(drop);
-                let took = asked_at.elapsed();
-                let outcome = practice_outcome(drawn, took);
-                let lost = matches!(outcome, PracticeOutcome::Lost(_));
-                let _ = reply.send(PracticeAnswer { took, outcome });
+            Command::Practise(practice) => {
+                let lost = practice.run(|scene, wait, first| {
+                    if !first {
+                        // It pays for its uploads, as a new picture does.
+                        state.forget_uploads();
+                    }
+                    draw(&mut state, scene, wait).map(drop)
+                });
                 if lost {
                     break;
                 }
@@ -2222,6 +2329,14 @@ impl<'g> Renderer<'g> {
         }
     }
 
+    /// The next picture uploads its sources again. What it draws into stays, as
+    /// it does from one shown picture to the next.
+    fn forget_uploads(&mut self) {
+        self.sources.clear();
+        self.cache_bytes = 0;
+        self.keyed_cache.clear();
+    }
+
     /// A cache hit returns no upload time. Sources above the byte budget live
     /// only for this frame, so a large layer can coexist with cached overlays.
     fn resolve_source(
@@ -3270,6 +3385,69 @@ mod tests {
         }
     }
 
+    /// How a round of four went whose pictures take these times: how many were
+    /// drawn, and whether the chip was lost.
+    fn round_of_four(
+        mut draw: impl FnMut(usize, &AtomicBool) -> Result<(), RenderFault>,
+    ) -> (Vec<PracticeAnswer>, usize, bool) {
+        let (reply, answers) = mpsc::channel();
+        let cut = Arc::<AtomicBool>::default();
+        let practice = PracticeRequest {
+            scene: small_request(1),
+            pictures: 4,
+            asked_at: Instant::now(),
+            let_go: Arc::default(),
+            cut: cut.clone(),
+            reply,
+        };
+        let mut drawn = 0;
+        let lost = practice.run(|_, _, first| {
+            assert_eq!(first, drawn == 0, "all others upload again");
+            drawn += 1;
+            draw(drawn, &cut)
+        });
+        (answers.iter().collect(), drawn, lost)
+    }
+
+    #[test]
+    fn a_practice_round_goes_on_only_while_the_chip_is_quick() {
+        let (answers, drawn, lost) = round_of_four(|_, _| Ok(()));
+        assert_eq!((drawn, lost), (4, false));
+        let last: Vec<_> = answers.iter().map(|answer| answer.last).collect();
+        assert_eq!(last, [false, false, false, true]);
+        // Each is timed by itself, not from the start of the round.
+        let (answers, drawn, _) = round_of_four(|nth, _| {
+            thread::sleep(Duration::from_millis(if nth == 1 { 60 } else { 0 }));
+            Ok(())
+        });
+        assert_eq!(drawn, 4);
+        assert!(answers[0].took >= Duration::from_millis(60));
+        // A slow one ends the round: it has to start again anyway.
+        let (answers, drawn, lost) = round_of_four(|nth, _| {
+            thread::sleep(if nth == 2 {
+                PRACTICE_SLOW * 2
+            } else {
+                Duration::ZERO
+            });
+            Ok(())
+        });
+        assert_eq!((answers.len(), drawn, lost), (2, 2, false));
+        assert!(answers[1].last && answers[1].took > PRACTICE_SLOW);
+        let (answers, drawn, lost) =
+            round_of_four(|_, _| Err(RenderFault::Input(GpuFallbackReason::InvalidInput)));
+        assert_eq!((answers.len(), drawn, lost), (1, 1, false));
+        assert!(matches!(answers[0].outcome, PracticeOutcome::Rejected));
+        let (_, drawn, lost) = round_of_four(|_, _| Err("a driver error".to_string().into()));
+        assert_eq!((drawn, lost), (1, true));
+        // A clearing: no other picture of what has to go.
+        let (answers, drawn, lost) = round_of_four(|nth, cut| {
+            cut.store(nth == 2, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!((answers.len(), drawn, lost), (2, 2, false));
+        assert!(!answers[1].last);
+    }
+
     #[test]
     fn practice_and_clearing_never_wait_for_a_busy_worker() {
         let cleanup = Arc::new(CleanupTracker::default());
@@ -3278,12 +3456,11 @@ mod tests {
         let mut worker = start_fake(&cleanup, move |rx| {
             while let Ok(command) = rx.recv() {
                 match command {
-                    Command::Practise(request, _, _, reply) => {
-                        let _ = seen.send(("practise", request.privacy_generation));
-                        let _ = busy.recv();
-                        let _ = reply.send(PracticeAnswer {
-                            took: Duration::from_millis(700),
-                            outcome: PracticeOutcome::Drawn,
+                    Command::Practise(practice) => {
+                        practice.run(|scene, _, _| {
+                            let _ = seen.send(("practise", scene.privacy_generation));
+                            let _ = busy.recv();
+                            Ok(())
                         });
                     }
                     Command::Invalidate(_) => {
@@ -3296,19 +3473,25 @@ mod tests {
         .unwrap();
         // The worker is inside its first picture until it is released, and
         // every one of these returns all the same.
-        assert!(worker.practise(small_request(1)));
+        assert!(worker.practise(small_request(1), 4));
         assert_eq!(commands.recv().unwrap(), ("practise", 1));
-        assert!(worker.practice_answer().is_none());
+        assert!(matches!(worker.practice_news(), PracticeNews::Waiting));
         assert!(worker.forget_sources());
         assert!(!worker.forget_sources(), "one clearing at a time");
-        assert!(!worker.practise(small_request(2)));
-        assert!(worker.practice_answer().is_none());
+        assert!(!worker.practise(small_request(2), 4));
+        assert!(matches!(worker.practice_news(), PracticeNews::Waiting));
         release.send(()).unwrap();
-        let answer = soon(|| worker.practice_answer());
-        assert_eq!(answer.took, Duration::from_millis(700));
-        // The clearing comes before the next picture.
+        let mut news = || {
+            soon(|| match worker.practice_news() {
+                PracticeNews::Waiting => None,
+                news => Some(news),
+            })
+        };
+        // The clearing ends the round after the picture it was at.
+        assert!(matches!(news(), PracticeNews::Answer(answer) if !answer.last));
+        assert!(matches!(news(), PracticeNews::Over));
         assert_eq!(commands.recv().unwrap(), ("clear", 0));
-        soon(|| worker.practise(small_request(3)).then_some(()));
+        soon(|| worker.practise(small_request(3), 4).then_some(()));
         assert_eq!(commands.recv().unwrap(), ("practise", 3));
         // Letting go does not wait for that picture either; the lease does.
         worker.abandon();
@@ -3421,17 +3604,19 @@ mod tests {
             let cleanup = Arc::new(CleanupTracker::default());
             let (waiting, is_waiting) = mpsc::channel();
             let mut worker = start_fake(&cleanup, move |rx| {
-                let Ok(Command::Practise(_, asked_at, let_go, _)) = rx.recv() else {
+                let Ok(Command::Practise(practice)) = rx.recv() else {
                     panic!("a practice picture comes first");
                 };
-                let _ = ChipWait::Practice { asked_at, let_go }.run(|slice| {
-                    let _ = waiting.send(());
-                    thread::sleep(slice);
-                    glow::TIMEOUT_EXPIRED
+                practice.run(|_, wait, _| {
+                    wait.run(|slice| {
+                        let _ = waiting.send(());
+                        thread::sleep(slice);
+                        glow::TIMEOUT_EXPIRED
+                    })
                 });
             })
             .unwrap();
-            assert!(worker.practise(small_request(1)));
+            assert!(worker.practise(small_request(1), 4));
             is_waiting.recv().unwrap();
             let let_go_at = Instant::now();
             if close {
@@ -3833,6 +4018,10 @@ mod tests {
             panic!("invalid texture must return the supplied I420 buffer");
         };
         assert_eq!(bytes.as_ptr(), allocation);
+        // Awake first, as in a run: on a busy machine the first picture can
+        // take longer than a shown one may.
+        assert!(worker.practise(small_request(0), 1));
+        soon(|| matches!(worker.practice_news(), PracticeNews::Answer(_)).then_some(()));
         for size in [(640, 360), (322, 182), (17, 9)] {
             parity(&mut worker, size);
         }
