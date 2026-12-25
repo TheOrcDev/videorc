@@ -4,7 +4,10 @@
 use std::sync::{Mutex, MutexGuard};
 
 use super::super::tests::{screen_crop_inputs, test_scene_snapshot};
-use super::super::{CompositorSceneSnapshot, FrameStore};
+use super::super::{
+    BannerDraw, CompositorSceneSnapshot, FrameStore, composite_overlays,
+    render_compositor_yuv420p_frame,
+};
 use super::*;
 use crate::protocol::LayoutPreset;
 
@@ -240,15 +243,7 @@ impl Loop {
 
     /// One tick for which the processor would need `processor`.
     fn tick_drawn_in(&mut self, processor: Duration) -> Drawn {
-        self.now += FRAME;
-        self.bench.chip().now = Some(self.now);
-        self.slot.observe_sources(
-            self.now,
-            self.privacy,
-            [Some(&self.screen_key), None],
-            Some(&self.screen),
-            None,
-        );
+        self.next_tick();
         let mut bytes = vec![UNTOUCHED; raw_yuv420p_len(self.canvas.0, self.canvas.1)];
         let len = bytes.len();
         let inputs = screen_crop_inputs(&self.scene, &self.screen, self.canvas.0, self.canvas.1);
@@ -278,6 +273,40 @@ impl Loop {
         );
         self.slot.processor_drew(self.now, processor);
         drawn
+    }
+
+    fn next_tick(&mut self) {
+        self.now += FRAME;
+        self.bench.chip().now = Some(self.now);
+        self.slot.observe_sources(
+            self.now,
+            self.privacy,
+            [Some(&self.screen_key), None],
+            Some(&self.screen),
+            None,
+        );
+    }
+
+    /// One tick as the program draws it, with `banners` on top: the finished
+    /// picture, and the one the processor draws alone.
+    fn program(&mut self, banners: &[BannerDraw]) -> (Drawn, Vec<u8>, Vec<u8>) {
+        self.next_tick();
+        let (width, height) = self.canvas;
+        let inputs = CompositorRenderInputs {
+            banners,
+            ..screen_crop_inputs(&self.scene, &self.screen, width, height)
+        };
+        let mut alone = vec![UNTOUCHED; raw_yuv420p_len(width, height)];
+        render_compositor_yuv420p_frame(inputs, &mut alone);
+        let mut bytes = vec![UNTOUCHED; alone.len()];
+        let outcome =
+            render_linux_program(&mut self.slot, self.now, FRAME, inputs, &[], &mut bytes);
+        let drawn = match outcome {
+            LinuxGlComposeOutcome::Composed(_) => Drawn::Chip,
+            LinuxGlComposeOutcome::UseCpu => Drawn::Processor,
+            LinuxGlComposeOutcome::Fallback(_) => Drawn::Fallback,
+        };
+        (drawn, bytes, alone)
     }
 
     /// Tick for `long`, all of it on the processor. How often a worker was
@@ -781,4 +810,72 @@ fn an_unproven_worker_is_closed_when_it_has_nothing_to_practise_on() {
     let used = (0..5).any(|_| run.tick() == Drawn::Chip);
     assert!(used, "the chip never took over");
     assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (2, 1));
+}
+
+/// Half see-through, so one drawn twice, or not at all, shows.
+fn banner() -> BannerDraw {
+    BannerDraw {
+        bitmap: Arc::new(crate::banner_prepare::BannerBitmap {
+            width: 8,
+            height: 4,
+            bgra: Arc::new([250, 250, 250, 128].repeat(8 * 4)),
+            revision: 1,
+        }),
+        slot: 1,
+        image: (8, 4),
+        rect: crate::overlay_layout::OverlayRect::new(0.25, 0.25, 0.5, 0.5),
+        opacity: 1.0,
+        scales_to_rect: false,
+    }
+}
+
+#[test]
+fn what_lies_on_top_is_added_once_whoever_drew_the_scene() {
+    let mut run = Loop::on_the_chip();
+    let banners = [banner()];
+    let inputs = |banners| CompositorRenderInputs {
+        banners,
+        ..screen_crop_inputs(&run.scene, &run.screen, CANVAS.0, CANVAS.1)
+    };
+    let scene = vec![CHIP; raw_yuv420p_len(CANVAS.0, CANVAS.1)];
+    let mut on_the_chips = scene.clone();
+    composite_overlays(&inputs(&banners), &mut on_the_chips);
+    assert_ne!(on_the_chips, scene);
+
+    let (drawn, bytes, _) = run.program(&banners);
+    assert_eq!((drawn, &bytes), (Drawn::Chip, &on_the_chips));
+    let (drawn, bytes, _) = run.program(&[]);
+    assert_eq!((drawn, &bytes), (Drawn::Chip, &scene));
+
+    // The chip fails in the middle: that very picture is the processor's,
+    // whole, and so is every one until the chip has proved itself again.
+    run.bench.chip().fails_with = Some(ChipLoss::new(ChipLimit::Picture, ms(500)));
+    let (drawn, bytes, alone) = run.program(&banners);
+    assert_eq!((drawn, &bytes), (Drawn::Fallback, &alone));
+    run.pause();
+    run.bench.answer_opening(Ok(()));
+    for _ in 0..ROUND {
+        let (drawn, bytes, alone) = run.program(&banners);
+        assert_eq!((drawn, &bytes), (Drawn::Fallback, &alone));
+    }
+    let (drawn, bytes, _) = run.program(&banners);
+    assert_eq!((drawn, &bytes), (Drawn::Chip, &on_the_chips));
+
+    // A canvas above the chip's limit, known only once the request is made.
+    run.canvas = (4098, 8);
+    let (drawn, bytes, alone) = run.program(&banners);
+    assert_eq!((drawn, &bytes), (Drawn::Processor, &alone));
+}
+
+#[test]
+fn something_new_on_top_is_no_other_scene_to_practise_on() {
+    let run = Loop::new();
+    let shape = |banners| {
+        let inputs = CompositorRenderInputs {
+            banners,
+            ..screen_crop_inputs(&run.scene, &run.screen, CANVAS.0, CANVAS.1)
+        };
+        scene_shape(CANVAS, &linux_scene_layers(inputs, &[]).unwrap())
+    };
+    assert_eq!(shape(&[banner()]), shape(&[]));
 }

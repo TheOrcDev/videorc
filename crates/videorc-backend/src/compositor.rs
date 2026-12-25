@@ -40,11 +40,14 @@ pub(crate) mod blind_spots;
 #[path = "compositor_leg_cost.rs"]
 mod leg_cost;
 use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
+#[cfg(all(test, target_os = "linux"))]
+#[path = "compositor_linux_gl_program_tests.rs"]
+mod linux_gl_program_tests;
 #[cfg(target_os = "linux")]
 #[path = "compositor_linux_gl_slot.rs"]
 mod linux_gl_slot;
 #[cfg(target_os = "linux")]
-use linux_gl_slot::{LinuxGlComposeOutcome, LinuxGlCompositorSlot, try_linux_gl_compose};
+use linux_gl_slot::{LinuxGlComposeOutcome, LinuxGlCompositorSlot, render_linux_program};
 #[path = "compositor_preview_frame_lease.rs"]
 pub(crate) mod preview_frame_lease;
 use preview_frame_lease::presented_frame_store_unguarded;
@@ -14065,12 +14068,12 @@ fn publish_compositor_frame(
                             .or(inputs.background_image_source),
                         ..inputs
                     };
+                    #[cfg(not(target_os = "linux"))]
+                    render_compositor_yuv420p_frame_with_chrome(inputs, &editor_chrome, &mut bytes);
                     #[cfg(target_os = "linux")]
-                    let gl_tick_at = Instant::now();
-                    #[cfg(target_os = "linux")]
-                    match try_linux_gl_compose(
+                    match render_linux_program(
                         &mut live_sources.linux_gl,
-                        gl_tick_at,
+                        Instant::now(),
                         live.tick.frame_interval,
                         inputs,
                         &editor_chrome,
@@ -14079,7 +14082,6 @@ fn publish_compositor_frame(
                         LinuxGlComposeOutcome::Composed(output) => {
                             compositor_backend = CompositorBackend::Gles;
                             compositor_fallback_reason = None;
-                            bytes = output.i420;
                             let gpu_timings = GpuCompositorTimings {
                                 source_texture_ms: output.upload_us as f64 / 1000.0,
                                 command_wait_ms: output.readback_us as f64 / 1000.0,
@@ -14104,21 +14106,6 @@ fn publish_compositor_frame(
                             compositor_fallback_reason = Some(reason.to_string());
                         }
                         LinuxGlComposeOutcome::UseCpu => {}
-                    }
-                    if primary_gpu_timings.is_none() {
-                        // Counted only for a scene the chip could draw, and
-                        // those have no overlays: the time is the scene's own.
-                        #[cfg(target_os = "linux")]
-                        let drawing_since = Instant::now();
-                        render_compositor_yuv420p_frame_with_chrome(
-                            inputs,
-                            &editor_chrome,
-                            &mut bytes,
-                        );
-                        #[cfg(target_os = "linux")]
-                        live_sources
-                            .linux_gl
-                            .processor_drew(gl_tick_at, drawing_since.elapsed());
                     }
                 } else {
                     release_cpu_live_background(&mut *live.renderer);
@@ -15334,6 +15321,9 @@ fn linux_layer(
     })
 }
 
+/// The scene as the chip draws it, or `None` for one that is the processor's.
+/// What lies on top is no reason to refuse: [`composite_on_top`] adds it to
+/// either picture.
 #[cfg(target_os = "linux")]
 fn linux_scene_layers(
     inputs: CompositorRenderInputs<'_>,
@@ -15345,12 +15335,6 @@ fn linux_scene_layers(
         || inputs.height == 0
         || !editor_chrome.is_empty()
         || inputs.live_background.is_some()
-        || inputs.caption_overlay.is_some()
-        || inputs.highlight_overlay.is_some()
-        || inputs.chat_overlay.is_some()
-        || inputs.buddy_overlay.is_some()
-        || inputs.buddy_leg.is_some()
-        || !inputs.banners.is_empty()
     {
         return None;
     }
@@ -15427,7 +15411,13 @@ fn linux_scene_layers(
 /// early-return path still gets them.
 fn render_compositor_yuv420p_frame(inputs: CompositorRenderInputs<'_>, bytes: &mut [u8]) {
     render_compositor_yuv420p_scene(inputs, bytes);
-    composite_banners(&inputs, bytes);
+    composite_overlays(&inputs, bytes);
+}
+
+/// Everything over the scene, bottom to top, blended onto a finished picture
+/// of it, whoever drew that.
+fn composite_overlays(inputs: &CompositorRenderInputs<'_>, bytes: &mut [u8]) {
+    composite_banners(inputs, bytes);
     if let Some(overlay) = inputs.caption_overlay {
         composite_caption_overlay(
             overlay,
@@ -15668,13 +15658,25 @@ fn primary_buddy_place(
 }
 
 /// `render_compositor_yuv420p_frame` plus the editor chrome quads blended
-/// topmost (primary output only).
+/// topmost (primary output only). Linux has the same in two halves, as the
+/// chip may draw the first ([`linux_gl_slot::render_linux_program`]).
+#[cfg(any(test, not(target_os = "linux")))]
 fn render_compositor_yuv420p_frame_with_chrome(
     inputs: CompositorRenderInputs<'_>,
     editor_chrome: &[ChromeQuad],
     bytes: &mut [u8],
 ) {
-    render_compositor_yuv420p_frame(inputs, bytes);
+    render_compositor_yuv420p_scene(inputs, bytes);
+    composite_on_top(&inputs, editor_chrome, bytes);
+}
+
+/// [`composite_overlays`] and the editor chrome over them.
+fn composite_on_top(
+    inputs: &CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+    bytes: &mut [u8],
+) {
+    composite_overlays(inputs, bytes);
     composite_editor_chrome(editor_chrome, inputs.width, inputs.height, bytes);
 }
 
@@ -23295,7 +23297,8 @@ mod tests {
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    mod linux_gl_tests {
+    pub(super) mod linux_gl_tests {
+        use super::super::linux_gl_slot::try_linux_gl_compose;
         use super::*;
         use crate::linux_gl_compositor::{
             GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
@@ -23329,7 +23332,7 @@ mod tests {
             )
         }
 
-        fn image() -> CompositorImageSource {
+        pub(in super::super) fn image() -> CompositorImageSource {
             CompositorImageSource {
                 image_path: "background.png".into(),
                 file_revision: None,
@@ -23347,7 +23350,7 @@ mod tests {
             }
         }
 
-        fn hardware_output(
+        pub(in super::super) fn hardware_output(
             slot: &mut LinuxGlCompositorSlot,
             inputs: CompositorRenderInputs<'_>,
             bytes: &mut Vec<u8>,
@@ -23566,12 +23569,6 @@ mod tests {
             };
             let mut pattern = scene.clone();
             pattern.scene.as_mut().unwrap().sources[0].kind = SceneSourceKind::TestPattern;
-            let overlay = test_caption_overlay(
-                4,
-                2,
-                [200; 4],
-                crate::captions::CaptionOverlayPosition::Bottom,
-            );
             let missing = CompositorImageSource {
                 rgba: None,
                 ..image()
@@ -23594,22 +23591,6 @@ mod tests {
                 },
                 CompositorRenderInputs {
                     active_image_source: Some(&missing),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    caption_overlay: Some(&overlay),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    highlight_overlay: Some(&overlay),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    chat_overlay: Some(&overlay),
-                    ..base
-                },
-                CompositorRenderInputs {
-                    buddy_overlay: Some(&overlay),
                     ..base
                 },
                 CompositorRenderInputs {
@@ -23697,7 +23678,7 @@ mod tests {
         }
 
         /// A desktop: soft areas, window edges, and lines as thin as text.
-        fn desktop(width: u32, height: u32, shift: u32) -> Vec<u8> {
+        pub(in super::super) fn desktop(width: u32, height: u32, shift: u32) -> Vec<u8> {
             let mut pixels = Vec::with_capacity((width * height * 4) as usize);
             for y in 0..height {
                 for x in 0..width {
@@ -31174,7 +31155,7 @@ mod tests {
         assert_eq!(state.compositor.lock().await.image_sources.len(), 1);
     }
 
-    fn graded_test_background(dim_percent: f64) -> EffectiveSceneBackground {
+    pub(super) fn graded_test_background(dim_percent: f64) -> EffectiveSceneBackground {
         EffectiveSceneBackground {
             asset_id: "background-graded".to_string(),
             managed_asset_path: "/tmp/background-graded.png".to_string(),

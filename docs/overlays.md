@@ -293,8 +293,10 @@ canvas_h, rect, safe_inset)` returns the source crop and the destination
 pixel position. `safe_inset` lets a yielding overlay step inside its rect
 (the caption bar above a card).
 
-- **CPU** (`render_compositor_yuv420p_frame`): blits at the oracle's
-  position.
+- **CPU** (`composite_overlays`): blits at the oracle's position onto the
+  finished picture of the scene. On Linux the graphics chip may have drawn
+  that scene (`render_linux_program`); what lies on top is the CPU's all the
+  same, so an overlay is no reason to take the scene off the chip.
 - **Metal** (`try_gpu_compose_with_chrome`): places each overlay as a source
   quad at the oracle's position; the auxiliary leg has its own GPU
   compositor.

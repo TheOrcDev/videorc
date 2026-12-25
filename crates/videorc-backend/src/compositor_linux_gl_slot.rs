@@ -6,14 +6,18 @@
 //! first: a new worker draws practice pictures beside the processor, which are
 //! never published, and takes over after three good ones in a row. Nothing
 //! here waits on the drawing thread unless the chip is the one drawing.
+//!
+//! Only the scene is the chip's. What lies on top of it (banners, captions,
+//! chat, Sidekick, a comment) is always the processor's, whoever drew the
+//! scene ([`render_linux_program`]).
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use super::{
     ChromeQuad, CompositorRenderInputs, FrameHandle, PreviewCameraPixelFormat,
-    PreviewScreenPixelFormat, SourceKey, linux_scene_layers, raw_yuv420p_len,
-    source_frame_is_too_stale,
+    PreviewScreenPixelFormat, SourceKey, composite_on_top, linux_scene_layers, raw_yuv420p_len,
+    render_compositor_yuv420p_scene, source_frame_is_too_stale,
 };
 use crate::linux_gl_compositor::{
     ChipLimit, ChipLoss, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
@@ -657,6 +661,30 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
             )
         }
     }
+}
+
+/// The program's picture for the outputs that read pixels. The chip or the
+/// processor draws the scene; then the processor adds what lies on top, once,
+/// whoever drew the scene. `bytes` is the finished picture either way.
+pub(super) fn render_linux_program<W: ChipWorker>(
+    slot: &mut LinuxGlCompositorSlot<W>,
+    now: Instant,
+    frame_interval: Duration,
+    inputs: CompositorRenderInputs<'_>,
+    editor_chrome: &[ChromeQuad],
+    bytes: &mut Vec<u8>,
+) -> LinuxGlComposeOutcome {
+    let mut outcome = try_linux_gl_compose(slot, now, frame_interval, inputs, editor_chrome, bytes);
+    if let LinuxGlComposeOutcome::Composed(output) = &mut outcome {
+        *bytes = std::mem::take(&mut output.i420);
+    } else {
+        // The scene alone: that is what the chip's practice pictures are.
+        let drawing_since = Instant::now();
+        render_compositor_yuv420p_scene(inputs, bytes);
+        slot.processor_drew(now, drawing_since.elapsed());
+    }
+    composite_on_top(&inputs, editor_chrome, bytes);
+    outcome
 }
 
 #[cfg(test)]
