@@ -2378,7 +2378,7 @@ fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
         ),
         // What a computer that can't keep up leaves out of the video: frames
         // skipped while the encoder is full (one by one or many in a row),
-        // then everything owed once the recording is 2 s behind.
+        // then everything owed once it is half a second behind.
         metric(
             "Skipped, encoder busy",
             format_frame_lag(stats.num("encoderBridgeOutputPreEncodeSkippedFrames")),

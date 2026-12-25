@@ -474,3 +474,24 @@ fn a_camera_without_a_picture_offers_no_close_up() {
     let row = &ReadyCamerasView::of(&close(all, &["Desk"], false)).rows[1];
     assert!(row.close_up.is_some());
 }
+
+/// Camera Off closes them all. They are off, not on their way, and still chosen.
+#[test]
+fn a_ready_camera_is_off_while_the_camera_is_turned_off() {
+    let off = json!({ "reason": { "code": "camera-off" }, "mode": null });
+    let cameras = held(vec![
+        with(camera("Face", "closed"), off.clone()),
+        with(camera("Desk", "closed"), off),
+    ]);
+    for row in ReadyCamerasView::of(&cameras).rows {
+        assert_eq!(
+            (row.status, row.tone, row.ready),
+            ("Off", Tone::Neutral, true)
+        );
+        assert_eq!(row.line, None);
+    }
+    for card in StripView::of(&cameras).cameras {
+        assert_eq!(card.note.as_deref(), Some("Off"));
+        assert!(!card.starting && !card.can_cut && !card.warn);
+    }
+}

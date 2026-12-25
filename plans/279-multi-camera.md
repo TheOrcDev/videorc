@@ -272,10 +272,12 @@ Re-verified on `d19eb914e`.
   covers a camera that slows later. On macOS, a main or on-air camera that
   gets no pictures on a full port is left alone with today's capture
   recovery; the warm-up step-down and pause apply only to ready off-air
-  cameras on shared USB 1/2 ports. Making a ready camera give way when the
-  camera on air is refused on a full port is a later engine follow-up in
-  `camera_pool.rs` (post-0.40.0); until then, the camera on air steps down
-  on a real refusal and then falls back to today's capture recovery.
+  cameras on shared USB 1/2 ports. When the camera going on air is refused
+  on a full port at its smallest size too (Linux and Windows say so; a Mac
+  never does), cameras that are only ready give way to it one at a time,
+  from the end of the ready list (`camera_room.rs`, W151). They come back
+  when the port has room, or at once if the start came to nothing. A camera
+  on air, or one a file records, never gives way.
 - **Say so.** Studio status and Settings → Cameras: "Camera 3 shares a USB
   port's bandwidth with Camera 1, so it runs at 720p. Plug it into another
   port for full quality." Never a toast per retry; one line per camera.
@@ -292,6 +294,10 @@ Re-verified on `d19eb914e`.
   (`videorc-app-core` `studio/camera_background.rs`). The layout values
   stay as the default for a camera with none of its own, so old layouts
   load unchanged.
+- **A camera that is away keeps its box** (24 December 2026): unplugged,
+  opening or failed, a ready camera's box is black, without words, in its own
+  shape. Nothing under it shows, no other camera takes it, and it fills by
+  itself when the picture is there. One off the ready list has no box.
 - **Freeform (M6):** the scene editor's "Add camera" picks any Ready
   camera; each camera source has its own inspector (Lens, shape, effects).
   Plan 269's transitions already glide two cameras by id.

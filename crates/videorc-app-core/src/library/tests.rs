@@ -806,6 +806,225 @@ async fn load_more_appends_the_next_page_once() {
     );
 }
 
+/// A backend that pages `rows` as the real one does (`list_session_items_page`):
+/// newest first by start and id, each cursor its page's last row, at most 200.
+#[derive(Default)]
+struct Paged {
+    rows: Mutex<Vec<SessionListItem>>,
+    /// Each answers one `sessions.list` late: read at once, handed over when
+    /// the test says so.
+    held: Mutex<Vec<tokio::sync::oneshot::Receiver<()>>>,
+    lists: Mutex<Vec<Value>>,
+}
+
+impl Paged {
+    /// `rec-<number>`: the higher, the newer.
+    fn add(&self, numbers: impl IntoIterator<Item = usize>) {
+        let mut rows = self.rows.lock().unwrap();
+        rows.extend(numbers.into_iter().map(|number| {
+            session(json!({
+                "id": format!("rec-{number}"),
+                "startedAt": format!("2026-07-01T10:{:02}:{:02}Z", number / 60, number % 60),
+            }))
+        }));
+        rows.sort_by(|a, b| (&b.started_at, &b.id).cmp(&(&a.started_at, &a.id)));
+    }
+    fn remove(&self, numbers: std::ops::RangeInclusive<usize>) {
+        let gone: Vec<String> = numbers.map(|number| format!("rec-{number}")).collect();
+        self.rows
+            .lock()
+            .unwrap()
+            .retain(|row| !gone.contains(&row.id));
+    }
+    /// Holds the next list answer back until the sender is used.
+    fn hold(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (release, held) = tokio::sync::oneshot::channel();
+        self.held.lock().unwrap().push(held);
+        release
+    }
+    async fn asked(&self, lists: usize) {
+        while self.lists.lock().unwrap().len() < lists {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+impl LibraryBackend for Paged {
+    async fn library_request(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
+        if method != "sessions.list" {
+            return Ok(Value::Null);
+        }
+        let answer = {
+            let rows = self.rows.lock().unwrap();
+            let after = params["cursor"].as_str();
+            let from = after.map_or(0, |after| {
+                rows.partition_point(|row| {
+                    format!("{}|{}", row.started_at, row.id).as_str() >= after
+                })
+            });
+            let limit = (params["limit"].as_u64().unwrap() as usize).clamp(1, 200);
+            let items: Vec<_> = rows[from..].iter().take(limit).collect();
+            let next = (from + items.len() < rows.len()).then(|| {
+                items
+                    .last()
+                    .map(|row| format!("{}|{}", row.started_at, row.id))
+            });
+            json!({ "items": items, "nextCursor": next })
+        };
+        let held = self.held.lock().unwrap().pop();
+        self.lists.lock().unwrap().push(params);
+        if let Some(held) = held {
+            let _ = held.await;
+        }
+        Ok(answer)
+    }
+}
+
+/// A Library over `rec-1` to `rec-<count>`, with `pages` of them loaded.
+async fn paged(count: usize, pages: usize) -> (Arc<Library<Paged, Trash>>, Arc<Paged>) {
+    let backend = Arc::new(Paged::default());
+    backend.add(1..=count);
+    let library = Arc::new(Library::new(backend.clone(), Arc::new(Trash::default())));
+    library.refresh().await.unwrap();
+    for _ in 1..pages {
+        library.load_more().await.unwrap();
+    }
+    backend.lists.lock().unwrap().clear();
+    (library, backend)
+}
+
+/// The loaded rows' numbers, as listed.
+fn listed<B: LibraryBackend, F: LibraryFiles>(library: &Library<B, F>) -> Vec<usize> {
+    let number = |row: &SessionListItem| row.id["rec-".len()..].parse().unwrap();
+    library.data().sessions.iter().map(number).collect()
+}
+
+fn down(from: usize, to: usize) -> Vec<usize> {
+    (to..=from).rev().collect()
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_rows_load_more_brought_in() {
+    let (library, backend) = paged(400, 5).await;
+    assert_eq!(listed(&library), down(400, 151));
+    // A new take, a deleted one and a new name, far down the list.
+    backend.add([401]);
+    backend.remove(300..=300);
+    backend.rows.lock().unwrap()[230].title = "Renamed".into();
+    library.refresh().await.unwrap();
+    let mut wanted = down(401, 151);
+    wanted.retain(|number| *number != 300);
+    assert_eq!(listed(&library), wanted);
+    assert_eq!(library.data().sessions[230].title, "Renamed");
+    // Nothing is skipped or listed twice by the next page.
+    library.load_more().await.unwrap();
+    wanted.extend(down(150, 101));
+    assert_eq!(listed(&library), wanted);
+    assert!(!library.data().loading_more);
+}
+
+#[tokio::test]
+async fn a_refresh_with_nothing_new_loads_no_further_rows() {
+    let (library, backend) = paged(400, 1).await;
+    for _ in 0..3 {
+        library.refresh().await.unwrap();
+    }
+    assert_eq!(listed(&library), down(400, 351));
+    assert_eq!(backend.lists.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_list_loaded_to_its_end_stays_whole() {
+    let (library, backend) = paged(120, 3).await;
+    assert_eq!(library.data().next_cursor, None);
+    // An import can be older than every recording.
+    backend.add([0, 121]);
+    library.refresh().await.unwrap();
+    assert_eq!(listed(&library), down(121, 0));
+    assert_eq!(library.data().next_cursor, None);
+}
+
+#[tokio::test]
+async fn deleting_every_loaded_row_brings_in_the_next_ones() {
+    let (library, backend) = paged(400, 2).await;
+    backend.remove(301..=400);
+    library.refresh().await.unwrap();
+    assert_eq!(listed(&library)[..50], down(300, 251));
+    assert!(library.data().next_cursor.is_some());
+}
+
+#[tokio::test]
+async fn load_more_and_a_refresh_at_the_same_time_both_count() {
+    // The page lands while the refresh is still reading.
+    let (library, backend) = paged(400, 1).await;
+    let release = backend.hold();
+    let refresh = tokio::spawn({
+        let library = library.clone();
+        async move { library.refresh().await }
+    });
+    backend.asked(1).await;
+    library.load_more().await.unwrap();
+    release.send(()).unwrap();
+    refresh.await.unwrap().unwrap();
+    assert_eq!(listed(&library), down(400, 301));
+
+    // The refresh lands while the page is still being read: the list's end
+    // stands, then it has moved.
+    for (new, gone) in [(401, None), (402, Some(301))] {
+        let from = listed(&library).len();
+        let release = backend.hold();
+        backend.lists.lock().unwrap().clear();
+        let more = tokio::spawn({
+            let library = library.clone();
+            async move { library.load_more().await }
+        });
+        backend.asked(1).await;
+        assert!(library.data().loading_more);
+        backend.add([new]);
+        if let Some(gone) = gone {
+            backend.remove(gone..=gone);
+            // The list's last row goes too, and with it the place it ended.
+            let last = *listed(&library).last().unwrap();
+            backend.remove(last..=last);
+        }
+        library.refresh().await.unwrap();
+        assert!(library.data().loading_more, "still on its way");
+        release.send(()).unwrap();
+        more.await.unwrap().unwrap();
+        let rows = listed(&library);
+        assert!(!library.data().loading_more);
+        assert!(rows.len() >= from + 49, "{from} rows, then {}", rows.len());
+        let all: Vec<usize> = backend
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|row| row.id["rec-".len()..].parse().unwrap())
+            .collect();
+        assert_eq!(rows, all[..rows.len()], "no gap and no row twice");
+    }
+}
+
+#[tokio::test]
+async fn a_page_that_could_not_be_read_leaves_the_list_as_it_was() {
+    let (library, fake, _) = library();
+    library.refresh().await.unwrap();
+    fake.refuse(
+        "sessions.list",
+        RpcError::new("sessions.list", "closed", "gone"),
+    );
+    assert!(library.refresh().await.is_err());
+    assert!(library.load_more().await.is_err());
+    let data = library.data();
+    assert_eq!(data.sessions.len(), 2);
+    assert_eq!(data.next_cursor.as_deref(), Some("c1"));
+    assert!(!data.loading_more);
+}
+
 #[tokio::test]
 async fn rows_follow_the_export_and_a_finished_take_rereads_the_totals() {
     let (library, fake, _) = library();

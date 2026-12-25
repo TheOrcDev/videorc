@@ -20,10 +20,12 @@ const executable = (name) => (process.platform === 'win32' ? `${name}.exe` : nam
 // Visual Studio installer where the MSVC linker is, and runs link.exe cold,
 // while the other test files use every core. PR #1621's Windows JS gates spent
 // 17.2 s on it and PR #1608's passed the old shared 30 s budget (ETIMEDOUT).
-// So the toolchain warms up once, here, with its own budget and message; the
-// helper then compiles with the real rustc (not the proxy) under 30 s.
+// So the toolchain warms up once, here, with its own message; the helper then
+// compiles with the real rustc (not the proxy). Even warm, a busy Windows
+// runner once needed more than 30 s for it (2026-12-17). Neither budget
+// measures Videorc: they only end a compiler that hangs.
 const WARM_UP_BUDGET_MS = 120_000
-const COMPILE_BUDGET_MS = 30_000
+const COMPILE_BUDGET_MS = 120_000
 const RUN_BUDGET_MS = 5_000
 let rustc = 'rustc'
 let warmUp = ''
