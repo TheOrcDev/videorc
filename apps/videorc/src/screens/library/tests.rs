@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window, div,
-    prelude::*, px,
+    Context, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window, div, px,
 };
 use serde_json::json;
 use videorc_app_core::{
