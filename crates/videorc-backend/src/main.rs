@@ -751,7 +751,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     let token = Uuid::new_v4().to_string();
     let (events, _) = broadcast::channel(256);
     boot.mark("listeners");
-    let database = Database::open_default()?;
+    let database = Database::open_default(|| boot.mark("database file"))?;
     boot.mark("database");
     database.recover_scheduled_operations_after_restart()?;
     // Plan 254 S7: what each CoreAudio microphone id named before this
