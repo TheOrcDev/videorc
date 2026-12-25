@@ -918,6 +918,14 @@ fn only_the_barrier_timeout_stays_a_session_toast() {
             secs(20),
         ),
         (
+            "sound-missing",
+            warn.clone(),
+            NoticeKind::Warning,
+            "Sound is missing",
+            "sound-missing",
+            secs(20),
+        ),
+        (
             "microphone-capture-worker-fallback",
             warn.clone(),
             NoticeKind::Warning,
