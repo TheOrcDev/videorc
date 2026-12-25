@@ -433,15 +433,19 @@ try {
     const afterInstall = readInstall()
     // Does the installed version still run (and its quit install nothing)?
     let runsAfter
+    let linesAfter = []
     if (scenario.expect.runsAfter) {
       feed.unpublish()
-      runsAfter = (await runInstalledApp(`${scenario.name}-after`, 25)).ranToQuit
+      const after = await runInstalledApp(`${scenario.name}-after`, 25)
+      runsAfter = after.ranToQuit
+      linesAfter = after.lines
     }
     const judged = judgeScenario(scenario, {
       lines: run.lines,
       feedRequests,
       install: afterInstall,
-      runsAfter
+      runsAfter,
+      linesAfter
     })
     if (installerFinished === false)
       judged.failures.push('the installer was still running after 180 s')
