@@ -329,6 +329,78 @@ fn a_refresh_does_not_end_the_wait_for_a_shown_recording(cx: &mut TestAppContext
     assert_eq!(row(window, 0).expect("drawn").top(), view.top());
 }
 
+/// With nothing to select, "Select all" says why without taking room: the
+/// list stands where it did. The reason reaches the keyboard and a screen
+/// reader too, and the extra Tab stop is there only while it is locked.
+#[gpui::test]
+fn a_locked_select_all_says_why_and_moves_no_row(cx: &mut TestAppContext) {
+    const REASON: &str = "No recordings can be selected.";
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let free = recordings(2);
+    let mut locked = free.clone();
+    locked.noise_jobs = ["rec-0", "rec-1"]
+        .map(|id| {
+            serde_json::from_value(json!({
+                "id": format!("cleanup-{id}"), "sourceSessionId": id, "status": "running",
+                "progressPercent": 40, "preset": "speech-v1",
+                "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:00:01Z"
+            }))
+            .unwrap()
+        })
+        .to_vec();
+    let (page, window) = library(&runtime, free.clone(), cx);
+    window.update(|window, _| window.activate_a11y_in_process());
+    settle(window);
+    let list = page.read_with(window, |page, _| page.focus.clone());
+    // How many Tab stops of the page, once round, show the reason.
+    let stops = |window: &mut VisualTestContext| {
+        window.update(|window, cx| window.focus(&list, cx));
+        window.simulate_keystrokes("shift-f13");
+        let (mut shown, mut first) = (0, None);
+        for _ in 0..60 {
+            window.update(|window, cx| window.focus_next(cx));
+            settle(window);
+            let now = window.update(|window, cx| window.focused(cx));
+            assert!(now.is_some());
+            if first == now {
+                return shown;
+            }
+            first = first.or(now);
+            shown += usize::from(window.debug_bounds("held-reason").is_some());
+        }
+        panic!("Tab never came round");
+    };
+    let described = |window: &mut VisualTestContext| {
+        window
+            .update(|window, _| window.debug_a11y_tree_json().unwrap())
+            .contains(REASON)
+    };
+    let top = row(window, 0).unwrap().top();
+    assert_eq!(stops(window), 0);
+    assert!(!described(window));
+
+    page.update(window, |page, cx| {
+        page.test_data = Some(locked);
+        cx.notify();
+    });
+    settle(window);
+    page.read_with(window, |page, _| assert!(!page.view().select_all_enabled));
+    assert_eq!(row(window, 0).unwrap().top(), top, "the rows stay");
+    assert!(described(window), "for a screen reader");
+    assert_eq!(stops(window), 1, "on keyboard focus");
+    assert_eq!(row(window, 0).unwrap().top(), top, "also while it shows");
+
+    page.update(window, |page, cx| {
+        page.test_data = Some(free);
+        cx.notify();
+    });
+    settle(window);
+    assert_eq!(stops(window), 0);
+    assert!(!described(window));
+}
+
 /// The Library reopens at its top, and a recording shown as it opens is in
 /// view although the list's height is not known in its first frame.
 #[gpui::test]
