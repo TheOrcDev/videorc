@@ -931,7 +931,7 @@ impl Render for LibraryScreen {
                     .gap(px(12.))
                     .px(px(size::GUTTER))
                     .when(view.load_more.is_some(), |footer| {
-                        footer.pr(px(NOTICE_ROOM))
+                        footer.pr(px(NOTICE_ROOM * 0. + size::GUTTER))
                     })
                     .py(px(8.))
                     .border_t_1()
