@@ -1,5 +1,5 @@
-//! The program on Linux with something on top of the scene, and with two
-//! cameras in it: which scenes go to the graphics chip, whose picture lands in
+//! The program on Linux with something on top of the scene, and with more
+//! cameras than one in it: which scenes go to the graphics chip, whose picture lands in
 //! which box, and that nobody can see who drew it.
 //!
 //! The first half needs no graphics chip. The second half draws on a real one
@@ -156,7 +156,7 @@ fn two_cameras(
 }
 
 /// How many cameras the chip draws beside each other, arranged by hand.
-const COUNTS: [usize; 1] = [2];
+const COUNTS: [usize; 3] = [2, 3, 4];
 
 fn id(number: usize) -> String {
     format!("camera-{number}")
@@ -387,17 +387,100 @@ fn what_the_chip_was_never_measured_with_stays_the_processors() {
         ..sources.inputs(&moving, canvas)
     };
     assert!(layers_of(inputs).is_none());
+}
 
-    // A third camera, with a picture of its own.
-    let mut three = two_cameras(LayoutPreset::DualSplit, canvas, FIRST, SECOND, |_| {});
-    let boxes = &mut three.scene.as_mut().unwrap().sources;
-    let mut third = boxes[1].clone();
-    third.device_id = Some("camera-3".into());
-    boxes.push(third);
-    let mut sources = Sources::small();
-    let picture = camera((64, 36), desktop(64, 36, 9));
-    sources.others.push(Sources::other("camera-3", 3, picture));
-    assert!(layers_of(sources.inputs(&three, canvas)).is_none());
+/// What counts is the memory a scene needs, not how many cameras it has.
+#[test]
+fn many_cameras_are_the_chips_while_its_memory_holds_them_all() {
+    const FULL_HD: Size = (1920, 1080);
+    const UHD: Size = (3840, 2160);
+    let small = Sources::many(4, (64, 36));
+    let sized = |size: Size, screen: Size| {
+        let blank = |size: Size| vec![0; (size.0 * size.1 * 4) as usize];
+        let picture = camera(size, blank(size));
+        let mut sources = Sources::many(4, (64, 36));
+        sources.main_frame = picture.clone();
+        for other in &mut sources.others {
+            other.frame = picture.clone();
+        }
+        sources.screen = FrameStore::new(0).publish(
+            1,
+            screen.0,
+            screen.1,
+            PreviewScreenPixelFormat::Bgra8,
+            Instant::now(),
+            blank(screen),
+        );
+        sources
+    };
+    let full_hd = sized(FULL_HD, UHD);
+    let uhd = sized(UHD, UHD);
+    for (sources, count, the_chips) in [
+        (&small, 4, true),
+        (&full_hd, 3, true),
+        (&full_hd, 4, true),
+        // Four pictures in 4K fit, five do not.
+        (&uhd, 2, true),
+        (&uhd, 3, true),
+        (&uhd, 4, false),
+    ] {
+        let scene = arranged(count, UHD, |_| {});
+        let layers = layers_of(sources.inputs(&scene, UHD));
+        assert_eq!(layers.is_some(), the_chips, "{count} cameras");
+    }
+    // One camera over a very large screen stays where it always was.
+    let large = sized(UHD, (7680, 4320));
+    let scene = test_scene_snapshot(LayoutPreset::ScreenCamera, Some(SCREEN), Some(FIRST));
+    assert!(layers_of(large.inputs(&scene, UHD)).is_some());
+    assert!(layers_of(large.inputs(&arranged(2, UHD, |_| {}), UHD)).is_none());
+}
+
+/// Three and four cameras, arranged by hand, as two are in the test below.
+#[test]
+fn three_and_four_cameras_each_have_a_place_and_a_box_of_their_own() {
+    let canvas = (320, 180);
+    for count in [3, 4] {
+        let sources = Sources::many(count, (64, 36));
+        let scene = arranged(count, canvas, |_| {});
+        let cameras = |scene: &CompositorSceneSnapshot| {
+            let layers = layers_of(sources.inputs(scene, canvas)).expect("the chip's");
+            let boxes = &scene.scene.as_ref().unwrap().sources;
+            let shown: Vec<_> = boxes.iter().filter(|source| source.visible).collect();
+            assert_eq!(layers.len(), shown.len());
+            let mut places = Vec::new();
+            for (layer, source) in layers.iter().zip(shown) {
+                if source.kind == SceneSourceKind::Camera {
+                    let camera_id = source.device_id.as_deref().unwrap();
+                    assert_eq!(pixels(layer), sources.pixels_of(camera_id));
+                    places.push(layer.source.source_key);
+                }
+            }
+            places.sort_unstable();
+            places.dedup();
+            places.len()
+        };
+        assert_eq!(cameras(&scene), count);
+        // Every box one camera further: the picture goes with its camera.
+        let mut turned = scene.clone();
+        for source in &mut turned.scene.as_mut().unwrap().sources {
+            if let Some(number) = (1..=count).find(|n| source.device_id == Some(id(*n))) {
+                source.device_id = Some(id(number % count + 1));
+            }
+        }
+        assert_eq!(cameras(&turned), count);
+        for number in 1..=count {
+            // Switched off: the others only.
+            let mut off = scene.clone();
+            for source in &mut off.scene.as_mut().unwrap().sources {
+                source.visible = source.device_id != Some(id(number));
+            }
+            assert_eq!(cameras(&off), count - 1);
+        }
+        // One is gone: the processor's, as with two.
+        let mut gone = Sources::many(count, (64, 36));
+        gone.others.pop();
+        assert!(layers_of(gone.inputs(&scene, canvas)).is_none());
+    }
 }
 
 #[test]
@@ -651,7 +734,7 @@ fn everything_on_top_looks_the_same_on_the_chip_and_the_processor() {
 }
 
 #[test]
-fn two_cameras_look_the_same_on_the_chip_and_the_processor() {
+fn many_cameras_look_the_same_on_the_chip_and_the_processor() {
     let Some(guard) = hardware_test_guard() else {
         return;
     };
@@ -767,7 +850,7 @@ fn two_cameras_look_the_same_on_the_chip_and_the_processor() {
 /// 4K, and everything the chip's memory has to hold at once: a background, the
 /// screen and two cameras. Only what is new is uploaded.
 #[test]
-fn two_cameras_do_not_push_each_other_out_of_the_chips_memory() {
+fn cameras_do_not_push_each_other_out_of_the_chips_memory() {
     let Some(guard) = hardware_test_guard() else {
         return;
     };
@@ -810,6 +893,20 @@ fn two_cameras_do_not_push_each_other_out_of_the_chips_memory() {
         uploads_of(&mut slot, inputs(&sources, &scene, &wallpaper, 4))
     });
     eprintln!("uploads a picture, all still: {still:?}, one camera moving: {moving:?}");
+    assert_eq!((still, moving), (vec![0; 10], vec![1; 10]));
+
+    // Four cameras in full HD, over the same background and a screen.
+    const FULL_HD: Size = (1920, 1080);
+    let mut scene = arranged(4, SIZE, |_| {});
+    scene.scene.as_mut().unwrap().background = Some(graded_test_background(0.0));
+    let mut sources = Sources::many(4, FULL_HD);
+    chip_scene(&mut slot, inputs(&sources, &scene, &wallpaper, 6)).expect("the chip is there");
+    let still = ten(|| uploads_of(&mut slot, inputs(&sources, &scene, &wallpaper, 6)));
+    let fourth = green_cloth(FULL_HD);
+    let moving = ten(|| {
+        sources.others[2].frame = camera(FULL_HD, fourth.clone());
+        uploads_of(&mut slot, inputs(&sources, &scene, &wallpaper, 6))
+    });
     assert_eq!((still, moving), (vec![0; 10], vec![1; 10]));
     drop(slot);
     drop(guard);

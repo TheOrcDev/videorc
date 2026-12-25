@@ -31,7 +31,7 @@ use crate::color::{
 };
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
-    GpuCameraLook, GpuChromaKey, GpuLayer, GpuLayerMask, GpuTextureSource,
+    GpuCameraLook, GpuChromaKey, GpuLayer, GpuLayerMask, GpuTextureSource, fits_the_source_cache,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -15340,10 +15340,6 @@ fn linux_layer(
     })
 }
 
-/// Cameras the chip draws in one scene. More are the processor's, unmeasured.
-#[cfg(target_os = "linux")]
-const MAX_GL_CAMERAS: usize = 2;
-
 /// Each camera's own place in the chip's memory: with one place for all, two
 /// cameras would push each other out on every picture. The top bit keeps it
 /// away from the fixed places (1 background, 2 takeover, 3 screen). Two ids
@@ -15403,7 +15399,7 @@ fn linux_scene_layers(
     // Inputs carry one screen/window capture, which two distinct devices
     // cannot both be backed by. Every camera has its own frame.
     let mut screen_device = None;
-    let mut cameras = Vec::with_capacity(MAX_GL_CAMERAS);
+    let mut cameras = Vec::new();
     for source in scene.sources.iter().filter(|source| {
         source.visible
             && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
@@ -15420,9 +15416,6 @@ fn linux_scene_layers(
             SceneSourceKind::Camera => {
                 if !cameras.contains(&device) {
                     cameras.push(device);
-                }
-                if cameras.len() > MAX_GL_CAMERAS {
-                    return None;
                 }
                 let (frame, _) = inputs.cameras.frame_for(source, inputs.camera_frame)?;
                 linux_frame_texture(linux_camera_texture_key(device), frame, true)?
@@ -15441,7 +15434,8 @@ fn linux_scene_layers(
             ),
         )?);
     }
-    Some(layers)
+    // One camera has always been the chip's, whatever its size.
+    (cameras.len() < 2 || fits_the_source_cache(&layers)).then_some(layers)
 }
 
 /// Full frame render: the scene, then the banners, then the caption overlay
