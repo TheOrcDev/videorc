@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Focusable, FontWeight, Role, SharedString, div, prelude::*, px};
+use gpui::{Focusable, FontWeight, Role, ScrollHandle, SharedString, div, prelude::*, px};
 use videorc_app_core::library::{
     copy,
     noise::{self, NoiseCleanupAction, latest_job_for_session},
@@ -90,11 +90,13 @@ impl LibraryScreen {
                     if extend {
                         self.pick(&id, v::PickModifier::Range, cx);
                     }
+                    self.show(Some(id));
                 }
             }
             v::KeyCommand::Toggle => {
                 if let Some(id) = active {
                     self.pick(&id, v::PickModifier::Toggle, cx);
+                    self.show(Some(id));
                 }
             }
             v::KeyCommand::SelectAll => self.select_all(true, cx),
@@ -490,6 +492,7 @@ impl Render for LibraryScreen {
             .gap(px(8.))
             .child(
                 filter.on_change(Self::change(cx, |this, value: &SharedString, _, cx| {
+                    this.show(None);
                     this.ui.change_view(
                         &this.core.data().sessions,
                         value.parse().ok().and_then(v::LibraryFilter::from_index),
@@ -502,6 +505,7 @@ impl Render for LibraryScreen {
                 sort.on_change(Self::change(cx, |this, value: &SharedString, _, cx| {
                     if let Some(sort) = value.parse().ok().and_then(v::LibrarySort::from_index) {
                         this.ui.sort = sort;
+                        this.show(None);
                         cx.notify();
                     }
                 })),
@@ -687,6 +691,7 @@ impl Render for LibraryScreen {
                         .variant(ButtonVariant::Outline)
                         .label(clear)
                         .on_click(cx.listener(|this, _, window, cx| {
+                            this.show(None);
                             this.ui.change_view(
                                 &this.core.data().sessions,
                                 Some(v::LibraryFilter::All),
@@ -766,21 +771,86 @@ impl Render for LibraryScreen {
                     ],
                 ));
             let focused = self.focus.is_focused(window);
-            let last = view.rows.len() - 1;
-            let mut rows = div()
+            let total = view.rows.len();
+            // Kept by the list, not the page: a Library left and opened again
+            // starts at its top.
+            self.scroll = window
+                .use_keyed_state("library-rows-scroll", cx, |_, _| ScrollHandle::new())
+                .read(cx)
+                .clone();
+            self.keep_place(&view.rows);
+            let places = self
+                .row_heights
+                .borrow()
+                .places(view.rows.iter().map(|row| row.id.as_str()));
+            self.scroll_to_shown_row(&view.rows, &places, window);
+            let drawn = places.drawn(
+                -f32::from(self.scroll.offset().y),
+                f32::from(window.viewport_size().height),
+            );
+            // The row the list's focus speaks for is always there.
+            let away = view
+                .rows
+                .iter()
+                .position(|row| row.active)
+                .filter(|index| !drawn.contains(index));
+            let ids: Vec<String> = view.rows[drawn.clone()]
+                .iter()
+                .map(|row| row.id.clone())
+                .collect();
+            let last = view.rows.last().map(|row| row.id.clone());
+            let heights = self.row_heights.clone();
+            let at = |top: f32| div().absolute().top(px(top)).left_0().right_0();
+            let row = |index: usize, cx: &mut Context<Self>| {
+                self.row(
+                    &view.rows[index],
+                    (index, total),
+                    focused,
+                    actions_width,
+                    t,
+                    cx,
+                )
+            };
+            let mut block =
+                at(places.top(drawn.start)).on_children_prepainted(move |drawn, window, _| {
+                    let drawn = ids
+                        .iter()
+                        .map(String::as_str)
+                        .zip(drawn.iter().map(|bounds| f32::from(bounds.size.height)));
+                    if heights.borrow_mut().measured(drawn, last.as_deref()) {
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                });
+            for index in drawn.clone() {
+                block = block.child(row(index, cx));
+            }
+            let away = away.map(|index| (index, at(places.top(index)).child(row(index, cx))));
+            let (before, after) = match away {
+                Some((index, away)) if index < drawn.start => (Some(away), None),
+                Some((_, away)) => (None, Some(away)),
+                None => (None, None),
+            };
+            let rows = div()
                 .id("library-recording-list")
                 .role(Role::List)
                 .aria_label("Recordings")
-                .flex()
-                .flex_col();
-            for (index, row) in view.rows.iter().enumerate() {
-                rows = rows.child(self.row(row, index == last, focused, actions_width, t, cx));
-            }
+                // Only the rows near the view are nodes: the list says how
+                // many there are, and each row which one it is.
+                .aria_size_of_set(total)
+                .relative()
+                .w_full()
+                .h(px(places.height()))
+                // Scrolling takes over from a row still waiting to be shown.
+                .on_scroll(cx.listener(|this, _, _, _| this.show(None)))
+                .children(before)
+                .child(block)
+                .children(after);
             panel = panel.child(header).child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .child(ScrollArea::new("library-scroll").child(rows)),
+                div().flex_1().min_h(px(0.)).child(
+                    ScrollArea::new("library-scroll")
+                        .handle(self.scroll.clone())
+                        .child(rows),
+                ),
             );
         }
         // The honest storage footer: real totals, and Load more.
@@ -875,6 +945,84 @@ impl Render for LibraryScreen {
 }
 
 impl LibraryScreen {
+    /// A refresh puts new recordings in above the view and takes deleted ones
+    /// out: the list scrolls by their height, so what the user looks at stays
+    /// where it is. A list at its top stays there and shows what is new.
+    fn keep_place(&mut self, rows: &[p::RowView]) {
+        let (filter, sort, query, before) = &self.listed;
+        let same_view = (*filter, *sort, query) == (self.ui.filter, self.ui.sort, &self.ui.query);
+        if same_view && before.iter().eq(rows.iter().map(|row| &row.id)) {
+            return;
+        }
+        let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
+        // A new filter, sort or search is another list, with no place to keep.
+        if same_view {
+            let offset = self.scroll.offset();
+            let scrolled = -f32::from(offset.y);
+            let moved = self.row_heights.borrow().moved(before, &ids, scrolled);
+            if moved != 0. {
+                let to = px(-(scrolled + moved).max(0.));
+                self.scroll.set_offset(gpui::point(offset.x, to));
+                // Not the user's scrolling, which would end the wait for a
+                // row still to be shown.
+                if let Some(from) = &mut self.show_from {
+                    *from += to - offset.y;
+                }
+            }
+        }
+        self.listed = (self.ui.filter, self.ui.sort, self.ui.query.clone(), ids);
+    }
+
+    /// Scrolls to the row asked for: when the list has been laid out, so its
+    /// height is known, and has the row (a recording just finished may not be
+    /// listed yet). Then looks again, until the row stands in view.
+    fn scroll_to_shown_row(
+        &mut self,
+        rows: &[p::RowView],
+        places: &rows::Places,
+        window: &mut Window,
+    ) {
+        let Some(id) = &self.show_row else {
+            return;
+        };
+        let index = rows.iter().position(|row| row.id == *id);
+        // The scrollbar sends the list no scroll event: a list that moved
+        // while the row was not there yet was moved by the user.
+        let at = self.scroll.offset().y;
+        if self
+            .show_from
+            .is_some_and(|from| f32::from(from - at).abs() >= 1.)
+        {
+            self.show(None);
+            return;
+        }
+        let Some(index) = index else {
+            self.show_from = Some(at);
+            return;
+        };
+        self.show_from = None;
+        let view = self.scroll.bounds().size;
+        if view.width <= px(0.) || view.height <= px(0.) {
+            window.on_next_frame(|window, _| window.refresh());
+            return;
+        }
+        let offset = self.scroll.offset();
+        let scrolled = -f32::from(offset.y);
+        let to = places.scroll_to_show(index, scrolled, f32::from(view.height));
+        // The view's size is the last frame's, and this one may bring the
+        // selection bar in: in place counts from the second look on.
+        let in_place = (to - scrolled).abs() < 1.;
+        if (in_place && self.show_tries > 0) || self.show_tries == 4 {
+            self.show(None);
+            return;
+        }
+        self.show_tries += 1;
+        if !in_place {
+            self.scroll.set_offset(gpui::point(offset.x, px(-to)));
+        }
+        window.on_next_frame(|window, _| window.refresh());
+    }
+
     /// `LibraryRow`: one recording on the table's columns
     /// (`LIBRARY_ROW_CLASS`: `border-b py-2`, the accent on hover and
     /// selection).
@@ -882,7 +1030,7 @@ impl LibraryScreen {
     fn row(
         &self,
         row: &p::RowView,
-        last: bool,
+        (index, total): (usize, usize),
         focused: bool,
         actions_width: f32,
         t: &'static Theme,
@@ -1139,13 +1287,18 @@ impl LibraryScreen {
         let ring = row.active && focused && self.keyboard_focus;
         let line = div()
             .id(SharedString::from(format!("session-{id}")))
+            .debug_selector(|| format!("session-{id}"))
             .role(Role::ListItem)
             .aria_label(row.title.clone())
+            // Counted from 0: each platform's adapter adds the 1.
+            .aria_position_in_set(index)
             .aria_selected(row.selected)
             .when(row.active && focused, |line| line.aria_active_descendant())
             .w_full()
             .py(px(8.))
-            .when(!last, |line| line.border_b_1().border_color(hsla(t.border)))
+            .when(index + 1 < total, |line| {
+                line.border_b_1().border_color(hsla(t.border))
+            })
             .when(highlight, |line| line.bg(hsla(t.accent)))
             .when(ring, |line| {
                 line.shadow(vec![videorc_kit::chrome::focus_ring(t)])
