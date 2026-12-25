@@ -1,0 +1,5 @@
+(version 1)
+(allow default)
+(deny device-camera)
+(deny device-microphone)
+(allow process-exec (with no-sandbox) (literal "/bin/ps"))
