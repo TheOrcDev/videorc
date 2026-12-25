@@ -71,6 +71,49 @@ export function decodeSyntheticStrip(cells) {
 }
 
 /**
+ * The user's own picture can read as a strip: a 4:3 desktop in a 16:9 picture
+ * has black bars at the sides and a light menu bar between them, which is 16380
+ * in every frame. `knownSequence` is what the picture read before the check
+ * started; exactly that number is not a strip. The backend's strip counts
+ * frames, so a real one shows other numbers and is still found.
+ */
+export function ignoreKnownStrip(verdict, knownSequence) {
+  if (!verdict?.synthetic || verdict.sequence !== knownSequence) return verdict
+  return {
+    synthetic: false,
+    sequence: verdict.sequence,
+    reason: `the picture read ${knownSequence} before the check too`
+  }
+}
+
+/** What a recording's first frame shows, strip and banners both. */
+export function describeFirstFrame({ strip, mismatch }) {
+  const stripText = strip.synthetic
+    ? `carries the synthetic strip (sequence ${strip.sequence})`
+    : `carries no synthetic strip (${strip.reason})`
+  const bannerText = mismatch.length
+    ? `the banners are not the program's: ${mismatch.join(' ')}`
+    : "all banners are the program's"
+  return `${stripText}; ${bannerText}`
+}
+
+/**
+ * Why a performance check says nothing about the Preview, or null when it does.
+ * On a computer that is too busy the backend ends the check with `host-busy`,
+ * often before the first rung. Once rung 2 has started, the pass saw what it
+ * came for and is judged as usual. `logMessages` are the backend's log lines
+ * from the check (`HostPressureSample::diagnostics_fields` names the load).
+ */
+export function busyCheckReason({ lastRunNotRecorded, rungTwoStarted, logMessages }) {
+  if (lastRunNotRecorded !== 'host-busy' || rungTwoStarted) return null
+  for (const message of logMessages) {
+    const load = /Performance check stopped: host_load=([\d.]+)\/(\d+)/.exec(message)
+    if (load) return `computer too busy, not checked: a load of ${load[1]} on ${load[2]} cores`
+  }
+  return 'computer too busy, not checked: the backend logged no load'
+}
+
+/**
  * Mean colour of the middle fifth of each rect (canvas fractions) in a packed
  * RGB24 frame, the same window `preview.debug.sample` reads, so a decoded
  * recording frame and a presented Preview frame are judged alike.
