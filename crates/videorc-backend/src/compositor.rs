@@ -17421,7 +17421,7 @@ fn blit_rgba_to_yuv420p(
         && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
         && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
     {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_resized_rgba_to_yuv420p(
                 source,
                 dest,
@@ -17749,62 +17749,67 @@ fn linear_source_tap(
     })
 }
 
-// Per-pixel: see `read_source_rgba`.
-#[inline(always)]
-fn read_source_rgba_linear(
-    source: &RgbaSource<'_>,
-    column: LinearTap,
-    row: LinearTap,
-) -> (u8, u8, u8, u8) {
-    let top_left = read_source_rgba(source, column.first, row.first);
-    let top_right = read_source_rgba(source, column.second, row.first);
-    let bottom_left = read_source_rgba(source, column.first, row.second);
-    let bottom_right = read_source_rgba(source, column.second, row.second);
-    let (wx, wy) = (u32::from(column.weight), u32::from(row.weight));
-    let channel = |tl: u8, tr: u8, bl: u8, br: u8| -> u8 {
-        let top = u32::from(tl) * (256 - wx) + u32::from(tr) * wx;
-        let bottom = u32::from(bl) * (256 - wx) + u32::from(br) * wx;
-        ((top * (256 - wy) + bottom * wy + (1 << 15)) >> 16) as u8
-    };
-    (
-        channel(top_left.0, top_right.0, bottom_left.0, bottom_right.0),
-        channel(top_left.1, top_right.1, bottom_left.1, bottom_right.1),
-        channel(top_left.2, top_right.2, bottom_left.2, bottom_right.2),
-        channel(top_left.3, top_right.3, bottom_left.3, bottom_right.3),
-    )
-}
-
 /// The bilinear twin of `blit_rgba_to_yuv420p`'s general path (plan 200 D3):
 /// the same fit, mask, alpha threshold and plane layout, with every sample
 /// read bilinear instead of from one texel. A keyed camera takes
 /// `blit_keyed_rgba_to_yuv420p` instead (plan 233).
+///
+/// It draws in whole rows (W211): a camera row is mixed across
+/// ([`mix_across`]), two of those are mixed down ([`mix_down`]), and the 1:1
+/// copy's row loops write the result. The mix rounds once, at the very end,
+/// so the split gives the bytes a mix of four texels per pixel gave.
 fn blit_linear_rgba_to_yuv420p(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    canvas: (usize, usize),
+    fit: &SourceFit,
+    options: SourceRenderOptions,
+    draw: (usize, usize, usize, usize),
+    write_black: bool,
+) {
+    let blit = match (source.format, write_black) {
+        (SourcePixelFormat::Bgra, false) => blit_linear_ordered_to_yuv420p::<2, 0, false>,
+        (SourcePixelFormat::Bgra, true) => blit_linear_ordered_to_yuv420p::<2, 0, true>,
+        (SourcePixelFormat::Rgba, false) => blit_linear_ordered_to_yuv420p::<0, 2, false>,
+        (SourcePixelFormat::Rgba, true) => blit_linear_ordered_to_yuv420p::<0, 2, true>,
+    };
+    blit(source, dest, canvas, fit, options, draw);
+}
+
+/// A band shorter than this is not worth a task of its own.
+const LINEAR_BAND_MIN_ROWS: usize = 16;
+
+fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
     source: &RgbaSource<'_>,
     dest: &mut [u8],
     (canvas_width, canvas_height): (usize, usize),
     fit: &SourceFit,
     options: SourceRenderOptions,
     (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
-    write_black: bool,
 ) {
-    let y_len = canvas_width * canvas_height;
     let uv_width = canvas_width.div_ceil(2);
     let uv_height = canvas_height.div_ceil(2);
-    let graded = |r: u8, g: u8, b: u8| camera_look_rgb(r, g, b, options.camera_look);
     let uv_top = draw_top / 2;
     let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
-    let masked = options.mask != SceneMask::None;
     let mask_tester = source_mask_tester(options.mask, fit);
-    let column_tap = |dest_x: usize| {
-        linear_source_tap(
-            dest_x as u32,
-            fit.x,
-            fit.width,
-            fit.source_x,
-            fit.source_width,
-            source.width,
-            options.mirror_x,
-        )
+    let look = options.camera_look;
+    // Every column of the drawn box has its tap; without a source there is
+    // none, and nothing to draw.
+    let Some(columns) = (draw_left..draw_right)
+        .map(|dest_x| {
+            linear_source_tap(
+                dest_x as u32,
+                fit.x,
+                fit.width,
+                fit.source_x,
+                fit.source_width,
+                source.width,
+                options.mirror_x,
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
     };
     let row_tap = |dest_y: usize| {
         linear_source_tap(
@@ -17817,56 +17822,175 @@ fn blit_linear_rgba_to_yuv420p(
             false,
         )
     };
-    let luma_columns = (draw_left..draw_right).map(column_tap).collect::<Vec<_>>();
-    let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
+    // A task draws many rows, so an enlarged camera's mixed rows are used
+    // again. It starts on an even row: a chroma row belongs to one task.
+    let top = uv_top * 2;
+    let band_rows = (draw_bottom - top)
+        .div_ceil(4 * rayon::current_num_threads())
+        .max(LINEAR_BAND_MIN_ROWS)
+        .next_multiple_of(2);
+    let (y_plane, chroma_planes) = dest.split_at_mut(canvas_width * canvas_height);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
-    // Legacy chroma samples the even canvas coordinate. If the fitted box
-    // starts on an odd coordinate, that first block's sample is outside it
-    // and must keep its original chroma.
-    y_plane[uv_top * 2 * canvas_width..draw_bottom * canvas_width]
-        .par_chunks_mut(2 * canvas_width)
-        .zip(u_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
-        .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+    y_plane[top * canvas_width..draw_bottom * canvas_width]
+        .par_chunks_mut(band_rows * canvas_width)
+        .zip(
+            u_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(band_rows / 2 * uv_width),
+        )
+        .zip(
+            v_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(band_rows / 2 * uv_width),
+        )
         .enumerate()
-        .for_each(|(row_pair, ((luma_rows, u_row), v_row))| {
-            let pair_top = (uv_top + row_pair) * 2;
-            for (row_offset, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
-                let dest_y = pair_top + row_offset;
+        .for_each(|(band, ((luma_rows, u_rows), v_rows))| {
+            let mut mixed_across = MixedAcross::new(source, &columns);
+            // One texel longer than a row: `chroma_row` reads whole pairs.
+            let mut mixed = vec![0_u8; (columns.len() + 1) * 4];
+            for (row, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
+                let dest_y = top + band * band_rows + row;
                 if dest_y < draw_top {
                     continue;
                 }
-                let Some(source_row) = row_tap(dest_y) else {
+                let Some(tap) = row_tap(dest_y) else {
                     continue;
                 };
-                for (column, (output, source_column)) in y_row[draw_left..draw_right]
-                    .iter_mut()
-                    .zip(&luma_columns)
-                    .enumerate()
-                {
-                    let dest_x = draw_left + column;
-                    if masked && !mask_tester.allows(dest_x, dest_y) {
-                        continue;
+                // A circle and a rounded box leave one unbroken run per row.
+                let allowed = |dest_x: &usize| mask_tester.allows(*dest_x, dest_y);
+                let Some(left) = (draw_left..draw_right).find(allowed) else {
+                    continue;
+                };
+                let right = (left..draw_right)
+                    .rfind(allowed)
+                    .map_or(left, |last| last + 1);
+                let run = (left - draw_left) * 4..(right - draw_left) * 4;
+                let length = run.len();
+                let (first, second) = mixed_across.rows(tap);
+                mix_down(
+                    &mut mixed[..length],
+                    &first[run.clone()],
+                    &second[run],
+                    tap.weight,
+                );
+                if !look.is_neutral() {
+                    for pixel in mixed[..length].as_chunks_mut::<4>().0 {
+                        (pixel[R], pixel[1], pixel[B]) =
+                            camera_look_rgb(pixel[R], pixel[1], pixel[B], look);
                     }
-                    let Some(source_column) = *source_column else {
-                        continue;
-                    };
-                    let (r, g, b, a) = read_source_rgba_linear(source, source_column, source_row);
-                    let writes_chroma = row_offset == 0 && dest_x.is_multiple_of(2);
-                    if a >= 16 {
-                        let (r, g, b) = graded(r, g, b);
-                        *output = rgb_to_y(r, g, b);
-                        if writes_chroma {
-                            (u_row[dest_x / 2], v_row[dest_x / 2]) = rgb_to_uv(r, g, b);
-                        }
-                    } else if write_black {
-                        *output = 16;
-                        if writes_chroma {
-                            (u_row[dest_x / 2], v_row[dest_x / 2]) = (128, 128);
-                        }
-                    }
+                }
+                luma_row::<R, B, BLACK>(&mut y_row[left..right], &mixed[..length]);
+                // Chroma samples the even canvas coordinate. Where the drawn
+                // run starts on an odd one, that block's sample is outside it
+                // and keeps its chroma.
+                if dest_y.is_multiple_of(2) {
+                    let skipped = left % 2;
+                    let uv = left.div_ceil(2)..right.div_ceil(2);
+                    let uv_row = row / 2 * uv_width;
+                    chroma_row::<R, B, BLACK>(
+                        &mut u_rows[uv_row..][uv.clone()],
+                        &mut v_rows[uv_row..][uv],
+                        &mixed[skipped * 4..length + 4],
+                    );
                 }
             }
         });
+}
+
+/// The camera rows one task has mixed across, kept until a later row of the
+/// picture needs other ones.
+struct MixedAcross<'a> {
+    texels: &'a [[u8; 4]],
+    source_width: usize,
+    columns: &'a [LinearTap],
+    rows: [Vec<u16>; 2],
+    held: [Option<u32>; 2],
+}
+
+impl<'a> MixedAcross<'a> {
+    fn new(source: &RgbaSource<'a>, columns: &'a [LinearTap]) -> Self {
+        Self {
+            texels: source.bytes.as_chunks::<4>().0,
+            source_width: source.width as usize,
+            columns,
+            rows: [(); 2].map(|()| vec![0; columns.len() * 4]),
+            held: [None; 2],
+        }
+    }
+
+    /// The two rows `tap` mixes, mixed across.
+    fn rows(&mut self, tap: LinearTap) -> (&[u16], &[u16]) {
+        let first = self.slot(tap.first, tap.second);
+        let second = self.slot(tap.second, tap.first);
+        (&self.rows[first], &self.rows[second])
+    }
+
+    /// Where camera row `wanted` is, mixed now unless it is held; `needed`
+    /// stays.
+    fn slot(&mut self, wanted: u32, needed: u32) -> usize {
+        if let Some(slot) = self.held.iter().position(|held| *held == Some(wanted)) {
+            return slot;
+        }
+        let slot = usize::from(self.held[0] == Some(needed));
+        let texels = &self.texels[wanted as usize * self.source_width..][..self.source_width];
+        mix_across(&mut self.rows[slot], texels, self.columns);
+        self.held[slot] = Some(wanted);
+        slot
+    }
+}
+
+/// One camera row mixed to the width it is drawn at, in 1/256ths and not
+/// rounded: at most 255 x 256, which fits. With AVX2 where the CPU has it, as
+/// `luma_row`.
+fn mix_across(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { mix_across_avx2(output, texels, columns) };
+    }
+    mix_across_portable(output, texels, columns);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_across_avx2(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    mix_across_portable(output, texels, columns);
+}
+
+#[inline(always)]
+fn mix_across_portable(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    for (output, column) in output.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let left = texels[column.first as usize];
+        let right = texels[column.second as usize];
+        *output = std::array::from_fn(|channel| {
+            u16::from(left[channel]) * (256 - column.weight)
+                + u16::from(right[channel]) * column.weight
+        });
+    }
+}
+
+/// Two rows from [`mix_across`] mixed into finished pixels: the only place
+/// the bilinear mix rounds.
+fn mix_down(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { mix_down_avx2(output, first, second, weight) };
+    }
+    mix_down_portable(output, first, second, weight);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_down_avx2(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    mix_down_portable(output, first, second, weight);
+}
+
+#[inline(always)]
+fn mix_down_portable(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    let weight = u32::from(weight);
+    for ((output, first), second) in output.iter_mut().zip(first).zip(second) {
+        let mixed = u32::from(*first) * (256 - weight) + u32::from(*second) * weight;
+        *output = ((mixed + (1 << 15)) >> 16) as u8;
+    }
 }
 
 #[cfg(test)]
@@ -17876,6 +18000,12 @@ mod keyed_plane_reference;
 #[cfg(test)]
 #[path = "compositor_keyed_plane_tests.rs"]
 mod keyed_plane_tests;
+#[cfg(test)]
+#[path = "compositor_linear_blit_reference.rs"]
+mod linear_blit_reference;
+#[cfg(test)]
+#[path = "compositor_linear_blit_tests.rs"]
+mod linear_blit_tests;
 
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
@@ -22276,7 +22406,8 @@ mod tests {
                             source.height,
                             false,
                         )?;
-                        let (r, g, b, a) = read_source_rgba_linear(&source, column, row);
+                        let (r, g, b, a) =
+                            linear_blit_reference::read_source_rgba_linear(&source, column, row);
                         if a < 16 {
                             return None;
                         }
@@ -39310,20 +39441,19 @@ mod per_pixel_inline_tests {
     #[test]
     fn per_pixel_source_reads_are_forced_inline() {
         let source = include_str!("compositor.rs");
-        for function in ["fn read_source_rgba(", "fn read_source_rgba_linear("] {
-            let (before, _) = source
-                .split_once(&format!("\n{function}"))
-                .unwrap_or_else(|| panic!("{function} is defined"));
-            let attributes: Vec<&str> = before
-                .lines()
-                .rev()
-                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
-                .collect();
-            assert!(
-                attributes.contains(&"#[inline(always)]"),
-                "{function} must stay #[inline(always)]: it runs once per pixel"
-            );
-        }
+        let function = "fn read_source_rgba(";
+        let (before, _) = source
+            .split_once(&format!("\n{function}"))
+            .unwrap_or_else(|| panic!("{function} is defined"));
+        let attributes: Vec<&str> = before
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+            .collect();
+        assert!(
+            attributes.contains(&"#[inline(always)]"),
+            "{function} must stay #[inline(always)]: it runs once per pixel"
+        );
     }
 }
 
