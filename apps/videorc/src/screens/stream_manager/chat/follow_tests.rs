@@ -254,19 +254,21 @@ fn it_opens_on_the_newest_of_a_chat_already_there(cx: &mut TestAppContext) {
     it.at_the_newest();
 }
 
-/// A picture gives its row another height when it loads.
+/// An emote's row has another height once its picture stands where its name
+/// was: eighty names take several lines, their pictures fewer.
 #[gpui::test]
 fn a_picture_that_loads_late_leaves_the_newest_at_the_bottom(cx: &mut TestAppContext) {
     let runtime = test_backend::runtime();
     let _entered = runtime.enter();
     let mut it = mount(cx, &runtime, 80);
     it.at_the_newest();
-    let url = "https://media.giphy.com/x.gif";
-    let gif = json!({
-        "messageText": "dance",
-        "fragments": [{ "type": "gif", "text": "dance", "imageUrl": url }],
+    let url = "https://cdn.example/emote.png";
+    let emote = json!({ "type": "emote", "text": "aVeryLongEmoteName", "imageUrl": url });
+    let emotes = json!({
+        "messageText": "aVeryLongEmoteName ".repeat(80),
+        "fragments": vec![emote; 80],
     });
-    it.say(with(80, gif));
+    it.say(with(80, emotes));
     it.at_the_newest();
     let loading = it.height(80);
     // One more above it, so that the picture's row isn't the last.
@@ -277,7 +279,7 @@ fn a_picture_that_loads_late_leaves_the_newest_at_the_bottom(cx: &mut TestAppCon
         Rc::make_mut(&mut pane.pictures).insert(url.into(), picture);
         cx.notify();
     });
-    assert!(it.height(80) > loading);
+    assert!(it.height(80) < loading);
     it.at_the_newest();
     it.say(message(82));
     it.at_the_newest();

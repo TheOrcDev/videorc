@@ -1409,7 +1409,7 @@ mod tests {
             }
             ("liveChat.message", message)
         };
-        let mut land = |(event, payload): (&str, Value)| {
+        let land = |(event, payload): (&str, Value)| {
             let event = BackendEvent::Untyped {
                 event: event.into(),
                 payload,
