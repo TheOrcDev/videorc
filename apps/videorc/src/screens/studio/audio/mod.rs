@@ -305,7 +305,10 @@ impl AudioSection {
         let changed = view != self.view;
         self.view = view;
         self.ensure_meter_ticks(cx);
-        if !self.show_levels(meters_view, cx) || changed {
+        if changed {
+            self.meters_view = meters_view;
+            cx.notify();
+        } else if !self.show_levels(meters_view, cx) {
             cx.notify();
         }
     }

@@ -57,11 +57,17 @@ impl DrawnMeter {
         let Some(Drawn { window, inks }) = self.drawn.get() else {
             return true;
         };
-        window
+        let shown = window
             .update(cx, |_, window, _| {
                 !window.is_a11y_active() && window.recolor_painted(self.key, &inks.fills(meter))
             })
-            .unwrap_or(false)
+            .unwrap_or(false);
+        // The draw this asks for paints it again. None comes while another
+        // page shows, and then there is nothing to ask for a second time.
+        if !shown {
+            self.forget();
+        }
+        shown
     }
 }
 
@@ -434,6 +440,10 @@ mod tests {
         window.update(|window, _| window.activate_a11y_in_process());
         window.run_until_parked();
         assert!(!show(window));
+        assert!(show(window), "one draw is enough to ask for");
+        page.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+        assert!(!show(window), "drawn, so there is a level to tell again");
 
         // Not on the page: nothing to draw.
         page.update(window, |page, cx| {

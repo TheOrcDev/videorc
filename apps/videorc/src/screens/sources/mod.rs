@@ -1016,7 +1016,10 @@ impl SourcesPanel {
         // different notifies, and a meter alone moves in the window's picture.
         let changed = self.model != next;
         self.model = next;
-        if !self.show_levels(meters_view, cx) || changed {
+        if changed {
+            self.meters_view = meters_view;
+            cx.notify();
+        } else if !self.show_levels(meters_view, cx) {
             cx.notify();
         }
     }

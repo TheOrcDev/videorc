@@ -1724,10 +1724,10 @@ struct QuietFacts {
 
 impl Render for FirstRunScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mic_drawn.forget();
         if !self.open {
             return div().id("first-run-closed");
         }
-        self.mic_drawn.forget();
         self.quiet = Some(self.quiet_facts());
         let appearance = theme::current(window, cx);
         let t = appearance.theme();
