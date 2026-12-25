@@ -1,0 +1,132 @@
+# Trial (W209), never merged: key frames by time on a hosted Mac. The real encoder with and without the change,
+# and the key frames of real takes from smoke:recording-matrix, before and after.
+name: Trial Mac key frames
+on:
+  push:
+    branches: [trial/w209-mac]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: ${{ matrix.name }}
+    runs-on: macos-15
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {
+              name: key-frames-encoder,
+              ref: c04cc7300aa7cdde1158e9387cdd570134212d24,
+              part: encoder
+            }
+          - { name: key-frames-matrix, ref: c04cc7300aa7cdde1158e9387cdd570134212d24, part: matrix }
+          - {
+              name: key-frames-matrix-before,
+              ref: a61a14b8f0d4a101dc9fe11a51838ffb43d9cd99,
+              part: matrix
+            }
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      # The tree itself, without this workflow file: the script tests read the real workflow set.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: The encoder test, with the change and without it
+        if: ${{ matrix.part == 'encoder' }}
+        timeout-minutes: 150
+        env:
+          CARGO_INCREMENTAL: '1'
+          EVIDENCE: ${{ runner.temp }}/evidence
+        run: |
+          set +e -uo pipefail
+          mkdir -p "$EVIDENCE"
+          T="cargo test -p videorc-backend --bin videorc-backend --"
+          K=video_toolbox_encoder::tests::video_toolbox_key_frames_come_every_two_seconds_through_a_stall_or_skips
+          one() { $T --nocapture --exact "$K" 2>&1 | tee "$EVIDENCE/$1.txt" | grep -E "^test |skipping|left:|right:|panicked|steady|stalled|test result|^error"; return "${PIPESTATUS[0]}"; }
+          one with; with=$?
+          $T video_toolbox 2>&1 | tee "$EVIDENCE/all.txt" | grep -E "FAILED|panicked|test result|^error"; all=${PIPESTATUS[0]}
+          python3 - <<'PY'
+          p='crates/videorc-backend/src/video_toolbox_encoder.rs'; s=open(p).read()
+          a='CFNumber::new_f64(max_key_frame_seconds)'; assert s.count(a)==1
+          open(p,'w').write(s.replace(a,'CFNumber::new_f64(0.0 * max_key_frame_seconds)'))
+          PY
+          one without; without=$?
+          grep -q "skipping" "$EVIDENCE/with.txt" && skipped=yes || skipped=no
+          echo "=== RESULT with the change: exit $with; without it (0 = no time limit): exit $without; anything skipped: $skipped; all VideoToolbox tests: exit $all"
+          grep -q "stalled from" "$EVIDENCE/without.txt" && echo "without it the steady take passed first, so it has the same key frames"
+          [ "$all" = 0 ] && [ "$with" = 0 ] && grep -q "1 passed" "$EVIDENCE/with.txt" && grep -q "stalled from" "$EVIDENCE/without.txt" && [ "$without" != 0 ] && [ "$skipped" = no ]
+      - name: Backend and Preview helper
+        if: ${{ matrix.part == 'matrix' }}
+        timeout-minutes: 80
+        run: |
+          set -euo pipefail
+          cargo build -p videorc-backend --bin videorc-backend
+          pnpm build:native-preview-addon
+      - name: The recording matrix
+        if: ${{ matrix.part == 'matrix' }}
+        timeout-minutes: 100
+        env:
+          EVIDENCE: ${{ runner.temp }}/evidence
+        run: |
+          set +e
+          mkdir -p "$EVIDENCE"
+          VIDEORC_MATRIX_ONLY=1080p30,1080p60,4K30,vertical-1080p30,floor-360p24 VIDEORC_SMOKE_OUTPUT_DIR="$EVIDENCE" VIDEORC_MATRIX_PRINT_BRIDGE_DIAGNOSTICS=1 pnpm smoke:recording-matrix; code=$?
+          echo "=== KEY FRAMES (seconds) ${{ matrix.name }}, matrix ended with $code"
+          find "$EVIDENCE" -type f \( -name '*.mkv' -o -name '*.mp4' \) | sort | while read -r f; do
+            echo "$(basename "$(dirname "$f")")/$(basename "$f"): $("$VIDEORC_BUNDLED_FFPROBE_PATH" -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0 "$f" | awk -F, '$2 ~ /K/ {printf "%s ", $1} END {printf "(%d pictures)", NR}')"
+          done | tee "$EVIDENCE/key-frames.txt"
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.md
+            ${{ runner.temp }}/evidence/**/*.txt
+          if-no-files-found: warn
+          retention-days: 14
