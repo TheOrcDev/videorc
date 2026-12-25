@@ -104,50 +104,54 @@ fn max_capture_age(protocol: CaptureProtocol) -> Duration {
 /// been younger for a while, and never the other way round.
 #[derive(Debug, Default)]
 struct SteadyAge {
-    packets: u32,
+    /// Sound heard while Pulse's latency settles, and of the stretch being
+    /// judged.
+    settling: Duration,
+    stretch: Duration,
     least: Duration,
     most: Duration,
     /// The oldest packet of the even stretch.
     found: Option<Duration>,
-    /// Packets of the stretch being judged that are as old as `found` says.
-    as_old: u32,
+    /// The part of the stretch that is as old as `found` says.
+    as_old: Duration,
 }
 
-const STEADY_AGE_SETTLING_PACKETS: u32 = 10;
+const STEADY_AGE_SETTLING: Duration = Duration::from_millis(100);
 /// Half a second: a change to such a microphone during a take must fit
 /// the second the change may last.
-const STEADY_AGE_PACKETS: u32 = 50;
+const STEADY_AGE_STRETCH: Duration = Duration::from_millis(500);
 const STEADY_AGE_SPREAD: Duration = Duration::from_millis(40);
 /// A source that says more than this is not believed.
 const STEADY_AGE_MAX: Duration = Duration::from_millis(500);
-/// How long the packets must have been younger before the age goes down: 5 s.
-const STEADY_AGE_BACK_PACKETS: u32 = 500;
-/// How many of them may still be as old: a hiccup, not the microphone.
-const STEADY_AGE_BACK_HICCUPS: u32 = 10;
+/// How long the packets must have been younger before the age goes down.
+const STEADY_AGE_BACK_STRETCH: Duration = Duration::from_secs(5);
+/// How much of that may still be as old: a hiccup, not the microphone.
+const STEADY_AGE_BACK_HICCUPS: Duration = Duration::from_millis(100);
 /// What a packet of a slow microphone may be late beyond its steady age.
 const STEADY_AGE_ALLOWANCE: Duration = Duration::from_millis(100);
 
 impl SteadyAge {
-    /// The steady age, when it is found and when it goes down.
-    fn observe(&mut self, age: Duration) -> Option<Duration> {
-        self.packets += 1;
+    /// The steady age, when it is found and when it goes down. `length` is the
+    /// packet's own.
+    fn observe(&mut self, age: Duration, length: Duration) -> Option<Duration> {
         if let Some(found) = self.found {
-            return self.observe_younger(age, found);
+            return self.observe_younger(age, length, found);
         }
-        let Some(counted) = self.packets.checked_sub(STEADY_AGE_SETTLING_PACKETS) else {
+        if self.settling < STEADY_AGE_SETTLING {
+            self.settling += length;
             return None;
-        };
-        if counted <= 1 {
+        }
+        if self.stretch.is_zero() {
             (self.least, self.most) = (age, age);
-            return None;
         }
         self.least = self.least.min(age);
         self.most = self.most.max(age);
-        if self.most - self.least > STEADY_AGE_SPREAD {
-            self.packets = STEADY_AGE_SETTLING_PACKETS;
+        self.stretch += length;
+        if self.most - self.least > STEADY_AGE_SPREAD || self.most > STEADY_AGE_MAX {
+            self.stretch = Duration::ZERO;
             return None;
         }
-        if counted < STEADY_AGE_PACKETS || self.most > STEADY_AGE_MAX {
+        if self.stretch < STEADY_AGE_STRETCH {
             return None;
         }
         self.settle(self.most)
@@ -163,9 +167,15 @@ impl SteadyAge {
 
     /// The oldest packet of a whole stretch in which all but a few were younger
     /// than `found` by more than a steady microphone varies.
-    fn observe_younger(&mut self, age: Duration, found: Duration) -> Option<Duration> {
+    fn observe_younger(
+        &mut self,
+        age: Duration,
+        length: Duration,
+        found: Duration,
+    ) -> Option<Duration> {
+        self.stretch += length;
         if age + STEADY_AGE_SPREAD >= found {
-            self.as_old += 1;
+            self.as_old += length;
         } else {
             self.most = self.most.max(age);
         }
@@ -174,7 +184,7 @@ impl SteadyAge {
             self.settle(found);
             return None;
         }
-        if self.packets < STEADY_AGE_BACK_PACKETS {
+        if self.stretch < STEADY_AGE_BACK_STRETCH {
             return None;
         }
         self.settle(self.most)
@@ -2799,9 +2809,9 @@ fn assemble_pcm_with(
             thread::sleep(captured_at.saturating_duration_since(time.now()));
         }
         let age = time.now().saturating_duration_since(captured_at);
+        let length = Duration::from_micros(packet.frames as u64 * 1_000_000 / 48_000);
         if protocol == CaptureProtocol::Pulse
-            && let Some(steady) = steady_age
-                .observe(age + Duration::from_micros(packet.frames as u64 * 1_000_000 / 48_000))
+            && let Some(steady) = steady_age.observe(age + length, length)
         {
             stats.settle_hand_over_age(steady);
             tracing::info!(
@@ -5063,18 +5073,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pulse_age_near_the_limit_is_found_whatever_came_before_it() {
+        let ms = Duration::from_millis;
+        // The packet that settles it and the age, for packets of `length_ms`.
+        let found = |length_ms: u64, age_ms: &dyn Fn(u32) -> u64| {
+            let mut steady = SteadyAge::default();
+            (1..=300_u32).find_map(|n| {
+                let age = steady.observe(ms(age_ms(n)), ms(length_ms))?;
+                Some((n, age.as_millis()))
+            })
+        };
+        assert_eq!(found(10, &|_| 480), Some((60, 480)));
+        // One packet past the limit, or a start there, only delays it.
+        let one_late = |n| if n == 20 { 505 } else { 480 };
+        assert_eq!(found(10, &one_late), Some((70, 480)));
+        let late_start = |n| if n <= 30 { 515 } else { 480 };
+        assert_eq!(found(10, &late_start), Some((80, 480)));
+        assert_eq!(found(10, &|_| 510), None);
+        // Longer packets take the same time, not the same number.
+        assert_eq!(found(20, &|_| 210), Some((30, 210)));
+        assert_eq!(found(100, &|_| 300), Some((6, 300)));
+    }
+
+    #[test]
     fn a_pulse_age_goes_down_once_the_packets_are_younger_for_a_while() {
         let ms = Duration::from_millis;
         // What is told after the first even half second at 210 ms, and when.
         let told = |age_ms: &dyn Fn(u32) -> u64| -> Vec<(u32, u128)> {
             let mut steady = SteadyAge::default();
             for _ in 0..60 {
-                steady.observe(ms(210));
+                steady.observe(ms(210), ms(10));
             }
             assert_eq!(steady.found, Some(ms(210)));
             (1..=3_000)
                 .filter_map(|n| {
-                    let told = steady.observe(ms(age_ms(n)))?;
+                    let told = steady.observe(ms(age_ms(n)), ms(10))?;
                     Some((n, told.as_millis()))
                 })
                 .collect()
@@ -5101,7 +5134,7 @@ pub(crate) mod tests {
             BUS_DEADLINE_MAX_CAPTURE_AGE
         );
         for _ in 0..200 {
-            steady.observe(Duration::from_millis(30));
+            steady.observe(Duration::from_millis(30), Duration::from_millis(10));
         }
         assert_eq!(
             steady.stale_after(CaptureProtocol::Pulse),
@@ -5109,7 +5142,7 @@ pub(crate) mod tests {
         );
         let mut slow = SteadyAge::default();
         let found: Vec<_> = (0..200)
-            .filter_map(|_| slow.observe(Duration::from_millis(400)))
+            .filter_map(|_| slow.observe(Duration::from_millis(400), Duration::from_millis(10)))
             .collect();
         assert_eq!(found, [Duration::from_millis(400)], "found once");
         assert_eq!(

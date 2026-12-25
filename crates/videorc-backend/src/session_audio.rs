@@ -4798,7 +4798,7 @@ impl SourceClock {
         let frames = end.saturating_sub(start);
         // The next buffer starts where this one ends, so nothing is cut and
         // nothing is missing.
-        let most = (frames / DELAY_GLIDE).max(1).min(frames);
+        let most = (frames / DELAY_GLIDE).max(1).min(frames.saturating_sub(1));
         let glide = (self.delay_frames - self.delay_target).min(most);
         self.delay_frames -= glide;
         Some((delayed_start, (frames - glide) as usize))
@@ -16277,9 +16277,11 @@ mod mix_tests {
             let packet = ((samples[position * 2] - level(0)) / 0.000_5).round() as f64;
             let late_ms = (position as f64 - offset - packet * 480.0) / 48.0;
             // Where in its 10 ms packet the sample lies is not known.
-            let expected = if slow { 75.0 } else { 0.0 };
+            // The slow one is changed to at 75 ms, 10 of them for the change
+            // itself, and glides back by those.
+            let (least, most) = if slow { (65.0, 75.0) } else { (0.0, 0.0) };
             assert!(
-                (expected - 1.0..=expected + 11.0).contains(&late_ms),
+                (least - 1.0..=most + 11.0).contains(&late_ms),
                 "slow {slow}: {late_ms} ms late"
             );
         }
