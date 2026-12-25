@@ -1,0 +1,144 @@
+# Trial (W198), never merged: three red checks on main and on the change, one after the other on one hosted Mac.
+name: Trial Mac W198 compare
+on:
+  push:
+    branches: [trial/w198-mac-compare]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: compare
+    runs-on: macos-15
+    timeout-minutes: 200
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 06c713eb4e6b3d5169def503e3a98dc76e7c3734
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Backend and Preview helper (main)
+        timeout-minutes: 110
+        run: |
+          set -euo pipefail
+          cargo build -p videorc-backend --bin videorc-backend
+          pnpm build:native-preview-addon
+      - name: Checks on main
+        timeout-minutes: 45
+        env: { SIDE: main, EVIDENCE: '${{ runner.temp }}/evidence' }
+        run: |
+          cat > "$RUNNER_TEMP/part.mjs" <<'JS'
+          import { spawn } from 'node:child_process'
+          import { mkdirSync, writeFileSync } from 'node:fs'
+          const { buildRecordingStudioGateSteps: plan, recordingStudioStepEnv } = await import(`${process.cwd()}/scripts/lib/recording-studio-gates.mjs`)
+          const all = plan({ includeAppSmoke: true })
+          const pick = (name) => {
+            const step = all.find((s) => s.args.includes(name))
+            if (!step) throw new Error(`no step ${name}`)
+            return step
+          }
+          const dither = 'dither:2160p30+stream1080p30'
+          const live = pick('smoke:live-background')
+          // The case that failed, five more times by itself: one take says little on this Mac.
+          const steps = [
+            pick('smoke:freeform-editor'), pick('smoke:record-latency:gate'), live,
+            ...[1, 2, 3, 4, 5].map((n) => ({ ...live, label: `dither 4K30 + 1080p30 stream, take ${n}`, extra: { VIDEORC_LIVE_BACKGROUND_SMOKE_CASES: dither } }))
+          ]
+          const side = process.env.SIDE
+          const rows = []
+          for (const [i, step] of steps.entries()) {
+            const dir = `${process.env.EVIDENCE}/${side}-${i + 1}`
+            mkdirSync(dir, { recursive: true })
+            console.log(`\n##[group]${side}: ${step.label}`)
+            const at = Date.now()
+            let log = ''
+            const code = await new Promise((done) => {
+              const child = spawn(step.command, step.args, {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                detached: true,
+                env: { ...recordingStudioStepEnv(step, process.env, { VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }), ...step.extra }
+              })
+              for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+                from.setEncoding('utf8')
+                from.on('data', (text) => { to.write(text); log += text })
+              }
+              const late = setTimeout(() => { console.log('OVER 15 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 15 * 60_000)
+              child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
+              child.on('close', (c, s) => { clearTimeout(late); done(c ?? s) })
+            })
+            console.log('##[endgroup]')
+            writeFileSync(`${dir}/log.txt`, log)
+            const count = (text) => log.split(text).length - 1
+            const said = log.split('\n').filter((l) => /case FAIL|exceeds \d+ms|FAIL at report|\bSKIP(S|PED)?\b|\bBLOCKED\b/.test(l)).slice(0, 8)
+            rows.push([
+              `${code === 0 ? 'PASS' : `FAIL(${code})`} ${Math.round((Date.now() - at) / 1000)}s ${side}: ${step.label}`,
+              `    holes ${count('dropped intervals as an explicit gap')}, encoder queue full and recovered ${count('encoder output queue recovered after bounded pressure')}`,
+              ...said.map((l) => `    ${l.trim().slice(0, 260)}`)
+            ].join('\n'))
+            console.log(`STEP ${rows.at(-1)}`)
+          }
+          console.log(`\n=== RESULT ${side}\n${rows.join('\n')}`)
+          JS
+          node "$RUNNER_TEMP/part.mjs"
+      - name: Backend (the change)
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          git checkout --detach 3d5c569a18357393de3a378278e43a5b44baae2e
+          cargo build -p videorc-backend --bin videorc-backend
+      - name: Checks on the change
+        timeout-minutes: 45
+        env: { SIDE: change, EVIDENCE: '${{ runner.temp }}/evidence' }
+        run: node "$RUNNER_TEMP/part.mjs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-w198-compare
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.md
+            ${{ runner.temp }}/evidence/**/log.txt
+          if-no-files-found: warn
+          retention-days: 14
