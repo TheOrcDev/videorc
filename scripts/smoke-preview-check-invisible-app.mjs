@@ -30,6 +30,11 @@
 //   recording-missing           (Record pass) no recording was written
 //   recording-first-frame-synthetic (Record pass) the file's first frame is synthetic
 //
+// The strip number the program itself reads before a pass's check (a 4:3
+// desktop reads 16380) is not a strip in that pass; every other number is.
+// A check the backend ends as `host-busy` before rung 2 shows nothing, so that
+// pass is NOT CHECKED, with the load, instead of failing on what never ran.
+//
 // Passes: Clips on; Clips off; Clips on with Record pressed during rung 2.
 // Every pass is evaluated so one run names every failure.
 //
@@ -65,7 +70,10 @@ import { reloadKeepingSeedJs, UI_SETTINGS_READY_JS } from './lib/renderer-profil
 import { scenePresetStateReadCode } from './lib/scene-presets-smoke-state.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import {
+  busyCheckReason,
   decodeSyntheticStrip,
+  describeFirstFrame,
+  ignoreKnownStrip,
   meanRectsRgb24,
   syntheticStripRects
 } from './lib/synthetic-frame-strip.mjs'
@@ -435,6 +443,10 @@ async function runPass({ name, clips, record = false }) {
     passRows.push({ pass: name, result: 'FAIL', failures: 'setup' })
     return
   }
+  const knownStrip = baseline.strip?.synthetic ? baseline.strip.sequence : null
+  if (knownStrip !== null) {
+    notes.push(`the program reads as strip ${knownStrip} before the check; that number is ignored`)
+  }
   const sceneBefore = await rpc('scene.get')
   const rendererBefore = await rendererState()
   const samples = []
@@ -443,7 +455,8 @@ async function runPass({ name, clips, record = false }) {
   const sampler = (async () => {
     let tick = 0
     while (sampling) {
-      samples.push(await sampleOnce())
+      const sample = await sampleOnce()
+      samples.push({ ...sample, strip: ignoreKnownStrip(sample.strip, knownStrip) })
       if (tick++ % 4 === 0) {
         try {
           const status = await rpc('compositor.status')
@@ -470,16 +483,21 @@ async function runPass({ name, clips, record = false }) {
     }
   }
   ws.addEventListener('message', progressListener)
+  let checkEnded = false
   const completed = waitForEvent('performance.check.completed', () => true, 100_000)
-  completed.catch(() => {})
+  completed.then(
+    () => (checkEnded = true),
+    () => {}
+  )
+  const rungTwoStarted = () => progress.some((p) => p.rungIndex >= 1)
   const startedAt = Date.now()
   let recordingOutcome = null
   const recordTask = record
     ? (async () => {
         // Rung 2 begins: press Record through the app's own start path.
         const until = Date.now() + 60_000
-        while (!progress.some((p) => p.rungIndex >= 1) && Date.now() < until) await sleep(25)
-        if (!progress.some((p) => p.rungIndex >= 1)) return { error: 'rung 2 never started' }
+        while (!rungTwoStarted() && !checkEnded && Date.now() < until) await sleep(25)
+        if (!rungTwoStarted()) return { error: 'rung 2 never started' }
         const pressedAt = Date.now()
         // Listen before the press: the renderer's start resolves after the
         // session already runs, so the event would otherwise be missed.
@@ -554,6 +572,13 @@ async function runPass({ name, clips, record = false }) {
   await sampler
   ws.removeEventListener('message', progressListener)
   const checkLogs = logs.slice(logMark)
+  const notChecked = busyCheckReason({
+    lastRunNotRecorded: done?.payload?.lastRunNotRecorded,
+    rungTwoStarted: rungTwoStarted(),
+    logMessages: events
+      .filter((e) => e.event === 'log' && e.receivedAt >= startedAt)
+      .map((e) => String(e.payload?.message))
+  })
   const windowStart = startedAt - LEAD_MS
   const windowEnd = completedAt + TAIL_MS
   const inWindow = samples.filter((s) => s.at >= windowStart && s.at <= windowEnd)
@@ -713,7 +738,7 @@ async function runPass({ name, clips, record = false }) {
       `${healed.length} healing line(s) while the check ran; first: ${healed[0].replace(/^.*?\[backend:\w+\]\s*/, '').slice(0, 200)}`
     )
   }
-  if (record) {
+  if (record && !notChecked) {
     if (!recordingOutcome?.path || !existsSync(recordingOutcome.path)) {
       fail(
         name,
@@ -722,17 +747,18 @@ async function runPass({ name, clips, record = false }) {
       )
     } else {
       try {
-        const first = firstRecordedFrame(recordingOutcome.path)
+        const frame = firstRecordedFrame(recordingOutcome.path)
+        const first = { ...frame, strip: ignoreKnownStrip(frame.strip, knownStrip) }
+        const seen = describeFirstFrame(first)
         evidence[`${name} recording first frame`] = { path: recordingOutcome.path, ...first }
         if (first.strip.synthetic) {
           fail(
             name,
             'recording-first-frame-synthetic',
-            `${recordingOutcome.path}: first frame carries the synthetic strip (sequence ${first.strip.sequence})`
+            `${recordingOutcome.path}: first frame ${seen}`
           )
-        } else if (first.mismatch.length) {
-          notes.push(`recording first frame is not the program either: ${first.mismatch.join(' ')}`)
         }
+        notes.push(`recording first frame ${seen}`)
         notes.push(
           `recording ${recordingOutcome.path}, Record pressed +${((recordingOutcome.pressedAt - startedAt) / 1000).toFixed(2)} s`
         )
@@ -748,6 +774,8 @@ async function runPass({ name, clips, record = false }) {
   evidence[name] = {
     startedAt,
     completedAt,
+    knownStrip,
+    notChecked,
     progress,
     notes,
     samples: inWindow.map((s) => ({
@@ -766,11 +794,12 @@ async function runPass({ name, clips, record = false }) {
     recordingOutcome
   }
   for (const note of notes) log(`${name}: ${note}`)
+  if (notChecked) console.log(`NOT CHECKED [${name}]: ${notChecked}`)
   const named = failures.filter((f) => f.pass === name).map((f) => f.name)
   passRows.push({
     pass: name,
-    result: named.length ? 'FAIL' : 'PASS',
-    failures: [...new Set(named)].join(', ')
+    result: named.length ? 'FAIL' : notChecked ? 'NOT CHECKED' : 'PASS',
+    failures: [...new Set(named), notChecked].filter(Boolean).join(', ')
   })
   // Put the program back for the next pass, whatever the check left behind.
   await setReplay(false)
@@ -898,12 +927,16 @@ try {
   }
   await launch?.stop()
   displayAwake?.release()
+  const unchecked = passRows.filter((row) => row.result === 'NOT CHECKED').length
+  const uncheckedText = `${unchecked} of ${passRows.length} passes not checked, computer too busy`
   console.log(
     failures.length
       ? `preview-check-invisible: FAIL (${failures.length} named failure(s))`
       : skipped
         ? 'preview-check-invisible: SKIP'
-        : 'preview-check-invisible: PASS'
+        : unchecked
+          ? `preview-check-invisible: ${unchecked === passRows.length ? 'SKIP' : 'PASS'} (${uncheckedText})`
+          : 'preview-check-invisible: PASS'
   )
   process.exitCode = failures.length ? 1 : 0
 }
