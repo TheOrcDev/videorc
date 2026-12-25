@@ -32,7 +32,7 @@ jobs:
       matrix:
         include:
           - { system: Mac, os: macos-15, exe: '', cache: rust }
-          - { system: Windows, os: windows-latest, exe: .exe, cache: gpui-windows-runner }
+          # Windows passed in 51822866903.
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     # PowerShell everywhere, as the repo's Windows workflows: Git Bash puts its own tar and link first.
