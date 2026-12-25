@@ -3,12 +3,16 @@
 
 use std::sync::{Arc, Mutex};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 use videorc_app_core::process::BackendBootstrap;
+use videorc_app_core::studio::StudioConfig;
+use videorc_app_core::{BackendClient, BackendEvent, BackendState, ClientConfig, Studio};
+use videorc_protocol::BackendConnection;
 use videorc_protocol::backend_proof::{ProofKey, prove_answer};
 
 const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
@@ -22,6 +26,43 @@ pub type Answers = Arc<Mutex<dyn FnMut(&str, &Value) -> Result<Value, Value> + S
 /// The refusal for everything a test doesn't care about.
 pub fn not_here() -> Value {
     json!({ "code": "not-here", "message": "Not in this test." })
+}
+
+/// A runtime that runs nothing by itself: a request a page sends stays out.
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A studio with no backend behind it: only [`land`] changes it. Keep the
+/// sender for as long as the studio is used.
+pub fn studio_alone() -> (watch::Sender<BackendState>, Arc<Studio<BackendClient>>) {
+    let (state, backend) = watch::channel(BackendState::Starting {
+        generation: 0,
+        attempt: None,
+    });
+    let (client, _) = BackendClient::start(backend, ClientConfig::default());
+    let studio = Studio::new(Arc::new(client), StudioConfig::default());
+    (state, Arc::new(studio))
+}
+
+/// What the studio does with `event` at once, before it waits for anything.
+/// It never yields, so a page built right before has had no turn yet.
+pub fn land(studio: &Studio<BackendClient>, event: BackendEvent) {
+    let _ = studio.handle_event(event).now_or_never();
+}
+
+/// The backend's first word on a connection: the studio reads as connected.
+pub fn ready() -> BackendEvent {
+    BackendEvent::Ready(BackendConnection {
+        host: "127.0.0.1".into(),
+        port: 1,
+        token: TOKEN.into(),
+        pid: PID,
+        parent_pid: None,
+    })
 }
 
 /// Serves on a free loopback port of its own, on the current runtime.
