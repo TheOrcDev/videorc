@@ -700,7 +700,7 @@ fn a_chip_about_as_quick_as_the_processor_does_not_practise_for_ever() {
     let until = run.now + ms(60_000);
     while run.now < until {
         let practised = run.bench.chip().practices.len();
-        run.bench.chip().practice_takes = ms(if practised % 3 == 0 { 20 } else { 9 });
+        run.bench.chip().practice_takes = ms(if practised.is_multiple_of(3) { 20 } else { 9 });
         assert_eq!(run.tick_drawn_in(ms(4)), Drawn::Processor);
     }
     let practised = run.bench.chip().practices.len();
