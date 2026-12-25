@@ -31,8 +31,7 @@ use crate::color::{
 };
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
-    GpuCameraLook, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
-    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+    GpuCameraLook, GpuChromaKey, GpuLayer, GpuLayerMask, GpuTextureSource,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -41,6 +40,11 @@ pub(crate) mod blind_spots;
 #[path = "compositor_leg_cost.rs"]
 mod leg_cost;
 use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
+#[cfg(target_os = "linux")]
+#[path = "compositor_linux_gl_slot.rs"]
+mod linux_gl_slot;
+#[cfg(target_os = "linux")]
+use linux_gl_slot::{LinuxGlComposeOutcome, LinuxGlCompositorSlot, try_linux_gl_compose};
 #[path = "compositor_preview_frame_lease.rs"]
 pub(crate) mod preview_frame_lease;
 use preview_frame_lease::presented_frame_store_unguarded;
@@ -13298,7 +13302,8 @@ fn publish_compositor_frame(
     let source_fetch_started_at = Instant::now();
     let scene_snapshot_started_at = Instant::now();
     render_cache.refresh_nonblocking(state);
-    live_sources.observe_privacy(state.screen_privacy.view());
+    let screen_privacy = state.screen_privacy.view();
+    live_sources.observe_privacy(screen_privacy);
     live_sources.adopt_for_scene(state, render_cache);
     let frame_store = render_cache.frame_store.clone();
     let stream_frame_store = render_cache.stream_frame_store.clone();
@@ -13569,6 +13574,8 @@ fn publish_compositor_frame(
     };
     #[cfg(target_os = "linux")]
     live_sources.linux_gl.observe_sources(
+        Instant::now(),
+        screen_privacy,
         [screen_key, camera_key],
         primary_screen_frame,
         primary_camera_frame,
@@ -14062,8 +14069,12 @@ fn publish_compositor_frame(
                         ..inputs
                     };
                     #[cfg(target_os = "linux")]
+                    let gl_tick_at = Instant::now();
+                    #[cfg(target_os = "linux")]
                     match try_linux_gl_compose(
                         &mut live_sources.linux_gl,
+                        gl_tick_at,
+                        live.tick.frame_interval,
                         inputs,
                         &editor_chrome,
                         &mut bytes,
@@ -14098,11 +14109,19 @@ fn publish_compositor_frame(
                         LinuxGlComposeOutcome::UseCpu => {}
                     }
                     if primary_gpu_timings.is_none() {
+                        // Counted only for a scene the chip could draw, and
+                        // those have no overlays: the time is the scene's own.
+                        #[cfg(target_os = "linux")]
+                        let drawing_since = Instant::now();
                         render_compositor_yuv420p_frame_with_chrome(
                             inputs,
                             &editor_chrome,
                             &mut bytes,
                         );
+                        #[cfg(target_os = "linux")]
+                        live_sources
+                            .linux_gl
+                            .processor_drew(gl_tick_at, drawing_since.elapsed());
                     }
                 } else {
                     release_cpu_live_background(&mut *live.renderer);
@@ -15206,58 +15225,6 @@ fn banner_draft_of(draft: Option<&EditorDraft>) -> Option<(&str, OverlayRect)> {
     ))
 }
 
-/// Owned by the render loop. Observe device and visibility edges even on ticks
-/// that only publish metadata or draw a scene the GL worker cannot handle.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Default)]
-struct LinuxGlCompositorSlot {
-    worker: Option<Result<LinuxGlCompositor, GpuFallbackReason>>,
-    devices: [Option<SourceKey>; 2],
-    present: [bool; 2],
-    privacy_generation: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxGlCompositorSlot {
-    fn observe_sources(
-        &mut self,
-        devices: [Option<&SourceKey>; 2],
-        screen: Option<&FrameHandle<PreviewScreenPixelFormat>>,
-        camera: Option<&FrameHandle<PreviewCameraPixelFormat>>,
-    ) {
-        let present = [
-            screen.is_some(),
-            camera.is_some_and(|frame| !source_frame_is_too_stale(frame.captured_at)),
-        ];
-        let changed = self.devices.each_ref().map(Option::as_ref) != devices;
-        let disappeared = self
-            .present
-            .into_iter()
-            .zip(present)
-            .any(|(was, now)| was && !now);
-        self.present = present;
-        if changed {
-            self.devices = devices.map(Option::<&_>::cloned);
-        }
-        if changed || disappeared {
-            self.privacy_generation = self.privacy_generation.wrapping_add(1);
-            if let Some(Ok(worker)) = &mut self.worker
-                && let Err(reason) = worker.invalidate_sources()
-            {
-                self.disable(reason);
-            }
-        }
-    }
-
-    fn disable(&mut self, reason: GpuFallbackReason) {
-        tracing::warn!(
-            ?reason,
-            "Linux GLES compositor stopped; using the CPU compositor"
-        );
-        self.worker = Some(Err(reason));
-    }
-}
-
 #[cfg(target_os = "linux")]
 impl<P> AsRef<[u8]> for FrameHandle<P> {
     fn as_ref(&self) -> &[u8] {
@@ -15345,10 +15312,10 @@ fn linux_layer(
             fit.height.try_into().ok()?,
         ],
         src_pixel_rect: [
-            fit.source_x as f32,
-            fit.source_y as f32,
-            fit.source_width as f32,
-            fit.source_height as f32,
+            fit.source_x,
+            fit.source_y,
+            fit.source_width,
+            fit.source_height,
         ],
         mirror_x: options.mirror_x,
         bilinear: chroma_key.is_some() || (options.linear && cpu_fit_is_scaled(&fit)),
@@ -15456,68 +15423,6 @@ fn linux_scene_layers(
         )?);
     }
     Some(layers)
-}
-
-#[cfg(target_os = "linux")]
-enum LinuxGlComposeOutcome {
-    Composed(GpuCompositeOutput),
-    UseCpu,
-    Fallback(&'static str),
-}
-
-#[cfg(target_os = "linux")]
-fn try_linux_gl_compose(
-    slot: &mut LinuxGlCompositorSlot,
-    inputs: CompositorRenderInputs<'_>,
-    editor_chrome: &[ChromeQuad],
-    bytes: &mut Vec<u8>,
-) -> LinuxGlComposeOutcome {
-    let Some(layers) = linux_scene_layers(inputs, editor_chrome) else {
-        return LinuxGlComposeOutcome::UseCpu;
-    };
-    let worker = match slot.worker.get_or_insert_with(|| {
-        let worker = LinuxGlCompositor::open();
-        match &worker {
-            Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
-            Err(reason) => {
-                tracing::info!(?reason, "Linux compositor using multicore CPU fallback")
-            }
-        }
-        worker
-    }) {
-        Ok(worker) => worker,
-        Err(reason) => {
-            return reason.fallback_message().map_or(
-                LinuxGlComposeOutcome::UseCpu,
-                LinuxGlComposeOutcome::Fallback,
-            );
-        }
-    };
-    let Some(request) = GpuCompositeRequest::scene(
-        (inputs.width, inputs.height),
-        layers,
-        slot.privacy_generation,
-        worker.max_texture_size(),
-        bytes,
-    ) else {
-        return LinuxGlComposeOutcome::UseCpu;
-    };
-    match worker.composite(request) {
-        Ok(output) => LinuxGlComposeOutcome::Composed(output),
-        Err((reason, recycled)) => {
-            if let Some(buffer) = recycled {
-                *bytes = buffer;
-            }
-            if reason == GpuFallbackReason::ContextLost {
-                slot.disable(reason);
-            }
-            bytes.resize(raw_yuv420p_len(inputs.width, inputs.height), 0);
-            reason.fallback_message().map_or(
-                LinuxGlComposeOutcome::UseCpu,
-                LinuxGlComposeOutcome::Fallback,
-            )
-        }
-    }
 }
 
 /// Full frame render: the scene, then the banners, then the caption overlay
@@ -18604,7 +18509,7 @@ fn map_source_pixel(
 /// computes each column once per frame and each row once per row instead of
 /// two divides, a floor and a clamp for every output pixel (Linux plan 0014:
 /// the 1080p CPU compositor rendered 8 fps at ~470 % on ogre).
-fn map_source_axis(
+pub(crate) fn map_source_axis(
     dest: u32,
     fit_origin: i64,
     fit_extent: u32,
@@ -23364,7 +23269,7 @@ mod tests {
         })
     }
 
-    fn screen_crop_inputs<'a>(
+    pub(super) fn screen_crop_inputs<'a>(
         snapshot: &'a CompositorSceneSnapshot,
         screen_frame: &'a FrameHandle<PreviewScreenPixelFormat>,
         width: u32,
@@ -23395,6 +23300,9 @@ mod tests {
     #[cfg(all(test, target_os = "linux"))]
     mod linux_gl_tests {
         use super::*;
+        use crate::linux_gl_compositor::{
+            GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
+        };
 
         fn screen_frame(captured_at: Instant) -> FrameHandle<PreviewScreenPixelFormat> {
             let pixels = (0..32u8)
@@ -23447,28 +23355,45 @@ mod tests {
             inputs: CompositorRenderInputs<'_>,
             bytes: &mut Vec<u8>,
         ) -> Option<GpuCompositeOutput> {
-            match try_linux_gl_compose(slot, inputs, &[], bytes) {
-                LinuxGlComposeOutcome::Composed(output) => Some(output),
-                LinuxGlComposeOutcome::UseCpu => {
-                    match slot.worker {
-                        Some(Err(
-                            reason @ (GpuFallbackReason::NoHardware
-                            | GpuFallbackReason::SoftwareRenderer
-                            | GpuFallbackReason::Quarantined
-                            | GpuFallbackReason::Disabled),
-                        )) => eprintln!("SKIP Linux scene parity: {reason:?}"),
-                        _ => panic!("eligible GLES scene failed: {:?}", slot.worker),
+            // The processor draws until the chip has opened and practised.
+            let given_up_at = Instant::now() + Duration::from_secs(10);
+            loop {
+                match compose(slot, inputs, &[], bytes) {
+                    LinuxGlComposeOutcome::Composed(output) => return Some(output),
+                    LinuxGlComposeOutcome::Fallback(reason) => {
+                        panic!("eligible GLES scene fell back: {reason} ({slot:?})")
                     }
-                    None
+                    LinuxGlComposeOutcome::UseCpu => {}
                 }
-                LinuxGlComposeOutcome::Fallback(reason) => {
-                    panic!(
-                        "eligible GLES scene fell back: {reason} ({:?})",
-                        slot.worker
-                    )
+                if let Some(reason) = slot.off_reason() {
+                    eprintln!("SKIP Linux scene parity: {reason:?}");
+                    return None;
                 }
+                assert!(
+                    !slot.is_resting() && Instant::now() < given_up_at,
+                    "eligible GLES scene failed: {slot:?}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
+
+        /// A tick of a slow run, so practice pictures are judged leniently.
+        fn compose(
+            slot: &mut LinuxGlCompositorSlot,
+            inputs: CompositorRenderInputs<'_>,
+            chrome: &[ChromeQuad],
+            bytes: &mut Vec<u8>,
+        ) -> LinuxGlComposeOutcome {
+            let interval = Duration::from_secs(1);
+            try_linux_gl_compose(slot, Instant::now(), interval, inputs, chrome, bytes)
+        }
+
+        const SHOWN: crate::screen_privacy::ScreenPrivacyView =
+            crate::screen_privacy::ScreenPrivacyView {
+                hidden: false,
+                span: 0,
+                shown_at: None,
+            };
 
         #[test]
         fn gles_context_loss_reports_cpu_fallback_only_for_eligible_scenes() {
@@ -23478,9 +23403,9 @@ mod tests {
             let mut bytes = vec![0; raw_yuv420p_len(16, 8)];
 
             let mut lost = LinuxGlCompositorSlot::default();
-            lost.disable(GpuFallbackReason::ContextLost);
+            lost.lose_the_driver(Instant::now());
             assert!(matches!(
-                try_linux_gl_compose(&mut lost, eligible, &[], &mut bytes),
+                compose(&mut lost, eligible, &[], &mut bytes),
                 LinuxGlComposeOutcome::Fallback(reason) if reason.contains("GLES")
             ));
 
@@ -23495,7 +23420,7 @@ mod tests {
                 tone: crate::editor_chrome::ChromeTone::Light,
             }];
             assert!(matches!(
-                try_linux_gl_compose(&mut lost, eligible, &chrome, &mut bytes),
+                compose(&mut lost, eligible, &chrome, &mut bytes),
                 LinuxGlComposeOutcome::UseCpu
             ));
 
@@ -23507,9 +23432,9 @@ mod tests {
                 GpuFallbackReason::Quarantined,
             ] {
                 let mut slot = LinuxGlCompositorSlot::default();
-                slot.disable(expected_cpu);
+                slot.switch_off(expected_cpu);
                 assert!(matches!(
-                    try_linux_gl_compose(&mut slot, eligible, &[], &mut bytes),
+                    compose(&mut slot, eligible, &[], &mut bytes),
                     LinuxGlComposeOutcome::UseCpu
                 ));
             }
@@ -23636,10 +23561,10 @@ mod tests {
             let mut bytes = vec![0xee; 37];
             let mut rejected = |inputs, chrome: &[ChromeQuad]| {
                 assert!(matches!(
-                    try_linux_gl_compose(&mut slot, inputs, chrome, &mut bytes),
+                    compose(&mut slot, inputs, chrome, &mut bytes),
                     LinuxGlComposeOutcome::UseCpu
                 ));
-                assert!(slot.worker.is_none());
+                assert!(slot.is_unopened());
                 assert_eq!(bytes, [0xee; 37]);
             };
             let mut pattern = scene.clone();
@@ -23721,6 +23646,7 @@ mod tests {
 
         #[test]
         fn privacy_generation_tracks_camera_and_screen_even_without_pixel_demand() {
+            let now = Instant::now();
             let mut slot = LinuxGlCompositorSlot::default();
             let screen = SourceKey::screen("screen-1");
             let camera = SourceKey::camera("camera-1");
@@ -23729,22 +23655,172 @@ mod tests {
             let still_screen = screen_frame(stale_at);
             let fresh_camera = camera_frame(sustained_camera_fixture_time());
             let stale_camera = camera_frame(stale_at);
-            slot.observe_sources(devices, Some(&still_screen), Some(&fresh_camera));
-            let generation = slot.privacy_generation;
-            slot.observe_sources(devices, Some(&still_screen), Some(&stale_camera));
-            assert_eq!(slot.present, [true, false]);
-            assert_eq!(slot.privacy_generation, generation + 1);
-            slot.observe_sources(devices, Some(&still_screen), None);
-            assert_eq!(slot.privacy_generation, generation + 1);
-            slot.observe_sources(devices, None, None);
-            assert_eq!(slot.privacy_generation, generation + 2);
             slot.observe_sources(
+                now,
+                SHOWN,
+                devices,
+                Some(&still_screen),
+                Some(&fresh_camera),
+            );
+            let generation = slot.seen().1;
+            slot.observe_sources(
+                now,
+                SHOWN,
+                devices,
+                Some(&still_screen),
+                Some(&stale_camera),
+            );
+            assert_eq!(slot.seen().0, [true, false]);
+            assert_eq!(slot.seen().1, generation + 1);
+            slot.observe_sources(now, SHOWN, devices, Some(&still_screen), None);
+            assert_eq!(slot.seen().1, generation + 1);
+            slot.observe_sources(now, SHOWN, devices, None, None);
+            assert_eq!(slot.seen().1, generation + 2);
+            slot.observe_sources(
+                now,
+                SHOWN,
                 [Some(&SourceKey::screen("screen-2")), Some(&camera)],
                 None,
                 None,
             );
-            assert_eq!(slot.privacy_generation, generation + 3);
-            assert!(slot.worker.is_none());
+            assert_eq!(slot.seen().1, generation + 3);
+            // Hide screen keeps the device and its still in place: both of its
+            // edges count all the same.
+            let mut privacy = SHOWN;
+            for hidden in [true, false] {
+                privacy.hidden = hidden;
+                privacy.span += u64::from(hidden);
+                let before = slot.seen().1;
+                for _ in 0..2 {
+                    slot.observe_sources(now, privacy, devices, Some(&still_screen), None);
+                    assert_eq!(slot.seen().1, before + 1);
+                }
+            }
+            assert!(slot.is_unopened());
+        }
+
+        /// A desktop: soft areas, window edges, and lines as thin as text.
+        fn desktop(width: u32, height: u32, shift: u32) -> Vec<u8> {
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let window = x > width / 5 && x < width * 3 / 5 && y > height / 6;
+                    let text = window && y % 24 < 12 && (x + shift) % 11 < 2 && y % 4 != 0;
+                    let soft = [
+                        (255 * x / width) as u8,
+                        (255 * y / height) as u8,
+                        (40 + 150 * (x + y) / (width + height)) as u8,
+                    ];
+                    let [b, g, r] = match (text, window) {
+                        (true, _) => [25, 20, 20],
+                        (_, true) => [236, 240, 242],
+                        _ => soft,
+                    };
+                    pixels.extend([b, g, r, 255]);
+                }
+            }
+            pixels
+        }
+
+        /// The chip comes and goes while a video is recorded, so the change
+        /// must not show: no other colour, place or size, in the sizes people
+        /// record in.
+        #[test]
+        fn a_change_between_chip_and_processor_does_not_show() {
+            let Some(hardware_guard) = crate::linux_gl_compositor::hardware_test_guard() else {
+                return;
+            };
+            let mut slot = LinuxGlCompositorSlot::default();
+            let screen = FrameStore::new(0).publish(
+                1,
+                2560,
+                1440,
+                PreviewScreenPixelFormat::Bgra8,
+                Instant::now(),
+                desktop(2560, 1440, 0),
+            );
+            let camera = FrameStore::new(0).publish(
+                1,
+                1280,
+                720,
+                PreviewCameraPixelFormat::Bgra8,
+                sustained_camera_fixture_time(),
+                desktop(1280, 720, 5),
+            );
+            let wallpaper = CompositorImageSource {
+                width: Some(2880),
+                height: Some(1800),
+                rgba: Some(Arc::new(desktop(2880, 1800, 3))),
+                content_revision: 7,
+                ..image()
+            };
+            let mut worst_shown = 0;
+            for (canvas, preset, margin, shape) in [
+                ((1920, 1080), LayoutPreset::ScreenOnly, None, None),
+                (
+                    (1920, 1080),
+                    LayoutPreset::ScreenCamera,
+                    None,
+                    Some(CameraShape::Circle),
+                ),
+                (
+                    (1920, 1080),
+                    LayoutPreset::ScreenCamera,
+                    Some(100.0),
+                    Some(CameraShape::Rounded),
+                ),
+                ((1920, 1080), LayoutPreset::ScreenCamera, Some(137.0), None),
+                ((1920, 1080), LayoutPreset::SideBySide, Some(100.0), None),
+                ((1920, 1080), LayoutPreset::CameraOnly, None, None),
+                ((2560, 1440), LayoutPreset::ScreenCamera, Some(100.0), None),
+                ((3840, 2160), LayoutPreset::ScreenCamera, None, None),
+                ((1080, 1920), LayoutPreset::ScreenCamera, Some(100.0), None),
+            ] {
+                let name = format!("{canvas:?} {preset:?} background {margin:?}");
+                let mut scene = test_scene_snapshot(preset, Some("screen-1"), Some("camera-1"));
+                if let Some(shape) = shape {
+                    scene.layout.camera_shape = shape;
+                    scene.layout.camera_corner_radius_pct = 25;
+                }
+                scene.scene.as_mut().unwrap().background =
+                    margin.map(|scale| EffectiveSceneBackground {
+                        scale,
+                        ..graded_test_background(0.0)
+                    });
+                let inputs = CompositorRenderInputs {
+                    camera_frame: Some(&camera),
+                    background_image_source: Some(&wallpaper),
+                    ..screen_crop_inputs(&scene, &screen, canvas.0, canvas.1)
+                };
+                let Some(_) = linux_scene_layers(inputs, &[]) else {
+                    eprintln!("{name}: always the processor's");
+                    continue;
+                };
+                let mut processor = vec![0xee; raw_yuv420p_len(canvas.0, canvas.1)];
+                render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut processor);
+                let mut bytes = vec![0; processor.len()];
+                let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                    return;
+                };
+                assert_eq!(output.i420.len(), processor.len());
+                let mut off = [0usize; 256];
+                for (chip, processor) in output.i420.iter().zip(&processor) {
+                    off[usize::from(chip.abs_diff(*processor))] += 1;
+                }
+                let worst = off.iter().rposition(|count| *count > 0).unwrap_or(0);
+                let over = |limit: usize| off[limit + 1..].iter().sum::<usize>();
+                eprintln!(
+                    "{name}: worst {worst}, over 2: {}, over 8: {} of {}",
+                    over(2),
+                    over(8),
+                    processor.len()
+                );
+                worst_shown = worst_shown.max(worst);
+            }
+            drop(slot);
+            drop(hardware_guard);
+            // Of 219 steps from black to white: an eye does not see three.
+            assert!(worst_shown <= 3, "a change shows: {worst_shown}");
         }
 
         #[test]
@@ -25087,7 +25163,7 @@ mod tests {
             let frame = store.lock().unwrap().latest().expect("metadata frame");
             assert_eq!(frame.sequence, sequence);
             #[cfg(target_os = "linux")]
-            assert!(live_sources.linux_gl.worker.is_none());
+            assert!(live_sources.linux_gl.is_unopened());
             assert!(frame.bytes.is_empty(), "native preview never CPU-composes");
             assert!(result.primary_published);
             assert_eq!(
