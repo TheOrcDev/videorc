@@ -2376,6 +2376,17 @@ fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
             "Dropped frames",
             format_dropped_frames(dropped_or_health(stats, stream)),
         ),
+        // What a computer that can't keep up leaves out of the video: frames
+        // skipped while the encoder is full (one by one or many in a row),
+        // then everything owed once it is half a second behind.
+        metric(
+            "Skipped, encoder busy",
+            format_frame_lag(stats.num("encoderBridgeOutputPreEncodeSkippedFrames")),
+        ),
+        metric(
+            "Skipped after a stall",
+            format_ms(stats.num("encoderBridgeScheduleSkippedMs")),
+        ),
         metric(
             "Encoder speed",
             format_metric(stats.num("encoderSpeed").or(stream.num("speed")), "x"),
