@@ -42,6 +42,9 @@ describe('release CI path-filter wiring', () => {
     assert.match(sentinelJob, /shared-key: rust\n\s+save-if: false/)
     assert.match(sentinelJob, /\[profile\.dev\.package\.videorc-backend\]\n\s+opt-level = 0/)
     assert.match(rustJob, /name: Videorc Camera extension build and Swift tests/)
+    // The Mac-only update feed tests run where they are not skipped.
+    assert.match(rustJob, /test:mac-update-feed/)
+    assert.match(rustJob, /grep -qx '# skipped 0'/)
     assert.match(scope, /macos_sentinel:/)
     assert.match(jsJob, /name: JS \(format \+ lint \+ tests\)/)
     assert.match(jsJob, /outputs\.js == 'true'/)

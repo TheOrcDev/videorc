@@ -147,6 +147,7 @@
     "test:analyzer": "node --test scripts/lib/recording-analyzer.test.mjs",
     "icons:build": "node scripts/build-icons.mjs",
     "sounds:build-starters": "node scripts/build-starter-sounds.mjs",
+    "test:mac-update-feed": "node --test --test-reporter=tap scripts/lib/gpui-update-feed.test.mjs scripts/lib/gpui-release-upload.test.mjs",
     "test:scripts": "node --test scripts/lib/*.test.mjs scripts/live-lab/lib/*.test.mjs",
     "perf:gpui": "node scripts/perf-gpui-bench.mjs",
     "perf:gpui:gate": "node scripts/perf-gpui-bench.mjs --budgets scripts/perf-gpui-budgets.json",
