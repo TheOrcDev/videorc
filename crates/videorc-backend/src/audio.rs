@@ -432,11 +432,18 @@ impl AudioCaptureStats {
     }
 
     /// Lock-free, for the realtime callback. `age` is what the driver reports
-    /// plus the buffer, never a measured time: a busy computer must not count.
+    /// plus the buffer, never one late buffer: a busy computer must not count.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn record_hand_over_age(&self, age: Duration) {
         self.hand_over_age_micros
             .fetch_max(age.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// The age a Pulse microphone's buffers steadily have, measured. It may go
+    /// down again: a busy computer can look like a slow microphone at first.
+    pub(crate) fn settle_hand_over_age(&self, age: Duration) {
+        self.hand_over_age_micros
+            .store(age.as_micros() as u64, Ordering::Relaxed);
     }
 
     pub fn dropped_frames(&self) -> u64 {

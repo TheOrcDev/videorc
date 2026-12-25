@@ -91,6 +91,113 @@ fn max_capture_age(protocol: CaptureProtocol) -> Duration {
         CaptureProtocol::AvFoundation => MAX_CAPTURE_AGE,
     }
 }
+/// How old a Pulse microphone's packets steadily are when they arrive (their
+/// first sample, by its own stamp). The demuxer stamps back what PulseAudio
+/// reports, and past the mix's wait such a microphone was silent: the mix
+/// places it later by what is missing ([`AudioCaptureStats::hand_over_age`]).
+///
+/// A busy computer is late too, but rarely evenly, so only an even stretch
+/// counts, and the first one decides. The first packets are left out: Pulse's
+/// latency is still settling. The stamps can't tell the two apart (what Pulse
+/// reports holds the sound nobody has read yet), so an even busy half second
+/// does pass for a slow microphone. That is taken back once the packets have
+/// been younger for a while, and never the other way round.
+#[derive(Debug, Default)]
+struct SteadyAge {
+    /// Sound heard while Pulse's latency settles, and of the stretch being
+    /// judged.
+    settling: Duration,
+    stretch: Duration,
+    least: Duration,
+    most: Duration,
+    /// The oldest packet of the even stretch.
+    found: Option<Duration>,
+    /// The part of the stretch that is as old as `found` says.
+    as_old: Duration,
+}
+
+const STEADY_AGE_SETTLING: Duration = Duration::from_millis(100);
+/// Half a second: a change to such a microphone during a take must fit
+/// the second the change may last.
+const STEADY_AGE_STRETCH: Duration = Duration::from_millis(500);
+const STEADY_AGE_SPREAD: Duration = Duration::from_millis(40);
+/// A source that says more than this is not believed.
+const STEADY_AGE_MAX: Duration = Duration::from_millis(500);
+/// How long the packets must have been younger before the age goes down.
+const STEADY_AGE_BACK_STRETCH: Duration = Duration::from_secs(5);
+/// How much of that may still be as old: a hiccup, not the microphone.
+const STEADY_AGE_BACK_HICCUPS: Duration = Duration::from_millis(100);
+/// What a packet of a slow microphone may be late beyond its steady age.
+const STEADY_AGE_ALLOWANCE: Duration = Duration::from_millis(100);
+
+impl SteadyAge {
+    /// The steady age, when it is found and when it goes down. `length` is the
+    /// packet's own.
+    fn observe(&mut self, age: Duration, length: Duration) -> Option<Duration> {
+        if let Some(found) = self.found {
+            return self.observe_younger(age, length, found);
+        }
+        if self.settling < STEADY_AGE_SETTLING {
+            self.settling += length;
+            return None;
+        }
+        if self.stretch.is_zero() {
+            (self.least, self.most) = (age, age);
+        }
+        self.least = self.least.min(age);
+        self.most = self.most.max(age);
+        self.stretch += length;
+        if self.most - self.least > STEADY_AGE_SPREAD || self.most > STEADY_AGE_MAX {
+            self.stretch = Duration::ZERO;
+            return None;
+        }
+        if self.stretch < STEADY_AGE_STRETCH {
+            return None;
+        }
+        self.settle(self.most)
+    }
+
+    fn settle(&mut self, age: Duration) -> Option<Duration> {
+        *self = Self {
+            found: Some(age),
+            ..Self::default()
+        };
+        self.found
+    }
+
+    /// The oldest packet of a whole stretch in which all but a few were younger
+    /// than `found` by more than a steady microphone varies.
+    fn observe_younger(
+        &mut self,
+        age: Duration,
+        length: Duration,
+        found: Duration,
+    ) -> Option<Duration> {
+        self.stretch += length;
+        if age + STEADY_AGE_SPREAD >= found {
+            self.as_old += length;
+        } else {
+            self.most = self.most.max(age);
+        }
+        if self.as_old > STEADY_AGE_BACK_HICCUPS {
+            // Still that old: the next stretch is judged afresh.
+            self.settle(found);
+            return None;
+        }
+        if self.stretch < STEADY_AGE_BACK_STRETCH {
+            return None;
+        }
+        self.settle(self.most)
+    }
+
+    /// The age past which a packet is stale.
+    fn stale_after(&self, protocol: CaptureProtocol) -> Duration {
+        let limit = max_capture_age(protocol);
+        self.found
+            .map_or(limit, |steady| limit.max(steady + STEADY_AGE_ALLOWANCE))
+    }
+}
+
 /// The largest PCM record the worker may describe: one second at 48 kHz.
 /// Big-buffer DirectShow drivers deliver 500 ms packets (plan 195 W2); the
 /// 20 ms the worker asks for is a request, not a contract.
@@ -2501,6 +2608,7 @@ fn assemble_pcm_with(
     // Pulse and DirectShow: the sample count and capture clock (see
     // `PulseTimeline`).
     let mut pulse = PulseTimeline::default();
+    let mut steady_age = SteadyAge::default();
     let mut last_diagnostic = time.now();
     let mut wall_watch = WallStepWatch::default();
     let mut logged_dshow_format = false;
@@ -2701,7 +2809,17 @@ fn assemble_pcm_with(
             thread::sleep(captured_at.saturating_duration_since(time.now()));
         }
         let age = time.now().saturating_duration_since(captured_at);
-        if age > max_capture_age(protocol) {
+        let length = Duration::from_micros(packet.frames as u64 * 1_000_000 / 48_000);
+        if protocol == CaptureProtocol::Pulse
+            && let Some(steady) = steady_age.observe(age + length, length)
+        {
+            stats.settle_hand_over_age(steady);
+            tracing::info!(
+                steady_age_ms = steady.as_millis() as u64,
+                "Pulse microphone age when it arrives"
+            );
+        }
+        if age > steady_age.stale_after(protocol) {
             stats.record_dropped_frames(packet.frames as u64);
             diagnostics.dropped(CaptureDrop::Stale, packet.frames as u64, age, time.now());
             continue;
@@ -2742,7 +2860,7 @@ fn assemble_pcm_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4834,6 +4952,203 @@ mod tests {
             }
             Err(mpsc::TryRecvError::Empty)
         }
+    }
+
+    /// [`steady_pulse_microphone`]'s time: packet `n` is all there at
+    /// `arrivals[n]`, and only reading it moves the clock.
+    struct ArrivalTime<'a> {
+        start: Instant,
+        now: std::cell::Cell<Instant>,
+        arrivals: std::cell::RefCell<VecDeque<Instant>>,
+        stats: &'a AudioCaptureStats,
+        /// The age the worker told by the time it asked for each packet.
+        told: std::cell::RefCell<Vec<Duration>>,
+    }
+
+    impl CaptureTime for ArrivalTime<'_> {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn wall_now(&self) -> Option<(Instant, i128)> {
+            let now = self.now.get();
+            Some((
+                now,
+                1_000_000_000 + now.duration_since(self.start).as_nanos() as i128,
+            ))
+        }
+        fn recv_pcm(
+            &self,
+            _raw: &RawPcmReceiver,
+            _poll: Duration,
+        ) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
+            self.told.borrow_mut().push(self.stats.hand_over_age());
+            let arrival = self.arrivals.borrow_mut().pop_front();
+            let arrival = arrival.ok_or(mpsc::RecvTimeoutError::Disconnected)?;
+            self.now.set(arrival);
+            Ok((0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect())
+        }
+        fn try_recv_pcm(&self, _raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError> {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+
+    /// What a Linux microphone hands to the session: 10 ms packets, one each
+    /// 10 ms, that PulseAudio says are `latency_ms(n)` old when they arrive.
+    /// Each frame comes with when it arrived and the age the worker had told.
+    pub(crate) fn steady_pulse_microphone(
+        start: Instant,
+        packets: u64,
+        latency_ms: impl Fn(u64) -> u64,
+    ) -> (Vec<(Instant, AudioFrame, Duration)>, AudioCaptureStats) {
+        // The wall clock reads 1 s at `start`; the first packet comes a
+        // second later.
+        let due_ms = |n: u64| 1_000 + (n + 1) * 10 + latency_ms(n) - latency_ms(0);
+        // One held up holds up those behind it.
+        let arrivals: Vec<Instant> = (0..packets)
+            .scan(0, |last, n| {
+                *last = due_ms(n).max(*last);
+                Some(start + Duration::from_millis(*last))
+            })
+            .collect();
+        let (meta_tx, meta_rx) = mpsc::channel();
+        for n in 0..packets {
+            let captured_ms = 1_000 + due_ms(n) - latency_ms(n) - 10;
+            meta_tx.send(pcm(n, captured_ms as i64 * 48, 480)).unwrap();
+        }
+        drop(meta_tx);
+        let stats = AudioCaptureStats::default();
+        let time = ArrivalTime {
+            stats: &stats,
+            told: Default::default(),
+            start,
+            now: std::cell::Cell::new(start + Duration::from_millis(1_000)),
+            arrivals: std::cell::RefCell::new(arrivals.iter().copied().collect()),
+        };
+        let (_raw_tx, raw_rx) = raw_pcm_queue();
+        let (out_tx, out_rx) = mpsc::sync_channel(packets as usize);
+        let result = assemble_pcm_with(
+            &time,
+            CaptureProtocol::Pulse,
+            pair(start),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &stats,
+        );
+        let ended = result.unwrap_err().to_string();
+        assert!(ended.contains("stopped producing"), "{ended}");
+        // Told before packet `n` is handed over: read when `n + 1` is asked for.
+        let told = time.told.take();
+        let frames = out_rx
+            .try_iter()
+            .map(|frame| {
+                let n = frame.timestamp_micros as usize / 10_000;
+                let age = told.get(n + 1).copied();
+                (arrivals[n], frame, age.unwrap_or(stats.hand_over_age()))
+            })
+            .collect();
+        (frames, stats)
+    }
+
+    #[test]
+    fn a_steady_pulse_latency_is_told_apart_from_a_busy_computer() {
+        let age_ms = |latency_ms: &dyn Fn(u64) -> u64| {
+            let (_, stats) = steady_pulse_microphone(Instant::now(), 300, latency_ms);
+            stats.hand_over_age().as_millis()
+        };
+        assert_eq!(age_ms(&|_| 20), 30);
+        assert_eq!(age_ms(&|_| 200), 210);
+        // Uneven, but always slow: the oldest packet has to fit.
+        assert_eq!(age_ms(&|n| 160 + n % 4 * 10), 200);
+        // A busy start, and a busy stretch later on, are not the microphone.
+        assert_eq!(age_ms(&|n| if n < 40 { 200 } else { 20 }), 30);
+        assert_eq!(age_ms(&|n| if n % 30 < 10 { 200 } else { 20 }), 0);
+        assert_eq!(
+            age_ms(&|n| if (100..200).contains(&n) { 200 } else { 20 }),
+            30
+        );
+        // Not believed.
+        assert_eq!(age_ms(&|_| 1_500), 0);
+    }
+
+    #[test]
+    fn a_pulse_age_near_the_limit_is_found_whatever_came_before_it() {
+        let ms = Duration::from_millis;
+        // The packet that settles it and the age, for packets of `length_ms`.
+        let found = |length_ms: u64, age_ms: &dyn Fn(u32) -> u64| {
+            let mut steady = SteadyAge::default();
+            (1..=300_u32).find_map(|n| {
+                let age = steady.observe(ms(age_ms(n)), ms(length_ms))?;
+                Some((n, age.as_millis()))
+            })
+        };
+        assert_eq!(found(10, &|_| 480), Some((60, 480)));
+        // One packet past the limit, or a start there, only delays it.
+        let one_late = |n| if n == 20 { 505 } else { 480 };
+        assert_eq!(found(10, &one_late), Some((70, 480)));
+        let late_start = |n| if n <= 30 { 515 } else { 480 };
+        assert_eq!(found(10, &late_start), Some((80, 480)));
+        assert_eq!(found(10, &|_| 510), None);
+        // Longer packets take the same time, not the same number.
+        assert_eq!(found(20, &|_| 210), Some((30, 210)));
+        assert_eq!(found(100, &|_| 300), Some((6, 300)));
+    }
+
+    #[test]
+    fn a_pulse_age_goes_down_once_the_packets_are_younger_for_a_while() {
+        let ms = Duration::from_millis;
+        // What is told after the first even half second at 210 ms, and when.
+        let told = |age_ms: &dyn Fn(u32) -> u64| -> Vec<(u32, u128)> {
+            let mut steady = SteadyAge::default();
+            for _ in 0..60 {
+                steady.observe(ms(210), ms(10));
+            }
+            assert_eq!(steady.found, Some(ms(210)));
+            (1..=3_000)
+                .filter_map(|n| {
+                    let told = steady.observe(ms(age_ms(n)), ms(10))?;
+                    Some((n, told.as_millis()))
+                })
+                .collect()
+        };
+        assert_eq!(told(&|_| 30), [(500, 30)], "down, once");
+        // A few late packets are a hiccup.
+        assert_eq!(told(&|n| if n % 100 == 0 { 210 } else { 30 }), [(500, 30)]);
+        // A slow microphone stays one, also when it wavers.
+        assert_eq!(told(&|_| 210), []);
+        assert_eq!(told(&|n| 171 + u64::from(n % 5) * 10), []);
+        assert_eq!(told(&|n| if n % 20 == 0 { 210 } else { 30 }), []);
+        // Shorter than 5 s is not enough.
+        assert_eq!(told(&|n| if n % 500 < 450 { 30 } else { 210 }), []);
+        // Never up again.
+        let late = |n| if n <= 500 { 30 } else { 210 };
+        assert_eq!(told(&late), [(500, 30)]);
+    }
+
+    #[test]
+    fn a_stale_pulse_packet_is_judged_by_the_microphone_it_comes_from() {
+        let mut steady = SteadyAge::default();
+        assert_eq!(
+            steady.stale_after(CaptureProtocol::Pulse),
+            BUS_DEADLINE_MAX_CAPTURE_AGE
+        );
+        for _ in 0..200 {
+            steady.observe(Duration::from_millis(30), Duration::from_millis(10));
+        }
+        assert_eq!(
+            steady.stale_after(CaptureProtocol::Pulse),
+            BUS_DEADLINE_MAX_CAPTURE_AGE
+        );
+        let mut slow = SteadyAge::default();
+        let found: Vec<_> = (0..200)
+            .filter_map(|_| slow.observe(Duration::from_millis(400), Duration::from_millis(10)))
+            .collect();
+        assert_eq!(found, [Duration::from_millis(400)], "found once");
+        assert_eq!(
+            slow.stale_after(CaptureProtocol::Pulse),
+            Duration::from_millis(500)
+        );
     }
 
     /// Runs `assemble_pcm_with` on `ScriptedTime`: the records are read at
