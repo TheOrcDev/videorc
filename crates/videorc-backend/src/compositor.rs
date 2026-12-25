@@ -15284,11 +15284,10 @@ fn linux_layer(
         options.crop,
         options.pan,
     )?;
+    let copied = fit.uses_untransformed_blit(source.width, source.height, options);
     // The CPU blit can write boundary chroma from the first layer pixel.
     // GLES samples the composed canvas at the even origin of the 2x2 block.
-    if (fit.x & 1 != 0 || fit.y & 1 != 0)
-        && fit.uses_untransformed_blit(source.width, source.height, options)
-    {
+    if (fit.x & 1 != 0 || fit.y & 1 != 0) && copied {
         return None;
     }
     let chroma_key = options.chroma_key.as_ref().map(|spec| {
@@ -15314,6 +15313,7 @@ fn linux_layer(
             fit.source_width,
             fit.source_height,
         ],
+        copied,
         mirror_x: options.mirror_x,
         bilinear: chroma_key.is_some() || (options.linear && cpu_fit_is_scaled(&fit)),
         mask: match options.mask {
@@ -23818,6 +23818,80 @@ mod tests {
             drop(hardware_guard);
             // Of 219 steps from black to white: an eye does not see three.
             assert!(worst_shown <= 3, "a change shows: {worst_shown}");
+        }
+
+        /// Every usual source in every usual picture, and what is done to a
+        /// camera: 1:1 is the most common of all, and the processor draws it
+        /// another way than the rest.
+        #[test]
+        fn the_chip_draws_every_usual_size_as_the_processor_does() {
+            let Some(hardware_guard) = crate::linux_gl_compositor::hardware_test_guard() else {
+                return;
+            };
+            let sizes = [
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+                (1080, 1920),
+            ];
+            let screens = sizes.map(|(width, height)| {
+                let pixels = desktop(width, height, 0);
+                let format = PreviewScreenPixelFormat::Bgra8;
+                FrameStore::new(0).publish(1, width, height, format, Instant::now(), pixels)
+            });
+            let cameras = sizes.map(|(width, height)| {
+                let pixels = desktop(width, height, 5);
+                let format = PreviewCameraPixelFormat::Bgra8;
+                let at = sustained_camera_fixture_time();
+                FrameStore::new(0).publish(1, width, height, format, at, pixels)
+            });
+            let mut slot = LinuxGlCompositorSlot::default();
+            let mut compared = 0;
+            let mut wrong = Vec::new();
+            for canvas in sizes {
+                for (index, source) in sizes.into_iter().enumerate() {
+                    for (preset, mirror, shape) in [
+                        (LayoutPreset::ScreenOnly, false, CameraShape::Rectangle),
+                        (LayoutPreset::CameraOnly, false, CameraShape::Rectangle),
+                        (LayoutPreset::CameraOnly, true, CameraShape::Rectangle),
+                        (LayoutPreset::CameraOnly, false, CameraShape::Rounded),
+                    ] {
+                        let name =
+                            format!("{preset:?} {source:?} in {canvas:?}, {mirror} {shape:?}");
+                        let mut scene =
+                            test_scene_snapshot(preset, Some("screen-1"), Some("camera-1"));
+                        scene.layout.camera_mirror = mirror;
+                        scene.layout.camera_shape = shape;
+                        scene.layout.camera_corner_radius_pct = 25;
+                        let inputs = CompositorRenderInputs {
+                            camera_frame: Some(&cameras[index]),
+                            ..screen_crop_inputs(&scene, &screens[index], canvas.0, canvas.1)
+                        };
+                        if linux_scene_layers(inputs, &[]).is_none() {
+                            continue;
+                        }
+                        let mut processor = vec![0xee; raw_yuv420p_len(canvas.0, canvas.1)];
+                        render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut processor);
+                        let mut bytes = vec![0; processor.len()];
+                        let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                            return;
+                        };
+                        assert_eq!(output.i420.len(), processor.len());
+                        let pairs = output.i420.iter().zip(&processor);
+                        let worst = pairs.map(|(chip, cpu)| chip.abs_diff(*cpu)).max();
+                        compared += 1;
+                        if worst > Some(3) {
+                            wrong.push(format!("{name}: {worst:?}"));
+                        }
+                    }
+                }
+            }
+            drop(slot);
+            drop(hardware_guard);
+            eprintln!("{compared} scenes compared, {} wrong", wrong.len());
+            assert!(compared >= 80, "only {compared} scenes were the chip's");
+            assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
         #[test]

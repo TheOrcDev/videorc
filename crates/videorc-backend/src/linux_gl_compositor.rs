@@ -199,6 +199,9 @@ pub(crate) struct GpuLayer {
     pub(crate) dest_rect: [i32; 4],
     /// Origin and extent in top-down source pixels, before normalization.
     pub(crate) src_pixel_rect: [f64; 4],
+    /// Drawn 1:1 with nothing done to it: the processor copies such a layer and
+    /// asks no rule which column or row to read.
+    pub(crate) copied: bool,
     pub(crate) mirror_x: bool,
     pub(crate) bilinear: bool,
     pub(crate) mask: GpuLayerMask,
@@ -2069,6 +2072,8 @@ struct Axis {
     span: f64,
     extent: u32,
     source_len: u32,
+    /// Pixel for pixel. The rule would round a few of these to the one before.
+    copied: bool,
 }
 
 /// Columns in one row of a list; every GLES 3 chip takes a texture this wide.
@@ -2085,14 +2090,18 @@ impl Axis {
         );
         let mut bytes = Vec::with_capacity(rgba_bytes(size) as usize);
         for at in 0..self.extent {
-            let source = crate::compositor::map_source_axis(
-                at,
-                0,
-                self.extent,
-                self.origin,
-                self.span,
-                self.source_len,
-            );
+            let source = if self.copied {
+                Some(at)
+            } else {
+                crate::compositor::map_source_axis(
+                    at,
+                    0,
+                    self.extent,
+                    self.origin,
+                    self.span,
+                    self.source_len,
+                )
+            };
             bytes.extend(source.unwrap_or(0).to_le_bytes());
         }
         bytes.resize(rgba_bytes(size) as usize, 0);
@@ -2605,6 +2614,7 @@ impl<'g> Renderer<'g> {
                     span,
                     extent: extent.max(0) as u32,
                     source_len,
+                    copied: layer.copied,
                 })
             };
             Some([
@@ -3049,6 +3059,32 @@ mod tests {
         }
     }
 
+    /// The processor copies a layer that is drawn 1:1. Its rule for all others
+    /// rounds some columns of the usual sizes to the one before.
+    #[test]
+    fn a_copied_layer_reads_every_column_once() {
+        let listed = |extent: u32, copied| {
+            let (_, bytes) = Axis {
+                origin: 0.0,
+                span: f64::from(extent),
+                extent,
+                source_len: extent,
+                copied,
+            }
+            .list();
+            let (columns, _) = bytes.as_chunks::<4>();
+            let mut columns: Vec<_> = columns.iter().map(|at| u32::from_le_bytes(*at)).collect();
+            columns.truncate(extent as usize);
+            columns
+        };
+        for extent in [360, 640, 720, 1080, 1280, 1440, 1920, 2160, 2560, 3840] {
+            assert!(listed(extent, true).into_iter().eq(0..extent), "{extent}");
+        }
+        // A mirrored or cut 1:1 layer is not copied, and stays as the
+        // processor draws it: column 123 of 1920 shows 122.
+        assert_eq!(listed(1920, false)[123], 122);
+    }
+
     fn layer(size: Size, pixels: Vec<u8>) -> GpuLayer {
         GpuLayer {
             source: GpuTextureSource {
@@ -3061,6 +3097,7 @@ mod tests {
             },
             dest_rect: [0, 0, size.0 as i32, size.1 as i32],
             src_pixel_rect: [0.0, 0.0, f64::from(size.0), f64::from(size.1)],
+            copied: false,
             mirror_x: false,
             bilinear: false,
             mask: GpuLayerMask::None,
