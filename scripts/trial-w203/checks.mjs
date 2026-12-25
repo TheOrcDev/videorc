@@ -43,7 +43,9 @@ const { values: a } = parseArgs({
     seconds: { type: 'string', default: '10' },
     turns: { type: 'string', default: 'old,new,new,old' },
     // The main window in points, as `1008x681`: a hosted Windows screen has no more.
-    size: { type: 'string' }
+    size: { type: 'string' },
+    // Tries the script itself: a wheel that moves nothing, as the hosted Mac had it.
+    'dead-wheel': { type: 'boolean', default: false }
   }
 })
 const { platform } = process
@@ -215,7 +217,7 @@ async function turn(which, index) {
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     onLine: () => {}
   })
-  const row = { which, index }
+  const row = { which, index, wheel: [] }
   try {
     const smoke = started.connections['preview-motion-ready']
     const pids = {
@@ -256,21 +258,62 @@ async function turn(which, index) {
     // Presses a control where a person could: a short window has it above or below, or behind the page's header or
     // its bar at the bottom, where a press would hit something else.
     const press = async (name) => {
-      for (let steps = 0; ; steps += 1) {
-        const { bounds } = await ui.waitFor({ name, role: 'button' }, { timeoutMs: 15000 })
+      const what = { name, role: 'button' }
+      const seen = []
+      let stuck = 0
+      // A page that doesn't follow the wheel may be the app's own fault: it is written down before anything helps.
+      let trouble
+      let tried = 'another turn of the wheel'
+      const helped = () => {
+        if (!trouble || trouble.helped) return
+        trouble.helped = tried
+        console.log(`WHEEL ${which} ${name}: what helped: ${tried}`)
+      }
+      for (let steps = 0; steps < 40; steps += 1) {
+        const { bounds } = await ui.waitFor(what, { timeoutMs: 15000 })
         const answer = await command('ui-tree', { depth: 0 })
         const view = (answer.tree ?? answer).bounds
         const at = bounds.y + bounds.height / 2 - view.y
-        const [top, bottom] = [130, view.height - 130]
-        if (at >= top && at <= bottom) return ui.click({ name, role: 'button' })
-        if (steps >= 25) throw new Error(`${name} never came into view: ${at} of ${view.height}`)
+        const inside = (edge) => at >= edge && at <= view.height - edge
+        seen.push(`${Math.round(at)}/${Math.round(view.height)}`)
+        // `stuck` with the control in view: the page's end, it comes no nearer the middle.
+        if (inside(130) || (stuck > 0 && inside(50))) {
+          helped()
+          console.log(`PRESS ${which} ${name} at ${seen.join(' ')}`)
+          return ui.click(what)
+        }
+        // The page doesn't move: the window may lie behind another one and draw nothing (the tree is the last
+        // drawn frame's), or something else takes the wheel. Bring it forward, then make it tall enough.
+        if (stuck === 2) {
+          tried = 'the window brought to the front'
+          await command('main-window-focus')
+        }
+        if (stuck === 4) {
+          tried = 'a taller window'
+          const height = Math.min(2000, Math.ceil(at + 200))
+          await command('resize-window', { width: Math.round(view.width), height })
+          await sleep(1000)
+        }
+        if (stuck > 6) break
         const off = at - view.height / 2
-        await ui.scroll(null, { dy: Math.max(-300, Math.min(300, off)) })
-        await sleep(400)
-        const { bounds: now } = await ui.waitFor({ name, role: 'button' })
-        // The page's end: it comes no nearer, and is pressed where it is if the window shows it.
-        if (Math.abs(now.y - bounds.y) < 1) return ui.click({ name, role: 'button' })
+        const before = await command('main-window-state')
+        if (!a['dead-wheel']) await ui.scroll(null, { dy: Math.max(-300, Math.min(300, off)) })
+        await sleep(500)
+        const { bounds: now } = await ui.waitFor(what)
+        stuck = Math.abs(now.y - bounds.y) < 1 ? stuck + 1 : 0
+        if (!stuck) helped()
+        // In view already: this is only the page's end.
+        else if (!trouble && !inside(50)) {
+          const after = await command('main-window-state')
+          trouble = { name, at: seen.at(-1), draws: after.shellRenders - before.shellRenders }
+          row.wheel.push(trouble)
+          console.log(
+            `WHEEL ${which} ${name}: the wheel moved nothing at ${trouble.at}, the window drew ${trouble.draws} times after it; ${JSON.stringify(after)}`
+          )
+          picture(`${index}-${which}-wheel-${row.wheel.length}`)
+        }
       }
+      throw new Error(`${name} never came into view: ${seen.join(' ')}`)
     }
     if (a.size) {
       const [width, height] = a.size.split('x').map(Number)
@@ -358,7 +401,7 @@ async function turn(which, index) {
     await sleep(6000)
     row.memory = { page: memory(pids.appPid) }
     await press('Make it Alive')
-    await ui.waitFor({ name: 'Looks right' }, { timeoutMs: 15000 })
+    await ui.waitFor({ name: 'Looks right, Looking up' }, { timeoutMs: 15000 })
     await sleep(3000)
     row.memory.check = memory(pids.appPid)
     picture(`${index}-${which}-check`)
@@ -371,7 +414,7 @@ async function turn(which, index) {
     row.memory.redone = memory(pids.appPid)
     picture(`${index}-${which}-check-redone`)
     await press('Back')
-    await ui.waitForGone({ name: 'Looks right' }, { timeoutMs: 15000 })
+    await ui.waitForGone({ name: 'Looks right, Looking up' }, { timeoutMs: 15000 })
     await sleep(5000)
     row.memory.closed = memory(pids.appPid)
     console.log(`MEMORY ${which} ${JSON.stringify(row.memory)}`)
@@ -419,6 +462,12 @@ for (const row of turns) {
     if (left > 100) problems.push(`${at}: ${left} MB stay after closing the creator`)
   }
 }
+const still = (which) => turns.filter((row) => row.which === which && row.wheel.length).length
+console.log(
+  `WHEEL turns with a page that did not follow the wheel: old ${still('old')}, new ${still('new')}`
+)
+if (still('new') && !still('old'))
+  problems.push('only the new app has a page that does not follow the wheel')
 const mean = (list) => Number((list.reduce((x, y) => x + y, 0) / list.length).toFixed(2))
 for (const which of new Set(turns.map((row) => row.which))) {
   const of = turns.filter((row) => row.which === which && !row.stopped)
