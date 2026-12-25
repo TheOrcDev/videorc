@@ -94,7 +94,7 @@ mod tests {
                 if forced && self.restarts {
                     self.count = 0;
                 }
-                let key = forced || self.count % (self.fps * 2) == 0;
+                let key = forced || self.count.is_multiple_of(self.fps * 2);
                 self.count += 1;
                 if key {
                     self.keys.push(frame);
