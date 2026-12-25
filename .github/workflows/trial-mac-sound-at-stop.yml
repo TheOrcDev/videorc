@@ -1,0 +1,90 @@
+# Trial, never merged: the sound up to Stop on a busy hosted Mac. The test before and after its change,
+# and after it with faults put into the mix, which have to fail it.
+name: Trial Mac sound at Stop
+on:
+  push:
+    branches: [trial/late-sound-mac]
+permissions:
+  contents: read
+jobs:
+  sound:
+    name: sound-at-stop
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      RUST_MIN_STACK: "8388608"
+      CARGO_INCREMENTAL: "1"
+      K: session_audio::mix_tests::the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 1c33712763cfd60360867a9f52d5d5ce2fce9202
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - name: Build the test program five times
+        timeout-minutes: 110
+        run: |
+          set -euo pipefail
+          F=crates/videorc-backend/src/session_audio.rs
+          build() {
+            cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json > build.json
+            python3 - "$1" <<'PY'
+          import json, shutil, sys
+          found = [m['executable'] for m in map(json.loads, open('build.json')) if m.get('executable') and m['profile']['test']]
+          assert len(found) == 1, found
+          shutil.copy(found[0], f'test-{sys.argv[1]}')
+          PY
+          }
+          fault() {
+            python3 - "$1" "$2" <<'PY'
+          import sys
+          p = 'crates/videorc-backend/src/session_audio.rs'
+          s = open(p).read()
+          assert s.count(sys.argv[1]) == 1, sys.argv[1]
+          open(p, 'w').write(s.replace(sys.argv[1], sys.argv[2]))
+          PY
+          }
+          build after
+          fault 'if !stop.load(Ordering::Acquire) {' 'if !stop.load(Ordering::Acquire) || cfg!(test) {'; build ends-with-main; git checkout -- "$F"
+          fault 'flush_at: stop_at + STOP_DRAIN_ARRIVAL.min(playout_delay),' 'flush_at: stop_at + Duration::ZERO,'; build waits-too-short; git checkout -- "$F"
+          fault 'let health = slot.ingest_health(epoch);' 'let health = if separate_rest.is_some() { SlotHealth::Healthy } else { slot.ingest_health(epoch) };'; build takes-no-more; git checkout -- "$F"
+          git checkout --detach c04cc7300aa7cdde1158e9387cdd570134212d24; build before; git checkout --detach 1c33712763cfd60360867a9f52d5d5ce2fce9202
+          ls -l test-*
+      - name: Run them, calm and with every core busy
+        if: always()
+        timeout-minutes: 30
+        run: |
+          set +e -uo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          runs() { # name, times
+            local red=0 none=0 i
+            for i in $(seq "$2"); do
+              "./test-$1" --nocapture --exact "$K" > out.txt 2>&1 || red=$((red + 1))
+              none=$((none + $(grep -c 'shows nothing' out.txt)))
+              { echo "--- $1 $i $3"; cat out.txt; } >> "$RUNNER_TEMP/evidence/runs.txt"
+            done
+            echo "=== $3, $1: $red of $2 failed, $none attempts showed nothing"
+            grep -hE "shows nothing|panicked|not 0\.|never handed" -A1 out.txt | head -6
+            [ "$red" = 0 ] && last=0 || last=$red
+          }
+          runs after 10 calm; a=$last
+          for f in ends-with-main takes-no-more; do runs "$f" 3 calm; [ "$last" = 3 ] || { echo "!!! the fault $f was not always found"; bad=1; }; done
+          # Loses sound only when the last look comes before the delivery: a number, not a must.
+          runs waits-too-short 5 calm
+          for _ in $(seq $(($(sysctl -n hw.ncpu) * 3))); do yes > /dev/null & done
+          runs before 40 busy
+          runs after 40 busy; b=$last
+          kill $(jobs -p) 2>/dev/null
+          echo "=== RESULT after the change: calm $a of 10 failed, busy $b of 40 failed"
+          grep -c "test result: ok. 1 passed" "$RUNNER_TEMP/evidence/runs.txt"
+          [ "$a" = 0 ] && [ "$b" = 0 ] && [ "${bad:-0}" = 0 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-sound-at-stop
+          path: ${{ runner.temp }}/evidence/runs.txt
+          retention-days: 14
