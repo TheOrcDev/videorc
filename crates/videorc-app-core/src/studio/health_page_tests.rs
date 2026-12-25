@@ -820,6 +820,34 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
 }
 
 #[test]
+fn overview_says_what_a_slow_computer_left_out_of_the_video() {
+    let skipped = |stats: Value| {
+        overview_metrics(f(&stats), f(&Value::Null))
+            .into_iter()
+            .filter(|metric| {
+                metric.label.starts_with("Skipped, ") || metric.label.contains("stall")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        skipped(json!({"encoderBridgeOutputPreEncodeSkippedFrames": 43,
+            "encoderBridgeScheduleSkippedMs": 2016})),
+        [
+            metric("Skipped, encoder busy", "43 frames"),
+            metric("Skipped after a stall", "2016 ms"),
+        ]
+    );
+    // Never an unmeasured zero.
+    assert_eq!(
+        skipped(json!({})),
+        [
+            metric("Skipped, encoder busy", NO_VALUE),
+            metric("Skipped after a stall", NO_VALUE),
+        ]
+    );
+}
+
+#[test]
 fn windows_without_preview_yet_is_neutral_and_not_counted_by_health() {
     let now = Instant::now();
     for preview_payload in [
@@ -1109,7 +1137,7 @@ fn every_field_the_page_reads_is_one_the_backend_writes() {
         include_str!("../../../videorc-protocol/src/source_status.rs"),
     ];
     /// Read from outside the protocol, each with where it comes from.
-    const ELSEWHERE: [(&str, &str); 5] = [
+    const ELSEWHERE: [(&str, &str); 6] = [
         (
             "firstFrameContract",
             "Electron main's first-frame contract, on the surface status (Linux app window)",
@@ -1117,6 +1145,10 @@ fn every_field_the_page_reads_is_one_the_backend_writes() {
         (
             "cameraName",
             "the capture config's sources (`lib/capture.ts`)",
+        ),
+        (
+            "captureOff",
+            "the capture config's sources: Screen is Off, or its scene hides it (`sources_in_use`)",
         ),
         (
             "nativePreviewHostKind",

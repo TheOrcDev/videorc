@@ -320,6 +320,9 @@ pub struct WindowsGraphicsCapture {
     /// Asked before every picture is handed out: a display change can leave
     /// this capture on an output that now shows another monitor.
     watch: ScreenWatch,
+    include_cursor: bool,
+    /// Windows let this session turn its yellow border off.
+    borderless: bool,
     receiver: Receiver<CaptureEvent>,
     session: GraphicsCaptureSession,
     frame_pool: Direct3D11CaptureFramePool,
@@ -388,7 +391,9 @@ impl WindowsGraphicsCapture {
         session
             .SetIsCursorCaptureEnabled(include_cursor)
             .context("Could not configure Windows Graphics Capture cursor inclusion")?;
-        if let Err(reason) = turn_off_capture_border(&session) {
+        let border = turn_off_capture_border(&session);
+        let borderless = border.is_ok();
+        if let Err(reason) = border {
             tracing::warn!(
                 reason = %reason,
                 "Windows Graphics Capture preview keeps the yellow capture border; other captures of this display may record it"
@@ -472,6 +477,8 @@ impl WindowsGraphicsCapture {
         Ok(Self {
             adapter_luid,
             watch: ScreenWatch::new(source, bound, OpenedBy::Monitor),
+            include_cursor,
+            borderless,
             receiver,
             session,
             frame_pool,
@@ -501,11 +508,7 @@ impl WindowsGraphicsCapture {
         let event = self.receiver.recv_timeout(timeout);
         // Asked after the picture arrived, so one taken before a display
         // change is judged by what is true now.
-        match self.watch.hold() {
-            CaptureHold::Publish => {}
-            CaptureHold::Moved => return Err(ScreenMoved.into()),
-            CaptureHold::Stop(error) => return Err(ScreenGone(error).into()),
-        }
+        self.require_its_monitor()?;
         match event {
             Ok(CaptureEvent::Frame(frame)) => Ok(Some(frame)),
             Ok(CaptureEvent::Failed(error)) => Err(anyhow!(
@@ -518,10 +521,78 @@ impl WindowsGraphicsCapture {
         }
     }
 
+    fn require_its_monitor(&mut self) -> Result<()> {
+        match self.watch.hold() {
+            CaptureHold::Publish => Ok(()),
+            CaptureHold::Moved => Err(ScreenMoved.into()),
+            CaptureHold::Stop(error) => Err(ScreenGone(error).into()),
+        }
+    }
+
     /// Asked once more after a picture was copied, right before it is
     /// published: the copy takes a few milliseconds.
     pub fn still_on_its_monitor(&mut self) -> bool {
         self.watch.hold() == CaptureHold::Publish
+    }
+
+    /// What the display shows now, from a capture opened for one frame. A
+    /// running capture stays silent while its display is still, and nothing
+    /// makes it send a frame, but a new one always starts with the current
+    /// picture. `None` when none came in time, or when Windows would draw its
+    /// yellow border for it. [`ScreenMoved`] and [`ScreenGone`] as in
+    /// [`Self::recv_timeout`].
+    ///
+    /// About 32 ms, 1 to 2 ms of it CPU time (this PC, 60 of 60 answered).
+    pub fn current_frame(&mut self, timeout: Duration) -> Result<Option<WindowsCaptureFrame>> {
+        if !self.borderless {
+            return Ok(None);
+        }
+        let size = self.item.Size()?;
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &winrt_device(&self._device)?,
+            CAPTURE_PIXEL_FORMAT,
+            1,
+            size,
+        )?;
+        let session = frame_pool.CreateCaptureSession(&self.item)?;
+        let capture = OneFrameCapture {
+            session,
+            frame_pool,
+        };
+        capture
+            .session
+            .SetIsCursorCaptureEnabled(self.include_cursor)?;
+        if turn_off_capture_border(&capture.session).is_err() {
+            return Ok(None);
+        }
+        let (sender, arrived) = sync_channel(1);
+        capture.frame_pool.FrameArrived(&TypedEventHandler::<
+            Direct3D11CaptureFramePool,
+            IInspectable,
+        >::new(move |_, _| {
+            let _ = sender.try_send(());
+            Ok(())
+        }))?;
+        capture.session.StartCapture()?;
+        let arrived = arrived.recv_timeout(timeout);
+        // Asked after the wait, picture or not: the displays may have changed.
+        self.require_its_monitor()?;
+        if arrived.is_err() {
+            return Ok(None);
+        }
+        let pool_size = Mutex::new(PoolSize {
+            device: self._device.clone(),
+            size,
+        });
+        let owned_frames = Mutex::new(OwnedFrameSlots::new(
+            self._device.clone(),
+            self.readback.context.clone(),
+        ));
+        Ok(capture_next_frame(
+            &capture.frame_pool,
+            &pool_size,
+            &owned_frames,
+        )?)
     }
 
     pub fn read_bgra(
@@ -544,6 +615,19 @@ impl WindowsGraphicsCapture {
         }
         let _ = self.frame_pool.RemoveFrameArrived(self.frame_arrived_token);
         self.callback_activity.wait_idle(CALLBACK_STOP_TIMEOUT);
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
+/// Closes a [`WindowsGraphicsCapture::current_frame`] capture on every way out.
+struct OneFrameCapture {
+    session: GraphicsCaptureSession,
+    frame_pool: Direct3D11CaptureFramePool,
+}
+
+impl Drop for OneFrameCapture {
+    fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
@@ -1037,6 +1121,35 @@ pub(crate) mod tests {
     /// The display tests read the whole screen, so one at a time: another
     /// test's outline or capture border would land in their frame.
     pub(crate) static DISPLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A second, short capture answers with the display's picture while the
+    /// first one runs, and leaves that one running.
+    #[test]
+    #[ignore = "needs an awake, unlocked Windows display"]
+    fn current_frame_answers_beside_a_running_capture() {
+        let _display = DISPLAY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (source, _) = first_display();
+        let mut capture = WindowsGraphicsCapture::start(source, 30, false).expect("capture");
+        let first = capture
+            .recv_timeout(Duration::from_secs(8))
+            .expect("running capture")
+            .expect("its first frame");
+        for _ in 0..5 {
+            let frame = capture
+                .current_frame(Duration::from_secs(1))
+                .expect("a second capture")
+                .expect("its first frame");
+            assert_eq!((frame.width, frame.height), (first.width, first.height));
+            let mut pixels = Vec::new();
+            capture.read_bgra(&frame, &mut pixels).expect("readback");
+            assert!(pixels.iter().any(|byte| *byte != 0), "a picture");
+        }
+        capture
+            .recv_timeout(Duration::from_millis(100))
+            .expect("the first capture still runs");
+    }
 
     /// One Desktop Duplication frame of `adapter`'s first output, read for
     /// `window` so whatever was just drawn has been composed into it.

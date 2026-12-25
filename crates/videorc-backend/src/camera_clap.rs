@@ -107,6 +107,13 @@ const FAINTEST_CLAP: f32 = 0.03;
 const EARLIEST: Duration = Duration::from_millis(100);
 /// A camera later than this is not found.
 pub const LATEST: Duration = Duration::from_millis(800);
+/// Another delay may fit the claps this well next to the one that fits best;
+/// past that nobody can say which is right. Hands also stop once they have
+/// opened, so a later one is expected; an earlier one is not.
+const RIVAL_BEFORE: f32 = 0.5;
+const RIVAL_AFTER: f32 = 0.85;
+/// Closer than this it is no other delay: hands slow down unevenly.
+const SAME_STOP_MS: f32 = 60.0;
 
 /// How much moved in one camera's picture, frame by frame.
 #[derive(Debug, Default)]
@@ -120,7 +127,8 @@ pub struct Motion {
 pub enum NoDelay {
     /// The camera's picture didn't show the claps.
     Unseen,
-    /// It showed something, but not three claps with one delay.
+    /// It showed something, but not three claps with one delay, or more than
+    /// one delay fits them.
     Unclear,
 }
 
@@ -163,8 +171,8 @@ impl Motion {
             };
             per_clap.iter().map(strength).sum::<f32>()
         };
-        let candidates = per_clap.iter().flatten().map(|stop| stop.after_ms);
-        let best = candidates
+        let candidates = || per_clap.iter().flatten().map(|stop| stop.after_ms);
+        let best = candidates()
             .map(|delay_ms| (score(delay_ms), delay_ms))
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, delay_ms)| delay_ms)
@@ -179,7 +187,28 @@ impl Motion {
                 .ok_or(NoDelay::Unclear)?;
             delays.push(stop.after_ms);
         }
-        Ok((delays.iter().sum::<f32>() / delays.len() as f32).round() as i32)
+        let earliest = delays.iter().copied().fold(f32::INFINITY, f32::min);
+        let latest = delays.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if latest - earliest > near {
+            return Err(NoDelay::Unclear);
+        }
+        let delay_ms = delays.iter().sum::<f32>() / delays.len() as f32;
+        let apart = (near * 2.0).max(SAME_STOP_MS);
+        let fits = score(delay_ms);
+        let has_rival = candidates().any(|other| {
+            let most = if other < delay_ms - apart {
+                RIVAL_BEFORE
+            } else if other > delay_ms + apart {
+                RIVAL_AFTER
+            } else {
+                return false;
+            };
+            score(other) >= fits * most
+        });
+        if has_rival {
+            return Err(NoDelay::Unclear);
+        }
+        Ok(delay_ms.round() as i32)
     }
 
     /// The frames around `clap` after which the picture moves less: how much
@@ -365,7 +394,8 @@ mod tests {
         for fps in [24.0, 30.0, 60.0] {
             for late_ms in [0.0, 40.0, 160.0, 410.0] {
                 for phase in [0.0, 0.6] {
-                    for hand in [6.0, 14.0] {
+                    // Smaller ones can be refused: opening looks like meeting.
+                    for hand in [8.0, 14.0] {
                         let motion = watch(start, fps, late_ms, phase, hand);
                         let found = motion.delay(&claps).unwrap() as f32;
                         // A frame shows the clap up to one frame after it.
@@ -449,5 +479,189 @@ mod tests {
         let mut claps = claps(start);
         claps[1] -= Duration::from_millis(300);
         assert_eq!(motion.delay(&claps), Err(NoDelay::Unclear));
+    }
+
+    /// Frames 40 ms apart in which something stops this long after each clap,
+    /// this hard.
+    fn stopping(start: Instant, stops: [&[(u32, f32)]; CLAPS]) -> (Motion, Vec<Instant>) {
+        const FRAME: Duration = Duration::from_millis(40);
+        let clap = |nth: usize| 5 + 25 * nth as u32;
+        let mut motion = Motion {
+            frames: (0..80).map(|frame| (start + FRAME * frame, 0.0)).collect(),
+            ..Motion::default()
+        };
+        for (nth, stops) in stops.iter().enumerate() {
+            for (after_ms, drop) in *stops {
+                motion.frames[(clap(nth) + after_ms / 40) as usize].1 = *drop;
+            }
+        }
+        (
+            motion,
+            (0..CLAPS).map(|n| start + FRAME * clap(n)).collect(),
+        )
+    }
+
+    #[test]
+    fn claps_that_dont_agree_to_a_frame_are_unclear() {
+        let start = Instant::now();
+        let (motion, claps) = stopping(start, [&[(120, 1.0)], &[(120, 1.0)], &[(160, 1.0)]]);
+        assert_eq!(motion.delay(&claps), Ok(133));
+        let (motion, claps) = stopping(start, [&[(80, 1.0)], &[(120, 1.0)], &[(160, 1.0)]]);
+        assert_eq!(motion.delay(&claps), Err(NoDelay::Unclear));
+    }
+
+    #[test]
+    fn a_second_delay_that_fits_makes_them_unclear() {
+        let start = Instant::now();
+        let twice = |before: f32, after: f32| {
+            let stops: &[_] = &[(120, before), (400, after)];
+            let (motion, claps) = stopping(start, [stops; CLAPS]);
+            motion.delay(&claps)
+        };
+        // Hands that open stop too, a little less hard.
+        assert_eq!(twice(1.0, 0.8), Ok(120));
+        assert_eq!(twice(1.0, 0.9), Err(NoDelay::Unclear));
+        // What stops before them may be the hands, and this their opening.
+        assert_eq!(twice(0.4, 1.0), Ok(400));
+        assert_eq!(twice(0.6, 1.0), Err(NoDelay::Unclear));
+    }
+
+    /// How three simulated claps go.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Claps {
+        Clear,
+        /// The head moves a lot meanwhile.
+        Swaying,
+        /// The hands slow down before they meet.
+        Soft,
+        /// They spring apart and meet again without a sound.
+        Bouncing,
+        /// A screen behind the person plays a video.
+        Video,
+    }
+
+    /// A check on a simulated person: what the camera saw, when the microphone
+    /// heard the claps, and how late the camera is.
+    fn simulated(kind: Claps, fps: f64, seed: &mut u32) -> (Motion, Vec<Instant>, f64) {
+        let mut between =
+            |from: f64, to: f64| from + (to - from) * (f64::from(noise(seed)) + 1.0) / 2.0;
+        // How long the hands rest, how long they take to open, how far they
+        // spring apart. Each clap is a little different.
+        let habit = [
+            between(0.04, 0.16),
+            between(0.2, 0.45),
+            if kind == Claps::Bouncing {
+                between(0.08, 0.28)
+            } else {
+                0.0
+            },
+        ];
+        let every = between(0.75, 1.25);
+        let mut at = 0.8;
+        let claps = [(); CLAPS].map(|()| {
+            let clap = (at, habit.map(|usual| usual * between(0.85, 1.15)));
+            at += every * between(0.925, 1.075);
+            clap
+        });
+        let (late_ms, hand) = (between(40.0, 240.0), between(6.0, 14.0));
+        let phase = between(0.0, 1.0);
+        let film: Vec<f64> = (0..144).map(|_| between(60.0, 200.0)).collect();
+        let ground: Vec<f64> = (0..WIDTH * HEIGHT)
+            .map(|index| ((index % WIDTH) as f64, (index / WIDTH) as f64))
+            .map(|(x, y)| 60.0 + 20.0 * (x * 0.6).sin() * (y * 0.4).cos())
+            .collect();
+        let gap = |t: f64| {
+            let next = claps.iter().position(|(clap, _)| *clap > t);
+            let before = next.map_or(f64::INFINITY, |next| claps[next].0 - t);
+            let closing = if kind == Claps::Soft {
+                (before / 0.2).min(1.0).powf(1.2)
+            } else {
+                (before / 0.13).min(1.0).powf(0.8)
+            };
+            let Some(last) = next.unwrap_or(CLAPS).checked_sub(1) else {
+                return closing;
+            };
+            let (clap, [rest, open, spring]) = claps[last];
+            let since = t - clap;
+            let opening = ((since - rest) / open).clamp(0.0, 1.0);
+            let mut opening = opening * opening * (3.0 - 2.0 * opening);
+            if since < 0.12 {
+                opening = opening.max(spring * (std::f64::consts::PI * since / 0.12).sin());
+            }
+            closing.min(opening)
+        };
+        let start = Instant::now();
+        let mut motion = Motion::default();
+        for frame in 0..((at + 0.5) * fps) as u32 {
+            let t = (f64::from(frame) + phase) / fps;
+            let half = gap(t) * 40.0 + hand / 2.0;
+            let head = if kind == Claps::Swaying {
+                80.0 + 6.0 * (t * 4.0).sin()
+            } else {
+                80.0 + 3.0 * (t * 2.1).sin()
+            };
+            let film = film[(t * 24.0) as usize];
+            let grey: Vec<u8> = ground
+                .iter()
+                .enumerate()
+                .map(|(index, ground)| {
+                    let (x, y) = (index % WIDTH, index / WIDTH);
+                    let (fx, fy) = (x as f64 * 2.0, y as f64 * 2.0);
+                    // Both hands at once: they mirror each other.
+                    let hands =
+                        ((fx - 80.0).abs() - half).abs() < hand / 2.0 && (fy - 60.0).abs() < hand;
+                    let level = if kind == Claps::Video && x >= 66 && y < 14 {
+                        film
+                    } else if hands {
+                        170.0
+                    } else if (fx - head).powi(2) + (fy - 20.0).powi(2) < 150.0 {
+                        140.0
+                    } else {
+                        *ground
+                    };
+                    (level + f64::from(noise(seed)) * 4.0) as u8
+                })
+                .collect();
+            let arrived = Duration::from_secs_f64(t + late_ms / 1_000.0);
+            motion.see(start + arrived, &grey);
+        }
+        let heard = claps.map(|(clap, _)| start + Duration::from_secs_f64(clap));
+        (motion, heard.to_vec(), late_ms)
+    }
+
+    /// Of 60 checks of each kind: how many were refused, and how many were
+    /// answered more than 50 ms wrong.
+    fn refused_and_wrong(kinds: &[Claps], mut seed: u32) -> (usize, usize) {
+        let (mut refused, mut wrong) = (0, 0);
+        for kind in kinds {
+            for fps in [24.0, 30.0, 60.0] {
+                for _ in 0..20 {
+                    let (motion, claps, late_ms) = simulated(*kind, fps, &mut seed);
+                    // A frame shows the clap half a frame after it, on average.
+                    let shown_ms = late_ms + 500.0 / fps;
+                    match motion.delay(&claps) {
+                        Ok(found) => {
+                            wrong += usize::from((f64::from(found) - shown_ms).abs() > 50.0);
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            }
+        }
+        (refused, wrong)
+    }
+
+    #[test]
+    fn hard_claps_are_refused_and_not_guessed() {
+        let kinds = [Claps::Soft, Claps::Bouncing, Claps::Video];
+        let (refused, wrong) = refused_and_wrong(&kinds, 14);
+        assert!(wrong <= 1, "{wrong} of 180 wrong, {refused} refused");
+    }
+
+    #[test]
+    fn clear_claps_are_refused_less_than_once_in_20() {
+        let (refused, wrong) = refused_and_wrong(&[Claps::Clear, Claps::Swaying], 14);
+        assert!(refused < 6, "{refused} of 120 refused");
+        assert_eq!(wrong, 0);
     }
 }
