@@ -248,3 +248,225 @@ fn the_main_display_is_named_once_and_first_run_edits_keep_the_scenes() {
         Err(Refused::Invalid)
     );
 }
+
+#[test]
+fn picking_a_windows_screen_in_one_scene_leaves_other_old_scenes_unchanged() {
+    use crate::scenes::model::{GapSource, GapState, SourceGap, scene_source_gaps};
+    use crate::scenes::v2::Orientation;
+    use crate::scenes::view::{saved_scene_view, scene_display_refreshed, scene_with_shows};
+    use videorc_protocol::{Device, DeviceKind, DeviceStatus};
+
+    const OLD_A: &str = "screen:dxgi:0000000000006021:0";
+    const OLD_B: &str = "screen:dxgi:0000000000006021:1";
+    const MON_A: &str = "screen:dxgi:monitor:00112233445566778899aabbccddeeff";
+    const MON_B: &str = "screen:dxgi:monitor:ffeeddccbbaa99887766554433221100";
+
+    let screen = |id: &str, name: &str, only_known_display: Option<bool>| Device {
+        app: None,
+        window_title: None,
+        display_uuid: None,
+        alternate_id: None,
+        builtin: None,
+        only_known_display,
+        id: id.into(),
+        name: name.into(),
+        kind: DeviceKind::Screen,
+        status: DeviceStatus::Available,
+        detail: None,
+        width: Some(1920),
+        height: Some(1080),
+    };
+    let camera = Device {
+        app: None,
+        window_title: None,
+        display_uuid: None,
+        alternate_id: None,
+        builtin: None,
+        only_known_display: None,
+        id: "camera:1".into(),
+        name: "Webcam".into(),
+        kind: DeviceKind::Camera,
+        status: DeviceStatus::Available,
+        detail: None,
+        width: Some(1920),
+        height: Some(1080),
+    };
+    let shared_camera = json!({ "cameraId": "camera:1", "cameraName": "Webcam" });
+
+    let old_a = MainDisplay {
+        id: OLD_A.into(),
+        name: "Display 1".into(),
+        display_uuid: None,
+    };
+    let mut scenes = default_scenes(Some(&old_a), NOW);
+    // Custom scene holding the same old 0.39.16 screen ID.
+    let mut custom_same = scenes[1].clone();
+    custom_same.id = "custom-same-old".into();
+    custom_same.name = "Coding".into();
+    scenes.push(custom_same);
+    // Custom scene holding a different old 0.39.16 screen ID.
+    let mut custom_other = scenes[1].clone();
+    custom_other.id = "custom-other-old".into();
+    custom_other.name = "Notes".into();
+    custom_other.shows = SceneShows::Display {
+        screen_id: OLD_B.into(),
+        screen_name: Some("Display 2".into()),
+        screen_uuid: None,
+    };
+    scenes.push(custom_other);
+
+    let library = SceneLibrary {
+        scenes,
+        on_stream_id: "default-screen-only".into(),
+        pending_shortcuts: None,
+        vertical_layouts_repaired: true,
+        camera: None,
+    };
+
+    // 1. With one known monitor (`only_known_display: Some(true)`), every old
+    //    display scene (all three defaults + custom scenes) keeps the screen
+    //    without asking.
+    let one_monitor = [screen(MON_A, "QEMU Monitor", Some(true)), camera.clone()];
+    for scene in &library.scenes {
+        if matches!(scene.shows, SceneShows::Display { .. }) {
+            let view = saved_scene_view(scene, Orientation::Horizontal, &shared_camera);
+            assert_eq!(
+                scene_source_gaps(&view.visual, &one_monitor),
+                vec![],
+                "scene {} should resolve without asking on a single-monitor PC",
+                scene.id
+            );
+            let refreshed = scene_display_refreshed(scene, &one_monitor).unwrap();
+            assert_eq!(
+                refreshed.shows,
+                SceneShows::Display {
+                    screen_id: MON_A.into(),
+                    screen_name: Some("QEMU Monitor".into()),
+                    screen_uuid: None,
+                }
+            );
+        }
+    }
+
+    // 2. With two real monitors (`only_known_display: None`), picking a screen
+    //    for one scene updates only that scene and leaves every other old scene
+    //    unchanged (both scenes with the same old ID and scenes with a
+    //    different old ID), because an old LUID+output ID can mean two
+    //    different monitors across boots or reorders.
+    let mut state = ScenesState {
+        library,
+        read_only: false,
+        error: None,
+        migrated_shortcuts: None,
+        unwritten: false,
+    };
+    let active = state
+        .library
+        .scenes
+        .iter()
+        .find(|scene| scene.id == "default-screen-only")
+        .unwrap()
+        .clone();
+    let picked = scene_with_shows(
+        &active,
+        SceneShows::Display {
+            screen_id: MON_A.into(),
+            screen_name: Some("Acme 27 (1)".into()),
+            screen_uuid: None,
+        },
+        "2026-12-25T05:00:00.000Z",
+    )
+    .unwrap();
+    let updated = state.replace(&picked).unwrap();
+    state.written(updated);
+
+    let shows_of = |id: &str| {
+        state
+            .library
+            .scenes
+            .iter()
+            .find(|scene| scene.id == id)
+            .unwrap()
+            .shows
+            .clone()
+    };
+    assert_eq!(
+        shows_of("default-screen-only"),
+        SceneShows::Display {
+            screen_id: MON_A.into(),
+            screen_name: Some("Acme 27 (1)".into()),
+            screen_uuid: None,
+        }
+    );
+    for unchanged_same_old in [
+        "default-screen-camera",
+        "default-side-by-side",
+        "custom-same-old",
+    ] {
+        assert_eq!(
+            shows_of(unchanged_same_old),
+            SceneShows::Display {
+                screen_id: OLD_A.into(),
+                screen_name: Some("Display 1".into()),
+                screen_uuid: None,
+            },
+            "{unchanged_same_old} must keep its old ID until the user picks for it"
+        );
+    }
+    assert_eq!(
+        shows_of("custom-other-old"),
+        SceneShows::Display {
+            screen_id: OLD_B.into(),
+            screen_name: Some("Display 2".into()),
+            screen_uuid: None,
+        }
+    );
+    assert_eq!(shows_of("default-camera-only"), SceneShows::None);
+
+    // Every untouched old scene still asks on a two-monitor PC, while the
+    // picked scene stays ready after a restart or monitor reorder.
+    let two_monitors_reordered = [
+        screen(MON_B, "Acme 27 (2)", None),
+        screen(MON_A, "Acme 27 (1)", None),
+        camera,
+    ];
+    let picked_view = saved_scene_view(
+        state
+            .library
+            .scenes
+            .iter()
+            .find(|scene| scene.id == "default-screen-only")
+            .unwrap(),
+        Orientation::Horizontal,
+        &shared_camera,
+    );
+    assert_eq!(
+        scene_source_gaps(&picked_view.visual, &two_monitors_reordered),
+        vec![]
+    );
+    for untouched in [
+        "default-screen-camera",
+        "default-side-by-side",
+        "custom-same-old",
+        "custom-other-old",
+    ] {
+        let view = saved_scene_view(
+            state
+                .library
+                .scenes
+                .iter()
+                .find(|scene| scene.id == untouched)
+                .unwrap(),
+            Orientation::Horizontal,
+            &shared_camera,
+        );
+        assert_eq!(
+            scene_source_gaps(&view.visual, &two_monitors_reordered),
+            vec![SourceGap {
+                source: GapSource::Screen,
+                state: GapState::Unavailable,
+            }],
+            "{untouched} must still require choosing a screen on a two-monitor PC"
+        );
+    }
+}

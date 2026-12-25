@@ -35,6 +35,7 @@ pub const MEASURING: &str = "Measuring…";
 pub const DONE_TITLE: &str = "Your cameras are in sync";
 pub const MISSED_TITLE: &str = "Some cameras missed your claps";
 pub const MISSED: &str = "Didn't see your claps";
+pub const UNMEASURED_TITLE: &str = "Some cameras couldn't be measured";
 pub const TOO_SLOW_TITLE: &str = "Some cameras can't be lined up";
 
 pub const CANCEL: &str = "Cancel";
@@ -52,7 +53,7 @@ pub const UNSEEN: &str = "No camera saw your claps";
 pub const UNSEEN_TEXT: &str = "Move your hands into the cameras' pictures, then try again.";
 pub const UNCLEAR: &str = "Couldn't measure your claps";
 pub const UNCLEAR_TEXT: &str =
-    "They came out too different. Clap more slowly, away from other sounds, then try again.";
+    "Clap firmly, about a second apart, away from other sounds and movement, then try again.";
 pub const NOT_ALLOWED: &str = "Couldn't use the microphone";
 pub const NOT_ALLOWED_TEXT: &str =
     "Videorc isn't allowed to use the microphone. Allow it in Settings → Permissions.";
@@ -106,23 +107,27 @@ pub fn clap(heard: u32, all: u32) -> String {
     format!("Clap {} of {all}", (heard + 1).min(all))
 }
 
-/// `others`: at least two other cameras are lined up.
-pub fn missed(missed: &[String], others: bool) -> String {
+pub fn missed(missed: &[String]) -> String {
     let picture = if missed.len() == 1 {
         "its picture"
     } else {
         "their pictures"
     };
     format!(
-        "{} didn't see your claps. Move your hands into {picture} and check again.{}",
-        names(missed),
-        if others {
-            " The other cameras are lined up."
-        } else {
-            ""
-        }
+        "{} didn't see your claps. Move your hands into {picture} and check again.",
+        names(missed)
     )
 }
+
+pub fn unmeasured(unmeasured: &[String]) -> String {
+    format!(
+        "Videorc couldn't measure your claps with {}. Clap firmly, about a second apart, away from other sounds and movement, and check again.",
+        names(unmeasured)
+    )
+}
+
+/// After either of them, with at least two other cameras lined up.
+pub const OTHERS_LINED_UP: &str = " The other cameras are lined up.";
 
 pub fn too_few_claps_text(microphone: &str) -> String {
     format!("Clap louder or closer to {microphone}, then try again.")

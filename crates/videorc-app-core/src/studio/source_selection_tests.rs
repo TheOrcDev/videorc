@@ -2342,3 +2342,49 @@ fn a_screen_a_scene_brings_replaces_the_one_that_was_waited_for() {
     assert_eq!(refreshed["screenId"], json!(RIGHT));
     assert_eq!(refreshed.get("wantedScreenId"), None);
 }
+
+/// W183: after picking a Windows monitor once, a plain restart (including with
+/// reordered monitors) keeps it without asking, while launching with that
+/// monitor unplugged refuses to fall back to the remaining monitor.
+#[test]
+fn a_windows_screen_pick_survives_restart_and_refuses_unplugged_at_launch() {
+    let initial_order = vec![
+        device(LEFT, "Acme 27 (1)", DeviceKind::Screen),
+        device(RIGHT, "Acme 27 (2)", DeviceKind::Screen),
+    ];
+    // Start on an old 0.39.16 ID with two real monitors: asks instead of guessing.
+    let asked = reconcile(picked(OLD_FIRST, "Display 1"), &initial_order);
+    assert_eq!(asked.get("screenId"), None);
+    assert_eq!(asked["wantedScreenId"], json!(OLD_FIRST));
+    assert_eq!(
+        missing_windows_screen_reason(&screen_only(), &asked, &initial_order),
+        Some(PICK_SCREEN_AGAIN)
+    );
+
+    // User picks LEFT explicitly.
+    let chosen = build_capture_sources(&asked, &capture_picker_devices(&initial_order), Some(LEFT));
+    assert_eq!(chosen["screenId"], json!(LEFT));
+    assert_eq!(chosen.get("wantedScreenId"), None);
+
+    // Plain restart with monitors in reversed order: still keeps LEFT.
+    let reordered = vec![
+        device(RIGHT, "Acme 27 (1)", DeviceKind::Screen),
+        device(LEFT, "Acme 27 (2)", DeviceKind::Screen),
+    ];
+    let after_restart = reconcile(chosen.clone(), &reordered);
+    assert_eq!(after_restart["screenId"], json!(LEFT));
+    assert_eq!(after_restart["screenName"], json!("Acme 27 (2)"));
+    assert_eq!(after_restart.get("wantedScreenId"), None);
+    assert_eq!(
+        missing_windows_screen_reason(&screen_only(), &after_restart, &reordered),
+        None
+    );
+
+    // Next launch with LEFT unplugged (only RIGHT remains): never falls back
+    // to RIGHT, even though RIGHT is now the only connected monitor.
+    let right_only = vec![device(RIGHT, "Acme 27", DeviceKind::Screen)];
+    let unplugged = reconcile(chosen, &right_only);
+    assert_eq!(unplugged.get("screenId"), None);
+    assert_eq!(unplugged["wantedScreenId"], json!(LEFT));
+    assert!(missing_windows_screen_reason(&screen_only(), &unplugged, &right_only).is_some());
+}
