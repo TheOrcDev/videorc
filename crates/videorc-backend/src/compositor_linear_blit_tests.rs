@@ -268,3 +268,67 @@ fn a_full_size_camera_gets_the_same_bytes_over_several_tasks() {
         }
     }
 }
+
+/// Every pair of weights, 256 included, against the mix of four texels.
+#[test]
+fn across_then_down_rounds_like_the_mix_of_four_texels() {
+    let quads: [[u8; 16]; 3] = [
+        [
+            0, 255, 1, 254, 255, 0, 254, 1, 255, 255, 0, 0, 0, 0, 255, 255,
+        ],
+        [
+            255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        ],
+        [
+            13, 77, 128, 16, 14, 200, 127, 15, 90, 3, 129, 17, 201, 64, 126, 0,
+        ],
+    ];
+    let tap = |weight| LinearTap {
+        first: 0,
+        second: 1,
+        weight,
+    };
+    for quad in quads {
+        let source = RgbaSource {
+            bytes: &quad,
+            width: 2,
+            height: 2,
+            format: SourcePixelFormat::Rgba,
+        };
+        let texels = quad.as_chunks::<4>().0;
+        for across in 0..=256 {
+            let (mut top, mut bottom) = ([0; 4], [0; 4]);
+            mix_across(&mut top, &texels[..2], &[tap(across)]);
+            mix_across(&mut bottom, &texels[2..], &[tap(across)]);
+            for down in 0..=256 {
+                let mut mixed = [0; 4];
+                mix_down(&mut mixed, &top, &bottom, down);
+                let (r, g, b, a) = before::read_source_rgba_linear(&source, tap(across), tap(down));
+                assert_eq!(mixed, [r, g, b, a], "weights {across} and {down}");
+            }
+        }
+    }
+}
+
+/// The plain loops and the ones the CPU picks give the same rows.
+#[test]
+fn the_plain_row_loops_match_the_ones_in_use() {
+    let camera = camera(301, 2, true);
+    let texels = camera.as_chunks::<4>().0;
+    let columns: Vec<LinearTap> = (0..517)
+        .map(|x| linear_source_tap(x, 0, 517, 0.0, 301.0, 301, x.is_multiple_of(2)).unwrap())
+        .collect();
+    let mut rows = [(); 4].map(|()| vec![0_u16; columns.len() * 4]);
+    mix_across(&mut rows[0], &texels[..301], &columns);
+    mix_across_portable(&mut rows[1], &texels[..301], &columns);
+    mix_across(&mut rows[2], &texels[301..], &columns);
+    mix_across_portable(&mut rows[3], &texels[301..], &columns);
+    assert_eq!(rows[0], rows[1]);
+    assert_eq!(rows[2], rows[3]);
+    for weight in [0, 1, 85, 128, 171, 255, 256] {
+        let mut finished = [(); 2].map(|()| vec![0_u8; columns.len() * 4]);
+        mix_down(&mut finished[0], &rows[0], &rows[2], weight);
+        mix_down_portable(&mut finished[1], &rows[0], &rows[2], weight);
+        assert_eq!(finished[0], finished[1], "weight {weight}");
+    }
+}
