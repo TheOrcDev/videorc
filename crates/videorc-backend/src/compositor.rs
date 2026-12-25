@@ -18152,6 +18152,10 @@ impl KeyedLevelPlane {
     /// One bilinear tap of the premultiplied plane.
     #[inline(always)]
     fn sample(&self, column: LinearTap, row: LinearTap) -> [f32; 4] {
+        // Drawn 1:1, a tap sits on one texel: nothing to mix.
+        if column.weight == 0 && row.weight == 0 {
+            return self.texel(column.first, row.first);
+        }
         let (top_left, top_right) = (
             self.texel(column.first, row.first),
             self.texel(column.second, row.first),

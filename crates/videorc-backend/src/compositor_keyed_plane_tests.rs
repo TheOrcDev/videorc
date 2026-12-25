@@ -403,3 +403,49 @@ fn the_key_judges_the_cones_edge_the_same() {
         }
     }
 }
+
+/// The tap the draw reads the keyed picture with: at 1:1 it skips the mix of
+/// four texels, and gives what the mix gave.
+#[test]
+fn a_tap_on_one_texel_is_that_texel() {
+    let (width, height) = (161u32, 91u32);
+    let pixels = camera(width, height, [35, 128, 52], 99);
+    let source = RgbaSource {
+        bytes: &pixels,
+        width,
+        height,
+        format: SourcePixelFormat::Bgra,
+    };
+    let spec = spec([0, 255, 0], SOME_EDGES);
+    let look = crate::protocol::CameraLook::default();
+    let plane = KeyedLevelPlane::build(&source, &spec, look, 0);
+    let mut one_to_one = 0;
+    for weights in [(0u16, 0u16), (0, 77), (128, 0), (255, 255), (1, 1)] {
+        for y in 0..height {
+            for x in 0..width {
+                let tap = |at: u32, len: u32, weight| LinearTap {
+                    first: at,
+                    second: (at + 1).min(len - 1),
+                    weight,
+                };
+                let (column, row) = (tap(x, width, weights.0), tap(y, height, weights.1));
+                let texel = |x: u32, y: u32| plane.texel(x, y);
+                let (wx, wy) = (
+                    f32::from(column.weight) / 256.0,
+                    f32::from(row.weight) / 256.0,
+                );
+                let mixed: [f32; 4] = std::array::from_fn(|channel| {
+                    let top = texel(column.first, row.first)[channel] * (1.0 - wx)
+                        + texel(column.second, row.first)[channel] * wx;
+                    let bottom = texel(column.first, row.second)[channel] * (1.0 - wx)
+                        + texel(column.second, row.second)[channel] * wx;
+                    top * (1.0 - wy) + bottom * wy
+                });
+                let now = plane.sample(column, row);
+                one_to_one += u32::from(weights == (0, 0) && now[3] > 0.0);
+                assert_eq!(now, mixed, "{x},{y} {weights:?}");
+            }
+        }
+    }
+    assert!(one_to_one > 1_000);
+}
