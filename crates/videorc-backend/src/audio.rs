@@ -1516,6 +1516,12 @@ fn start_contract_test_audio_source(
             frame.captured_at = timing.captured_at;
             let frame_count = frame.frame_count() as u64;
             producer_stats.record_captured_frames(frame_count);
+            // Trial W199 only: standing by, a real microphone tells the meter how loud it is.
+            let peak = input
+                .iter()
+                .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            let square = input.iter().map(|sample| sample * sample).sum::<f32>();
+            producer_stats.record_level_window(peak, (square / input.len() as f32).sqrt());
 
             match sender.try_send(frame) {
                 Ok(()) => {}
