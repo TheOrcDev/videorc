@@ -145,6 +145,8 @@ struct PoolState {
     canvas: Option<(VideoSettings, String)>,
     /// Asked for once per camera; empty until the device list answered.
     names: BTreeMap<String, String>,
+    /// The streamer has the camera off: no ready camera is open.
+    camera_off: bool,
     /// iPhones, by the device list's word.
     iphones: BTreeSet<String>,
     keeper_running: bool,
@@ -352,6 +354,7 @@ impl Default for CameraPool {
                 clock: clock::PoolClock::default(),
                 canvas: None,
                 names: BTreeMap::new(),
+                camera_off: false,
                 iphones: BTreeSet::new(),
                 keeper_running: false,
                 scene_handles: Vec::new(),
@@ -786,6 +789,7 @@ impl CameraPool {
             cameras,
             video,
             ffmpeg_path: Some("ffmpeg".to_string()),
+            camera_off: false,
         };
         set_ready_cameras(state, params).await.unwrap();
         for _ in 0..200 {
@@ -1165,6 +1169,7 @@ pub async fn set_ready_cameras(
             .iter()
             .map(|camera| SourceKey::camera(camera.camera_id.clone()))
             .collect();
+        entries.camera_off = params.camera_off;
         for camera in &params.cameras {
             // An effect that ends on the main box's camera ends with its layout, as
             // below. A restart before that still has it.
@@ -1325,7 +1330,9 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
         let missing: Vec<SourceKey> = entries
             .ready
             .iter()
-            .filter(|key| !entries.main_is(key) && entries.beside(&key.id).is_none())
+            .filter(|key| {
+                !entries.camera_off && !entries.main_is(key) && entries.beside(&key.id).is_none()
+            })
             .cloned()
             .collect();
         for key in missing {
@@ -1340,6 +1347,7 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
             .collect();
         if let Some(main_key) = entries.main_key.clone()
             && entries.is_ready(&main_key)
+            && !entries.camera_off
         {
             all.push((main_key, Arc::clone(&entries.main), true));
         }
@@ -1403,7 +1411,7 @@ async fn open_and_close(state: &AppState, shown: &[String]) {
                 continue;
             };
             (
-                entries.is_ready(&key),
+                entries.is_ready(&key) && !entries.camera_off,
                 beside.left_scene_at,
                 entries.canvas.clone(),
                 entries.iphones.contains(&key.id),
@@ -1826,6 +1834,12 @@ async fn read_cameras(state: &AppState, used: &CamerasInUse) -> Vec<PoolCameraSt
         } else {
             (camera_state, reason)
         };
+        let turned_off = entries.camera_off && camera_state == PoolCameraState::Closed;
+        let reason = if turned_off {
+            Some(PoolCameraReason::CameraOff)
+        } else {
+            reason
+        };
         #[cfg(debug_assertions)]
         let (camera_state, reason) = entries
             .forced
@@ -2085,6 +2099,7 @@ mod tests {
                 .collect(),
             video: video(),
             ffmpeg_path: Some("ffmpeg".to_string()),
+            camera_off: false,
         }
     }
 
@@ -2601,6 +2616,36 @@ mod tests {
         let entries = state.cameras.lock();
         assert_eq!(entries.main_reopen.failures, 1, "one try, then a pause");
         assert!(entries.main_reopen.retry_at.is_some());
+    }
+
+    /// Camera Off closes the ready cameras too and keeps the list. One on air
+    /// stays: the app may have said Off before the scene let it go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn camera_off_closes_the_ready_cameras_and_keeps_the_list() {
+        let state = test_state();
+        start_preview_camera(state.clone(), show(1)).await;
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both running", |s| running(s) == 2).await;
+        let stop = begin_preview_camera_stop(&state).await;
+        crate::preview_camera::finish_preview_camera_stop(stop).await;
+
+        let mut off = ready(&[1, 2]);
+        off.camera_off = true;
+        set_ready_cameras(&state, off).await.unwrap();
+        let is_off = |status: &CamerasStatus, number| {
+            let camera = of(status, number);
+            camera.ready
+                && camera.state == PoolCameraState::Closed
+                && camera.reason == Some(PoolCameraReason::CameraOff)
+        };
+        wait_for(&state, "both off", |s| is_off(s, 1) && is_off(s, 2)).await;
+        tokio::time::sleep(KEEPER_TICK * 3).await;
+        let status = cameras_status(&state).await;
+        assert!(is_off(&status, 1) && is_off(&status, 2), "{status:?}");
+
+        set_ready_cameras(&state, ready(&[1, 2])).await.unwrap();
+        wait_for(&state, "both back", |s| running(s) == 2).await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

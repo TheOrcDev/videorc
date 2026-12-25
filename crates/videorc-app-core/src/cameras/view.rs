@@ -166,6 +166,7 @@ impl ReadyCamerasView {
                     State::Running if camera.on_stream => (copy::ON_STREAM, Tone::Good),
                     State::Running => (copy::READY, Tone::Good),
                     _ if camera.is_kept_off() => (copy::OFF, Tone::Warn),
+                    _ if camera.is_turned_off() => (copy::OFF, Tone::Neutral),
                     State::Starting | State::Closed => (copy::STARTING, Tone::Neutral),
                     State::Paused => (copy::PAUSED, Tone::Warn),
                     State::Failed => (copy::NOT_OPEN, Tone::Warn),
@@ -238,7 +239,7 @@ impl StripView {
                     State::Running if main => Some(copy::ON_STREAM.to_string()),
                     State::Running if beside => Some(copy::ALSO_ON_STREAM.to_string()),
                     State::Running => lowered.clone(),
-                    _ if camera.is_kept_off() => Some(copy::OFF.into()),
+                    _ if camera.is_kept_off() || camera.is_turned_off() => Some(copy::OFF.into()),
                     State::Starting | State::Closed => Some(copy::STARTING.into()),
                     State::Paused => Some(copy::PAUSED.into()),
                     State::Failed => Some(copy::NOT_OPEN.into()),
@@ -254,7 +255,8 @@ impl StripView {
                     can_cut: camera.state == State::Running && !main && !beside,
                     running: camera.state == State::Running,
                     starting: matches!(camera.state, State::Starting | State::Closed)
-                        && !camera.is_kept_off(),
+                        && !camera.is_kept_off()
+                        && !camera.is_turned_off(),
                     note,
                     warn: lowered.is_some()
                         || camera.is_kept_off()

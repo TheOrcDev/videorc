@@ -321,6 +321,7 @@ pub(crate) mod tests {
                     .collect(),
                 video: video(),
                 ffmpeg_path: Some("ffmpeg".to_string()),
+                camera_off: false,
             },
         )
         .await
@@ -736,6 +737,7 @@ pub(crate) mod tests {
             cameras: vec![ready(&first, Some(off)), ready(&second, None)],
             video: video(),
             ffmpeg_path: Some("ffmpeg".to_string()),
+            camera_off: false,
         };
         set_ready_cameras(&state, list).await.unwrap();
         assert!(

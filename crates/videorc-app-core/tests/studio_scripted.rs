@@ -4498,6 +4498,78 @@ async fn the_main_cameras_blur_never_waits_for_the_ready_list() {
     );
 }
 
+/// A blur saved before names were: it gets one while its camera is there, so it
+/// is found again when the camera has a new id in another port.
+#[tokio::test]
+async fn an_old_blur_follows_its_camera_to_another_port() {
+    let blur = json!({ "mode": "blur", "blurPct": 60, "edges": "balanced" });
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+        script.settings.insert(
+            keys::SETTINGS.to_string(),
+            Value::String(
+                json!({
+                    "cameraBackgrounds": { "camera:1": blur }, "cameraBackgroundMigration": 1
+                })
+                .to_string(),
+            ),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let saved = studio.snapshot().settings.studio;
+    let saved = saved.get("cameraBackgrounds").unwrap().clone();
+    let camera = studio.snapshot().sources.devices.devices[0].clone();
+    assert_eq!(saved["camera:1"]["cameraName"], json!(camera.name));
+
+    let moved = videorc_protocol::Device {
+        id: "camera:9".to_string(),
+        ..camera
+    };
+    use videorc_app_core::studio::camera_background::{
+        ResolvedCameraBackground, read_camera_background,
+    };
+    assert_eq!(
+        read_camera_background(Some("camera:9"), None, &[moved], Some(&saved)),
+        ResolvedCameraBackground::Effect(blur)
+    );
+}
+
+/// Camera Off closes the ready cameras too: the backend hears it with the whole
+/// list, so they are still chosen, and hears again when the camera is back on.
+#[tokio::test]
+async fn camera_off_goes_out_with_the_ready_list() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let sent = || {
+        let mut script = backend.script.lock().unwrap();
+        std::mem::take(&mut script.ready_lists)
+    };
+    sent();
+    for (camera, off) in [(None, json!(true)), (Some("camera:1"), Value::Null)] {
+        studio
+            .select_source_device(SourceKind::Camera, camera)
+            .await
+            .unwrap();
+        let lists = sent();
+        assert_eq!(lists.len(), 1, "{camera:?}");
+        assert_eq!(lists[0]["cameraOff"], off);
+        let ids: Vec<_> = lists[0]["cameras"].as_array().unwrap().iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1]["cameraId"], "camera:2");
+    }
+    // Another pick tells nobody anything new about Off.
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:2"))
+        .await
+        .unwrap();
+    assert!(sent().iter().all(|list| list["cameraOff"].is_null()));
+}
+
 /// Two changes at once: the older list never arrives after the newer one.
 #[tokio::test]
 async fn ready_lists_arrive_in_the_order_they_were_made() {
