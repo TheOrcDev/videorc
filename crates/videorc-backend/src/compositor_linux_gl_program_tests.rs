@@ -1036,6 +1036,7 @@ async fn cameras_on_air(count: usize) -> (AppState, Vec<String>) {
         cameras: cameras.iter().map(ready).collect(),
         video: config.video.unwrap(),
         ffmpeg_path: Some("ffmpeg".into()),
+        camera_off: false,
     };
     crate::camera_pool::set_ready_cameras(&state, params)
         .await
