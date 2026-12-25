@@ -42445,14 +42445,16 @@ mod tests {
                 "endSeconds": diagnostics["sourceIsoEndOffsetMs"].as_f64().unwrap() / 1000.0}})
         } else { serde_json::json!({}) };
         // Plan 200 D1: a file shed so Combined keeps up (a slow 4K take) ends
-        // early by design; the take gate judges it on its explicit end.
+        // early by design; the take gate judges it on its explicit end, as
+        // it does for one that ended just before Stop.
         for role in ["screen", "camera"] {
             let Ok(row) = state.database.session_finalization_snapshot(&format!("{session_id}-{role}")) else {
                 continue;
             };
             let diagnostics: serde_json::Value =
                 serde_json::from_str(&row.diagnostics_json).unwrap_or_default();
-            if diagnostics["sourceIsoOutcome"] == "shed" {
+            let outcome = diagnostics["sourceIsoOutcome"].as_str();
+            if matches!(outcome, Some("shed" | "just-before-stop")) {
                 intervals[role] = serde_json::json!({"outcome": "shed", "startSeconds": 0,
                     "endSeconds": diagnostics["sourceIsoEndOffsetMs"].as_f64().unwrap_or(0.0) / 1000.0});
             }
