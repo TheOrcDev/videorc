@@ -1,0 +1,417 @@
+# Trial, never merged: separate files at a late Stop, before and after, with three 4K files on one hosted Mac.
+name: Trial Mac separate files at Stop
+on:
+  push:
+    branches: [trial/separate-rest-mac]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: stop-faults
+    runs-on: macos-15
+    timeout-minutes: 350
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5aa9a02cc6652cd133bacc8e7a4c30f070669f35
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: The two test builds
+        timeout-minutes: 280
+        env:
+          # The second build reuses what the first one made.
+          CARGO_INCREMENTAL: '1'
+          TOOLS: ${{ runner.temp }}/tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOOLS"
+          cat > "$TOOLS/stop-behind.py" <<'PY'
+          # Trial (W198), never merged: test code only. A take can be stopped while the main file is behind.
+          import sys
+          b='crates/videorc-backend/src/encoder_bridge.rs'; r='crates/videorc-backend/src/recording.rs'
+          def once(p, old, new):
+              s=open(p).read(); assert s.count(old)==1, (p, s.count(old), old[:60]); open(p,'w').write(s.replace(old,new))
+          once(b, '''#[cfg(test)]
+          pub(crate) fn test_source_iso_trace_ms(at: Instant) -> f64 {''', '''#[cfg(test)]
+          pub(crate) static TEST_COMBINED_LAG_MS: std::sync::atomic::AtomicU64 =
+              std::sync::atomic::AtomicU64::new(0);
+
+          #[cfg(test)]
+          pub(crate) fn test_source_iso_trace_ms(at: Instant) -> f64 {''')
+          s=open(b).read(); k='        let tick_lag = if initial_frame.is_some() {\n            Duration::ZERO\n        } else {\n            now.saturating_duration_since(next_frame_at)\n        };\n'
+          assert s.count(k)==1
+          open(b,'w').write(s.replace(k,k+'''        #[cfg(test)]
+                  if iso_member
+                      .as_ref()
+                      .is_some_and(|member| member.role == source_iso_batch::COMBINED)
+                  {
+                      TEST_COMBINED_LAG_MS.store(
+                          tick_lag.as_millis() as u64,
+                          std::sync::atomic::Ordering::Relaxed,
+                      );
+                  }
+          '''))
+          once(r, '        tokio::time::sleep(Duration::from_secs(2)).await;\n        if hidden {\n', '''        let stop_behind_ms = std::env::var("TRIAL_STOP_BEHIND_MS")
+                      .ok()
+                      .map(|value| value.parse::<u64>().unwrap());
+                  let behind_now = || {
+                      crate::encoder_bridge::TEST_COMBINED_LAG_MS.load(std::sync::atomic::Ordering::Relaxed)
+                  };
+                  if let Some(limit) = stop_behind_ms {
+                      let since = Instant::now();
+                      while behind_now() < limit && since.elapsed() < Duration::from_secs(4) {
+                          tokio::time::sleep(Duration::from_millis(2)).await;
+                      }
+                  } else {
+                      tokio::time::sleep(Duration::from_secs(2)).await;
+                  }
+                  if hidden {
+          ''')
+          once(r, '''        if std::env::var_os("VIDEORC_SOURCE_ISO_RUNTIME_STOP_AFTER_REMOVE").is_none() {
+                      tokio::time::sleep''', '''        if stop_behind_ms.is_none()
+                      && std::env::var_os("VIDEORC_SOURCE_ISO_RUNTIME_STOP_AFTER_REMOVE").is_none()
+                  {
+                      tokio::time::sleep''')
+          once(r, '''        let stop = stop_recording(state.clone()).await;
+                  stop.expect("real Stop");
+          ''', '''        let behind_at_stop = behind_now();
+                  let stop_at_ms = crate::encoder_bridge::test_source_iso_trace_ms(Instant::now());
+                  let stopping = Instant::now();
+                  let stop = stop_recording(state.clone()).await;
+                  if stop_behind_ms.is_some() {
+                      let terminal = wait_for_final_recording_status(&mut terminal_events, session_id).await;
+                      let main_done_ms = stopping.elapsed().as_millis() as u64;
+                      let since = Instant::now();
+                      let files = loop {
+                          let page = state.database.list_session_items_page(None, 20).unwrap();
+                          let take = page
+                              .items
+                              .into_iter()
+                              .filter(|item| item.take_id.as_deref() == Some(session_id))
+                              .collect::<Vec<_>>();
+                          let done = take.iter().all(|item| {
+                              matches!(
+                                  item.finalization_state,
+                                  Some(
+                                      crate::protocol::RecordingFinalizationState::Finalized
+                                          | crate::protocol::RecordingFinalizationState::Failed
+                                  )
+                              )
+                          });
+                          if (done && !take.is_empty()) || since.elapsed() > Duration::from_secs(45) {
+                              break take;
+                          }
+                          tokio::time::sleep(Duration::from_millis(50)).await;
+                      };
+                      let report = serde_json::json!({
+                          "behindAtStopMs": behind_at_stop,
+                          "stopAtMs": stop_at_ms,
+                          "stopToMainDoneMs": main_done_ms,
+                          "stopToLibraryDoneMs": stopping.elapsed().as_millis() as u64,
+                          "secondsAtStop": stop_boundary_seconds,
+                          "stopAnswer": format!("{stop:?}"),
+                          "lastStatus": terminal,
+                          "library": files,
+                          "notices": state.database.list_health_events(session_id).unwrap(),
+                      });
+                      std::fs::write(
+                          directory.join("stop-behind.json"),
+                          serde_json::to_vec_pretty(&report).unwrap(),
+                      )
+                      .unwrap();
+                      panic!("trial: the report of the take stopped while behind is written");
+                  }
+                  stop.expect("real Stop");
+          ''')
+          PY
+          cat > "$TOOLS/measure.mjs" <<'JS'
+          // Trial (W198), never merged. Reads one 4K take with three files: holes, missing pictures, and how
+          // late the picture is against the sound, from the files themselves and from the writer's own trace.
+          import { execFileSync } from 'node:child_process'
+          import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
+          import { basename, join } from 'node:path'
+          const lib = await import(`${process.cwd()}/scripts/lib/separate-source-runtime-gates.mjs`)
+          const ffmpeg = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
+          const ffprobe = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
+          const [dir, label, out] = process.argv.slice(2)
+          const big = { maxBuffer: 1 << 30 }
+          const manifest = JSON.parse(readFileSync(join(dir, 'runtime-take.json'), 'utf8'))
+          const fps = 30
+          const slot = 1000 / fps
+          const base = manifest.combinedPath.replace(/^.*\//, '').replace(/\.mkv$/, '')
+          const pulse = (n) => { const m = ((n % 290) + 290) % 290; return m <= 49 || (m >= 80 && m <= 119) || (m >= 190 && m <= 209) || m >= 250 }
+          const result = { label, latency: manifest.latency, intervals: manifest.intervals, files: {} }
+          const lines = []
+          for (const role of ['combined', 'screen', 'camera']) {
+            const file = join(dir, role === 'combined' ? `${base}.mkv` : `${base}-${role}.mkv`)
+            const traceName = readdirSync(dir).find((n) => n.startsWith('bridge-timing') && n.includes(role === 'combined' ? '-recording-' : `-iso-${role}-`))
+            let row
+            try {
+              const trace = JSON.parse(readFileSync(join(dir, traceName), 'utf8'))
+              const at = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_frames', '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'json', file], big)).frames.map((f) => 1000 * Number(f.best_effort_timestamp_time))
+              const crop = role === 'combined' ? lib.combinedSourceMarkerFilter(manifest.layout) : 'scale=1:1'
+              const px = execFileSync(ffmpeg, ['-v', 'error', '-i', file, '-map', '0:v:0', '-vf', crop, '-pix_fmt', 'rgb24', '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'], big)
+              const audioStart = Number(JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=start_time', '-of', 'json', file])).streams[0]?.start_time) || 0
+              const raw = execFileSync(ffmpeg, ['-v', 'error', '-i', file, '-map', '0:a:0', '-ac', '1', '-ar', '48000', '-f', 'f32le', 'pipe:1'], big)
+              const pcm = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength))
+              // Sound: which content step (10 ms each) is heard at file time 0. The best of 290 phases of the pulse pattern.
+              const tone = lib.audioToneWindows(pcm, { frequency: role === 'camera' ? 997 : 317, startTime: audioStart })
+              const loud = Math.max(...tone.map((w) => w.amplitude)) / 2
+              let sound = { phase: 0, wrong: Infinity }
+              for (let phase = 0; phase < 290; phase++) {
+                const wrong = tone.filter((w) => w.amplitude > loud !== pulse(phase + Math.round(w.time * 100))).length
+                if (wrong < sound.wrong) sound = { phase, wrong }
+              }
+              // Picture: the writer's trace says which moment it took; the marker in the file has to agree (modulo 320 ms).
+              const first = trace[0].selectedMs
+              const shown = at.map((t, i) => {
+                const x = trace[i]
+                const traceLate = x ? t - (x.capturedMs - x.epochMs) : NaN
+                const heard = sound.phase * 10 + t
+                const markerLate = heard - Math.round(px[i * 3 + 2] / 6) * 10
+                const k = Math.round((traceLate - markerLate) / 320)
+                return { t, traceLate, late: markerLate + 320 * k, lag: x ? x.selectedMs - first - 1000 * x.ptsSeconds : NaN, content: x?.capturedMs }
+              })
+              const off = shown.map((s) => Math.abs(s.late - s.traceLate)).filter(Number.isFinite).sort((a, b) => a - b)
+              const jumps = []
+              for (let i = 1; i < shown.length; i++) {
+                const missing = Math.round((shown[i].t - shown[i - 1].t) / slot) - 1
+                if (missing > 0) jumps.push({ atMs: Math.round(shown[i - 1].t), missing, ms: Math.round(missing * slot), behindBefore: Math.round(shown[i - 1].lag), behindAfter: Math.round(shown[i].lag) })
+              }
+              // What a viewer has on screen every millisecond: the last picture, held through a hole.
+              const end = shown.at(-1).t + slot
+              const over = { 100: 0, 200: 0, 300: 0, 500: 0 }
+              const longest = { 200: 0, 300: 0 }
+              const run = { 200: 0, 300: 0 }
+              let worst = { late: -Infinity, at: 0 }, sum = 0, i = 0, n = 0
+              for (let ms = 0; ms < end; ms++) {
+                while (i + 1 < shown.length && shown[i + 1].t <= ms) i++
+                const late = shown[i].late + Math.max(0, ms - shown[i].t - slot)
+                sum += late; n++
+                if (late > worst.late) worst = { late, at: ms }
+                for (const k of Object.keys(over)) if (late > Number(k)) over[k]++
+                for (const k of Object.keys(run)) { run[k] = late > Number(k) ? run[k] + 1 : 0; longest[k] = Math.max(longest[k], run[k]) }
+              }
+              let held = 0, from = 0
+              for (let j = 1; j <= shown.length; j++) if (j === shown.length || shown[j].content !== shown[from].content) { held = Math.max(held, (j === shown.length ? end : shown[j].t) - shown[from].t); from = j }
+              row = {
+                seconds: +(end / 1000).toFixed(2), pictures: shown.length, expected: Math.round(end / slot), missing: Math.round(end / slot) - shown.length, tracePictures: trace.length,
+                jumps, writerBehindMaxMs: Math.round(Math.max(...shown.map((s) => s.lag).filter(Number.isFinite))),
+                lateMaxMs: Math.round(worst.late), lateMaxAtMs: worst.at, lateMeanMs: Math.round(sum / n), msLaterThan: over, longestStretchLaterThan: longest, longestHeldPictureMs: Math.round(held),
+                check: { soundWindowsWrong: sound.wrong, soundWindows: tone.length, markerAgainstTraceMedianMs: Math.round(off[off.length >> 1]), markerAgainstTraceP95Ms: Math.round(off[Math.floor(off.length * 0.95)]) },
+                pictureLateMs: shown.map((s) => [Math.round(s.t), Math.round(s.late)])
+              }
+              lines.push(`  ${role.padEnd(8)} ${row.seconds} s, ${row.missing} missing of ${row.expected}; holes ${jumps.map((j) => `${j.ms} ms at ${(j.atMs / 1000).toFixed(2)} s (behind ${j.behindBefore}->${j.behindAfter})`).join(', ') || 'none'}; writer at most ${row.writerBehindMaxMs} ms behind`)
+              lines.push(`           picture after sound: mean ${row.lateMeanMs} ms, worst ${row.lateMaxMs} ms at ${(worst.at / 1000).toFixed(2)} s; later than 100/200/300/500 ms for ${over[100]}/${over[200]}/${over[300]}/${over[500]} ms; longest stretch over 200 ms ${longest[200]} ms, over 300 ms ${longest[300]} ms; longest held picture ${row.longestHeldPictureMs} ms`)
+              lines.push(`           reading check: sound pattern ${sound.wrong} of ${tone.length} steps off, file against writer trace median ${row.check.markerAgainstTraceMedianMs} ms, p95 ${row.check.markerAgainstTraceP95Ms} ms`)
+            } catch (error) {
+              row = { error: String(error).slice(0, 400) }
+              lines.push(`  ${role.padEnd(8)} NOT READ: ${row.error}`)
+            }
+            result.files[role] = row
+          }
+          if (out) writeFileSync(out, JSON.stringify(result, null, 1))
+          const shed = Object.entries(manifest.intervals ?? {}).filter(([, v]) => v.outcome === 'shed').map(([k, v]) => `${k} at ${v.endSeconds} s`)
+          console.log(`TAKE ${label}: start ${Math.round(manifest.latency?.clickToRecordingMs)} ms, stop ${Math.round(manifest.latency?.stopClickToIdleMs)} ms; ended early: ${shed.join(', ') || 'none'}\n${lines.join('\n')}`)
+          JS
+          cat > "$TOOLS/run.mjs" <<'JS'
+          import { spawnSync } from 'node:child_process'
+          import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+          import { join } from 'node:path'
+          const root = process.env.EVIDENCE
+          const tools = process.env.TOOLS
+          const exe = { main: process.env.EXE_MAIN, change: process.env.EXE_CHANGE }
+          const probe = process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
+          const lib = await import(`${process.cwd()}/scripts/lib/separate-source-runtime-gates.mjs`)
+          const summary = []
+          const say = (text) => { console.log(text); summary.push(text) }
+          function smoke(side, label, env, args = []) {
+            const dir = join(root, label)
+            mkdirSync(dir, { recursive: true })
+            console.log(`##[group]${label}`)
+            const r = spawnSync(process.execPath, ['scripts/smoke-separate-source-runtime.mjs', ...args], {
+              encoding: 'utf8', timeout: 6 * 60_000, maxBuffer: 1 << 28,
+              env: { ...process.env, TMPDIR: dir, VIDEORC_SOURCE_ISO_RUNTIME_EXECUTABLE: exe[side], VIDEORC_SOURCE_ISO_RUNTIME_COLLECT_FAILURES: '1', ...env }
+            })
+            const log = `${r.stdout}\n${r.stderr}`
+            writeFileSync(join(dir, 'log.txt'), log)
+            console.log(log.slice(-6000))
+            console.log('##[endgroup]')
+            const found = readdirSync(dir, { recursive: true }).map(String)
+            const takeOf = (name) => { const f = found.find((x) => x.endsWith(name)); return f && join(dir, f.slice(0, -name.length)) }
+            const failed = log.split('\n').filter((l) => l.includes('case FAILED:') || l.startsWith('failure:')).map((l) => l.replace(/^.*case FAILED: /, '').slice(0, 260))
+            const markers = (log.match(/content marker differs/g) ?? []).length
+            return { ok: !failed.length && [0, 3].includes(r.status), status: r.status, failed, markers, take: takeOf('/runtime-take.json'), behind: takeOf('/stop-behind.json') }
+          }
+          const verdict = (r) => (r.ok ? 'check PASS' : `check FAIL: ${r.failed.join(' || ') || `exit ${r.status}`}`)
+          const read = (dir, name) => { try { return JSON.parse(readFileSync(join(dir, name), 'utf8')) } catch { return null } }
+          const lastEnd = (file, stream) => {
+            const p = spawnSync(probe, ['-v', 'error', '-select_streams', stream, '-show_entries', 'packet=pts_time,duration_time', '-of', 'csv=p=0', file], { encoding: 'utf8', maxBuffer: 1 << 28 })
+            const l = p.stdout.trim().split('\n').at(-1)?.split(',').map(Number)
+            return l?.length >= 2 ? l[0] + l[1] : NaN
+          }
+          const lateSound = (dir) => {
+            const s = read(dir, 'sound-timing.json')
+            return s?.length ? Math.round(Math.max(...s.map((r) => r.deliveredMs - r.capturedMs))) : NaN
+          }
+          const noticeLines = (dir) => Object.values(read(dir, 'notices.json') ?? {}).flat().filter((e) => e.level !== 'info')
+          const evidenceDir = (label) => { const d = join(root, label); const f = readdirSync(d, { recursive: true }).map(String).find((x) => x.endsWith('/sound-timing.json')); return f && join(d, f.slice(0, -'/sound-timing.json'.length)) }
+          // The test sound goes on and off in a known pattern of 2.9 s. How well does a file follow it, and where does it last?
+          const pulseOn = (n) => { const m = ((n % 290) + 290) % 290; return m <= 49 || (m >= 80 && m <= 119) || (m >= 190 && m <= 209) || m >= 250 }
+          function soundOf(file, role) {
+            const probed = spawnSync(probe, ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=start_time', '-of', 'csv=p=0', file], { encoding: 'utf8' })
+            const raw = spawnSync(process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg', ['-v', 'error', '-i', file, '-map', '0:a:0', '-ac', '1', '-ar', '48000', '-f', 'f32le', 'pipe:1'], { maxBuffer: 1 << 30 }).stdout
+            const pcm = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + (raw.byteLength & ~3)))
+            const tone = lib.audioToneWindows(pcm, { frequency: role === 'camera' ? 997 : 317, startTime: Number(probed.stdout) || 0 })
+            if (!tone.length) return { wrong: NaN, windows: 0, wrongLastSecond: NaN, followsTo: 0 }
+            const loud = Math.max(0.01, tone.reduce((most, w) => Math.max(most, w.amplitude), 0) / 2)
+            const wrongAt = (phase) => tone.map((w) => w.amplitude > loud !== pulseOn(phase + Math.round(w.time * 100)))
+            let best = null
+            for (let phase = 0; phase < 290; phase++) {
+              const off = wrongAt(phase)
+              const wrong = off.filter(Boolean).length
+              if (!best || wrong < best.wrong) best = { wrong, off }
+            }
+            // The sound follows the pattern up to the last step after which three steps in a row are wrong.
+            let end = tone.length
+            while (end > 0 && best.off.slice(Math.max(0, end - 5), end).filter(Boolean).length >= 3) end--
+            return { wrong: best.wrong, windows: tone.length, wrongLastSecond: best.off.slice(-100).filter(Boolean).length, followsTo: end ? tone[end - 1].endTime : 0 }
+          }
+          const ends = { main: [], change: [] }
+          function files(dir, side, stopAtMs) {
+            for (const f of readdirSync(dir, { recursive: true }).map(String).filter((f) => f.endsWith('.mkv') && f.includes('videorc-session-'))) {
+              const role = f.match(/-(camera|screen)\.mkv$/)?.[1] ?? 'main'
+              const v = lastEnd(join(dir, f), 'v:0'), a = lastEnd(join(dir, f), 'a:0')
+              const sound = soundOf(join(dir, f), role)
+              const trace = readdirSync(dir).find((n) => n.startsWith('bridge-timing') && n.includes(role === 'main' ? '-recording-' : `-iso-${role}-`))
+              const epoch = trace && read(dir, trace)?.[0]?.epochMs
+              const stop = stopAtMs === undefined || epoch === undefined ? '' : `, Stop at ${((stopAtMs - epoch) / 1000).toFixed(3)}`
+              say(`  file ${f.includes('.videorc-iso-') ? 'HIDDEN FOLDER ' : ''}${role}: picture ends ${v.toFixed(3)}, sound ends ${a.toFixed(3)} (${Math.round((a - v) * 1000)} ms)${stop}; test sound heard to ${sound.followsTo.toFixed(2)}, ${sound.wrong} of ${sound.windows} steps of 10 ms wrong (${sound.wrongLastSecond} in the last second)`)
+              if (side) ends[side].push(`${role} ${Math.round((v - sound.followsTo) * 1000)}`)
+            }
+          }
+          const uhd = { VIDEORC_SOURCE_ISO_RUNTIME_QUICK: '1', VIDEORC_SOURCE_ISO_RUNTIME_WIDTH: '3840' }
+          // Files that are really broken must still fail, and an ordinary 1080p take must still pass.
+          for (const [name, env, args] of [
+            ['1080p', { VIDEORC_SOURCE_ISO_RUNTIME_QUICK: '1' }],
+            ['bridge-failure', { VIDEORC_SOURCE_ISO_RUNTIME_CASE: 'bridge-failure' }, ['--lifecycle-only']],
+            ['early-eof', { VIDEORC_SOURCE_ISO_RUNTIME_CASE: 'early-eof' }, ['--lifecycle-only']]
+          ]) for (const side of ['main', 'change']) say(`CASE ${side} ${name}: ${verdict(smoke(side, `${side}-${name}`, env, args))}`)
+          const count = { main: 0, change: 0 }
+          for (const side of ['main', 'change', 'change', 'main']) {
+            const label = `${side}-4k-${++count[side]}`
+            const r = smoke(side, label, uhd)
+            say(`\n${label}: ${verdict(r)}`)
+            const dir = evidenceDir(label)
+            if (dir) { say(`  test sound at most ${lateSound(dir)} ms late`); for (const e of noticeLines(dir)) say(`  notice ${e.level} ${e.code}: ${String(e.message).slice(0, 200)}`); files(dir) }
+            if (!r.take) { say('  no take to read'); continue }
+            const m = spawnSync(process.execPath, [join(tools, 'measure.mjs'), r.take, label, join(root, label, 'measure.json')], { encoding: 'utf8', maxBuffer: 1 << 28 })
+            say((m.stdout + (m.status ? m.stderr.slice(-800) : '')).trimEnd())
+          }
+          // Stopped at the moment the main file is 400 ms, or only a picture or two, behind.
+          const all = []
+          for (const behind of ['400', '40']) {
+          const stops = { main: [], change: [] }
+          const took = { main: [], change: [] }
+          const lost = { main: 0, change: 0 }
+          for (const side of ['main', 'change', 'change', 'main', 'main', 'change', 'change', 'main', 'main', 'change']) {
+            const label = `${side}-stop-${behind}-${stops[side].length + 1}`
+            const r = smoke(side, label, { ...uhd, TRIAL_STOP_BEHIND_MS: behind })
+            if (!r.behind) { stops[side].push('no report'); say(`\nSTOP ${label}: no report; ${verdict(r)}`); continue }
+            const b = read(r.behind, 'stop-behind.json')
+            const state = b.lastStatus?.state ?? 'none'
+            stops[side].push(`${state} (${b.behindAtStopMs} ms behind)`)
+            took[side].push(b.stopToMainDoneMs)
+            lost[side] += b.library.filter((item) => item.finalizationState === 'failed' && !/combined/i.test(item.recordingRole ?? 'combined')).length
+            say(`  Stop to main recording done ${b.stopToMainDoneMs} ms, to all files done ${b.stopToLibraryDoneMs} ms`)
+            say(`\nSTOP ${label}: ${state}; stopped at ${b.secondsAtStop?.toFixed(3)} s, main file ${b.behindAtStopMs} ms behind; ${b.lastStatus?.message ?? ''}`)
+            for (const item of b.library) say(`  library: ${item.recordingRole ?? '?'} status ${item.status}, finalization ${item.finalizationState}${item.finalizationError ? `, ${item.finalizationError}` : ''}`)
+            for (const e of b.notices.filter((e) => e.level !== 'info')) say(`  notice ${e.level} ${e.code}: ${String(e.message).slice(0, 300)}`)
+            say(`  test sound at most ${lateSound(r.behind)} ms late`)
+            files(r.behind, side, b.stopAtMs)
+          }
+          for (const side of ['main', 'change']) all.push(`STOPS ${behind} ms, ${side === 'main' ? 'before' : 'after'}: ${stops[side].join(', ')}; separate files failed ${lost[side]} of ${2 * stops[side].length}; Stop to main recording done ${took[side].sort((x, y) => x - y).join(', ')} ms`)
+          }
+          for (const side of ['main', 'change']) all.push(`SOUND ${side === 'main' ? 'before' : 'after'}: picture goes on this many ms after the last heard test sound: ${ends[side].join(', ')}`)
+          say(`\n${all.join('\n')}`)
+          writeFileSync(join(root, 'summary.txt'), summary.join('\n'))
+          console.log(`\n=== RESULT\n${summary.join('\n')}`)
+          JS
+          one() {
+            git checkout --quiet --force --detach "$2"
+            python3 "$TOOLS/stop-behind.py"
+            cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+            exe="$(node -e 'const l=require("fs").readFileSync(process.argv[1],"utf8").split("\n").filter(Boolean).map((x)=>JSON.parse(x)).findLast((m)=>m.reason==="compiler-artifact"&&m.profile?.test&&m.executable);console.log(l.executable)' "$RUNNER_TEMP/build.json")"
+            cp "$exe" "$(dirname "$exe")/stopfail-$1"
+            echo "EXE_$(echo "$1" | tr a-z A-Z)=$(dirname "$exe")/stopfail-$1" >> "$GITHUB_ENV"
+            shasum -a 256 "$(dirname "$exe")/stopfail-$1"; df -h . | tail -1; date
+          }
+          one main 5aa9a02cc6652cd133bacc8e7a4c30f070669f35
+          one change 9c5cf8deae51e68457448eaf8b24ef18abc1b70b
+      - name: Takes
+        timeout-minutes: 75
+        env:
+          EVIDENCE: ${{ runner.temp }}/evidence
+          TOOLS: ${{ runner.temp }}/tools
+        run: |
+          mkdir -p "$EVIDENCE"
+          # The new timing tests on a Mac's pipes, which take a piece of sound by halves.
+          for i in 1 2 3 4 5; do
+            "$EXE_CHANGE" --nocapture --test-threads 2 the_separate_files_get the_rest a_main_recording_that_leaves a_file_knows a_file_waits the_wait_for_sound 2>&1 | tee -a "$EVIDENCE/tests.txt" | grep -E '^test |after Stop|panicked|test result' || true
+          done
+          node "$TOOLS/run.mjs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-separate-rest
+          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.txt
+            ${{ runner.temp }}/evidence/*-4k-*/**/videorc-session-*.mkv
+            ${{ runner.temp }}/evidence/*-stop-*/**/videorc-session-*.mkv
+          if-no-files-found: warn
+          retention-days: 14
