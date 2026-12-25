@@ -96,8 +96,8 @@ use crate::scenes::transaction_policy::{
 };
 use crate::scenes::v2::{
     GOING_ON_STREAM_REASON, Orientation, Scene, SceneShows, first_scene_with_layout,
-    layout_is_freeform, layout_preset, layout_preset_label, layout_shows_screen,
-    shows_from_sources,
+    layout_draws_screen, layout_is_freeform, layout_preset, layout_preset_label,
+    layout_shows_screen, shows_from_sources,
 };
 use crate::scenes::view::{
     apply_camera_sources, apply_capture_sources, no_screen_layout_reason, same_capture_target,
@@ -592,9 +592,12 @@ pub struct ScreenFlagsInput<'a> {
 }
 
 /// `requestLayoutTransaction`'s `verticalLegScreen` and `retainScreen`
-/// (plan 231 D4, D18), exactly as the renderer computes them.
+/// (plan 231 D4, D18), as the renderer computes them, except for a screen its
+/// layout hides (W162): that is drawn nowhere, so it needs no capture for a
+/// vertical leg that hides it, and still needs one for a leg that shows it.
+/// Hidden in the program, it is never retained: only a layout with no place
+/// for a screen keeps a running capture for the switch back.
 pub fn transaction_screen_flags(input: &ScreenFlagsInput) -> ScreenFlags {
-    let program_draws_screen = layout_shows_screen(input.layout);
     let capture_off = input.sources.get("captureOff") == Some(&Value::Bool(true));
     let selects_screen = !capture_off
         && (truthy(input.sources.get("screenId")) || truthy(input.sources.get("windowId")));
@@ -604,12 +607,12 @@ pub fn transaction_screen_flags(input: &ScreenFlagsInput) -> ScreenFlags {
     }
     let vertical_leg_screen = input.live_method
         && input.session_active
-        && !program_draws_screen
+        && !layout_draws_screen(input.layout)
         && selects_screen
         && input.leg_scene.is_some_and(|scene| {
-            simulcast_armed(&leg_config) && layout_shows_screen(&scene.vertical)
+            simulcast_armed(&leg_config) && layout_draws_screen(&scene.vertical)
         });
-    let retain_screen = !program_draws_screen
+    let retain_screen = !layout_shows_screen(input.layout)
         && !vertical_leg_screen
         && !capture_off
         && same_capture_target(input.sources, &input.config["sources"])
@@ -3725,6 +3728,62 @@ mod tests {
         );
         // Nothing runs: nothing to keep.
         assert_eq!(input(None, false, false), ScreenFlags::default());
+    }
+
+    /// W162: hidden in the program, the screen is still captured for a
+    /// vertical stream that shows it, and for nothing else.
+    #[test]
+    fn a_hidden_screen_is_captured_only_for_a_vertical_stream_that_shows_it() {
+        let config = armed_config();
+        let hidden = |preset: &str| json!({"layoutPreset": preset, "sourceVisibility": {"camera": true, "capture": false}});
+        let flags = |layout: &Value, vertical: Value, armed: bool| {
+            let mut config = config.clone();
+            config["streamEnabled"] = json!(armed);
+            let mut scene = scene_with_vertical("vertical-camera-top");
+            scene.vertical = vertical;
+            transaction_screen_flags(&ScreenFlagsInput {
+                live_method: true,
+                session_active: true,
+                layout,
+                sources: &config["sources"],
+                config: &config,
+                leg_scene: Some(&scene),
+                screen_capture_running: true,
+            })
+        };
+        let shown = json!({"layoutPreset": "vertical-camera-top"});
+        let leg = ScreenFlags {
+            vertical_leg_screen: true,
+            retain_screen: false,
+        };
+        assert_eq!(flags(&hidden("screen-camera"), shown.clone(), true), leg);
+        assert_eq!(
+            flags(&hidden("screen-camera"), shown, false),
+            ScreenFlags::default(),
+            "no vertical stream"
+        );
+        assert_eq!(
+            flags(
+                &hidden("screen-camera"),
+                hidden("vertical-camera-top"),
+                true
+            ),
+            ScreenFlags::default(),
+            "hidden in both"
+        );
+        // A program with no place for a screen: a leg that hides it needs
+        // none, and the running capture is kept for the switch back.
+        assert_eq!(
+            flags(
+                &json!({"layoutPreset": "camera-only"}),
+                hidden("vertical-camera-top"),
+                true
+            ),
+            ScreenFlags {
+                vertical_leg_screen: false,
+                retain_screen: true
+            }
+        );
     }
 
     #[test]

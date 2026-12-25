@@ -2095,8 +2095,11 @@ fn preview_inputs<'a>(
     PreviewInputs {
         stats: Fields::of(telemetry.diagnostics.as_ref()),
         expects_camera: sources.text("cameraId").is_some_and(|id| !id.is_empty()),
-        expects_screen: sources.text("screenId").is_some_and(|id| !id.is_empty())
-            || sources.text("windowId").is_some_and(|id| !id.is_empty()),
+        // W162: `captureOff` is also how a screen its scene hides reads here
+        // (`sources_in_use`).
+        expects_screen: !sources.flag("captureOff")
+            && (sources.text("screenId").is_some_and(|id| !id.is_empty())
+                || sources.text("windowId").is_some_and(|id| !id.is_empty())),
         native_preview_surface_enabled,
         platform,
         camera: Fields::of(telemetry.preview_camera.as_ref()),

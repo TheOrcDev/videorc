@@ -492,6 +492,31 @@ pub fn layout_shows_screen(layout: &Value) -> bool {
     layout_is_freeform(layout) || preset_needs_screen(layout_preset(layout))
 }
 
+/// W162: the layout has a place for the screen, but the streamer hid it there
+/// ("Visible in scene" is off). Its capture stays closed, unlike a layout
+/// with no screen at all, which keeps a running one for the switch back
+/// (plan 231 D18).
+pub fn layout_hides_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout)
+        && layout.pointer("/sourceVisibility/capture") == Some(&Value::Bool(false))
+}
+
+/// The layout puts the screen on the picture.
+pub fn layout_draws_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout) && !layout_hides_screen(layout)
+}
+
+/// The sources a layout has to wait for: a screen it hides counts as Off.
+pub fn sources_in_use(sources: &Value, layout: &Value) -> Value {
+    let mut sources = sources.clone();
+    if layout_hides_screen(layout)
+        && let Value::Object(map) = &mut sources
+    {
+        map.insert("captureOff".into(), Value::Bool(true));
+    }
+    sources
+}
+
 /// `firstSceneWithLayout` (D14: where a remote's legacy `layoutPreset`
 /// goes). A Freeform arrangement is not its underlying layout.
 pub fn first_scene_with_layout<'a>(
