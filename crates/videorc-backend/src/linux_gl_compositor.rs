@@ -1534,6 +1534,20 @@ fn rgba_bytes(size: Size) -> u64 {
     u64::from(size.0) * u64::from(size.1) * 4
 }
 
+/// Whether the chip can hold every picture of a scene from one tick to the
+/// next. One it cannot would be uploaded whole on every tick.
+pub(crate) fn fits_the_source_cache(layers: &[GpuLayer]) -> bool {
+    let mut places = Vec::with_capacity(layers.len());
+    let mut bytes = 0;
+    for source in layers.iter().map(|layer| &layer.source) {
+        if !places.contains(&source.source_key) {
+            places.push(source.source_key);
+            bytes += rgba_bytes((source.width, source.height));
+        }
+    }
+    bytes <= CACHE_BYTES
+}
+
 fn valid_texture_size(size: Size, max_size: u32) -> bool {
     size.0 > 0
         && size.1 > 0
