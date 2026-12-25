@@ -3856,6 +3856,8 @@ fn ingest_pending(
     activity: &mut SourceActivity,
 ) -> bool {
     let epoch = placement.epoch;
+    // RED CHECK: read once, before a frame is taken in.
+    let red_delay = delay_frames();
     loop {
         match receiver.try_recv() {
             Ok(frame) => {
@@ -3876,7 +3878,7 @@ fn ingest_pending(
                 // Read for this very frame: the capture tells its age before it
                 // hands the frame over, and the microphone may have changed
                 // since the pass began.
-                let delay_frames = delay_frames();
+                let delay_frames = red_delay;
                 let clock = clock.get_or_insert_with(|| {
                     let clock = SourceClock::new(&frame, epoch).with_delay(delay_frames);
                     tracing::info!(
