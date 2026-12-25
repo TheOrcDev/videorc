@@ -708,6 +708,7 @@ impl ChromaKeyEdges {
     /// Whether source texel (`x`, `y`) of a `width`×`height` frame survives;
     /// its centre is tested, like the shaders test the sample position.
     #[inline]
+    #[cfg(test)]
     pub fn keeps_texel(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
         if self.is_none() {
             return true;
@@ -715,6 +716,21 @@ impl ChromaKeyEdges {
         let u = (f64::from(x) + 0.5) / f64::from(width.max(1));
         let v = (f64::from(y) + 0.5) / f64::from(height.max(1));
         self.keeps_uv(u, v)
+    }
+
+    /// [`Self::keeps_texel`] for a whole picture: which columns and which
+    /// rows are kept. A texel is kept when both are.
+    pub fn kept_columns_and_rows(&self, width: u32, height: u32) -> (Vec<bool>, Vec<bool>) {
+        let [u_min, v_min, u_max, v_max] = self.kept_uv();
+        let axis = |len: u32, min: f64, max: f64| -> Vec<bool> {
+            (0..len)
+                .map(|at| {
+                    let centre = (f64::from(at) + 0.5) / f64::from(len.max(1));
+                    self.is_none() || (centre >= min && centre <= max)
+                })
+                .collect()
+        };
+        (axis(width, u_min, u_max), axis(height, v_min, v_max))
     }
 
     #[inline]
@@ -894,6 +910,7 @@ pub fn chroma_key_alpha(spec: &ChromaKeySpec, r: u8, g: u8, b: u8) -> u8 {
 /// [`chroma_key_alpha`] for a colour in 0..=255 units that may be fractional
 /// (the neighbourhood mean). This f64 form is the reference the CPU path
 /// calls and the Metal and D3D11 shaders mirror in f32.
+#[cfg(test)]
 pub fn chroma_key_alpha_rgb(spec: &ChromaKeySpec, rgb: [f64; 3]) -> u8 {
     let Some((dir_cb, dir_cr)) = spec.key_direction() else {
         return 255;
@@ -915,6 +932,80 @@ pub fn chroma_key_alpha_rgb(spec: &ChromaKeySpec, rgb: [f64; 3]) -> u8 {
     };
     let eligibility = ((saturation - floor) / ramp).clamp(0.0, 1.0);
     (255.0 - eligibility * (255.0 - angle_alpha)).round() as u8
+}
+
+/// The key ready to judge a whole picture: `chroma_key_alpha_rgb` for one
+/// spec, the same alpha for every colour.
+///
+/// Almost every pixel is well inside the key's cone or well outside its
+/// ramp. There the cosine alone decides, and the angle (`acos`, the dear part
+/// of the key) is never taken. [`Self::COSINE_MARGIN`] keeps that away from
+/// the two limits: an angle's cosine moves by less than the angle does, so a
+/// cosine past a limit by the margin means an angle past it by at least as
+/// much, far more than all rounding here (about 1e-15).
+pub struct ChromaKeyJudge {
+    /// `None` when the key colour is grey: nothing keys.
+    direction: Option<(f64, f64)>,
+    max_angle_deg: f64,
+    band_deg: f64,
+    /// At or above: inside the cone.
+    cos_inside: f64,
+    /// At or below: past the ramp.
+    cos_outside: f64,
+}
+
+impl ChromaKeyJudge {
+    const COSINE_MARGIN: f64 = 1e-9;
+
+    pub fn new(spec: &ChromaKeySpec) -> Self {
+        let end_deg = spec.max_angle_deg + spec.band_deg.max(0.0);
+        // Outside 0..=180 degrees the cosine turns back: always the angle.
+        let limit = |angle_deg: f64, margin: f64, never: f64| {
+            if (0.0..=180.0).contains(&angle_deg) {
+                angle_deg.to_radians().cos() + margin
+            } else {
+                never
+            }
+        };
+        Self {
+            direction: spec.key_direction(),
+            max_angle_deg: spec.max_angle_deg,
+            band_deg: spec.band_deg,
+            cos_inside: limit(spec.max_angle_deg, Self::COSINE_MARGIN, f64::INFINITY),
+            cos_outside: limit(end_deg, -Self::COSINE_MARGIN, f64::NEG_INFINITY),
+        }
+    }
+
+    #[inline]
+    pub fn alpha(&self, rgb: [f64; 3]) -> u8 {
+        let Some((dir_cb, dir_cr)) = self.direction else {
+            return 255;
+        };
+        let (cb, cr, luma) = key_chroma_and_luma(rgb);
+        let saturation = (cb * cb + cr * cr).sqrt();
+        let (floor, ramp) = chroma_key_saturation_floor(luma);
+        if saturation <= floor {
+            return 255;
+        }
+        let cos_theta = ((cb * dir_cb + cr * dir_cr) / saturation).clamp(-1.0, 1.0);
+        if cos_theta <= self.cos_outside {
+            return 255;
+        }
+        let angle_alpha = if cos_theta >= self.cos_inside {
+            0.0
+        } else {
+            let theta_deg = cos_theta.acos().to_degrees();
+            if theta_deg <= self.max_angle_deg {
+                0.0
+            } else if self.band_deg <= 0.0 || theta_deg >= self.max_angle_deg + self.band_deg {
+                255.0
+            } else {
+                (theta_deg - self.max_angle_deg) / self.band_deg * 255.0
+            }
+        };
+        let eligibility = ((saturation - floor) / ramp).clamp(0.0, 1.0);
+        (255.0 - eligibility * (255.0 - angle_alpha)).round() as u8
+    }
 }
 
 /// Plan 229: the key judges a pixel by its neighbourhood, not alone.

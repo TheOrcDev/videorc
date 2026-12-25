@@ -87,10 +87,10 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyMatte,
-    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
-    SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
-    camera_box_layout, camera_chroma_key, camera_mask, chroma_key_alpha_rgb,
+    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyJudge,
+    ChromaKeyMatte, ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop,
+    SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
+    background_zoom_crop, camera_box_layout, camera_chroma_key, camera_mask,
     chroma_key_edge_despill_rgb, chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8,
     chroma_key_matte_cell, chroma_key_reduction_level, chroma_key_speck_cell,
     chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform, scene_source_fit,
@@ -17955,6 +17955,10 @@ impl KeyedLevelPlane {
         keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
+        let judge = ChromaKeyJudge::new(spec);
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(source.width, source.height);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
@@ -17991,19 +17995,10 @@ impl KeyedLevelPlane {
                         }
                         // The capture alpha threshold every CPU blit
                         // applies, and Hide edges (plan 227 B).
-                        if a < 16
-                            || !spec.edges.keeps_texel(
-                                x as u32,
-                                y as u32,
-                                source.width,
-                                source.height,
-                            )
-                        {
+                        if a < 16 || !kept_columns[x] || !kept_rows[y] {
                             continue;
                         }
-                        let alpha =
-                            f32::from(chroma_key_alpha_rgb(spec, judged.rgb(x as u32, y as u32)))
-                                / 255.0;
+                        let alpha = f32::from(judge.alpha(judged.rgb(x as u32, y as u32))) / 255.0;
                         sum[0] += f32::from(r) * alpha;
                         sum[1] += f32::from(g) * alpha;
                         sum[2] += f32::from(b) * alpha;

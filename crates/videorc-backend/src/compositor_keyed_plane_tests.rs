@@ -296,3 +296,110 @@ fn the_spill_zone_is_the_same_bit_for_bit() {
         }
     }
 }
+
+/// Every key a streamer can set, a few they can't, against every 8-bit
+/// colour on a grid of 5 (with 254 and 255) and neighbourhood means between.
+#[test]
+fn the_key_judges_every_colour_the_same() {
+    let steps: Vec<f64> = (0..=255u32)
+        .step_by(5)
+        .chain([1, 254])
+        .map(f64::from)
+        .collect();
+    let mut on_the_ramp = 0u32;
+    for key_rgb in [
+        [0u8, 255, 0],
+        [0, 0, 255],
+        [35, 128, 52],
+        [255, 0, 255],
+        [90, 90, 90],
+    ] {
+        for (max_angle_deg, band_deg) in [
+            (0.0, 0.0),
+            (24.0, 0.0),
+            (24.0, 4.8),
+            (60.0, 60.0),
+            (150.0, 30.0),
+            (170.0, 40.0),
+            (200.0, 5.0),
+            (-1.0, 3.0),
+        ] {
+            let spec = ChromaKeySpec {
+                max_angle_deg,
+                band_deg,
+                ..spec(key_rgb, crate::scene_geometry::ChromaKeyEdges::NONE)
+            };
+            let judge = ChromaKeyJudge::new(&spec);
+            for &r in &steps {
+                for &g in &steps {
+                    for &b in &steps {
+                        for rgb in [[r, g, b], [r + 0.38671875, g, b + 0.00390625]] {
+                            let was = crate::scene_geometry::chroma_key_alpha_rgb(&spec, rgb);
+                            on_the_ramp += u32::from(was > 0 && was < 255);
+                            assert_eq!(judge.alpha(rgb), was, "{spec:?} {rgb:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(on_the_ramp > 10_000, "{on_the_ramp}");
+}
+
+/// The colour with this CbCr and luma: `key_chroma_and_luma` solved for r, g
+/// and b (Cramer's rule).
+fn colour_of(cb: f64, cr: f64, luma: f64) -> [f64; 3] {
+    let rows = [
+        [-43.0, -85.0, 128.0],
+        [128.0, -107.0, -21.0],
+        [77.0, 150.0, 29.0],
+    ];
+    let wanted = [cb * 256.0, cr * 256.0, luma * 256.0];
+    let determinant = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    std::array::from_fn(|channel| {
+        let mut with = rows;
+        for (row, value) in with.iter_mut().zip(wanted) {
+            row[channel] = value;
+        }
+        determinant(with) / determinant(rows)
+    })
+}
+
+/// Colours right at the two limits, where the cosine alone must not decide.
+#[test]
+fn the_key_judges_the_cones_edge_the_same() {
+    for (max_angle_deg, band_deg) in [(24.0f64, 4.8f64), (24.0, 0.0), (0.6, 0.6), (60.0, 60.0)] {
+        let spec = ChromaKeySpec {
+            max_angle_deg,
+            band_deg,
+            ..spec([0, 255, 0], crate::scene_geometry::ChromaKeyEdges::NONE)
+        };
+        let judge = ChromaKeyJudge::new(&spec);
+        let (dir_cb, dir_cr) = spec.key_direction().unwrap();
+        // 40 units strong at luma 120: past the saturation ramp, so the
+        // angle alone decides.
+        let at_angle = |angle_deg: f64| {
+            let (sin, cos) = angle_deg.to_radians().sin_cos();
+            let (cb, cr) = (dir_cb * cos - dir_cr * sin, dir_cb * sin + dir_cr * cos);
+            colour_of(cb * 40.0, cr * 40.0, 120.0)
+        };
+        assert_eq!(judge.alpha(at_angle(max_angle_deg - 1e-3)), 0);
+        assert_eq!(judge.alpha(at_angle(max_angle_deg + band_deg + 1e-3)), 255);
+        for limit in [max_angle_deg, max_angle_deg + band_deg] {
+            for off in [0.0, 1e-15, 1e-12, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-3, 0.1] {
+                for sign in [-1.0, 1.0] {
+                    let rgb = at_angle(limit + sign * off);
+                    assert_eq!(
+                        judge.alpha(rgb),
+                        crate::scene_geometry::chroma_key_alpha_rgb(&spec, rgb),
+                        "{max_angle_deg}+{band_deg} at {limit} {sign}{off}"
+                    );
+                }
+            }
+        }
+    }
+}
