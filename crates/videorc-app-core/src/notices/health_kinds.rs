@@ -369,6 +369,7 @@ pub const HEALTH_KINDS: &[(&str, HealthRow)] = &[
     ("recording-startup-cadence-unsteady", HealthRow::Custom),
     ("recording-output-stepped-down", HealthRow::Custom),
     ("recording-degraded", HealthRow::Custom),
+    ("sound-missing", HealthRow::Custom),
     ("microphone-capture-worker-fallback", HealthRow::Custom),
     ("microphone-capture-worker-unavailable", HealthRow::Custom),
     ("recording-startup-barrier-timeout", HealthRow::Custom),

@@ -12647,6 +12647,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                             observation.output_stalls,
                             observation.silence_events,
                             observation.denoise_events,
+                            observation
+                                .sound_missing_ms
+                                .and_then(|ms| sound_missing_message(active, ms, false)),
                             active.stop_requested,
                         )
                     })
@@ -12671,6 +12674,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             output_stalls,
             silence_events,
             denoise_events,
+            sound_missing,
             stop_requested,
         )) = counters
         else {
@@ -12709,6 +12713,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
         }
         for report in &output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -12982,6 +12989,60 @@ fn audio_output_stalled_message(report: &crate::session_audio::OutputStallReport
         report.duration_ms as f64 / 1_000.0,
         report.lost_ms as f64 / 1_000.0
     )
+}
+
+/// W162: sound is missing because this computer is too slow. The app shows it
+/// during the take, beside "Recording is falling behind".
+const SOUND_MISSING_CODE: &str = "sound-missing";
+
+fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: &str) {
+    let _ = emit_health_event(
+        state,
+        Some(session_id),
+        HealthLevel::Warn,
+        SOUND_MISSING_CODE,
+        message,
+    );
+}
+
+/// `None` for a session nobody keeps: Clips alone, or the performance check.
+fn sound_missing_message(
+    active: &ActiveRecording,
+    missing_ms: u64,
+    finished: bool,
+) -> Option<String> {
+    (!active.replay_only && !active.performance_check).then(|| {
+        sound_missing_words(
+            missing_ms,
+            active.output_path.is_some(),
+            active.stream_url.is_some(),
+            finished,
+        )
+    })
+}
+
+/// Free of device words, so the health row links no permission pane.
+fn sound_missing_words(missing_ms: u64, records: bool, streams: bool, finished: bool) -> String {
+    let seconds = ((missing_ms + 500) / 1_000).max(1);
+    let sound = if seconds == 1 {
+        "1 second of sound is".to_string()
+    } else {
+        format!("{seconds} seconds of sound are")
+    };
+    let take = match (records, streams) {
+        (true, true) => "your stream and its recording",
+        (false, true) => "your stream",
+        _ => "this recording",
+    };
+    if finished {
+        format!(
+            "This computer couldn't keep up, so about {sound} missing from {take}. Next time, close other apps or choose a lower resolution in Output settings."
+        )
+    } else {
+        format!(
+            "This computer can't keep up, so about {sound} missing from {take} so far. Close other apps, or choose a lower resolution in Output settings."
+        )
+    }
 }
 
 /// Plan 076: the microphone's timeline loss ended; it never stopped.
@@ -13796,6 +13857,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
+                    unreported_sound_missing: observation
+                        .sound_missing_ms
+                        .and_then(|ms| sound_missing_message(active, ms, true)),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14180,6 +14244,9 @@ async fn monitor_session(
         }
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &native_audio_stats.unreported_sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -16749,6 +16816,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
+    /// What the take's missing sound came to, when the sampler last said less.
+    unreported_sound_missing: Option<String>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -34848,6 +34917,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_sound_is_said_with_how_much_and_where() {
+        assert_eq!(
+            sound_missing_words(1_200, true, false, false),
+            "This computer can't keep up, so about 1 second of sound is missing from this recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(4_600, true, true, false),
+            "This computer can't keep up, so about 5 seconds of sound are missing from your stream and its recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(12_000, false, true, true),
+            "This computer couldn't keep up, so about 12 seconds of sound are missing from your stream. Next time, close other apps or choose a lower resolution in Output settings."
+        );
+    }
+
+    /// Clips alone and the performance check keep no take to warn about.
+    #[test]
+    fn missing_sound_is_said_only_for_a_take() {
+        let mut active = test_active_recording_stub("sound-missing");
+        assert!(sound_missing_message(&active, 2_000, false).is_some());
+        active.replay_only = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+        active.replay_only = false;
+        active.performance_check = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+    }
+
+    #[test]
     fn audio_output_stalled_message_names_no_platform() {
         // #1175: the warning reached Windows testers as "this Mac was busy".
         let message = audio_output_stalled_message(&crate::session_audio::OutputStallReport {
@@ -35840,6 +35937,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
+            unreported_sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
