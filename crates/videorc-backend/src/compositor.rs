@@ -17776,6 +17776,13 @@ fn blit_linear_rgba_to_yuv420p(
     blit(source, dest, canvas, fit, options, draw);
 }
 
+/// Never merged: which deliberate mistake to make, from `W211_BREAK`.
+fn broken(which: u8) -> bool {
+    static BREAK: std::sync::LazyLock<Option<u8>> =
+        std::sync::LazyLock::new(|| std::env::var("W211_BREAK").ok()?.parse().ok());
+    *BREAK == Some(which)
+}
+
 /// A band shorter than this is not worth a task of its own.
 const LINEAR_BAND_MIN_ROWS: usize = 16;
 
@@ -17797,6 +17804,7 @@ fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: b
     // none, and nothing to draw.
     let Some(columns) = (draw_left..draw_right)
         .map(|dest_x| {
+            let dest_x = (dest_x + usize::from(broken(2))).min(draw_right - 1);
             linear_source_tap(
                 dest_x as u32,
                 fit.x,
@@ -17862,6 +17870,7 @@ fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: b
                 let right = (left..draw_right)
                     .rfind(allowed)
                     .map_or(left, |last| last + 1);
+                let right = right - usize::from(broken(5));
                 let run = (left - draw_left) * 4..(right - draw_left) * 4;
                 let length = run.len();
                 let (first, second) = mixed_across.rows(tap);
@@ -17882,8 +17891,11 @@ fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: b
                 // run starts on an odd one, that block's sample is outside it
                 // and keeps its chroma.
                 if dest_y.is_multiple_of(2) {
-                    let skipped = left % 2;
-                    let uv = left.div_ceil(2)..right.div_ceil(2);
+                    let (skipped, uv) = if broken(3) {
+                        (0, left / 2..right.div_ceil(2))
+                    } else {
+                        (left % 2, left.div_ceil(2)..right.div_ceil(2))
+                    };
                     let uv_row = row / 2 * uv_width;
                     chroma_row::<R, B, BLACK>(
                         &mut u_rows[uv_row..][uv.clone()],
@@ -17920,6 +17932,9 @@ impl<'a> MixedAcross<'a> {
     fn rows(&mut self, tap: LinearTap) -> (&[u16], &[u16]) {
         let first = self.slot(tap.first, tap.second);
         let second = self.slot(tap.second, tap.first);
+        if broken(1) {
+            return (&self.rows[second], &self.rows[first]);
+        }
         (&self.rows[first], &self.rows[second])
     }
 
@@ -17929,7 +17944,7 @@ impl<'a> MixedAcross<'a> {
         if let Some(slot) = self.held.iter().position(|held| *held == Some(wanted)) {
             return slot;
         }
-        let slot = usize::from(self.held[0] == Some(needed));
+        let slot = usize::from(!broken(4) && self.held[0] == Some(needed));
         let texels = &self.texels[wanted as usize * self.source_width..][..self.source_width];
         mix_across(&mut self.rows[slot], texels, self.columns);
         self.held[slot] = Some(wanted);
