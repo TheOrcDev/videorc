@@ -9,6 +9,7 @@ use gpui::{
     AnyElement, Image, ImageFormat, ImageSource, IntoElement, ObjectFit, div, img, prelude::*, px,
 };
 use videorc_app_core::chat::images::{self, ImageKind};
+use videorc_app_core::stream_manager::links::ChatLink;
 use videorc_app_core::stream_manager::rows::{Gif, Piece};
 use videorc_kit::badge::{Badge, BadgeVariant};
 
@@ -264,10 +265,14 @@ pub fn message_body(
     // Studio compact = 64 px GIF slot; Stream Manager comfortable = 96 px.
     gif_height_px: f32,
 ) -> AnyElement {
-    message_body_observed(pieces, gifs, pictures, text_px, gif_height_px, None)
+    message_body_observed(pieces, gifs, pictures, text_px, gif_height_px, None, None)
 }
 
 pub type ImageObserver<'a> = dyn Fn(&str, &'static str, AnyElement) -> AnyElement + 'a;
+
+/// Puts a link's own right-click menu around its drawn words, by the piece's
+/// place in the message.
+pub type LinkMenu<'a> = dyn Fn(usize, &ChatLink, AnyElement) -> AnyElement + 'a;
 
 pub fn message_body_observed(
     pieces: &[Piece],
@@ -276,6 +281,7 @@ pub fn message_body_observed(
     text_px: f32,
     gif_height_px: f32,
     observer: Option<&ImageObserver<'_>>,
+    link_menu: Option<&LinkMenu<'_>>,
 ) -> AnyElement {
     // Text and links go in word by word (#2942): one flex item per piece is
     // laid out at its one-line width and runs off the row, while words wrap
@@ -295,8 +301,22 @@ pub fn message_body_observed(
                 }
             }
             Piece::Link(link) => {
+                // A link holds no spaces, so it is one word and one menu.
                 for word in words(&link.text) {
-                    line = line.child(word_div(word, text_px).underline());
+                    // The words' own line height, or the link sits above them.
+                    let word = word_div(word, text_px)
+                        .line_height(px(text_px + 5.))
+                        .underline();
+                    line = line.child(match link_menu {
+                        // The menu stands beside the underlined word, not in
+                        // it, or its own rows would be underlined too.
+                        Some(menu) => div()
+                            .min_w(px(0.))
+                            .debug_selector(|| format!("chat-link-{index}"))
+                            .child(menu(index, link, word.into_any_element()))
+                            .into_any_element(),
+                        None => word.into_any_element(),
+                    });
                 }
             }
             Piece::Emote {

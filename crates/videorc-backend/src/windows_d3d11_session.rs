@@ -6287,6 +6287,7 @@ mod runtime {
             kind: SourceKind::Camera,
             device_id: Some("camera:A".into()),
             protected_overlay_window_ids: vec![],
+            camera: Some(Default::default()),
         };
         state
             .live_source_switch

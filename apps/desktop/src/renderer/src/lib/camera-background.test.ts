@@ -7,6 +7,7 @@ import {
   CAMERA_BACKGROUND_MIGRATION_SETTLES,
   CAMERA_BACKGROUND_MIGRATION_VERSION,
   cameraBackgroundForRoom,
+  savedCameraName,
   cameraBackgroundLayout,
   cameraOutputLayout,
   DEFAULT_CAMERA_BACKGROUND,
@@ -686,6 +687,19 @@ describe('plan 279 M1 twin camera background and look continuity', () => {
       background: blur
     })
     expect(cameraBackgroundForRoom(T2, twinDevices, savedT2Off)).toStrictEqual(off)
+  })
+
+  it('knows a camera that is not listed by the name saved with it', () => {
+    // Ids that hold no name, as on a Mac.
+    const [desk, moved] = ['camera:avfoundation:one', 'camera:avfoundation:two']
+    const saved = saveCameraBackground({}, [cam(desk, 'Desk (1)')], desk, blur)
+    const sources = { cameraId: moved, cameraName: 'Desk (2)' }
+    const read = (name?: string) => cameraBackgroundForRoom(moved, [], saved, name)
+    expect(read()).toBeNull()
+    expect(read(savedCameraName(moved, sources))).toStrictEqual(blur)
+    const wanted = { cameraId: LEG, wantedCameraId: moved, wantedCameraName: 'Desk (2)' }
+    expect(read(savedCameraName(moved, wanted))).toStrictEqual(blur)
+    expect(savedCameraName(desk, sources)).toBeUndefined()
   })
 
   it('keeps blur and look across twin id changes, startup with both twins, and Linux port swaps', () => {

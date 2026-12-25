@@ -141,7 +141,7 @@ impl ActivityPane {
         let messages: Vec<Arc<LiveChatMessage>> = chat.messages.iter().cloned().collect();
         let destination_events = board.destination_events.clone();
         let audience = board.audience.clone();
-        let items = activity_items(&messages, &destination_events, audience.as_ref());
+        let items = activity_items(&messages, &destination_events);
         if let Some(studio) = studio.as_ref() {
             let mut events = studio.backend().subscribe();
             cx.spawn(async move |this, cx| {
@@ -423,11 +423,7 @@ impl ActivityPane {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.items = activity_items(
-            &self.messages,
-            &self.destination_events,
-            self.audience.as_ref(),
-        );
+        self.items = activity_items(&self.messages, &self.destination_events);
         self.schedule_time_tick(cx);
         cx.notify();
     }
@@ -751,18 +747,7 @@ fn activity_capability_note(
 ) -> Option<String> {
     let mut notes: Vec<&str> = Vec::new();
     if platforms.contains(&"x") {
-        let named = audience.is_some_and(|a| {
-            a.platforms.iter().any(|entry| {
-                entry.platform == "x"
-                    && entry.named_follows_since.is_some()
-                    && entry.named_follows_until.is_none()
-            })
-        });
-        notes.push(if named {
-            "X doesn't share tips."
-        } else {
-            "X doesn't share tips. New X followers show as a count."
-        });
+        notes.push("X doesn't share tips.");
     }
     if platforms.contains(&"kick") {
         notes.push("Kick shows each new follow but doesn't share a follower total.");
@@ -800,7 +785,6 @@ fn copy_activity_text(item: &ActivityItem) -> String {
 enum ActivityRowActionKind {
     ShowOnStream,
     ThankInChat,
-    ReconnectTwitch,
     Copy,
 }
 
@@ -823,12 +807,6 @@ fn activity_row_action_specs(
     }
     if !destination && item.kind != ActivityKind::Announcement {
         actions.push((ActivityRowActionKind::ThankInChat, "Thank in chat"));
-    }
-    if item.unnamed && item.platform == "twitch" {
-        actions.push((
-            ActivityRowActionKind::ReconnectTwitch,
-            TWITCH_RECONNECT_LABEL,
-        ));
     }
     actions.push((ActivityRowActionKind::Copy, "Copy"));
     actions
@@ -878,9 +856,7 @@ fn parse_filter(id: &str) -> Option<ActivityFilter> {
 /// Gold") is the row's one line; its sentence ("Redeemed Hydrate the Orc ·
 /// 500 Orc Gold") says the same thing again, so it is the fact's tooltip
 /// and never a second line (coordinator call, owner list item 5). A row
-/// with no short fact (a count of followers nobody named) shows what its
-/// sentence adds to the name under it ("X didn't say who followed."),
-/// because that is where its reason lives.
+/// with no short fact shows its sentence under the name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RowTextLayout {
     body: Option<String>,
@@ -889,18 +865,8 @@ struct RowTextLayout {
 
 fn row_text_layout(item: &ActivityItem) -> RowTextLayout {
     if item.short.is_empty() {
-        // A count row's sentence opens with its count ("1 new follower.",
-        // "3 new followers."), which the name already says.
-        let rest = match item.line.strip_prefix(item.name.as_str()) {
-            Some(rest) => rest.trim_start_matches(['.', ' ']),
-            None if item.unnamed => item
-                .line
-                .split_once(". ")
-                .map_or(item.line.as_str(), |(_, reason)| reason),
-            None => item.line.as_str(),
-        };
         return RowTextLayout {
-            body: (!rest.is_empty()).then(|| rest.to_string()),
+            body: (!item.line.is_empty()).then(|| item.line.clone()),
             hint: None,
         };
     }
@@ -948,7 +914,6 @@ fn activity_row(
             let (id, icon_name) = match kind {
                 ActivityRowActionKind::ShowOnStream => ("show", IconName::Broadcast),
                 ActivityRowActionKind::ThankInChat => ("thank", IconName::PaperPlaneRight),
-                ActivityRowActionKind::ReconnectTwitch => ("follow-names", IconName::UserCircle),
                 ActivityRowActionKind::Copy => ("copy", IconName::Copy),
             };
             let copy_payload = copy_payload.clone();
@@ -960,9 +925,6 @@ fn activity_row(
             KebabMenuItem::new(id, label, move |_, app| match kind {
                 ActivityRowActionKind::Copy => {
                     app.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                }
-                ActivityRowActionKind::ReconnectTwitch => {
-                    crate::app::shell::open_destination_in_main("twitch".to_string(), app);
                 }
                 ActivityRowActionKind::ShowOnStream => {
                     if let Some(msg_id) = message_id.as_deref() {
@@ -1254,7 +1216,7 @@ mod tests {
     use super::*;
     use videorc_app_core::stream_manager::dashboard::PlatformAudience;
 
-    fn sample_item(kind: ActivityKind, platform: &str, unnamed: bool) -> ActivityItem {
+    fn sample_item(kind: ActivityKind, platform: &str) -> ActivityItem {
         ActivityItem {
             id: "item-1".into(),
             kind,
@@ -1269,21 +1231,18 @@ mod tests {
             at: "2026-11-30T00:05:00Z".into(),
             message_id: Some("msg-1".into()),
             gift: false,
-            unnamed,
-            follows: 0,
         }
     }
 
     /// Item 5: a redeem says its reward and cost once; the sentence that
-    /// repeats them is the fact's tooltip. A count nobody named keeps its
-    /// reason under the name, without saying the count twice.
+    /// repeats them is the fact's tooltip.
     #[test]
     fn a_row_says_its_fact_once() {
         let redeem = ActivityItem {
             kind: ActivityKind::Redemption,
             short: "Hydrate the Orc · 500 Orc Gold".into(),
             line: "Redeemed Hydrate the Orc · 500 Orc Gold".into(),
-            ..sample_item(ActivityKind::Redemption, "twitch", false)
+            ..sample_item(ActivityKind::Redemption, "twitch")
         };
         assert_eq!(
             row_text_layout(&redeem),
@@ -1295,31 +1254,9 @@ mod tests {
         let same = ActivityItem {
             short: "Announcement".into(),
             line: "Announcement".into(),
-            ..sample_item(ActivityKind::Announcement, "twitch", false)
+            ..sample_item(ActivityKind::Announcement, "twitch")
         };
         assert_eq!(row_text_layout(&same).hint, None);
-        let unnamed = ActivityItem {
-            name: "3 new followers".into(),
-            short: String::new(),
-            line: "3 new followers. X didn't say who followed.".into(),
-            ..sample_item(ActivityKind::Follow, "x", true)
-        };
-        assert_eq!(
-            row_text_layout(&unnamed),
-            RowTextLayout {
-                body: Some("X didn't say who followed.".into()),
-                hint: None,
-            }
-        );
-        let one = ActivityItem {
-            name: "New follower".into(),
-            line: "1 new follower. X didn't say who followed.".into(),
-            ..unnamed.clone()
-        };
-        assert_eq!(
-            row_text_layout(&one).body.as_deref(),
-            Some("X didn't say who followed.")
-        );
         assert_eq!(
             row_words(&redeem, "2 min ago"),
             "ViewerOne, Redeemed Hydrate the Orc · 500 Orc Gold, 2 min ago, Twitch"
@@ -1332,7 +1269,7 @@ mod tests {
     fn the_time_tick_sleeps_until_the_soonest_label_changes() {
         let at = |at: &str| ActivityItem {
             at: at.into(),
-            ..sample_item(ActivityKind::Follow, "twitch", false)
+            ..sample_item(ActivityKind::Follow, "twitch")
         };
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:30Z")
             .unwrap()
@@ -1372,24 +1309,20 @@ mod tests {
         assert!(!twitch_needs_bits_points(&["youtube"], Some(&audience)));
         let note = activity_capability_note(&["twitch"], Some(&audience)).unwrap();
         assert!(note.contains("Twitch names each follower once you allow it."));
+        assert_eq!(
+            activity_capability_note(&["x"], None).as_deref(),
+            Some("X doesn't share tips.")
+        );
     }
 
     #[test]
     fn row_actions_and_copy_text_match_electron_contract() {
-        let item = sample_item(ActivityKind::Follow, "twitch", true);
+        let item = sample_item(ActivityKind::Follow, "twitch");
         let actions: Vec<&str> = activity_row_action_specs(&item, RowPhase::Idle)
             .into_iter()
             .map(|(_, label)| label)
             .collect();
-        assert_eq!(
-            actions,
-            vec![
-                "Show on stream",
-                "Thank in chat",
-                "Reconnect Twitch",
-                "Copy"
-            ]
-        );
+        assert_eq!(actions, vec!["Show on stream", "Thank in chat", "Copy"]);
         let live_actions: Vec<&str> = activity_row_action_specs(&item, RowPhase::Live)
             .into_iter()
             .map(|(_, label)| label)
@@ -1402,7 +1335,7 @@ mod tests {
 
         let dest = ActivityItem {
             message_id: None,
-            ..sample_item(ActivityKind::DestinationFailed, "youtube", false)
+            ..sample_item(ActivityKind::DestinationFailed, "youtube")
         };
         let dest_actions: Vec<&str> = activity_row_action_specs(&dest, RowPhase::Idle)
             .into_iter()

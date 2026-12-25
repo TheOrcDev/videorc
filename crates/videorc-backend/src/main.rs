@@ -25568,6 +25568,17 @@ mod tests {
         screen_off["screenId"] = serde_json::Value::Null;
         let mut window = screen_off.clone();
         window["windowId"] = json!("window:screencapturekit:7");
+        // A second camera, in a two-camera layout and added in Freeform, and
+        // the close-up of the one on stream.
+        let mut two_cameras = sources_json.clone();
+        two_cameras["cameras"] = json!(["camera:avfoundation-native:camera-2"]);
+        let mut dual_split = layout_json.clone();
+        dual_split["layoutPreset"] = json!("dual-split");
+        let mut freeform = layout_json.clone();
+        freeform["arrangementMode"] = json!("freeform");
+        let framing = json!({ "zoomPct": 160, "offsetX": 55, "offsetY": 0 });
+        let mut close_up = layout_json.clone();
+        close_up["cameraCloseUp"] = framing.clone();
         let order: Vec<String> = scene.sources.iter().rev().map(|s| s.id.clone()).collect();
         let changes = [
             (
@@ -25585,6 +25596,22 @@ mod tests {
             (
                 "scene.layout.apply_live",
                 json!({ "intentId": 94, "sources": window, "layout": layout_json }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 95, "sources": two_cameras, "layout": dual_split }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 96, "sources": two_cameras, "layout": freeform }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 97, "sources": sources_json, "layout": close_up }),
+            ),
+            (
+                "compositor.cameraCut",
+                json!({ "cameraId": "camera:avfoundation-native:camera-1", "closeUp": framing }),
             ),
             (
                 "compositor.cameraCut",
@@ -25632,7 +25659,7 @@ mod tests {
             session.replay_only = ring;
             session.set_accepts_live_scene_edits_for_test(!ring);
             *state.recording.lock().await = Some(session);
-            for (method, params) in &changes[5..] {
+            for (method, params) in &changes[9..] {
                 let text = json!({ "id": method, "method": method, "params": params }).to_string();
                 let response =
                     handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;

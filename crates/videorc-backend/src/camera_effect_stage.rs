@@ -1057,6 +1057,7 @@ fn publish_output(
         None,
         pixel_buffer,
     );
+    frame.mark_camera_picture(crate::frame_store::CameraPicture::Safe);
     guard.effect.published = Some((frame.storage_identity(), stage));
 }
 
@@ -1213,6 +1214,10 @@ impl Worker {
                 if let Some(shared) = shared.upgrade() {
                     let mut guard = lock_shared(&shared);
                     if guard.effect.generation == generation {
+                        tracing::warn!(
+                            "Camera {} stays covered: its background effect can't run here ({reason}). Background set to Off shows the camera.",
+                            guard.last_guard.camera_id()
+                        );
                         guard.effect.unavailable = Some(reason);
                     }
                 }
