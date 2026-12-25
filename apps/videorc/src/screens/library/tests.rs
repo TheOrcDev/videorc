@@ -368,7 +368,11 @@ fn a_locked_select_all_says_why_and_moves_no_row(cx: &mut TestAppContext) {
                 return shown;
             }
             first = first.or(now);
-            shown += usize::from(window.debug_bounds("held-reason").is_some());
+            if let Some(reason) = window.debug_bounds("held-reason") {
+                shown += 1;
+                let size = reason.size;
+                assert!(size.width > size.height * 3., "a line, no column: {size:?}");
+            }
         }
         panic!("Tab never came round");
     };

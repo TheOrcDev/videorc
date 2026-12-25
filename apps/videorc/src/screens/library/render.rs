@@ -296,10 +296,16 @@ fn held(
     // drawn here, over the rows, so it takes no room from them.
     let shown = focused.then(|| {
         let words = window
-            .use_keyed_state(reason, cx, |window, cx| tooltip(reason)(window, cx))
+            .use_keyed_state(
+                SharedString::from(format!("library-held-{reason}")),
+                cx,
+                |window, cx| tooltip(reason)(window, cx),
+            )
             .read(cx)
             .clone();
-        div().absolute().top(px(22.)).left_0().child(
+        // As wide as a tooltip gets: the words wrap to this box, and the
+        // cell itself is only as wide as the checkbox.
+        div().absolute().top(px(22.)).left_0().w(px(320.)).child(
             gpui::deferred(
                 gpui::anchored()
                     .snap_to_window_with_margin(px(8.))
