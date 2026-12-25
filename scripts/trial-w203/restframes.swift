@@ -3,6 +3,7 @@
 // no focus and no clicks, sends no events, and uses no screen recording, camera, microphone, network or file.
 // Once a second it asks for a picture, as the app does: its CAMetalDisplayLink is paused while there is nothing to
 // draw and woken for the next one. It prints the milliseconds each picture took, or "-" where none came in that second.
+// "h" is a second in which macOS counted the window as hidden or a display slept: that one says nothing.
 import AppKit
 import Metal
 import QuartzCore
@@ -28,6 +29,7 @@ final class Probe: NSObject, CAMetalDisplayLinkDelegate {
     var link: CAMetalDisplayLink!
     var askedAt: Double?
     var took: [Int?] = []
+    var hidden: Set<Int> = []
 
     func start(in view: NSView) {
         layer.device = device
@@ -82,6 +84,9 @@ let view = window.contentView!
 view.wantsLayer = true
 window.orderFrontRegardless()
 let probe = Probe()
+func hiddenNow() -> Bool {
+    !window.occlusionState.contains(.visible) || CGDisplayIsAsleep(CGMainDisplayID()) != 0
+}
 probe.start(in: view)
 
 // The spot moves only in the second part, inside this window.
@@ -102,23 +107,40 @@ Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
 let parts: [(name: String, wakes: Int, moves: Bool)] = [("resting", 30, false), ("beside a moving spot", 8, true), ("resting again", 10, false)]
 var part = 0
 var missed: [Int] = []
-Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
+var hiddenSeconds = 0
+Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+    // Seen at the start of a second and at its end.
+    if !probe.took.isEmpty && hiddenNow() { probe.hidden.insert(probe.took.count - 1) }
     if probe.took.count == parts[part].wakes {
-        let came = probe.took.compactMap { $0 }.count
-        let each = probe.took.map { $0.map(String.init) ?? "-" }.joined(separator: " ")
-        let seen = window.occlusionState.contains(.visible)
-        print("\(parts[part].name): \(came) of \(parts[part].wakes) pictures came, ms: \(each); window visible: \(seen)")
-        missed.append(parts[part].wakes - came)
+        let results = probe.took.enumerated().map { n, ms -> String in
+            ms.map(String.init) ?? (probe.hidden.contains(n) ? "h" : "-")
+        }
+        let lost = results.filter { $0 == "-" }.count
+        print("\(parts[part].name): \(probe.took.compactMap { $0 }.count) of \(parts[part].wakes) pictures came, \(lost) missed, \(probe.hidden.count) seconds hidden; ms: \(results.joined(separator: " "))")
+        missed.append(lost)
+        hiddenSeconds += probe.hidden.count
         part += 1
         if part == parts.count {
-            print(missed[0] + missed[2] == 0 ? "RESULT: no picture missed while resting" : "RESULT: \(missed[0] + missed[2]) of 40 pictures missed while resting, \(missed[1]) of 8 beside a moving spot")
+            let resting = missed[0] + missed[2]
+            if hiddenSeconds > 0 {
+                print("RESULT: NO ANSWER, the window was hidden or the display slept for \(hiddenSeconds) seconds")
+            } else if missed[1] > 1 {
+                // One may still be lost while the pictures come back.
+                print("RESULT: NO ANSWER, the control failed: \(missed[1]) of 8 missed beside a moving spot")
+            } else if resting > 0 {
+                print("RESULT: MISSED A PICTURE, \(resting) of 40 while resting, \(missed[1]) of 8 beside a moving spot")
+            } else {
+                print("RESULT: FINE, 0 of 40 missed while resting, \(missed[1]) of 8 beside a moving spot")
+            }
             exit(0)
         }
         probe.took = []
+        probe.hidden = []
         probe.askedAt = nil
         moving = parts[part].moves
         if moving { view.layer!.addSublayer(spot) } else { spot.removeFromSuperlayer() }
     }
     probe.ask()
+    if hiddenNow() { probe.hidden.insert(probe.took.count - 1) }
 }
 app.run()
