@@ -48,7 +48,12 @@ jobs:
           node-version: 24
 
       - name: Cache pinned Linux FFmpeg
-        uses: actions/cache@v4
+        # Only main saves it (the step after the fetch). Every pull request
+        # used to store its own 355 MB copy when main's was gone: four at once
+        # on 2026-12-24, which pushed the repository over GitHub's 10 GB limit
+        # and main's Windows build cache out.
+        id: linux-ffmpeg
+        uses: actions/cache/restore@v4
         with:
           path: |
             vendor/ffmpeg/_build
@@ -62,6 +67,15 @@ jobs:
         # This executes the staged Linux binary and fails closed unless its
         # configure flags and encoder table prove LGPL-only VAAPI + OpenH264.
         run: node scripts/fetch-ffmpeg-linux.mjs
+
+      - name: Cache pinned Linux FFmpeg for later runs (main only)
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.linux-ffmpeg.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/ffmpeg/_build
+            vendor/ffmpeg/linux-x64
+          key: ${{ steps.linux-ffmpeg.outputs.cache-primary-key }}
 
       - name: Install backend and GPUI platform headers
         # The Plan 260 workspace gate compiles GPUI as well as the backend.

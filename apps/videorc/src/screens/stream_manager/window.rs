@@ -326,6 +326,21 @@ pub fn remote_place(cx: &App) -> RemoteStreamManager {
     place
 }
 
+/// Whether the streamer can see the window (`commentsWindow.open &&
+/// commentsWindow.visible`), as its last placement or native event said.
+pub fn showing(cx: &App) -> bool {
+    cx.try_global::<Open>()
+        .is_some_and(|open| open.window.is_some() && open.place.visible)
+}
+
+/// Calls `then` whenever what [`showing`] reads may have changed.
+pub fn on_showing<T: 'static>(
+    cx: &mut Context<T>,
+    then: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) {
+    cx.observe_global::<Open>(then).detach();
+}
+
 fn current_screen_frame(
     window: &Window,
     cx: &App,
@@ -538,6 +553,8 @@ pub struct StreamManager {
     hide_method: HideMethod,
     /// Hide screen (frost) state from `screen.privacy.*`.
     privacy: HeardScreenPrivacy,
+    /// Hears Hide screen for as long as the window lives.
+    _privacy_follow: Option<gpui::Task<()>>,
     /// `None` while loading; empty when Images has none.
     banners: Option<Vec<BannerRow>>,
     /// `None` while loading; empty when Sounds has none.
@@ -545,6 +562,10 @@ pub struct StreamManager {
     /// The invisibility smoke's marker: the window painted edge to edge in
     /// one colour the artifact gate looks for (`comments-window-set-smoke-marker`).
     smoke_marker: Option<gpui::Hsla>,
+    /// How often this window was drawn since it opened: its root view renders
+    /// once a draw. `comments-window-state` reports it, as
+    /// `main-window-state` reports `shellRenders` for the main window.
+    renders: u64,
     focus: FocusHandle,
     _tab_focus: Subscription,
     _bounds: Subscription,
@@ -698,13 +719,15 @@ impl StreamManager {
                     let (board, items, follows) = board_and_activity(&board, &sm.studio);
                     let pace = chat_per_minute(sm.studio.live_chat_now().messages.as_slice(), now);
                     let next = StatsView::from_dashboard(&board, &follows, pace, now);
-                    let changed = sm.stats != next || sm.facts.live != live;
+                    let mut changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
                     sm.facts.marker = !sm.facts.in_history;
                     let activity_total = items.len();
                     if activity_total != sm.activity_total {
                         sm.activity_total = activity_total;
+                        // The tab's count: no pane redraws for it.
+                        changed = true;
                         if activity_total > sm.activity_seen_count {
                             sm.activity_unseen = activity_total - sm.activity_seen_count;
                         }
@@ -795,9 +818,11 @@ impl StreamManager {
             hidden,
             hide_method,
             privacy: HeardScreenPrivacy::default(),
+            _privacy_follow: None,
             banners: None,
             sounds: None,
             smoke_marker: None,
+            renders: 0,
             focus,
             _bounds: bounds,
             _screen_frame_settle: None,
@@ -805,7 +830,7 @@ impl StreamManager {
             _activity: activity_events,
         };
         let (studio, runtime) = (manager.studio.clone(), manager.runtime.clone());
-        screen_privacy::watch(&mut manager, studio, runtime, cx);
+        manager._privacy_follow = Some(screen_privacy::watch(&mut manager, studio, runtime, cx));
         manager
     }
 
@@ -1015,6 +1040,7 @@ impl StreamManager {
             "captureProtectionMarkerInstalled": self.smoke_marker.is_some(),
             "windowId": platform::current().capture_window_id(window),
             "highlightAnchor": self.chat.read(cx).anchor().id(),
+            "streamManagerRenders": self.renders,
         })
     }
 
@@ -1455,6 +1481,7 @@ fn marker_context_from_studio(studio: &SharedStudio) -> MarkerContextState {
 
 impl Render for StreamManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         let width = f32::from(window.viewport_size().width);
         let tier = Tier::of(width);
         let t = theme::resolve(None, window, cx);
@@ -1776,4 +1803,97 @@ fn parse_banner_rows(value: Value) -> Vec<BannerRow> {
             shown: b.shown,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod draw_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use videorc_app_core::{
+        BackendClient, BackendState, ClientConfig, Logger, Studio, StudioConfig,
+    };
+
+    use super::*;
+    use crate::screens::notifications;
+
+    /// Each opening left its four listeners on the backend's events behind,
+    /// and each of them read every event from then on (W199).
+    #[gpui::test]
+    fn a_closed_window_gives_its_listeners_back(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // A backend that never starts: no read of the window's is answered.
+        let (_backend, state) = watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state.clone(), ClientConfig::default());
+        let client = Arc::new(client);
+        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
+        let handle = runtime.handle().clone();
+        let accounts =
+            crate::app::accounts::start(&handle, client.clone(), state.clone(), studio.clone());
+        let dir =
+            std::env::temp_dir().join(format!("videorc-w199-listeners-{}", std::process::id()));
+        cx.update(|cx| {
+            videorc_kit::init(cx);
+            crate::app::tab_focus::init(cx);
+            let _ = HideFromStream::install(cx);
+            crate::app::accounts::install(
+                cx,
+                crate::app::accounts::Shared {
+                    accounts,
+                    studio: studio.clone(),
+                    runtime: handle.clone(),
+                    web: crate::app::accounts::web_links(false),
+                    development: false,
+                },
+            );
+            let hub = cx
+                .new(|cx| notifications::Hub::new(studio.clone(), handle.clone(), state, None, cx));
+            cx.set_global(notifications::Shared(hub));
+            let frame = StreamManagerFrame::new(&dir, Logger::silent());
+            let dashboard = studio.dashboard();
+            install(
+                cx,
+                frame,
+                "app.videorc.test",
+                dashboard,
+                studio.clone(),
+                handle,
+            );
+        });
+        cx.run_until_parked();
+
+        let closed = client.subscriber_count();
+        for opening in 1..=20 {
+            cx.update(show);
+            cx.run_until_parked();
+            let window = cx.update(|cx| view(cx)).expect("the window opened");
+            let visual = &mut VisualTestContext::from_window(window.into(), cx);
+            for pane in [Pane::Activity, Pane::Sidekick, Pane::Chat] {
+                window
+                    .update(visual, |manager, _, cx| {
+                        manager.panes.pick(pane);
+                        cx.notify();
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                // Chat, Activity, Sidekick and Hide screen, whichever shows.
+                assert_eq!(client.subscriber_count(), closed + 4, "opening {opening}");
+            }
+            cx.update(toggle);
+            cx.run_until_parked();
+            assert!(cx.update(|cx| view(cx)).is_none(), "the window closed");
+            assert_eq!(client.subscriber_count(), closed, "opening {opening}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

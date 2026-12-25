@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     FollowMode, IntoElement, KeyBinding, ListAlignment, ListState, ScrollHandle, SharedString,
-    Subscription, Window, actions, div, list, prelude::*, px,
+    Subscription, Task, Window, actions, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -81,6 +81,7 @@ use videorc_kit::{
 
 use super::SharedStudio;
 use super::bot;
+use super::chat_rows::{RowsChange, ShownRows, WantedPictures};
 use super::layout::{Tier, Unseen, full_labels};
 use super::person_card::PersonCardTarget;
 use super::rows::{
@@ -404,6 +405,9 @@ pub struct ChatPane {
     /// Frames left to keep a following list at its newest message while the
     /// rows lay out (a window opened onto chat that is already there).
     settle_scroll: u8,
+    /// The chat moved while the list follows it: the next draw settles the
+    /// list if the rows did more than move on (`RowsChange`).
+    settle_if_new: bool,
     /// A past session's transcript is on screen (Library ⋯ → Open in Stream
     /// Manager): the live chat waits until Back to live.
     history: bool,
@@ -420,8 +424,8 @@ pub struct ChatPane {
     /// (`@tanstack/react-virtual`). A plain scroll laid out every row each
     /// frame: 2,000 messages took about 210 ms a frame (#2786 item 4).
     list: ListState,
-    /// The rows the list was last told about, in order.
-    list_rows: Vec<Arc<LiveChatMessage>>,
+    /// The rows the filters show, in order, as the list was last told.
+    shown: ShownRows,
     /// The click in flight, the backend's card and a failure's reason.
     highlight: ChatHighlight,
     /// Clicks sent and not answered yet (`comments-window-command-trace`).
@@ -432,11 +436,17 @@ pub struct ChatPane {
     anchor: HighlightAnchor,
     /// Avatars, affiliation badges, emotes and GIFs, keyed by remote URL.
     pictures: Rc<HashMap<String, Picture>>,
+    /// The URLs the kept messages ask for.
+    wanted_pictures: WantedPictures,
     painted_images: super::image_proof::PaintedImages,
     /// Person card opener hosted by the Stream Manager window (P1006).
     on_person: OnPerson,
     _search: Subscription,
     _draft: Subscription,
+    /// What the pane listens to. It ends with the pane: detached, each
+    /// opening of the window left its listeners behind, reading every
+    /// backend event until one they wanted came.
+    _follows: [Task<()>; 4],
 }
 
 impl ChatPane {
@@ -507,7 +517,7 @@ impl ChatPane {
         let command_failures = initial_commands.failures;
         let list_focus = cx.focus_handle().tab_stop(true);
         let mut events = studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
+        let follow_events = cx.spawn(async move |this, cx| {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -527,9 +537,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_commands = cx.spawn(async move |this, cx| {
             while chat_commands_rx.changed().await.is_ok() {
                 let store = chat_commands_rx.borrow().clone();
                 let summary = store.summary();
@@ -543,9 +552,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_chat = cx.spawn(async move |this, cx| {
             loop {
                 if live_chat.changed().await.is_err() {
                     break;
@@ -560,9 +568,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_operations = cx.spawn(async move |this, cx| {
             loop {
                 if moderation.changed().await.is_err() {
                     break;
@@ -576,8 +583,7 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
+        });
         cx.on_release(|pane, cx| pane.drop_all_pictures(cx))
             .detach();
         let mut pane = Self {
@@ -629,23 +635,31 @@ impl ChatPane {
             history: false,
             smoke_snapshot_override: false,
             settle_scroll,
+            settle_if_new: false,
             unread: 0,
             incomplete: false,
             pane_visible: true,
             pane_unseen: Unseen::default(),
             delivery_cursor,
             list: chat_list(cx),
-            list_rows: Vec::new(),
+            shown: ShownRows::default(),
             highlight: ChatHighlight::default(),
             pending: 0,
             session_id,
             overlay_layout: None,
             anchor: HighlightAnchor::default(),
             pictures: Rc::new(HashMap::new()),
+            wanted_pictures: WantedPictures::default(),
             painted_images: super::image_proof::PaintedImages::for_smoke(),
             on_person,
             _search: search_sub,
             _draft: draft_sub,
+            _follows: [
+                follow_events,
+                follow_commands,
+                follow_chat,
+                follow_operations,
+            ],
         };
         pane.read_backend(cx);
         pane
@@ -1214,6 +1228,7 @@ impl ChatPane {
         let (messages, platforms, mention_names, can_send) = view_from_chat(chat);
         let session_changed = self.session_id != chat.session_id;
         self.messages = messages;
+        self.shown.chat_changed();
         self.platforms = platforms;
         self.providers = chat.providers.clone();
         self.mention_names = mention_names;
@@ -1259,10 +1274,7 @@ impl ChatPane {
             self.incomplete = false;
             if self.following {
                 self.list.set_follow_mode(FollowMode::Tail);
-                // Before the list's first layout the rows have no heights
-                // yet: hold the newest again on the next frames, once they
-                // are laid out (Electron opens on the newest message).
-                self.settle_scroll = 2;
+                self.settle_if_new = true;
             }
         } else {
             self.unread = self.unread.saturating_add(list_progress.count);
@@ -1287,18 +1299,14 @@ impl ChatPane {
     /// `Picture::release` (`chat_media::release_render_image` for decoded
     /// pictures, `release_image` for cached ones; both deferred).
     fn warm_media(&mut self, cx: &mut Context<Self>) {
-        let mut wanted: Vec<(String, bool)> = Vec::new();
-        for message in self.messages.iter().rev() {
-            let row = videorc_app_core::stream_manager::rows::ManagerRow::new(
-                message,
-                videorc_app_core::chat::highlight::RowHighlight::default(),
-                self.live,
-                &self.mention_names,
-            );
-            wanted.extend(row.image_requests());
+        if !self.wanted_pictures.follow(&self.messages) {
+            return;
         }
-        let (to_load, evicted) =
-            plan_media_cache(Rc::make_mut(&mut self.pictures), wanted, MEDIA_CACHE);
+        let (to_load, evicted) = plan_media_cache(
+            Rc::make_mut(&mut self.pictures),
+            self.wanted_pictures.newest_first(),
+            MEDIA_CACHE,
+        );
         for picture in evicted {
             picture.release(cx);
         }
@@ -1457,40 +1465,6 @@ impl ChatPane {
             });
         })
         .detach();
-    }
-
-    /// Tells the list which rows came, went or changed since the last
-    /// frame, so it keeps the heights it already measured for the rest.
-    fn sync_list_rows(&mut self, shown: &[Arc<LiveChatMessage>]) {
-        let unchanged = self.list_rows.len() == shown.len()
-            && self
-                .list_rows
-                .iter()
-                .zip(shown)
-                .all(|(a, b)| Arc::ptr_eq(a, b));
-        if unchanged {
-            return;
-        }
-        {
-            let old_ids: Vec<&str> = self.list_rows.iter().map(|m| m.id.as_str()).collect();
-            let new_ids: Vec<&str> = shown.iter().map(|m| m.id.as_str()).collect();
-            for splice in view::row_splices(&old_ids, &new_ids) {
-                self.list.splice(splice.range, splice.count);
-            }
-            // A row that stayed but changed (an edit, a removal's state)
-            // is measured again; the rows on screen always are.
-            let before: HashMap<&str, &Arc<LiveChatMessage>> =
-                self.list_rows.iter().map(|m| (m.id.as_str(), m)).collect();
-            for (index, message) in shown.iter().enumerate() {
-                if before
-                    .get(message.id.as_str())
-                    .is_some_and(|old| !Arc::ptr_eq(old, message))
-                {
-                    self.list.remeasure_items(index..index + 1);
-                }
-            }
-        }
-        self.list_rows = shown.to_vec();
     }
 
     fn follow_newest(&mut self, cx: &mut Context<Self>) {
@@ -2492,6 +2466,7 @@ impl ChatPane {
     /// Clear view: empty the chat list in this window (Library keeps history).
     pub fn clear_view(&mut self, cx: &mut Context<Self>) {
         self.messages.clear();
+        self.shown.chat_changed();
         self.filter = ChatFilter::default();
         cx.notify();
     }
@@ -2807,6 +2782,19 @@ impl Render for ChatPane {
             self.draft
                 .update(cx, |draft, cx| draft.set_value(&value, window, cx));
         }
+        let rows = self.shown.refresh(
+            &self.messages,
+            &self.filter,
+            &self.mention_names,
+            &self.list,
+        );
+        // Rows the list never laid out have no heights yet: hold the newest
+        // again on the next frames, once they are laid out (Electron opens on
+        // the newest message). A chat that only moved on needs none of it: a
+        // following list lays its rows out from the end, in this very draw.
+        if std::mem::take(&mut self.settle_if_new) && self.following && rows == RowsChange::Other {
+            self.settle_scroll = self.settle_scroll.max(2);
+        }
         if self.settle_scroll > 0 {
             self.settle_scroll -= 1;
             if self.following {
@@ -2833,13 +2821,7 @@ impl Render for ChatPane {
         let t = theme::resolve(None, window, cx);
         let border = hsla(t.border);
         let muted = hsla(t.muted_foreground);
-        let shown: Rc<Vec<Arc<LiveChatMessage>>> = Rc::new(
-            chat_pane_messages(&self.messages, &self.filter, &self.mention_names)
-                .into_iter()
-                .cloned()
-                .collect(),
-        );
-        self.sync_list_rows(&shown);
+        let shown = self.shown.rows().clone();
         let filtering = self.filter.filtering();
         let draft = self.draft.read(cx).value().to_string();
         let draft_len = draft_length(draft.trim());
@@ -3785,9 +3767,9 @@ fn command_failure_rows(
 ///   with `Picture::release` (the deferred `chat_media` release helpers),
 /// - reserves `Picture::Loading` for each missing URL in the kept set and
 ///   returns the list of URLs to fetch.
-fn plan_media_cache(
+fn plan_media_cache<'a>(
     pictures: &mut HashMap<String, Picture>,
-    wanted_newest_first: Vec<(String, bool)>,
+    wanted_newest_first: impl IntoIterator<Item = (&'a str, bool)>,
     cap: usize,
 ) -> (Vec<(String, bool)>, Vec<Picture>) {
     let mut keep = std::collections::HashSet::new();
@@ -3796,14 +3778,14 @@ fn plan_media_cache(
         if keep.len() >= cap {
             break;
         }
-        if keep.insert(url.clone()) {
+        if keep.insert(url) {
             unique_wanted.push((url, as_gif));
         }
     }
 
     let stale_keys: Vec<String> = pictures
         .keys()
-        .filter(|url| !keep.contains(*url))
+        .filter(|url| !keep.contains(url.as_str()))
         .cloned()
         .collect();
     let mut evicted = Vec::with_capacity(stale_keys.len());
@@ -3818,9 +3800,9 @@ fn plan_media_cache(
         if pictures.len() >= cap {
             break;
         }
-        if !pictures.contains_key(&url) {
-            pictures.insert(url.clone(), Picture::Loading);
-            to_load.push((url, as_gif));
+        if !pictures.contains_key(url) {
+            pictures.insert(url.to_string(), Picture::Loading);
+            to_load.push((url.to_string(), as_gif));
         }
     }
     (to_load, evicted)
@@ -3845,6 +3827,9 @@ fn finish_media_load(
 fn cohost_act_awaits_result(status: &str) -> bool {
     matches!(status, "" | "working" | "accepted")
 }
+
+#[cfg(test)]
+mod follow_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3917,9 +3902,9 @@ mod tests {
     fn media_cache_eviction_collects_dropped_entries_and_holds_cap() {
         let mut cache = HashMap::new();
         let initial = vec![
-            ("https://cdn.example/3.png".into(), false),
-            ("https://cdn.example/2.png".into(), false),
-            ("https://cdn.example/1.png".into(), false),
+            ("https://cdn.example/3.png", false),
+            ("https://cdn.example/2.png", false),
+            ("https://cdn.example/1.png", false),
         ];
         let (to_load, evicted) = plan_media_cache(&mut cache, initial, 2);
         assert!(evicted.is_empty());
@@ -3950,13 +3935,16 @@ mod tests {
 
         // Newer URL 4 pushes out URL 2; evicted entry must be returned for release/drop_image.
         let next = vec![
-            ("https://cdn.example/4.png".into(), false),
-            ("https://cdn.example/3.png".into(), false),
-            ("https://cdn.example/2.png".into(), false),
+            ("https://cdn.example/4.png", false),
+            ("https://cdn.example/3.png", false),
+            ("https://cdn.example/2.png", false),
         ];
         let (to_load, evicted) = plan_media_cache(&mut cache, next, 2);
         assert_eq!(cache.len(), 2);
-        assert_eq!(to_load, vec![("https://cdn.example/4.png".into(), false)]);
+        assert_eq!(
+            to_load,
+            vec![("https://cdn.example/4.png".to_string(), false)]
+        );
         assert_eq!(evicted.len(), 1);
         assert!(matches!(
             &evicted[0],
@@ -3973,8 +3961,8 @@ mod tests {
         let (to_load, _) = plan_media_cache(
             &mut cache,
             vec![
-                ("https://cdn.example/a.png".into(), false),
-                ("https://cdn.example/b.png".into(), false),
+                ("https://cdn.example/a.png", false),
+                ("https://cdn.example/b.png", false),
             ],
             2,
         );
@@ -3984,8 +3972,8 @@ mod tests {
         let (_, evicted) = plan_media_cache(
             &mut cache,
             vec![
-                ("https://cdn.example/c.png".into(), false),
-                ("https://cdn.example/a.png".into(), false),
+                ("https://cdn.example/c.png", false),
+                ("https://cdn.example/a.png", false),
             ],
             2,
         );

@@ -68,7 +68,7 @@ test('Windows Plan 260 gates run in sentinel dispatches without billing each PR'
     'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
   ])
   assert.ok(!gates.jobs.rust.steps.some((step) => step.name === stepName))
-  assert.equal(gates.jobs.rust['timeout-minutes'], 100)
+  assert.equal(gates.jobs.rust['timeout-minutes'], 85)
 })
 
 test('Windows GPUI compile dispatch uploads downloadable debug app, backend and MCP binaries (B3)', async () => {
