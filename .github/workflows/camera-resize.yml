@@ -54,7 +54,7 @@ jobs:
   linux:
     name: Camera resize (Linux)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -80,6 +80,8 @@ jobs:
         env:
           # As the Linux release does: two big crates at once can run out of memory.
           CARGO_BUILD_JOBS: 1
+          # Less memory; the machine code stays the same.
+          CARGO_PROFILE_RELEASE_DEBUG: 0
         run: cargo build --release -p videorc-backend --bin videorc-backend
 
       - name: Old against new (two runs, alone, 4 threads as on Windows)
