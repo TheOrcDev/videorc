@@ -11,7 +11,6 @@ use videorc_kit::{
     alert::{Alert, AlertVariant},
     badge::{Badge, BadgeVariant},
     button::{Button, ButtonSize, ButtonVariant},
-    chrome::ring_outline,
     dialog::{Dialog, DialogSize},
     empty::Empty,
     icon::{IconName, icon},
@@ -24,7 +23,7 @@ use videorc_kit::{
     spinner::Spinner,
     status_dot::{StatusDot, StatusTone},
     theme::{self, TypeScale, hsla, with_alpha},
-    tokens::{Theme, radius, size, text},
+    tokens::{Theme, size, text},
     tooltip::tooltip,
 };
 impl LibraryScreen {
@@ -270,62 +269,6 @@ fn columns(actions_width: f32, cells: [gpui::AnyElement; 7]) -> gpui::Div {
                 .justify_end()
                 .child(actions),
         )
-}
-
-/// Electron's `DisabledReason` around the header's checkbox: why it is off,
-/// on hover and on keyboard focus. The Checkbox's own reason is a line under
-/// it, which made the header taller and moved the whole list while recording.
-/// A disabled control takes no focus, so its cell is the Tab stop, and a
-/// screen reader reads the reason as its description.
-fn held(
-    label: &'static str,
-    reason: &'static str,
-    control: impl IntoElement,
-    t: &'static Theme,
-    window: &mut Window,
-    cx: &mut gpui::App,
-) -> gpui::AnyElement {
-    let focus = window
-        .use_keyed_state("library-held-focus", cx, |_, cx| {
-            cx.focus_handle().tab_stop(true)
-        })
-        .read(cx)
-        .clone();
-    let focused = focus.is_focused(window) && window.last_input_was_keyboard();
-    // GPUI's tooltip follows only the pointer: on focus the same one is
-    // drawn here, over the rows, so it takes no room from them.
-    let shown = focused.then(|| {
-        let words = window
-            .use_keyed_state(
-                SharedString::from(format!("library-held-{reason}")),
-                cx,
-                |window, cx| tooltip(reason)(window, cx),
-            )
-            .read(cx)
-            .clone();
-        // As wide as a tooltip gets: the words wrap to this box, and the
-        // cell itself is only as wide as the checkbox.
-        div().absolute().top(px(22.)).left_0().w(px(320.)).child(
-            gpui::deferred(
-                gpui::anchored()
-                    .snap_to_window_with_margin(px(8.))
-                    .child(div().debug_selector(|| "held-reason".into()).child(words)),
-            )
-            .with_priority(1),
-        )
-    });
-    div()
-        .id("library-held")
-        .role(Role::Group)
-        .aria_label(label)
-        .aria_description(reason)
-        .track_focus(&focus)
-        .relative()
-        .tooltip(tooltip(reason))
-        .child(control)
-        .children(focused.then(|| ring_outline(t.ring, radius::CHIP)))
-        .children(shown)
-        .into_any_element()
 }
 
 /// Electron's `fromRowControl`: a press on one of the row's own controls
@@ -771,16 +714,11 @@ impl Render for LibraryScreen {
             let select_all = Checkbox::new("library-select-all")
                 .state(all)
                 .disabled(!view.select_all_enabled)
+                .disabled_reason(view.bulk_hold.unwrap_or("No recordings can be selected."))
                 .accessibility_label(copy::SELECT_ALL_LABEL)
                 .on_change(Self::change(cx, |this, next: &CheckboxChecked, _, cx| {
                     this.select_all(*next == CheckboxChecked::Checked, cx)
                 }));
-            let select_all = if view.select_all_enabled {
-                select_all.into_any_element()
-            } else {
-                let reason = view.bulk_hold.unwrap_or("No recordings can be selected.");
-                held(copy::SELECT_ALL_LABEL, reason, select_all, t, window, cx)
-            };
             // `LIBRARY_HEADER_CLASS`: tertiary labels on a hairline.
             let header = div()
                 .flex_none()
@@ -793,7 +731,7 @@ impl Render for LibraryScreen {
                 .child(columns(
                     actions_width,
                     [
-                        select_all,
+                        select_all.into_any_element(),
                         div()
                             .child(videorc_kit::label::static_text_with_id(
                                 "library-column-name",
