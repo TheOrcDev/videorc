@@ -1,9 +1,10 @@
 //! Chat in Studio (`studio-chat.tsx`, plan 204; P188–P199): while on air
 //! and switched on, the livestream's chat under Session. Each row is a small
 //! avatar, the name and the words, its chips and the platform mark; a click
-//! puts the message on stream and a click on the live row takes it off. The
-//! full chat (filters, search, the composer, removals, Sidekick) is the
-//! Stream Manager's, and the header is its door.
+//! puts the message on stream and a click on the live row takes it off. A
+//! right-click on a link opens the Stream Manager's menu for it. The full
+//! chat (filters, search, the composer, removals, Sidekick) is the Stream
+//! Manager's, and the header is its door.
 //!
 //! The words, the gate, each row and the keys are `videorc_app_core::chat`'s
 //! (`view`, `highlight`, `highlight_driver`); this file draws them. The list
@@ -17,9 +18,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, FocusHandle, FollowMode, FontStyle, FontWeight,
-    HighlightStyle, KeyDownEvent, ListAlignment, ListState, Role, StrikethroughStyle, StyledText,
-    Toggled, WeakEntity, Window, div, list, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, FocusHandle, FollowMode, FontStyle, FontWeight,
+    HighlightStyle, KeyDownEvent, ListAlignment, ListState, Role, SharedString, StrikethroughStyle,
+    StyledText, Toggled, Window, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -34,6 +35,8 @@ use videorc_app_core::chat::view::{
     self, ChatRowView, LIST_HEIGHT_PX, RowKey, RowTint, RunStyle, StudioChatBody, StudioChatView,
     copy,
 };
+use videorc_app_core::stream_manager::links::openable_chat_link;
+use videorc_app_core::stream_manager::pane::copy as link_copy;
 use videorc_app_core::studio::screen_views::talk_show_room_in;
 use videorc_app_core::studio::session::session_is_live;
 use videorc_app_core::{BackendEvent, StudioSnapshot};
@@ -50,8 +53,11 @@ use videorc_kit::{
 };
 
 use super::transport::AppStudio;
-use crate::screens::chat_media::{self, Picture};
+use crate::screens::chat_media::{self, BodyExtras, Picture};
 use crate::screens::notifications::{Delivery, Shared as Notices};
+use crate::screens::stream_manager::person_card::PersonCardTarget;
+use crate::screens::stream_manager::rows::{LinkMenuCallbacks, with_link_menu};
+use crate::screens::stream_manager::{bot, window as stream_manager};
 
 /// `overlays.layout`: the streamer's placement of the card (plan 164).
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
@@ -132,6 +138,34 @@ fn write_studio_chat(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, o
             eprintln!("[videorc-app] Chat in Studio: {}", error.message);
         }
     }));
+}
+
+/// The main window's toast for something the streamer just did.
+fn press_toast(id: &str, toast: ToastData, cx: &mut App) {
+    let Some(notices) = cx.try_global::<Notices>().map(|shared| shared.0.clone()) else {
+        return;
+    };
+    notices.update(cx, |hub, cx| hub.press_toast(id.to_string(), toast, cx));
+}
+
+fn dismiss_toast(id: &str, cx: &mut App) {
+    let Some(notices) = cx.try_global::<Notices>().map(|shared| shared.0.clone()) else {
+        return;
+    };
+    notices.update(cx, |_, cx| cx.emit(Delivery::Dismiss(id.to_string())));
+}
+
+/// Open link: the same check and words as the Stream Manager's.
+fn open_chat_link(href: &str, cx: &mut App) {
+    match openable_chat_link(href) {
+        Some(safe) => crate::app::menus::open_url_or_capture(&safe, cx),
+        None => press_toast(
+            "chat-open-link-failed",
+            ToastData::new(ToastKind::Error, link_copy::OPEN_FAILED)
+                .description(link_copy::OPEN_FAILED_NEXT),
+            cx,
+        ),
+    }
 }
 
 pub struct ChatSection {
@@ -541,26 +575,71 @@ impl ChatSection {
             return;
         }
         write_studio_chat(self.studio.clone(), &self.runtime, false);
-        let Some(notices) = cx.try_global::<Notices>().map(|shared| shared.0.clone()) else {
-            return;
-        };
         let studio = self.studio.clone();
         let runtime = self.runtime.clone();
-        let undo_notices = notices.clone();
         let mut toast = ToastData::new(ToastKind::Info, copy::HIDDEN)
             .description(copy::HIDDEN_WHERE)
             .action(copy::UNDO, move |_, cx| {
                 write_studio_chat(studio.clone(), &runtime, true);
-                undo_notices.update(cx, |_, cx| {
-                    cx.emit(Delivery::Dismiss(copy::HIDDEN_TOAST_ID.to_string()))
-                });
+                dismiss_toast(copy::HIDDEN_TOAST_ID, cx);
             });
         // Undo is a moment's offer, not a state still true: it goes on its
         // own (`TOAST_WITH_DESCRIPTION_MS`).
         toast.timeout = Some(Some(videorc_app_core::notices::WITH_DESCRIPTION));
-        notices.update(cx, |hub, cx| {
-            hub.press_toast(copy::HIDDEN_TOAST_ID.to_string(), toast, cx)
+        press_toast(copy::HIDDEN_TOAST_ID, toast, cx);
+    }
+
+    /// What a link's right-click menu runs here. The viewer's card is the
+    /// Stream Manager's, so About and Same person open it there.
+    fn link_callbacks(cx: &Context<Self>) -> LinkMenuCallbacks {
+        let marks = cx.weak_entity();
+        LinkMenuCallbacks {
+            on_open_link: Rc::new(|href, _, cx| open_chat_link(&href, cx)),
+            on_copy: Rc::new(|text, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }),
+            on_person: Rc::new(|target, start_in_link, _, cx| {
+                stream_manager::show_person(target, start_in_link, cx);
+            }),
+            on_mark_as_bot: Rc::new(move |target, _, cx| {
+                let _ = marks.update(cx, |section, cx| section.mark_as_bot(target, cx));
+            }),
+        }
+    }
+
+    fn mark_as_bot(&mut self, target: PersonCardTarget, cx: &mut Context<Self>) {
+        let backend = self.studio.backend().clone();
+        let runtime = self.runtime.clone();
+        let name = target.name.clone();
+        let job = runtime.spawn({
+            let backend = backend.clone();
+            async move { bot::mark(&backend, &target).await }
         });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = job.await else {
+                return;
+            };
+            let _ = this.update(cx, |section, cx| match result {
+                Ok(None) => press_toast(bot::TOAST_ID, bot::not_remembered_toast(&name), cx),
+                Ok(Some(person_id)) => {
+                    let id = bot::marked_toast_id(&person_id);
+                    let undo_id = id.to_string();
+                    let toast = bot::marked_toast(&name, move |_, cx| {
+                        let backend = backend.clone();
+                        let person_id = person_id.clone();
+                        runtime.spawn(async move { bot::unmark(&backend, &person_id).await });
+                        dismiss_toast(&undo_id, cx);
+                    });
+                    press_toast(&id, toast, cx);
+                }
+                Err(error) => {
+                    if let Some(command) = bot::failed(&error) {
+                        section.studio.post_press_answers(vec![command]);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// A click on a row: it becomes the active one, and a row that can go
@@ -733,6 +812,10 @@ impl ChatSection {
             let rows = self.rows.clone();
             let avatars = self.avatars.clone();
             let section = cx.entity().downgrade();
+            let on_click: OnRowClick = Rc::new(move |id, window, cx| {
+                let _ = section.update(cx, |section, cx| section.click_row(id, window, cx));
+            });
+            let links = Self::link_callbacks(cx);
             // The keyboard's ring only: a click selects without one.
             let active = view::row_focus_ring(
                 self.focus.is_focused(window),
@@ -744,7 +827,15 @@ impl ChatSection {
             list(self.list.clone(), move |index, window, cx| {
                 let t = theme::resolve(None, window, cx);
                 match rows.get(index) {
-                    Some(row) => chat_row(row, index, active.as_deref(), &avatars, &section, t),
+                    Some(row) => chat_row(
+                        row,
+                        index,
+                        active.as_deref(),
+                        &avatars,
+                        &on_click,
+                        &links,
+                        t,
+                    ),
                     None => div().into_any_element(),
                 }
             })
@@ -847,13 +938,17 @@ impl Render for ChatSection {
     }
 }
 
+/// A click on the row with this message id.
+type OnRowClick = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
 /// `StudioChatRow`: one message, a button when it can go on stream.
 fn chat_row(
     row: &ChatRowView,
     index: usize,
     active: Option<&str>,
     avatars: &HashMap<String, Picture>,
-    section: &WeakEntity<ChatSection>,
+    on_click: &OnRowClick,
+    links: &LinkMenuCallbacks,
     t: &'static Theme,
 ) -> AnyElement {
     let foreground = hsla(t.foreground);
@@ -876,6 +971,9 @@ fn chat_row(
         None => Avatar::new(row.initials.clone()).sm(),
     }
     .mt(px(1.));
+
+    let person = row.person.as_ref().map(PersonCardTarget::of);
+    let link_menu = with_link_menu(&row.id, person.as_ref(), links.clone());
 
     // Author + notice as styled text; emotes/GIFs as pictures (P198).
     let body = if row.pieces.iter().any(|piece| {
@@ -911,22 +1009,58 @@ fn chat_row(
                     .text_color(foreground)
                     .child(StyledText::new(header).with_highlights(header_highlights)),
             )
-            .child(div().text_color(foreground).child(chat_media::message_body(
-                &row.pieces,
-                &row.gifs,
-                avatars,
-                ROW_TEXT_PX,
-                64.,
-            )))
-            .children(row.problem.clone().map(|problem| {
+            .child(
                 div()
-                    .type_scale(text::META)
-                    .text_color(muted)
-                    .child(static_text_with_id(
-                        ("studio-chat-row-problem", index),
-                        problem,
-                    ))
-            }))
+                    .text_color(foreground)
+                    .child(chat_media::message_body_observed(
+                        &row.pieces,
+                        &row.gifs,
+                        avatars,
+                        ROW_TEXT_PX,
+                        64.,
+                        BodyExtras {
+                            link_menu: Some(&link_menu),
+                            ..BodyExtras::default()
+                        },
+                    )),
+            )
+            .children(problem_line(row, index, muted))
+    } else if row.has_link() {
+        // The same line as below, word by word, so each link is its own
+        // element with its menu and its address.
+        let mut lead = chat_media::lead_words(&format!("{} ", row.author), ROW_TEXT_PX, |word| {
+            word.font_weight(FontWeight::SEMIBOLD)
+        });
+        if let Some(sentence) = &row.notice_sentence {
+            lead.extend(chat_media::lead_words(
+                &format!("{sentence} "),
+                ROW_TEXT_PX,
+                |word| word.italic().text_color(muted),
+            ));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                div()
+                    .text_color(foreground)
+                    .child(chat_media::message_body_observed(
+                        &row.pieces,
+                        &row.gifs,
+                        avatars,
+                        ROW_TEXT_PX,
+                        64.,
+                        BodyExtras {
+                            lead,
+                            link_menu: Some(&link_menu),
+                            ..BodyExtras::default()
+                        },
+                    )),
+            )
+            .children(problem_line(row, index, muted))
     } else {
         div()
             .flex()
@@ -941,16 +1075,7 @@ fn chat_row(
                     .text_color(foreground)
                     .child(StyledText::new(line).with_highlights(highlights)),
             )
-            // P199: why the highlight failed, under the row.
-            .children(row.problem.clone().map(|problem| {
-                div()
-                    .type_scale(text::META)
-                    .text_color(muted)
-                    .child(static_text_with_id(
-                        ("studio-chat-row-problem", index),
-                        problem,
-                    ))
-            }))
+            .children(problem_line(row, index, muted))
     };
     let words = body;
 
@@ -997,9 +1122,12 @@ fn chat_row(
     let focused = active == Some(row.id.as_str());
     let pressable = row.pressable();
     let id = row.id.clone();
-    let section = section.clone();
+    let on_click = on_click.clone();
     let mut plate = div()
-        .id(("studio-chat-row", index))
+        // By message, not by place: once the list is full every new message
+        // moves the places, and an open link menu would lose its row.
+        .id(SharedString::from(format!("studio-chat-row-{}", row.id)))
+        .debug_selector(|| "studio-chat-row".into())
         .role(if pressable {
             Role::Button
         } else {
@@ -1059,9 +1187,23 @@ fn chat_row(
         plate = plate.shadow(vec![focus_ring(t)]);
     }
     let plate = plate.on_click(move |_, window, cx| {
-        let _ = section.update(cx, |section, cx| section.click_row(&id, window, cx));
+        on_click(&id, window, cx);
     });
     div().w_full().pb(px(2.)).child(plate).into_any_element()
+}
+
+/// P199: why the highlight failed, under the row.
+fn problem_line(row: &ChatRowView, index: usize, muted: gpui::Hsla) -> Option<AnyElement> {
+    row.problem.clone().map(|problem| {
+        div()
+            .type_scale(text::META)
+            .text_color(muted)
+            .child(static_text_with_id(
+                ("studio-chat-row-problem", index),
+                problem,
+            ))
+            .into_any_element()
+    })
 }
 
 /// How a run of the row's line reads.
@@ -1085,5 +1227,172 @@ fn run_style(style: RunStyle, t: &Theme) -> HighlightStyle {
             }),
             ..HighlightStyle::default()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use gpui::{Modifiers, MouseButton, Render, TestAppContext, VisualTestContext, point};
+    use videorc_app_core::chat::highlight::RowHighlight;
+    use videorc_app_core::chat::model::LiveChatMessage;
+
+    use super::*;
+
+    type Calls = Rc<RefCell<Vec<String>>>;
+
+    /// One live row at the inspector's width, what it runs written down.
+    struct OneRow {
+        row: ChatRowView,
+        on_click: OnRowClick,
+        links: LinkMenuCallbacks,
+    }
+
+    impl Render for OneRow {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = theme::resolve(None, window, cx);
+            div().w(px(288.)).h(px(300.)).child(chat_row(
+                &self.row,
+                0,
+                None,
+                &HashMap::new(),
+                &self.on_click,
+                &self.links,
+                t,
+            ))
+        }
+    }
+
+    fn mount<'a>(
+        cx: &'a mut TestAppContext,
+        author_id: Option<&str>,
+        words: &str,
+    ) -> (Calls, &'a mut VisualTestContext) {
+        cx.update(videorc_kit::init);
+        let calls = Calls::default();
+        let note = |name: &'static str| {
+            let calls = calls.clone();
+            move |what: &str| calls.borrow_mut().push(format!("{name} {what}"))
+        };
+        let (click, open, copy) = (note("click"), note("open"), note("copy"));
+        let (person, bot) = (note("person"), note("bot"));
+        let message = LiveChatMessage {
+            id: "m1".into(),
+            platform: "twitch".into(),
+            author_id: author_id.map(str::to_string),
+            author_name: "Ada".into(),
+            message_text: words.into(),
+            event_type: "message".into(),
+            ..LiveChatMessage::default()
+        };
+        let page = OneRow {
+            row: ChatRowView::new(&message, RowHighlight::default(), true),
+            on_click: Rc::new(move |id, _, _| click(id)),
+            links: LinkMenuCallbacks {
+                on_open_link: Rc::new(move |href, _, _| open(&href)),
+                on_copy: Rc::new(move |text, _, _, _| copy(&text)),
+                on_person: Rc::new(move |target, same, _, _| {
+                    let what = if same { "same as" } else { "about" };
+                    person(&format!("{what} {}", target.name));
+                }),
+                on_mark_as_bot: Rc::new(move |target, _, _| bot(&target.name)),
+            },
+        };
+        let (_, window) = cx.add_window_view(|_, _| page);
+        window.run_until_parked();
+        (calls, window)
+    }
+
+    fn right_click(window: &mut VisualTestContext, at: gpui::Point<gpui::Pixels>) {
+        window.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        window.run_until_parked();
+    }
+
+    /// What each row of the link's menu does, from the top by keyboard, and
+    /// that one more step down is the first row again.
+    fn keyboard_walk(calls: &Calls, window: &mut VisualTestContext, rows: usize) -> Vec<String> {
+        let link = window.debug_bounds("chat-link-1").expect("the link");
+        (1..=rows + 1)
+            .map(|downs| {
+                right_click(window, link.center());
+                window.simulate_keystrokes(&format!("{}enter", "down ".repeat(downs)));
+                window.run_until_parked();
+                let done = calls.borrow_mut().split_off(0);
+                assert_eq!(done.len(), 1, "one row, one action: {done:?}");
+                done[0].clone()
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_links_menu_is_the_stream_managers(cx: &mut TestAppContext) {
+        let (calls, window) = mount(cx, Some("ada-1"), "see videorc.com");
+        assert_eq!(
+            keyboard_walk(&calls, window, 5),
+            [
+                "open https://videorc.com",
+                "copy https://videorc.com",
+                "person about Ada",
+                "person same as Ada",
+                "bot Ada",
+                "open https://videorc.com",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_link_with_no_viewer_behind_it_has_the_links_part_alone(cx: &mut TestAppContext) {
+        let (calls, window) = mount(cx, None, "see videorc.com");
+        assert_eq!(
+            keyboard_walk(&calls, window, 2),
+            [
+                "open https://videorc.com",
+                "copy https://videorc.com",
+                "open https://videorc.com",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_link_is_the_rows_and_its_menus_is_not(cx: &mut TestAppContext) {
+        let (calls, window) = mount(cx, Some("ada-1"), "see videorc.com");
+        let link = window.debug_bounds("chat-link-1").expect("the link");
+        window.simulate_click(link.center(), Modifiers::none());
+        assert_eq!(calls.borrow_mut().split_off(0), ["click m1"]);
+        right_click(window, link.center());
+        let menu = window.debug_bounds("menu-scroll").expect("the menu");
+        window.simulate_click(
+            point(menu.center().x, menu.bottom() - px(16.)),
+            Modifiers::none(),
+        );
+        window.run_until_parked();
+        assert_eq!(calls.borrow_mut().split_off(0), ["bot Ada"]);
+        // Beside the link there is no menu, as before.
+        right_click(window, point(link.left() - px(10.), link.center().y));
+        window.simulate_keystrokes("down enter");
+        window.run_until_parked();
+        assert!(calls.borrow().is_empty());
+    }
+
+    /// The name and the words stay one line that wraps, as without a link.
+    #[gpui::test]
+    fn a_row_with_a_link_is_as_tall_as_one_without(cx: &mut TestAppContext) {
+        let plain = {
+            let (_, window) = mount(cx, None, "see videorc-com");
+            window.debug_bounds("studio-chat-row").expect("the row")
+        };
+        let (_, window) = mount(cx, None, "see videorc.com");
+        let linked = window.debug_bounds("studio-chat-row").expect("the row");
+        assert_eq!(linked.size, plain.size);
+    }
+
+    #[gpui::test]
+    fn a_long_link_wraps_inside_the_row(cx: &mut TestAppContext) {
+        let words = "see https://example.com/a/very/long/path/without/any/spaces/at/all/to/break";
+        let (_, window) = mount(cx, None, words);
+        let link = window.debug_bounds("chat-link-1").expect("the link");
+        assert!(link.right() <= px(288.), "{link:?}");
+        assert!(link.size.height >= px(2. * ROW_LINE_PX), "{link:?}");
     }
 }
