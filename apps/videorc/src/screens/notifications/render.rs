@@ -14,6 +14,8 @@ use videorc_kit::{
     tokens::{Theme, text},
 };
 
+use crate::screens::stream_manager::stats::PRIMARY_FIX_VARIANT;
+
 impl Centre {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = current(window, cx).theme();
@@ -191,8 +193,9 @@ impl Centre {
                 Button::new(SharedString::from(format!("{key}/{id}")))
                     .label(action.label.clone())
                     .size(ButtonSize::Xs)
+                    // The same alert's card wears the same button.
                     .variant(if index == 0 {
-                        ButtonVariant::Default
+                        PRIMARY_FIX_VARIANT
                     } else {
                         ButtonVariant::Outline
                     })
