@@ -3228,7 +3228,7 @@ mod tests {
         let file = temp.join("take.mkv").display().to_string();
         let made = Command::new(&ffmpeg)
             .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
-            .args(["testsrc2=s=320x180:r=30:d=20", "-c:v", "ffv1", &file])
+            .args(["testsrc2=s=160x90:r=30:d=120", "-c:v", "ffv1", &file])
             .output();
         if !made.is_ok_and(|made| made.status.success()) {
             eprintln!("skipping: no FFmpeg at {ffmpeg} that can make the file");
@@ -3237,7 +3237,12 @@ mod tests {
         let mut command = read_picture_command(&ffmpeg, &file, -60.0, 0.1, None);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn_owned_std(&mut command).unwrap();
-        drop((child.stdout.take(), child.stderr.take()));
+        // In the middle of the read: the hashes of 3,600 frames do not fit in a
+        // pipe, so FFmpeg cannot have finished before the engine goes.
+        let mut hashes = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut first = String::new();
+        std::io::BufRead::read_line(&mut hashes, &mut first).unwrap();
+        drop((hashes, child.stderr.take()));
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
