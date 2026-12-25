@@ -3887,7 +3887,7 @@ fn ingest_pending(
                     );
                     clock
                 });
-                clock.raise_delay(delay_frames);
+                clock.follow_delay(delay_frames);
                 let Some((start, frames)) = clock.interval(&frame) else {
                     let frames = frame.frame_count() as u64;
                     timeline.counters.discarded_frames += frames;
@@ -4647,6 +4647,8 @@ struct SourceClock {
     /// position. The bus can only delay; the FFmpeg whole-track shift carries
     /// the common part of the offsets.
     delay_frames: u64,
+    /// What `delay_frames` glides down to ([`DELAY_GLIDE`]).
+    delay_target: u64,
     /// The least a packet's capture time ran ahead of its mapped start in the
     /// current lag window, and the device position that closes the window.
     lag_min: f64,
@@ -4662,6 +4664,9 @@ const LAG_WINDOW_FRAMES: f64 = 24_000.0;
 /// [`LAG_WINDOW_FRAMES`] before it steps forward: beyond capture-time jitter
 /// (Pulse stamps carry 20 ms) and far inside the playout delay.
 const LAG_STEP_FRAMES: f64 = 1_920.0;
+/// A bus delay goes down by one frame in this many: 0.8% faster, a seventh of
+/// a semitone, for 8 s when a microphone was 65 ms late.
+const DELAY_GLIDE: u64 = 120;
 
 /// Plan 260 L2: ScreenCaptureKit now and then skips one delivery slot and
 /// stamps the next 20 ms buffer about 17 ms ahead (seen about a second into
@@ -4688,6 +4693,7 @@ impl SourceClock {
             observations: VecDeque::new(),
             last_observation: f64::NEG_INFINITY,
             delay_frames: 0,
+            delay_target: 0,
             lag_min: f64::INFINITY,
             lag_window_end: frame.timestamp_micros as f64 * 0.048 + LAG_WINDOW_FRAMES,
             splice_frames: 0.0,
@@ -4701,13 +4707,16 @@ impl SourceClock {
 
     fn with_delay(mut self, delay_frames: u64) -> Self {
         self.delay_frames = delay_frames;
+        self.delay_target = delay_frames;
         self
     }
 
-    /// Raises the bus delay, never lowers it: a lower one would replay time
-    /// that is already written.
-    fn raise_delay(&mut self, delay_frames: u64) {
+    /// Raises the bus delay at once, and lowers it by playing the source a
+    /// little faster ([`DELAY_GLIDE`]) until it is there: a step down would
+    /// replay time that is already written, or cut sound out.
+    fn follow_delay(&mut self, delay_frames: u64) {
         self.delay_frames = self.delay_frames.max(delay_frames);
+        self.delay_target = delay_frames;
     }
 
     fn interval(&mut self, frame: &AudioFrame) -> Option<(u64, usize)> {
@@ -4785,10 +4794,14 @@ impl SourceClock {
         self.device_end = device_end;
         let start = start.round().max(0.0) as u64;
         let end = self.mapped_end.round().max(0.0) as u64;
-        Some((
-            start.saturating_add(self.delay_frames),
-            end.saturating_sub(start) as usize,
-        ))
+        let delayed_start = start.saturating_add(self.delay_frames);
+        let frames = end.saturating_sub(start);
+        // The next buffer starts where this one ends, so nothing is cut and
+        // nothing is missing.
+        let most = (frames / DELAY_GLIDE).max(1).min(frames);
+        let glide = (self.delay_frames - self.delay_target).min(most);
+        self.delay_frames -= glide;
+        Some((delayed_start, (frames - glide) as usize))
     }
 }
 
@@ -5023,7 +5036,7 @@ impl PendingHandoff {
                     let clock = self.clock.get_or_insert_with(|| {
                         SourceClock::new(&frame, epoch).with_delay(delay_frames)
                     });
-                    clock.raise_delay(delay_frames);
+                    clock.follow_delay(delay_frames);
                     let Some((start, frames)) = clock.interval(&frame) else {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
@@ -9110,7 +9123,7 @@ mod tests {
                     Duration::from_millis(reported_ms),
                 );
                 let clock = clock.get_or_insert_with(|| SourceClock::new(&packet, epoch));
-                clock.raise_delay(delay_frames);
+                clock.follow_delay(delay_frames);
                 let (start, frames) = clock.interval(&packet).unwrap();
                 timeline.push_outcome_at(0, start, resample_frame(packet, frames), 0);
                 callback += 1;
@@ -9170,7 +9183,7 @@ mod tests {
         let mut lossy = Vec::new();
         for latency_ms in [20, 80, 130, 150, 200, 240, 300, 400] {
             let start = Instant::now();
-            let (frames, stats) =
+            let (frames, _) =
                 crate::audio_capture_adapter::tests::steady_pulse_microphone(start, 400, |_| {
                     latency_ms
                 });
@@ -9182,13 +9195,13 @@ mod tests {
             let (mut placed, mut holes) = (0, 0);
             for pass in 1..=200_u32 {
                 let at = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + CHUNK_DURATION * pass;
-                while let Some((_, packet)) = frames.next_if(|(arrived, _)| *arrived <= at) {
+                while let Some((_, packet, age)) = frames.next_if(|(arrived, ..)| *arrived <= at) {
                     let trimmed = crate::audio::trim_audio_frame_before_epoch(packet, epoch);
                     let Some(packet) = trimmed.frame else {
                         continue;
                     };
                     let clock = clock.get_or_insert_with(|| SourceClock::new(&packet, epoch));
-                    clock.raise_delay(room.delay_frames_for(stats.hand_over_age()));
+                    clock.follow_delay(room.delay_frames_for(age));
                     let (start, frames) = clock.interval(&packet).unwrap();
                     timeline.push_outcome_at(0, start, resample_frame(packet, frames), 0);
                 }
@@ -9293,18 +9306,123 @@ mod tests {
         assert_eq!(starts, [390 * 48, (400 + 65) * 48]);
     }
 
+    /// A delay that is no longer needed goes away without a click: every buffer
+    /// starts where the last one ended and the tone in them runs on.
     #[test]
-    fn a_raised_microphone_delay_never_goes_back() {
-        let epoch = Instant::now();
-        let mut packet = frame(0.25, 480);
-        packet.captured_at = epoch + Duration::from_millis(100);
-        let mut clock = SourceClock::new(&packet, epoch);
-        clock.raise_delay(960);
-        assert_eq!(clock.interval(&packet), Some((90 * 48 + 960, 480)));
-        clock.raise_delay(0);
-        packet.timestamp_micros = 10_000;
-        packet.captured_at += Duration::from_millis(10);
-        assert_eq!(clock.interval(&packet), Some((100 * 48 + 960, 480)));
+    fn a_microphone_delay_glides_back_without_a_click_or_a_gap() {
+        for (packet_frames, late_ms) in [(64, 65), (480, 65), (480, 85), (512, 65), (1_024, 355)] {
+            let epoch = Instant::now();
+            let late = late_ms * 48;
+            let tone =
+                |sample: usize| ((sample % 48) as f32 / 48.0 * std::f32::consts::TAU).sin() * 0.5;
+            let mut clock: Option<SourceClock> = None;
+            let (mut next, mut last, mut widest_step) = (late, None::<f32>, 0.0_f32);
+            let mut back_after = None;
+            for n in 0..6_000 {
+                let from = n * packet_frames;
+                let end = Duration::from_secs_f64((from + packet_frames) as f64 / 48_000.0);
+                let mut packet = frame(0.0, packet_frames);
+                packet.timestamp_micros = (from as f64 / 0.048).round() as u64;
+                packet.captured_at = epoch + end;
+                for (index, pair) in packet.samples.chunks_mut(2).enumerate() {
+                    pair.fill(tone(from + index));
+                }
+                let clock = clock.get_or_insert_with(|| SourceClock::new(&packet, epoch));
+                // Late for the first ten buffers, then no longer.
+                clock.follow_delay(if n < 10 { late as u64 } else { 0 });
+                let (start, frames) = clock.interval(&packet).unwrap();
+                assert_eq!(start, next as u64, "buffer {n} follows the last one");
+                next += frames;
+                let packet = resample_frame(packet, frames);
+                assert_eq!(packet.frame_count(), frames);
+                for pair in packet.samples.chunks(2) {
+                    let step = last.map_or(0.0, |last| (pair[0] - last).abs());
+                    widest_step = widest_step.max(step);
+                    last = Some(pair[0]);
+                }
+                if back_after.is_none() && next == from + packet_frames {
+                    back_after = Some(end.as_secs_f64());
+                }
+            }
+            // On time again, soon and for good.
+            let expected = late_ms as f64 / 1_000.0 * DELAY_GLIDE as f64;
+            let back_after = back_after.expect("back on time");
+            assert!(
+                back_after < expected * 1.1 + 0.3,
+                "{late_ms} ms were back after {back_after} s"
+            );
+            assert_eq!(next, 6_000 * packet_frames);
+            // The tone's own widest step, 0.8% faster.
+            let own = std::f32::consts::TAU / 48.0 * 0.5;
+            assert!(widest_step < own * 1.02, "a step of {widest_step}");
+        }
+    }
+
+    /// A normal microphone on a computer that is evenly slow for the first half
+    /// second passes for a slow one. It must not stay late for the take: 5 s
+    /// after the computer caught up it glides back, and nothing is lost.
+    #[test]
+    fn a_busy_start_does_not_leave_a_linux_microphone_late() {
+        for (busy_ms, denoise, late_ms) in [(200, false, 65), (200, true, 85), (400, false, 265)] {
+            // The first 60 packets are the busy ones; 60 s in all.
+            let start = Instant::now();
+            let (frames, _) =
+                crate::audio_capture_adapter::tests::steady_pulse_microphone(start, 6_000, |n| {
+                    if n < 60 { busy_ms } else { 20 }
+                });
+            let epoch = start + Duration::from_millis(2_000 - busy_ms);
+            let room = MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, denoise);
+            let mut timeline = AudioTimeline::new();
+            let mut clock = None;
+            let mut frames = frames.into_iter().peekable();
+            let (mut placed, mut holes, mut cut) = (0, 0, 0);
+            // How much later than its picture each packet is, when it came.
+            let mut late = Vec::new();
+            for pass in 1..=5_900_u32 {
+                let at = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + CHUNK_DURATION * pass;
+                while let Some((arrived, packet, age)) =
+                    frames.next_if(|(arrived, ..)| *arrived <= at)
+                {
+                    let trimmed = crate::audio::trim_audio_frame_before_epoch(packet, epoch);
+                    let Some(packet) = trimmed.frame else {
+                        continue;
+                    };
+                    let captured = packet.captured_at - packet.duration();
+                    let captured = captured.saturating_duration_since(epoch).as_secs_f64() * 48.0e3;
+                    let clock = clock.get_or_insert_with(|| SourceClock::new(&packet, epoch));
+                    clock.follow_delay(room.delay_frames_for(age));
+                    let (from, frames) = clock.interval(&packet).unwrap();
+                    let outcome =
+                        timeline.push_outcome_at(0, from, resample_frame(packet, frames), 0);
+                    if placed > 0 && outcome != PushOutcome::Placed {
+                        cut += 1;
+                    }
+                    let seconds = (arrived - start).as_secs_f64() - 1.0;
+                    late.push((seconds, (from as f64 - captured) / 48.0));
+                }
+                for captured in timeline.render_with_provenance().captured {
+                    if captured {
+                        placed += 1;
+                    } else if placed > 0 {
+                        holes += 1;
+                    }
+                }
+            }
+            let case = format!("{busy_ms} ms busy, noise reduction {denoise}");
+            assert_eq!((holes, cut), (0, 0), "{case}: samples missing, buffers cut");
+            assert!(placed > 58 * 48_000, "{case}: {placed} samples placed");
+            let most = late.iter().map(|(_, late)| *late).fold(0.0, f64::max);
+            assert!(
+                (most - late_ms as f64).abs() < 1.0,
+                "{case}: {most} ms late"
+            );
+            // Half a second busy, 5 s to be sure, and the glide.
+            let glide = late_ms as f64 / 1_000.0 * DELAY_GLIDE as f64;
+            let still_late = late
+                .iter()
+                .find(|(seconds, late)| *seconds > 6.5 + glide * 1.05 && late.abs() > 1.0);
+            assert_eq!(still_late, None, "{case}: (seconds in, ms late)");
+        }
     }
 
     /// Plan 257 S1: a trailing output keeps on-time capture on Linux (the
