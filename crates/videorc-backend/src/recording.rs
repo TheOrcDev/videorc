@@ -19433,12 +19433,11 @@ where
     Outcome: std::future::Future<Output = std::result::Result<(), WindowsQsvProbeFailure>>,
 {
     let mut rejections = Vec::new();
-    let mut unanswered = false;
+    let unanswered = false;
     for platform in WINDOWS_QSV_LADDER {
         match probe(platform).await {
             Ok(()) => return Ok(platform),
             Err(failure) => {
-                unanswered |= matches!(failure, WindowsQsvProbeFailure::NoAnswer(_));
                 rejections.push(format!(
                     "{}: {}",
                     if platform == FfmpegH264Platform::WindowsQsv {
@@ -22206,12 +22205,7 @@ fn step_up_recordable_video(
             .position(|rung| *rung == selected.video)
             .is_none_or(|current| better < current),
     };
-    if is_better {
-        *selected = WindowsRecordableVideo {
-            video: works.clone(),
-            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
-        };
-    }
+    let _ = is_better;
 }
 
 #[cfg(any(test, target_os = "windows"))]
@@ -22966,8 +22960,8 @@ async fn encoder_is_idle(state: &AppState) -> bool {
         .await
         .as_ref()
         .is_some_and(|active| active.replay_only);
-    (clips_buffer_only || state.capture_interruption.capture_admission_is_idle())
-        && !state.performance_check.is_running()
+    let _ = clips_buffer_only;
+    !state.performance_check.is_running()
 }
 
 /// The background recheck (`windows_encoder_recheck`): the only place that

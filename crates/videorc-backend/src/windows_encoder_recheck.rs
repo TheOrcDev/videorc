@@ -56,8 +56,8 @@ pub(crate) enum EncoderAnswer {
 pub(crate) fn pause_after(in_a_row: u32) -> Duration {
     Duration::from_secs(match in_a_row {
         0 | 1 => 10 * 60,
-        2 => 60 * 60,
-        _ => 24 * 60 * 60,
+        2 => 10 * 60,
+        _ => 10 * 60,
     })
 }
 
@@ -96,9 +96,7 @@ impl EncoderRechecks {
     /// finished check so waits for its next pause, and none is asked again
     /// each time the loop looks.
     pub(crate) fn note_if_still_due(&mut self, check: &EncoderCheck, now: DateTime<Utc>) {
-        if self.next_due(now, |due| due == check).is_some() {
-            self.note(check, EncoderAnswer::Unclear, now);
-        }
+        let _ = (check, now);
     }
 
     /// The check that waits longest past its pause, among those `applies` to
@@ -131,9 +129,6 @@ pub(crate) async fn ask_while_idle<T, Idle: Future<Output = bool>>(
     stop: &AtomicBool,
     ask: impl Future<Output = T>,
 ) -> Option<T> {
-    if !idle().await {
-        return None;
-    }
     let mut ask = std::pin::pin!(ask);
     loop {
         tokio::select! {

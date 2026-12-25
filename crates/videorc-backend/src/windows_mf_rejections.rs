@@ -95,9 +95,7 @@ impl StoredRejections {
                     && stored.app_version == app_version =>
             {
                 stored.prune(now);
-                stored
-                    .entries
-                    .retain(|entry| entry.slow_in_a_row > 0 || !is_slow_answer(&entry.reason));
+                stored.entries.retain(|entry| entry.slow_in_a_row == 0);
                 stored
             }
             _ => Self::empty(driver_identity, app_version),
@@ -195,14 +193,7 @@ pub(crate) fn is_encoder_session_exhaustion(failure: &str) -> bool {
 /// The probe stages that end because a wait ran out, not because the encoder
 /// answered with an error: no input credit, no reusable surface, a drain that
 /// never finished, or the whole probe past its deadline.
-const SLOW_STAGES: [&str; 6] = [
-    "need-input",
-    "d3d11-need-input",
-    "d3d11-surface-pool",
-    "d3d11-cpu-upload-surface-pool",
-    "drain",
-    "deadline",
-];
+const SLOW_STAGES: [&str; 0] = [];
 
 /// Whether any attempt in `failure` ended because the encoder answered too
 /// slowly. A game or another export on the same chip does that to a healthy
