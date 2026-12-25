@@ -217,7 +217,7 @@ async function turn(which, index) {
     requiredMarkers: ['backend-ready', 'preview-motion-ready'],
     onLine: () => {}
   })
-  const row = { which, index, wheel: [] }
+  const row = { which, index, wheel: [], slowestScrollMs: 0 }
   try {
     const smoke = started.connections['preview-motion-ready']
     const pids = {
@@ -279,7 +279,9 @@ async function turn(which, index) {
         // `stuck` with the control in view: the page's end, it comes no nearer the middle.
         if (inside(130) || (stuck > 0 && inside(50))) {
           helped()
-          console.log(`PRESS ${which} ${name} at ${seen.join(' ')}`)
+          console.log(
+            `PRESS ${which} ${name} at ${seen.join(' ')}; slowest scroll ${row.slowestScrollMs} ms`
+          )
           return ui.click(what)
         }
         // The page doesn't move: the window may lie behind another one and draw nothing (the tree is the last
@@ -298,8 +300,15 @@ async function turn(which, index) {
         const off = at - view.height / 2
         const before = await command('main-window-state')
         if (!a['dead-wheel']) await ui.scroll(null, { dy: Math.max(-300, Math.min(300, off)) })
-        await sleep(500)
-        const { bounds: now } = await ui.waitFor(what)
+        // The tree is the last drawn frame's, and a hosted Mac draws late: up to three seconds for the page to move.
+        const asked = performance.now()
+        let now = bounds
+        while (Math.abs(now.y - bounds.y) < 1 && performance.now() - asked < 3000) {
+          await sleep(100)
+          now = (await ui.waitFor(what)).bounds
+        }
+        if (Math.abs(now.y - bounds.y) >= 1)
+          row.slowestScrollMs = Math.max(row.slowestScrollMs, Math.round(performance.now() - asked))
         stuck = Math.abs(now.y - bounds.y) < 1 ? stuck + 1 : 0
         if (!stuck) helped()
         // In view already: this is only the page's end.
@@ -308,7 +317,7 @@ async function turn(which, index) {
           trouble = { name, at: seen.at(-1), draws: after.shellRenders - before.shellRenders }
           row.wheel.push(trouble)
           console.log(
-            `WHEEL ${which} ${name}: the wheel moved nothing at ${trouble.at}, the window drew ${trouble.draws} times after it; ${JSON.stringify(after)}`
+            `WHEEL ${which} ${name}: the wheel moved nothing in 3 s at ${trouble.at}, the window drew ${trouble.draws} times after it; ${JSON.stringify(after)}`
           )
           picture(`${index}-${which}-wheel-${row.wheel.length}`)
         }
