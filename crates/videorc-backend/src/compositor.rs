@@ -18651,7 +18651,7 @@ pub(crate) fn map_source_axis(
 /// and D3D11 shaders' order (`cl + (1 - u) * kept`). The CPU and Linux GL draws
 /// reach it by flipping the crop with the picture, so an uncropped camera keeps
 /// the exact texels it always had.
-fn mirrored_origin(origin: f64, extent: f64, source_len: u32) -> f64 {
+pub(crate) fn mirrored_origin(origin: f64, extent: f64, source_len: u32) -> f64 {
     f64::from(source_len) - origin - extent
 }
 
@@ -24175,19 +24175,50 @@ mod tests {
             let mut wrong = Vec::new();
             for canvas in sizes {
                 for (index, source) in sizes.into_iter().enumerate() {
-                    for (preset, mirror, shape) in [
-                        (LayoutPreset::ScreenOnly, false, CameraShape::Rectangle),
-                        (LayoutPreset::CameraOnly, false, CameraShape::Rectangle),
-                        (LayoutPreset::CameraOnly, true, CameraShape::Rectangle),
-                        (LayoutPreset::CameraOnly, false, CameraShape::Rounded),
+                    for (preset, mirror, shape, cut) in [
+                        (
+                            LayoutPreset::ScreenOnly,
+                            false,
+                            CameraShape::Rectangle,
+                            false,
+                        ),
+                        (
+                            LayoutPreset::CameraOnly,
+                            false,
+                            CameraShape::Rectangle,
+                            false,
+                        ),
+                        (
+                            LayoutPreset::CameraOnly,
+                            true,
+                            CameraShape::Rectangle,
+                            false,
+                        ),
+                        (LayoutPreset::CameraOnly, false, CameraShape::Rounded, false),
+                        (
+                            LayoutPreset::CameraOnly,
+                            false,
+                            CameraShape::Rectangle,
+                            true,
+                        ),
+                        (LayoutPreset::CameraOnly, true, CameraShape::Rectangle, true),
                     ] {
-                        let name =
-                            format!("{preset:?} {source:?} in {canvas:?}, {mirror} {shape:?}");
+                        let name = format!(
+                            "{preset:?} {source:?} in {canvas:?}, mirrored {mirror}, {shape:?}, cut {cut}"
+                        );
                         let mut scene =
                             test_scene_snapshot(preset, Some("screen-1"), Some("camera-1"));
                         scene.layout.camera_mirror = mirror;
                         scene.layout.camera_shape = shape;
                         scene.layout.camera_corner_radius_pct = 25;
+                        // Two thirds of it from the lower right: 1080p in
+                        // 720p is 1:1 then, and 4K in 1440p.
+                        for source in &mut scene.scene.as_mut().unwrap().sources {
+                            if cut {
+                                source.transform.crop_left = 1.0 / 3.0;
+                                source.transform.crop_top = 1.0 / 3.0;
+                            }
+                        }
                         let inputs = CompositorRenderInputs {
                             camera_frame: Some(&cameras[index]),
                             ..screen_crop_inputs(&scene, &screens[index], canvas.0, canvas.1)
@@ -24214,7 +24245,7 @@ mod tests {
             drop(slot);
             drop(hardware_guard);
             eprintln!("{compared} scenes compared, {} wrong", wrong.len());
-            assert!(compared >= 80, "only {compared} scenes were the chip's");
+            assert!(compared >= 120, "only {compared} scenes were the chip's");
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 

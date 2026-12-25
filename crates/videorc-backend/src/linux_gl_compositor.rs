@@ -2724,7 +2724,10 @@ impl<'g> Renderer<'g> {
         let lists = if layer.bilinear || keyed_size.is_some() {
             None
         } else {
-            let [x, y, width, height] = layer.src_pixel_rect;
+            let [mut x, y, width, height] = layer.src_pixel_rect;
+            if layer.mirror_x {
+                x = crate::compositor::mirrored_origin(x, width, layer.source.width);
+            }
             let mut list = |origin, span, extent: i32, source_len| {
                 self.axis_list(Axis {
                     origin,
