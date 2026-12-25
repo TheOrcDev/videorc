@@ -1115,8 +1115,8 @@ the debug fixture camera, put back to none afterwards. The Background row opens 
 Chat row read "Stream Manager · Ctrl+Shift+J" while idle in that run; since the UI audit's U14 it reads "In Stream
 Manager" with Ctrl+Shift+J as a key chip, and the proof's row reads "Chat, In Stream Manager". On air it reads
 "{n} new", as Electron's `chatDoorNewLabel` does. On air here is a pushed live session (`recording.status` streaming, so nothing streams) with a pushed
-`liveChat.snapshot`; both are cleared afterwards. The snapshot's messages are the starting point, so the proof reads
-"Chat, 0 new".
+`liveChat.snapshot`; both are cleared afterwards. The row counts the livestream's chat until the Stream Manager shows,
+as Electron's does, so the proof reads "Chat, 2 new".
 
 ## Windows Notes window lines (2026-12-11, #2786)
 

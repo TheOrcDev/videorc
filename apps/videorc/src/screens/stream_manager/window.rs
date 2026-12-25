@@ -326,6 +326,21 @@ pub fn remote_place(cx: &App) -> RemoteStreamManager {
     place
 }
 
+/// Whether the streamer can see the window (`commentsWindow.open &&
+/// commentsWindow.visible`), as its last placement or native event said.
+pub fn showing(cx: &App) -> bool {
+    cx.try_global::<Open>()
+        .is_some_and(|open| open.window.is_some() && open.place.visible)
+}
+
+/// Calls `then` whenever what [`showing`] reads may have changed.
+pub fn on_showing<T: 'static>(
+    cx: &mut Context<T>,
+    then: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) {
+    cx.observe_global::<Open>(then).detach();
+}
+
 fn current_screen_frame(
     window: &Window,
     cx: &App,
