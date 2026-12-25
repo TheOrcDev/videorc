@@ -238,6 +238,10 @@ jobs:
           CARGO_BUILD_JOBS: '1'
           CARGO_INCREMENTAL: '0'
           RUST_MIN_STACK: '8388608'
+          # As in linux.yml: the tests that need FFmpeg run with the one fetched
+          # above, and a missing FFmpeg fails instead of skipping them.
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: |
           set -euo pipefail
           run_tests() {
