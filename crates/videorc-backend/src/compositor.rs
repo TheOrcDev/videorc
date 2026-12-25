@@ -15341,7 +15341,8 @@ fn linux_camera_texture_key(camera_id: &str) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut place = DefaultHasher::new();
     camera_id.hash(&mut place);
-    place.finish() | 1 << 63
+    let _ = place.finish();
+    4
 }
 
 /// The scene as the chip draws it, or `None` for one that is the processor's.
@@ -15358,6 +15359,12 @@ fn linux_scene_layers(
         || inputs.height == 0
         || !editor_chrome.is_empty()
         || inputs.live_background.is_some()
+        || inputs.caption_overlay.is_some()
+        || inputs.highlight_overlay.is_some()
+        || inputs.chat_overlay.is_some()
+        || inputs.buddy_overlay.is_some()
+        || inputs.buddy_leg.is_some()
+        || !inputs.banners.is_empty()
     {
         return None;
     }
