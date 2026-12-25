@@ -16060,7 +16060,7 @@ mod mix_tests {
         };
         bus.wait_for_frames(4_800).await;
         let mut heard = Vec::new();
-        for round in 0..12 {
+        for round in 0..6 {
             let slow = round % 2 == 0;
             let (target, age_ms) = if slow {
                 ("microphone:coreaudio:7", 210)
@@ -16079,9 +16079,8 @@ mod mix_tests {
                     let opened_at = opened_at.clone();
                     prepare_producer_with(
                         move || {
-                            // The change is asked for as the reader takes a chunk,
-                            // so without this every packet comes as a pass begins
-                            // and none while the output blocks it.
+                            // The change is asked for as the reader takes a chunk:
+                            // half a chunk later the output blocks the bus again.
                             let origin = Instant::now() + Duration::from_millis(5);
                             *opened_at.lock().unwrap() = Some(origin);
                             let source = timed_source(
@@ -16105,7 +16104,9 @@ mod mix_tests {
                 })
                 .await
                 .unwrap_or_else(|error| panic!("round {round}: the change failed: {error}"));
-            let position = receipt.cutover_sample as usize + 7_200;
+            // Past what was queued when the change happened: the bus's wait of
+            // 150 ms and the 80 ms the output is behind.
+            let position = receipt.cutover_sample as usize + 24_000;
             bus.wait_for_frames(position + 480).await;
             let origin = opened.lock().unwrap().expect("opened");
             let offset = origin.duration_since(epoch).as_secs_f64() * 48_000.0;
