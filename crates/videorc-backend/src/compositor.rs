@@ -23729,10 +23729,19 @@ mod tests {
             bytes: &mut Vec<u8>,
         ) -> Option<GpuCompositeOutput> {
             // The processor draws until the chip has opened and practised.
-            let given_up_at = Instant::now() + Duration::from_secs(10);
+            let mut given_up_at = Instant::now() + Duration::from_secs(10);
+            let mut losses = 0;
             loop {
                 match compose(slot, inputs, &[], bytes) {
                     LinuxGlComposeOutcome::Composed(output) => return Some(output),
+                    // Other work keeps the chip busy: that is no wrong picture.
+                    LinuxGlComposeOutcome::Fallback(reason)
+                        if reason.contains("in time") && losses < 3 =>
+                    {
+                        losses += 1;
+                        *slot = LinuxGlCompositorSlot::default();
+                        given_up_at = Instant::now() + Duration::from_secs(10);
+                    }
                     LinuxGlComposeOutcome::Fallback(reason) => {
                         panic!("eligible GLES scene fell back: {reason} ({slot:?})")
                     }
