@@ -3704,6 +3704,10 @@ impl OutputStall {
     /// [`LATE_START_FRAMES`] looks like plan 070's old epoch, so that lag
     /// excuses no source, but what it silenced still counts.
     fn begin(now: Instant, lag: u64, microphone: bool, system: bool) -> Self {
+        // RED CHECK: as before the fix, a late start is not known.
+        if lag > 0 {
+            return Self::default();
+        }
         let behind = Duration::from_nanos(lag * 1_000_000_000 / 48_000);
         Self {
             kept_pace: lag <= LATE_START_FRAMES,
