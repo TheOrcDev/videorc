@@ -33,8 +33,11 @@ const ROUND: u32 = 1 + GOOD_PRACTICES;
 /// camera in 4K is only copied): how long until the next practice pictures.
 const OUTDONE_FOR: Duration = Duration::from_secs(10);
 /// How long a run that starts with a green screen may show nothing yet, see
-/// [`LinuxGlCompositorSlot::meanwhile`].
-const FIRST_ROUND: Duration = Duration::from_millis(200);
+/// [`LinuxGlCompositorSlot::meanwhile`]: while nothing is heard of the chip,
+/// and once its first practice picture is there. The processor's picture that
+/// would begin instead takes longer than the rest of the round.
+const FIRST_WORD: Duration = Duration::from_millis(200);
+const FIRST_ROUND: Duration = Duration::from_millis(400);
 /// What the processor takes for a green screen, as long as it has not drawn
 /// one: less than it does on nearly every computer.
 const GREEN_SCREEN: Duration = Duration::from_millis(100);
@@ -683,11 +686,15 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             ChipState::Warming(warming) => warming.in_flight.is_some() && !warming.stale,
             _ => false,
         };
+        let limit = match &self.state {
+            ChipState::Warming(warming) if warming.drawn > 0 => FIRST_ROUND,
+            _ => FIRST_WORD,
+        };
         let starting = !self.begun
             && self.lost.is_none()
             && self
                 .first_asked_at
-                .is_some_and(|asked_at| now.saturating_duration_since(asked_at) < FIRST_ROUND);
+                .is_some_and(|asked_at| now.saturating_duration_since(asked_at) < limit);
         if green_screen && starting && on_its_way {
             return LinuxGlComposeOutcome::NotYet;
         }

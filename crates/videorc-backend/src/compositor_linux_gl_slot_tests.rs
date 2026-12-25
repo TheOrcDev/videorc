@@ -690,13 +690,35 @@ fn a_run_that_starts_with_a_green_screen_shows_nothing_until_the_chip_is_ready()
     assert_eq!(ticks.count(), 3);
     assert_eq!(run.bench.chip().pictures.len(), 1);
 
-    // One that hangs costs a moment, once, and is the processor's then.
+    // On a slow computer its round takes 280 ms: the pictures that come in say
+    // that it is worth it.
     let mut run = green_screen();
-    let ticks = (0..20).take_while(|_| run.tick_drawn_in(ms(110)) == Drawn::Nothing);
-    let nothing = FRAME * ticks.count() as u32;
-    assert!(nothing.abs_diff(FIRST_ROUND) <= FRAME, "{nothing:?}");
-    for _ in 0..20 {
-        assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
+    run.bench.chip().practice_takes = ms(70);
+    assert_eq!(run.tick(), Drawn::Nothing);
+    run.bench.answer_opening(Ok(()));
+    let ticks = (0..20).take_while(|_| run.tick() == Drawn::Nothing);
+    assert_eq!(ticks.count(), 8);
+    assert_eq!(run.bench.chip().pictures.len(), 1);
+
+    // One that hangs, before or after its first word, costs a moment, once,
+    // and is the processor's then.
+    for (first, limit) in [(None, FIRST_WORD), (Some(ms(70)), FIRST_ROUND)] {
+        let mut run = green_screen();
+        let mut nothing = Duration::ZERO;
+        while run.tick_drawn_in(ms(110)) == Drawn::Nothing {
+            nothing += FRAME;
+            assert!(nothing < ms(1000), "{first:?}");
+            if let Some(first) = first
+                && run.bench.chip().practices.is_empty()
+            {
+                run.bench.chip().takes = [first, ms(4_000)].into();
+                run.bench.answer_opening(Ok(()));
+            }
+        }
+        assert!(nothing.abs_diff(limit) <= FRAME, "{first:?}: {nothing:?}");
+        for _ in 0..20 {
+            assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
+        }
     }
     // One the worker turns down is the processor's at once, and is not asked
     // for twice.
