@@ -3655,6 +3655,8 @@ async fn swap_screen_in_place(
     // The next target's first frame, within the swap budget.
     let mut deadline = outcome.stamped_at + SCREEN_SWAP_FIRST_FRAME_TIMEOUT;
     let mut still_picture = false;
+    // Before macOS 14 nothing would answer: the capture restarts as before.
+    let takes_still_pictures = macos::takes_still_pictures();
     let first_frame = loop {
         let found = {
             let guard = shared
@@ -3677,6 +3679,7 @@ async fn swap_screen_in_place(
             break None;
         }
         if !still_picture
+            && takes_still_pictures
             && plan.source.window_id.is_some()
             && outcome.stamped_at.elapsed() >= SCREEN_SWAP_STILL_PICTURE_AFTER
             && still_picture_wanted(
@@ -10994,14 +10997,21 @@ mod macos {
             }
             return;
         }
-        publish_sample_buffer(
-            sample_buffer,
-            shared,
-            callback_started_at,
-            captured_at,
-            screen_rect,
-            None,
-        );
+        publish_sample_buffer(sample_buffer, shared, captured_at, screen_rect, None);
+    }
+
+    /// Whether this macOS (14 and later) takes a picture beside a stream.
+    pub(super) fn takes_still_pictures() -> bool {
+        AnyClass::get(c"SCScreenshotManager").is_some()
+    }
+
+    fn wants_still_picture(shared: &Arc<StdMutex<PreviewScreenShared>>, generation: u64) -> bool {
+        still_picture_wanted(
+            &shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            generation,
+        )
     }
 
     /// W162: one picture of the running target through the stream's own filter
@@ -11013,10 +11023,12 @@ mod macos {
         shared: &Arc<StdMutex<PreviewScreenShared>>,
         generation: u64,
     ) {
-        // The class does not exist before macOS 14: the capture restarts there.
         let Some(manager) = AnyClass::get(c"SCScreenshotManager") else {
             return;
         };
+        if !wants_still_picture(shared, generation) {
+            return;
+        }
         let asked_at = Instant::now();
         let shared = Arc::clone(shared);
         let handler = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
@@ -11026,14 +11038,10 @@ mod macos {
             // SAFETY: ScreenCaptureKit hands over a valid sample buffer for
             // this call, or null.
             if let Some(sample) = unsafe { sample.as_ref() } {
-                publish_sample_buffer(
-                    sample,
-                    &shared,
-                    Instant::now(),
-                    asked_at,
-                    None,
-                    Some(generation),
-                );
+                // It calls from a queue of its own, which may have no pool.
+                autoreleasepool(|_| {
+                    publish_sample_buffer(sample, &shared, asked_at, None, Some(generation));
+                });
             }
         });
         // SAFETY: the class exists, so macOS 14's selector does; the filter,
@@ -11054,19 +11062,28 @@ mod macos {
     fn publish_sample_buffer(
         sample_buffer: &CMSampleBuffer,
         shared: &Arc<StdMutex<PreviewScreenShared>>,
-        callback_started_at: Instant,
         captured_at: Instant,
         screen_rect: Option<ScreenRect>,
         still: Option<u64>,
     ) {
+        // Asked before any copying, and again under the lock that publishes.
+        if still.is_some_and(|generation| !wants_still_picture(shared, generation)) {
+            return;
+        }
+        // A picture taken beside the stream says nothing about the stream's.
+        let lose_frame = || {
+            if still.is_none() {
+                lose_screen_frame(shared);
+            }
+        };
         let Some(pixel_buffer) = (unsafe { sample_buffer.image_buffer() }) else {
-            lose_screen_frame(shared);
+            lose_frame();
             return;
         };
 
         let pixel_format = CVPixelBufferGetPixelFormatType(&pixel_buffer);
         if pixel_format != kCVPixelFormatType_32BGRA {
-            lose_screen_frame(shared);
+            lose_frame();
             return;
         }
 
@@ -11077,7 +11094,7 @@ mod macos {
         let width = CVPixelBufferGetWidth(&pixel_buffer) as u32;
         let height = CVPixelBufferGetHeight(&pixel_buffer) as u32;
         if width == 0 || height == 0 {
-            lose_screen_frame(shared);
+            lose_frame();
             return;
         }
         let report = sample_buffer_content_report(sample_buffer);
@@ -11118,7 +11135,7 @@ mod macos {
             };
             let pixel_buffer_lock_ms = lock_started_at.elapsed().as_secs_f64() * 1000.0;
             if lock_result != 0 {
-                lose_screen_frame(shared);
+                lose_frame();
                 return;
             }
 
@@ -11128,7 +11145,7 @@ mod macos {
                 unsafe {
                     CVPixelBufferUnlockBaseAddress(&pixel_buffer, CVPixelBufferLockFlags::ReadOnly)
                 };
-                lose_screen_frame(shared);
+                lose_frame();
                 return;
             }
 
@@ -17521,7 +17538,8 @@ mod tests {
                         }
                         Ok(
                             NativeScreenCommand::RefreshFilter
-                            | NativeScreenCommand::WindowSizeChanged,
+                            | NativeScreenCommand::WindowSizeChanged
+                            | NativeScreenCommand::StillPicture { .. },
                         ) => {}
                         Ok(NativeScreenCommand::Stop) => {
                             thread_stop_seen.store(true, Ordering::SeqCst);
@@ -17673,7 +17691,8 @@ mod tests {
                         }
                         Ok(
                             NativeScreenCommand::RefreshFilter
-                            | NativeScreenCommand::WindowSizeChanged,
+                            | NativeScreenCommand::WindowSizeChanged
+                            | NativeScreenCommand::StillPicture { .. },
                         ) => {}
                         Ok(NativeScreenCommand::Stop) => {
                             thread_stop_seen.store(true, Ordering::SeqCst);
