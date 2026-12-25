@@ -343,7 +343,7 @@ fn a_locked_select_all_says_why_and_moves_no_row(cx: &mut TestAppContext) {
     locked.noise_jobs = ["rec-0", "rec-1"]
         .map(|id| {
             serde_json::from_value(json!({
-                "id": format!("cleanup-{id}"), "sourceSessionId": id, "status": "running",
+                "id": format!("cleanup-{id}"), "sourceSessionId": id, "status": "processing",
                 "progressPercent": 40, "preset": "speech-v1",
                 "createdAt": "2026-11-01T10:00:00Z", "updatedAt": "2026-11-01T10:00:01Z"
             }))
