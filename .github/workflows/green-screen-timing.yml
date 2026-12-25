@@ -1,0 +1,56 @@
+name: Green screen timing
+
+# W211 step 0, engine plan 6. Never merged. A workflow that is not on main
+# can't be started by hand, so it starts when its commit is pushed to the
+# branch below. Only the release lane does that:
+#   git push origin <sha>:refs/heads/hosted-timing/green-screen
+on:
+  push:
+    branches: [hosted-timing/green-screen]
+permissions:
+  contents: read
+concurrency:
+  group: green-screen-timing
+  cancel-in-progress: true
+jobs:
+  # The id is the one of windows.yml's installer job on purpose: rust-cache
+  # keys by job id, and that job's release build has the same dependencies.
+  installer:
+    name: Green screen timing (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build the tests as users get the engine (release)
+        run: cargo test --release -p videorc-backend --bin videorc-backend --no-run
+
+      - name: Processor
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+
+      - name: Green screen timing (three runs, alone)
+        shell: pwsh
+        env:
+          VIDEORC_GREEN_SCREEN_THREADS: '4'
+        run: |
+          foreach ($run in 1..3) {
+            Write-Host "Run $run of 3"
+            $result = cargo test --release -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture compositor::green_screen_timing::green_screen_timing 2>&1 | Out-String
+            $status = $LASTEXITCODE
+            Write-Host $result
+            if ($status -ne 0 -or $result -notmatch 'test result: ok\. 1 passed') {
+              throw 'The green screen timing failed or did not run'
+            }
+          }

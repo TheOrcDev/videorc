@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 use crate::protocol::{
     ArrangementMode, CameraAspect, CameraCorner, CameraFit, CameraShape, CameraSize,
     CameraTransform, CameraTransformMode, EffectiveSceneBackground, LayoutPreset, LayoutSettings,
@@ -1134,6 +1136,84 @@ impl ChromaKeySpecks {
         }
     }
 
+    /// Candidate (W211 step 0): [`Self::find`] with every row of cells on its
+    /// own, spread over the pool. Same reads, same results.
+    pub fn find_on_pool(
+        width: usize,
+        height: usize,
+        cell: usize,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> Self {
+        let cell = cell.max(1);
+        let (cells_width, cells_height) = (width.div_ceil(cell), height.div_ceil(cell));
+        let threshold = CHROMA_KEY_SPECK_KEPT_ALPHA as f32;
+        let row_len = cells_width.max(1);
+        let mut kept = vec![false; cells_width * cells_height];
+        kept.par_chunks_mut(row_len)
+            .with_min_len(POOL_MIN_ROWS)
+            .enumerate()
+            .for_each(|(cy, row)| {
+                for y in cy * cell..((cy + 1) * cell).min(height) {
+                    for x in 0..width {
+                        if alpha_at(x, y) > threshold {
+                            row[x / cell] = true;
+                        }
+                    }
+                }
+            });
+        let ring = CHROMA_KEY_SPECK_RING as isize;
+        let inside = |x: isize, y: isize| -> bool {
+            x >= 0 && y >= 0 && (x as usize) < cells_width && (y as usize) < cells_height
+        };
+        let kept_at = |x: isize, y: isize| -> bool {
+            !inside(x, y) || kept[y as usize * cells_width + x as usize]
+        };
+        let mut enclosed = vec![false; cells_width * cells_height];
+        enclosed
+            .par_chunks_mut(row_len)
+            .with_min_len(POOL_MIN_ROWS)
+            .enumerate()
+            .for_each(|(cy, row)| {
+                let cy = cy as isize;
+                for (cx, out) in row.iter_mut().enumerate() {
+                    let cx = cx as isize;
+                    *out = (-ring..=ring).all(|dy| {
+                        let step = if dy.abs() == ring {
+                            1
+                        } else {
+                            (2 * ring) as usize
+                        };
+                        (-ring..=ring)
+                            .step_by(step)
+                            .all(|dx| !kept_at(cx + dx, cy + dy))
+                    });
+                }
+            });
+        let reach = ring - 1;
+        let mut dropped = vec![false; cells_width * cells_height];
+        dropped
+            .par_chunks_mut(row_len)
+            .with_min_len(POOL_MIN_ROWS)
+            .enumerate()
+            .for_each(|(cy, row)| {
+                let cy = cy as isize;
+                for (cx, out) in row.iter_mut().enumerate() {
+                    let cx = cx as isize;
+                    *out = (-reach..=reach).any(|dy| {
+                        (-reach..=reach).any(|dx| {
+                            let (x, y) = (cx + dx, cy + dy);
+                            inside(x, y) && enclosed[y as usize * cells_width + x as usize]
+                        })
+                    });
+                }
+            });
+        Self {
+            cell,
+            cells_width,
+            dropped,
+        }
+    }
+
     /// Whether keyed texel (`x`, `y`) is dropped.
     #[inline]
     pub fn drops(&self, x: usize, y: usize) -> bool {
@@ -1260,6 +1340,66 @@ impl ChromaKeySpillZone {
         };
         const WEIGHTS: [f32; 3] = [1.0, 2.0, 1.0];
         let mut smoothed = vec![0.0f32; cells_width * cells_height];
+        for (index, out) in smoothed.iter_mut().enumerate() {
+            let (cx, cy) = (
+                (index % cells_width) as isize,
+                (index / cells_width) as isize,
+            );
+            let mut sum = 0.0f32;
+            for (dy, wy) in (-1..=1).zip(WEIGHTS) {
+                for (dx, wx) in (-1..=1).zip(WEIGHTS) {
+                    sum += wx * wy * at(cx + dx, cy + dy);
+                }
+            }
+            *out = sum / 16.0;
+        }
+        Self {
+            cell,
+            cells_width,
+            cells_height,
+            smoothed,
+        }
+    }
+
+    /// Candidate (W211 step 0): [`Self::find`] with the rows of cells spread
+    /// over the pool; the additions inside a cell keep their order.
+    pub fn find_on_pool(
+        width: usize,
+        height: usize,
+        cell: usize,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> Self {
+        let cell = cell.max(1);
+        let (cells_width, cells_height) =
+            (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
+        let mut means = vec![0.0f32; cells_width * cells_height];
+        // One row of cells already covers `cell` rows of the picture.
+        means
+            .par_chunks_mut(cells_width)
+            .enumerate()
+            .for_each(|(cy, row)| {
+                let y_end = ((cy + 1) * cell).min(height);
+                for (cx, mean) in row.iter_mut().enumerate() {
+                    let x_end = ((cx + 1) * cell).min(width);
+                    let mut sum = 0.0f32;
+                    for y in cy * cell..y_end {
+                        for x in cx * cell..x_end {
+                            sum += alpha_at(x, y);
+                        }
+                    }
+                    let count =
+                        (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
+                    *mean = if count > 0.0 { sum / count } else { 1.0 };
+                }
+            });
+        let at = |x: isize, y: isize| -> f32 {
+            let x = x.clamp(0, cells_width as isize - 1) as usize;
+            let y = y.clamp(0, cells_height as isize - 1) as usize;
+            means[y * cells_width + x]
+        };
+        const WEIGHTS: [f32; 3] = [1.0, 2.0, 1.0];
+        let mut smoothed = vec![0.0f32; cells_width * cells_height];
+        // A few thousand cells at any camera size: not worth the pool.
         for (index, out) in smoothed.iter_mut().enumerate() {
             let (cx, cy) = (
                 (index % cells_width) as isize,
@@ -1576,6 +1716,88 @@ impl ChromaKeyMatte {
         }
     }
 
+    /// Candidate (W211 step 0): [`Self::find_after`] without a previous
+    /// matte, with the rows of cells spread over the pool.
+    pub fn find_on_pool(
+        width: usize,
+        height: usize,
+        cell: usize,
+        luma_at: impl Fn(usize, usize) -> f32 + Sync,
+        chroma_at: impl Fn(usize, usize) -> [f32; 2] + Sync,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
+    ) -> Self {
+        let cell = cell.max(1);
+        let (cells_width, cells_height) =
+            (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
+        let cell_count = cells_width * cells_height;
+        let mut means = vec![[0.0f32; 2]; cell_count];
+        let mut chroma = vec![[0.0f32; 2]; cell_count];
+        means
+            .par_chunks_mut(cells_width)
+            .zip(chroma.par_chunks_mut(cells_width))
+            .with_min_len(POOL_MIN_ROWS)
+            .enumerate()
+            .for_each(|(cy, (row, chroma_row))| {
+                let y_end = ((cy + 1) * cell).min(height);
+                for (cx, (out, out_chroma)) in row.iter_mut().zip(chroma_row.iter_mut()).enumerate()
+                {
+                    let x_end = ((cx + 1) * cell).min(width);
+                    let mut sum_i = 0.0f32;
+                    let mut sum_p = 0.0f32;
+                    let mut sum_c = [0.0f32; 2];
+                    for y in cy * cell..y_end {
+                        for x in cx * cell..x_end {
+                            sum_i += luma_at(x, y);
+                            sum_p += alpha_at(x, y);
+                            let [cb, cr] = chroma_at(x, y);
+                            sum_c[0] += cb;
+                            sum_c[1] += cr;
+                        }
+                    }
+                    let count =
+                        (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
+                    if count > 0.0 {
+                        *out = [sum_i / count, sum_p / count];
+                        *out_chroma = sum_c.map(|sum| sum / count);
+                    }
+                }
+            });
+        let min_cells = POOL_MIN_ROWS * cells_width;
+        let stats: Vec<[f32; 4]> = means
+            .par_iter()
+            .with_min_len(min_cells)
+            .map(|&[i, p]| [i, p, i * i, i * p])
+            .collect();
+        let mean_stats =
+            box_mean_cells_on_pool::<4>(&stats, cells_width, cells_height, CHROMA_KEY_MATTE_RADIUS);
+        let eps = CHROMA_KEY_MATTE_EPSILON as f32;
+        let raw_ab: Vec<[f32; 2]> = mean_stats
+            .into_par_iter()
+            .with_min_len(min_cells)
+            .map(|[mean_i, mean_p, mean_ii, mean_ip]| {
+                let var_i = (mean_ii - mean_i * mean_i).max(0.0);
+                let cov_ip = mean_ip - mean_i * mean_p;
+                let a = cov_ip / (var_i + eps);
+                let b = mean_p - a * mean_i;
+                [a, b]
+            })
+            .collect();
+        let ab = box_mean_cells_on_pool::<2>(
+            &raw_ab,
+            cells_width,
+            cells_height,
+            CHROMA_KEY_MATTE_RADIUS,
+        );
+        Self {
+            cell,
+            cells_width,
+            cells_height,
+            ab,
+            means,
+            chroma,
+        }
+    }
+
     /// Refined alpha in `0..=1` at keyed texel `(x, y)` guided by its
     /// normalized full-resolution luma `luma` (`0..=1`).
     #[inline]
@@ -1647,6 +1869,62 @@ fn box_mean_cells<const N: usize>(
             }
         }
     }
+    out
+}
+
+/// Rows of cells one task takes at least, so a small camera stays on one
+/// thread (nothing splits below twice this).
+const POOL_MIN_ROWS: usize = 32;
+
+/// Candidate (W211 step 0): [`box_mean_cells`] with its rows spread over the
+/// pool; the additions of a cell keep their order.
+fn box_mean_cells_on_pool<const N: usize>(
+    input: &[[f32; N]],
+    width: usize,
+    height: usize,
+    radius: usize,
+) -> Vec<[f32; N]> {
+    let inv = 1.0 / (2 * radius + 1) as f32;
+    let r = radius as isize;
+    let mut horiz = vec![[0.0f32; N]; width * height];
+    horiz
+        .par_chunks_mut(width)
+        .with_min_len(POOL_MIN_ROWS)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            let row = &input[y * width..(y + 1) * width];
+            for (x, out) in out_row.iter_mut().enumerate() {
+                let mut sum = [0.0f32; N];
+                for dx in -r..=r {
+                    let sx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
+                    for c in 0..N {
+                        sum[c] += row[sx][c];
+                    }
+                }
+                for c in 0..N {
+                    out[c] = sum[c] * inv;
+                }
+            }
+        });
+    let mut out = vec![[0.0f32; N]; width * height];
+    out.par_chunks_mut(width)
+        .with_min_len(POOL_MIN_ROWS)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            for (x, dst) in out_row.iter_mut().enumerate() {
+                let mut sum = [0.0f32; N];
+                for dy in -r..=r {
+                    let sy = (y as isize + dy).clamp(0, height as isize - 1) as usize;
+                    let src = horiz[sy * width + x];
+                    for c in 0..N {
+                        sum[c] += src[c];
+                    }
+                }
+                for c in 0..N {
+                    dst[c] = sum[c] * inv;
+                }
+            }
+        });
     out
 }
 

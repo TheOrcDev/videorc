@@ -17879,6 +17879,19 @@ fn blit_linear_rgba_to_yuv420p(
         });
 }
 
+#[cfg(test)]
+#[path = "green_screen_timing.rs"]
+mod green_screen_timing;
+/// Outside tests nothing is timed and today's steps run.
+#[cfg(not(test))]
+mod green_screen_timing {
+    pub(super) fn start() {}
+    pub(super) fn lap(_step: &'static str) {}
+    pub(super) const fn on_pool() -> bool {
+        false
+    }
+}
+
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
 ///
@@ -17935,7 +17948,9 @@ impl KeyedLevelPlane {
         level: u32,
         previous: Option<&ChromaKeyMatte>,
     ) -> (Self, Option<ChromaKeyMatte>) {
+        green_screen_timing::start();
         let judged = KeyJudgedPlane::build(source);
+        green_screen_timing::lap("judged");
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
@@ -17997,28 +18012,49 @@ impl KeyedLevelPlane {
                     *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
             });
+        green_screen_timing::lap("pass 1");
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
-        let specks = ChromaKeySpecks::find(
-            level_width,
-            level_height,
-            chroma_key_speck_cell(source.width, source.height, block as u32),
-            |x, y| raw_texels[y * level_width + x][3],
-        );
+        let speck_cell = chroma_key_speck_cell(source.width, source.height, block as u32);
+        let raw_alpha_at = |x: usize, y: usize| raw_texels[y * level_width + x][3];
+        let specks = if green_screen_timing::on_pool() {
+            ChromaKeySpecks::find_on_pool(level_width, level_height, speck_cell, raw_alpha_at)
+        } else {
+            ChromaKeySpecks::find(level_width, level_height, speck_cell, raw_alpha_at)
+        };
         // How near the keyed-out area each level texel is: the spill zone's
         // cells, a share of the camera frame (the Metal pass's two spill
         // kernels). The despill is stronger where that is high.
-        let spill_zone = ChromaKeySpillZone::find(
-            level_width,
-            level_height,
-            chroma_key_spill_cell(source.width, source.height, block as u32),
-            |x, y| raw_texels[y * level_width + x][3],
-        );
+        green_screen_timing::lap("specks");
+        let spill_cell = chroma_key_spill_cell(source.width, source.height, block as u32);
+        let spill_zone = if green_screen_timing::on_pool() {
+            ChromaKeySpillZone::find_on_pool(level_width, level_height, spill_cell, raw_alpha_at)
+        } else {
+            ChromaKeySpillZone::find(level_width, level_height, spill_cell, raw_alpha_at)
+        };
         // Guided luma matte refinement on 1:1 / lightly reduced draws (the
         // Metal pass's three matte kernels): suppresses shadow-edge boiling
         // while keeping edges snapped to the camera's full-resolution luma.
+        green_screen_timing::lap("spill");
         let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
         let matte = (matte_cell > 0).then(|| {
+            if green_screen_timing::on_pool() {
+                assert!(previous.is_none(), "the candidate keys one picture alone");
+                return ChromaKeyMatte::find_on_pool(
+                    level_width,
+                    level_height,
+                    matte_cell,
+                    |x, y| guide_luma[y * level_width + x],
+                    |x, y| guide_chroma[y * level_width + x],
+                    |x, y| {
+                        if specks.drops(x, y) {
+                            0.0
+                        } else {
+                            raw_texels[y * level_width + x][3]
+                        }
+                    },
+                );
+            }
             ChromaKeyMatte::find_after(
                 level_width,
                 level_height,
@@ -18035,6 +18071,7 @@ impl KeyedLevelPlane {
                 previous,
             )
         });
+        green_screen_timing::lap("matte");
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
         // noise-eaten edge pixels, despill (Spill removal, or more next to the
         // keyed-out area), then the camera look.
@@ -18102,6 +18139,7 @@ impl KeyedLevelPlane {
                 alpha,
             ];
         });
+        green_screen_timing::lap("pass 2");
         (
             Self {
                 width: level_width,
@@ -18163,6 +18201,8 @@ fn blit_keyed_rgba_to_yuv420p(
         f64::from(fit.height),
     );
     let plane = KeyedLevelPlane::build(source, spec, options.camera_look, level);
+    // `build` just gave its working memory back.
+    green_screen_timing::lap("memory back");
     let scale_x = plane.width as f64 / f64::from(source.width.max(1));
     let scale_y = plane.height as f64 / f64::from(source.height.max(1));
     let y_len = canvas_width * canvas_height;
@@ -18284,6 +18324,7 @@ fn blit_keyed_rgba_to_yuv420p(
                 });
         },
     );
+    green_screen_timing::lap("blend");
 }
 
 /// A nearest-neighbour draw with no mask, key or camera look: each row's
