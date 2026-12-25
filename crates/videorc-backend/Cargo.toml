@@ -150,6 +150,12 @@ livekit = { version = "=0.12.0", default-features = false, features = ["tokio", 
 # Registered at startup so WER dumps crashes the in-process filter never sees.
 videorc-wer-helper = { path = "../videorc-wer-helper" }
 
+[build-dependencies]
+# build.rs compiles videorc-backend.exe's VERSIONINFO (W118), with the release
+# version from apps/desktop/package.json, as apps/videorc/build.rs does.
+embed-resource = "3.0.12"
+serde_json = "1.0"
+
 [dev-dependencies]
 tokio = { version = "1.48", features = ["test-util"] }
 

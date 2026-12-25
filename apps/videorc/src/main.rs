@@ -290,6 +290,21 @@ fn main() -> Result<()> {
             ),
         );
     }
+    // W118: an update the installer could not finish says so, once. Only the
+    // installed app reads it, never a development run on the same computer.
+    #[cfg(target_os = "windows")]
+    let failed_update = app::update_feed::installed_version()
+        .and_then(|current| platform::windows::take_failed_update(&current));
+    #[cfg(target_os = "windows")]
+    if let Some(failed) = &failed_update {
+        logger.log(
+            Level::Warn,
+            &format!(
+                "[updater] {} was not installed, {} kept: {:?}",
+                failed.version, failed.current, failed.because
+            ),
+        );
+    }
     eprintln!(
         "[videorc-app] pid {} · data {} ({}) · log {}",
         std::process::id(),
@@ -846,6 +861,10 @@ fn main() -> Result<()> {
             )
         });
         notices.update(cx, |hub, cx| hub.attach_library(library.notices(), cx));
+        #[cfg(target_os = "windows")]
+        if let Some(failed) = &failed_update {
+            notices.update(cx, |hub, cx| hub.update_not_installed(failed, cx));
+        }
         cx.set_global(screens::notifications::Shared(notices.clone()));
 
         // Hide from stream: content protection and the capture filter's

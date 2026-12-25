@@ -74,6 +74,11 @@ impl CameraEntry {
     pub fn is_kept_off(&self) -> bool {
         self.state == State::Closed && matches!(self.reason, Some(Reason::BackgroundLimit { .. }))
     }
+
+    /// Closed with the others while the streamer has the camera off.
+    pub fn is_turned_off(&self) -> bool {
+        self.state == State::Closed && self.reason == Some(Reason::CameraOff)
+    }
 }
 
 /// The cameras the backend holds, in their order, then every other camera

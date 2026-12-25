@@ -34,6 +34,10 @@ export default defineConfig({
       forks: { execArgv: ['--no-experimental-webstorage'] }
     },
     include: [...DESKTOP_VITEST_INCLUDE],
+    // A test's timeout only ends one that hangs. Hosted runners stall for
+    // seconds at a time: twice in one week the Windows shard that runs the
+    // StudioProvider tests failed at vitest's 5 s and passed on a rerun.
+    testTimeout: process.env.GITHUB_ACTIONS === 'true' ? 20_000 : 5_000,
     // `--shard=k/n` splits by recorded time (vitest-timings.json), not file count.
     sequence: { sequencer: TimingSequencer },
     ...(reportFile

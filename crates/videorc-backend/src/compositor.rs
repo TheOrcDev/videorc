@@ -1714,11 +1714,12 @@ impl OtherLiveCamera {
 }
 
 /// The cameras `named` beside `main`, each once and read for this tick. One
-/// that is not running is left out. `held` is what the last tick had, and
-/// `left_main` the main camera it had: one a cut has just taken off the main
-/// box keeps its handle and its frame in the box it moved to. One the last tick
-/// did not have, held by a reader right now, is read through the handle its
-/// scene came with, so its box never appears without a picture.
+/// that is not running is left out, and its box is drawn black. `held` is what
+/// the last tick had, and `left_main` the main camera it had: one a cut has
+/// just taken off the main box keeps its handle and its frame in the box it
+/// moved to. One the last tick did not have, held by a reader right now, is read
+/// through the handle its scene came with, so its box never appears without a
+/// picture.
 pub(crate) fn bind_other_cameras<'a>(
     state: &AppState,
     named: impl Iterator<Item = &'a str>,
@@ -3273,20 +3274,6 @@ fn apply_focus_zoom_for_tick(
     (legs.primary, legs.simulcast)
 }
 
-/// How a draw path reads a box's crop. The paths differ for a camera with
-/// Mirror on or a pan, so a close-up has to know which one draws it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CropPath {
-    /// Mirrors inside the crop.
-    Metal,
-    /// The CPU and Linux GL: crops first, then flips the whole picture, so the
-    /// crop's left already is the viewers' left.
-    Cpu,
-    /// Like Metal, and always takes the middle of what doesn't fit.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    D3d11,
-}
-
 /// Plan 279 M11: the scene's main camera box, narrowed to the layout's
 /// close-up ([`crate::camera_close_up`]). `None` for any other box, and without
 /// a close-up. It takes the camera's and the canvas's real sizes, because a box
@@ -3298,7 +3285,6 @@ pub(crate) fn main_camera_close_up(
     layout: &LayoutSettings,
     (camera_width, camera_height): (u32, u32),
     (canvas_width, canvas_height): (u32, u32),
-    path: CropPath,
 ) -> Option<SceneTransform> {
     let close_up = layout.camera_close_up.as_ref()?;
     if !source.visible || !is_main_camera_source(source) {
@@ -3310,10 +3296,7 @@ pub(crate) fn main_camera_close_up(
         scene_source_rect_pixels(transform, canvas_width, canvas_height)?,
         matches!(scene_source_fit(&source.kind, layout), SceneFit::Contain),
         scene_crop_from_transform(transform),
-        match path {
-            CropPath::Metal | CropPath::Cpu => source_cover_pan(&source.kind, layout),
-            CropPath::D3d11 => (0.0, 0.0),
-        },
+        source_cover_pan(&source.kind, layout),
     )?;
     Some(crate::camera_close_up::close_up_transform(
         transform,
@@ -3324,7 +3307,7 @@ pub(crate) fn main_camera_close_up(
             height: fit.source_height / f64::from(camera_height),
         },
         close_up,
-        layout.camera_mirror && path != CropPath::Cpu,
+        layout.camera_mirror,
     ))
 }
 
@@ -3334,18 +3317,12 @@ fn with_camera_close_up(
     mut snapshot: CompositorSceneSnapshot,
     camera: Option<(u32, u32)>,
     canvas: (u32, u32),
-    path: CropPath,
 ) -> CompositorSceneSnapshot {
     if let (Some(camera), Some(scene)) = (camera, snapshot.scene.as_mut()) {
         for source in &mut scene.sources {
-            if let Some(close) = main_camera_close_up(
-                source,
-                &source.transform,
-                &snapshot.layout,
-                camera,
-                canvas,
-                path,
-            ) {
+            if let Some(close) =
+                main_camera_close_up(source, &source.transform, &snapshot.layout, camera, canvas)
+            {
                 source.transform = close;
             }
         }
@@ -12110,8 +12087,7 @@ fn try_gpu_compose_with_chrome(
                         sampler: crate::metal_compositor::GpuSourceSampler::Scene,
                         opacity: 1.0,
                     });
-                } else if is_main_camera_source(source) {
-                    // Another camera that stopped leaves its box out.
+                } else {
                     let placeholder = missing_source_black_bgra();
                     let (dest, crop) = gpu_source_placement(
                         placeholder.width as u32,
@@ -13439,21 +13415,13 @@ fn publish_compositor_frame(
         let camera = camera_frame
             .as_ref()
             .map(|(frame, _)| (frame.width, frame.height));
-        let path = |metal: bool| {
-            if metal {
-                CropPath::Metal
-            } else {
-                CropPath::Cpu
-            }
-        };
-        let (program, stream) = (path(gpu.is_some()), path(stream_gpu.is_some()));
         (
-            snapshot.map(|leg| with_camera_close_up(leg, camera, (width, height), program)),
+            snapshot.map(|leg| with_camera_close_up(leg, camera, (width, height))),
             simulcast_snapshot.map(|leg| {
                 let canvas = stream_output
                     .as_ref()
                     .map_or((width, height), |output| (output.width, output.height));
-                with_camera_close_up(leg, camera, canvas, stream)
+                with_camera_close_up(leg, camera, canvas)
             }),
         )
     };
@@ -16004,16 +15972,14 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
             if needs_base {
                 // A missing first layer has only black to contribute.
                 fill_yuv420p(bytes, width, height, 16, 128, 128);
-            } else if source.kind != SceneSourceKind::TestPattern
-                && !is_other_camera_source_id(&source.id)
-            {
+            } else if source.kind != SceneSourceKind::TestPattern {
                 render_unavailable_source_rect(
                     bytes,
                     width,
                     height,
                     rect,
                     if matches!(source.kind, SceneSourceKind::Camera) {
-                        camera_mask(&snapshot.layout)
+                        camera_mask(&camera_box_layout(&snapshot.layout, source))
                     } else {
                         SceneMask::None
                     },
@@ -16520,6 +16486,7 @@ pub(crate) fn render_camera_overlay_bgra(
     overlay_height: u32,
     crop: SceneCrop,
     contain: bool,
+    pan: (f64, f64),
     mirror_x: bool,
     mask: SceneMask,
     look: crate::protocol::CameraLook,
@@ -16540,7 +16507,7 @@ pub(crate) fn render_camera_overlay_bgra(
         width: overlay_width,
         height: overlay_height,
     };
-    let Some(fit) = source_fit(source_width, source_height, rect, contain, crop, (0.0, 0.0)) else {
+    let Some(fit) = source_fit(source_width, source_height, rect, contain, crop, pan) else {
         return false;
     };
     let Some(byte_len) = usize::try_from(overlay_width)
@@ -17722,8 +17689,8 @@ impl KeyJudgedPlane {
 /// One axis of bilinear source mapping (plan 200 D3), the GPU sampler's
 /// rule: the destination pixel's centre maps into the source, the sample
 /// stays half a texel inside the crop (the Metal crop clamp), so a scaled
-/// draw never blends in pixels the crop removed. Mirroring flips both taps
-/// across the source, exactly as `map_source_column` flips its one texel.
+/// draw never blends in pixels the crop removed. A mirrored draw turns the
+/// crop around, exactly as `map_source_column` does ([`mirrored_origin`]).
 fn linear_source_tap(
     dest: u32,
     fit_origin: i64,
@@ -17740,6 +17707,11 @@ fn linear_source_tap(
     if local < 0.0 || local >= f64::from(fit_extent) {
         return None;
     }
+    let source_origin = if mirror {
+        mirrored_origin(source_origin, source_extent, source_len)
+    } else {
+        source_origin
+    };
     let last = f64::from(source_len - 1);
     let centre = source_origin + (local + 0.5) * source_extent / f64::from(fit_extent) - 0.5;
     let low = source_origin.clamp(0.0, last);
@@ -18647,7 +18619,7 @@ impl SourceFit {
 /// every other source keeps the centered default. The mapping mirrors the
 /// legacy FFmpeg `crop_offset_expr`, keeping the three render paths in
 /// parity.
-fn source_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> (f64, f64) {
+pub(crate) fn source_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> (f64, f64) {
     match kind {
         SceneSourceKind::Camera => (
             f64::from(layout.camera_offset_x.clamp(-100, 100)) / 100.0,
@@ -18769,6 +18741,15 @@ fn map_source_axis(
     )
 }
 
+/// Where a crop starts once the whole source is flipped. A crop is of the
+/// camera's own picture, and Mirror turns only what is left of it: the Metal
+/// and D3D11 shaders' order (`cl + (1 - u) * kept`). The CPU and Linux GL draws
+/// reach it by flipping the crop with the picture, so an uncropped camera keeps
+/// the exact texels it always had.
+fn mirrored_origin(origin: f64, extent: f64, source_len: u32) -> f64 {
+    f64::from(source_len) - origin - extent
+}
+
 fn map_source_column(
     dest_x: u32,
     source: &RgbaSource<'_>,
@@ -18782,7 +18763,11 @@ fn map_source_column(
         dest_x,
         fit.x,
         fit.width,
-        fit.source_x,
+        if mirror_x {
+            mirrored_origin(fit.source_x, fit.source_width, source.width)
+        } else {
+            fit.source_x
+        },
         fit.source_width,
         source.width,
     )?;
@@ -24824,6 +24809,7 @@ mod tests {
             2,
             SceneCrop::none(),
             false,
+            (0.0, 0.0),
             true,
             SceneMask::None,
             crate::protocol::CameraLook::default(),
@@ -24845,6 +24831,7 @@ mod tests {
             4,
             SceneCrop::none(),
             false,
+            (0.0, 0.0),
             false,
             SceneMask::Circle,
             crate::protocol::CameraLook::default(),
