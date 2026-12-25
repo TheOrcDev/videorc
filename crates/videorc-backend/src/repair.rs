@@ -3223,17 +3223,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_check_whose_engine_is_gone_stops() {
-        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
+            return;
+        };
         let temp = crate::test_temp_dir::TestTempDir::new("check-without-engine");
         let file = temp.join("take.mkv").display().to_string();
         let made = Command::new(&ffmpeg)
             .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
             .args(["testsrc2=s=160x90:r=30:d=120", "-c:v", "ffv1", &file])
-            .output();
-        if !made.is_ok_and(|made| made.status.success()) {
-            eprintln!("skipping: no FFmpeg at {ffmpeg} that can make the file");
-            return;
-        }
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
         let mut command = read_picture_command(&ffmpeg, &file, -60.0, 0.1, None);
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = spawn_owned_std(&mut command).unwrap();
@@ -3242,6 +3242,7 @@ mod tests {
         let mut hashes = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut first = String::new();
         std::io::BufRead::read_line(&mut hashes, &mut first).unwrap();
+        assert!(!first.is_empty(), "the check never began to read");
         drop((hashes, child.stderr.take()));
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         let status = loop {
