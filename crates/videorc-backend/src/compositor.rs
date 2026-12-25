@@ -12441,7 +12441,6 @@ struct MissingSourcePlaceholderBgra {
 /// Keep that frame fresh even when other CPU-heavy tests deschedule the fixture
 /// for longer than the real two-second cutoff. `Instant::elapsed` saturates at
 /// zero for this future timestamp. Time/staleness tests use their own instants.
-#[cfg(test)]
 fn sustained_camera_fixture_time() -> Instant {
     Instant::now() + Duration::from_secs(60 * 60)
 }
@@ -17767,6 +17766,17 @@ fn blit_linear_rgba_to_yuv420p(
     draw: (usize, usize, usize, usize),
     write_black: bool,
 ) {
+    if camera_resize_timing::AS_BEFORE.load(std::sync::atomic::Ordering::Relaxed) {
+        return linear_blit_reference::blit_linear_rgba_to_yuv420p(
+            source,
+            dest,
+            canvas,
+            fit,
+            options,
+            draw,
+            write_black,
+        );
+    }
     let blit = match (source.format, write_black) {
         (SourcePixelFormat::Bgra, false) => blit_linear_ordered_to_yuv420p::<2, 0, false>,
         (SourcePixelFormat::Bgra, true) => blit_linear_ordered_to_yuv420p::<2, 0, true>,
@@ -17993,6 +18003,8 @@ fn mix_down_portable(output: &mut [u8], first: &[u16], second: &[u16], weight: u
     }
 }
 
+#[path = "camera_resize_timing.rs"]
+pub(crate) mod camera_resize_timing;
 #[cfg(test)]
 #[path = "compositor_keyed_plane_reference.rs"]
 #[allow(dead_code)]
@@ -18000,7 +18012,6 @@ mod keyed_plane_reference;
 #[cfg(test)]
 #[path = "compositor_keyed_plane_tests.rs"]
 mod keyed_plane_tests;
-#[cfg(test)]
 #[path = "compositor_linear_blit_reference.rs"]
 mod linear_blit_reference;
 #[cfg(test)]

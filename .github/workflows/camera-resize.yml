@@ -1,0 +1,89 @@
+name: Camera resize timing
+
+# W211, engine plan 9: old and new in one run. Never merged. A workflow that
+# is not on main can't be started by hand, so it starts when its commit is
+# pushed to the branch below. Only the release lane does that:
+#   git push origin <sha>:refs/heads/hosted-timing/camera-resize
+on:
+  push:
+    branches: [hosted-timing/camera-resize]
+permissions:
+  contents: read
+concurrency:
+  group: camera-resize
+  cancel-in-progress: true
+jobs:
+  # The id is the one of windows.yml's installer job on purpose: rust-cache
+  # keys by job id, and that job's release build has the same dependencies.
+  installer:
+    name: Camera resize (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build the engine as users get it (release)
+        run: cargo build --release -p videorc-backend --bin videorc-backend
+
+      - name: Old against new (two runs, alone)
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor
+          Write-Host "CAMERA RESIZE processor: $($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $($cpu.NumberOfLogicalProcessors) threads"
+          foreach ($run in 1..2) {
+            Write-Host "Run $run of 2"
+            $result = & target/release/videorc-backend.exe --camera-resize 2>&1 | Out-String
+            $status = $LASTEXITCODE
+            Write-Host $result
+            if ($status -ne 0 -or $result -notmatch 'same bytes in every layout and round: YES') {
+              throw 'The timing failed, or a picture differs'
+            }
+          }
+
+  linux:
+    name: Camera resize (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install backend headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
+            libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libglib2.0-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Build the engine as users get it (release)
+        run: cargo build --release -p videorc-backend --bin videorc-backend
+
+      - name: Old against new (two runs, alone, 4 threads as on Windows)
+        run: |
+          echo "CAMERA RESIZE processor: $(lscpu | sed -n 's/^Model name: *//p'), $(nproc) threads"
+          for run in 1 2; do
+            echo "Run $run of 2"
+            VIDEORC_CPU_COMPOSITOR_THREADS=4 target/release/videorc-backend --camera-resize 2>&1 | tee result.txt
+            grep -q 'same bytes in every layout and round: YES' result.txt
+          done
