@@ -4226,6 +4226,7 @@ fn try_probe_once(
         i420[y_len..].fill(128);
         frames.extend(encoder.encode_frame(&i420, frame_index)?);
     }
+    go_on()?;
     frames.extend(encoder.drain(DRAIN_TIMEOUT)?);
     ensure!(
         !frames.is_empty(),

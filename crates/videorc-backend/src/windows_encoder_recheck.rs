@@ -91,6 +91,16 @@ impl EncoderRechecks {
         self.waiting.insert(check, (asked_at, in_a_row));
     }
 
+    /// After a finished check: when it noted nothing of its own (the thread
+    /// panicked, FFmpeg refused the copy), it counts as unclear. Every
+    /// finished check so waits for its next pause, and none is asked again
+    /// each time the loop looks.
+    pub(crate) fn note_if_still_due(&mut self, check: &EncoderCheck, now: DateTime<Utc>) {
+        if self.next_due(now, |due| due == check).is_some() {
+            self.note(check, EncoderAnswer::Unclear, now);
+        }
+    }
+
     /// The check that waits longest past its pause, among those `applies` to
     /// this PC and setting now. A stamp in the future (the clock was set
     /// back) is due.
@@ -194,6 +204,22 @@ mod tests {
         // The clock was set back: asked, never silent for good.
         assert!(rechecks.next_due(now - hour * 5, any).is_some());
         assert_eq!(rechecks.note(&check(1080), EncoderAnswer::Unclear, now), 4);
+    }
+
+    #[test]
+    fn a_check_that_noted_nothing_still_waits_for_its_next_pause() {
+        let mut rechecks = EncoderRechecks::default();
+        let any = |_: &EncoderCheck| true;
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        rechecks.note(&check(1080), EncoderAnswer::Unclear, now - hour);
+        rechecks.note_if_still_due(&check(1080), now);
+        assert_eq!(rechecks.next_due(now, any), None, "asked every minute");
+        assert_eq!(rechecks.next_due(now + hour, any), Some(check(1080)));
+        // One that did note its answer is left alone.
+        rechecks.note(&check(1080), EncoderAnswer::Clear, now + hour);
+        rechecks.note_if_still_due(&check(1080), now + hour);
+        assert_eq!(rechecks.next_due(now + hour * 48, any), None);
     }
 
     #[tokio::test(start_paused = true)]

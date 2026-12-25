@@ -22184,6 +22184,36 @@ fn select_windows_recordable_video(
     }
 }
 
+/// Moves a remembered canvas up to `works` when the hardware encoder now
+/// takes that rung of `requested` and the canvas was picked smaller, or for
+/// the software encoder.
+#[cfg(any(test, target_os = "windows"))]
+fn step_up_recordable_video(
+    requested: &VideoSettings,
+    selected: &mut WindowsRecordableVideo,
+    works: &VideoSettings,
+) {
+    let rungs = windows_recordable_video_rungs(requested);
+    let Some(better) = rungs.iter().position(|rung| rung == works) else {
+        return;
+    };
+    let is_better = match selected.reason {
+        // The requested canvas itself: nothing to gain.
+        None => false,
+        Some(WindowsRecordableVideoReason::SoftwareCap) => true,
+        Some(WindowsRecordableVideoReason::HardwareStepDown) => rungs
+            .iter()
+            .position(|rung| *rung == selected.video)
+            .is_none_or(|current| better < current),
+    };
+    if is_better {
+        *selected = WindowsRecordableVideo {
+            video: works.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+    }
+}
+
 #[cfg(any(test, target_os = "windows"))]
 fn windows_recordable_video_health_message(
     requested: &VideoSettings,
@@ -22946,8 +22976,15 @@ async fn encoder_is_idle(state: &AppState) -> bool {
 pub(crate) fn spawn_windows_encoder_rechecks(state: &AppState) {
     let state = state.clone();
     tokio::spawn(async move {
+        // The last check's stop flag. Its encoder thread holds it until it
+        // ends, also after the check was dropped or ran out of time: a thread
+        // stuck in the driver never gets a second one beside it.
+        let mut last_stop = std::sync::Weak::<std::sync::atomic::AtomicBool>::new();
         loop {
             tokio::time::sleep(crate::windows_encoder_recheck::LOOK_EVERY).await;
+            if last_stop.strong_count() > 0 {
+                continue;
+            }
             let identity = graphics_adapter_driver_identity();
             let preference =
                 windows_h264_encoder_preference_label(windows_h264_encoder_preference().0);
@@ -22964,13 +23001,20 @@ pub(crate) fn spawn_windows_encoder_rechecks(state: &AppState) {
                 continue;
             };
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            // `None`: a session runs or came in between, so it stays due.
-            crate::windows_encoder_recheck::ask_while_idle(
+            last_stop = Arc::downgrade(&stop);
+            let finished = crate::windows_encoder_recheck::ask_while_idle(
                 || encoder_is_idle(&state),
                 &stop,
                 ask_windows_encoder_again(&check, stop.clone()),
             )
             .await;
+            // `None`: a session runs or came in between, so it stays due.
+            if finished.is_some()
+                && let Some(rechecks) = WINDOWS_ENCODER_RECHECKS.get()
+                && let Ok(mut rechecks) = rechecks.lock()
+            {
+                rechecks.note_if_still_due(&check, Utc::now());
+            }
         }
     });
 }
@@ -22999,24 +23043,52 @@ async fn ask_windows_encoder_again(check: &EncoderCheck, stop: Arc<std::sync::at
             WindowsQsvVerdict::Passed(_)
         ),
     };
-    // A smaller recording size picked without this encoder is picked anew.
-    // Only for this very profile, and for the shared role a record-only
-    // session asks as: that answer is in memory now, so the next Record
-    // still asks nothing.
-    let record_only = matches!(
+    if works {
+        use_encoder_for_remembered_canvases(check, &video);
+    }
+}
+
+/// A recording size picked without this encoder gets better now that it
+/// works, without the next Record asking anything.
+#[cfg(target_os = "windows")]
+fn use_encoder_for_remembered_canvases(check: &EncoderCheck, works: &VideoSettings) {
+    // A record-only session asks Media Foundation as the shared role.
+    if !matches!(
         check.encoder,
         CheckedEncoder::QuickSync | CheckedEncoder::MediaFoundation("shared")
-    );
-    if works
-        && record_only
-        && let Some(cache) = WINDOWS_RECORDABLE_VIDEO_CACHE.get()
-        && let Ok(mut cache) = cache.lock()
-    {
-        cache.retain(|key, _| {
-            (key.2, key.3, key.4, key.5)
-                != (check.width, check.height, check.fps, check.bitrate_kbps)
-        });
+    ) {
+        return;
     }
+    let Some(Ok(mut cache)) = WINDOWS_RECORDABLE_VIDEO_CACHE
+        .get()
+        .map(|cache| cache.lock())
+    else {
+        return;
+    };
+    let asked_as = format!("{}|h264={}|", check.adapter_driver, check.preference);
+    cache.retain(
+        |(host, ffmpeg_path, width, height, fps, bitrate_kbps), selected| {
+            if !host.starts_with(&asked_as) || *ffmpeg_path != check.ffmpeg_path {
+                return true;
+            }
+            let requested = VideoSettings {
+                preset: VideoPreset::Custom,
+                width: *width,
+                height: *height,
+                fps: *fps,
+                bitrate_kbps: *bitrate_kbps,
+            };
+            if requested == *works {
+                // Picked anew from the answer now in memory, with the preset the
+                // user has.
+                return false;
+            }
+            if check.encoder != CheckedEncoder::QuickSync {
+                step_up_recordable_video(&requested, selected, works);
+            }
+            true
+        },
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -23220,20 +23292,23 @@ async fn run_windows_native_encoded_check(
     let remembered_key = windows_mf_rejection_key(video, topology);
     let rejections = WINDOWS_MF_PROBE_REJECTIONS
         .get_or_init(|| StdMutex::new(MediaFoundationProbeRejections::default()));
-    let has_passed = WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
-        .get()
-        .and_then(|successes| successes.lock().ok())
-        .is_some_and(|cache| {
-            cache.contains_key(&(
-                graphics_adapter_driver_identity.to_string(),
-                ffmpeg_path.to_string(),
-                topology,
-                video.width,
-                video.height,
-                video.fps,
-                video.bitrate_kbps,
-            ))
-        });
+    // Looked up when a failure is written: a session may have passed since.
+    let has_passed = || {
+        WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+            .get()
+            .and_then(|successes| successes.lock().ok())
+            .is_some_and(|cache| {
+                cache.contains_key(&(
+                    graphics_adapter_driver_identity.to_string(),
+                    ffmpeg_path.to_string(),
+                    topology,
+                    video.width,
+                    video.height,
+                    video.fps,
+                    video.bitrate_kbps,
+                ))
+            })
+    };
     let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
         &WINDOWS_MF_WEDGED_PROBES,
@@ -23259,7 +23334,7 @@ async fn run_windows_native_encoded_check(
                     EncoderAnswer::Unclear
                 },
             );
-            if memory != FailureMemory::None && !has_passed {
+            if memory != FailureMemory::None && !has_passed() {
                 if let Ok(mut cache) = rejections.lock() {
                     cache.insert(rejection_key, reason.clone(), Instant::now());
                 }
@@ -23289,7 +23364,7 @@ async fn run_windows_native_encoded_check(
             };
             tracing::warn!("{reason}");
             let in_a_row = note_windows_encoder_answer(check, EncoderAnswer::Unclear);
-            if !has_passed {
+            if !has_passed() {
                 if let Ok(mut cache) = rejections.lock() {
                     cache.insert(rejection_key, reason.clone(), Instant::now());
                 }
@@ -38899,6 +38974,47 @@ mod tests {
                 "default: did not answer; low-power off: exit code 187".to_string()
             ))
         );
+    }
+
+    #[test]
+    fn a_remembered_recording_size_steps_up_when_the_encoder_answers() {
+        let requested = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let rungs = windows_recordable_video_rungs(&requested);
+        assert!(rungs.len() >= 2, "{rungs:?}");
+        let step_down = |video: &VideoSettings| WindowsRecordableVideo {
+            video: video.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+        let after = |mut selected: WindowsRecordableVideo, works: &VideoSettings| {
+            step_up_recordable_video(&requested, &mut selected, works);
+            selected
+        };
+        let software = WindowsRecordableVideo {
+            video: rungs[1].clone(),
+            reason: Some(WindowsRecordableVideoReason::SoftwareCap),
+        };
+        // The slow rung works now: up from a smaller one, and off the
+        // software encoder at any size.
+        assert_eq!(after(step_down(&rungs[1]), &rungs[0]), step_down(&rungs[0]));
+        assert_eq!(after(software, &rungs[1]), step_down(&rungs[1]));
+        // Never down, and not from a profile that is no rung of this one.
+        assert_eq!(after(step_down(&rungs[0]), &rungs[1]), step_down(&rungs[0]));
+        let other = VideoSettings {
+            fps: 60,
+            ..rungs[0].clone()
+        };
+        assert_eq!(after(step_down(&rungs[1]), &other), step_down(&rungs[1]));
+        let full = WindowsRecordableVideo {
+            video: requested.clone(),
+            reason: None,
+        };
+        assert_eq!(after(full.clone(), &rungs[0]), full);
     }
 
     #[tokio::test]
