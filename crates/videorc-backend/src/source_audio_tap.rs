@@ -265,15 +265,17 @@ impl SourceAudioTap {
     }
 
     /// What a file that ends at sample `end` of the bus has no sound for. Final
-    /// once the bus has ended or reached `end`.
+    /// once the bus has ended: only then does it say what it lost.
     pub fn missing_at_end(&self, end: u64) -> MissingAtEnd {
+        let offered = self.offered_frames();
         MissingAtEnd {
-            not_reached: end.saturating_sub(self.offered_frames()),
+            not_reached: end.saturating_sub(offered),
             lost: self
                 .lost
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .before(end),
+                // Lost sound the bus never reached is counted above.
+                .before(end.min(offered)),
         }
     }
 
@@ -339,8 +341,8 @@ impl SourceAudioTap {
     fn offer_or_keep(&self, samples: &[f32], keep_when_full: bool) {
         self.offered.fetch_add(1, Ordering::Relaxed);
         let sender = self.sender.lock().unwrap_or_else(|p| p.into_inner());
+        // A file that is closed has all it takes: nothing is dropped.
         let Some(sender) = sender.as_ref() else {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
         let start = self.offered_samples.load(Ordering::Relaxed) / 2;
@@ -649,6 +651,45 @@ mod tests {
         (tap, receiver)
     }
 
+    #[test]
+    fn sound_the_bus_lost_and_never_reached_is_missing_once() {
+        let (tap, _receiver) = queued_test_tap();
+        tap.offered_samples.store(456_000 * 2, Ordering::Release);
+        let end = 480_000;
+        for (lost_from, lost_frames, lost) in [
+            (456_000, 24_000, 0),
+            (446_400, 33_600, 9_600),
+            (432_000, 4_800, 4_800),
+        ] {
+            *tap.lost.lock().unwrap() = LostSound::default();
+            tap.lost.lock().unwrap().add(lost_from, lost_frames);
+            let missing = tap.missing_at_end(end);
+            assert_eq!((missing.not_reached, missing.lost), (24_000, lost));
+        }
+    }
+
+    /// A file whose source was turned off ends while the take records. The bus
+    /// goes on then, so waiting for its end would only cost time.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_stopped_take_waits_for_the_bus_to_end() {
+        use crate::source_iso::{BUS_END_WAIT, wait_for_bus_end_after_stop};
+        let (tap, _receiver) = queued_test_tap();
+        for (stopped, ended, waits) in [
+            (false, false, Duration::ZERO),
+            (true, false, BUS_END_WAIT),
+            (true, true, Duration::ZERO),
+        ] {
+            tap.sound_ended.store(ended, Ordering::Release);
+            let begun = tokio::time::Instant::now();
+            wait_for_bus_end_after_stop(&tap, &AtomicBool::new(stopped)).await;
+            let waited = begun.elapsed();
+            assert!(
+                waited >= waits && waited <= waits + Duration::from_millis(10),
+                "stopped {stopped}, ended {ended}: {waited:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn source_iso_supervisor_waits_for_final_chunk_and_clips_exact_stop_sample() {
         use crate::source_iso::RecordingRole;
@@ -765,6 +806,12 @@ mod tests {
         assert_eq!(report.offered_chunks as usize, TAP_QUEUE_CHUNKS + 10);
         assert!(report.dropped_chunks >= 1, "queue overflow must be counted");
         let _ = tap.abort();
+        tap.offer(&[0.0; 960]);
+        assert_eq!(
+            tap.report().dropped_chunks,
+            report.dropped_chunks,
+            "a closed file misses nothing"
+        );
         let _ = crate::fifo::cleanup(&path);
     }
 

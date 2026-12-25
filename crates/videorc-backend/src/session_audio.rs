@@ -6141,6 +6141,11 @@ impl SourceSlot {
             let frames = frame.frame_count() as u64;
             self.timeline.counters.discarded_frames += frames;
             self.timeline.losses.discarded_stale += frames;
+            if frame.captured_at <= now {
+                let end = wall_cursor_at(frame.captured_at, epoch, Duration::ZERO);
+                let start = (end + self.delay_frames).saturating_sub(frames);
+                self.timeline.note_lost(start, frames);
+            }
             return PlaceOutcome::Refused;
         }
         let trimmed = crate::audio::trim_audio_frame_before_epoch(frame, epoch);
@@ -7158,7 +7163,9 @@ fn run_bus_owned(
                 activity.arrival.elapsed(),
                 activity.live.elapsed(),
                 source_stall_timeout,
-            );
+            )
+            // After the main recording's end no loss is news.
+            .filter(|_| separate_rest.is_none());
         }
         match loss_reason {
             Some(SourceLossReason::CaptureStopped) => {
@@ -7210,7 +7217,9 @@ fn run_bus_owned(
             }
             None => {}
         }
-        if let Some(gap) = microphone_fault.recovered(activity.placed) {
+        if separate_rest.is_none()
+            && let Some(gap) = microphone_fault.recovered(activity.placed)
+        {
             stats.mark_recovered();
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
             let recovery = SourceRecovery {
@@ -7233,7 +7242,9 @@ fn run_bus_owned(
             // No stall rule here (decision 11): only the platform's failure
             // signal or the end of the stream retires a system source.
             let health = slot.ingest_health(epoch);
-            handle_slot_health(slot, health, timeline.cursor(), shared);
+            if separate_rest.is_none() {
+                handle_slot_health(slot, health, timeline.cursor(), shared);
+            }
         }
         if echo_slot != system.is_some() {
             echo_slot = system.is_some();
@@ -18003,6 +18014,20 @@ mod mix_tests {
         let chunk = slot.render();
         assert!(chunk.captured.iter().all(|captured| *captured));
         assert_eq!(&chunk.samples[..], &packets[0].samples[960..]);
+    }
+
+    #[test]
+    fn system_sound_too_old_to_place_counts_as_lost() {
+        let now = Instant::now();
+        let epoch = now - Duration::from_secs(5);
+        let (mut slot, _sender, _failure) = test_slot(0);
+        let packets = signal_packets(now - MAX_FRAME_AGE * 2, 0, 960, 960, system_signal);
+        assert!(matches!(
+            slot.place(packets[0].clone(), epoch, now),
+            PlaceOutcome::Refused
+        ));
+        assert_eq!(slot.timeline.losses().discarded_stale, 960);
+        assert_eq!(slot.timeline.lost_ahead.frames(), 960);
     }
 
     #[test]

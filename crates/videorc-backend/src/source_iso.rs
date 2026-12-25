@@ -1755,6 +1755,32 @@ const SOUND_NEVER_CAME: &str = "Audio bus ended before the role's required stop 
 /// The longest part of its sound, up to its own end, a file may lack because
 /// the bus ended early. It counts bus samples, so a sync offset is in it.
 const UNREACHED_SOUND_LIMIT: u64 = 2 * 48_000;
+/// How long a file that has all its sound waits for the bus to end after Stop:
+/// longer than the bus itself may go on, also with a sound offset of 1 s. Linux
+/// throws no sound away, so there a long wait would only cost time.
+pub(crate) const BUS_END_WAIT: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(700)
+} else {
+    Duration::from_secs(2)
+};
+
+/// A file can have its sound before the bus ends, and only as it ends does the
+/// bus say what it lost. During the take the bus goes on, and nothing counts as
+/// lost yet.
+pub(crate) async fn wait_for_bus_end_after_stop(
+    tap: &SourceAudioTap,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    if !stop.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let bus_ends = async {
+        while !tap.sound_ended() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let _ = tokio::time::timeout(BUS_END_WAIT, bus_ends).await;
+}
 
 /// Watches for the streamer taking a camera off the ready list, which ends its
 /// file and lets the camera go. A scene switch that leaves the camera out, or
@@ -2192,7 +2218,11 @@ async fn supervise_role(
         && !main_ended_alone
         && let (Some(tap), Some(elapsed)) = (role_audio_tap(&taps, file), file_elapsed)
     {
-        let end = source_iso_audio_boundary_frames(file.role, elapsed, track_shift_ms);
+        wait_for_bus_end_after_stop(tap, &stop).await;
+        // A positive offset opens the track with silence of its own, so the file
+        // ends that much earlier in the bus's sound.
+        let end = source_iso_audio_boundary_frames(file.role, elapsed, track_shift_ms)
+            .min(source_iso_file_sound_frames(elapsed, track_shift_ms));
         let missing = tap.missing_at_end(end);
         if missing.frames() > 0 {
             tracing::warn!(
@@ -3397,13 +3427,17 @@ echo "videorc-iso-in=0" >&2"#;
     async fn a_file_waits_for_sound_only_after_a_stop() {
         use std::os::unix::fs::PermissionsExt;
         let file = SourceIsoFile::camera(0);
-        // When Stop came, and whether the file is kept. The bus has ended and
-        // no sound ever comes.
-        for (stop_ms, whole) in [
-            (None, true),
-            (Some(400), true),
-            (Some(1_000), true),
-            (Some(2_100), false),
+        // When Stop came, the microphone's offset, the sound the bus brought,
+        // whether it still goes on after that and says at its end what it lost,
+        // whether the file is kept and whether the user is told.
+        for (stop_ms, track_shift_ms, sound_ms, bus_goes_on, whole, said) in [
+            (None, 0, 0, false, true, false),
+            (Some(400), 0, 0, false, true, false),
+            (Some(1_000), 0, 0, false, true, true),
+            (Some(2_100), 0, 0, false, false, false),
+            (Some(1_000), 0, 1_100, true, true, true),
+            // The bus ends with the sound up to 1 s in the file.
+            (Some(1_000), 600, 400, false, true, false),
         ] {
             let state = test_state();
             let id = format!("iso-end-{}", uuid::Uuid::new_v4());
@@ -3425,12 +3459,25 @@ echo "videorc-iso-in=0" >&2"#;
                 .unwrap();
             let sound = iso_audio_fifo_path(&id, file);
             crate::fifo::create_audio_new(&sound).unwrap();
-            // The bus has ended: nobody offers this tap a sample.
             let taps = Arc::new(SourceAudioTaps {
                 microphones: vec![SourceAudioTap::spawn(sound.clone(), file.slug())],
                 system: None,
             });
-            taps.end_sound();
+            for _ in 0..sound_ms / 10 {
+                taps.offer_rest(&[0.0; 960], None);
+            }
+            if bus_goes_on {
+                let bus = taps.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let mut lost = crate::source_audio_tap::LostSound::default();
+                    lost.add(4_800, 40_000);
+                    bus.note_lost(lost, Default::default());
+                    bus.end_sound();
+                });
+            } else {
+                taps.end_sound();
+            }
             let mut events = state.events.subscribe();
             let muxer = tokio::process::Command::new("cat")
                 .arg(&sound)
@@ -3470,7 +3517,7 @@ echo "videorc-iso-in=0" >&2"#;
                 },
                 set(origin),
                 30,
-                0,
+                track_shift_ms,
                 &directory.join("ffmpeg").display().to_string(),
             )
             .await
@@ -3487,9 +3534,8 @@ echo "videorc-iso-in=0" >&2"#;
                 took < Duration::from_secs(1),
                 "nothing to wait for: {took:?}"
             );
-            // More than half a second without sound at the end is said once; the
-            // file is as long as its picture.
-            let said = whole && stop_ms == Some(1_000);
+            // More than half a second without sound is said once, also when the
+            // bus says so only as it ends; the file is as long as its picture.
             assert_eq!(role.early_end, said.then_some(SourceIsoEarlyEnd::Shed));
             let mut told = 0;
             while let Ok(event) = events.try_recv() {
