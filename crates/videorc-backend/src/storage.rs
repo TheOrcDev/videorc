@@ -1970,6 +1970,42 @@ fn enable_write_ahead_log(conn: &Connection, path: &Path) {
     }
 }
 
+/// W238 proof build only, never merged: what each SQLite statement of the
+/// open cost. A statement on its own includes its commit's wait for the disk.
+/// Counts and times, never the statement's text.
+mod w238_statement_cost {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Duration;
+
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static OVER_100_MS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn note(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Profile(_, took) = event {
+            let took = took.as_micros() as u64;
+            COUNT.fetch_add(1, Relaxed);
+            TOTAL_US.fetch_add(took, Relaxed);
+            MAX_US.fetch_max(took, Relaxed);
+            if took >= 100_000 {
+                OVER_100_MS.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn log(part: &str, took: Duration) {
+        tracing::info!(
+            "[w238] database {part}: {} ms; {} statements, {} ms in them, {} took 100 ms or more, slowest {} ms",
+            took.as_millis(),
+            COUNT.swap(0, Relaxed),
+            TOTAL_US.swap(0, Relaxed) / 1000,
+            OVER_100_MS.swap(0, Relaxed),
+            MAX_US.swap(0, Relaxed) / 1000,
+        );
+    }
+}
+
 impl Database {
     /// `file_opened` runs once the file is open and in WAL mode, before the
     /// schema: a start-up step of its own, so that on a slow disk neither
@@ -1981,15 +2017,23 @@ impl Database {
                 .with_context(|| format!("Could not create {}", parent.display()))?;
         }
 
-        let conn = Connection::open(&path)
+        let started = std::time::Instant::now();
+        let mut conn = Connection::open(&path)
             .with_context(|| format!("Could not open SQLite database {}", path.display()))?;
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(w238_statement_cost::note),
+        )?;
         enable_write_ahead_log(&conn, &path);
+        w238_statement_cost::log("file", started.elapsed());
+        let started = std::time::Instant::now();
         file_opened();
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
         };
         database.migrate()?;
+        w238_statement_cost::log("schema", started.elapsed());
         if let Err(error) = database.recover_cloud_recording_library() {
             tracing::warn!("Cloud Library recovery deferred: {error}");
         }
