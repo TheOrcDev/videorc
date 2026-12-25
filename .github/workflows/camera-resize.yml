@@ -77,6 +77,9 @@ jobs:
         uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Build the engine as users get it (release)
+        env:
+          # As the Linux release does: two big crates at once can run out of memory.
+          CARGO_BUILD_JOBS: 1
         run: cargo build --release -p videorc-backend --bin videorc-backend
 
       - name: Old against new (two runs, alone, 4 threads as on Windows)
