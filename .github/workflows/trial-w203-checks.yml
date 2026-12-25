@@ -20,5 +20,5 @@ jobs:
           persist-credentials: false
       - run: |
           shasum -a 256 scripts/trial-w203/restframes.swift
-          swiftc -O -target arm64-apple-macos14.0 scripts/trial-w203/restframes.swift -o "$RUNNER_TEMP/restframes"
+          swiftc -swift-version 5 -O -target arm64-apple-macos14.0 scripts/trial-w203/restframes.swift -o "$RUNNER_TEMP/restframes"
           time "$RUNNER_TEMP/restframes"

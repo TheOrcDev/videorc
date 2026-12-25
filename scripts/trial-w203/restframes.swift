@@ -2,7 +2,8 @@
 // It draws only in its own 300x200 window for about 50 seconds and ends by itself, after 80 at the latest. It takes
 // no focus and no clicks, sends no events, and uses no screen recording, camera, microphone, network or file.
 // Once a second it asks for a picture, as the app does: its CAMetalDisplayLink is paused while there is nothing to
-// draw and woken for the next one. A picture has the whole second, so 30, 60 or 120 Hz make no difference. It prints the milliseconds each picture took, or "-" where none came in that second.
+// draw and woken for the next one. A picture has the whole second, so 30, 60 or 120 Hz make no difference.
+// It prints the milliseconds each picture took, or "-" where none came in that second.
 // "h" is a second in which macOS counted the window as hidden or its display slept: that one says nothing.
 import AppKit
 import Metal
