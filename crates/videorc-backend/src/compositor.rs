@@ -1700,7 +1700,9 @@ impl OtherLiveCamera {
 /// The cameras `named` beside `main`, each once and read for this tick. One
 /// that is not running is left out. `held` is what the last tick had, and
 /// `left_main` the main camera it had: one a cut has just taken off the main
-/// box keeps its handle and its frame in the box it moved to.
+/// box keeps its handle and its frame in the box it moved to. One the last tick
+/// did not have, held by a reader right now, is read through the handle its
+/// scene came with, so its box never appears without a picture.
 pub(crate) fn bind_other_cameras<'a>(
     state: &AppState,
     named: impl Iterator<Item = &'a str>,
@@ -1728,7 +1730,8 @@ pub(crate) fn bind_other_cameras<'a>(
             Err(()) => held
                 .as_ref()
                 .map(|held| held.source.clone())
-                .filter(PreviewCameraFrameSource::publication_unchanged),
+                .filter(PreviewCameraFrameSource::publication_unchanged)
+                .or_else(|| state.cameras.scene_handle(camera_id)),
         };
         let Some(source) = source else { continue };
         let last_frame = held

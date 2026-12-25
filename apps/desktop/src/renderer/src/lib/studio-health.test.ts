@@ -238,7 +238,7 @@ describe('recordingStartupHealthToast', () => {
     const degraded = recordingStartupHealthToast({
       code: 'recording-degraded',
       level: 'warn',
-      message: "This PC can't keep up with the selected output."
+      message: "This computer can't keep up with the selected output."
     })
     expect(degraded).toMatchObject({
       variant: 'warning',

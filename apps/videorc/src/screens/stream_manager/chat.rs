@@ -80,6 +80,7 @@ use videorc_kit::{
 };
 
 use super::SharedStudio;
+use super::bot;
 use super::layout::{Tier, Unseen, full_labels};
 use super::person_card::PersonCardTarget;
 use super::rows::{
@@ -2360,83 +2361,34 @@ impl ChatPane {
         let runtime = self.runtime.clone();
         let toaster = self.toaster.clone();
         let name = target.name.clone();
-        let params = json!({
-            "platform": target.platform,
-            "authorId": target.author_id,
-            "name": target.name,
-        });
         let job = runtime.spawn({
             let backend = backend.clone();
-            async move {
-                let person = backend.request("cohost.community.person", params).await?;
-                let id = person
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if id.is_empty() {
-                    return Ok::<Option<String>, _>(None);
-                }
-                backend
-                    .request(
-                        "cohost.community.update",
-                        json!({ "personId": id, "status": "bot" }),
-                    )
-                    .await?;
-                Ok(Some(id))
-            }
+            async move { bot::mark(&backend, &target).await }
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             let _ = cx.update(|window, cx| match result {
                 Ok(Ok(None)) => {
-                    let toast = ToastData::new(
-                        ToastKind::Warning,
-                        format!("Videorc starts remembering {name} from their next message."),
-                    );
-                    toaster.update(cx, |t, cx| t.show("community-bot", toast, window, cx));
+                    let toast = bot::not_remembered_toast(&name);
+                    toaster.update(cx, |t, cx| t.show(bot::TOAST_ID, toast, window, cx));
                 }
                 Ok(Ok(Some(person_id))) => {
-                    let toast_id = SharedString::from(format!("community-bot:{person_id}"));
-                    let undo_backend = backend.clone();
-                    let undo_runtime = runtime.clone();
+                    let toast_id = bot::marked_toast_id(&person_id);
                     let undo_toaster = toaster.clone();
                     let undo_toast_id = toast_id.clone();
-                    let undo_person_id = person_id.clone();
-                    let toast =
-                        ToastData::new(ToastKind::Success, format!("{name} is marked as a bot"))
-                            .description("Bots get no welcome and never count as regulars.")
-                            .action(UNDO, move |window, app| {
-                                let backend = undo_backend.clone();
-                                let person_id = undo_person_id.clone();
-                                undo_runtime.spawn(async move {
-                                    let _ = backend
-                                        .request(
-                                            "cohost.community.update",
-                                            json!({ "personId": person_id, "status": "normal" }),
-                                        )
-                                        .await;
-                                });
-                                undo_toaster
-                                    .update(app, |t, cx| t.dismiss(&undo_toast_id, window, cx));
-                            });
+                    let toast = bot::marked_toast(&name, move |window, app| {
+                        let backend = backend.clone();
+                        let person_id = person_id.clone();
+                        runtime.spawn(async move { bot::unmark(&backend, &person_id).await });
+                        undo_toaster.update(app, |t, cx| t.dismiss(&undo_toast_id, window, cx));
+                    });
                     toaster.update(cx, |t, cx| t.show(toast_id, toast, window, cx));
                 }
                 Ok(Err(error)) => {
-                    if let Some(pane) = this.upgrade() {
-                        pane.update(cx, |pane, _| {
-                            if let Some(cmd) = toast_user_error(
-                                Failure::Rpc(&error),
-                                videorc_app_core::user_error::UserErrorContext {
-                                    action: "mark",
-                                    object: "this viewer as a bot",
-                                },
-                                "community-bot",
-                            ) {
-                                pane.studio.post_press_answers(vec![cmd]);
-                            }
-                        });
+                    if let Some(pane) = this.upgrade()
+                        && let Some(command) = bot::failed(&error)
+                    {
+                        pane.read(cx).studio.post_press_answers(vec![command]);
                     }
                 }
                 Err(_) => {}

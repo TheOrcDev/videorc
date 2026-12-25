@@ -97,9 +97,9 @@ impl SoundsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
             loop {
                 if studio_rx.changed().await.is_err() {
                     break;
@@ -1281,6 +1281,35 @@ mod playback_tests {
             playing,
             BTreeSet::from(["bell".to_string(), "drum".to_string()])
         );
+    }
+
+    /// The connection lands after the page's first look and before its
+    /// task's first turn, and nothing changes after that.
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut gpui::TestAppContext) {
+        use crate::test_backend;
+
+        cx.update(videorc_kit::init);
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let window = cx.add_empty_window();
+        let panel = window.update(|window, cx| {
+            cx.new(|cx| {
+                let panel = SoundsPanel::new(
+                    studio.clone(),
+                    runtime.handle().clone(),
+                    backend.subscribe(),
+                    window,
+                    cx,
+                );
+                assert!(!panel.connected);
+                test_backend::land(&studio, test_backend::ready());
+                panel
+            })
+        });
+        window.run_until_parked();
+        assert!(panel.read_with(window, |panel, _| panel.connected));
     }
 
     #[test]

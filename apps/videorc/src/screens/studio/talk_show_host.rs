@@ -265,10 +265,9 @@ impl TalkShowRoomHost {
         // The Sources microphone and camera, and the controller, change on
         // the Studio's snapshots and its cloud state. A layout commit while
         // room scenes are on also reaches the room.
-        let snapshots = studio.clone();
+        let mut snapshots = studio.watch();
         cx.spawn(async move |this, cx| {
-            let mut watch = snapshots.watch();
-            while watch.changed().await.is_ok() {
+            while snapshots.changed().await.is_ok() {
                 if this
                     .update(cx, |host, cx| {
                         host.sync_room(cx);
@@ -281,13 +280,12 @@ impl TalkShowRoomHost {
             }
         })
         .detach();
-        let clouds = studio.clone();
+        let mut clouds = studio.cloud();
         cx.spawn(async move |this, cx| {
-            let mut watch = clouds.cloud();
             loop {
                 // Only the three gallery seeds, not the whole state.
                 let (media, presentation, portrait) = {
-                    let state = watch.borrow();
+                    let state = clouds.borrow_and_update();
                     (
                         state.gallery_room_media.clone(),
                         state.gallery_room_presentation.clone(),
@@ -305,7 +303,7 @@ impl TalkShowRoomHost {
                 {
                     break;
                 }
-                if watch.changed().await.is_err() {
+                if clouds.changed().await.is_err() {
                     break;
                 }
             }

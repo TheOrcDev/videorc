@@ -585,9 +585,10 @@ impl Render for CloudResumeSlot {
             return div().id("cloud-resume-slot").into_any_element();
         };
         let theme = theme::resolve(None, window, cx);
+        // The card's first button wears what the alert cards' does.
         let resume = Button::new("cloud-resume")
             .label(card.resume_label)
-            .variant(ButtonVariant::Default)
+            .variant(PRIMARY_FIX_VARIANT)
             .size(ButtonSize::Xs)
             .disabled(!card.resume_enabled)
             .when_some(card.resume_hover.clone(), |button, reason| {

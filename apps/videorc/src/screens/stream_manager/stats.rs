@@ -731,7 +731,8 @@ fn alert_fix_button(
 /// The alert card's first fix ("Switch scene"): the chip glass, which is
 /// the dark glass on the dark popover, not the chrome primary's silver slab
 /// (owner fix list 2026-12-17, item 8: a light button on a dark card).
-/// The rest stay outline. The Studio's alert cards wear the same.
+/// The rest stay outline. The Studio's alert cards, its cloud Resume card
+/// and the bell's list wear the same.
 pub(crate) const PRIMARY_FIX_VARIANT: ButtonVariant = ButtonVariant::Secondary;
 
 /// Compact watchdog alert chip beside ON AIR with hover card (P946).

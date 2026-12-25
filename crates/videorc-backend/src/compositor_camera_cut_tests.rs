@@ -651,10 +651,51 @@ fn two_camera_config(
     .unwrap()
 }
 
+/// As in the app: the camera is on, and its picture held, before the layout
+/// changes. A brand new compositor holds none, and never waits for one.
+async fn first_camera_showing(state: &AppState, outputs: &Outputs) -> (CompositorLiveSources, u64) {
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(state).await;
+    let mut sequence = 1;
+    while camera_in(&outputs.program) != Some(1) {
+        assert!(sequence < 200, "the camera never showed");
+        tick(state, sequence, &mut sources, &mut cache);
+        sequence += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    (sources, sequence)
+}
+
+/// The keeper or a status reads the second camera's entry on the very tick its
+/// box appears: the tick doesn't wait, and the box has its picture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_second_box_has_its_picture_while_the_camera_is_being_read() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let outputs = outputs(&state).await;
+    let (mut sources, sequence) = first_camera_showing(&state, &outputs).await;
+    crate::live_layout::apply_layout_preview(
+        &state,
+        two_camera_config(LayoutPreset::DualSplit, &first, &[&second]),
+    )
+    .await
+    .unwrap();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let entry = state.cameras.entry_showing(Some(&second));
+    let reading = entry.lock_owned().await;
+    for later in 0..3 {
+        tick(&state, sequence + later, &mut sources, &mut cache);
+        let boxes = [0.25, 0.75].map(|across| camera_at(&outputs.program, across));
+        assert_eq!(boxes, [Some(1), Some(2)], "tick {later}");
+    }
+    drop(reading);
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scene_shows_two_cameras_each_in_its_own_box() {
     let (state, first, second) = two_cameras_on_air().await;
     let outputs = outputs(&state).await;
+    let (mut sources, sequence) = first_camera_showing(&state, &outputs).await;
     let missing = crate::camera_fixture::numbered_fixture_device_id(4);
     // A camera that is not open is left out; the scene still goes on.
     let applied = crate::live_layout::apply_layout_preview(
@@ -666,9 +707,8 @@ async fn a_scene_shows_two_cameras_each_in_its_own_box() {
     assert_eq!(applied.scene.sources.len(), 2);
     assert_eq!(applied.scene.sources[1].device_id, Some(second.clone()));
 
-    let mut sources = CompositorLiveSources::default();
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
-    tick(&state, 1, &mut sources, &mut cache);
+    tick(&state, sequence, &mut sources, &mut cache);
     assert_eq!(camera_at(&outputs.program, 0.25), Some(1));
     assert_eq!(camera_at(&outputs.program, 0.75), Some(2));
     let status = crate::camera_pool::cameras_status(&state).await;
@@ -681,7 +721,8 @@ async fn a_scene_shows_two_cameras_each_in_its_own_box() {
     )
     .await
     .unwrap();
-    tick(&state, 2, &mut sources, &mut cache);
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    tick(&state, sequence + 1, &mut sources, &mut cache);
     assert_eq!(camera_in(&outputs.program), Some(1));
     assert!(cut_to_camera(&state, &second).await.is_err());
 
@@ -692,7 +733,8 @@ async fn a_scene_shows_two_cameras_each_in_its_own_box() {
     )
     .await
     .unwrap();
-    tick(&state, 3, &mut sources, &mut cache);
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    tick(&state, sequence + 2, &mut sources, &mut cache);
     assert_eq!(camera_at(&outputs.program, 0.25), Some(1));
     assert_eq!(camera_at(&outputs.program, 0.75), Some(1));
     crate::preview_camera::shutdown_preview_camera(&state).await;
