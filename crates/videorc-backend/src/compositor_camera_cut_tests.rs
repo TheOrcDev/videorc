@@ -198,11 +198,14 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
             sequence += 1;
             tick(&state, sequence, &mut sources, &mut cache);
             // The tick is complete, so Combined has it. One that finds a camera
-            // taken for a moment is not; the next one is.
+            // taken for a moment is not; the next one is. Before the first
+            // complete tick there is none at all.
             let newest = iso
                 .batches
                 .select(sequence, source_iso_batch::COMBINED, |_| true);
-            let complete = newest.unwrap().unwrap().frame.sequence == sequence;
+            let complete = newest
+                .unwrap()
+                .is_some_and(|newest| newest.frame.sequence == sequence);
             if complete && camera_in(&program) == on_air {
                 return iso
                     .cameras
@@ -228,17 +231,141 @@ async fn every_camera_file_shows_its_own_camera_through_cuts_and_a_lost_camera()
     let in_use = cameras_in_use(&state).await;
     assert_eq!(in_use.on_air, std::slice::from_ref(&second));
     assert_eq!(in_use.all.len(), 2);
-    // It goes away: its file goes dark, and Combined goes on.
+    // It goes away: its file goes dark and stays dark, and Combined goes on.
+    // Without the hold the camera is back before a slow tick has looked.
+    let gone = state.cameras.test_hold_keeper().await;
     let lost = state.cameras.entry_showing(Some(&first));
     crate::preview_camera::close_ready_camera(&state, &lost).await;
-    for _ in 0..100 {
-        if next(Some(2)) == [None, Some(2)] {
-            crate::preview_camera::shutdown_preview_camera(&state).await;
-            return;
-        }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while next(Some(2)) != [None, Some(2)] {
+        let in_time = tokio::time::Instant::now() < deadline;
+        assert!(in_time, "the lost camera's file still shows it");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    panic!("the lost camera's file still shows it");
+    for _ in 0..10 {
+        assert_eq!(next(Some(2)), [None, Some(2)], "no old picture comes back");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The camera comes back into its own file.
+    drop(gone);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while next(Some(2)) != [Some(1), Some(2)] {
+        let in_time = tokio::time::Instant::now() < deadline;
+        assert!(in_time, "the camera is back, its file is not");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// The last guard alone: the app has said blur, and the effect does not run on
+/// the camera, by whatever fault. No output shows the camera, and none of them
+/// waits for a picture: without one the recording would stand still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plain_frame_of_a_camera_with_an_effect_reaches_no_output() {
+    use crate::preview_camera as camera;
+    let (state, first, _) = two_cameras_on_air().await;
+    state.cameras.test_run_effects_here();
+    let outputs = outputs(&state).await;
+    let leg = SourceIsoCameraLeg {
+        camera_id: first.clone(),
+        size: (WIDTH, HEIGHT),
+    };
+    let iso = CompositorSourceIsoFrameStores::new(false, vec![leg]);
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    let mut layout = crate::protocol::default_layout_settings();
+    for blurred in [false, true, false] {
+        // Only the word: nothing tells the running effect stage.
+        layout.camera_background = blurred.then_some(crate::protocol::CameraBackground {
+            mode: crate::protocol::CameraBackgroundMode::Blur,
+            blur_pct: 70,
+            edges: crate::protocol::CameraBackgroundEdges::Balanced,
+            asset_id: None,
+            key: None,
+        });
+        state.cameras.note_background(&first, &layout);
+        let main = state.cameras.main();
+        assert!(camera::test_raw_frames_reach_consumers(&main).await);
+        let (mut complete, mut seen) = (0, [None; 3]);
+        for _ in 0..40 {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            seen = [&outputs.program, &outputs.vertical, &iso.cameras[0].store].map(camera_in);
+            assert!(!blurred || seen == [None; 3], "{seen:?}");
+            let newest = iso
+                .batches
+                .select(sequence, source_iso_batch::COMBINED, |_| true);
+            // None yet: the first ticks may find a camera taken.
+            let whole = newest
+                .unwrap()
+                .is_some_and(|newest| newest.frame.sequence == sequence);
+            complete += usize::from(whole);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(complete > 20, "the recording goes on: {complete} of 40");
+        assert_eq!(seen, [(!blurred).then_some(1); 3], "blur {blurred}");
+
+        // The Preview and the small pictures.
+        let ground = camera::effect_stage::NEUTRAL_GROUND_BGRA;
+        let is_ground = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().all(|p| *p == ground);
+        let source = camera::camera_frame_source_showing(&state, Some(&first)).await;
+        let source = source.unwrap();
+        let (frame, _) = source.latest_frame_blocking().unwrap();
+        assert_eq!(is_ground(&frame.bytes), blurred);
+        let frame = source.newest_frame_blocking().unwrap();
+        assert_eq!(is_ground(&frame.bytes), blurred, "a talk show's picture");
+        let png = camera::latest_preview_camera_png(&state, None).await;
+        let png = image::load_from_memory(&png.unwrap()).unwrap().to_rgba8();
+        let [b, g, r, _] = ground;
+        let plain = png.pixels().all(|p| p.0[..3] == [r, g, b]);
+        assert_eq!(plain, blurred, "the Preview's still");
+    }
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// One camera is recorded into its own file, a cut puts the other on air, and
+/// the first one goes away: its file goes dark, and the recording goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_camera_file_never_holds_up_the_recording_after_a_cut() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let program = outputs(&state).await.program;
+    let leg = SourceIsoCameraLeg {
+        camera_id: first.clone(),
+        size: (WIDTH, HEIGHT),
+    };
+    let iso = CompositorSourceIsoFrameStores::new(false, vec![leg]);
+    state.compositor.lock().await.source_iso_frame_stores = Some(iso.clone());
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut sequence = 0;
+    // Whether Combined gets `on_air` and the Camera file `file`, on one tick.
+    let mut shows = |on_air: usize, file: Option<usize>| {
+        (0..200).any(|_| {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            std::thread::sleep(Duration::from_millis(2));
+            let newest = iso
+                .batches
+                .select(sequence, source_iso_batch::COMBINED, |_| true);
+            newest
+                .unwrap()
+                .is_some_and(|newest| newest.frame.sequence == sequence)
+                && camera_in(&program) == Some(on_air)
+                && camera_in(&iso.cameras[0].store) == file
+        })
+    };
+    assert!(shows(1, Some(1)));
+    cut_to_camera(&state, &second).await.unwrap();
+    assert!(shows(2, Some(1)));
+    // Without the hold the camera is back before a slow tick has looked.
+    let _gone = state.cameras.test_hold_keeper().await;
+    let lost = state.cameras.entry_showing(Some(&first));
+    crate::preview_camera::close_ready_camera(&state, &lost).await;
+    assert!(shows(2, None), "the recording stands still");
+    assert!(shows(2, None), "and goes on");
+    crate::preview_camera::shutdown_preview_camera(&state).await;
 }
 
 /// A camera plugged in elsewhere during the take runs under its other id: its
@@ -274,6 +401,198 @@ async fn a_camera_file_goes_on_under_the_cameras_other_id() {
     };
     assert_eq!(files(&second), [first.as_str(), before], "one file each");
     crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// How wide the fixture's band of black and white blocks is, as a part of the
+/// frame: closer is wider.
+fn band_width(store: &CompositorFrameStore) -> f64 {
+    let frame = store.lock().unwrap().latest().unwrap();
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let ground = i32::from(frame.bytes[width * (height / 2)]);
+    let hits: Vec<usize> = (0..width * height)
+        .filter(|at| (i32::from(frame.bytes[*at]) - ground).abs() > 40)
+        .map(|at| at % width)
+        .collect();
+    let (first, last) = (hits.iter().min().unwrap(), hits.iter().max().unwrap());
+    (last - first + 1) as f64 / width as f64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file() {
+    let (state, first, second) = two_cameras_on_air().await;
+    let outputs = outputs(&state).await;
+    let mut sources = CompositorLiveSources::default();
+    let mut cache = CompositorRenderCache::refresh_initial(&state).await;
+    let widths = || [&outputs.program, &outputs.vertical, &outputs.camera_file].map(band_width);
+    let mut sequence = 1;
+    tick(&state, sequence, &mut sources, &mut cache);
+    let wide = widths();
+    let close = videorc_protocol::cameras::CameraCloseUp {
+        zoom_pct: 125,
+        offset_x: 0,
+        offset_y: 0,
+    };
+    for round in 0..6 {
+        let (close_up, zoom, before) = if round % 2 == 0 {
+            (Some(close), 1.25, 1.0)
+        } else {
+            (None, 1.0, 1.25)
+        };
+        crate::camera_cut::cut_to(&state, &first, close_up)
+            .await
+            .unwrap();
+        let mut now = widths();
+        // A tick that finds the compositor taken draws the one before again.
+        for _ in 0..50 {
+            sequence += 1;
+            tick(&state, sequence, &mut sources, &mut cache);
+            now = widths();
+            let shown = now[0] / wide[0];
+            if (shown - zoom).abs() < 0.05 {
+                break;
+            }
+            // A cut, not a glide.
+            assert!((shown - before).abs() < 0.05, "round {round}: {shown}");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for (name, now, wide, zoom) in [
+            ("program", now[0], wide[0], zoom),
+            ("vertical", now[1], wide[1], zoom),
+            ("Camera file", now[2], wide[2], 1.0),
+        ] {
+            let zoom = (wide * zoom).min(1.0) / wide;
+            assert!(
+                (now / wide - zoom).abs() < 0.05,
+                "round {round}: {name} {now} was {wide}"
+            );
+        }
+        assert_eq!(camera_in(&outputs.program), Some(1), "round {round}");
+    }
+    // The Camera file keeps a camera only once a cut took it off air.
+    assert!(state.compositor.lock().await.iso_camera_id().is_none());
+    crate::camera_cut::cut_to(&state, &second, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        state.compositor.lock().await.iso_camera_id(),
+        Some(first.as_str())
+    );
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+}
+
+/// Plan 279 M11: the part of the camera a layout's main box shows, as viewers
+/// see it (0 at their left), by the rule each draw path has for a mirrored
+/// camera.
+fn viewers_see(
+    layout: &LayoutSettings,
+    crop: [f64; 2],
+    canvas: (u32, u32),
+    path: CropPath,
+) -> crate::focus_zoom::VisibleArea {
+    const CAMERA: (u32, u32) = (1920, 1080);
+    let config = two_camera_config(LayoutPreset::CameraOnly, "camera-1", &[]).config;
+    let mut source = crate::scene::scene_from_capture_config(config)
+        .sources
+        .remove(0);
+    source.transform = SceneTransform {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+        crop_left: crop[0],
+        crop_top: 0.0,
+        crop_right: crop[1],
+        crop_bottom: 0.0,
+    };
+    let transform = main_camera_close_up(&source, &source.transform, layout, CAMERA, canvas, path)
+        .unwrap_or_else(|| source.transform.clone());
+    let fit = source_fit(
+        CAMERA.0,
+        CAMERA.1,
+        scene_source_rect_pixels(&transform, canvas.0, canvas.1).unwrap(),
+        false,
+        scene_crop_from_transform(&transform),
+        match path {
+            CropPath::D3d11 => (0.0, 0.0),
+            _ => source_cover_pan(&source.kind, layout),
+        },
+    )
+    .unwrap();
+    let width = fit.source_width / f64::from(CAMERA.0);
+    let left = fit.source_x / f64::from(CAMERA.0);
+    crate::focus_zoom::VisibleArea {
+        // Mirrored inside the crop, viewers' left is the crop's right edge. The
+        // CPU's flip of the whole picture keeps the crop's side.
+        left: if layout.camera_mirror && path != CropPath::Cpu {
+            1.0 - left - width
+        } else {
+            left
+        },
+        top: fit.source_y / f64::from(CAMERA.1),
+        width,
+        height: fit.source_height / f64::from(CAMERA.1),
+    }
+}
+
+#[test]
+fn a_close_up_is_of_what_viewers_see_on_every_path() {
+    let mut layout = crate::protocol::default_layout_settings();
+    layout.camera_fit = crate::protocol::CameraFit::Fill;
+    // A close-up is of the slice the Position sliders picked, too.
+    layout.camera_offset_x = 40;
+    for path in [CropPath::Metal, CropPath::Cpu, CropPath::D3d11] {
+        for canvas in [(1920, 1080), (1080, 1920), (1000, 1000)] {
+            for crop in [[0.0, 0.0], [0.3, 0.0], [0.1, 0.25]] {
+                for mirror in [false, true] {
+                    for offset_x in [-100, -56, 0, 56, 100] {
+                        let at = format!("{path:?} {canvas:?} {crop:?} {mirror} {offset_x}");
+                        layout.camera_mirror = mirror;
+                        layout.camera_close_up = None;
+                        let wide = viewers_see(&layout, crop, canvas, path);
+                        layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+                            zoom_pct: 160,
+                            offset_x,
+                            offset_y: 0,
+                        });
+                        let close = viewers_see(&layout, crop, canvas, path);
+                        // The same picture, 1.6 times as close, moved by the
+                        // offset's share of the room towards viewers' right.
+                        let room = wide.width - wide.width / 1.6;
+                        let left = wide.left + room / 2.0 * (1.0 + f64::from(offset_x) / 100.0);
+                        assert!((close.width - wide.width / 1.6).abs() < 1e-3, "{at}");
+                        assert!((close.height - wide.height / 1.6).abs() < 1e-3, "{at}");
+                        assert!((close.left - left).abs() < 1e-3, "{at}: {close:?} {wide:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The two rules `viewers_see` goes by, from the CPU's own column mapping.
+#[test]
+fn the_cpu_flips_a_mirrored_camera_across_the_whole_picture() {
+    let source = RgbaSource {
+        bytes: &[],
+        width: 1920,
+        height: 1080,
+        format: SourcePixelFormat::Bgra,
+    };
+    let rect = PixelRect {
+        x: 0,
+        y: 0,
+        width: 960,
+        height: 1080,
+    };
+    let crop = SceneCrop {
+        left: 0.5,
+        ..SceneCrop::none()
+    };
+    let fit = source_fit(1920, 1080, rect, false, crop, (0.0, 0.0)).unwrap();
+    // The right half, mirrored: the left half of the camera, from its middle
+    // out. Viewers see the right half of the mirrored whole.
+    assert_eq!(map_source_column(0, &source, &fit, true), Some(959));
+    assert_eq!(map_source_column(959, &source, &fit, true), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -402,6 +721,38 @@ fn a_cut_in_picture_in_picture_takes_the_main_box_wherever_it_is_in_the_stack() 
         ]
     );
     assert_eq!(scene_camera_id(cut.primary()).as_deref(), Some("camera-3"));
+}
+
+#[test]
+fn a_close_up_narrows_the_main_box_and_no_other() {
+    let config = two_camera_config(LayoutPreset::CameraPip, "camera-1", &["camera-2"]).config;
+    let mut layout = config.layout.clone();
+    layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+        zoom_pct: 160,
+        offset_x: 56,
+        offset_y: 0,
+    });
+    let mut wide = crate::scene::scene_from_capture_config(config);
+    // The other camera first in the stack: it is found by what it is, not by
+    // where it is.
+    wide.sources.reverse();
+    assert_eq!(wide.sources.len(), 2);
+    for source in &wide.sources {
+        let close = main_camera_close_up(
+            source,
+            &source.transform,
+            &layout,
+            (1920, 1080),
+            (1920, 1080),
+            CropPath::Metal,
+        );
+        assert_eq!(
+            close.is_some_and(|close| close != source.transform),
+            is_main_camera_source(source),
+            "{}",
+            source.id
+        );
+    }
 }
 
 fn edit(primary: CompositorSceneSnapshot) -> CompositorSourceEdit {

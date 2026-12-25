@@ -53,6 +53,7 @@ macro_rules! secondary {
 
 mod app;
 mod blind_spots;
+mod cameras;
 mod focus_zoom;
 mod platform;
 mod point;
@@ -898,6 +899,8 @@ fn main() -> Result<()> {
         focus_zoom::install(studio.clone(), &core_handle, cx);
         // Point (plan 274): the backend holds it; the control follows.
         point::install(studio.clone(), &core_handle, cx);
+        // Several cameras (plan 279): the strip and Sources' ready list.
+        cameras::install(studio.clone(), &core_handle, cx);
         // Blind spots (plan 283): what the camera covers, outlined on the
         // real screen while recording or live.
         blind_spots::install(
@@ -1831,6 +1834,8 @@ fn backend_events() -> Vec<&'static str> {
         .chain(point::EVENTS)
         // Plan 283: what the camera covers, as it changes.
         .chain(blind_spots::EVENTS)
+        // Plan 279: the ready cameras, as they change.
+        .chain(cameras::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
         // The notification bell's own reads (a failed YouTube thumbnail,

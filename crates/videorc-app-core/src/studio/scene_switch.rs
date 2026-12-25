@@ -57,16 +57,19 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, watch};
 
+use super::cameras::name_other_cameras;
 use super::capture_config::{self, CaptureConfigView, simulcast_armed};
 use super::js_value::{get, string, truthy};
 use super::preview_scene::{LayoutCommit, studio_scene_params};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
 use super::source_selection::{SourceKind, merge_source_kind, source_kind_fields};
 use super::{Connection, Inner, Studio, StudioBackend};
+use crate::cameras::options::{box_id, with_camera_looks};
 use crate::client::RpcError;
 use crate::log::Logger;
 use crate::notices::{NoticeCommand, NotifyOnce, ToastRequest};
 use crate::scenes::background::{resolve_saved_background, snapshot_background};
+use crate::scenes::cameras::{SceneCamera, name_camera};
 use crate::scenes::framing::{
     layout_preset_memory_patch, orientation_default_preset, recalled_layout_framing,
     remember_layout_framing, vertical_orientation_video_patch,
@@ -334,6 +337,56 @@ struct Committed {
     scene_switch: bool,
 }
 
+/// A camera cut the backend confirmed.
+#[derive(Debug, Clone)]
+pub(super) struct LastCut {
+    pub(super) revision: u64,
+    pub(super) camera: SceneCamera,
+}
+
+/// A cut its scene doesn't remember yet. The scene is the one the backend
+/// showed at the cut: its commit is the newest one from before the cut, and
+/// its receipt may still be on its way.
+#[derive(Debug, Clone)]
+struct CutToSave {
+    revision: u64,
+    camera: SceneCamera,
+    /// The camera from before it, for the scenes without their own.
+    previous: Option<SceneCamera>,
+    /// The commit's revision (0: none this run) and its scene.
+    scene: (u64, Option<String>),
+}
+
+/// A scene request is out until this drops: a cut answered meanwhile can't
+/// know its scene before then.
+struct CommitOnItsWay<B: StudioBackend>(Arc<Studio<B>>);
+
+impl<B: StudioBackend> CommitOnItsWay<B> {
+    fn new(studio: &Arc<Studio<B>>) -> Self {
+        studio.lock().scenes.switch.commits_on_their_way += 1;
+        Self(studio.clone())
+    }
+}
+
+impl<B: StudioBackend> Drop for CommitOnItsWay<B> {
+    fn drop(&mut self) {
+        let saved = {
+            let mut inner = self.0.lock();
+            let switch = &mut inner.scenes.switch;
+            switch.commits_on_their_way = switch.commits_on_their_way.saturating_sub(1);
+            inner.save_cuts(&(self.0.config.clock)())
+        };
+        if saved && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let studio = self.0.clone();
+            runtime.spawn(async move {
+                studio.publish();
+                // A write that fails is kept and sent again.
+                let _ = studio.flush_settings().await;
+            });
+        }
+    }
+}
+
 /// `persistedWorkingRef`: the scene and look last persisted, so a commit
 /// that only repeats them is not taken for an edit, and what the capture
 /// showed then (D2's pick is a change of it).
@@ -393,6 +446,20 @@ pub(super) struct SwitchCore {
     going_on: HashMap<String, usize>,
     /// `latestLayoutTransactionCommitRef`: the newest commit by revision.
     last_commit: Option<Committed>,
+    /// Plan 279: the last cut and its scene revision. A commit from before it
+    /// that is applied after it keeps the cut's camera.
+    pub(super) last_cut: Option<LastCut>,
+    cuts_to_save: Vec<CutToSave>,
+    commits_on_their_way: usize,
+    /// The backend process `last_commit` and `last_cut` count the revisions
+    /// of: the next one starts again.
+    revisions_of: Option<u32>,
+    /// A change of the cameras waits for the end of a recording that keeps
+    /// its picture.
+    pub(super) cameras_wait: bool,
+    /// The layout each scene had before it showed two cameras, for the way
+    /// back, 16:9 and vertical (true) apart; for the app's lifetime.
+    pub(super) before_two_cameras: HashMap<(String, bool), Value>,
     /// `sceneSwitchProgress` (#1275).
     pub(super) progress: Option<SceneSwitchProgress>,
     /// `confirmedVisualRef`: the look last persisted (`None`: the launch's,
@@ -445,6 +512,19 @@ impl SwitchCore {
         self.last_commit
             .as_ref()
             .map_or(0, |commit| commit.revision)
+    }
+
+    /// The backend that answers from now on. Another process counts its scene
+    /// revisions from the start, so nothing of the last one compares.
+    pub(super) fn follow_backend(&mut self, pid: u32) {
+        if self.revisions_of.replace(pid).is_some_and(|old| old != pid) {
+            self.last_commit = None;
+            self.last_cut = None;
+            // Its scene is the one known so far: no commit is before it now.
+            for cut in &mut self.cuts_to_save {
+                cut.revision = 0;
+            }
+        }
     }
 
     /// The newest commit in the words a follower of the scene compares.
@@ -585,6 +665,19 @@ pub fn scene_reload_retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(ms.min(15_000))
 }
 
+/// The keys of a source selection that say which camera it uses.
+fn is_camera_key(key: &str) -> bool {
+    matches!(
+        key,
+        "cameraId"
+            | "cameraName"
+            | "cameraOff"
+            | "cameraCloseUp"
+            | "wantedCameraId"
+            | "wantedCameraName"
+    )
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -688,6 +781,8 @@ struct Minted {
     protected: Vec<u32>,
     session_active: bool,
     generation: u64,
+    /// The scene's other cameras (plan 279 M5).
+    others: Vec<String>,
 }
 
 /// A commit's sources with every kind picked or switched off since the
@@ -900,6 +995,10 @@ impl Inner {
             return Ok(None);
         };
         scene.background = Some(serde_json::from_value(background.clone())?);
+        // One name per camera, as the sources and the layout beside it.
+        for source in &mut scene.sources {
+            source.id = box_id(source);
+        }
         Ok(Some(scene))
     }
 
@@ -909,6 +1008,16 @@ impl Inner {
     /// launch, the layout the Studio started from. A commit that changes no
     /// layout field (a background edit, a reconciliation) leaves the slot.
     fn remember_commit(&mut self, committed: Committed) {
+        let scene = self.scene_named_by(&committed);
+        for cut in &mut self.scenes.switch.cuts_to_save {
+            if (cut.scene.0 + 1..cut.revision).contains(&committed.revision) {
+                cut.scene = (
+                    committed.revision,
+                    scene.clone().or_else(|| cut.scene.1.take()),
+                );
+                cut.previous = SceneCamera::of_sources(&committed.sources);
+            }
+        }
         let current = self.scenes.switch.last_commit.take();
         let newest = current
             .as_ref()
@@ -937,6 +1046,92 @@ impl Inner {
             committed,
             |commit| commit.revision,
         ));
+    }
+
+    /// The scene that shows a cut made at `revision` remembers its camera,
+    /// once no scene request is out. True when something was written.
+    pub(super) fn remember_cut(
+        &mut self,
+        revision: u64,
+        camera: SceneCamera,
+        previous: Option<SceneCamera>,
+        now: &str,
+    ) -> bool {
+        let on_stream = self.scenes.on_stream.clone();
+        let scene = match &self.scenes.switch.last_commit {
+            Some(commit) => {
+                let named = self.scene_named_by(commit).or_else(|| on_stream.clone());
+                if commit.revision < revision {
+                    (commit.revision, named)
+                } else if named != on_stream {
+                    // Another scene is going on: the cut was in the one before.
+                    (0, on_stream)
+                } else if commit.follow.is_none()
+                    && SceneCamera::of_sources(&commit.sources)
+                        .is_some_and(|shown| shown.shows_as(&camera))
+                {
+                    // Read back from the backend with the cut in it.
+                    (commit.revision, on_stream)
+                } else {
+                    // The same scene, sent again with its camera from before.
+                    return false;
+                }
+            }
+            None => (0, on_stream),
+        };
+        self.scenes.switch.cuts_to_save.push(CutToSave {
+            revision,
+            camera,
+            previous,
+            scene,
+        });
+        self.save_cuts(now)
+    }
+
+    fn save_cuts(&mut self, now: &str) -> bool {
+        if self.scenes.switch.commits_on_their_way > 0 {
+            return false;
+        }
+        let mut saved = false;
+        for cut in std::mem::take(&mut self.scenes.switch.cuts_to_save) {
+            if let (_, Some(id)) = &cut.scene {
+                saved |= self.remember_scene_camera(id, cut.previous.as_ref(), &cut.camera, now);
+            }
+        }
+        saved
+    }
+
+    /// The stored scene a commit puts on stream. None keeps the one on (D2).
+    fn scene_named_by(&self, commit: &Committed) -> Option<String> {
+        let named = commit.saved_id.clone();
+        named.filter(|id| self.stored_scene(id).is_some())
+    }
+
+    /// The scene viewers see, also while its commit waits for its proof. None
+    /// while a scene request is out: its answer says which one it is.
+    pub(super) fn scene_shown(&self) -> Option<String> {
+        let switch = &self.scenes.switch;
+        if switch.commits_on_their_way > 0 {
+            return None;
+        }
+        switch
+            .last_commit
+            .as_ref()
+            .and_then(|commit| self.scene_named_by(commit))
+            .or_else(|| self.scenes.on_stream.clone())
+    }
+
+    /// The camera viewers saw before the backend's `revision`: a commit that
+    /// waits for its proof isn't in the settings yet.
+    pub(super) fn camera_shown_before(&self, revision: u64) -> Option<SceneCamera> {
+        let switch = &self.scenes.switch;
+        let since = switch.last_cut.as_ref().map_or(0, |cut| cut.revision);
+        let waiting = switch.last_commit.as_ref().filter(|commit| {
+            switch.awaiting_proof.is_some() && (since..revision).contains(&commit.revision)
+        });
+        SceneCamera::of_sources(
+            waiting.map_or(&self.capture.config["sources"], |commit| &commit.sources),
+        )
     }
 
     /// `noteSceneSwitchPhase`: a phase only moves the switch that reached
@@ -994,12 +1189,19 @@ impl Inner {
             Some(id) => id.clone(),
             None => self.scenes.on_stream.clone(),
         };
+        let leg_scene = leg_id.and_then(|id| self.stored_scene(&id));
+        let sources = options
+            .sources_override
+            .as_ref()
+            .unwrap_or(&self.capture.config["sources"]);
+        let others = self.other_cameras_of(layout, sources, leg_scene.as_ref());
         Minted {
+            others,
             intent,
             requested: self.capture.config.clone(),
             studio: self.aligned_studio_settings(),
             background,
-            leg_scene: leg_id.and_then(|id| self.stored_scene(&id)),
+            leg_scene,
             protected: self.exclusion.wanted.clone(),
             session_active,
             generation: self.bootstrap_generation,
@@ -1303,6 +1505,7 @@ impl<B: StudioBackend> Studio<B> {
             protected,
             session_active,
             generation,
+            others,
         } = minted;
         // From here the transaction ends however this future ends.
         let ending = TransactionEnd {
@@ -1311,10 +1514,11 @@ impl<B: StudioBackend> Studio<B> {
         };
         self.publish();
 
-        let sources = options
+        let mut sources = options
             .sources_override
             .clone()
             .unwrap_or_else(|| requested["sources"].clone());
+        name_other_cameras(&mut sources, &others);
         let devices = self.lock().sources.devices.devices.clone();
         // Plan 258: the camera's look and background at the output boundary
         // (`cameraOutputLayout`), so no commit can drop either.
@@ -1322,8 +1526,16 @@ impl<B: StudioBackend> Studio<B> {
             &layout,
             string(sources.get("cameraId")),
             string(sources.get("cameraName")),
+            crate::cameras::close_up::is_chosen(&sources),
             &studio,
             &devices,
+        );
+        let mut layout = with_camera_looks(&layout, &others, &studio, &devices);
+        crate::cameras::ids::say_off(
+            &mut layout,
+            string(sources.get("cameraId")),
+            &devices,
+            &studio,
         );
 
         // Plan 210 S3: the strict check, against the held devices (one fresh
@@ -1440,6 +1652,7 @@ impl<B: StudioBackend> Studio<B> {
             .ok()
             .and_then(|status| status.get("sceneRevision").and_then(Value::as_u64));
 
+        let on_its_way = CommitOnItsWay::new(self);
         let status = match self.backend.scene_request(method, params).await {
             Ok(status) => status,
             Err(error) => {
@@ -1465,8 +1678,9 @@ impl<B: StudioBackend> Studio<B> {
         let revision = status.get("sceneRevision").and_then(Value::as_u64);
         let committed_layout = get(status.get("compositorStatus"), "sceneLayout")
             .filter(|layout| layout.is_object())
-            .cloned()
-            .unwrap_or(layout);
+            .map_or(layout, |answer| {
+                self.lock().layout_with_own_ids(answer.clone())
+            });
         let follow = {
             let mut config = requested.clone();
             config["sources"] = sources.clone();
@@ -1527,6 +1741,7 @@ impl<B: StudioBackend> Studio<B> {
                 );
             (committed, leg)
         };
+        drop(on_its_way);
         let (committed, leg) = committed;
         if leg {
             self.kick_vertical_leg();
@@ -1707,6 +1922,9 @@ impl<B: StudioBackend> Studio<B> {
             return None;
         }
         let inner = self.lock();
+        let layout = inner.layout_with_own_ids(layout);
+        let mut after = after;
+        crate::cameras::ids::name_scene_json(&mut after, inner.own_camera_id());
         let switch = &inner.scenes.switch;
         // Plan 212 S2: a packaged build never adopts a test-pattern source.
         let scene_sources = after
@@ -1947,7 +2165,7 @@ impl<B: StudioBackend> Studio<B> {
             if let Ok(scene) =
                 serde_json::from_value::<videorc_protocol::Scene>(committed.scene.clone())
             {
-                inner.sources.set_scene(scene);
+                inner.land_scene(scene);
             }
             let background = committed
                 .scene
@@ -2012,11 +2230,34 @@ impl<B: StudioBackend> Studio<B> {
                 next["video"] = video;
                 next["verticalRestoreVideo"] = restore_video;
             }
-            let (sources, capture_picked) = sources_with_newer_picks(
-                &committed.sources,
-                &committed.sources_before,
-                &current["sources"],
-            );
+            // A cut the backend made before this commit is not a pick: the
+            // commit named the camera after it. A cut made later stays, also
+            // when it went to the camera the settings named already.
+            let cut = inner
+                .scenes
+                .switch
+                .last_cut
+                .take()
+                .filter(|cut| inner.shows_camera(&cut.camera));
+            let (undone, cut) = match cut {
+                Some(cut) if cut.revision <= committed.revision => (true, None),
+                cut => (false, cut),
+            };
+            let now = if undone {
+                merge_source_kind(
+                    &current["sources"],
+                    &committed.sources_before,
+                    SourceKind::Camera,
+                )
+            } else {
+                current["sources"].clone()
+            };
+            let (mut sources, capture_picked) =
+                sources_with_newer_picks(&committed.sources, &committed.sources_before, &now);
+            if let (Some(cut), Value::Object(sources)) = (&cut, &mut sources) {
+                name_camera(sources, &cut.camera);
+            }
+            inner.scenes.switch.last_cut = cut;
             next["sources"] = sources;
             let (memory_key, memory_value) = layout_preset_memory_patch(&to);
             next[memory_key] = memory_value;
@@ -2055,6 +2296,8 @@ impl<B: StudioBackend> Studio<B> {
                 &self.config.logger,
                 "transaction committed",
             );
+            let armed = capture_config::simulcast_armed(&inner.capture.config);
+            inner.note_second_camera(armed);
             restore
         };
         self.publish();
@@ -2264,6 +2507,21 @@ impl<B: StudioBackend> Studio<B> {
     /// False with no camera, a background that isn't one, or a refused
     /// commit (the next commit carries it).
     pub async fn apply_camera_background(self: &Arc<Self>, background: &Value) -> bool {
+        self.apply_background_of(None, background).await
+    }
+
+    /// The background of one camera of the scene on stream: the main one
+    /// (`None`) or another by its id (plan 279 M5). The ready list carries it
+    /// to the camera itself, before the scene goes out again.
+    pub async fn apply_background_of(
+        self: &Arc<Self>,
+        camera_id: Option<&str>,
+        background: &Value,
+    ) -> bool {
+        if camera_id.is_some() {
+            self.wait_for_layout_proof().await;
+        }
+        // After the wait: a recording may have begun in it.
         if self.refuse_fixed_picture() {
             return false;
         }
@@ -2271,15 +2529,14 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            let Some(camera) = string(inner.capture.config["sources"].get("cameraId"))
+            let main = string(inner.capture.config["sources"].get("cameraId"))
                 .filter(|id| !id.is_empty())
-                .map(str::to_string)
-            else {
+                .map(str::to_string);
+            let Some(camera) = camera_id.map(str::to_string).or_else(|| main.clone()) else {
                 return false;
             };
-            let camera_name = string(inner.capture.config["sources"].get("cameraName"))
-                .filter(|name| !name.is_empty())
-                .map(str::to_string);
+            let main_name = main.as_deref().and_then(|id| inner.saved_camera_name(id));
+            let camera_name = inner.saved_camera_name(&camera);
             let mut settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
             let Some(backgrounds) = super::camera_background::save_camera_background(
                 settings.get("cameraBackgrounds"),
@@ -2305,22 +2562,43 @@ impl<B: StudioBackend> Studio<B> {
             }
             super::camera_background::camera_output_layout(
                 &inner.capture.config["layout"],
-                Some(&camera),
-                camera_name.as_deref(),
+                main.as_deref(),
+                main_name.as_deref(),
+                crate::cameras::close_up::is_chosen(&inner.capture.config["sources"]),
                 &settings,
                 &inner.sources.devices.devices,
             )
         };
         self.publish();
         let _ = self.flush_settings().await;
-        self.request_layout_transaction(
-            layout,
-            TransactionOptions {
-                quiet: true,
-                ..TransactionOptions::default()
-            },
-        )
-        .await
+        let quiet = TransactionOptions {
+            quiet: true,
+            ..TransactionOptions::default()
+        };
+        // The ready list is nothing with one camera.
+        let Some(camera_id) = camera_id else {
+            // The main camera's background is in the layout, which waits for
+            // nothing. The list has it too: a cut away from the camera must
+            // find the background it has now.
+            let committed = self.request_layout_transaction(layout, quiet).await;
+            let _ = self.send_ready_cameras().await;
+            return committed;
+        };
+        // Another camera's goes out in that list alone.
+        let told = self.send_ready_cameras().await.is_ok();
+        // Read again: the layout may have changed while the list was tried.
+        self.wait_for_layout_proof().await;
+        let layout = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.capture.config["layout"].clone()
+        };
+        let committed = self.request_layout_transaction(layout, quiet).await;
+        if !told {
+            self.say_background_not_changed(camera_id, background);
+        }
+        told && committed
     }
 
     /// Plan 258 D4 (`migratedSettings` in use-studio.tsx): until it settles,
@@ -2475,13 +2753,14 @@ impl<B: StudioBackend> Studio<B> {
         if refused {
             return ApplyResult::fixed_picture();
         }
-        let Some((stored, config)) = ({
+        let Some((stored, config, camera_sources)) = ({
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            inner
-                .stored_scene(id)
-                .map(|scene| (scene, inner.capture.config.clone()))
+            inner.stored_scene(id).map(|scene| {
+                let camera_sources = inner.sources_with_scene_camera(&scene);
+                (scene, inner.capture.config.clone(), camera_sources)
+            })
         }) else {
             return ApplyResult::failed();
         };
@@ -2494,7 +2773,7 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(layout) = &options.layout {
             target.set_layout(orientation, layout.clone());
         }
-        let saved = saved_scene_view(&target, orientation, &config["sources"]);
+        let saved = saved_scene_view(&target, orientation, &camera_sources);
         // Plan 210 S10: the follower hears every apply that is not its own.
         if !options.origin_follow {
             let _ = self
@@ -2624,6 +2903,14 @@ impl<B: StudioBackend> Studio<B> {
             }
             if repaired.is_some() {
                 apply_camera_sources(&mut sources, &visual["sources"]);
+            } else {
+                // Plan 279: the camera this scene remembers. Read here, not
+                // from before the window was found: a cut can land between.
+                let own = self.lock().sources_with_scene_camera(&stored);
+                if let Value::Object(own) = own {
+                    sources.retain(|key, _| own.contains_key(key) || !is_camera_key(key));
+                    sources.extend(own.into_iter().filter(|(key, _)| is_camera_key(key)));
+                }
             }
             if !live && let Some(microphone) = &microphone {
                 for (key, value) in [
@@ -3099,7 +3386,185 @@ impl<B: StudioBackend> Studio<B> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::Silent;
     use super::*;
+
+    /// Scene "a" is on stream with camera 1, camera 2 is ready beside it.
+    fn two_scenes() -> Studio<Silent> {
+        let scene = |id: &str| {
+            json!({
+                "id": id, "name": id, "createdAt": "then", "updatedAt": "then",
+                "shows": { "kind": "none" },
+                "layouts": {
+                    "horizontal": { "layoutPreset": "camera-only" },
+                    "vertical": { "layoutPreset": "vertical-camera-only" },
+                },
+                "background": null,
+            })
+        };
+        let library = crate::scenes::store::hydrate_scenes(Some(&json!({
+            "version": 2, "scenes": [scene("a"), scene("b")], "onStreamId": "a",
+        })))
+        .library
+        .unwrap();
+        let studio = Studio::new(Arc::new(Silent), crate::studio::StudioConfig::default());
+        {
+            let mut inner = studio.lock();
+            inner
+                .settings
+                .hydrate(videorc_protocol::ui_settings::UiSettingsSnapshot {
+                    revision: 1,
+                    entries: [(
+                        keys::SETTINGS.to_string(),
+                        Value::String(
+                            json!({ "readyCameras": [{ "id": "1" }, { "id": "2" }] }).to_string(),
+                        ),
+                    )]
+                    .into(),
+                    local_storage_migrated: true,
+                });
+            inner.capture.config["sources"] = json!({ "cameraId": "1" });
+            inner.scenes.on_stream = Some("a".into());
+            inner.scenes.state = Some(crate::scenes::library::ScenesState {
+                library,
+                read_only: false,
+                error: None,
+                migrated_shortcuts: None,
+                unwritten: false,
+            });
+        }
+        studio
+    }
+
+    fn committed(revision: u64, scene: Option<&str>, camera: &str) -> Committed {
+        let sources = json!({ "cameraId": camera });
+        Committed {
+            revision,
+            scene: Value::Null,
+            layout: json!({ "layoutPreset": "camera-only" }),
+            capture_patch: None,
+            sources_before: sources.clone(),
+            sources,
+            follow: Some(Arc::new(LayoutCommit {
+                revision,
+                scene: studio_scene_params(
+                    &CaptureConfigView::from_loaded(&json!({})).config,
+                    &StudioSettings::default(),
+                    &[],
+                    false,
+                    &[],
+                ),
+            })),
+            scene_app: None,
+            saved_id: scene.map(str::to_string),
+            origin: Origin::default(),
+            scene_switch: scene.is_some(),
+        }
+    }
+
+    fn camera_two() -> SceneCamera {
+        SceneCamera {
+            id: "2".into(),
+            name: None,
+            close_up: false,
+        }
+    }
+
+    /// The main camera scenes "a" and "b" remember.
+    fn remembered(inner: &Inner) -> [Option<String>; 2] {
+        ["a", "b"].map(|id| {
+            let scene = inner.stored_scene(id).unwrap();
+            scene.cameras.first().map(|camera| camera.id.clone())
+        })
+    }
+
+    /// The backend's revisions say which scene a cut was made in, whatever
+    /// order the answers come in.
+    #[test]
+    fn a_cut_is_remembered_by_the_scene_that_showed_it() {
+        let two = || Some("2".to_string());
+        let cut = |inner: &mut Inner, revision| {
+            inner.remember_cut(revision, camera_two(), None, "now");
+        };
+
+        // "b" is committed and waits for its proof; the cut came after it.
+        let studio = two_scenes();
+        let mut inner = studio.lock();
+        inner.remember_commit(committed(5, Some("b"), "1"));
+        cut(&mut inner, 6);
+        assert_eq!(remembered(&inner), [None, two()]);
+        drop(inner);
+
+        // The cut came before it, and its answer after the scene's.
+        let studio = two_scenes();
+        let mut inner = studio.lock();
+        inner.remember_commit(committed(5, Some("b"), "1"));
+        cut(&mut inner, 4);
+        assert_eq!(remembered(&inner), [two(), None]);
+        drop(inner);
+
+        // The scene's request is still out when the cut is answered.
+        for (revision, expected) in [(5, [None, two()]), (7, [two(), None])] {
+            let studio = Arc::new(two_scenes());
+            studio.lock().remember_commit(committed(3, None, "1"));
+            let on_its_way = CommitOnItsWay::new(&studio);
+            cut(&mut studio.lock(), 6);
+            assert_eq!(remembered(&studio.lock()), [None, None], "too early to say");
+            studio
+                .lock()
+                .remember_commit(committed(revision, Some("b"), "1"));
+            drop(on_its_way);
+            assert_eq!(remembered(&studio.lock()), expected);
+        }
+
+        // One that never went on stream.
+        let studio = Arc::new(two_scenes());
+        let on_its_way = CommitOnItsWay::new(&studio);
+        cut(&mut studio.lock(), 6);
+        drop(on_its_way);
+        assert_eq!(remembered(&studio.lock()), [two(), None]);
+
+        // The same scene was sent again after the cut, with its camera.
+        let studio = two_scenes();
+        let mut inner = studio.lock();
+        inner.remember_commit(committed(9, None, "1"));
+        cut(&mut inner, 6);
+        assert_eq!(remembered(&inner), [None, None]);
+        // Read back from the backend, with the cut in it.
+        let mut read = committed(9, None, "2");
+        read.follow = None;
+        inner.remember_commit(read);
+        cut(&mut inner, 9);
+        assert_eq!(remembered(&inner), [two(), None]);
+    }
+
+    /// A camera picked in one scene is that scene's, also when another scene
+    /// went on stream before the pick was through.
+    #[tokio::test]
+    async fn a_picked_camera_is_remembered_by_the_scene_it_was_picked_in() {
+        let two = || Some("2".to_string());
+        let pick = |scene: Option<&str>| {
+            let scene = scene.map(str::to_string);
+            let studio = two_scenes();
+            async move {
+                {
+                    let mut inner = studio.lock();
+                    inner.remember_commit(committed(5, Some("b"), "1"));
+                    inner.scenes.on_stream = Some("b".into());
+                    if scene.is_none() {
+                        inner.capture.config["sources"] = json!({ "cameraId": "2" });
+                    }
+                }
+                studio.camera_was_picked(camera_two(), scene, None).await;
+                remembered(&studio.lock())
+            }
+        };
+        assert_eq!(pick(Some("a")).await, [two(), None]);
+        // Cut away from again in the same scene.
+        assert_eq!(pick(Some("b")).await, [None, None]);
+        // Picked while "b" was going on.
+        assert_eq!(pick(None).await, [None, two()]);
+    }
 
     /// A key written as `null` or `false` where none stood is no pick: the
     /// commit's camera stays. An Off is one.
@@ -3212,6 +3677,7 @@ mod tests {
             background: Value::Null,
             audio: None,
             cloud: None,
+            cameras: Vec::new(),
         }
     }
 

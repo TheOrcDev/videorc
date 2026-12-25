@@ -7,6 +7,7 @@
 //! bus offers every written chunk's ingredients to two PCM taps: the processed
 //! microphone (→ each Camera file) and the gained system contribution (→ Screen
 //! file). The Combined master, preview and every stream leg are untouched.
+//! On Linux each file has an FFmpeg encoder instead (`source_iso_linux.rs`).
 //!
 //! Pure contract helpers (validation, naming, FFmpeg args) live at the top so
 //! they can be unit tested; the runtime that owns the writers follows.
@@ -31,6 +32,8 @@ use crate::protocol::{
     VideoSettings,
 };
 use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
+#[cfg(target_os = "linux")]
+use crate::source_iso_linux::{LinuxFileWriter, LinuxFiles, MainRecording};
 use crate::state::AppState;
 
 /// Stable refusal codes for session-start validation (also mirrored in TS).
@@ -46,9 +49,12 @@ const ELIGIBLE_SOURCES: &str =
     "Separate source recordings need a camera and a screen or window, or two cameras.";
 /// Where Separate source recordings can run: the ISO legs need a timestamped
 /// encoded MPEG-TS bridge, VideoToolbox on macOS and Media Foundation on
-/// Windows (#1631). Linux's raw YUV bridge cannot be stream-copied.
-pub const SEPARATE_SOURCE_RECORDINGS_SUPPORTED: bool =
-    cfg!(any(target_os = "macos", target_os = "windows"));
+/// Windows (#1631), or a Linux encoder per file (plan 279 M12).
+pub const SEPARATE_SOURCE_RECORDINGS_SUPPORTED: bool = cfg!(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux"
+));
 /// Health code when a session asked for ISO legs but the capture path cannot
 /// carry them (legacy FFmpeg capture, raw YUV bridge, Windows D3D11 pump).
 pub const HEALTH_UNAVAILABLE: &str = "separate-source-recordings-unavailable";
@@ -361,7 +367,7 @@ fn validate_separate_source_recordings_on(
     }
     if !platform_supported {
         bail!(
-            "{REFUSAL_UNSUPPORTED_PLATFORM}: Separate source recordings work on Mac and Windows only for now. Turn them off in Output to record."
+            "{REFUSAL_UNSUPPORTED_PLATFORM}: This computer can't save separate files. Turn them off in Output to record."
         );
     }
     if !params.output.record_enabled {
@@ -555,7 +561,7 @@ pub async fn arm_camera_format(
         .and_then(|source| source.source_key())
         .is_some_and(|key| key.id == selected);
     let live = running
-        || crate::preview_camera::start_preview_camera_and_wait(
+        || crate::preview_camera::reopen_preview_camera_and_wait(
             state.clone(),
             crate::protocol::PreviewCameraStartParams {
                 sources: params.sources.clone(),
@@ -686,6 +692,7 @@ fn iso_audio_fifo_path(session_id: &str, file: SourceIsoFile) -> PathBuf {
 /// FFmpeg argv for one ISO muxer: PCM tap first (so FFmpeg opens it before
 /// draining video, as the Combined muxer does), then the encoded bridge FIFO,
 /// stream copy + PCM, `-shortest` so video EOF ends the file.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) fn iso_muxer_ffmpeg_args(
     video_fifo: &Path,
     audio_fifo: Option<&Path>,
@@ -736,6 +743,24 @@ pub(crate) fn iso_muxer_ffmpeg_args(
         "-c:v".to_string(),
         "copy".to_string(),
     ]);
+    append_iso_audio_output_args(&mut args, audio_input_index, role, track_shift_ms);
+    args.extend([
+        "-shortest".to_string(),
+        "-f".to_string(),
+        "matroska".to_string(),
+        crate::ffmpeg::ffmpeg_file_path(output_mkv),
+    ]);
+    configure_iso_local_muxer(&mut args, output_mkv, fps)?;
+    Ok(args)
+}
+
+/// A file's sound: its shift, its track's name, PCM.
+pub(crate) fn append_iso_audio_output_args(
+    args: &mut Vec<String>,
+    audio_input_index: Option<usize>,
+    role: RecordingRole,
+    track_shift_ms: i32,
+) {
     if let Some(audio_input_index) = audio_input_index {
         let filter = iso_audio_timing_filter(track_shift_ms)
             .map_or_else(|| "apad".into(), |filter| format!("{filter},apad"));
@@ -755,14 +780,6 @@ pub(crate) fn iso_muxer_ffmpeg_args(
             "pcm_s16le".to_string(),
         ]);
     }
-    args.extend([
-        "-shortest".to_string(),
-        "-f".to_string(),
-        "matroska".to_string(),
-        crate::ffmpeg::ffmpeg_file_path(output_mkv),
-    ]);
-    configure_iso_local_muxer(&mut args, output_mkv, fps)?;
-    Ok(args)
 }
 
 /// Native H264 may omit SPS VUI timing. A bounded MPEG-TS probe can then
@@ -867,6 +884,9 @@ pub struct SourceIsoWriter {
     video_fifo_owned: bool,
     audio_fifo: Option<PathBuf>,
     bridge: Option<EncoderBridgeRecordingSession>,
+    /// What feeds the file on Linux, in place of a bridge.
+    #[cfg(target_os = "linux")]
+    linux: Option<LinuxFileWriter>,
     child: Option<tokio::process::Child>,
     pid: u32,
     stderr_task: Option<tokio::task::JoinHandle<()>>,
@@ -899,6 +919,9 @@ pub struct SourceIsoRuntime {
     stop: Arc<std::sync::atomic::AtomicBool>,
     stop_at: Arc<std::sync::OnceLock<Instant>>,
     supervisors: Vec<(SourceIsoFile, String, tokio::task::JoinHandle<()>)>,
+    /// Files that could not start, with their subject and why: the take goes without them.
+    #[cfg(target_os = "linux")]
+    left_out: Vec<(SourceIsoFile, String, String)>,
     #[cfg(test)]
     abort_done: Option<tokio::sync::oneshot::Sender<bool>>,
     #[cfg(test)]
@@ -936,6 +959,8 @@ pub struct SourceIsoStartParams<'a> {
     pub ffmpeg_path: &'a str,
     pub video: &'a VideoSettings,
     pub video_output: EncoderBridgeVideoOutput,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_encoder: &'a crate::recording::ResolvedFfmpegH264Encoder,
     pub frame_stores: CompositorSourceIsoFrameStores,
     pub video_epoch: Arc<std::sync::OnceLock<Instant>>,
     pub bitrate_kbps: u32,
@@ -1001,6 +1026,8 @@ pub fn start_source_iso_writers(
         ffmpeg_path,
         video,
         video_output,
+        #[cfg(target_os = "linux")]
+        linux_encoder,
         frame_stores,
         video_epoch,
         bitrate_kbps,
@@ -1026,6 +1053,8 @@ pub fn start_source_iso_writers(
                 |barrier| barrier.stop_boundary(),
             ),
             supervisors: Vec::new(),
+            #[cfg(target_os = "linux")]
+            left_out: Vec::new(),
             #[cfg(test)]
             abort_done: None,
             #[cfg(test)]
@@ -1033,9 +1062,21 @@ pub fn start_source_iso_writers(
         },
         state,
     );
-    let writers = &mut guard.runtime.as_mut().expect("armed guard").writers;
-    let result: Result<()> = (|| {
-        for file in plan.files() {
+    let runtime = guard.runtime.as_mut().expect("armed guard");
+    let writers = &mut runtime.writers;
+    #[cfg(target_os = "linux")]
+    let linux_files = LinuxFiles::new(
+        plan.files(),
+        video.fps,
+        video_epoch.clone(),
+        frame_stores.batches.clone(),
+    );
+    #[cfg(target_os = "linux")]
+    if let Some(line) = crate::source_iso_linux::software_encoder_log(linux_encoder) {
+        state.emit_log("info", line);
+    }
+    let mut start = |files: &[SourceIsoFile]| -> Result<()> {
+        for &file in files {
             let mkv_path = recording_role_mkv_path(combined_mkv_path, file);
             if mkv_path.exists() {
                 bail!(
@@ -1089,6 +1130,8 @@ pub fn start_source_iso_writers(
                 video_fifo_owned: false,
                 audio_fifo: role_audio_fifo(&taps, file),
                 bridge: None,
+                #[cfg(target_os = "linux")]
+                linux: None,
                 child: None,
                 pid: 0,
                 stderr_task: None,
@@ -1102,6 +1145,29 @@ pub fn start_source_iso_writers(
                 .expect("registered writer")
                 .video_fifo_owned = true;
             let audio_fifo = role_audio_fifo(&taps, file);
+            #[cfg(target_os = "linux")]
+            let args = {
+                let (store, video) =
+                    file_store_and_video(file, &frame_stores, video, bitrate_kbps)?;
+                writers.last_mut().expect("registered writer").linux =
+                    Some(LinuxFileWriter::start(
+                        linux_files.clone(),
+                        file,
+                        store,
+                        (video.width, video.height),
+                        video_fifo.clone(),
+                    )?);
+                crate::source_iso_linux::file_ffmpeg_args(
+                    &video_fifo,
+                    audio_fifo.as_deref(),
+                    &video,
+                    file.role,
+                    &mkv_path,
+                    track_shift_ms,
+                    linux_encoder,
+                )?
+            };
+            #[cfg(not(target_os = "linux"))]
             let args = iso_muxer_ffmpeg_args(
                 &video_fifo,
                 audio_fifo.as_deref(),
@@ -1118,17 +1184,34 @@ pub fn start_source_iso_writers(
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            // Combined's encoder and the compositor come first on a busy CPU.
+            #[cfg(target_os = "linux")]
+            unsafe {
+                command.pre_exec(|| {
+                    libc::nice(5);
+                    Ok(())
+                });
+            }
             let mut child = crate::process_job::spawn_owned_tokio(&mut command)
                 .with_context(|| format!("Could not start the {} muxer", file.slug()))?;
             let pid = child.id().unwrap_or_default();
             let stderr_task = child.stderr.take().map(|stderr| {
                 let state = state.clone();
                 let label = file.slug();
+                #[cfg(target_os = "linux")]
+                let read_log = writers
+                    .last()
+                    .and_then(|writer| writer.linux.as_ref())
+                    .map(LinuxFileWriter::log_reader);
                 tokio::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
                     let mut lines = tokio::io::BufReader::new(stderr).lines();
                     let mut emitted = 0;
                     while let Ok(Some(line)) = lines.next_line().await {
+                        #[cfg(target_os = "linux")]
+                        if let Some(read_log) = read_log.as_ref() {
+                            read_log(&line);
+                        }
                         // `-progress pipe:2` is chatty; keep warnings only.
                         if line.contains('=') && !line.contains("rror") && !line.contains("arning")
                         {
@@ -1181,41 +1264,10 @@ pub fn start_source_iso_writers(
         }
         // Bridges after every muxer exists: a bridge writer blocks on its
         // FIFO until the reader opens, and FFmpeg opens all inputs up front.
-        for writer in writers.iter_mut() {
-            // Plan 200 D2: a Camera file is the camera's own size (the leg
-            // the compositor draws, fixed at arm time), at a bitrate scaled
-            // by its pixels. The Screen file stays on the canvas.
-            let (store, role_video) = match writer.file.role {
-                RecordingRole::Screen => (
-                    frame_stores.screen.clone(),
-                    VideoSettings {
-                        bitrate_kbps,
-                        ..video.clone()
-                    },
-                ),
-                RecordingRole::Camera => {
-                    let camera = frame_stores
-                        .cameras
-                        .get(writer.file.camera)
-                        .context("The compositor draws no picture for this camera's file")?;
-                    let (width, height) = camera.leg.size;
-                    (
-                        camera.store.clone(),
-                        VideoSettings {
-                            width,
-                            height,
-                            bitrate_kbps: camera_leg_bitrate_kbps(
-                                bitrate_kbps,
-                                (width, height),
-                                (video.width, video.height),
-                                video.fps,
-                            ),
-                            ..video.clone()
-                        },
-                    )
-                }
-                RecordingRole::Combined => unreachable!("the plan's files never name Combined"),
-            };
+        // Linux has none: its files follow Combined.
+        for writer in writers.iter_mut().filter(|writer| !writer.follows_main()) {
+            let (store, role_video) =
+                file_store_and_video(writer.file, &frame_stores, video, bitrate_kbps)?;
             let diagnostics_context = crate::recording::encoder_bridge_diagnostics_context(
                 EncoderBridgeOutputRole::Recording,
                 Some(&role_video),
@@ -1252,11 +1304,30 @@ pub fn start_source_iso_writers(
             writer.bridge = Some(bridge);
         }
         Ok(())
-    })();
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = start(&plan.files().collect::<Vec<_>>());
+    // No separate file stops the main recording, also not at the start.
+    #[cfg(target_os = "linux")]
+    let result: Result<()> = {
+        for file in plan.files() {
+            if let Err(error) = start(&[file]) {
+                linux_files.leave_out(file);
+                let left = (file, plan.subject(file), format!("{error:#}"));
+                runtime.left_out.push(left);
+            }
+        }
+        Ok(())
+    };
     match result {
         Ok(()) => {
+            #[cfg(target_os = "linux")]
+            let left_out = |file| runtime.left_out.iter().any(|(left, ..)| *left == file);
+            #[cfg(not(target_os = "linux"))]
+            let left_out = |_: SourceIsoFile| false;
             let files = writers
                 .iter()
+                .filter(|writer| !left_out(writer.file))
                 .map(|writer| match writer.file.role {
                     RecordingRole::Camera => {
                         let (width, height) = frame_stores.cameras[writer.file.camera].leg.size;
@@ -1276,6 +1347,49 @@ pub fn start_source_iso_writers(
     }
 }
 
+/// The compositor leg a file records, with its size and bitrate. Plan 200 D2: a
+/// Camera file is the camera's own size (the leg the compositor draws, fixed at
+/// arm time), at a bitrate scaled by its pixels. The Screen file stays on the
+/// canvas.
+fn file_store_and_video(
+    file: SourceIsoFile,
+    frame_stores: &CompositorSourceIsoFrameStores,
+    video: &VideoSettings,
+    bitrate_kbps: u32,
+) -> Result<(crate::compositor::CompositorFrameStore, VideoSettings)> {
+    Ok(match file.role {
+        RecordingRole::Screen => (
+            frame_stores.screen.clone(),
+            VideoSettings {
+                bitrate_kbps,
+                ..video.clone()
+            },
+        ),
+        RecordingRole::Camera => {
+            let camera = frame_stores
+                .cameras
+                .get(file.camera)
+                .context("The compositor draws no picture for this camera's file")?;
+            let (width, height) = camera.leg.size;
+            (
+                camera.store.clone(),
+                VideoSettings {
+                    width,
+                    height,
+                    bitrate_kbps: camera_leg_bitrate_kbps(
+                        bitrate_kbps,
+                        (width, height),
+                        (video.width, video.height),
+                        video.fps,
+                    ),
+                    ..video.clone()
+                },
+            )
+        }
+        RecordingRole::Combined => unreachable!("the plan's files never name Combined"),
+    })
+}
+
 impl SourceIsoRuntime {
     /// Signals every ISO bridge to stop (closing its video FIFO at writer
     /// exit, which ends the muxer through `-shortest`). Non-blocking; the
@@ -1283,6 +1397,10 @@ impl SourceIsoRuntime {
     pub fn request_stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         for writer in &self.writers {
+            #[cfg(target_os = "linux")]
+            if let Some(linux) = writer.linux.as_ref() {
+                linux.stop();
+            }
             if let Some(bridge) = writer.bridge.as_ref() {
                 bridge.stop();
             }
@@ -1317,6 +1435,10 @@ impl SourceIsoRuntime {
             }
             if let Some(child) = writer.child.as_mut() {
                 let _ = child.start_kill();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(linux) = writer.linux.as_ref() {
+                linux.stop();
             }
             if let Some(bridge) = writer.bridge.as_ref() {
                 bridge.stop();
@@ -1466,6 +1588,10 @@ impl SourceIsoRuntime {
                     .await;
                     let ended_at = chrono::Utc::now().to_rfc3339();
                     crate::live_layout::reconcile_source_iso_capture_demand(&state).await;
+                    // Its encoder never opened: no file, and its row is gone.
+                    let Some(role) = role else {
+                        return;
+                    };
                     #[cfg(test)]
                     test_trace_teardown(&session_id, role.file, "capture-reconciled");
                     #[cfg(test)]
@@ -1549,7 +1675,7 @@ pub(crate) async fn wait_for_source_iso_audio_boundary(
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut readiness = tokio::time::interval(Duration::from_millis(5));
         while tap.offered_frames() < required_frames {
-            if let Some(error) = tap.terminal_failure() {
+            if let Some(error) = tap.failure_after_end() {
                 return Err(error);
             }
             readiness.tick().await;
@@ -1625,11 +1751,12 @@ async fn supervise_role(
     fps: u32,
     track_shift_ms: i32,
     ffmpeg_path: &str,
-) -> FinishedSourceIsoRole {
+) -> Option<FinishedSourceIsoRole> {
     let mut failure = None;
     let mut end_reason = None;
     let mut early_end = None;
     let mut ended_at = None;
+    let mut main_ended_alone = false;
     // Plan 198: the recovery latch is process-global and outlives sessions.
     // An incident already latched when this take armed is not a failure of
     // the take (Combined records the same source regardless); only a new
@@ -1663,6 +1790,29 @@ async fn supervise_role(
                     }
                 }
                 _ => {}
+            }
+        }
+        #[cfg(target_os = "linux")]
+        writer.read_last_words(&taps).await;
+        #[cfg(target_os = "linux")]
+        if let Some(linux) = writer.linux.as_ref() {
+            linux.files().check_pace(Instant::now());
+            if linux.refused() {
+                drop_writer(state, session_id, &taps, writer, NoFile::EncoderLimit).await;
+                return None;
+            }
+            let live = !stop.load(std::sync::atomic::Ordering::Acquire);
+            if linux.gave_way() == Some(0) {
+                drop_writer(state, session_id, &taps, writer, NoFile::GaveWay { live }).await;
+                return None;
+            }
+            if let Some((frames, origin)) = linux.gave_way().zip(epoch.get().copied()) {
+                report_shed(state, session_id, &writer.name, frames, fps, live);
+                let end = crate::compositor::source_iso_batch::source_iso_frame_boundary;
+                ended_at = Some(end(origin, fps, frames));
+                early_end = Some(SourceIsoEarlyEnd::Shed);
+                end_reason = Some(SourceIsoEarlyEnd::Shed.reason(&writer.subject));
+                break;
             }
         }
         // Inspect failure before Stop so a simultaneous Stop cannot erase it.
@@ -1784,7 +1934,11 @@ async fn supervise_role(
         // A committed removal keeps its earlier boundary even when Stop was
         // requested before this supervisor's next observation.
         if stop.load(std::sync::atomic::Ordering::Acquire) {
+            // Without a Stop, Combined's FFmpeg ended by itself and took the
+            // audio bus with it. The file keeps what it has; it only has no
+            // sound for its last moment.
             ended_at = stop_at.get().copied();
+            main_ended_alone = ended_at.is_none();
             break;
         }
     }
@@ -1807,7 +1961,20 @@ async fn supervise_role(
             .unwrap_or_else(Instant::now)
             .saturating_duration_since(*epoch)
     });
-    let duration_ms = elapsed.map(|elapsed| elapsed.as_millis() as i64);
+    let mut duration_ms = elapsed.map(|elapsed| elapsed.as_millis() as i64);
+    #[cfg(target_os = "linux")]
+    if let Some(linux) = writer.linux.as_ref() {
+        let now = main_ended_alone.then(Instant::now);
+        match ended_at.or(now).filter(|_| failure.is_none()) {
+            Some(boundary) => linux.stop_at(boundary),
+            None => linux.stop(),
+        }
+    }
+    // A bridge ends at its last whole picture, which no Stop dated: the file's
+    // own length is its length.
+    if main_ended_alone && writer.bridge.is_some() {
+        duration_ms = None;
+    }
     if let Some(bridge) = writer.bridge.as_ref() {
         if failure.is_none()
             && let Some(boundary) = ended_at
@@ -1821,6 +1988,7 @@ async fn supervise_role(
     // role's tap open until the real samples covering its source boundary have
     // arrived; closing at Stop would replace the last ~150ms with apad silence.
     if failure.is_none()
+        && !main_ended_alone
         && let (Some(tap), Some(elapsed)) = (role_audio_tap(&taps, writer.file), elapsed)
     {
         let required_frames =
@@ -1861,13 +2029,56 @@ async fn supervise_role(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(mut linux) = writer.linux.take() {
+        let joined = tokio::task::spawn_blocking(move || {
+            linux.join();
+            linux
+        })
+        .await;
+        match joined {
+            Ok(linux)
+                if linux.refused() || (linux.wrote_nothing() && linux.failure().is_none()) =>
+            {
+                // Nobody reads its sound any more, so Stop doesn't wait for it.
+                if let Some(tap) = role_audio_tap(&taps, file) {
+                    tap.request_abort();
+                }
+                let _ = tap_close.await;
+                let why = if linux.refused() {
+                    NoFile::EncoderLimit
+                } else if linux.gave_way().is_some() {
+                    NoFile::GaveWay { live: false }
+                } else {
+                    NoFile::TooShort
+                };
+                drop_writer(state, session_id, &taps, writer, why).await;
+                return None;
+            }
+            Ok(linux) => {
+                if let Some(error) = linux.failure() {
+                    failure.get_or_insert(format!("{subject} encoder failed: {error}"));
+                }
+                // It could not write all it owed at Stop: it keeps what it has.
+                if let Some(frames) = linux.gave_way().filter(|_| early_end.is_none()) {
+                    report_shed(state, session_id, &writer.name, frames, fps, false);
+                    early_end = Some(SourceIsoEarlyEnd::Shed);
+                    end_reason = Some(SourceIsoEarlyEnd::Shed.reason(&subject));
+                    duration_ms = Some((frames * 1_000 / u64::from(fps.max(1))) as i64);
+                }
+            }
+            Err(error) => {
+                failure.get_or_insert(format!("Encoder teardown failed: {error}"));
+            }
+        }
+    }
     #[cfg(test)]
     test_trace_teardown(session_id, file, "after-bridge-reap");
     if let Err(error) = tap_close.await {
         failure.get_or_insert(format!("Audio teardown failed: {error}"));
     }
     if let Some(error) =
-        role_audio_tap(&taps, writer.file).and_then(SourceAudioTap::terminal_failure)
+        role_audio_tap(&taps, writer.file).and_then(SourceAudioTap::failure_after_end)
     {
         failure.get_or_insert(error);
     }
@@ -1912,7 +2123,10 @@ async fn supervise_role(
         .await;
         match actual {
             Ok(Some(actual))
-                if actual > 0 && duration_ms.is_none_or(|expected| actual + 250 >= expected) => {}
+                if actual > 0 && duration_ms.is_none_or(|expected| actual + 250 >= expected) =>
+            {
+                duration_ms.get_or_insert(actual);
+            }
             Ok(Some(actual)) => {
                 failure = Some(format!(
                     "{} artifact ended at {actual}ms, before its expected {}ms boundary",
@@ -2004,7 +2218,7 @@ async fn supervise_role(
             None,
         );
     }
-    FinishedSourceIsoRole {
+    Some(FinishedSourceIsoRole {
         file,
         subject,
         mkv_path: writer.mkv_path.clone(),
@@ -2016,7 +2230,7 @@ async fn supervise_role(
         expect_audio: role_audio_tap(&taps, file).is_some(),
         muxer_exit_code,
         failure_reported,
-    }
+    })
 }
 
 /// Holds a started runtime until the session commits it into
@@ -2115,6 +2329,11 @@ impl SourceIsoStartGuard {
     pub(crate) fn validate_health(&mut self) -> Result<()> {
         let runtime = self.runtime.as_mut().expect("armed guard");
         for writer in &mut runtime.writers {
+            // Combined is recording by now, and no file of its own stops it:
+            // the supervisor ends the one file and says so.
+            if writer.follows_main() {
+                continue;
+            }
             if writer.refused_for_encoder_limit() {
                 continue;
             }
@@ -2144,6 +2363,25 @@ impl SourceIsoStartGuard {
         Ok(())
     }
 
+    /// Combined records, so the files may open their encoders after its own.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn follow_main(
+        &self,
+        bridge: &Arc<crate::recording_timeline::BridgeStartupTrace>,
+        ffmpeg: &crate::recording::FfmpegProgressBeacon,
+    ) {
+        let writers = &self.runtime.as_ref().expect("armed guard").writers;
+        let Some(linux) = writers.iter().find_map(|writer| writer.linux.as_ref()) else {
+            return;
+        };
+        let (bridge, trace, ffmpeg) = (bridge.clone(), bridge.clone(), ffmpeg.clone());
+        linux.files().follow(MainRecording {
+            encodes: Box::new(move || ffmpeg.media_micros() > 0),
+            picture_age: Box::new(move || trace.first_picture_age()),
+            missed_ticks: Box::new(move || bridge.missed_ticks()),
+        });
+    }
+
     pub async fn wait_until_ready(&mut self) -> Result<()> {
         self.validate_health()?;
         let runtime = self.runtime.as_mut().expect("armed guard");
@@ -2160,7 +2398,24 @@ impl SourceIsoStartGuard {
             .partition(SourceIsoWriter::refused_for_encoder_limit);
         runtime.writers = kept;
         for writer in refused {
-            drop_refused_writer(&self.state, &runtime.session_id, &runtime.taps, writer).await;
+            let (id, taps) = (&runtime.session_id, &runtime.taps);
+            drop_writer(&self.state, id, taps, writer, NoFile::EncoderLimit).await;
+        }
+        #[cfg(target_os = "linux")]
+        for (file, subject, error) in std::mem::take(&mut runtime.left_out) {
+            let (id, taps) = (&runtime.session_id, &runtime.taps);
+            let place = runtime
+                .writers
+                .iter()
+                .position(|writer| writer.file == file);
+            if let Some(place) = place {
+                release_writer(taps, runtime.writers.remove(place)).await;
+            } else if let Some(tap) = role_audio_tap(taps, file) {
+                tap.request_abort();
+                let _ = crate::fifo::cleanup(tap.path());
+            }
+            let message = format!("{subject} muxer failed: {error}");
+            drop_row(&self.state, id, file, Some((HEALTH_ROLE_FAILED, message)));
         }
         self.validate_health()
     }
@@ -2176,7 +2431,45 @@ impl SourceIsoStartGuard {
     }
 }
 
+/// A Linux file ended early with `frames` in it.
+#[cfg(target_os = "linux")]
+fn report_shed(state: &AppState, session_id: &str, file: &str, frames: u64, fps: u32, live: bool) {
+    let _ = crate::recording::emit_health_event(
+        state,
+        Some(session_id),
+        crate::protocol::HealthLevel::Warn,
+        HEALTH_SHED,
+        &shed_message(file, frames, fps, live),
+    );
+}
+
 impl SourceIsoWriter {
+    /// A Linux file: it follows Combined, which never waits for it.
+    fn follows_main(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    /// An FFmpeg that can't open its encoder closes its inputs, then exits, and
+    /// says why in its log. Reads that log to the end before anything else
+    /// calls it a failure.
+    #[cfg(target_os = "linux")]
+    async fn read_last_words(&mut self, taps: &SourceAudioTaps) {
+        let Some(linux) = self.linux.as_ref() else {
+            return;
+        };
+        let exited = |child: &mut tokio::process::Child| matches!(child.try_wait(), Ok(Some(_)));
+        let in_trouble = linux.failure().is_some()
+            || role_audio_tap(taps, self.file).is_some_and(|tap| tap.terminal_failure().is_some())
+            || self.child.as_mut().is_some_and(exited);
+        if !in_trouble {
+            return;
+        }
+        if let (Some(task), Some(child)) = (self.stderr_task.take(), self.child.as_mut()) {
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+        }
+    }
+
     fn refused_for_encoder_limit(&self) -> bool {
         self.bridge
             .as_ref()
@@ -2184,14 +2477,57 @@ impl SourceIsoWriter {
     }
 }
 
-/// A further camera's file the computer has no encoder for: nothing of it is
-/// left, and the take starts without it.
-async fn drop_refused_writer(
+/// Why a file that was planned is not there.
+enum NoFile {
+    /// The computer has no encoder left for it.
+    EncoderLimit,
+    /// It gave way before its first picture.
+    #[cfg(target_os = "linux")]
+    GaveWay { live: bool },
+    /// Its recording ended before its first picture: at Stop, or because its
+    /// source left.
+    #[cfg(target_os = "linux")]
+    TooShort,
+}
+
+/// Nothing of the file is left, and the take goes without it.
+async fn drop_writer(
     state: &AppState,
     session_id: &str,
     taps: &SourceAudioTaps,
-    mut writer: SourceIsoWriter,
+    writer: SourceIsoWriter,
+    why: NoFile,
 ) {
+    let (file, subject) = (writer.file, &writer.subject);
+    let notice = match why {
+        // The apps' words for the limit speak of a camera.
+        NoFile::EncoderLimit if file.role == RecordingRole::Screen => Some((
+            HEALTH_ROLE_FAILED,
+            format!("{subject} encoder failed: this computer can't encode another video"),
+        )),
+        NoFile::EncoderLimit => Some((
+            HEALTH_ENCODER_LIMIT,
+            format!(
+                "{subject} has no separate file: this computer can't encode another video at the same time."
+            ),
+        )),
+        #[cfg(target_os = "linux")]
+        NoFile::GaveWay { live } => Some((HEALTH_SHED, shed_message(&writer.name, 0, 1, live))),
+        #[cfg(target_os = "linux")]
+        NoFile::TooShort => {
+            state.emit_log(
+                "info",
+                format!("{subject}: its recording ended before its file had a picture."),
+            );
+            None
+        }
+    };
+    release_writer(taps, writer).await;
+    drop_row(state, session_id, file, notice);
+}
+
+/// Ends the file's muxer and takes back all it had on disk.
+async fn release_writer(taps: &SourceAudioTaps, mut writer: SourceIsoWriter) {
     if let Some(tap) = role_audio_tap(taps, writer.file) {
         tap.request_abort();
     }
@@ -2208,25 +2544,27 @@ async fn drop_refused_writer(
     // Its own private folder, with at most a header in it.
     let _ = std::fs::remove_file(&writer.mkv_path);
     remove_empty_capture_directory(&writer.mkv_path);
+}
+
+fn drop_row(
+    state: &AppState,
+    session_id: &str,
+    file: SourceIsoFile,
+    notice: Option<(&str, String)>,
+) {
     if let Err(error) = state
         .database
-        .drop_refused_source_iso_session(&writer.file.session_id(session_id))
+        .drop_refused_source_iso_session(&file.session_id(session_id))
     {
         state.emit_log(
             "warn",
-            format!("Could not drop the {} row: {error:#}", writer.file.slug()),
+            format!("Could not drop the {} row: {error:#}", file.slug()),
         );
     }
-    let _ = crate::recording::emit_health_event(
-        state,
-        Some(session_id),
-        crate::protocol::HealthLevel::Warn,
-        HEALTH_ENCODER_LIMIT,
-        &format!(
-            "{} has no separate file: this computer can't encode another video at the same time.",
-            writer.subject
-        ),
-    );
+    if let Some((code, message)) = notice {
+        let level = crate::protocol::HealthLevel::Warn;
+        let _ = crate::recording::emit_health_event(state, Some(session_id), level, code, &message);
+    }
 }
 
 impl Drop for SourceIsoStartGuard {
@@ -2482,6 +2820,13 @@ mod tests {
             }
             let foreign = iso_video_fifo_path(&id, RecordingRole::Screen.into());
             std::fs::write(&foreign, b"foreign FIFO pathname").unwrap();
+            #[cfg(target_os = "linux")]
+            let linux_encoder = crate::recording::select_linux_h264_encoder(
+                crate::recording::LinuxH264EncoderPreference::OpenH264,
+                None,
+                None,
+            )
+            .unwrap();
             let result = start_source_iso_writers(
                 SourceIsoStartParams {
                     state: &state,
@@ -2498,10 +2843,35 @@ mod tests {
                     track_shift_ms: 0,
                     keep_original_media: true,
                     start_barrier: None,
+                    #[cfg(target_os = "linux")]
+                    linux_encoder: &linux_encoder,
                 },
                 Arc::new(SourceAudioTaps::default()),
             );
+            #[cfg(not(target_os = "linux"))]
             assert!(result.is_err());
+            // Plan 279 M12: on Linux the take goes on without those files.
+            #[cfg(target_os = "linux")]
+            {
+                let mut guard = result.unwrap();
+                guard.wait_until_ready().await.unwrap();
+                let runtime = guard.runtime.as_ref().unwrap();
+                assert!(runtime.writers.is_empty() && runtime.left_out.is_empty());
+                let events = state.database.list_health_events(&id).unwrap();
+                let said = |start: &str| {
+                    let mut events = events.iter();
+                    events.any(|event| {
+                        event.code == HEALTH_ROLE_FAILED && event.message.starts_with(start)
+                    })
+                };
+                assert!(said("Screen muxer failed: "), "{events:?}");
+                assert!(said("Camera muxer failed: "), "{events:?}");
+                for file in ["screen", "camera"] {
+                    let row = format!("{id}-{file}");
+                    assert!(!state.database.session_exists(&row).unwrap());
+                }
+                assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+            }
             assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign FIFO pathname");
             if !reserve {
                 assert_eq!(
@@ -2513,6 +2883,426 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign FIFO pathname");
             std::fs::remove_file(foreign).unwrap();
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const STAND_IN_PICTURE: usize = 320 * 180 * 3 / 2;
+
+    /// What Combined does during a [`LinuxTake`].
+    #[cfg(target_os = "linux")]
+    enum MainInTake {
+        Records,
+        /// It has no new pictures while the last camera is recorded.
+        MissesPictures,
+        /// Its FFmpeg ends without a Stop.
+        EndsByItself,
+    }
+
+    /// A finished Linux take of the Screen and three cameras (Desk, Overhead and
+    /// Side), 320x180 at 30 fps.
+    #[cfg(target_os = "linux")]
+    struct LinuxTake {
+        state: AppState,
+        id: String,
+        directory: PathBuf,
+        combined: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl LinuxTake {
+        /// A file's stand-in for FFmpeg does `opens` before it opens its input and
+        /// `encoder` between its first picture and the rest: shell words with the
+        /// file's name in `$last`. It leaves with sound unread, as a real one does
+        /// at a file's end.
+        async fn record(seconds: f64, opens: &str, encoder: &str, main: MainInTake) -> Self {
+            use crate::compositor::source_iso_batch::CAMERA;
+            use crate::compositor::{CompositorPixelFormat, SourceIsoCameraLeg};
+            use std::os::unix::fs::PermissionsExt;
+            use std::sync::atomic::{AtomicU64, Ordering};
+            const PICTURE: usize = STAND_IN_PICTURE;
+            let state = test_state();
+            let params = base_params();
+            let id = format!("iso-linux-{}", uuid::Uuid::new_v4());
+            let directory = std::env::temp_dir().join(&id);
+            std::fs::create_dir(&directory).unwrap();
+            let script = |name: &str, text: String| {
+                let path = directory.join(name);
+                std::fs::write(&path, format!("#!/bin/sh\n{text}")).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path.display().to_string()
+            };
+            let ffmpeg = script(
+                "ffmpeg",
+                format!(
+                    r#"for a; do [ "$last" = -i ] && sound=${{sound-$a}} && in=$a; last=$a; done
+picture() {{ head -c {PICTURE} <&3; }}
+exec 4<"$sound"
+{opens}
+exec 3<"$in"
+picture >"$last"
+{encoder}
+cat <&3 >>"$last"
+"#
+                ),
+            );
+            script(
+                "ffprobe",
+                format!(
+                    r#"for a; do last=$a; done
+echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"duration\":\"%.3f\"}}}}", $1 / {PICTURE} / 30 }}'
+"#
+                ),
+            );
+            let combined = directory.join("take.mkv");
+            state
+                .database
+                .create_session(&crate::storage::NewSession {
+                    id: id.clone(),
+                    title: "Linux files".into(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    mode: "record".into(),
+                    output_path: Some(combined.display().to_string()),
+                    container: Some("mkv".into()),
+                    stream_preset: None,
+                    sources: params.sources.clone(),
+                    layout: params.layout.clone(),
+                    output: params.output.clone(),
+                })
+                .unwrap();
+            let plan = SourceIsoPlan::of_cameras(true, &["Desk", "Overhead", "Side"]);
+            state
+                .database
+                .reserve_source_iso_sessions(&id, &plan.reservations(&combined))
+                .unwrap();
+            let last_camera = CAMERA + plan.cameras.len() - 1;
+            let legs = plan.cameras.iter().map(|camera| SourceIsoCameraLeg {
+                camera_id: camera.id.clone(),
+                size: (320, 180),
+            });
+            let frame_stores = CompositorSourceIsoFrameStores::new(true, legs.collect());
+            let taps = Arc::new(prepare_source_audio_taps(&id, &plan).unwrap());
+            // More sound than a pipe holds: enough for the take, unless Combined
+            // ends by itself and the sound with it.
+            let ends_by_itself = matches!(main, MainInTake::EndsByItself);
+            let sound = if ends_by_itself { 1 } else { 10 };
+            taps.offer_chunk(&vec![0.0; sound * 96_000], None);
+            let linux_encoder = crate::recording::select_linux_h264_encoder(
+                crate::recording::LinuxH264EncoderPreference::OpenH264,
+                None,
+                None,
+            )
+            .unwrap();
+            let video = VideoSettings {
+                width: 320,
+                height: 180,
+                fps: 30,
+                ..params.output.video.clone()
+            };
+            let video_epoch = Arc::new(std::sync::OnceLock::new());
+            let mut guard = start_source_iso_writers(
+                SourceIsoStartParams {
+                    state: &state,
+                    session_id: &id,
+                    plan,
+                    combined_mkv_path: &combined,
+                    ffmpeg_path: &ffmpeg,
+                    video: &video,
+                    video_output: EncoderBridgeVideoOutput::RawYuv420p,
+                    linux_encoder: &linux_encoder,
+                    frame_stores: frame_stores.clone(),
+                    video_epoch: video_epoch.clone(),
+                    bitrate_kbps: 8000,
+                    input_topology: Default::default(),
+                    track_shift_ms: 0,
+                    keep_original_media: true,
+                    start_barrier: None,
+                },
+                taps,
+            )
+            .unwrap();
+            let runtime = guard.runtime.as_ref().unwrap();
+            let files = runtime.writers[0].linux.as_ref().unwrap().files().clone();
+            let missed = Arc::new(AtomicU64::new(0));
+            let missed_ticks = missed.clone();
+            files.follow(MainRecording {
+                encodes: Box::new(|| true),
+                picture_age: Box::new(Duration::default),
+                missed_ticks: Box::new(move || missed_ticks.load(Ordering::Acquire)),
+            });
+            guard.wait_until_ready().await.unwrap();
+            let runtime = guard.commit();
+            let origin = Instant::now();
+            video_epoch.set(origin).unwrap();
+            let cameras = frame_stores.cameras.iter().map(|camera| &camera.store);
+            let stores: Vec<_> = std::iter::once(&frame_stores.screen)
+                .chain(cameras)
+                .collect();
+            let length = Duration::from_secs_f64(seconds);
+            let mut sequence = 0;
+            while origin.elapsed() < length {
+                sequence += 1;
+                for store in &stores {
+                    store.lock().unwrap().publish(
+                        sequence,
+                        320,
+                        180,
+                        CompositorPixelFormat::yuv420p_cpu_buffer(),
+                        Instant::now(),
+                        vec![sequence as u8; PICTURE],
+                    );
+                }
+                if matches!(main, MainInTake::MissesPictures)
+                    && frame_stores.batches.membership().active[last_camera]
+                {
+                    missed.fetch_add(1, Ordering::AcqRel);
+                }
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+            if !ends_by_itself {
+                runtime.request_stop_at(origin + length);
+            }
+            runtime.finish(&state).await;
+            Self {
+                state,
+                id,
+                directory,
+                combined,
+            }
+        }
+
+        fn said(&self, code: &str) -> Vec<String> {
+            let events = self.state.database.list_health_events(&self.id).unwrap();
+            let events = events.into_iter().filter(|event| event.code == code);
+            events.map(|event| event.message).collect()
+        }
+
+        /// The whole pictures in a file, or `None` when nothing is left of it.
+        fn pictures(&self, file: SourceIsoFile) -> Option<usize> {
+            let row = format!("{}-{}", self.id, file.slug());
+            let kept = self.state.database.session_exists(&row).unwrap();
+            let bytes = std::fs::metadata(recording_role_mkv_path(&self.combined, file));
+            assert_eq!(bytes.is_ok(), kept, "{row}");
+            let bytes = bytes.ok()?.len() as usize;
+            assert_eq!(bytes % STAND_IN_PICTURE, 0, "{row}");
+            Some(bytes / STAND_IN_PICTURE)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LinuxTake {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    /// Plan 279 M12: on Linux one file whose encoder can't open and one whose
+    /// encoder is too slow cost the take exactly those two, by name.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linux_files_trouble_is_its_own() {
+        // Camera 3 is refused after it has read a picture, as a real one is, and
+        // camera 2 needs 80 ms a picture.
+        let take = LinuxTake::record(
+            5.0,
+            "",
+            r#"case "$last" in *camera-3*)
+  echo "[error] [vost#0:0/libopenh264 @ 0x1] Error while opening encoder - maybe incorrect parameters" >&2
+  exit 187;;
+esac
+echo "videorc-iso-in=0" >&2
+case "$last" in *camera-2*)
+  while picture >"$last.one" && [ -s "$last.one" ]; do
+    cat "$last.one" >>"$last"; sleep 0.08
+  done
+  rm "$last.one";;
+esac"#,
+            MainInTake::Records,
+        )
+        .await;
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        let limit = take.said(HEALTH_ENCODER_LIMIT);
+        assert_eq!(limit.len(), 1, "{limit:?}");
+        assert!(
+            limit[0].starts_with("Camera (Side) has no separate file"),
+            "{limit:?}"
+        );
+        assert_eq!(take.pictures(SourceIsoFile::camera(2)), None);
+        let shed = take.said(HEALTH_SHED);
+        assert_eq!(shed.len(), 1, "{shed:?}");
+        assert!(
+            shed[0].contains("The Overhead file ends at 0:0"),
+            "{shed:?}"
+        );
+        assert!(
+            shed[0].ends_with("Your main recording keeps going."),
+            "{shed:?}"
+        );
+        for whole in [RecordingRole::Screen.into(), SourceIsoFile::camera(0)] {
+            let pictures = take.pictures(whole).unwrap();
+            assert!((150..=151).contains(&pictures), "{pictures}");
+        }
+        let short = take.pictures(SourceIsoFile::camera(1)).unwrap();
+        assert!((15..120).contains(&short), "{short}");
+    }
+
+    /// Plan 279 M12: a file can end before its first picture, while it waits for
+    /// the encoders before it. Its notice says 0:00 and nothing is left of it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_linux_file_that_ends_before_its_first_picture_says_so() {
+        // Every encoder needs 1.9 s to open, one after the other. Combined is in
+        // trouble, so the last camera goes at 5 s: 0.7 s before its turn. The
+        // others are late, and whole.
+        let encoder = "sleep 1.9\necho videorc-iso-in=0 >&2";
+        let take = LinuxTake::record(6.5, "", encoder, MainInTake::MissesPictures).await;
+        assert_eq!(
+            take.said(HEALTH_SHED),
+            [
+                "Your computer couldn't keep up. The Side file ends at 0:00. Your main recording keeps going."
+            ]
+        );
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        assert_eq!(take.said(HEALTH_ENCODER_LIMIT), [""; 0]);
+        assert_eq!(take.pictures(SourceIsoFile::camera(2)), None);
+        let cameras = [0, 1].map(SourceIsoFile::camera);
+        for whole in std::iter::once(RecordingRole::Screen.into()).chain(cameras) {
+            let pictures = take.pictures(whole).unwrap();
+            assert!((195..=196).contains(&pictures), "{pictures}");
+        }
+
+        // Stop at 1 s: 2 s later the last camera's FFmpeg still reads nothing.
+        let opens = r#"case "$last" in *camera-3*) sleep 4;; esac"#;
+        let encoder = "echo videorc-iso-in=0 >&2";
+        let take = LinuxTake::record(1.0, opens, encoder, MainInTake::Records).await;
+        assert_eq!(
+            take.said(HEALTH_SHED),
+            ["Your computer couldn't keep up. The Side file ends at 0:00."]
+        );
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        assert_eq!(take.pictures(SourceIsoFile::camera(2)), None);
+        for whole in std::iter::once(RecordingRole::Screen.into()).chain(cameras) {
+            let pictures = take.pictures(whole).unwrap();
+            assert!((30..=31).contains(&pictures), "{pictures}");
+        }
+    }
+
+    /// Combined's FFmpeg ends by itself, and the sound with it. The files beside
+    /// it are kept, also one whose encoder is still behind.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_linux_files_outlive_a_main_recording_that_ends_by_itself() {
+        // At the end camera 3's encoder is still opening: it owes the whole file.
+        let encoder = r#"case "$last" in *camera-3*) sleep 2.4;; esac
+echo "videorc-iso-in=0" >&2"#;
+        let take = LinuxTake::record(2.0, "", encoder, MainInTake::EndsByItself).await;
+        assert_eq!(take.said(HEALTH_ROLE_FAILED), [""; 0]);
+        assert_eq!(take.said(HEALTH_SHED), [""; 0]);
+        let cameras = [0, 1, 2].map(SourceIsoFile::camera);
+        for whole in std::iter::once(RecordingRole::Screen.into()).chain(cameras) {
+            let pictures = take.pictures(whole).unwrap();
+            assert!((60..=75).contains(&pictures), "{pictures}");
+        }
+    }
+
+    /// The sound a file waits for comes only after a Stop. When Combined's FFmpeg
+    /// ended by itself, the audio bus is gone and the file is kept without it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_waits_for_sound_only_after_a_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        let file = SourceIsoFile::camera(0);
+        for stopped in [false, true] {
+            let state = test_state();
+            let params = base_params();
+            let id = format!("iso-end-{}", uuid::Uuid::new_v4());
+            let directory = std::env::temp_dir().join(&id);
+            std::fs::create_dir(&directory).unwrap();
+            let captured = directory.join("captured.mkv");
+            let kept = directory.join("kept.mkv");
+            std::fs::write(&captured, b"media").unwrap();
+            let ffprobe = directory.join("ffprobe");
+            let answer = r#"{"format":{"duration":"9.0"}}"#;
+            std::fs::write(&ffprobe, format!("#!/bin/sh\necho '{answer}'\n")).unwrap();
+            std::fs::set_permissions(&ffprobe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let row = file.session_id(&id);
+            state
+                .database
+                .create_session(&crate::storage::NewSession {
+                    id: row.clone(),
+                    title: "Camera".into(),
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    mode: "record".into(),
+                    output_path: Some(captured.display().to_string()),
+                    container: Some("mkv".into()),
+                    stream_preset: None,
+                    sources: params.sources.clone(),
+                    layout: params.layout.clone(),
+                    output: params.output.clone(),
+                })
+                .unwrap();
+            state
+                .database
+                .set_session_take_role(&row, &id, "camera")
+                .unwrap();
+            let sound = iso_audio_fifo_path(&id, file);
+            crate::fifo::create_audio_new(&sound).unwrap();
+            // The bus has ended: nobody offers this tap a sample.
+            let taps = Arc::new(SourceAudioTaps {
+                microphones: vec![SourceAudioTap::spawn(sound.clone(), file.slug())],
+                system: None,
+            });
+            let muxer = tokio::process::Command::new("cat")
+                .arg(&sound)
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let writer = SourceIsoWriter {
+                file,
+                subject: "Camera".into(),
+                name: "Camera".into(),
+                own_camera: None,
+                mkv_path: captured.clone(),
+                intended_mkv_path: kept.clone(),
+                video_fifo: directory.join("video"),
+                video_fifo_owned: false,
+                audio_fifo: Some(sound),
+                bridge: None,
+                #[cfg(target_os = "linux")]
+                linux: None,
+                pid: muxer.id().unwrap(),
+                child: Some(muxer),
+                stderr_task: None,
+                reader_resume_task: None,
+            };
+            let origin = Instant::now();
+            let set = |at: Instant| Arc::new(std::sync::OnceLock::from(at));
+            let role = supervise_role(
+                writer,
+                &state,
+                &id,
+                taps,
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                match stopped {
+                    true => set(origin + Duration::from_secs(1)),
+                    false => Arc::default(),
+                },
+                set(origin),
+                30,
+                0,
+                &directory.join("ffmpeg").display().to_string(),
+            )
+            .await
+            .unwrap();
+            if stopped {
+                let failure = role.outcome.unwrap_err();
+                assert!(failure.starts_with("Audio bus ended"), "{failure}");
+            } else {
+                assert_eq!(role.outcome, Ok(()));
+            }
+            assert_eq!((captured.exists(), kept.exists()), (stopped, !stopped));
             std::fs::remove_dir_all(directory).unwrap();
         }
     }
@@ -2610,6 +3400,8 @@ mod tests {
                 video_fifo_owned: false,
                 audio_fifo: None,
                 bridge: Some(bridge),
+                #[cfg(target_os = "linux")]
+                linux: None,
                 pid: child.id().unwrap(),
                 child: Some(child),
                 stderr_task: None,
@@ -2626,6 +3418,8 @@ mod tests {
             stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stop_at: Arc::new(std::sync::OnceLock::new()),
             supervisors: Vec::new(),
+            #[cfg(target_os = "linux")]
+            left_out: Vec::new(),
             abort_done: Some(done),
             owned_pids: Vec::new(),
         };
@@ -2938,7 +3732,11 @@ mod tests {
         assert!(validate_separate_source_recordings_on(&off, false).is_ok());
         assert_eq!(
             SEPARATE_SOURCE_RECORDINGS_SUPPORTED,
-            cfg!(any(target_os = "macos", target_os = "windows"))
+            cfg!(any(
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            ))
         );
     }
 

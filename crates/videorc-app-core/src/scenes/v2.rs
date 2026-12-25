@@ -4,7 +4,9 @@
 //! display, or nothing) plus how it is arranged in each orientation. The
 //! built-in layouts are a scene's Layout choice, never something to switch
 //! to (D2), and one scene works in 16:9 and in 9:16 (D4). The camera device
-//! is one for every scene and lives in `captureConfig.sources` only (D9).
+//! is one for every scene and lives in `captureConfig.sources` (D9), until two
+//! or more cameras are ready: then each scene remembers its own
+//! ([`super::cameras`], plan 279).
 //!
 //! As in [`super::model`], a layout and a background are the renderer's
 //! normalized JSON; the scene and the library around them are typed, and
@@ -13,6 +15,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::cameras::SceneCamera;
 use super::model::{NamedScene, SceneAudio, normalize_scene_app};
 use crate::studio::capture_config::{layout_preset_is_vertical, parse_preset};
 use crate::studio::js_value::{get, string, truthy};
@@ -356,6 +359,9 @@ pub struct Scene {
     pub audio: Option<SceneAudio>,
     /// Plan 249 S12: the room's guest roles, kept as saved.
     pub cloud: Option<Value>,
+    /// Plan 279: the cameras this scene remembers, the main one first. Empty
+    /// for a scene that shows the camera every scene shares.
+    pub cameras: Vec<SceneCamera>,
 }
 
 impl NamedScene for Scene {
@@ -404,6 +410,10 @@ impl Scene {
         if let Some(cloud) = &self.cloud {
             out.insert("cloud".into(), cloud.clone());
         }
+        if !self.cameras.is_empty() {
+            let cameras = self.cameras.iter().map(SceneCamera::to_json).collect();
+            out.insert("cameras".into(), Value::Array(cameras));
+        }
         Value::Object(out)
     }
 }
@@ -419,6 +429,9 @@ pub struct SceneLibrary {
     /// #1706: every default scene's 9:16 layout shows what its 16:9 layout
     /// shows; from then on a 9:16 layout the streamer picks is theirs.
     pub vertical_layouts_repaired: bool,
+    /// Plan 279: the camera of the scenes that don't remember one, kept from
+    /// before the first change that one scene remembered.
+    pub camera: Option<SceneCamera>,
 }
 
 impl SceneLibrary {
@@ -436,6 +449,9 @@ impl SceneLibrary {
         }
         if self.vertical_layouts_repaired {
             out.insert("verticalLayoutsRepaired".into(), json!(true));
+        }
+        if let Some(camera) = &self.camera {
+            out.insert("camera".into(), camera.to_json());
         }
         Value::Object(out)
     }
@@ -492,7 +508,7 @@ pub fn first_scene_with_layout<'a>(
 /// `LAYOUT_PRESET_LABELS` (`lib/layout-labels.ts`, plan 174 S1.4): one name
 /// per built-in layout everywhere. A vertical layout reads like its
 /// horizontal twin.
-pub const LAYOUT_PRESET_LABELS: [(&str, &str); 10] = [
+pub const LAYOUT_PRESET_LABELS: [(&str, &str); 14] = [
     ("screen-camera", "Screen + camera"),
     ("screen-only", "Screen only"),
     ("camera-only", "Camera only"),
@@ -503,6 +519,10 @@ pub const LAYOUT_PRESET_LABELS: [(&str, &str); 10] = [
     ("vertical-screen-camera", "Screen + camera"),
     ("vertical-screen-only", "Screen only"),
     ("vertical-camera-only", "Camera only"),
+    ("dual-split", "Dual split"),
+    ("camera-pip", "Picture in picture"),
+    ("vertical-dual-split", "Dual split"),
+    ("vertical-camera-pip", "Picture in picture"),
 ];
 
 fn preset_label(preset: &str) -> Option<&'static str> {

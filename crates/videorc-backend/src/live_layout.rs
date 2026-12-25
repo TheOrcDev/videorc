@@ -278,37 +278,9 @@ pub fn idle_scene_reload_failure_code(
     }
 }
 
-/// A second camera in the picture of a Windows session on the D3D11 media path,
-/// which draws one until plan 279 M10. Refused, never drawn wrong.
-#[derive(Debug, PartialEq, thiserror::Error)]
-#[error(
-    "This session can show one camera. Stop it and start again to use a scene with two cameras."
-)]
-pub struct TwoCamerasNeedRestart;
-
-async fn refuse_a_second_camera(state: &AppState, scene: &Scene) -> Result<()> {
-    let two = scene.sources.iter().any(|source| {
-        source.visible && videorc_protocol::cameras::is_other_camera_source_id(&source.id)
-    });
-    let one_only = two
-        && state
-            .recording
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(crate::recording::ActiveRecording::draws_one_camera);
-    if one_only {
-        return Err(TwoCamerasNeedRestart.into());
-    }
-    Ok(())
-}
-
 /// The response code for a failed layout apply: a typed refusal names its
 /// source kind, anything else keeps the route's own code.
 pub fn layout_failure_code(error: &anyhow::Error, fallback: &'static str) -> &'static str {
-    if error.downcast_ref::<TwoCamerasNeedRestart>().is_some() {
-        return videorc_protocol::cameras::TWO_CAMERAS_NEED_RESTART_CODE;
-    }
     if let Some(not_ready) = error.downcast_ref::<LayoutSourceNotReady>() {
         return not_ready.code();
     }
@@ -743,6 +715,10 @@ pub async fn apply_source_device_switch_live(
         } else {
             params.sources.window_id.or(params.sources.screen_id)
         };
+        // This layout was made for the picked camera.
+        let camera = camera_changed.then_some(crate::live_source_switch::PickedCamera {
+            background: params.layout.camera_background,
+        });
         let result = crate::live_source_switch::switch(
             state,
             crate::live_source_switch::SourceSwitchParams {
@@ -752,6 +728,7 @@ pub async fn apply_source_device_switch_live(
                 kind,
                 device_id,
                 protected_overlay_window_ids: params.protected_overlay_window_ids,
+                camera,
             },
         )
         .await
@@ -887,6 +864,13 @@ pub(crate) async fn switch_session_video_source(
     let target_sources = edit_source_selection(&previous, request);
     let mut edit = original.clone();
     edit.patch(request.kind, request.device_id.as_deref(), &target_sources);
+    let picked_camera = request
+        .device_id
+        .as_deref()
+        .filter(|_| request.kind == SourceKind::Camera);
+    if let Some(camera_id) = picked_camera {
+        edit.dress(&state.cameras, camera_id);
+    }
     let needs = source_edit_needs(&edit);
     let mut preparation_needs = needs;
     match request.kind {
@@ -908,7 +892,7 @@ pub(crate) async fn switch_session_video_source(
     });
     let params = SceneConfigParams {
         sources: target_sources.clone(),
-        layout: original.layout().clone(),
+        layout: edit.layout().clone(),
         video,
         background: original.primary().background.clone(),
         protected_overlay_window_ids: request.protected_overlay_window_ids.clone(),
@@ -1000,6 +984,7 @@ pub(crate) async fn switch_session_video_source(
                 }
                 let restore = SceneConfigParams {
                     sources: previous.clone(),
+                    layout: original.layout().clone(),
                     ..params.clone()
                 };
                 let restored = async {
@@ -1072,6 +1057,10 @@ pub(crate) async fn switch_session_video_source(
         }
         if !compositor.source_edit_is_current(&original) {
             bail!("The scene changed while this source was preparing.");
+        }
+        if let Some(camera_id) = picked_camera {
+            // Once more: the app may have said something while it opened.
+            edit.dress(&state.cameras, camera_id);
         }
         let committed_layout = edit.layout().clone();
         let (status, snapshot) = {
@@ -1259,7 +1248,6 @@ async fn apply_scene_transaction(
         .in_layout(&mut params.layout);
     let target_sources = target_sources_override.unwrap_or(&params.sources);
     let scene = scene_from_capture_config(params.clone());
-    refuse_a_second_camera(state, &scene).await?;
     // A screen the vertical leg draws is needed like a composed one: it is
     // started (or switched to) before the commit and kept after it.
     let needs = transaction_source_needs(&scene, &params.sources, screen_demand);
@@ -1311,6 +1299,12 @@ async fn apply_scene_transaction(
         Some(&params.sources),
     )
     .await?;
+    // The app made this layout for the camera its own sources name. Noted once,
+    // now: the starts and the commit below read it back, so what the app says
+    // while they wait is not lost.
+    if let Some(camera_id) = target_sources.camera_id.as_deref() {
+        crate::preview_camera::note_camera_background(state, camera_id, &params.layout).await;
+    }
     let session_active = state.recording.lock().await.is_some();
     // Plan 216 D1: readiness covers only composition additions. Retention
     // owns intent/retirement only; `needs` alone owns readiness and resync.
@@ -1446,7 +1440,6 @@ async fn apply_simulcast_leg_request(
         .await
         .in_layout(&mut params.layout);
     let scene = scene_from_capture_config(params.clone());
-    refuse_a_second_camera(state, &scene).await?;
     apply_simulcast_leg_scene(state, &params, scene, requested_intent_id).await
 }
 
@@ -2746,6 +2739,9 @@ pub async fn commit_idle_scene_with_layout(
     message: Option<String>,
     sources: &SourceSelection,
 ) -> Result<SceneCommitStatus> {
+    if let Some(camera_id) = sources.camera_id.as_deref() {
+        state.cameras.note_background(camera_id, &layout);
+    }
     let now_millis = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
     commit_scene_with_layout_at_time_with_policy(
         state,
@@ -2807,14 +2803,16 @@ async fn commit_scene_with_layout_at_time_with_policy(
         return Err(IdleSceneReloadSuperseded.into());
     }
     // Plan 258 S3: the camera's background is per camera (D3), so a commit
-    // that carries it reaches the live camera's stage now, before the
-    // compositor draws the new scene.
-    crate::preview_camera::apply_camera_background(
-        state,
-        crate::compositor::scene_camera_id(scene).as_deref(),
-        &layout,
-    )
-    .await;
+    // reaches the live camera's stage now, before the compositor draws the new
+    // scene: the camera the scene shows, and the one it is made for, which a
+    // scene without a camera only names. Each gets its own background; the
+    // layout may still be the one of the camera before a cut.
+    let shown = crate::compositor::scene_camera_id(scene);
+    let selected = selected_sources.and_then(|sources| sources.camera_id.clone());
+    let hidden = selected.filter(|selected| Some(selected) != shown.as_ref());
+    for camera_id in shown.into_iter().chain(hidden) {
+        crate::preview_camera::renew_camera_background(state, &camera_id, &layout).await;
+    }
 
     {
         let mut guard = state.scene.lock().await;
@@ -3185,6 +3183,7 @@ mod tests {
                 kind: crate::live_source_switch::SourceKind::Microphone,
                 device_id: Some("microphone:new".into()),
                 protected_overlay_window_ids: vec![],
+                camera: None,
             };
             owner.admit(&mic).unwrap();
             owner.commit_microphone(&mic).unwrap();
@@ -4082,6 +4081,7 @@ mod tests {
                     kind: SourceKind::Camera,
                     device_id: Some("camera:B".into()),
                     protected_overlay_window_ids: vec![],
+                    camera: Some(Default::default()),
                 },
                 &identity,
             )
@@ -4136,6 +4136,7 @@ mod tests {
             kind: SourceKind::Camera,
             device_id: Some("camera:B".into()),
             protected_overlay_window_ids: vec![],
+            camera: Some(Default::default()),
         };
         {
             let mut coordinator = state.live_source_switch.lock().unwrap();
@@ -4746,6 +4747,7 @@ mod tests {
             source_visibility: Default::default(),
             camera_look: Default::default(),
             camera_background: None,
+            camera_close_up: None,
             camera_chroma_key_enabled: false,
             camera_chroma_key_color: "#00FF00".to_string(),
             camera_chroma_key_similarity_pct: 40,

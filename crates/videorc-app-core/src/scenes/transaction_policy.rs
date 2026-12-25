@@ -19,8 +19,10 @@
 //! the preview feed's idle reload.
 
 use serde_json::{Map, Value, json};
+use videorc_protocol::cameras::is_other_camera_source_id;
 
 use crate::client::codes::REQUEST_OUTCOME_UNKNOWN;
+use crate::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS;
 use crate::studio::js_value::{canonical_eq, get, string, truthy};
 
 /// `LayoutTransactionProofDisposition`.
@@ -197,9 +199,21 @@ pub fn layout_transaction_sources_from_scene(
             sources.remove(key);
         }
     };
+    let others: Vec<Value> = scene_sources
+        .iter()
+        .filter(|source| is_other_camera(source))
+        .filter_map(|source| source.get("deviceId").filter(|id| id.is_string()).cloned())
+        .collect();
+    if others.is_empty() {
+        sources.remove("cameras");
+    } else {
+        sources.insert("cameras".into(), Value::Array(others));
+    }
     for source in scene_sources {
         let device = source.get("deviceId").cloned();
         match string(source.get("kind")) {
+            // The scene's other cameras (plan 279 M5) are a list of their own.
+            Some("camera") if is_other_camera(source) => {}
             Some("camera") => {
                 let name = name_for(&sources, "cameraId", "cameraName", source);
                 set(&mut sources, "cameraName", Some(name));
@@ -238,6 +252,10 @@ pub fn layout_transaction_sources_from_scene(
     Value::Object(sources)
 }
 
+fn is_other_camera(source: &Value) -> bool {
+    string(source.get("id")).is_some_and(is_other_camera_source_id)
+}
+
 /// `selectedBaseSourceEvidence`.
 fn base_source_evidence(sources: &Value) -> Value {
     if let Some(window) = string(sources.get("windowId")).filter(|id| !id.is_empty()) {
@@ -258,8 +276,23 @@ fn requested_sources(layout: &Value, sources: &Value) -> Vec<Value> {
     let camera = string(sources.get("cameraId"))
         .filter(|id| !id.is_empty())
         .map(|id| json!({"kind": "camera", "deviceId": id}));
+    let others = || {
+        sources
+            .get("cameras")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|id| Some(*id) != sources.get("cameraId"))
+            .map(|id| json!({"kind": "camera", "deviceId": id}))
+    };
     let preset = string(layout.get("layoutPreset")).unwrap_or_default();
+    let two_cameras = TWO_CAMERA_LAYOUT_PRESETS.contains(&preset);
+    if string(layout.get("arrangementMode")) == Some("freeform") && others().next().is_some() {
+        let base = (!two_cameras).then_some(base);
+        return base.into_iter().chain(camera).chain(others()).collect();
+    }
     match preset {
+        _ if two_cameras => camera.into_iter().chain(others().take(1)).collect(),
         "camera-only" | "vertical-camera-only" => vec![camera.unwrap_or(base)],
         "screen-only" | "vertical-screen-only" => vec![base],
         "vertical-screen-camera"

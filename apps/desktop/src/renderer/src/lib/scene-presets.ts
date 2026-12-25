@@ -18,6 +18,7 @@ import {
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
   normalizeSourceVisibility,
+  storedLayoutPreset,
   WINDOWS_SCREEN_GONE,
   wantedSourceSelection
 } from './capture'
@@ -317,7 +318,7 @@ export function normalizeSceneVisual(raw: unknown): SceneVisual {
   const data = raw as SceneVisual
   if (
     !data.layout ||
-    !BUILTIN_LAYOUTS.some(({ id }) => id === data.layout.layoutPreset) ||
+    !BUILTIN_LAYOUTS.some(({ id }) => id === storedLayoutPreset(data.layout.layoutPreset)) ||
     !data.sources ||
     typeof data.sources !== 'object'
   )

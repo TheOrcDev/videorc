@@ -238,6 +238,7 @@ impl ImagesPanel {
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::cameras::on_background_limits(cx, |panel, cx| panel.rebuild(cx));
         let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
             let mut studio_rx = studio_watch.watch();
@@ -1135,10 +1136,13 @@ impl ImagesPanel {
                 camera_name.as_deref(),
                 &devices,
             ),
-            room_open: videorc_app_core::studio::screen_views::talk_show_room(
-                self.studio.cloud_now().status.as_ref(),
-            )
-            .open,
+            effects_lock: camera_background_view::effects_lock(
+                videorc_app_core::studio::screen_views::talk_show_room(
+                    self.studio.cloud_now().status.as_ref(),
+                )
+                .open,
+                crate::cameras::background_limit(camera_id.as_deref()),
+            ),
             platform: crate::app::hotkeys::node_platform(),
             pictures_in_use: camera_background_view::camera_pictures_in_use(backgrounds.as_ref()),
         }

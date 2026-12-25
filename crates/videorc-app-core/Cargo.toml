@@ -60,7 +60,7 @@ libc = "0.2"
 # The recordings folder's free space (`GetDiskFreeSpaceExW`, as Node's
 # `statfs`) and module bases for crash backtrace RVAs (`GetModuleHandleExW`).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -40,6 +40,7 @@ import {
   UPDATE_EXIT_CODES,
   UPDATE_SWAP_ITEMS,
   UPDATE_WORK_DIR,
+  renameWhenFree,
   renderNsisScript,
   unswappedStagedEntries,
   windowsInstallerFilename,
@@ -822,7 +823,7 @@ test('W199: the two-pass paths and the binaries the PE check holds to the static
   assert.ok(packageScript.includes('checkStagedPeFiles('))
   assert.ok(
     packageScript.indexOf('checkStagedPeFiles(') <
-      packageScript.indexOf('fs.renameSync(partial, stageDir)'),
+      packageScript.indexOf('renameWhenFree(partial, stageDir)'),
     'the check runs before the staging folder is published'
   )
   const main = fs.readFileSync(path.join(root, 'apps/videorc/src/main.rs'), 'utf8')
@@ -858,4 +859,26 @@ test('NSIS uses solid LZMA with a 32 MiB dictionary (plan 280)', () => {
   const dictIdx = nsi.indexOf('SetCompressorDictSize 32')
   assert.ok(compIdx > 0, 'missing SetCompressor /SOLID lzma')
   assert.ok(dictIdx > compIdx, 'SetCompressorDictSize 32 must follow SetCompressor /SOLID lzma')
+})
+
+test('the staged folder waits for a file Windows still holds, but not for ever', () => {
+  const refused = (code) => Object.assign(new Error(code), { code })
+  const run = (answers, tries) => {
+    const seen = { renames: 0, pauses: 0 }
+    const rename = (from, to) => {
+      assert.deepEqual([from, to], ['from', 'to'])
+      const answer = answers[Math.min(seen.renames, answers.length - 1)]
+      seen.renames += 1
+      if (answer) throw refused(answer)
+    }
+    try {
+      renameWhenFree('from', 'to', { rename, pause: () => (seen.pauses += 1), tries })
+    } catch (error) {
+      seen.error = error.code
+    }
+    return seen
+  }
+  assert.deepEqual(run(['EPERM', 'EBUSY', 'EACCES', null]), { renames: 4, pauses: 3 })
+  assert.deepEqual(run(['EPERM'], 3), { renames: 3, pauses: 2, error: 'EPERM' })
+  assert.deepEqual(run(['ENOENT']), { renames: 1, pauses: 0, error: 'ENOENT' })
 })

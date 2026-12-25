@@ -39,6 +39,7 @@ use super::scene_switch::{LayoutTarget, ReloadMark, SwitchCore};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
 use super::{Inner, Studio, StudioBackend};
 use crate::notices::{NoticeCommand, ToastRequest};
+use crate::scenes::cameras::{CameraChoice, SceneCamera, remember_scene_camera};
 use crate::scenes::library::{Refused, ScenesState, StoredScenes, load_scenes};
 use crate::scenes::migration::StoredForMigration;
 use crate::scenes::model::{
@@ -165,6 +166,9 @@ pub(super) struct ScenesCore {
     pub(super) state: Option<ScenesState>,
     /// `activeSavedSceneId`.
     pub(super) on_stream: Option<String>,
+    /// The second camera of each scene that saved none, by scene, until the app
+    /// quits.
+    pub(super) seconds: std::collections::BTreeMap<String, String>,
     /// The app memory, as last stored.
     pub(super) apps: RememberedSceneApps,
     /// What each app scene's resolver said, until the device list changes.
@@ -433,19 +437,72 @@ impl Inner {
     }
 
     /// `sceneLibrary.scenes`: each stored scene in the studio's orientation,
-    /// with the one camera (D9).
+    /// with the camera it goes on with.
     pub(super) fn listed_scenes(&self) -> Vec<SavedScene> {
         let Some(state) = &self.scenes.state else {
             return Vec::new();
         };
         let orientation = self.scene_orientation();
-        let camera = &self.capture.config["sources"];
+        let ready = self.cameras_to_choose(self.main_camera_id());
+        let choice = self.camera_choice(&ready);
         state
             .library
             .scenes
             .iter()
-            .map(|scene| saved_scene_view(scene, orientation, camera))
+            .map(|scene| {
+                let camera = choice.sources_for(scene, &state.library);
+                saved_scene_view(scene, orientation, &camera)
+            })
             .collect()
+    }
+
+    fn camera_choice<'a>(&'a self, ready: &'a [String]) -> CameraChoice<'a> {
+        CameraChoice {
+            ready,
+            devices: &self.sources.devices.devices,
+            sources: &self.capture.config["sources"],
+        }
+    }
+
+    /// Plan 279: the Studio's sources with the camera `scene` remembers.
+    pub(super) fn sources_with_scene_camera(&self, scene: &Scene) -> Value {
+        let sources = &self.capture.config["sources"];
+        let Some(state) = &self.scenes.state else {
+            return sources.clone();
+        };
+        let ready = self.cameras_to_choose(self.main_camera_id());
+        self.camera_choice(&ready)
+            .sources_for(scene, &state.library)
+    }
+
+    /// Plan 279: a scene remembers a camera the streamer cut to or picked,
+    /// while there is something to cut between. True when it was written.
+    pub(super) fn remember_scene_camera(
+        &mut self,
+        id: &str,
+        previous: Option<&SceneCamera>,
+        picked: &SceneCamera,
+        now: &str,
+    ) -> bool {
+        let ready = self.cameras_to_choose(Some(&picked.id));
+        // The scene's second camera is its main one now. The one before it takes
+        // the other box, so that no camera nobody picked does.
+        let cameras = self
+            .stored_scene(id)
+            .map_or(Vec::new(), |scene| scene.cameras);
+        let second = self.scenes.seconds.get(id);
+        let second = cameras.get(1).map(|camera| &camera.id).or(second);
+        if second == Some(&picked.id)
+            && let Some(before) = cameras.first().or(previous)
+        {
+            self.scenes
+                .seconds
+                .insert(id.to_string(), before.id.clone());
+        }
+        let library = self.scenes.state.as_ref().and_then(|state| {
+            remember_scene_camera(&state.library, id, previous, picked, &ready, now)
+        });
+        library.is_some_and(|library| self.write_library(library, false))
     }
 
     /// A stored scene, as it is now (`stored(id)`).

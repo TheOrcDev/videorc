@@ -512,7 +512,7 @@ struct FollowSubscription<'a> {
 impl FollowSubscription<'_> {
     /// Creates or extends the subscription and tells the audience whether X
     /// follows are named from now on. A failure is logged (at most once per
-    /// refresh interval) and leaves X follows as counts.
+    /// refresh interval) and leaves X follows to the follower total.
     async fn refresh(&self, state: &AppState, session_id: &str, follows_live: &mut bool) {
         let expires_at = chrono::Utc::now() + crate::x_live::X_FOLLOW_SUBSCRIPTION_TTL;
         let live = match crate::x_live::ensure_follow_subscription(
@@ -529,7 +529,7 @@ impl FollowSubscription<'_> {
                 state.emit_log(
                     "warn",
                     format!(
-                        "X follows will show as a count: the follow subscription failed ({error})."
+                        "X follows only move the follower total: the follow subscription failed ({error})."
                     ),
                 );
                 false
@@ -902,7 +902,8 @@ fn relay_event_to_message(
     })
 }
 
-/// A new X follower as an Activity row; it never shows in the chat list.
+/// A new X follower as an Activity row; it never shows in the chat list. A
+/// follow that names nobody makes no row.
 fn follow_event_to_message(
     author: RelayAuthor,
     provider_message_id: String,
@@ -912,9 +913,7 @@ fn follow_event_to_message(
 ) -> Option<LiveChatMessage> {
     let author_id = non_empty(author.id)?;
     let username = non_empty(author.username);
-    let author_name = non_empty(author.name)
-        .or_else(|| username.clone())
-        .unwrap_or_else(|| "X user".to_string());
+    let author_name = non_empty(author.name).or_else(|| username.clone())?;
     let now = chrono::Utc::now().to_rfc3339();
     let provider_message_id = format!("follow:{provider_message_id}");
     Some(LiveChatMessage {
@@ -1984,6 +1983,18 @@ pub(crate) mod tests {
                 X_USER_ID,
             )
             .is_none()
+        );
+        let mut nameless = follow_relay_event("-4", "558");
+        nameless["author"] = json!({ "id": "558" });
+        assert!(
+            relay_event_to_message(
+                serde_json::from_value(nameless).unwrap(),
+                "session-1",
+                None,
+                X_USER_ID,
+            )
+            .is_none(),
+            "a follow that names nobody makes no row"
         );
         let mystery: RelayEvent =
             serde_json::from_value(json!({ "kind": "mystery", "messageId": "m" })).unwrap();

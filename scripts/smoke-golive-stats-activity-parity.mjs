@@ -2,7 +2,7 @@
 // Interactive parity smoke for:
 // - Go Live X Category select (P1562 Go Live half: Ready pick, Loading, Idle, Gone, Failed + Try again)
 // - Stream Manager stats.rs (P945 ON AIR / Recording chips, P946 Watchdog alert ranking + hover card + Studio fix relay, P949 left/right pointer drag-reorder)
-// - Stream Manager activity.rs (P988 Show on stream / Take off stream + On stream badge + Reconnect Twitch + Copy)
+// - Stream Manager activity.rs (P988 Show on stream / Take off stream + On stream badge + named follows only + Copy)
 //
 // Uses strictly debug-only local parity seeds with zero network or cloud spend.
 
@@ -645,7 +645,7 @@ try {
   await sleep(350)
 
   // =========================================================================
-  // 3. Stream Manager activity.rs (P988: Show on stream / Take off stream, Reconnect Twitch, Copy)
+  // 3. Stream Manager activity.rs (P988: Show on stream / Take off stream, named follows only, Copy)
   // =========================================================================
   // Install the debug-only local highlight RPC handler (zero network spend) so
   // `comments.highlight.set` / `.clear` emit real `comments.highlight.status`
@@ -716,22 +716,12 @@ try {
     'toggled live highlight on RiverFollower row -> On stream badge -> Take off stream -> cleared'
   )
 
-  // Reconnect Twitch on unnamed Twitch follower gain row
-  await smoke('ui-click', { window: 'stream-manager', label: 'Actions for 2 new followers' })
-  await sleep(350)
-  await smoke('ui-click', {
-    window: 'stream-manager',
-    role: 'menu-item',
-    label: 'Reconnect Twitch'
-  })
-  await sleep(500)
-  const mainStateAfterReconnect = await smoke('main-window-state')
-  assert.equal(
-    mainStateAfterReconnect.page,
-    'Live',
-    `expected Reconnect Twitch to switch main window to Live (Destinations), got ${JSON.stringify(mainStateAfterReconnect)}`
+  // The seeded follower gain (two people Twitch never named) makes no row.
+  const namelessRow = findNode(smTree, (n) =>
+    /say who followed|Actions for .*new follower/i.test(nodeText(n))
   )
-  record('P988', 'Activity Reconnect Twitch', 'switched main window to Destinations (live)')
+  assert.equal(namelessRow, null, 'Activity must not list followers nobody named')
+  record('P988', 'Activity lists named follows only', 'no row for the seeded follower gain')
 
   await smoke('studio-cohost-parity-seed', { clear: true })
   await smoke('studio-stream-manager-parity-seed', { clear: true })

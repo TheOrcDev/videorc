@@ -939,6 +939,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             &layout,
             next["cameraId"].as_str(),
             None,
+            false,
             &settings,
             &devices,
         );
@@ -948,7 +949,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         // Under the fail-closed rule, twin 2 without its own Off starts with
         // the blur of its identical camera, and never inherits twin 1's look.
         let resolved = settings.with_camera_aliases_resolved(&devices);
-        let out_t2 = camera_output_layout(&layout, Some(twin2), None, &resolved, &devices);
+        let out_t2 = camera_output_layout(&layout, Some(twin2), None, false, &resolved, &devices);
         assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
 
@@ -972,7 +973,8 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
 
         // Case 3 (read-only lookup): a saved scene referencing `saved` still
         // finds `now`'s blur and look.
-        let out_saved = camera_output_layout(&layout, Some(saved), None, &resolved, &devices);
+        let out_saved =
+            camera_output_layout(&layout, Some(saved), None, false, &resolved, &devices);
         assert_eq!(out_saved["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out_saved["cameraLook"]["brightness"], json!(0.2));
     }
@@ -988,12 +990,12 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             "cameraBackgroundMigration": 1
         }));
         assert!(
-            camera_output_layout(&layout, Some(now), None, &settings, &devices)
+            camera_output_layout(&layout, Some(now), None, false, &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
         assert!(
-            camera_output_layout(&layout, Some(saved), None, &settings, &devices)
+            camera_output_layout(&layout, Some(saved), None, false, &settings, &devices)
                 .get("cameraBackground")
                 .is_none()
         );
@@ -1028,13 +1030,14 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
             &layout,
             next["cameraId"].as_str(),
             None,
+            false,
             &settings,
             &devices,
         );
         assert_eq!(out["cameraBackground"]["mode"], json!("blur"));
         assert_eq!(out["cameraLook"]["brightness"], json!(0.2));
         // Picking twin 2 by hand keeps the blur too.
-        let out_t2 = camera_output_layout(&layout, Some(t2), None, &settings, &devices);
+        let out_t2 = camera_output_layout(&layout, Some(t2), None, false, &settings, &devices);
         assert_eq!(out_t2["cameraBackground"]["mode"], json!("blur"));
         assert!(out_t2.get("cameraLook").is_none());
     }
@@ -1053,13 +1056,25 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         "cameraBackgroundMigration": 1
     }));
     assert_eq!(
-        camera_output_layout(&layout, Some(c920_by_id), None, &settings, &c920_devices)["cameraBackground"]
-            ["mode"],
+        camera_output_layout(
+            &layout,
+            Some(c920_by_id),
+            None,
+            false,
+            &settings,
+            &c920_devices
+        )["cameraBackground"]["mode"],
         json!("blur")
     );
     assert_eq!(
-        camera_output_layout(&layout, Some(LIN_BY_PATH_1), None, &settings, &c920_devices)["cameraBackground"]
-            ["mode"],
+        camera_output_layout(
+            &layout,
+            Some(LIN_BY_PATH_1),
+            None,
+            false,
+            &settings,
+            &c920_devices
+        )["cameraBackground"]["mode"],
         json!("blur")
     );
 
@@ -1081,14 +1096,21 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
                 &layout,
                 Some(LIN_BY_PATH_1),
                 None,
+                false,
                 &settings,
                 &on_air_devices
             )["cameraBackground"]["mode"],
             json!("blur")
         );
         assert_eq!(
-            camera_output_layout(&layout, Some(c920_by_id), None, &settings, &on_air_devices)["cameraBackground"]
-                ["mode"],
+            camera_output_layout(
+                &layout,
+                Some(c920_by_id),
+                None,
+                false,
+                &settings,
+                &on_air_devices
+            )["cameraBackground"]["mode"],
             json!("blur")
         );
     }
@@ -1103,7 +1125,7 @@ fn twin_camera_id_changes_keep_background_and_look_for_windows_and_linux() {
         let devices = vec![cam(brio_by_id, "BRIO", Some(LIN_BY_PATH_1))];
         let resolved = settings.with_camera_aliases_resolved(&devices);
         assert!(
-            camera_output_layout(&layout, Some(brio_by_id), None, &resolved, &devices)
+            camera_output_layout(&layout, Some(brio_by_id), None, false, &resolved, &devices)
                 .get("cameraLook")
                 .is_none()
         );
@@ -1609,6 +1631,7 @@ fn exhaustive_twin_camera_background_rule_never_leaks_plain_room() {
                                 &layout,
                                 Some(u),
                                 t.use_name.as_deref(),
+                                false,
                                 &settings,
                                 &t_dev_vec,
                             );
@@ -2031,6 +2054,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         },
     ];
     let saved_scene = crate::scenes::v2::Scene {
+        cameras: Vec::new(),
         id: "scene-leg".into(),
         name: "Camera Scene".into(),
         created_at: "2026-12-23T00:00:00Z".into(),
@@ -2070,6 +2094,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         ),
     );
     let library = crate::scenes::v2::SceneLibrary {
+        camera: None,
         scenes: vec![saved_scene],
         on_stream_id: "scene-leg".into(),
         pending_shortcuts: None,
@@ -2206,8 +2231,10 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
     let sent_off = backend
         .last_layout_request()
         .expect("scene switch after turning blur off sends scene.layout.apply_live");
-    assert!(
-        sent_off.get("cameraBackground").is_none(),
+    // Said out loud for a camera with two ids: the engine keeps an effect
+    // until it hears Off under the new one (`cameras::ids::say_off`).
+    assert_eq!(
+        sent_off["cameraBackground"]["mode"], "off",
         "turning blur off must stay off on the other id: {sent_off}"
     );
 

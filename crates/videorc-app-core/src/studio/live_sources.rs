@@ -643,10 +643,12 @@ pub fn confirmed_source_selection(
             })
     });
     let mut next = current.as_object().cloned().unwrap_or_default();
-    // `...snapshot.confirmed` first: its other fields (the test pattern).
+    // `...snapshot.confirmed` first: its other fields (the test pattern). Not
+    // the other cameras (plan 279 M5): they are the scene's, so the app says
+    // them. Another list here would count as a change to answer with a scene.
     if let Some(map) = confirmed.as_object() {
         for (key, value) in map {
-            if !value.is_null() {
+            if !value.is_null() && key != "cameras" {
                 next.insert(key.clone(), value.clone());
             }
         }

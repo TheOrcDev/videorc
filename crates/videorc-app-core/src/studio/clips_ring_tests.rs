@@ -11,7 +11,7 @@ fn facts() -> StudioFacts {
         start_pending: false,
         stop_pending: false,
         layout_awaiting_proof: false,
-        performance_check_hold: false,
+        check_hold: false,
         room_holds_camera: false,
         record_blocked: false,
         wait: None,
@@ -112,6 +112,31 @@ fn waits_without_trying_while_record_is_blocked_or_a_source_isnt_ready() {
         [ClipsCommand::Schedule(PASS_DELAY)]
     );
     assert!(ring.note_gate(false, None, true).is_empty(), "no change");
+    assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+}
+
+/// Plan 279: a scene the ring can't record at this setting. It stays off, the
+/// bell says why once, and it starts by itself with one plain camera again.
+#[test]
+fn a_scene_it_cannot_record_keeps_it_off_and_says_why_once() {
+    let mut ring = armed();
+    let refused = StudioFacts {
+        wait: Some(ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA)),
+        ..facts()
+    };
+    ring.note_gate(false, refused.wait, true);
+    assert_eq!(
+        ring.pass(&refused),
+        Some(ClipsCommand::NotifyCouldNotStart(
+            clips::copy::RECORDS_ONE_CAMERA.to_string()
+        ))
+    );
+    assert_eq!(ring.pass(&refused), None, "once");
+    assert!(!ring.start_in_flight());
+    assert_eq!(
+        ring.note_gate(false, None, true),
+        [ClipsCommand::Schedule(PASS_DELAY)]
+    );
     assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
 }
 
@@ -435,6 +460,48 @@ fn a_layout_change_during_a_fixed_rings_start_restarts_it_once_it_answers() {
     );
 }
 
+/// Plan 279 M8: the ring's own start may have taken the old one.
+#[test]
+fn a_new_camera_clock_during_a_start_restarts_the_ring_once_it_answers() {
+    let mut ring = armed();
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::default(), &facts())
+            .is_empty()
+    );
+    ring.pass(&facts());
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(120), &facts())
+            .is_empty()
+    );
+    let restart = [ClipsCommand::RestartForSources {
+        stop_ring: true,
+        reload_scene: false,
+    }];
+    assert_eq!(
+        ring.start_answered(StartOutcome::Started, &no_camera(), None),
+        restart
+    );
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(120), &ring_only())
+            .is_empty()
+    );
+    // A recording has its own clock; the ring's next start takes the new one.
+    let recording = StudioFacts {
+        recording_replay_only: false,
+        ..ring_only()
+    };
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(160), &recording)
+            .is_empty()
+    );
+    // The next backend starts without one.
+    ring.forget_camera_clock();
+    assert_eq!(
+        ring.note_camera_clock(MicrophoneMove::To(160), &ring_only()),
+        restart
+    );
+}
+
 #[test]
 fn a_visual_change_between_sessions_reloads_before_the_ring_comes_back() {
     let mut ring = armed();
@@ -514,7 +581,7 @@ fn the_room_and_a_performance_check_hold_the_ring() {
     };
     assert_eq!(ring.pass(&room), None);
     let check = StudioFacts {
-        performance_check_hold: true,
+        check_hold: true,
         ..facts()
     };
     assert_eq!(ring.pass(&check), None);

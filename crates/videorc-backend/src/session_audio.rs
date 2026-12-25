@@ -2061,6 +2061,14 @@ impl InitialAudioSource {
             source: InitialInput::Warm(source),
         }
     }
+    /// The microphone's frames as they are captured, once. It stays open while
+    /// `self` does.
+    pub(crate) fn take_frames(&mut self) -> Option<mpsc::Receiver<AudioFrame>> {
+        match &mut self.source {
+            InitialInput::Warm(source) => source.receiver.take(),
+            InitialInput::Owned { producer, .. } => producer.receiver.take(),
+        }
+    }
     pub fn owned_producer_count(&self) -> u64 {
         match &self.source {
             InitialInput::Owned { .. } => 1,
@@ -10118,6 +10126,7 @@ mod tests {
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: device_id.map(str::to_string),
             protected_overlay_window_ids: vec![],
+            camera: None,
         }
     }
 
@@ -15214,6 +15223,7 @@ mod mix_tests {
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: Some("microphone:coreaudio:7".into()),
             protected_overlay_window_ids: vec![],
+            camera: None,
         };
         let cancelled = {
             let mut coordinator = coordinator.lock().unwrap();
@@ -15290,6 +15300,7 @@ mod mix_tests {
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: Some(target.into()),
             protected_overlay_window_ids: vec![],
+            camera: None,
         };
         initial.admit(&request).unwrap();
         let cancelled = initial.cancellation(&request).unwrap();

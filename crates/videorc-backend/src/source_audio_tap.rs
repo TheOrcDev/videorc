@@ -27,15 +27,22 @@ use std::time::Duration;
 /// Queue depth before a tap drops chunks: 300 × 10 ms = 3 s of PCM. The ISO
 /// muxer opens its FIFO within milliseconds of spawning; three seconds covers
 /// a cold FFmpeg start on a slow disk without retaining unbounded memory.
+#[cfg(not(target_os = "linux"))]
 const TAP_QUEUE_CHUNKS: usize = 300;
+/// Linux files open their encoders one after the other, up to 2 s each (plan
+/// 279 M12): 8 s, about 3 MB.
+#[cfg(target_os = "linux")]
+const TAP_QUEUE_CHUNKS: usize = 800;
 /// Wait for the FIFO reader this long before the tap gives up. Mirrors the
 /// bus's own epoch deadline spirit: a muxer that never opened is a failed
 /// writer, not a reason to block.
 const READER_OPEN_RETRY: Duration = Duration::from_millis(5);
-/// `close` drains the queue, then waits this long for the writer to finish
-/// before forcing it: a muxer that stopped reading its FIFO must not wedge
-/// Stop (the caller kills it next, which ends the writer with EPIPE anyway).
+/// `close` drains the queue. A muxer that reads nothing for this long is
+/// forced closed: it must not wedge Stop (the caller kills it next, which ends
+/// the writer with EPIPE anyway).
 const CLOSE_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
+/// A slow muxer that still reads gets its sound, up to here.
+const CLOSE_DRAIN_CAP: Duration = Duration::from_secs(20);
 
 /// One queued bus chunk plus the silence owed for chunks dropped right
 /// before it, so the writer lays both down in bus order.
@@ -57,6 +64,12 @@ pub struct SourceAudioTap {
     owed_silence: Arc<AtomicU64>,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
     failure: Arc<Mutex<Option<String>>>,
+    /// The muxer closed the FIFO before the tap did.
+    reader_left: Arc<AtomicBool>,
+    /// Bytes the FIFO has taken: how `close` sees that the muxer still reads.
+    taken_bytes: Arc<AtomicU64>,
+    /// `close` gave up on a muxer that stopped reading.
+    forced: AtomicBool,
 }
 
 impl std::fmt::Debug for SourceAudioTap {
@@ -86,17 +99,25 @@ impl SourceAudioTap {
         let dropped = Arc::new(AtomicU64::new(0));
         let owed_silence = Arc::new(AtomicU64::new(0));
         let failure = Arc::new(Mutex::new(None));
+        let reader_left = Arc::new(AtomicBool::new(false));
+        let taken_bytes = Arc::new(AtomicU64::new(0));
         let (sender, receiver) = mpsc::sync_channel::<TapChunk>(TAP_QUEUE_CHUNKS);
         let writer = {
             let path = path.clone();
             let stop = stop.clone();
             let owed_silence = owed_silence.clone();
             let failure = failure.clone();
+            let reader_left = reader_left.clone();
+            let taken_bytes = taken_bytes.clone();
             thread::Builder::new()
                 .name(format!("videorc-source-audio-tap-{label}"))
                 .spawn(move || {
-                    if let Err(error) = run_tap_writer(&path, &stop, receiver, &owed_silence, label)
+                    if let Err(error) =
+                        run_tap_writer(&path, &stop, receiver, &owed_silence, &taken_bytes, label)
                     {
+                        if error.kind() == std::io::ErrorKind::BrokenPipe {
+                            reader_left.store(true, Ordering::Release);
+                        }
                         *failure.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(error.to_string());
                     }
@@ -117,6 +138,9 @@ impl SourceAudioTap {
             dropped,
             owed_silence,
             failure,
+            reader_left,
+            taken_bytes,
+            forced: AtomicBool::new(false),
             writer: Mutex::new(writer),
         }
     }
@@ -134,6 +158,17 @@ impl SourceAudioTap {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// The failure once the file's end is set. On Linux FFmpeg leaves as soon as
+    /// it has the sound for the last picture, often before the tap has written
+    /// all of its own, and on a computer that can't keep up it may read too
+    /// slowly for `close`. Its exit status and the file's length then tell
+    /// whether the file is whole.
+    pub fn failure_after_end(&self) -> Option<String> {
+        let ffmpeg_tells = cfg!(target_os = "linux")
+            && (self.reader_left.load(Ordering::Acquire) || self.forced.load(Ordering::Acquire));
+        self.terminal_failure().filter(|_| !ffmpeg_tells)
     }
 
     pub fn path(&self) -> &Path {
@@ -180,22 +215,33 @@ impl SourceAudioTap {
 
     /// Closes the queue so the writer drains what it has and exits (EOF on
     /// the FIFO ends the ISO muxer's audio input), then joins it. The drain
-    /// is bounded by [`CLOSE_DRAIN_DEADLINE`]: past it the writer is stopped
-    /// so a muxer that no longer reads cannot hold the session's Stop.
+    /// is bounded: after [`CLOSE_DRAIN_DEADLINE`] without a read, or at
+    /// [`CLOSE_DRAIN_CAP`], the writer is stopped so a muxer that no longer
+    /// reads cannot hold the session's Stop.
     pub fn close(&self) -> SourceAudioTapReport {
         drop(self.sender.lock().unwrap_or_else(|p| p.into_inner()).take());
         let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(writer) = writer {
             let started = std::time::Instant::now();
-            while !writer.is_finished() && started.elapsed() < CLOSE_DRAIN_DEADLINE {
+            let mut taken = self.taken_bytes.load(Ordering::Acquire);
+            let mut last_read = started;
+            while !writer.is_finished()
+                && last_read.elapsed() < CLOSE_DRAIN_DEADLINE
+                && started.elapsed() < CLOSE_DRAIN_CAP
+            {
                 thread::sleep(Duration::from_millis(2));
+                let now_taken = self.taken_bytes.load(Ordering::Acquire);
+                if now_taken != taken {
+                    (taken, last_read) = (now_taken, std::time::Instant::now());
+                }
             }
             if !writer.is_finished() {
                 tracing::warn!(
-                    "Source audio tap {} did not drain within {}s; forcing it closed",
+                    "Source audio tap {} did not drain within {:.1}s; forcing it closed",
                     self.path.display(),
-                    CLOSE_DRAIN_DEADLINE.as_secs()
+                    started.elapsed().as_secs_f32()
                 );
+                self.forced.store(true, Ordering::Release);
                 *self.failure.lock().unwrap_or_else(|p| p.into_inner()) =
                     Some("Audio tap did not drain before its deadline".into());
                 self.stop.store(true, Ordering::Release);
@@ -230,6 +276,7 @@ fn run_tap_writer(
     stop: &AtomicBool,
     receiver: mpsc::Receiver<TapChunk>,
     owed_silence: &AtomicU64,
+    taken_bytes: &AtomicU64,
     label: &'static str,
 ) -> std::io::Result<()> {
     let mut file = crate::fifo::open_audio_writer(
@@ -251,7 +298,7 @@ fn run_tap_writer(
         for sample in &chunk.samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        if let Err(error) = write_fully(&mut file, &bytes, stop) {
+        if let Err(error) = write_fully(&mut file, &bytes, stop, taken_bytes) {
             if error.kind() != std::io::ErrorKind::Interrupted {
                 tracing::warn!("Source audio tap ({label}) ended: {error}");
             }
@@ -261,14 +308,19 @@ fn run_tap_writer(
     // Chunks dropped after the last queued one still owe their span at EOF.
     let owed = usize::try_from(owed_silence.swap(0, Ordering::AcqRel)).unwrap_or(0);
     if owed > 0 && !stop.load(Ordering::Acquire) {
-        write_fully(&mut file, &vec![0u8; owed * 4], stop)?;
+        write_fully(&mut file, &vec![0u8; owed * 4], stop, taken_bytes)?;
     }
     Ok(())
 }
 
 /// Finishes a whole chunk across partial / would-block writes; the FIFO is
 /// opened non-blocking so a reader that stops draining never wedges `close`.
-fn write_fully(file: &mut std::fs::File, bytes: &[u8], stop: &AtomicBool) -> std::io::Result<()> {
+fn write_fully(
+    file: &mut std::fs::File,
+    bytes: &[u8],
+    stop: &AtomicBool,
+    taken_bytes: &AtomicU64,
+) -> std::io::Result<()> {
     let mut written = 0;
     while written < bytes.len() {
         if stop.load(Ordering::Acquire) {
@@ -279,7 +331,10 @@ fn write_fully(file: &mut std::fs::File, bytes: &[u8], stop: &AtomicBool) -> std
         }
         match file.write(&bytes[written..]) {
             Ok(0) => thread::sleep(Duration::from_millis(1)),
-            Ok(count) => written += count,
+            Ok(count) => {
+                written += count;
+                taken_bytes.fetch_add(count as u64, Ordering::Release);
+            }
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
                     || error.kind() == std::io::ErrorKind::Interrupted =>
@@ -358,6 +413,9 @@ mod tests {
             owed_silence: Arc::new(AtomicU64::new(0)),
             writer: Mutex::new(None),
             failure: Arc::new(Mutex::new(None)),
+            reader_left: Arc::new(AtomicBool::new(false)),
+            taken_bytes: Arc::new(AtomicU64::new(0)),
+            forced: AtomicBool::new(false),
         };
         (tap, receiver)
     }
@@ -589,7 +647,53 @@ mod tests {
             started.elapsed() < CLOSE_DRAIN_DEADLINE + Duration::from_secs(2),
             "close must give up on a reader that stopped draining"
         );
+        // On Linux FFmpeg's exit and the file's length say whether it is whole.
+        assert!(tap.terminal_failure().is_some());
+        assert_eq!(tap.failure_after_end().is_none(), cfg!(target_os = "linux"));
         drop(reader);
+        let _ = crate::fifo::cleanup(&path);
+    }
+
+    /// An FFmpeg on a computer that can't keep up reads in bursts, and needs
+    /// longer than the deadline for all of it: it still gets every sample.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_reader_gets_all_its_sound() {
+        let path = crate::fifo::transport_path(&format!(
+            "videorc-source-audio-tap-slow-{}.f32le",
+            uuid::Uuid::new_v4()
+        ));
+        crate::fifo::create_audio(&path).unwrap();
+        let tap = SourceAudioTap::spawn(path.clone(), "test-slow");
+        // Far more than the pipe holds, so the reader's pace is the tap's pace.
+        const CHUNK: usize = 4096;
+        for _ in 0..200 {
+            tap.offer(&[0.1; CHUNK]);
+        }
+        let all = 200 * CHUNK * 4;
+        let reader_path = path.clone();
+        let reader = thread::spawn(move || {
+            let mut file = std::fs::File::open(reader_path).unwrap();
+            let mut got = 0;
+            let mut burst = vec![0; all / 4 + 1];
+            loop {
+                let mut read = 0;
+                while read < burst.len() {
+                    match file.read(&mut burst[read..]).unwrap() {
+                        0 => return got + read,
+                        count => read += count,
+                    }
+                }
+                got += read;
+                thread::sleep(CLOSE_DRAIN_DEADLINE * 2 / 5);
+            }
+        });
+        let started = std::time::Instant::now();
+        tap.close();
+        let took = started.elapsed();
+        assert_eq!(reader.join().unwrap(), all, "closed after {took:?}");
+        assert!(took > CLOSE_DRAIN_DEADLINE, "the reader was slow: {took:?}");
+        assert_eq!(tap.terminal_failure(), None);
         let _ = crate::fifo::cleanup(&path);
     }
 

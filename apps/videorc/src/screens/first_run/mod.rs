@@ -48,6 +48,7 @@ use videorc_app_core::scenes::v2::LAYOUT_PRESET_LABELS;
 use videorc_app_core::studio::audio_mixer::{
     MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, copy::MICROPHONE_LEVEL, format_db,
 };
+use videorc_app_core::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS;
 use videorc_app_core::studio::performance_check as perf;
 use videorc_app_core::studio::settings::SettingWrite;
 use videorc_app_core::studio::source_selection::SourceKind;
@@ -370,12 +371,14 @@ impl FirstRunScreen {
         logger: Logger,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
-        let levels = studio.mic_levels();
+        // Made here, before `try_auto_show` reads the settings: made by the
+        // task, they count everything up to its first turn as seen. Settings
+        // that loaded in between were never looked at, and the start stood
+        // still until something else changed.
+        let mut studio_rx = studio.watch();
+        let mut levels_rx = studio.mic_levels();
+        let mut platforms_rx = studio.platforms();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut levels_rx = levels;
-            let mut platforms_rx = studio_watch.platforms();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
@@ -1325,8 +1328,7 @@ impl FirstRunScreen {
         let vertical = self.orientation == Orientation::Vertical;
         let (camera_gap, screen_gap) = look_gaps(self, &snapshot);
         let locked = fr::replay_locked(&snapshot.session.status);
-        LAYOUT_PRESET_LABELS
-            .iter()
+        one_camera_layouts()
             .filter(|(layout, _)| layout.starts_with("vertical-") == vertical)
             .map(|(layout, label)| {
                 let reason = if needs_camera(layout) && camera_gap.is_some() {
@@ -1479,6 +1481,13 @@ fn grant_missing(status: &MediaAccessStatus) -> bool {
             | MediaAccessStatus::Denied
             | MediaAccessStatus::Restricted
     )
+}
+
+/// The layouts first-run setup offers: it sets up one camera.
+fn one_camera_layouts() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    LAYOUT_PRESET_LABELS
+        .iter()
+        .filter(|(layout, _)| !TWO_CAMERA_LAYOUT_PRESETS.contains(layout))
 }
 
 /// `shapeApplies`: only the picture-in-picture layouts draw the camera's
@@ -2535,7 +2544,7 @@ fn look_body(
     let card_w = (LOOK_WIDTH - 8. * f32::from(columns - 1)) / f32::from(columns);
     let inner = card_w - 18.;
     let mut layouts = div().grid().grid_cols(columns).gap(px(8.));
-    for (index, (layout, label)) in LAYOUT_PRESET_LABELS.iter().enumerate() {
+    for (index, (layout, label)) in one_camera_layouts().enumerate() {
         if layout.starts_with("vertical-") != vertical {
             continue;
         }
@@ -3249,5 +3258,72 @@ mod tests {
             shell_surface_for(false, true, false),
             ShellSurface::Workspace
         );
+    }
+
+    /// Seen on Windows, one start in five: "Starting Videorc…" for good. The
+    /// settings loaded before the screen's task had its first turn, and with
+    /// the microphone off nothing changed after them.
+    #[gpui::test]
+    fn the_start_goes_on_with_settings_that_loaded_before_it_listened(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use serde_json::{Value, json};
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Logger, Studio};
+
+        use super::{FirstRunScreen, Permissions, fr};
+        use crate::test_backend;
+
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let done = json!({
+            "version": 2, "status": "done", "updatedAt": "2026-12-25T00:00:00.000Z",
+        });
+        let bootstrap = runtime.block_on(test_backend::start(Arc::new(Mutex::new(
+            move |method: &str, _: &Value| match method {
+                "ui.settings.get" => Ok(json!({
+                    "revision": 1,
+                    "localStorageMigrated": true,
+                    "entries": { fr::FIRST_RUN_KEY: done.to_string() },
+                })),
+                _ => Err(test_backend::not_here()),
+            },
+        ))));
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let screen = cx.new(|cx| {
+            FirstRunScreen::new(
+                studio.clone(),
+                Permissions::for_tests(runtime.handle()),
+                runtime.handle().clone(),
+                Logger::new(None, false),
+                cx,
+            )
+        });
+        let surface = |cx: &TestAppContext| screen.read_with(cx, |it, _| it.shell_surface());
+        assert_eq!(surface(cx), ShellSurface::Placeholder);
+
+        // The screen's task has had no turn yet: this test gives the first.
+        runtime.spawn(studio.clone().drive(events));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !studio.snapshot().settings.hydrated {
+            assert!(Instant::now() < deadline, "the settings never loaded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // And from here on nothing changes any more.
+        drop(entered);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(surface(cx), ShellSurface::Workspace);
     }
 }
