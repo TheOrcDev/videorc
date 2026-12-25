@@ -722,6 +722,9 @@ fn main() -> Result<()> {
     // Taken by the quit: the shutdown handshake runs once.
     let supervisor = Rc::new(RefCell::new(Some(supervisor)));
     let quit_supervisor = supervisor.clone();
+    // What the quit sent and Linux still waits for, after its windows closed.
+    let sent_at_quit = Rc::new(RefCell::new(app::undo::Sent::default()));
+    let quit_sent = sent_at_quit.clone();
     let runtime_handle = runtime.handle().clone();
     let core_handle = runtime.handle().clone();
     let quit_after = args.quit_after;
@@ -952,6 +955,9 @@ fn main() -> Result<()> {
         // here, on the main thread, as Electron's `before-quit` holds the
         // quit until the backend confirms.
         cx.on_app_quit(move |cx| {
+            // A removal still waiting for its Undo goes out while the
+            // backend can take it; the answer is waited for without windows.
+            let sent = app::undo::send_waiting(cx);
             // The ring light's panel goes at once, before anything slower.
             ring_light::quit(cx);
             blind_spots::quit(cx);
@@ -971,7 +977,10 @@ fn main() -> Result<()> {
             // `removeStatusItem:`, which would forget its ⌘-drag position
             // (plan 265).
             sleep::release(&quit_guard);
-            if !cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") {
+                *quit_sent.borrow_mut() = sent;
+            } else {
+                sent.wait(&runtime_handle);
                 let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
                 quit_instance.borrow_mut().take();
                 quit_permissions.relaunch_if_requested();
@@ -1775,6 +1784,7 @@ fn main() -> Result<()> {
     // Where the platform's run loop returns (not on macOS, which exits from
     // `terminate:`), stop the backend if the quit hook didn't.
     sleep::release(&sleep_guard);
+    sent_at_quit.take().wait(runtime.handle());
     let backend_stopped = stop_backend(&supervisor, runtime.handle());
     instance.borrow_mut().take();
     permissions_after_run.relaunch_if_requested();
