@@ -10343,7 +10343,9 @@ impl SourceFrameFingerprint {
 struct CompositorPublishResult {
     primary_published: bool,
     /// Plan 261 S2: the tick held the last published picture (its inputs
-    /// did not change): nothing composed, nothing published.
+    /// did not change): nothing composed, nothing published. The same for a
+    /// run that starts and has nothing to show yet (Linux, a green screen): no
+    /// picture is late or repeated for that.
     held_unchanged: bool,
     fallback_frame_age_ms: u64,
     fingerprint: SourceFrameFingerprint,
@@ -13933,6 +13935,10 @@ fn publish_compositor_frame(
     let mut stream_share_refusal: Option<&'static str> = None;
     let mut bytes;
     let mut retain_previous_native_frame = false;
+    #[cfg(target_os = "linux")]
+    let mut nothing_yet = false;
+    #[cfg(not(target_os = "linux"))]
+    let nothing_yet = false;
     // Native preview with no GPU publishes a metadata frame by design (#680):
     // the proof surface draws the source layers itself, so that frame is the
     // tick's output even though it carries no pixels.
@@ -14096,6 +14102,7 @@ fn publish_compositor_frame(
                         }
                         LinuxGlComposeOutcome::UseCpu => {}
                         LinuxGlComposeOutcome::NotYet => {
+                            nothing_yet = true;
                             retain_previous_native_frame = true;
                             // Whoever asked for a picture gets the next one.
                             render_cache
@@ -14826,7 +14833,7 @@ fn publish_compositor_frame(
     }
     CompositorPublishResult {
         primary_published,
-        held_unchanged: false,
+        held_unchanged: nothing_yet,
         fallback_frame_age_ms,
         fingerprint,
         compositor_backend,
