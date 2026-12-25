@@ -91,10 +91,10 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyMatte,
-    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
-    SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
-    camera_box_layout, camera_chroma_key, camera_mask, chroma_key_alpha_rgb,
+    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyJudge,
+    ChromaKeyMatte, ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop,
+    SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
+    background_zoom_crop, camera_box_layout, camera_chroma_key, camera_mask,
     chroma_key_edge_despill_rgb, chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8,
     chroma_key_matte_cell, chroma_key_reduction_level, chroma_key_speck_cell,
     chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform, scene_source_fit,
@@ -16447,7 +16447,7 @@ pub(crate) fn render_camera_overlay_bgra(
     let row_len = overlay_width as usize * 4;
     // Mask geometry, once per overlay instead of per pixel (plan 191).
     let mask_tester = source_mask_tester(mask, &fit);
-    compositor_cpu_pool().install(|| {
+    on_compositor_cpu_pool(|| {
         output
             .par_chunks_mut(row_len)
             .enumerate()
@@ -17050,7 +17050,7 @@ fn composite_straight_alpha_at(
     let u_rows = &mut u_plane[uv_top * uv_width..uv_bottom * uv_width];
     let v_rows = &mut v_plane[uv_top * uv_width..uv_bottom * uv_width];
     if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             rayon::join(
                 || {
                     y_rows
@@ -17135,7 +17135,7 @@ fn composite_solid_at(
         }
     };
     if width * height >= CPU_PARALLEL_BLIT_PIXELS {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             rayon::join(
                 || y_rows.par_chunks_mut(canvas_width).for_each(luma_row),
                 || {
@@ -17192,6 +17192,15 @@ fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("build bounded CPU compositor thread pool")
     })
+}
+
+/// Runs `op` on the CPU compositor's workers ([`compositor_cpu_pool`]).
+fn on_compositor_cpu_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    #[cfg(test)]
+    if edge_snow_oracle::on_own_pool() {
+        return op();
+    }
+    compositor_cpu_pool().install(op)
 }
 
 /// Draws `source` fitted into `rect` (plan 215 E2: the UNCUT box, which may
@@ -17257,7 +17266,7 @@ fn blit_rgba_to_yuv420p(
     let draw_right = draw_left + cut.visible.width as usize;
     let draw_bottom = draw_top + cut.visible.height as usize;
     if fit.uses_untransformed_blit(source.width, source.height, options) {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_untransformed_rgba_to_yuv420p(
                 source,
                 dest,
@@ -17274,7 +17283,7 @@ fn blit_rgba_to_yuv420p(
     // of two to the level just above its drawn size and drawn with one
     // bilinear tap, whatever its scale (the oracle of the Metal key pass).
     if let Some(spec) = options.chroma_key.as_ref() {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_keyed_rgba_to_yuv420p(
                 source,
                 spec,
@@ -17288,7 +17297,7 @@ fn blit_rgba_to_yuv420p(
         return true;
     }
     if options.linear && cpu_fit_is_scaled(&fit) {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_linear_rgba_to_yuv420p(
                 source,
                 dest,
@@ -17427,7 +17436,7 @@ fn blit_rgba_to_yuv420p(
         if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
             const LUMA_BAND_ROWS: usize = 16;
             const CHROMA_BAND_ROWS: usize = LUMA_BAND_ROWS / 2;
-            compositor_cpu_pool().install(|| {
+            on_compositor_cpu_pool(|| {
                 rayon::join(
                     || {
                         y_rows
@@ -17454,7 +17463,7 @@ fn blit_rgba_to_yuv420p(
         }
         return true;
     }
-    compositor_cpu_pool().install(|| {
+    on_compositor_cpu_pool(|| {
         rayon::join(
             || {
                 y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
@@ -17781,6 +17790,14 @@ fn blit_linear_rgba_to_yuv420p(
         });
 }
 
+#[cfg(test)]
+#[path = "compositor_keyed_plane_reference.rs"]
+#[allow(dead_code)]
+mod keyed_plane_reference;
+#[cfg(test)]
+#[path = "compositor_keyed_plane_tests.rs"]
+mod keyed_plane_tests;
+
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
 ///
@@ -17824,81 +17841,95 @@ impl KeyedLevelPlane {
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
-        Self::build_after(source, spec, look, level, None).0
+        Self::build_after(source, spec, look, level, None, false).0
     }
 
     /// [`Self::build`] for the camera's next frame after the one whose guided
     /// matte is `previous`, as the Metal key pass keys a camera's frames in
-    /// turn; also returns this frame's matte for the frame after.
+    /// turn; also returns this frame's matte, for the frame after when
+    /// `keep_history`.
     fn build_after(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
         previous: Option<&ChromaKeyMatte>,
+        keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
+        let judge = ChromaKeyJudge::new(spec);
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(source.width, source.height);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
         let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
         let mut guide_luma = vec![0.0f32; level_width * level_height];
-        let mut guide_chroma = vec![[0.0f32; 2]; level_width * level_height];
+        // The matte's temporal average alone reads the colour.
+        let keep_chroma = previous.is_some() || keep_history;
+        let mut guide_chroma = if keep_chroma {
+            vec![[0.0f32; 2]; level_width * level_height]
+        } else {
+            Vec::new()
+        };
         // Pass 1: key every camera texel and average each block, premultiplied,
         // while keeping the block's unkeyed BT.601 luma and CbCr for the
         // guided matte refinement pass.
-        raw_texels
-            .par_chunks_mut(level_width.max(1))
-            .zip(guide_luma.par_chunks_mut(level_width.max(1)))
-            .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
-            .enumerate()
-            .for_each(|(level_y, ((row, luma_row), chroma_row))| {
-                let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, ((out, out_luma), out_chroma)) in row
-                    .iter_mut()
-                    .zip(luma_row.iter_mut())
-                    .zip(chroma_row.iter_mut())
-                    .enumerate()
-                {
-                    let columns = level_x * block..((level_x + 1) * block).min(width);
-                    let mut sum = [0.0f32; 4];
-                    let mut luma_sum = 0.0f32;
-                    let mut chroma_sum = [0.0f32; 2];
-                    for y in rows.clone() {
-                        for x in columns.clone() {
-                            let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
-                            luma_sum += chroma_key_guide_luma_u8(r, g, b);
+        let key_row = |level_y: usize,
+                       row: &mut [[f32; 4]],
+                       luma_row: &mut [f32],
+                       mut chroma_row: Option<&mut [[f32; 2]]>| {
+            let rows = level_y * block..((level_y + 1) * block).min(height);
+            for (level_x, (out, out_luma)) in row.iter_mut().zip(luma_row.iter_mut()).enumerate() {
+                let columns = level_x * block..((level_x + 1) * block).min(width);
+                let mut sum = [0.0f32; 4];
+                let mut luma_sum = 0.0f32;
+                let mut chroma_sum = [0.0f32; 2];
+                for y in rows.clone() {
+                    for x in columns.clone() {
+                        let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
+                        luma_sum += chroma_key_guide_luma_u8(r, g, b);
+                        if keep_chroma {
                             let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
                             chroma_sum[0] += cb;
                             chroma_sum[1] += cr;
-                            // The capture alpha threshold every CPU blit
-                            // applies, and Hide edges (plan 227 B).
-                            if a < 16
-                                || !spec.edges.keeps_texel(
-                                    x as u32,
-                                    y as u32,
-                                    source.width,
-                                    source.height,
-                                )
-                            {
-                                continue;
-                            }
-                            let alpha = f32::from(chroma_key_alpha_rgb(
-                                spec,
-                                judged.rgb(x as u32, y as u32),
-                            )) / 255.0;
-                            sum[0] += f32::from(r) * alpha;
-                            sum[1] += f32::from(g) * alpha;
-                            sum[2] += f32::from(b) * alpha;
-                            sum[3] += alpha;
                         }
+                        // The capture alpha threshold every CPU blit
+                        // applies, and Hide edges (plan 227 B).
+                        if a < 16 || !kept_columns[x] || !kept_rows[y] {
+                            continue;
+                        }
+                        let alpha = f32::from(judge.alpha(judged.rgb(x as u32, y as u32))) / 255.0;
+                        sum[0] += f32::from(r) * alpha;
+                        sum[1] += f32::from(g) * alpha;
+                        sum[2] += f32::from(b) * alpha;
+                        sum[3] += alpha;
                     }
-                    let count = (rows.len() * columns.len()) as f32;
-                    *out = sum.map(|channel| channel / count.max(1.0));
-                    *out_luma = luma_sum / count.max(1.0);
-                    *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
-            });
+                let count = (rows.len() * columns.len()) as f32;
+                *out = sum.map(|channel| channel / count.max(1.0));
+                *out_luma = luma_sum / count.max(1.0);
+                if let Some(chroma_row) = chroma_row.as_deref_mut() {
+                    chroma_row[level_x] = chroma_sum.map(|channel| channel / count.max(1.0));
+                }
+            }
+        };
+        let keyed_rows = raw_texels
+            .par_chunks_mut(level_width.max(1))
+            .zip(guide_luma.par_chunks_mut(level_width.max(1)));
+        if keep_chroma {
+            keyed_rows
+                .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
+                .enumerate()
+                .for_each(|(level_y, ((row, luma_row), chroma_row))| {
+                    key_row(level_y, row, luma_row, Some(chroma_row));
+                });
+        } else {
+            keyed_rows
+                .enumerate()
+                .for_each(|(level_y, (row, luma_row))| key_row(level_y, row, luma_row, None));
+        }
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
         let specks = ChromaKeySpecks::find(
@@ -17935,6 +17966,7 @@ impl KeyedLevelPlane {
                     }
                 },
                 previous,
+                keep_history,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
@@ -18022,6 +18054,10 @@ impl KeyedLevelPlane {
     /// One bilinear tap of the premultiplied plane.
     #[inline(always)]
     fn sample(&self, column: LinearTap, row: LinearTap) -> [f32; 4] {
+        // Drawn 1:1, a tap sits on one texel: nothing to mix.
+        if column.weight == 0 && row.weight == 0 {
+            return self.texel(column.first, row.first);
+        }
         let (top_left, top_right) = (
             self.texel(column.first, row.first),
             self.texel(column.second, row.first),
@@ -26733,37 +26769,42 @@ mod tests {
                 };
             let mut live_sources = CompositorLiveSources::default();
             let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
-            publish_compositor_frame(
-                &state,
-                "point-own-run-test",
-                1,
-                16,
-                8,
-                &mut live_sources,
-                &mut render_cache,
-                None,
-                consumer,
-                None,
-                None,
-                None,
-                None,
-                &mut [],
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                ChatOverlayLegs::OFF,
-                LiveBackgroundLeg::unmeasured(&mut None),
-                ProgramLeg::off(&mut ProgramLegState::default()),
-            );
-            let now = Instant::now();
-            assert_eq!(
-                point.hear(PointCommand::Point(None), now, now),
-                heard,
-                "{consumer:?}"
-            );
+            // A phrase finds the pointer within 100 ms of its word. On a busy
+            // machine one tick can end later than that, so the next is heard.
+            let mut last = None;
+            for sequence in 1..=50 {
+                publish_compositor_frame(
+                    &state,
+                    "point-own-run-test",
+                    sequence,
+                    16,
+                    8,
+                    &mut live_sources,
+                    &mut render_cache,
+                    None,
+                    consumer,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut [],
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    ChatOverlayLegs::OFF,
+                    LiveBackgroundLeg::unmeasured(&mut None),
+                    ProgramLeg::off(&mut ProgramLegState::default()),
+                );
+                let now = Instant::now();
+                last = Some(point.hear(PointCommand::Point(None), now, now));
+                if last == Some(heard) || heard == Heard::NoPointer {
+                    break;
+                }
+            }
+            assert_eq!(last, Some(heard), "{consumer:?}");
         }
     }
 

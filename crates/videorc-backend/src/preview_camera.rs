@@ -4533,6 +4533,8 @@ async fn stop_current_camera_for_restart_if_admitted(
         if let Some(join_handle) = previous.join_handle.take() {
             join_camera_capture_thread(join_handle, generation, "restart").await;
         }
+        #[cfg(target_os = "linux")]
+        crate::linux_memory::give_back_soon(state);
     }
     true
 }

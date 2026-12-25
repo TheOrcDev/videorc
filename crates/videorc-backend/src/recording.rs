@@ -12655,6 +12655,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                             observation.output_stalls,
                             observation.silence_events,
                             observation.denoise_events,
+                            observation
+                                .sound_missing_ms
+                                .and_then(|ms| sound_missing_message(active, ms, false)),
                             active.stop_requested,
                         )
                     })
@@ -12679,6 +12682,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             output_stalls,
             silence_events,
             denoise_events,
+            sound_missing,
             stop_requested,
         )) = counters
         else {
@@ -12717,6 +12721,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
         }
         for report in &output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -12990,6 +12997,60 @@ fn audio_output_stalled_message(report: &crate::session_audio::OutputStallReport
         report.duration_ms as f64 / 1_000.0,
         report.lost_ms as f64 / 1_000.0
     )
+}
+
+/// W162: sound is missing because this computer is too slow. The app shows it
+/// during the take, beside "Recording is falling behind".
+const SOUND_MISSING_CODE: &str = "sound-missing";
+
+fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: &str) {
+    let _ = emit_health_event(
+        state,
+        Some(session_id),
+        HealthLevel::Warn,
+        SOUND_MISSING_CODE,
+        message,
+    );
+}
+
+/// `None` for a session nobody keeps: Clips alone, or the performance check.
+fn sound_missing_message(
+    active: &ActiveRecording,
+    missing_ms: u64,
+    finished: bool,
+) -> Option<String> {
+    (!active.replay_only && !active.performance_check).then(|| {
+        sound_missing_words(
+            missing_ms,
+            active.output_path.is_some(),
+            active.stream_url.is_some(),
+            finished,
+        )
+    })
+}
+
+/// Free of device words, so the health row links no permission pane.
+fn sound_missing_words(missing_ms: u64, records: bool, streams: bool, finished: bool) -> String {
+    let seconds = ((missing_ms + 500) / 1_000).max(1);
+    let sound = if seconds == 1 {
+        "1 second of sound is".to_string()
+    } else {
+        format!("{seconds} seconds of sound are")
+    };
+    let take = match (records, streams) {
+        (true, true) => "your stream and its recording",
+        (false, true) => "your stream",
+        _ => "this recording",
+    };
+    if finished {
+        format!(
+            "This computer couldn't keep up, so about {sound} missing from {take}. Next time, close other apps or choose a lower resolution in Output settings."
+        )
+    } else {
+        format!(
+            "This computer can't keep up, so about {sound} missing from {take} so far. Close other apps, or choose a lower resolution in Output settings."
+        )
+    }
 }
 
 /// Plan 076: the microphone's timeline loss ended; it never stopped.
@@ -13804,6 +13865,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
+                    unreported_sound_missing: observation
+                        .sound_missing_ms
+                        .and_then(|ms| sound_missing_message(active, ms, true)),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14188,6 +14252,9 @@ async fn monitor_session(
         }
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &native_audio_stats.unreported_sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -15870,7 +15937,7 @@ fn enqueue_post_recording_gate(
             pipeline_reported_freezes: freeze_evidence.pipeline_reported_freezes,
             still_source: freeze_evidence.still_source,
         };
-        let mut job = RepairJob::pending(
+        let job = RepairJob::pending(
             Uuid::new_v4().to_string(),
             path_str.clone(),
             &expectations,
@@ -15883,142 +15950,239 @@ fn enqueue_post_recording_gate(
             format!("Queued post-recording quality check for {path_str}."),
         );
 
-        sleep(POST_RECORDING_GATE_IDLE_DELAY).await;
-        let _maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-        let cancel_token = _maintenance.cancel_token();
-        // A user deleting a test recording before the idle gate runs is
-        // routine, not a failure (2026-08-28: six WARNs in one second for
-        // deliberately deleted test files). Cancel quietly.
-        if cancel_deleted_quality_check(&mut job, &final_path, Utc::now().to_rfc3339()) {
-            let _ = state.database.upsert_repair_job(&job);
+        run_quality_check_when_idle(
+            state,
+            Some(session_id),
+            ffmpeg_path,
+            job,
+            duration_ms,
+            POST_RECORDING_GATE_IDLE_DELAY,
+        )
+        .await;
+    });
+}
+
+/// How one turn at a quality check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityCheckTurn {
+    /// A verdict, a failure, or the recording is gone.
+    Finished,
+    /// Something that goes first (a recording, a live, a poster) stopped it.
+    Interrupted,
+}
+
+/// Works a queued quality check off in the idle maintenance slot. A recording
+/// or a live stops it at once; it starts over once Videorc is idle again,
+/// instead of waiting for the next launch (W162).
+async fn run_quality_check_when_idle(
+    state: AppState,
+    session_id: Option<String>,
+    ffmpeg_path: String,
+    mut job: RepairJob,
+    duration_ms: Option<u64>,
+    idle_delay: Duration,
+) {
+    // What the user was already told, so a check that starts over does not
+    // say it twice.
+    let mut reported = None;
+    loop {
+        sleep(idle_delay).await;
+        let maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
+        if state.process_shutdown_requested() {
+            // The job stays queued for the next launch.
+            return;
+        }
+        // A check was once seen starting beside an FFmpeg five minutes old
+        // (0.39.16): most likely the Clips buffer's, not proven. So the running
+        // session itself is asked too, and the log says which it was.
+        let (take_runs, clips_run) = {
+            let recording = state.recording.lock().await;
+            let replay_only = recording.as_ref().map(|active| active.replay_only);
+            (replay_only == Some(false), replay_only == Some(true))
+        };
+        if take_runs {
+            drop(maintenance);
+            state.emit_log(
+                "warn",
+                "The quality check's turn came while a recording or stream runs; it waits.",
+            );
+            continue;
+        }
+        if clips_run {
             state.emit_log(
                 "info",
-                format!("Skipped quality check for deleted recording {path_str}."),
+                "The quality check runs beside the Clips buffer; nothing is recording or live.",
             );
+        }
+        let turn = run_quality_check_turn(
+            &state,
+            session_id.as_deref(),
+            &ffmpeg_path,
+            &mut job,
+            duration_ms,
+            maintenance.cancel_token(),
+            &mut reported,
+        )
+        .await;
+        if turn == QualityCheckTurn::Interrupted {
+            job.defer(
+                "quality check interrupted; it starts over when Videorc is idle".to_string(),
+                Utc::now().to_rfc3339(),
+            );
+        }
+        let _ = state.database.upsert_repair_job(&job);
+        drop(maintenance);
+        // On quit the job stays pending, and the next launch takes it up.
+        if turn == QualityCheckTurn::Finished || state.process_shutdown_requested() {
             return;
         }
-        job.mark_running(Utc::now().to_rfc3339());
-        let _ = state.database.upsert_repair_job(&job);
-
         state.emit_log(
             "info",
-            format!("Running idle post-recording quality check on {path_str}."),
-        );
-
-        let assessment_budget = post_recording_assessment_timeout(duration_ms);
-        let fast_assessment = timeout(
-            assessment_budget,
-            run_quality_assessment(
-                ffmpeg_path.clone(),
-                path_str.clone(),
-                expectations,
-                cancel_token.clone(),
+            format!(
+                "Stopped the quality check on {}; it starts over when Videorc is idle.",
+                job.file_path
             ),
+        );
+    }
+}
+
+/// Emits a verdict's health event unless it is the one already reported.
+fn report_gate_health(
+    state: &AppState,
+    session_id: Option<&str>,
+    status: &GateStatus,
+    reported: &mut Option<serde_json::Value>,
+) {
+    let value = serde_json::to_value(status).ok();
+    if value.is_none() || *reported != value {
+        emit_gate_health(state, session_id, status);
+        *reported = value;
+    }
+}
+
+async fn run_quality_check_turn(
+    state: &AppState,
+    session_id: Option<&str>,
+    ffmpeg_path: &str,
+    job: &mut RepairJob,
+    duration_ms: Option<u64>,
+    cancel_token: MaintenanceCancelToken,
+    reported: &mut Option<serde_json::Value>,
+) -> QualityCheckTurn {
+    let path = job.file_path.clone();
+    // A user deleting a test recording before the idle gate runs is
+    // routine, not a failure (2026-08-28: six WARNs in one second for
+    // deliberately deleted test files). Cancel quietly.
+    if cancel_deleted_quality_check(job, Path::new(&path), Utc::now().to_rfc3339()) {
+        state.emit_log(
+            "info",
+            format!("Skipped quality check for deleted recording {path}."),
+        );
+        return QualityCheckTurn::Finished;
+    }
+    job.mark_running(Utc::now().to_rfc3339());
+    let _ = state.database.upsert_repair_job(job);
+    state.emit_log(
+        "info",
+        format!("Running idle post-recording quality check on {path}."),
+    );
+
+    let expectations = job.expectations();
+    let assessment_budget = post_recording_assessment_timeout(duration_ms);
+    let assessment = timeout(
+        assessment_budget,
+        run_quality_assessment(
+            ffmpeg_path.to_string(),
+            path.clone(),
+            expectations,
+            cancel_token.clone(),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "quality assessment timed out after {}s",
+            assessment_budget.as_secs()
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "quality assessment timed out after {}s",
-                assessment_budget.as_secs()
-            )
-        })
-        .and_then(|result| result);
-
-        let should_attempt_repair = match fast_assessment {
-            Ok(status) => match post_recording_gate_step(&status) {
-                PostRecordingGateStep::Complete => {
-                    job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    emit_gate_health(&state, Some(&session_id), &status);
-                    return;
-                }
-                PostRecordingGateStep::AttemptRepair => {
-                    record_running_quality_snapshot(&mut job, &status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    emit_gate_health(&state, Some(&session_id), &status);
-                    true
-                }
-            },
-            Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                job.defer(
-                    "quality check deferred because capture started".to_string(),
-                    Utc::now().to_rfc3339(),
-                );
-                let _ = state.database.upsert_repair_job(&job);
-                return;
-            }
-            Err(error) => {
-                state.emit_log(
-                    "warn",
-                    format!("Fast post-recording quality assessment could not run: {error}"),
-                );
-                if expectations.pipeline_reported_freezes {
-                    emit_unverified_frozen_recording_health(&state, Some(&session_id), &error);
-                }
-                job.fail(
-                    format!("quality assessment task failed: {error}"),
-                    Utc::now().to_rfc3339(),
-                );
-                let _ = state.database.upsert_repair_job(&job);
-                let failed = GateStatus::Failed {
-                    path: path_str.clone(),
-                    reason: error,
-                };
-                emit_gate_health(&state, Some(&session_id), &failed);
-                return;
-            }
-        };
-
-        if !should_attempt_repair {
-            return;
+    })
+    .and_then(|result| result);
+    let status = match assessment {
+        Ok(status) => status,
+        Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
+            return QualityCheckTurn::Interrupted;
         }
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Fast post-recording quality assessment could not run: {error}"),
+            );
+            if expectations.pipeline_reported_freezes {
+                emit_unverified_frozen_recording_health(state, session_id, &error);
+            }
+            job.fail(
+                format!("quality assessment task failed: {error}"),
+                Utc::now().to_rfc3339(),
+            );
+            let failed = GateStatus::Failed {
+                path,
+                reason: error,
+            };
+            report_gate_health(state, session_id, &failed, reported);
+            return QualityCheckTurn::Finished;
+        }
+    };
+    if post_recording_gate_step(&status) == PostRecordingGateStep::Complete {
+        job.complete_with_gate(&status, Utc::now().to_rfc3339());
+        report_gate_health(state, session_id, &status, reported);
+        return QualityCheckTurn::Finished;
+    }
+    record_running_quality_snapshot(job, &status, Utc::now().to_rfc3339());
+    let _ = state.database.upsert_repair_job(job);
+    report_gate_health(state, session_id, &status, reported);
 
-        let repair_budget = post_recording_repair_timeout(duration_ms);
-        match timeout(
-            repair_budget,
-            run_quality_gate(ffmpeg_path, path_str, expectations, cancel_token),
+    let repair_budget = post_recording_repair_timeout(duration_ms);
+    let repair = timeout(
+        repair_budget,
+        run_quality_gate(
+            ffmpeg_path.to_string(),
+            path.clone(),
+            expectations,
+            cancel_token,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "quality repair timed out after {}s",
+            repair_budget.as_secs()
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "quality repair timed out after {}s",
-                repair_budget.as_secs()
-            )
-        })
-        .and_then(|result| result)
-        {
-            Ok(status) => {
-                let changed = job.outcome.as_ref() != serde_json::to_value(&status).ok().as_ref();
-                job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                let _ = state.database.upsert_repair_job(&job);
-                if changed {
-                    emit_gate_health(&state, Some(&session_id), &status);
-                }
-            }
-            Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                job.defer(
-                    "quality check deferred because capture started".to_string(),
-                    Utc::now().to_rfc3339(),
-                );
-            }
-            Err(error) => {
-                state.emit_log(
-                    "warn",
-                    format!("Post-recording quality check could not run: {error}"),
-                );
-                job.fail(
-                    format!("quality check task failed: {error}"),
-                    Utc::now().to_rfc3339(),
-                );
-                let failed = GateStatus::Failed {
-                    path: job.file_path.clone(),
-                    reason: error,
-                };
-                emit_gate_health(&state, Some(&session_id), &failed);
-            }
+    })
+    .and_then(|result| result);
+    match repair {
+        Ok(status) => {
+            job.complete_with_gate(&status, Utc::now().to_rfc3339());
+            report_gate_health(state, session_id, &status, reported);
         }
-        let _ = state.database.upsert_repair_job(&job);
-    });
+        Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
+            return QualityCheckTurn::Interrupted;
+        }
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Post-recording quality check could not run: {error}"),
+            );
+            job.fail(
+                format!("quality check task failed: {error}"),
+                Utc::now().to_rfc3339(),
+            );
+            let failed = GateStatus::Failed {
+                path,
+                reason: error,
+            };
+            report_gate_health(state, session_id, &failed, reported);
+        }
+    }
+    QualityCheckTurn::Finished
 }
 
 /// Runs the strict read-only quality assessment on a blocking thread so the app can
@@ -16287,154 +16451,17 @@ pub async fn resume_pending_repair_jobs(state: AppState) {
     );
     let ffmpeg_path = resolve_ffmpeg_path(None);
 
-    for mut job in resumable_jobs {
-        let state = state.clone();
-        let ffmpeg_path = ffmpeg_path.clone();
-        tokio::spawn(async move {
-            sleep(POST_RECORDING_GATE_IDLE_DELAY).await;
-            let _maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-            let cancel_token = _maintenance.cancel_token();
-            let job_path = job.file_path.clone();
-            if cancel_deleted_quality_check(&mut job, Path::new(&job_path), Utc::now().to_rfc3339())
-            {
-                let _ = state.database.upsert_repair_job(&job);
-                state.emit_log(
-                    "info",
-                    format!(
-                        "Skipped quality check for deleted recording {}.",
-                        job.file_path
-                    ),
-                );
-                return;
-            }
-            job.mark_running(Utc::now().to_rfc3339());
-            let _ = state.database.upsert_repair_job(&job);
-
-            // A boot-resumed job has no session duration on hand; the capped
-            // budget applies (see post_recording_assessment_timeout).
-            let assessment_budget = post_recording_assessment_timeout(None);
-            let fast_assessment = timeout(
-                assessment_budget,
-                run_quality_assessment(
-                    ffmpeg_path.clone(),
-                    job.file_path.clone(),
-                    job.expectations(),
-                    cancel_token.clone(),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "quality assessment timed out after {}s",
-                    assessment_budget.as_secs()
-                )
-            })
-            .and_then(|result| result);
-
-            let should_attempt_repair = match fast_assessment {
-                Ok(status) => match post_recording_gate_step(&status) {
-                    PostRecordingGateStep::Complete => {
-                        job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                        let _ = state.database.upsert_repair_job(&job);
-                        emit_gate_health(&state, None, &status);
-                        return;
-                    }
-                    PostRecordingGateStep::AttemptRepair => {
-                        record_running_quality_snapshot(&mut job, &status, Utc::now().to_rfc3339());
-                        let _ = state.database.upsert_repair_job(&job);
-                        emit_gate_health(&state, None, &status);
-                        true
-                    }
-                },
-                Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                    job.defer(
-                        "repair job deferred because capture started".to_string(),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let _ = state.database.upsert_repair_job(&job);
-                    return;
-                }
-                Err(error) => {
-                    state.emit_log(
-                        "warn",
-                        format!(
-                            "Could not resume quality assessment for {}: {error}",
-                            job.file_path
-                        ),
-                    );
-                    if job.expectations().pipeline_reported_freezes {
-                        emit_unverified_frozen_recording_health(&state, None, &error);
-                    }
-                    job.fail(
-                        format!("resume assessment failed: {error}"),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let failed = GateStatus::Failed {
-                        path: job.file_path.clone(),
-                        reason: error,
-                    };
-                    emit_gate_health(&state, None, &failed);
-                    let _ = state.database.upsert_repair_job(&job);
-                    return;
-                }
-            };
-
-            if !should_attempt_repair {
-                return;
-            }
-
-            let repair_budget = post_recording_repair_timeout(None);
-            let gate = timeout(
-                repair_budget,
-                run_quality_gate(
-                    ffmpeg_path,
-                    job.file_path.clone(),
-                    job.expectations(),
-                    cancel_token,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "quality repair timed out after {}s",
-                    repair_budget.as_secs()
-                )
-            })
-            .and_then(|result| result);
-            match gate {
-                Ok(status) => {
-                    let changed =
-                        job.outcome.as_ref() != serde_json::to_value(&status).ok().as_ref();
-                    job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    if changed {
-                        emit_gate_health(&state, None, &status);
-                    }
-                }
-                Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                    job.defer(
-                        "repair job deferred because capture started".to_string(),
-                        Utc::now().to_rfc3339(),
-                    );
-                }
-                Err(error) => {
-                    state.emit_log(
-                        "warn",
-                        format!("Could not resume repair for {}: {error}", job.file_path),
-                    );
-                    job.fail(
-                        format!("resume task failed: {error}"),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let failed = GateStatus::Failed {
-                        path: job.file_path.clone(),
-                        reason: error,
-                    };
-                    emit_gate_health(&state, None, &failed);
-                }
-            }
-            let _ = state.database.upsert_repair_job(&job);
-        });
+    for job in resumable_jobs {
+        // A boot-resumed job has no session duration on hand; the capped
+        // budgets apply (see post_recording_assessment_timeout).
+        tokio::spawn(run_quality_check_when_idle(
+            state.clone(),
+            None,
+            ffmpeg_path.clone(),
+            job,
+            None,
+            POST_RECORDING_GATE_IDLE_DELAY,
+        ));
     }
 }
 
@@ -16797,6 +16824,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
+    /// What the take's missing sound came to, when the sampler last said less.
+    unreported_sound_missing: Option<String>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -35351,6 +35380,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_sound_is_said_with_how_much_and_where() {
+        assert_eq!(
+            sound_missing_words(1_200, true, false, false),
+            "This computer can't keep up, so about 1 second of sound is missing from this recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(4_600, true, true, false),
+            "This computer can't keep up, so about 5 seconds of sound are missing from your stream and its recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(12_000, false, true, true),
+            "This computer couldn't keep up, so about 12 seconds of sound are missing from your stream. Next time, close other apps or choose a lower resolution in Output settings."
+        );
+    }
+
+    /// Clips alone and the performance check keep no take to warn about.
+    #[test]
+    fn missing_sound_is_said_only_for_a_take() {
+        let mut active = test_active_recording_stub("sound-missing");
+        assert!(sound_missing_message(&active, 2_000, false).is_some());
+        active.replay_only = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+        active.replay_only = false;
+        active.performance_check = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+    }
+
+    #[test]
     fn audio_output_stalled_message_names_no_platform() {
         // #1175: the warning reached Windows testers as "this Mac was busy".
         let message = audio_output_stalled_message(&crate::session_audio::OutputStallReport {
@@ -36343,6 +36400,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
+            unreported_sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
@@ -42440,6 +42498,96 @@ mod tests {
             events,
             Database::open_in_memory_for_tests(),
         )
+    }
+
+    /// W162: a recording (or a live) stops a running quality check at once,
+    /// none starts while it runs, and the same check starts over afterwards
+    /// without a relaunch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recording_stops_the_quality_check_and_it_starts_over_afterwards() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("VIDEORC_BUNDLED_FFPROBE_PATH").is_some() {
+            eprintln!("skipping: a bundled FFprobe is set, so the test's own would not run");
+            return;
+        }
+        let directory = crate::test_temp_dir::TestTempDir::new("quality-check-waits");
+        let runs = directory.join("runs");
+        // The first check runs until it is stopped; the second one ends.
+        let script = directory.join("ffprobe.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho run >> '{0}'\n[ \"$(wc -l < '{0}')\" -gt 1 ] && exit 1\nexec sleep 600\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copied by a child: a process another test starts meanwhile can hold
+        // a file this one wrote open, and then it does not run (ETXTBSY).
+        let copied = std::process::Command::new("cp")
+            .args([&script, &directory.join("ffprobe")])
+            .status();
+        assert!(copied.is_ok_and(|copied| copied.success()));
+        let recording = directory.join("take.mp4");
+        std::fs::write(&recording, b"take").unwrap();
+        let count = || std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let state = test_state();
+        // A take that holds no permit still keeps the check away.
+        *state.recording.lock().await = Some(test_active_recording_stub("take"));
+        let job = RepairJob::pending(
+            "quality-check-waits".to_string(),
+            recording.display().to_string(),
+            &QualityExpectations::default(),
+            Utc::now().to_rfc3339(),
+        );
+        state.database.upsert_repair_job(&job).unwrap();
+        let check = tokio::spawn(run_quality_check_when_idle(
+            state.clone(),
+            None,
+            directory.join("ffmpeg").display().to_string(),
+            job,
+            None,
+            Duration::from_millis(10),
+        ));
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 0, "a take runs");
+        // The Clips buffer alone does not.
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
+        until("the check runs", || count() == 1).await;
+
+        let capture = timeout(
+            Duration::from_secs(5),
+            state.ffmpeg_work.begin_capture_when_available(),
+        )
+        .await
+        .expect("Record does not wait for the check to finish");
+        until("the stopped check is kept for later", || {
+            let jobs = state.database.incomplete_repair_jobs().unwrap();
+            jobs.len() == 1 && jobs[0].status == crate::repair::RepairJobStatus::Pending
+        })
+        .await;
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 1, "nothing is checked beside a recording");
+
+        drop(capture);
+        timeout(Duration::from_secs(10), check)
+            .await
+            .expect("the check starts over once the recording ends")
+            .unwrap();
+        assert_eq!(count(), 2);
+        assert!(state.database.incomplete_repair_jobs().unwrap().is_empty());
     }
 
     /// W200: the first-run performance check on a Windows computer with no
@@ -53446,8 +53594,8 @@ mod tests {
         }
     }
 
-    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves (CI has none), so
-    /// it is ignored. `smoke:recording-studio` runs it with
+    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves, so it is
+    /// ignored; the Linux gates run it by name. `smoke:recording-studio` runs it with
     /// `VIDEORC_BUNDLED_FFMPEG_PATH` pinned to the bundled LGPL binary: a
     /// PATH ffmpeg with GPL `eq` is how 0.18.0 shipped a chain the bundle
     /// refused (`No such filter: 'eq'`).
@@ -58767,8 +58915,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
     /// The scene graph for one screen source at `transform` on a 128x72
     /// canvas, run on the fixture picture in a real FFmpeg, and the samples
-    /// read back; skips with a line where FFmpeg is not on PATH (the Rust CI
-    /// job).
+    /// read back; skips with a line where there is no FFmpeg.
     fn ffmpeg_draws_the_screen_fixture(
         name: &str,
         transform: crate::protocol::SceneTransform,
@@ -58778,16 +58925,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             SOURCE_HEIGHT, SOURCE_WIDTH, sample_pixel, source_bgra,
         };
         use std::io::Write as _;
-        let ffmpeg_runs = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !ffmpeg_runs {
-            eprintln!("{name}: skipped, ffmpeg is not on PATH");
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let (width, height) = (128_u32, 72_u32);
         let mut params = base_params(true, false);
         params.output.video.width = width;
@@ -58817,7 +58957,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             },
             &params,
         );
-        let mut child = std::process::Command::new("ffmpeg")
+        let mut child = std::process::Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo"])
             .args(["-pix_fmt", "bgra", "-framerate", "30", "-video_size"])
             .arg(format!("{SOURCE_WIDTH}x{SOURCE_HEIGHT}"))
@@ -60161,7 +60301,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// `true` when `ffmpeg` and `ffprobe` run and `ffmpeg` ships an H.264
-    /// encoder; otherwise the real-file test logs a skip line and returns.
+    /// encoder; otherwise the real-file test logs a skip line and returns, or
+    /// fails where FFmpeg is required.
     fn plan200_ffmpeg_available(test: &str) -> bool {
         let runs = |tool: &str| {
             std::process::Command::new(tool)
@@ -60172,7 +60313,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 .is_ok_and(|status| status.success())
         };
         if !(runs("ffmpeg") && runs("ffprobe")) {
-            eprintln!("{test}: skipped, ffmpeg/ffprobe are not on PATH");
+            crate::ffmpeg::for_tests::skip(&format!("{test}: ffmpeg/ffprobe are not on PATH"));
             return false;
         }
         crate::repair::test_h264_encode_args("ffmpeg", test).is_some()
@@ -60415,8 +60556,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// Exercises FFmpeg's actual `-n` behavior against the production argument
-    /// builder. Ignored in default CI because the Rust test job deliberately
-    /// has no FFmpeg dependency; run explicitly on recording-studio hosts.
+    /// builder. Ignored because it needs FFmpeg on PATH; the Linux gates run it
+    /// by name.
     #[tokio::test]
     #[ignore = "spawns ffmpeg and writes media; run with --ignored"]
     async fn real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output() {

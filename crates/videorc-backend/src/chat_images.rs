@@ -44,10 +44,11 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::FutureExt;
-use futures_util::future::{BoxFuture, Shared};
+use futures_util::future::{BoxFuture, Shared, select_ok};
 use reqwest::Url;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use videorc_protocol::web_hosts::UPDATE_ORIGINS;
 
 use crate::state::AppState;
 
@@ -80,8 +81,10 @@ pub(crate) const AVATAR_ALLOWED_HOST_SUFFIXES: &[&str] = &[
 
 /// The origins the web issues its account avatar route on (`siteConfig.url`
 /// and the bare domain, `accountAvatarAppOrigins` in videorcweb
-/// `lib/account/avatar.ts`).
-const ACCOUNT_AVATAR_ROUTE_HOSTS: &[&str] = &["videorc.com", "www.videorc.com"];
+/// `lib/account/avatar.ts`), and `www.videorc.app`, where the same route is
+/// asked first ([`account_avatar_on_app`]). The web never stores that one:
+/// 0.40.0 and older refuse it.
+const ACCOUNT_AVATAR_ROUTE_HOSTS: &[&str] = &["videorc.com", "www.videorc.com", "www.videorc.app"];
 /// `ACCOUNT_AVATAR_ROUTE_PREFIX` in videorcweb `lib/account/avatar.ts`.
 const ACCOUNT_AVATAR_ROUTE_PREFIX: &str = "/api/account/avatar/";
 
@@ -98,6 +101,9 @@ pub(crate) const AVATAR_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const GIF_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// The highlight relay's avatar slice (`COMMENTS_HIGHLIGHT_TIMING_CONTRACT.avatarFetchMs`).
 pub(crate) const AVATAR_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long `videorc.app` has for an account picture before `videorc.com` is
+/// asked beside it (as `web_host`'s head start).
+const ACCOUNT_AVATAR_HEAD_START: Duration = Duration::from_secs(1);
 /// GIFs never ride the highlight relay; a 5 MB file over a slow link needs longer.
 pub(crate) const GIF_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const MAX_REDIRECTS: usize = 3;
@@ -411,6 +417,17 @@ pub(crate) fn is_account_avatar_route(url: &Url) -> bool {
         && !user.bytes().all(|byte| byte == b'.')
         && segment(stem, 123)
         && matches!(extension, "jpg" | "png" | "webp")
+}
+
+/// The same account picture on `www.videorc.app`, which opens where
+/// `videorc.com` is blocked, and its host; `None` for any other image. Pure.
+pub(crate) fn account_avatar_on_app(kind: ChatImageKind, url: &Url) -> Option<(Url, String)> {
+    if kind != ChatImageKind::Avatar || !is_account_avatar_route(url) {
+        return None;
+    }
+    let on_app = Url::parse(&format!("{}{}", UPDATE_ORIGINS[0], url.path())).ok()?;
+    let host = on_app.host_str()?.to_string();
+    (on_app != *url).then_some((on_app, host))
 }
 
 /// A Neon Object Storage branch endpoint, the host the account avatar route
@@ -732,7 +749,24 @@ impl ChatImageFetcher {
         host: String,
     ) -> Result<(Vec<u8>, ImageFormat), Rejection> {
         let deadline = self.timeout(kind);
-        match tokio::time::timeout(deadline, self.fetch_hops(kind, url, host.clone())).await {
+        let fetched = async {
+            let Some((on_app, app_host)) = account_avatar_on_app(kind, &url) else {
+                return self.fetch_hops(kind, url, host.clone()).await;
+            };
+            // An account picture: videorc.app first. videorc.com is asked as
+            // soon as .app fails, and beside it when .app stays silent, so
+            // either one alone still fits the deadline.
+            let mut first = self.fetch_hops(kind, on_app, app_host).boxed();
+            match tokio::time::timeout(ACCOUNT_AVATAR_HEAD_START, &mut first).await {
+                Ok(Ok(image)) => Ok(image),
+                Ok(Err(_)) => self.fetch_hops(kind, url, host.clone()).await,
+                Err(_) => {
+                    let backup = self.fetch_hops(kind, url, host.clone()).boxed();
+                    select_ok([first, backup]).await.map(|(image, _)| image)
+                }
+            }
+        };
+        match tokio::time::timeout(deadline, fetched).await {
             Ok(result) => result,
             Err(_) => Err(Rejection::FetchError {
                 host,

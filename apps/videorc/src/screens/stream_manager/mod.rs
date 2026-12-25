@@ -8,6 +8,7 @@
 //! - `window`: the window and its view.
 //! - `stats` / `chat` / `activity` / `sidekick` / `status`: the kit-drawn
 //!   regions (header via `WindowHeader`, stats bar, panes, status bar).
+//! - `chat_rows`: the rows and pictures the chat pane keeps between updates.
 //! - `cohost` / `cohost_list` / `cohost_avatar`: the Sidekick pane's
 //!   Co-host parts (the triage list, its cards, the avatar's Say footer).
 //!
@@ -21,6 +22,7 @@ use videorc_app_core::{BackendClient, Studio};
 pub mod activity;
 pub mod bot;
 pub mod chat;
+mod chat_rows;
 pub mod cohost;
 mod cohost_avatar;
 mod cohost_list;

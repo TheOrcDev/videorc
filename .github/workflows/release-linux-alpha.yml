@@ -214,10 +214,13 @@ jobs:
           run_clippy() {
             cargo clippy -p videorc-backend -- -D warnings
           }
-          if run_clippy; then
+          # `status=$?` after an `if … fi` is always 0. Written that way, this
+          # step ended green on a failure, and the retry below never ran.
+          status=0
+          run_clippy || status=$?
+          if [ "${status}" -eq 0 ]; then
             exit 0
           fi
-          status=$?
           if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
             exit "${status}"
           fi
@@ -235,6 +238,10 @@ jobs:
           CARGO_BUILD_JOBS: '1'
           CARGO_INCREMENTAL: '0'
           RUST_MIN_STACK: '8388608'
+          # As in linux.yml: the tests that need FFmpeg run with the one fetched
+          # above, and a missing FFmpeg fails instead of skipping them.
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: |
           set -euo pipefail
           run_tests() {
@@ -242,10 +249,13 @@ jobs:
               --config 'profile.dev.debug="line-tables-only"' \
               --config 'profile.dev.package.videorc-backend.opt-level=0'
           }
-          if run_tests; then
+          # As in the Clippy step: keep the real exit code, or a red test ends
+          # this step green.
+          status=0
+          run_tests || status=$?
+          if [ "${status}" -eq 0 ]; then
             exit 0
           fi
-          status=$?
           if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
             exit "${status}"
           fi

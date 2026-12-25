@@ -267,6 +267,7 @@ export const HEALTH_KINDS: Record<string, HealthKindRow> = {
   'recording-startup-cadence-unsteady': { effect: 'custom' },
   'recording-output-stepped-down': { effect: 'custom' },
   'recording-degraded': { effect: 'custom' },
+  'sound-missing': { effect: 'custom' },
   'microphone-capture-worker-fallback': { effect: 'custom' },
   'microphone-capture-worker-unavailable': { effect: 'custom' },
   'recording-startup-barrier-timeout': { effect: 'custom' },

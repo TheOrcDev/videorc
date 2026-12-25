@@ -19997,18 +19997,15 @@ mod tests {
     /// Plan 268: the FFmpeg the import would use, with the encoders a test
     /// needs to make its own fixture; `None` (and why) otherwise.
     fn video_fixture_ffmpeg(encoders: &[&str]) -> Option<String> {
-        let path = crate::ffmpeg::resolve_ffmpeg_path(None);
-        let Ok(output) = Command::new(&path)
+        let path = crate::ffmpeg::for_tests::real_ffmpeg()?;
+        let output = Command::new(&path)
             .args(["-hide_banner", "-encoders"])
             .output()
-        else {
-            eprintln!("skipping: no FFmpeg at {path} on this machine");
-            return None;
-        };
+            .unwrap();
         let listed = String::from_utf8_lossy(&output.stdout).to_string();
         for encoder in encoders {
             if !listed.contains(&format!(" {encoder} ")) {
-                eprintln!("skipping: FFmpeg at {path} has no {encoder} encoder");
+                crate::ffmpeg::for_tests::skip(&format!("{path} has no {encoder} encoder"));
                 return None;
             }
         }
@@ -20016,7 +20013,7 @@ mod tests {
     }
 
     /// A lavfi test video with a 1 kHz tone, made at test time.
-    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[&str]) {
+    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[String]) {
         let status = Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args([
@@ -20045,17 +20042,17 @@ mod tests {
 
     #[test]
     fn a_video_takeover_imports_with_its_still_sound_and_level() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["aac"]) else {
             return;
         };
+        let Some(mut codecs) = crate::repair::test_h264_encode_args(&ffmpeg, "video takeover")
+        else {
+            return;
+        };
+        codecs.extend(["-c:a", "aac"].map(String::from));
         let dir = TestTempDir::new("video-takeover");
         let source = dir.join("my-intro.mp4");
-        make_video_fixture(
-            &ffmpeg,
-            &source,
-            "2",
-            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
-        );
+        make_video_fixture(&ffmpeg, &source, "2", &codecs);
         let database = test_database();
 
         let screen = database
@@ -20108,7 +20105,11 @@ mod tests {
     /// MP4 edit list included).
     #[test]
     fn a_video_takeovers_sound_lines_up_with_its_picture() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["aac"]) else {
+            return;
+        };
+        let Some(h264) = crate::repair::test_h264_encode_args(&ffmpeg, "video takeover sync")
+        else {
             return;
         };
         let dir = TestTempDir::new("video-takeover-sync");
@@ -20128,7 +20129,8 @@ mod tests {
                 "[0:v][1:v]overlay=enable='gte(t,1)'[v];[2:a]volume=enable='lt(t,1)':volume=0[a]",
             ])
             .args(["-map", "[v]", "-map", "[a]"])
-            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(h264)
+            .args(["-c:a", "aac"])
             .arg(&source)
             .status()
             .unwrap();
@@ -20200,7 +20202,8 @@ mod tests {
                 "realtime",
                 "-c:a",
                 "libopus",
-            ],
+            ]
+            .map(String::from),
         );
         let database = test_database();
         let screen = database

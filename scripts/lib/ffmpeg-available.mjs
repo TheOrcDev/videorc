@@ -1,15 +1,23 @@
 import { spawnSync } from 'node:child_process'
 
 // True when the ffmpeg binary can actually run. Used to skip the ffmpeg-spawning
-// integration tests where no binary is present (e.g. the headless CI runner);
-// those tests still run locally and in the release job where ffmpeg is installed.
-// Mirrors the Rust side, which #[ignore]s its ffmpeg tests in CI.
-export function ffmpegAvailable(ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg') {
+// integration tests where no binary is present. Where VIDEORC_REQUIRE_FFMPEG is
+// '1' (the hosted Node test job, which has the pinned one), a missing binary
+// throws, so the test file fails instead. The Rust tests read the same variable.
+export function ffmpegAvailable(
+  ffmpegPath = process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg',
+  required = process.env.VIDEORC_REQUIRE_FFMPEG === '1'
+) {
+  let runs = false
   try {
-    return spawnSync(ffmpegPath, ['-version'], { stdio: 'ignore' }).status === 0
+    runs = spawnSync(ffmpegPath, ['-version'], { stdio: 'ignore' }).status === 0
   } catch {
-    return false
+    runs = false
   }
+  if (!runs && required) {
+    throw new Error(`VIDEORC_REQUIRE_FFMPEG is set, but ${ffmpegPath} does not run`)
+  }
+  return runs
 }
 
 // Video codec args for synthetic H.264 fixtures, picked from what this ffmpeg

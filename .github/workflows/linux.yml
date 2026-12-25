@@ -184,7 +184,45 @@ jobs:
           # here; elsewhere a missing runtime skips that one test.
           VIDEORC_REQUIRE_ONNXRUNTIME: '1'
           VIDEORC_REQUIRE_POINT_OCR: '1'
+          # The runner has no FFmpeg of its own. Without the pinned one, the
+          # tests that need it (posters, sounds, video takeovers, clips, freeze
+          # search) returned at once and still counted as passed. Required, so a
+          # missing FFmpeg or encoder fails here.
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: cargo test -p videorc-backend
+
+      - name: Long FFmpeg tests (run by name)
+        # They start several FFmpegs and write whole recordings, so they are
+        # #[ignore]d in the suite above. No hosted job ran them before. Some
+        # start plain `ffmpeg` and `ffprobe`, so the pinned ones go on PATH.
+        # A renamed test, or one that cannot run, fails this step.
+        env:
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
+        run: |
+          set -o pipefail
+          export PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/linux-x64/bin:$PATH"
+          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
+            live_pipeline::tests::pipeline_runs_and_applies_a_live_edit \
+            live_render::tests::fake_recording_encodes_a_moving_source \
+            live_render::tests::capture_composite_encode_pipeline_applies_a_live_edit \
+            live_render::tests::two_source_capture_composite_encode_pipeline \
+            recording::tests::an_unindexed_interrupted_take_is_recovered_as_a_playable_mp4 \
+            recording::tests::camera_look_ffmpeg_lut_agrees_with_float_law \
+            recording::tests::plan200_real_export_has_chapters_and_one_timecode_per_take \
+            recording::tests::plan200_real_export_has_equal_frame_durations \
+            recording::tests::quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg \
+            recording::tests::real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output \
+            recording::tests::real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock \
+            recording::tests::the_scene_canvas_is_black_and_follows_the_capture \
+            repair::tests::gate_passes_a_clean_recording \
+            repair::tests::gate_repairs_a_one_sided_recording \
+            repair::tests::repairs_a_one_sided_recording_end_to_end \
+            replay_buffer::runtime_tests::real_ffmpeg_clip_keeps_every_frame_at_segment_joins \
+            replay_buffer::runtime_tests::real_ffmpeg_ring_saves_a_probed_replay_with_a_library_row \
+            session_ops::tests::real_ffmpeg_mov_import_stays_quicktime_and_probes 2>&1 | tee ffmpeg-tests.log
+          grep -q 'test result: ok\. 18 passed' ffmpeg-tests.log
 
       - name: Point word reading budget (run alone)
         # Plan 274 S5: a time limit means nothing beside the parallel suite, so

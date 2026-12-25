@@ -138,21 +138,6 @@ pub fn is_newer(kept: Option<&CamerasStatus>, next: &CamerasStatus) -> bool {
     kept.is_none_or(|kept| next.revision >= kept.revision)
 }
 
-/// The ready list with one camera switched, in the strip's order: a new one
-/// goes last. The main camera is always in it (a cut away from a main camera
-/// that isn't would close it).
-pub fn ready_ids_after(entries: &[CameraEntry], id: &str, ready: bool) -> Vec<String> {
-    let mut ids: Vec<String> = entries
-        .iter()
-        .filter(|camera| camera.ready && (camera.id != id || ready || camera.main))
-        .map(|camera| camera.id.clone())
-        .collect();
-    if ready && !ids.iter().any(|known| known == id) {
-        ids.push(id.to_string());
-    }
-    ids
-}
-
 /// Why a cut can't happen: the warning's title and its line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutRefusal {
