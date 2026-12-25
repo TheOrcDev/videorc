@@ -2,7 +2,7 @@
 //! one thread. Row zero in every texture represents the top of the picture,
 //! including in clip space (logical top maps to GL's bottom at every pass).
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -264,6 +264,12 @@ pub(crate) struct GpuCompositeOutput {
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 const FENCE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Time for practice pictures before the chip rests: for one that does not
+/// come, and for slow ones together.
+pub(crate) const PRACTICE_LIMIT: Duration = Duration::from_secs(5);
+/// A practice picture waits in slices of this, and looks in between whether
+/// it is still wanted. The driver's own limit is 2.1 s in one go.
+const PRACTICE_SLICE: Duration = Duration::from_millis(100);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
@@ -369,13 +375,13 @@ static COMPOSITOR_CLEANUP: LazyLock<Arc<CleanupTracker>> = LazyLock::new(Default
 /// Which limit the graphics chip passed, as the log names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChipLimit {
-    /// One wait inside a picture ([`FENCE_TIMEOUT`]).
+    /// One wait inside a picture that is shown ([`FENCE_TIMEOUT`]).
     Wait,
     /// A whole picture ([`COMMAND_TIMEOUT`]).
     Picture,
     /// Opening a worker ([`STARTUP_TIMEOUT`]).
     Start,
-    /// Practice pictures of a worker that is not used yet.
+    /// Practice pictures of a worker that is not used yet ([`PRACTICE_LIMIT`]).
     Practice,
     /// No limit: the driver refused something.
     Error,
@@ -444,6 +450,66 @@ pub(crate) enum PracticeOutcome {
     Lost(ChipLoss),
 }
 
+/// Nobody waits for a practice picture, so a slow one is only slow.
+fn practice_outcome(drawn: Result<(), RenderFault>, took: Duration) -> PracticeOutcome {
+    match drawn {
+        Ok(()) => PracticeOutcome::Drawn,
+        Err(RenderFault::Wait(_)) => {
+            PracticeOutcome::Lost(ChipLoss::new(ChipLimit::Practice, took))
+        }
+        Err(fault) => fault
+            .into_loss()
+            .map_or(PracticeOutcome::Rejected, PracticeOutcome::Lost),
+    }
+}
+
+/// How long a picture may wait for the chip.
+#[derive(Clone, Debug)]
+enum ChipWait {
+    /// One that is shown: [`FENCE_TIMEOUT`] for a wait, as a recording cannot
+    /// wait for it.
+    Shown,
+    /// A practice picture: until [`PRACTICE_LIMIT`] after it was handed over,
+    /// all its waits together, or until its worker is let go. An engine that
+    /// ends must not find the probe sentinel still armed by it.
+    Practice {
+        asked_at: Instant,
+        let_go: Arc<AtomicBool>,
+    },
+}
+
+impl ChipWait {
+    /// Ask `wait` for one slice after the other until the chip is done or the
+    /// time is up.
+    fn run(&self, mut wait: impl FnMut(Duration) -> u32) -> Result<(), RenderFault> {
+        let started = Instant::now();
+        loop {
+            let slice = match self {
+                Self::Shown => FENCE_TIMEOUT,
+                Self::Practice { asked_at, .. } => PRACTICE_LIMIT
+                    .saturating_sub(asked_at.elapsed())
+                    .min(PRACTICE_SLICE),
+            };
+            match wait(slice) {
+                glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => return Ok(()),
+                glow::TIMEOUT_EXPIRED => {}
+                status => {
+                    return Err(format!("pixel-pack fence wait returned {status:#x}").into());
+                }
+            }
+            let go_on = match self {
+                Self::Shown => false,
+                Self::Practice { asked_at, let_go } => {
+                    !let_go.load(Ordering::Relaxed) && asked_at.elapsed() < PRACTICE_LIMIT
+                }
+            };
+            if !go_on {
+                return Err(RenderFault::Wait(started.elapsed()));
+            }
+        }
+    }
+}
+
 struct WorkerFailure {
     reason: GpuFallbackReason,
     recycled: Vec<u8>,
@@ -454,7 +520,13 @@ type WorkerResult = Result<GpuCompositeOutput, WorkerFailure>;
 type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
     Composite(GpuCompositeRequest, mpsc::Sender<WorkerResult>),
-    Practise(GpuCompositeRequest, Instant, mpsc::Sender<PracticeAnswer>),
+    /// With the time it was handed over, and whether the worker was let go.
+    Practise(
+        GpuCompositeRequest,
+        Instant,
+        Arc<AtomicBool>,
+        mpsc::Sender<PracticeAnswer>,
+    ),
     Invalidate(mpsc::Sender<()>),
     Stop,
 }
@@ -471,6 +543,8 @@ pub(crate) struct LinuxGlCompositor {
     practice: Option<mpsc::Receiver<PracticeAnswer>>,
     /// The clearing the worker has not got to yet.
     clearing: Option<mpsc::Receiver<()>>,
+    /// Set when this handle goes: a practice picture stops waiting.
+    let_go: Arc<AtomicBool>,
 }
 
 impl LinuxGlCompositor {
@@ -558,6 +632,7 @@ impl LinuxGlCompositor {
             loss: None,
             practice: None,
             clearing: None,
+            let_go: Arc::default(),
         })
     }
 
@@ -635,7 +710,8 @@ impl LinuxGlCompositor {
             return false;
         };
         let (reply, answer) = mpsc::channel();
-        match commands.try_send(Command::Practise(request, Instant::now(), reply)) {
+        let let_go = self.let_go.clone();
+        match commands.try_send(Command::Practise(request, Instant::now(), let_go, reply)) {
             Err(mpsc::TrySendError::Full(_)) => false,
             // A worker that ended drops `reply`: the next look says so.
             Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {
@@ -684,8 +760,9 @@ impl LinuxGlCompositor {
         }
     }
 
-    /// Let go without waiting for the worker. It ends after what it is doing,
-    /// and its lease keeps the next one away until then.
+    /// Let go without waiting for the worker. It ends after what it is doing
+    /// (a practice picture stops waiting for the chip), and its lease keeps
+    /// the next one away until then.
     pub(crate) fn abandon(mut self) {
         self.healthy = false;
     }
@@ -785,11 +862,11 @@ fn run_worker(
         return Ok(());
     }
     // The first good picture, practice or not, proves the chip.
-    let mut draw = |state: &mut Renderer<'_>, request: &mut GpuCompositeRequest| {
+    let mut draw = |state: &mut Renderer<'_>, request: &mut GpuCompositeRequest, wait: ChipWait| {
         if let Some(stall) = stall {
             stall.before_picture();
         }
-        let result = state.render(request);
+        let result = state.render(request, &wait);
         if result.is_ok()
             && let Some(probe) = startup_probe.take()
             && let Err(error) = probe.finish()
@@ -801,10 +878,12 @@ fn run_worker(
     while let Ok(command) = rx.recv() {
         match command {
             Command::Composite(mut request, reply) => {
-                let result = draw(&mut state, &mut request).map_err(|fault| WorkerFailure {
-                    reason: fault.reason(),
-                    recycled: request.output_i420,
-                    loss: fault.into_loss(),
+                let result = draw(&mut state, &mut request, ChipWait::Shown).map_err(|fault| {
+                    WorkerFailure {
+                        reason: fault.reason(),
+                        recycled: request.output_i420,
+                        loss: fault.into_loss(),
+                    }
                 });
                 let lost = matches!(&result, Err(failure) if failure.loss.is_some());
                 let _ = reply.send(result);
@@ -812,19 +891,14 @@ fn run_worker(
                     break;
                 }
             }
-            Command::Practise(mut request, asked_at, reply) => {
+            Command::Practise(mut request, asked_at, let_go, reply) => {
+                let wait = ChipWait::Practice { asked_at, let_go };
                 // Only how it went is told; the picture is dropped here.
-                let outcome = match draw(&mut state, &mut request).map(drop) {
-                    Ok(()) => PracticeOutcome::Drawn,
-                    Err(fault) => fault
-                        .into_loss()
-                        .map_or(PracticeOutcome::Rejected, PracticeOutcome::Lost),
-                };
+                let drawn = draw(&mut state, &mut request, wait).map(drop);
+                let took = asked_at.elapsed();
+                let outcome = practice_outcome(drawn, took);
                 let lost = matches!(outcome, PracticeOutcome::Lost(_));
-                let _ = reply.send(PracticeAnswer {
-                    took: asked_at.elapsed(),
-                    outcome,
-                });
+                let _ = reply.send(PracticeAnswer { took, outcome });
                 if lost {
                     break;
                 }
@@ -841,6 +915,7 @@ fn run_worker(
 
 impl Drop for LinuxGlCompositor {
     fn drop(&mut self) {
+        self.let_go.store(true, Ordering::Relaxed);
         let commands = self.commands.take();
         if !self.healthy {
             drop(commands);
@@ -1716,7 +1791,7 @@ fn check_gl(gl: &glow::Context) -> Result<(), String> {
 #[derive(Debug)]
 enum RenderFault {
     Input(GpuFallbackReason),
-    /// The chip was not done after [`FENCE_TIMEOUT`].
+    /// The chip was not done when the time of [`ChipWait`] was up.
     Wait(Duration),
     Driver(String),
 }
@@ -1817,6 +1892,7 @@ impl<'g> PackBuffer<'g> {
         &mut self,
         i420: &mut Vec<u8>,
         preview: &mut Option<Vec<u8>>,
+        wait: &ChipWait,
     ) -> Result<(), RenderFault> {
         let Some((fence, transfer)) = self.pending.take() else {
             return Ok(());
@@ -1830,18 +1906,15 @@ impl<'g> PackBuffer<'g> {
         };
         out.reserve(transfer.row * transfer.rows);
         unsafe {
-            let asked_at = Instant::now();
-            let status = gl.client_wait_sync(
-                fence,
-                glow::SYNC_FLUSH_COMMANDS_BIT,
-                FENCE_TIMEOUT.as_nanos() as i32,
-            );
+            let waited = wait.run(|slice| {
+                gl.client_wait_sync(
+                    fence,
+                    glow::SYNC_FLUSH_COMMANDS_BIT,
+                    slice.as_nanos() as i32,
+                )
+            });
             gl.delete_sync(fence);
-            match status {
-                glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => {}
-                glow::TIMEOUT_EXPIRED => return Err(RenderFault::Wait(asked_at.elapsed())),
-                _ => return Err(format!("pixel-pack fence wait returned {status:#x}").into()),
-            }
+            waited?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffer));
             let ptr =
                 gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, bytes as i32, glow::MAP_READ_BIT);
@@ -2463,6 +2536,7 @@ impl<'g> Renderer<'g> {
     fn render(
         &mut self,
         request: &mut GpuCompositeRequest,
+        wait: &ChipWait,
     ) -> Result<GpuCompositeOutput, RenderFault> {
         if self.generation != Some(request.privacy_generation) {
             self.clear_sources();
@@ -2484,13 +2558,14 @@ impl<'g> Renderer<'g> {
         {
             return Err(RenderFault::Input(GpuFallbackReason::InvalidInput));
         }
-        self.render_frame(request, canvas)
+        self.render_frame(request, canvas, wait)
     }
 
     fn render_frame(
         &mut self,
         request: &mut GpuCompositeRequest,
         canvas: Size,
+        wait: &ChipWait,
     ) -> Result<GpuCompositeOutput, RenderFault> {
         let started = Instant::now();
         let mut hits = 0;
@@ -2594,12 +2669,12 @@ impl<'g> Renderer<'g> {
                 preview: plane == 3,
             })?;
             if plane > 0 {
-                self.pbos[(plane - 1) % 2].collect(i420, &mut preview)?;
+                self.pbos[(plane - 1) % 2].collect(i420, &mut preview, wait)?;
             }
             readback += before.elapsed();
         }
         let before = Instant::now();
-        self.pbos[(passes - 1) % 2].collect(i420, &mut preview)?;
+        self.pbos[(passes - 1) % 2].collect(i420, &mut preview, wait)?;
         readback += before.elapsed();
         let render = started.elapsed().saturating_sub(upload + readback);
         Ok(GpuCompositeOutput {
@@ -2867,6 +2942,7 @@ mod tests {
                 loss: None,
                 practice: None,
                 clearing: None,
+                let_go: Arc::default(),
             };
             // The first call encounters the send error. The second is already unhealthy.
             for _ in 0..2 {
@@ -2904,6 +2980,7 @@ mod tests {
             loss: None,
             practice: None,
             clearing: None,
+            let_go: Arc::default(),
         };
         let frame = request((1, 1), layer((1, 1), vec![0; 4]), None, 0);
         assert!(matches!(
@@ -2941,6 +3018,7 @@ mod tests {
             loss: None,
             practice: None,
             clearing: None,
+            let_go: Arc::default(),
         };
         let started = Instant::now();
         drop(compositor);
@@ -2996,7 +3074,7 @@ mod tests {
         let mut worker = start_fake(&cleanup, move |rx| {
             while let Ok(command) = rx.recv() {
                 match command {
-                    Command::Practise(request, _, reply) => {
+                    Command::Practise(request, _, _, reply) => {
                         let _ = seen.send(("practise", request.privacy_generation));
                         let _ = busy.recv();
                         let _ = reply.send(PracticeAnswer {
@@ -3033,6 +3111,85 @@ mod tests {
         assert!(cleanup.acquire(Duration::ZERO).is_none());
         release.send(()).unwrap();
         assert!(cleanup.acquire(Duration::from_secs(20)).is_some());
+    }
+
+    #[test]
+    fn a_practice_picture_may_take_far_longer_than_a_shown_one() {
+        let practice = |asked_at| ChipWait::Practice {
+            asked_at,
+            let_go: Arc::default(),
+        };
+        // The chip is done in the eighth slice, after 700 ms.
+        let done_in_the_eighth = |slices: &mut Vec<Duration>, slice| {
+            slices.push(slice);
+            match slices.len() {
+                8 => glow::CONDITION_SATISFIED,
+                _ => glow::TIMEOUT_EXPIRED,
+            }
+        };
+        let mut slices = Vec::new();
+        let shown = ChipWait::Shown.run(|slice| done_in_the_eighth(&mut slices, slice));
+        assert!(matches!(shown, Err(RenderFault::Wait(_))));
+        assert_eq!(slices, [FENCE_TIMEOUT]);
+        slices.clear();
+        practice(Instant::now())
+            .run(|slice| done_in_the_eighth(&mut slices, slice))
+            .unwrap();
+        assert_eq!(slices, [PRACTICE_SLICE; 8]);
+        // One that never comes ends at the limit, counted from handing it
+        // over, whichever of its waits that is.
+        let asked_at = Instant::now() - (PRACTICE_LIMIT - Duration::from_millis(250));
+        let never = practice(asked_at).run(|slice| {
+            assert!(slice <= PRACTICE_SLICE);
+            thread::sleep(slice);
+            glow::TIMEOUT_EXPIRED
+        });
+        assert!(matches!(never, Err(RenderFault::Wait(_))));
+        let took = asked_at.elapsed();
+        assert!(took >= PRACTICE_LIMIT);
+        let PracticeOutcome::Lost(loss) = practice_outcome(never, took) else {
+            panic!("a picture that never comes is a loss");
+        };
+        assert_eq!((loss.limit, loss.waited), (ChipLimit::Practice, took));
+        // A driver that refuses to wait is not asked again.
+        let mut asked = 0;
+        let refused = practice(Instant::now()).run(|_| {
+            asked += 1;
+            glow::WAIT_FAILED
+        });
+        assert!(matches!(refused, Err(RenderFault::Driver(_))));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_worker_that_is_let_go_stops_waiting_for_its_practice_picture() {
+        // `close` is the end of a run, and may be the end of the engine: the
+        // probe sentinel goes with the worker, so the worker has to go.
+        for close in [true, false] {
+            let cleanup = Arc::new(CleanupTracker::default());
+            let (waiting, is_waiting) = mpsc::channel();
+            let mut worker = start_fake(&cleanup, move |rx| {
+                let Ok(Command::Practise(_, asked_at, let_go, _)) = rx.recv() else {
+                    panic!("a practice picture comes first");
+                };
+                let _ = ChipWait::Practice { asked_at, let_go }.run(|slice| {
+                    let _ = waiting.send(());
+                    thread::sleep(slice);
+                    glow::TIMEOUT_EXPIRED
+                });
+            })
+            .unwrap();
+            assert!(worker.practise(small_request(1)));
+            is_waiting.recv().unwrap();
+            let let_go_at = Instant::now();
+            if close {
+                drop(worker);
+            } else {
+                worker.abandon();
+            }
+            assert!(cleanup.acquire(PRACTICE_LIMIT).is_some());
+            assert!(let_go_at.elapsed() < PRACTICE_LIMIT / 2);
+        }
     }
 
     #[test]

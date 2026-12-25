@@ -17,16 +17,14 @@ use super::{
 };
 use crate::linux_gl_compositor::{
     ChipLimit, ChipLoss, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
-    GpuLayer, LinuxGlCompositor, OpenFailure, PracticeAnswer, PracticeOutcome,
+    GpuLayer, LinuxGlCompositor, OpenFailure, PRACTICE_LIMIT, PracticeAnswer, PracticeOutcome,
 };
 use crate::screen_privacy::ScreenPrivacyView;
 
 /// Good practice pictures in a row before the chip draws the program.
 const GOOD_PRACTICES: u32 = 3;
-/// Time spent on slow practice pictures before the chip rests.
-const PRACTICE_LIMIT: Duration = Duration::from_secs(5);
 /// A practice picture slower than this is a slow chip, however slow the
-/// processor is: one wait inside a picture may take 250 ms.
+/// processor is: one wait inside a shown picture may take 250 ms.
 const PRACTICE_SLOW: Duration = Duration::from_millis(100);
 /// The chip answers well, but the processor is quicker for this scene (one
 /// camera in 4K is only copied): how long until the next practice pictures.
