@@ -2848,7 +2848,7 @@ fn classify_bridge_frame(last_fed: Option<u64>, fed: Option<u64>) -> BridgeFrame
 /// NVENC stall is waited out for up to 250 ms
 /// ([`MEDIA_FOUNDATION_WRITER_INPUT_CREDIT_FLOOR`]), and of 78 hosted Mac
 /// takes the whole ones ran up to 409 ms behind (2026-12-25).
-const ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD: Duration = Duration::from_millis(500);
+const ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD: Duration = Duration::from_millis(1000);
 
 /// A slow encoder leaves a gap every second or so: the log names the first one
 /// and then the total at most this often.
@@ -5072,6 +5072,24 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         initial_bridge_wait_sequence(video_output, frame_store.as_ref());
     let mut consecutive_repeated_frames = 0_u64;
     let mut iso_content_clock_missed_ticks = 0_u64;
+    let trial_directory = std::env::var_os("TRIAL_TRACE_DIR").map(PathBuf::from);
+    let trial_start = Instant::now();
+    let mut trial_trace = String::new();
+    // "6000:1300" = 6 s after this writer started it stands still for 1.3 s, once.
+    let mut trial_stall = std::env::var("TRIAL_WRITER_STALL").ok().and_then(|value| {
+        let (at, length) = value.split_once(':')?;
+        Some((at.parse::<u64>().ok()?, length.parse::<u64>().ok()?))
+    });
+    // "6000:10000:50" = from 6 s on, for 10 s, every picture takes this writer at least 50 ms.
+    let trial_slow: Vec<u64> = std::env::var("TRIAL_WRITER_SLOW")
+        .map(|value| {
+            value
+                .split(':')
+                .filter_map(|part| part.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut trial_last_picture = Instant::now();
     #[cfg(test)]
     let trace_directory = start_barrier
         .as_ref()
@@ -6030,6 +6048,35 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                     .map(|clock| test_source_iso_trace_ms(clock.content_at)),
             });
         }
+        if trial_directory.is_some()
+            && let Some(frame) = fed.as_ref()
+        {
+            let taken_ms = trial_start.elapsed().as_secs_f64() * 1000.0;
+            let age_ms = frame.captured_at.elapsed().as_secs_f64() * 1000.0;
+            trial_trace.push_str(&format!(
+                "{} {} {:.1} {:.1}\n",
+                sequence.saturating_sub(1),
+                frame.sequence,
+                taken_ms - age_ms,
+                taken_ms
+            ));
+        }
+        if let Some((at, length)) = trial_stall
+            && trial_start.elapsed() >= Duration::from_millis(at)
+        {
+            trial_stall = None;
+            tracing::warn!(at, length, "trial: the writer stands still");
+            thread::sleep(Duration::from_millis(length));
+        }
+        if let [at, length, each] = trial_slow[..] {
+            let now = trial_start.elapsed();
+            if now >= Duration::from_millis(at) && now < Duration::from_millis(at + length) {
+                thread::sleep(
+                    Duration::from_millis(each).saturating_sub(trial_last_picture.elapsed()),
+                );
+            }
+            trial_last_picture = Instant::now();
+        }
         compositor_wait_times_ms.push(compositor_wait_started_at.elapsed().as_secs_f64() * 1000.0);
         #[cfg(target_os = "windows")]
         let direct_sequence = direct_d3d11_frame.as_ref().map(|frame| frame.sequence);
@@ -6918,6 +6965,13 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         ) {
             tracing::warn!(%error, "could not persist source ISO runtime timing evidence");
         }
+    }
+    if let Some(directory) = trial_directory {
+        let name = fifo_path.file_name().unwrap_or_default().to_string_lossy();
+        let _ = std::fs::write(
+            directory.join(format!("trace-{name}.txt")),
+            format!("{target_fps}\n{trial_trace}"),
+        );
     }
     if iso_content_clock_missed_ticks > 0 {
         tracing::warn!(
