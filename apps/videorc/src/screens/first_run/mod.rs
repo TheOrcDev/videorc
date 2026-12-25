@@ -371,12 +371,14 @@ impl FirstRunScreen {
         logger: Logger,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
-        let levels = studio.mic_levels();
+        // Made here, before `try_auto_show` reads the settings: made by the
+        // task, they count everything up to its first turn as seen. Settings
+        // that loaded in between were never looked at, and the start stood
+        // still until something else changed.
+        let mut studio_rx = studio.watch();
+        let mut levels_rx = studio.mic_levels();
+        let mut platforms_rx = studio.platforms();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut levels_rx = levels;
-            let mut platforms_rx = studio_watch.platforms();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
@@ -3256,5 +3258,72 @@ mod tests {
             shell_surface_for(false, true, false),
             ShellSurface::Workspace
         );
+    }
+
+    /// Seen on Windows, one start in five: "Starting Videorc…" for good. The
+    /// settings loaded before the screen's task had its first turn, and with
+    /// the microphone off nothing changed after them.
+    #[gpui::test]
+    fn the_start_goes_on_with_settings_that_loaded_before_it_listened(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use serde_json::{Value, json};
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Logger, Studio};
+
+        use super::{FirstRunScreen, Permissions, fr};
+        use crate::test_backend;
+
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let done = json!({
+            "version": 2, "status": "done", "updatedAt": "2026-12-25T00:00:00.000Z",
+        });
+        let bootstrap = runtime.block_on(test_backend::start(Arc::new(Mutex::new(
+            move |method: &str, _: &Value| match method {
+                "ui.settings.get" => Ok(json!({
+                    "revision": 1,
+                    "localStorageMigrated": true,
+                    "entries": { fr::FIRST_RUN_KEY: done.to_string() },
+                })),
+                _ => Err(test_backend::not_here()),
+            },
+        ))));
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let screen = cx.new(|cx| {
+            FirstRunScreen::new(
+                studio.clone(),
+                Permissions::for_tests(runtime.handle()),
+                runtime.handle().clone(),
+                Logger::new(None, false),
+                cx,
+            )
+        });
+        let surface = |cx: &TestAppContext| screen.read_with(cx, |it, _| it.shell_surface());
+        assert_eq!(surface(cx), ShellSurface::Placeholder);
+
+        // The screen's task has had no turn yet: this test gives the first.
+        runtime.spawn(studio.clone().drive(events));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !studio.snapshot().settings.hydrated {
+            assert!(Instant::now() < deadline, "the settings never loaded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // And from here on nothing changes any more.
+        drop(entered);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(surface(cx), ShellSurface::Workspace);
     }
 }
