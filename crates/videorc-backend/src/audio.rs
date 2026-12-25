@@ -396,6 +396,10 @@ pub struct AudioCaptureStats {
     // Plan 200 A3: the device-side sample rate read when the input opened
     // (f64 bits; 0 = not read). Never reset: it describes the device.
     device_sample_rate_bits: AtomicU64,
+    // How old the first sample of a buffer is when the capture hands it over,
+    // by its own stamp, in microseconds: the delay the driver reports and the
+    // buffer's length. 0 = not known. Never reset: it describes the device.
+    hand_over_age_micros: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -419,6 +423,20 @@ impl AudioCaptureStats {
     pub(crate) fn record_device_sample_rate(&self, rate: f64) {
         self.device_sample_rate_bits
             .store(rate.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The most a buffer's first sample was old when it was handed over.
+    /// Zero where the capture doesn't know it.
+    pub(crate) fn hand_over_age(&self) -> Duration {
+        Duration::from_micros(self.hand_over_age_micros.load(Ordering::Relaxed))
+    }
+
+    /// Lock-free, for the realtime callback. `age` is what the driver reports
+    /// plus the buffer, never a measured time: a busy computer must not count.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn record_hand_over_age(&self, age: Duration) {
+        self.hand_over_age_micros
+            .fetch_max(age.as_micros() as u64, Ordering::Relaxed);
     }
 
     pub fn dropped_frames(&self) -> u64 {
@@ -1224,7 +1242,9 @@ impl FoldPlan {
 /// Upper bound for CoreAudio input HAL latency compensation
 /// (`kAudioDevicePropertyLatency` + `kAudioDevicePropertySafetyOffset` +
 /// `kAudioStreamPropertyLatency`). Clamping guards against misreporting
-/// virtual audio drivers while covering real USB, built-in, and Bluetooth mics.
+/// virtual audio drivers while covering real USB, built-in, and Bluetooth
+/// mics. A microphone whose sound is then too old for the session's mix is
+/// placed later there, by what is missing (`MicrophoneRoom`).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_millis(250);
 
@@ -1237,11 +1257,14 @@ struct CoreAudioInputHalLatency {
     device_latency_frames: u32,
     safety_offset_frames: u32,
     stream_latency_frames: u32,
+    /// What the driver reports, for the log.
+    reported: Duration,
+    /// What a buffer is stamped back by: `reported`, within the bound.
     total: Duration,
 }
 
 /// Converts CoreAudio input HAL latency components (in frames at the device's
-/// nominal `sample_rate_hz`) into a safely clamped [`Duration`].
+/// nominal `sample_rate_hz`) into the [`Duration`] the driver reports.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn coreaudio_input_hal_latency_duration(
     device_latency_frames: u32,
@@ -1258,17 +1281,13 @@ fn coreaudio_input_hal_latency_duration(
     if total_frames == 0 {
         return Duration::ZERO;
     }
-    let seconds = total_frames as f64 / sample_rate_hz;
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return Duration::ZERO;
-    }
-    Duration::from_secs_f64(seconds).min(MAX_COREAUDIO_INPUT_HAL_LATENCY)
+    Duration::try_from_secs_f64(total_frames as f64 / sample_rate_hz).unwrap_or(Duration::ZERO)
 }
 
 /// Backs out input HAL hardware latency from a callback arrival instant while
 /// clamping safely so subtraction never underflows or exceeds the cap.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
+pub(crate) fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
     let clamped = hal_latency.min(MAX_COREAUDIO_INPUT_HAL_LATENCY);
     callback_at.checked_sub(clamped).unwrap_or(callback_at)
 }
@@ -1817,7 +1836,9 @@ fn start_platform_audio_source(
         device_latency_frames = hal_latency.device_latency_frames,
         safety_offset_frames = hal_latency.safety_offset_frames,
         stream_latency_frames = hal_latency.stream_latency_frames,
+        reported_latency_ms = hal_latency.reported.as_millis() as u64,
         hal_latency_ms = hal_latency.total.as_millis() as u64,
+        cut_to_bound = hal_latency.reported > hal_latency.total,
         "CoreAudio input HAL latency queried"
     );
     let callback_hal_latency = hal_latency.total;
@@ -1845,6 +1866,7 @@ fn start_platform_audio_source(
             let frame_count = frame.samples.len() / usize::from(NATIVE_AUDIO_CHANNELS);
             frame_cursor = frame_cursor.saturating_add(frame_count as u64);
             callback_stats.record_captured_frames(frame_count as u64);
+            callback_stats.record_hand_over_age(callback_hal_latency + frame.duration());
             // Plan 092: the standby meter's window. One pass, no allocation.
             let (peak, sum_squares) = frame
                 .samples
@@ -2008,7 +2030,7 @@ fn coreaudio_first_input_stream_latency_frames(device_id: u32) -> u32 {
 
 /// Queries `kAudioDevicePropertyLatency`, `kAudioDevicePropertySafetyOffset`,
 /// and the first input stream's `kAudioStreamPropertyLatency` for a CoreAudio
-/// input device, converting the sum to a safely clamped [`Duration`].
+/// input device: the sum as reported, and clamped for stamping.
 #[cfg(target_os = "macos")]
 fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudioInputHalLatency {
     use objc2_core_audio::{
@@ -2029,7 +2051,7 @@ fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudio
     )
     .unwrap_or(0);
     let stream_latency_frames = coreaudio_first_input_stream_latency_frames(device_id);
-    let total = coreaudio_input_hal_latency_duration(
+    let reported = coreaudio_input_hal_latency_duration(
         device_latency_frames,
         safety_offset_frames,
         stream_latency_frames,
@@ -2039,7 +2061,8 @@ fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudio
         device_latency_frames,
         safety_offset_frames,
         stream_latency_frames,
-        total,
+        reported,
+        total: reported.min(MAX_COREAUDIO_INPUT_HAL_LATENCY),
     }
 }
 
@@ -3392,7 +3415,7 @@ mod tests {
     }
 
     #[test]
-    fn coreaudio_input_hal_latency_converts_frames_and_clamps() {
+    fn coreaudio_input_hal_latency_converts_frames() {
         assert_eq!(
             coreaudio_input_hal_latency_duration(0, 0, 0, 48_000.0),
             Duration::ZERO
@@ -3407,13 +3430,18 @@ mod tests {
             coreaudio_input_hal_latency_duration(300, 100, 41, 44_100.0),
             Duration::from_millis(10)
         );
-        // Misreporting virtual driver clamps cleanly without u32/u64 overflow.
+        // The log gets what a driver reports, past the bound too, and
+        // nonsense converts without overflow.
         assert_eq!(
-            coreaudio_input_hal_latency_duration(u32::MAX, u32::MAX, u32::MAX, 48_000.0),
-            MAX_COREAUDIO_INPUT_HAL_LATENCY
+            coreaudio_input_hal_latency_duration(14_400, 0, 0, 48_000.0),
+            Duration::from_millis(300)
+        );
+        assert!(
+            coreaudio_input_hal_latency_duration(u32::MAX, u32::MAX, u32::MAX, 48_000.0)
+                > MAX_COREAUDIO_INPUT_HAL_LATENCY
         );
         // Invalid sample rates fail safe to zero.
-        for bad_rate in [0.0, -48_000.0, f64::NAN, f64::INFINITY] {
+        for bad_rate in [0.0, -48_000.0, f64::NAN, f64::INFINITY, 1e-300] {
             assert_eq!(
                 coreaudio_input_hal_latency_duration(240, 48, 48, bad_rate),
                 Duration::ZERO
@@ -3425,11 +3453,12 @@ mod tests {
     fn compensate_capture_instant_backs_out_hal_latency_and_clamps() {
         let base = Instant::now();
         let callback_at = base + Duration::from_secs(1);
-        let compensated = compensate_capture_instant(callback_at, Duration::from_millis(12));
-        assert_eq!(
-            callback_at.duration_since(compensated),
-            Duration::from_millis(12)
-        );
+        // A microphone that reports less than the bound is stamped back by
+        // exactly what it reports.
+        for reported in (0..=250).map(Duration::from_millis) {
+            let compensated = compensate_capture_instant(callback_at, reported);
+            assert_eq!(callback_at.duration_since(compensated), reported);
+        }
         let clamped = compensate_capture_instant(callback_at, Duration::from_secs(5));
         assert_eq!(
             callback_at.duration_since(clamped),

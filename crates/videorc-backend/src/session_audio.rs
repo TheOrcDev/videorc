@@ -3239,6 +3239,48 @@ impl Placement {
     }
 }
 
+/// What a buffer has to spare beyond the mix's wait: a capture callback is not
+/// exact. Kept small, since it is how much later than its picture a microphone
+/// at the very edge is heard.
+const MICROPHONE_ARRIVAL_SPARE: Duration = Duration::from_millis(5);
+
+/// What decides how late a microphone's buffers may reach the mix.
+#[derive(Debug, Clone, Copy)]
+struct MicrophoneRoom {
+    playout_delay: Duration,
+    /// The microphone's bus delay (plan 069 decision 8), in frames.
+    delay_frames: u64,
+    /// How far past the chunk being written the bus reads.
+    ahead: Duration,
+}
+impl MicrophoneRoom {
+    fn new(playout_delay: Duration, delay_frames: u64, denoise: bool) -> Self {
+        Self {
+            playout_delay,
+            delay_frames,
+            ahead: if denoise {
+                MICROPHONE_DENOISE_PLAYOUT_HEADROOM
+            } else {
+                Duration::ZERO
+            },
+        }
+    }
+
+    /// The bus delay for a microphone whose buffers are `age` old (their first
+    /// sample) when they are handed over: its own, and only what is missing for
+    /// them to arrive before the cursor. With a driver that reports a long
+    /// delay every buffer would otherwise be dropped and the take silent.
+    fn delay_frames_for(&self, age: Duration) -> u64 {
+        if age.is_zero() {
+            return self.delay_frames;
+        }
+        let needed = age + self.ahead + MICROPHONE_ARRIVAL_SPARE;
+        let missing = needed.saturating_sub(self.playout_delay);
+        self.delay_frames
+            .max((missing.as_micros() as u64 * 48).div_ceil(1_000))
+    }
+}
+
 /// When a source last delivered a buffer, was live, and placed audio (plan
 /// 075). Live includes buffers refused only because the output fell behind:
 /// the source kept time, so it is not lost.
@@ -3808,7 +3850,7 @@ fn ingest_pending(
     clock: &mut Option<SourceClock>,
     generation: u64,
     placement: Placement,
-    delay_frames: u64,
+    delay_frames: impl Fn() -> u64,
     stats: &AudioCaptureStats,
     totals: &AudioCaptureStats,
     activity: &mut SourceActivity,
@@ -3831,6 +3873,10 @@ fn ingest_pending(
                 let Some(frame) = trimmed.frame else {
                     continue;
                 };
+                // Read for this very frame: the capture tells its age before it
+                // hands the frame over, and the microphone may have changed
+                // since the pass began.
+                let delay_frames = delay_frames();
                 let clock = clock.get_or_insert_with(|| {
                     let clock = SourceClock::new(&frame, epoch).with_delay(delay_frames);
                     tracing::info!(
@@ -3841,6 +3887,7 @@ fn ingest_pending(
                     );
                     clock
                 });
+                clock.raise_delay(delay_frames);
                 let Some((start, frames)) = clock.interval(&frame) else {
                     let frames = frame.frame_count() as u64;
                     timeline.counters.discarded_frames += frames;
@@ -4657,6 +4704,12 @@ impl SourceClock {
         self
     }
 
+    /// Raises the bus delay, never lowers it: a lower one would replay time
+    /// that is already written.
+    fn raise_delay(&mut self, delay_frames: u64) {
+        self.delay_frames = self.delay_frames.max(delay_frames);
+    }
+
     fn interval(&mut self, frame: &AudioFrame) -> Option<(u64, usize)> {
         if self
             .last_timestamp
@@ -4866,6 +4919,7 @@ struct PendingHandoff {
     lost: bool,
     old_ramped_down: bool,
     delay_frames: u64,
+    room: Option<MicrophoneRoom>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4923,7 +4977,19 @@ impl PendingHandoff {
             lost: false,
             old_ramped_down: false,
             delay_frames: 0,
+            room: None,
         }
+    }
+
+    /// A candidate whose buffers are handed over late lands where they still
+    /// fit. It must cover the chunk after the one being written
+    /// ([`Self::action`]), so the bus reads at least that far ahead of it.
+    fn with_room(mut self, room: MicrophoneRoom) -> Self {
+        self.room = Some(MicrophoneRoom {
+            ahead: room.ahead.max(CHUNK_DURATION),
+            ..room
+        });
+        self
     }
 
     /// The candidate microphone lands on the same bus delay as the one it
@@ -4938,12 +5004,10 @@ impl PendingHandoff {
     }
 
     fn poll(&mut self, epoch: Instant, now: Instant) {
-        let Some(receiver) = self
-            .command
-            .candidate
-            .as_ref()
-            .and_then(|candidate| candidate.receiver.as_ref())
-        else {
+        let Some(candidate) = self.command.candidate.as_ref() else {
+            return;
+        };
+        let Some(receiver) = candidate.receiver.as_ref() else {
             return;
         };
         loop {
@@ -4953,10 +5017,13 @@ impl PendingHandoff {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
                     }
-                    let delay_frames = self.delay_frames;
+                    let delay_frames = self.room.map_or(self.delay_frames, |room| {
+                        room.delay_frames_for(candidate.stats.hand_over_age())
+                    });
                     let clock = self.clock.get_or_insert_with(|| {
                         SourceClock::new(&frame, epoch).with_delay(delay_frames)
                     });
+                    clock.raise_delay(delay_frames);
                     let Some((start, frames)) = clock.interval(&frame) else {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
@@ -6678,6 +6745,21 @@ fn run_bus_owned(
             drain
         }
     };
+    let microphone_room = || {
+        MicrophoneRoom::new(
+            playout_delay,
+            timing.microphone_delay_frames,
+            settings.load().noise_suppression
+                == crate::protocol::MicrophoneNoiseSuppression::Rnnoise,
+        )
+    };
+    let hand_over_age = |stats: &Option<Arc<AudioCaptureStats>>| {
+        stats
+            .as_ref()
+            .map_or(Duration::ZERO, |stats| stats.hand_over_age())
+    };
+    // The microphone's delay as last seen, to log it when it rises.
+    let mut logged_delay = timing.microphone_delay_frames;
     loop {
         if stop.load(Ordering::Acquire) {
             let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
@@ -6737,7 +6819,8 @@ fn run_bus_owned(
                     epoch,
                     Instant::now(),
                 )
-                .with_delay(timing.microphone_delay_frames, playout_delay),
+                .with_delay(timing.microphone_delay_frames, playout_delay)
+                .with_room(microphone_room()),
             );
         }
         if let Some(pending) = pending.as_mut() {
@@ -6802,11 +6885,20 @@ fn run_bus_owned(
                 &mut clock,
                 generation,
                 placement,
-                timing.microphone_delay_frames,
+                || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
                 &stats,
                 &totals,
                 &mut activity,
             );
+            let microphone_delay =
+                microphone_room().delay_frames_for(hand_over_age(&producer_stats));
+            if microphone_delay > logged_delay {
+                tracing::info!(
+                    later_ms = (microphone_delay - timing.microphone_delay_frames) as f64 / 48.0,
+                    "Microphone buffers older than the mix waits are placed this much later."
+                );
+            }
+            logged_delay = microphone_delay;
             loss_reason = microphone_loss_reason(
                 disconnected,
                 activity.arrival.elapsed(),
@@ -7388,7 +7480,7 @@ fn run_bus_owned(
                     &mut clock,
                     generation,
                     placement,
-                    timing.microphone_delay_frames,
+                    || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
                     &stats,
                     &totals,
                     &mut activity,
@@ -8730,7 +8822,7 @@ mod tests {
                 output_behind: false,
                 kept_pace: false,
             },
-            0,
+            || 0,
             &stats,
             &totals,
             &mut SourceActivity::new(now),
@@ -8776,7 +8868,7 @@ mod tests {
                 output_behind: false,
                 kept_pace: false,
             },
-            0,
+            || 0,
             &stats,
             &AudioCaptureStats::default(),
             &mut activity,
@@ -8958,6 +9050,216 @@ mod tests {
             channels: NATIVE_AUDIO_CHANNELS,
             samples: vec![value; count * 2],
         }
+    }
+
+    /// One microphone through the clock and the timeline, two seconds long,
+    /// with the bus's passes and the driver's callbacks at their own times.
+    struct Heard {
+        delay_frames: u64,
+        placed: u64,
+        cut: u64,
+        /// Frames missing after the first one, as the chunk (or the noise
+        /// reduction ahead of it) was read.
+        holes: u64,
+    }
+
+    fn hear(
+        reported_ms: u64,
+        buffer: usize,
+        denoise: bool,
+        with_room: bool,
+        phase_ms: u64,
+    ) -> Heard {
+        let epoch = Instant::now();
+        let age = Duration::from_millis(reported_ms.min(250)) + frame(0.0, buffer).duration();
+        let room = MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, denoise);
+        let delay_frames = if with_room {
+            room.delay_frames_for(age)
+        } else {
+            0
+        };
+        let ahead = if denoise {
+            crate::microphone_denoise::DELAY_SAMPLES as u64
+        } else {
+            0
+        };
+        let mut timeline = AudioTimeline::new();
+        let mut clock = None;
+        let mut heard = Heard {
+            delay_frames,
+            placed: 0,
+            cut: 0,
+            holes: 0,
+        };
+        let mut callback = 0_u64;
+        for pass in 1..=230_u64 {
+            let at = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + CHUNK_DURATION * pass as u32;
+            loop {
+                let done = (callback + 1) * buffer as u64;
+                // `phase_ms` off the bus's own 10 ms grid.
+                let callback_at = epoch
+                    + Duration::from_millis(300 + phase_ms)
+                    + Duration::from_micros(done * 1_000_000 / 48_000);
+                if callback_at > at {
+                    break;
+                }
+                let mut packet = frame(0.25, buffer);
+                packet.timestamp_micros = callback * buffer as u64 * 1_000_000 / 48_000;
+                packet.captured_at = crate::audio::compensate_capture_instant(
+                    callback_at,
+                    Duration::from_millis(reported_ms),
+                );
+                let clock = clock.get_or_insert_with(|| SourceClock::new(&packet, epoch));
+                clock.raise_delay(delay_frames);
+                let (start, frames) = clock.interval(&packet).unwrap();
+                timeline.push_outcome_at(0, start, resample_frame(packet, frames), 0);
+                callback += 1;
+            }
+            let read = timeline.peek_source(timeline.cursor() + ahead, None);
+            for captured in read.captured {
+                if captured {
+                    heard.placed += 1;
+                } else if heard.placed > 0 {
+                    heard.holes += 1;
+                }
+            }
+            timeline.render_with_provenance();
+        }
+        heard.cut = timeline.losses().discarded_overlap;
+        heard
+    }
+
+    /// A Mac microphone's buffers are stamped back by the input latency its
+    /// driver reports. One that reports a great deal (or nonsense) must not
+    /// land behind the mix's cursor: every buffer was dropped and the whole
+    /// recording silent, with nothing to re-anchor to.
+    #[test]
+    fn a_microphone_that_reports_a_long_latency_is_still_heard() {
+        for denoise in [false, true] {
+            for buffer in [128, 480, 512, 1_024] {
+                for (phase_ms, reported) in (0..=250)
+                    .step_by(10)
+                    .chain([114, 116, 134, 136, 149, 151, 5_000])
+                    .flat_map(|reported| [0, 3, 5, 9].map(|phase_ms| (phase_ms, reported)))
+                {
+                    let heard = hear(reported, buffer, denoise, true, phase_ms);
+                    assert!(
+                        heard.placed > 48_000 && heard.cut == 0 && heard.holes == 0,
+                        "{reported} ms, {buffer} frames, denoise {denoise}, phase {phase_ms}: \
+                         placed {}, cut {}, holes {}",
+                        heard.placed,
+                        heard.cut,
+                        heard.holes
+                    );
+                }
+            }
+        }
+        // The fault: without the room the same microphone is silent.
+        assert_eq!(hear(165, 480, false, false, 3).placed, 0);
+        assert_eq!(hear(145, 480, true, false, 3).placed, 0);
+        // And one that fits is whole without it, so it needs no change.
+        let fits = hear(135, 480, false, false, 3);
+        assert!(fits.placed > 48_000 && fits.cut == 0 && fits.holes == 0);
+    }
+
+    /// A microphone moves only by what does not fit: in time up to the edge,
+    /// and past it later by exactly the milliseconds past it.
+    #[test]
+    fn a_microphone_is_placed_later_only_by_what_does_not_fit() {
+        for denoise in [false, true] {
+            for buffer in [128, 480, 512, 1_024] {
+                let room = MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, denoise);
+                for reported in (0..=80).map(Duration::from_millis) {
+                    let age = reported + frame(0.0, buffer).duration();
+                    assert_eq!(
+                        room.delay_frames_for(age),
+                        0,
+                        "{reported:?}, {buffer} frames"
+                    );
+                }
+            }
+        }
+        // 150 ms of wait, less a 10 ms buffer and 5 ms to spare, and the 20 ms
+        // noise reduction reads ahead.
+        for (denoise, edge) in [(false, 135), (true, 115)] {
+            for (reported, later_ms) in [
+                (edge - 1, 0),
+                (edge, 0),
+                (edge + 1, 1),
+                (edge + 2, 2),
+                (250, 250 - edge),
+                (5_000, 250 - edge),
+            ] {
+                assert_eq!(
+                    hear(reported, 480, denoise, true, 3).delay_frames,
+                    later_ms * 48,
+                    "{reported} ms reported, denoise {denoise}"
+                );
+            }
+        }
+        // A positive microphone offset is room already: only the rest is added.
+        let room =
+            |delay_frames| MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, delay_frames, false);
+        let age = Duration::from_millis(200);
+        assert_eq!(room(0).delay_frames_for(age), 55 * 48);
+        assert_eq!(room(20 * 48).delay_frames_for(age), 55 * 48);
+        assert_eq!(room(100 * 48).delay_frames_for(age), 100 * 48);
+        // A capture that doesn't say (Windows, Linux) keeps its delay.
+        assert_eq!(room(7).delay_frames_for(Duration::ZERO), 7);
+    }
+
+    /// The delay is asked for once a frame is taken in, never before: the
+    /// capture tells its age just before it hands over its first frame.
+    #[test]
+    fn the_microphone_delay_is_read_with_each_frame_it_is_for() {
+        let now = Instant::now();
+        let epoch = now - Duration::from_millis(500);
+        let (sender, receiver) = mpsc::channel();
+        for (index, ago_ms) in [(0, 100), (1, 90)] {
+            let mut packet = frame(0.25, 480);
+            packet.timestamp_micros = index * 10_000;
+            packet.captured_at = now - Duration::from_millis(ago_ms);
+            sender.send(packet).unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let mut timeline = AudioTimeline::new();
+        timeline.cursor = 350 * 48;
+        ingest_pending(
+            &receiver,
+            &mut timeline,
+            &mut None,
+            0,
+            Placement {
+                epoch,
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                output_behind: false,
+                kept_pace: true,
+            },
+            || {
+                asked.set(asked.get() + 1);
+                if asked.get() == 1 { 0 } else { 65 * 48 }
+            },
+            &AudioCaptureStats::default(),
+            &AudioCaptureStats::default(),
+            &mut SourceActivity::new(now),
+        );
+        assert_eq!(asked.get(), 2, "once for each frame, and not without one");
+        let starts: Vec<_> = timeline.packets.iter().map(|packet| packet.start).collect();
+        assert_eq!(starts, [390 * 48, (400 + 65) * 48]);
+    }
+
+    #[test]
+    fn a_raised_microphone_delay_never_goes_back() {
+        let epoch = Instant::now();
+        let mut packet = frame(0.25, 480);
+        packet.captured_at = epoch + Duration::from_millis(100);
+        let mut clock = SourceClock::new(&packet, epoch);
+        clock.raise_delay(960);
+        assert_eq!(clock.interval(&packet), Some((90 * 48 + 960, 480)));
+        clock.raise_delay(0);
+        packet.timestamp_micros = 10_000;
+        packet.captured_at += Duration::from_millis(10);
+        assert_eq!(clock.interval(&packet), Some((100 * 48 + 960, 480)));
     }
 
     /// Plan 257 S1: a trailing output keeps on-time capture on Linux (the
@@ -10316,6 +10618,53 @@ mod tests {
             acknowledgement,
         };
         (PendingHandoff::new(command, 1, cursor, epoch, now), sender)
+    }
+
+    /// Changing the microphone during a take: a new one that reports a long
+    /// latency must cover the cutover, or the change is refused.
+    #[test]
+    fn a_change_to_a_microphone_with_a_long_latency_is_taken() {
+        let change = |reported_ms: u64, denoise: bool, with_room: bool| {
+            let epoch = Instant::now();
+            let asked_at = epoch + Duration::from_secs(1);
+            // The chunk the bus writes at `now`, once its pass is due.
+            let cursor_at = |now| {
+                (wall_cursor_at(now, epoch, SYSTEM_AUDIO_PLAYOUT_DELAY) + 1) / 480 * 480 - 480
+            };
+            let (handoff, sender) = handoff(epoch, cursor_at(asked_at), asked_at);
+            let mut handoff = handoff.with_delay(0, SYSTEM_AUDIO_PLAYOUT_DELAY);
+            if with_room {
+                handoff =
+                    handoff.with_room(MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, denoise));
+            }
+            let stats = handoff.command.candidate.as_ref().unwrap().stats.clone();
+            stats.record_hand_over_age(Duration::from_millis(reported_ms + 10));
+            for pass in 0..200_u32 {
+                let now = asked_at + CHUNK_DURATION * pass;
+                let mut packet = frame(0.25, 480);
+                packet.timestamp_micros = u64::from(pass) * 10_000;
+                // The buffer came 9 ms before the pass that picks it up.
+                packet.captured_at = now - Duration::from_millis(9 + reported_ms);
+                sender.send(packet).unwrap();
+                handoff.poll(epoch, now);
+                match handoff.action(cursor_at(now), now, false) {
+                    HandoffAction::Continue => {}
+                    HandoffAction::RampOld => handoff.old_ramped_down = true,
+                    action => return action,
+                }
+            }
+            HandoffAction::Continue
+        };
+        for denoise in [false, true] {
+            for reported in [5, 80, 115, 124, 125, 126, 135, 150, 200, 250] {
+                assert_eq!(
+                    change(reported, denoise, true),
+                    HandoffAction::Commit,
+                    "{reported} ms reported, denoise {denoise}"
+                );
+            }
+        }
+        assert_eq!(change(200, false, false), HandoffAction::Cancel);
     }
 
     #[test]
@@ -15631,6 +15980,141 @@ mod mix_tests {
                     "delay 0 swaps as before: {took:?}"
                 );
             }
+        }
+    }
+
+    /// A reader 100 ms behind the bus that takes one chunk every 10 ms from a
+    /// pipe that holds one: every chunk waits for it, so the bus takes in
+    /// sound while it waits, in the pass that changes the microphone too.
+    #[cfg(target_os = "linux")]
+    fn spawn_reader_of_a_full_pipe(
+        path: PathBuf,
+        epoch: Instant,
+    ) -> (
+        thread::JoinHandle<Vec<u8>>,
+        tokio::sync::watch::Receiver<usize>,
+    ) {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let (progress_tx, progress_rx) = tokio::sync::watch::channel(0_usize);
+        let reader = thread::spawn(move || {
+            let mut file = std::fs::File::open(path).unwrap();
+            // SAFETY: fcntl on a descriptor this thread owns.
+            assert!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETPIPE_SZ, 4_096) } >= 0);
+            let mut due = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + Duration::from_millis(100);
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; CHUNK_FRAMES * 8];
+            loop {
+                due += CHUNK_DURATION;
+                thread::sleep(due.saturating_duration_since(Instant::now()));
+                let mut filled = 0;
+                while filled < chunk.len() {
+                    match file.read(&mut chunk[filled..]).unwrap() {
+                        0 => {
+                            bytes.extend_from_slice(&chunk[..filled]);
+                            return bytes;
+                        }
+                        count => filled += count,
+                    }
+                }
+                bytes.extend_from_slice(&chunk);
+                progress_tx.send_replace(bytes.len() / 8);
+            }
+        });
+        (reader, progress_rx)
+    }
+
+    /// Changing from a microphone that reports a long latency to a normal one:
+    /// the normal one must not inherit the other's delay, also when the output
+    /// is blocked in the pass that changes them.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_normal_microphone_does_not_inherit_a_slow_ones_delay() {
+        let level = |packet: usize| 0.1 + packet as f32 * 0.000_5;
+        let epoch = Instant::now();
+        let path =
+            crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
+        crate::audio::create_native_audio_fifo(&path).unwrap();
+        let (reader, progress) = spawn_reader_of_a_full_pipe(path.clone(), epoch);
+        let video_epoch = Arc::new(OnceLock::new());
+        video_epoch.set(epoch).unwrap();
+        let bus = Bus {
+            session: attach_prepared_with(
+                None,
+                path,
+                Some(video_epoch),
+                AudioProcessingSettings::default(),
+                crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT,
+                SessionAudioOptions {
+                    playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                    ..SessionAudioOptions::default()
+                },
+            ),
+            reader,
+            progress,
+            observation: None,
+        };
+        bus.wait_for_frames(4_800).await;
+        let mut heard = Vec::new();
+        for round in 0..6 {
+            let slow = round % 2 == 0;
+            let (target, age_ms) = if slow {
+                ("microphone:coreaudio:7", 210)
+            } else {
+                ("microphone:coreaudio:8", 15)
+            };
+            let (request, coordinator, cancelled) =
+                microphone_switch(&format!("round-{round}"), target);
+            let count = bus.session.handle.producer_count.clone();
+            let opened = Arc::new(std::sync::Mutex::new(None));
+            let opened_at = opened.clone();
+            let receipt = bus
+                .session
+                .switch_handle()
+                .replace_with(request, coordinator, cancelled, move |id| {
+                    let opened_at = opened_at.clone();
+                    prepare_producer_with(
+                        move || {
+                            let origin = Instant::now();
+                            *opened_at.lock().unwrap() = Some(origin);
+                            let source = timed_source(
+                                &id,
+                                signal_packets(origin, 0, 480_000, 480, move |position| {
+                                    (level(position / 480), level(position / 480))
+                                }),
+                                None,
+                            );
+                            source
+                                .stats
+                                .record_hand_over_age(Duration::from_millis(age_ms));
+                            Ok(source)
+                        },
+                        Arc::new(AtomicBool::new(false)),
+                        count.clone(),
+                        spawn_owner,
+                        |_| {},
+                        true,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| panic!("round {round}: the change failed: {error}"));
+            let position = receipt.cutover_sample as usize + 7_200;
+            bus.wait_for_frames(position + 480).await;
+            let origin = opened.lock().unwrap().expect("opened");
+            let offset = origin.duration_since(epoch).as_secs_f64() * 48_000.0;
+            heard.push((slow, position, offset));
+        }
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        for (slow, position, offset) in heard {
+            let packet = ((samples[position * 2] - level(0)) / 0.000_5).round() as f64;
+            let late_ms = (position as f64 - offset - packet * 480.0) / 48.0;
+            // Where in its 10 ms packet the sample lies is not known.
+            let expected = if slow { 75.0 } else { 0.0 };
+            assert!(
+                (expected - 1.0..=expected + 11.0).contains(&late_ms),
+                "slow {slow}: {late_ms} ms late"
+            );
         }
     }
 
