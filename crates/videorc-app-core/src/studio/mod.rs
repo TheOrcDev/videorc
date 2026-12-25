@@ -1102,6 +1102,8 @@ struct Inner {
     performance: performance_check::PerformanceView,
     /// S1.6b part 4c-2: the vertical stream's live sends.
     vertical_leg: vertical_leg::VerticalLeg,
+    /// The backend was last told that the camera is off.
+    ready_cameras_off: bool,
 }
 
 /// [`Studio::declare_protected_windows`]'s request.
@@ -1620,6 +1622,7 @@ impl<B: StudioBackend> Studio<B> {
             banners_revision: 0,
             performance: Default::default(),
             vertical_leg: vertical_leg::VerticalLeg::default(),
+            ready_cameras_off: false,
         };
         // Writes a previous run journaled wait in the cache until the
         // snapshot is in; then they are sent.

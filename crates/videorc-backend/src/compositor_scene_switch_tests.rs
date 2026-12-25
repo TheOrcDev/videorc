@@ -2930,6 +2930,7 @@ async fn a_camera_that_is_only_ready_is_never_read_by_the_picture() {
                 ..video()
             },
             ffmpeg_path: Some("ffmpeg".to_string()),
+            camera_off: false,
         },
     )
     .await
