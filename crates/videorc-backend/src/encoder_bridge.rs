@@ -9489,9 +9489,9 @@ fn wait_for_windows_d3d11_generation_replacement(
     recovery_wait_started_at: &mut Option<Instant>,
     cause: String,
 ) -> Result<Option<WindowsD3d11EncoderTicketSourceSnapshot>, String> {
-    if current.recovery_count() != 0 {
+    if let Err(refusal) = current.may_restart() {
         return Err(format!(
-            "Recovered unified D3D11 generation {} failed again before the {:?} encoder input: {cause}",
+            "Unified D3D11 generation {} is not restarted for the {:?} encoder input, {refusal}: {cause}",
             current.generation(),
             current.role
         ));

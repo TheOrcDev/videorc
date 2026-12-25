@@ -384,6 +384,8 @@ mod windows_d3d11_nv12_converter;
 mod windows_d3d11_preview;
 #[allow(dead_code)]
 mod windows_d3d11_preview_handover;
+#[cfg(any(target_os = "windows", test))]
+mod windows_d3d11_restart;
 #[allow(dead_code)]
 mod windows_d3d11_session;
 #[allow(dead_code)]

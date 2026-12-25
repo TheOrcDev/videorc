@@ -1185,6 +1185,7 @@ mod runtime {
         WindowsD3d11UploadPixels, WindowsDxgiOutputSelection,
     };
     use crate::windows_d3d11_preview::{WindowsD3d11PresenterStatus, WindowsD3d11PreviewPlacement};
+    use crate::windows_d3d11_restart::{RestartLedger, RestartRefusal};
     use crate::windows_media_foundation_encoder::MediaFoundationEncoderConfig;
 
     use super::{
@@ -1685,6 +1686,8 @@ mod runtime {
         startup_evidence: WindowsD3d11StartupEvidence,
         /// When each start step finished (#1330), for the Record timeline.
         startup_trace: Vec<(RecordingStartPhase, Instant)>,
+        /// The take's restarts. A successor's writers keep the first pump's.
+        restarts: RestartLedger,
     }
 
     #[derive(Debug, Clone)]
@@ -1692,7 +1695,7 @@ mod runtime {
         client: WindowsD3d11MediaClient,
         frame_store: CompositorFrameStore,
         snapshot: Arc<StdMutex<WindowsD3d11SessionPumpSnapshot>>,
-        recovery_count: u8,
+        restarts: RestartLedger,
     }
 
     #[derive(Debug)]
@@ -1713,7 +1716,7 @@ mod runtime {
         pub(crate) frame_store: CompositorFrameStore,
         pub(crate) role: WindowsD3d11MediaRole,
         snapshot: Arc<StdMutex<WindowsD3d11SessionPumpSnapshot>>,
-        recovery_count: u8,
+        restarts: RestartLedger,
     }
 
     #[derive(Clone)]
@@ -1798,6 +1801,7 @@ mod runtime {
             frame_store: CompositorFrameStore,
             role: WindowsD3d11MediaRole,
             snapshot: Arc<StdMutex<WindowsD3d11SessionPumpSnapshot>>,
+            restarts: RestartLedger,
         ) -> Self {
             Self {
                 role,
@@ -1806,7 +1810,7 @@ mod runtime {
                         client,
                         frame_store,
                         snapshot,
-                        recovery_count: 0,
+                        restarts,
                     }),
                     changed: Condvar::new(),
                 }),
@@ -1824,7 +1828,7 @@ mod runtime {
                 frame_store: Arc::clone(&current.frame_store),
                 role: self.role,
                 snapshot: Arc::clone(&current.snapshot),
-                recovery_count: current.recovery_count,
+                restarts: current.restarts.clone(),
             }
         }
 
@@ -1857,12 +1861,12 @@ mod runtime {
             if current_generation != expected_generation {
                 return Ok(false);
             }
-            let recovery_count = current.recovery_count.saturating_add(1);
+            let restarts = current.restarts.clone();
             *current = WindowsD3d11EncoderTicketSourceState {
                 client: replacement.client,
                 frame_store: replacement.frame_store,
                 snapshot: replacement.snapshot,
-                recovery_count,
+                restarts,
             };
             drop(current);
             self.slot.changed.notify_all();
@@ -1901,13 +1905,16 @@ mod runtime {
             if current_generation != expected_generation {
                 return Ok(false);
             }
-            if current.recovery_count != 0 {
-                return Err(format!(
-                    "{:?} D3D11 ticket source already consumed its one recovery",
-                    self.role
-                ));
-            }
-            Ok(true)
+            current
+                .restarts
+                .may_restart(expected_generation, Instant::now())
+                .map(|()| true)
+                .map_err(|refusal| {
+                    format!(
+                        "{:?} D3D11 ticket source may not restart: {refusal}",
+                        self.role
+                    )
+                })
         }
 
         pub(crate) fn wait_for_generation_change(
@@ -1942,7 +1949,7 @@ mod runtime {
                 frame_store: Arc::clone(&current.frame_store),
                 role: self.role,
                 snapshot: Arc::clone(&current.snapshot),
-                recovery_count: current.recovery_count,
+                restarts: current.restarts.clone(),
             })
         }
 
@@ -1965,8 +1972,9 @@ mod runtime {
                 .generation
         }
 
-        pub(crate) const fn recovery_count(&self) -> u8 {
-            self.recovery_count
+        /// Whether this generation, which failed, is worth waiting for.
+        pub(crate) fn may_restart(&self) -> Result<(), RestartRefusal> {
+            self.restarts.may_restart(self.generation(), Instant::now())
         }
 
         /// Newest primary-output sequence the pump has published to the frame
@@ -2361,6 +2369,7 @@ mod runtime {
                     roles,
                     primary_role: plan.primary_role,
                     startup_evidence: evidence,
+                    restarts: RestartLedger::default(),
                 }),
                 Ok(Err(error)) => {
                     stop.store(true, Ordering::Relaxed);
@@ -2396,6 +2405,7 @@ mod runtime {
                 self.primary_store(),
                 self.primary_role,
                 Arc::clone(&self.snapshot),
+                self.restarts.clone(),
             )
         }
 
@@ -2405,7 +2415,12 @@ mod runtime {
                 self.auxiliary_store()?,
                 WindowsD3d11MediaRole::Stream,
                 Arc::clone(&self.snapshot),
+                self.restarts.clone(),
             ))
+        }
+
+        pub(crate) fn restarts(&self) -> RestartLedger {
+            self.restarts.clone()
         }
 
         pub(crate) const fn startup_evidence(&self) -> WindowsD3d11StartupEvidence {

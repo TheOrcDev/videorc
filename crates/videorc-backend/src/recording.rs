@@ -2453,30 +2453,47 @@ type SharedStreamTargetsSnapshot = Arc<StdMutex<StreamTargetsSnapshot>>;
 enum WindowsD3d11RecoveryPhase {
     Armed { generation: u64 },
     Recovering { failed_generation: u64 },
-    Recovered { generation: u64 },
     Terminal,
 }
 
+/// Whether a restart runs, and for which generation. How often a take may
+/// restart is the ledger's to say, for this and for the encoder writers.
 #[cfg(any(target_os = "windows", test))]
-impl WindowsD3d11RecoveryPhase {
-    fn begin(&mut self, failed_generation: u64) -> Result<(), String> {
-        match *self {
-            Self::Armed { generation } if generation == failed_generation => {
-                *self = Self::Recovering { failed_generation };
+#[derive(Debug, Clone)]
+struct WindowsD3d11Recovery {
+    phase: WindowsD3d11RecoveryPhase,
+    restarts: crate::windows_d3d11_restart::RestartLedger,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl WindowsD3d11Recovery {
+    fn armed(generation: u64, restarts: crate::windows_d3d11_restart::RestartLedger) -> Self {
+        Self {
+            phase: WindowsD3d11RecoveryPhase::Armed { generation },
+            restarts,
+        }
+    }
+
+    fn begin(&mut self, failed_generation: u64, now: Instant) -> Result<(), String> {
+        match self.phase {
+            WindowsD3d11RecoveryPhase::Armed { generation } if generation == failed_generation => {
+                if let Err(refusal) = self.restarts.may_restart(failed_generation, now) {
+                    self.phase = WindowsD3d11RecoveryPhase::Terminal;
+                    return Err(format!(
+                        "D3D11 generation {failed_generation} is not restarted: {refusal}"
+                    ));
+                }
+                self.phase = WindowsD3d11RecoveryPhase::Recovering { failed_generation };
                 Ok(())
             }
-            Self::Recovered { generation } if generation == failed_generation => {
-                *self = Self::Terminal;
-                Err(format!(
-                    "recovered D3D11 generation {failed_generation} failed again"
-                ))
-            }
-            Self::Recovering {
+            WindowsD3d11RecoveryPhase::Recovering {
                 failed_generation: active,
             } if active == failed_generation => Err(format!(
                 "D3D11 generation {failed_generation} recovery is already in progress"
             )),
-            Self::Terminal => Err("D3D11 recovery is already terminal".to_string()),
+            WindowsD3d11RecoveryPhase::Terminal => {
+                Err("D3D11 recovery is already terminal".to_string())
+            }
             phase => Err(format!(
                 "stale D3D11 recovery callback for generation {failed_generation} while {phase:?}"
             )),
@@ -2487,25 +2504,27 @@ impl WindowsD3d11RecoveryPhase {
         &mut self,
         failed_generation: u64,
         recovered_generation: u64,
+        now: Instant,
     ) -> Result<(), String> {
         if recovered_generation != failed_generation.saturating_add(1) {
-            *self = Self::Terminal;
+            self.fail();
             return Err(format!(
                 "D3D11 recovery expected generation {}, received {recovered_generation}",
                 failed_generation.saturating_add(1)
             ));
         }
-        match *self {
-            Self::Recovering {
+        match self.phase {
+            WindowsD3d11RecoveryPhase::Recovering {
                 failed_generation: active,
             } if active == failed_generation => {
-                *self = Self::Recovered {
+                self.restarts.restarted(failed_generation, now);
+                self.phase = WindowsD3d11RecoveryPhase::Armed {
                     generation: recovered_generation,
                 };
                 Ok(())
             }
             phase => {
-                *self = Self::Terminal;
+                self.fail();
                 Err(format!(
                     "D3D11 recovery completion raced invalid phase {phase:?}"
                 ))
@@ -2513,8 +2532,13 @@ impl WindowsD3d11RecoveryPhase {
         }
     }
 
+    /// No restart any more. A writer that waits for the one that just failed
+    /// stops waiting.
     fn fail(&mut self) {
-        *self = Self::Terminal;
+        if let WindowsD3d11RecoveryPhase::Recovering { failed_generation } = self.phase {
+            self.restarts.restart_failed(failed_generation);
+        }
+        self.phase = WindowsD3d11RecoveryPhase::Terminal;
     }
 }
 
@@ -2525,7 +2549,7 @@ struct WindowsD3d11RecoveryContext {
     plan: WindowsD3d11SessionPlan,
     camera: Option<WindowsD3d11CameraInput>,
     overlays: WindowsD3d11OverlayInput,
-    phase: WindowsD3d11RecoveryPhase,
+    recovery: WindowsD3d11Recovery,
 }
 
 #[cfg(target_os = "windows")]
@@ -2535,7 +2559,7 @@ impl std::fmt::Debug for WindowsD3d11RecoveryContext {
             .debug_struct("WindowsD3d11RecoveryContext")
             .field("mode", &self.mode)
             .field("plan", &self.plan)
-            .field("phase", &self.phase)
+            .field("phase", &self.recovery.phase)
             .finish_non_exhaustive()
     }
 }
@@ -6568,9 +6592,10 @@ async fn start_session_with_timeline(
                                                 plan: plan.clone(),
                                                 camera: camera_input.clone(),
                                                 overlays: overlays.clone(),
-                                                phase: WindowsD3d11RecoveryPhase::Armed {
-                                                    generation: pump.snapshot().generation,
-                                                },
+                                                recovery: WindowsD3d11Recovery::armed(
+                                                    pump.snapshot().generation,
+                                                    pump.restarts(),
+                                                ),
                                             });
                                         Some(pump)
                                     }
@@ -24160,7 +24185,7 @@ async fn fail_windows_d3d11_recovery(state: &AppState, session_id: &str) {
         .filter(|active| active.session_id == session_id)
         && let Some(recovery) = active.windows_d3d11_recovery.as_mut()
     {
-        recovery.phase.fail();
+        recovery.recovery.fail();
     }
 }
 
@@ -24327,14 +24352,14 @@ async fn recover_windows_d3d11_session(
             .windows_d3d11_recovery
             .as_mut()
             .ok_or_else(|| "active recording has no D3D11 recovery context".to_string())?;
-        recovery.phase.begin(failed_generation)?;
+        recovery.recovery.begin(failed_generation, Instant::now())?;
         let recovery = recovery.clone();
         let Some(pump) = active.windows_d3d11_media.take() else {
             active
                 .windows_d3d11_recovery
                 .as_mut()
                 .expect("recovery context was just validated")
-                .phase
+                .recovery
                 .fail();
             return Err("active recording lost its D3D11 session pump".to_string());
         };
@@ -24344,7 +24369,7 @@ async fn recover_windows_d3d11_session(
                 .windows_d3d11_recovery
                 .as_mut()
                 .expect("recovery context was just validated")
-                .phase
+                .recovery
                 .fail();
             return Err(format!(
                 "active D3D11 pump generation does not match failed generation {failed_generation}"
@@ -24519,8 +24544,8 @@ async fn recover_windows_d3d11_session(
                 .windows_d3d11_recovery
                 .as_mut()
                 .expect("recovery context was validated before restart")
-                .phase
-                .complete(failed_generation, recovered_generation)?;
+                .recovery
+                .complete(failed_generation, recovered_generation, Instant::now())?;
             active.windows_d3d11_media = pump.take();
             Ok(std::mem::replace(
                 &mut active.windows_d3d11_preview_compositor_suspension,
@@ -53471,43 +53496,72 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn windows_d3d11_recovery_allows_one_immediate_successor_then_fails_closed() {
-        let mut phase = WindowsD3d11RecoveryPhase::Armed { generation: 7 };
+    fn armed_windows_d3d11_recovery(generation: u64) -> WindowsD3d11Recovery {
+        WindowsD3d11Recovery::armed(generation, Default::default())
+    }
 
-        phase.begin(7).unwrap();
+    #[test]
+    fn a_windows_take_restarts_again_after_a_good_minute_but_not_at_once() {
+        let start = Instant::now();
+        let good_for = crate::windows_d3d11_restart::GOOD_FOR;
+        let mut recovery = armed_windows_d3d11_recovery(7);
+        recovery.begin(7, start).unwrap();
         assert_eq!(
-            phase,
+            recovery.phase,
             WindowsD3d11RecoveryPhase::Recovering {
                 failed_generation: 7
             }
         );
-        phase.complete(7, 8).unwrap();
+        recovery.complete(7, 8, start).unwrap();
         assert_eq!(
-            phase,
-            WindowsD3d11RecoveryPhase::Recovered { generation: 8 }
+            recovery.phase,
+            WindowsD3d11RecoveryPhase::Armed { generation: 8 }
         );
 
-        let repeat_loss = phase.begin(8).unwrap_err();
-        assert!(repeat_loss.contains("failed again"), "{repeat_loss}");
-        assert_eq!(phase, WindowsD3d11RecoveryPhase::Terminal);
+        // Hours later is as good as a minute later.
+        recovery.begin(8, start + good_for).unwrap();
+        recovery.complete(8, 9, start + good_for).unwrap();
+
+        let at_once = recovery
+            .begin(9, start + good_for + Duration::from_secs(1))
+            .unwrap_err();
+        assert!(at_once.contains("failed again within 60"), "{at_once}");
+        assert_eq!(recovery.phase, WindowsD3d11RecoveryPhase::Terminal);
+    }
+
+    #[test]
+    fn a_windows_restart_that_fails_ends_the_wait_of_the_encoder_writers() {
+        let start = Instant::now();
+        let writers = crate::windows_d3d11_restart::RestartLedger::default();
+        let mut recovery = WindowsD3d11Recovery::armed(7, writers.clone());
+        recovery.begin(7, start).unwrap();
+        assert_eq!(writers.may_restart(7, start), Ok(()));
+        recovery.fail();
+        assert_eq!(
+            writers.may_restart(7, start),
+            Err(crate::windows_d3d11_restart::RestartRefusal::RestartFailed)
+        );
     }
 
     #[test]
     fn windows_d3d11_recovery_rejects_stale_and_skipped_generations() {
-        let mut phase = WindowsD3d11RecoveryPhase::Armed { generation: 12 };
-        let stale = phase.begin(11).unwrap_err();
+        let now = Instant::now();
+        let mut recovery = armed_windows_d3d11_recovery(12);
+        let stale = recovery.begin(11, now).unwrap_err();
         assert!(stale.contains("stale"), "{stale}");
-        assert_eq!(phase, WindowsD3d11RecoveryPhase::Armed { generation: 12 });
+        assert_eq!(
+            recovery.phase,
+            WindowsD3d11RecoveryPhase::Armed { generation: 12 }
+        );
 
-        phase.begin(12).unwrap();
-        let skipped = phase.complete(12, 14).unwrap_err();
+        recovery.begin(12, now).unwrap();
+        let skipped = recovery.complete(12, 14, now).unwrap_err();
         assert!(skipped.contains("expected generation 13"), "{skipped}");
-        assert_eq!(phase, WindowsD3d11RecoveryPhase::Terminal);
+        assert_eq!(recovery.phase, WindowsD3d11RecoveryPhase::Terminal);
 
-        let mut explicitly_failed = WindowsD3d11RecoveryPhase::Armed { generation: 20 };
+        let mut explicitly_failed = armed_windows_d3d11_recovery(20);
         explicitly_failed.fail();
-        assert_eq!(explicitly_failed, WindowsD3d11RecoveryPhase::Terminal);
+        assert_eq!(explicitly_failed.phase, WindowsD3d11RecoveryPhase::Terminal);
     }
 
     #[test]
