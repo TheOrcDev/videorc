@@ -2,6 +2,7 @@
 //! one thread. Row zero in every texture represents the top of the picture,
 //! including in clip space (logical top maps to GL's bottom at every pass).
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -163,7 +164,7 @@ impl GpuChromaKey {
             && self.reduction_level <= CHROMA_KEY_REDUCTION_LEVEL_MAX
     }
 
-    fn key_bits(&self) -> [u32; 11] {
+    pub(crate) fn key_bits(&self) -> [u32; 11] {
         let [cb, cr] = self.key_dir.unwrap_or([0.0, 0.0]);
         [
             cb.to_bits(),
@@ -197,7 +198,7 @@ pub(crate) struct GpuLayer {
     /// x, y, width, height in top-down canvas pixels.
     pub(crate) dest_rect: [i32; 4],
     /// Origin and extent in top-down source pixels, before normalization.
-    pub(crate) src_pixel_rect: [f32; 4],
+    pub(crate) src_pixel_rect: [f64; 4],
     pub(crate) mirror_x: bool,
     pub(crate) bilinear: bool,
     pub(crate) mask: GpuLayerMask,
@@ -262,6 +263,13 @@ pub(crate) struct GpuCompositeOutput {
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+const FENCE_TIMEOUT: Duration = Duration::from_millis(250);
+/// Time for practice pictures before the chip rests: for one that does not
+/// come, and for slow ones together.
+pub(crate) const PRACTICE_LIMIT: Duration = Duration::from_secs(5);
+/// A practice picture waits in slices of this, and looks in between whether
+/// it is still wanted. The driver's own limit is 2.1 s in one go.
+const PRACTICE_SLICE: Duration = Duration::from_millis(100);
 const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[cfg(test)]
@@ -364,9 +372,226 @@ impl Drop for WorkerLease {
 
 static COMPOSITOR_CLEANUP: LazyLock<Arc<CleanupTracker>> = LazyLock::new(Default::default);
 
+/// How many workers have a probe sentinel armed: from before the driver is
+/// opened until the first picture, or until the worker is gone.
+#[derive(Debug, Default)]
+struct ArmedProbes {
+    state: Mutex<ArmedState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ArmedState {
+    armed: usize,
+    ending: bool,
+}
+
+impl ArmedProbes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ArmedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `None` once the engine is ending: no sentinel is armed any more.
+    fn arm(self: &Arc<Self>) -> Option<Armed> {
+        let mut state = self.lock();
+        if state.ending {
+            return None;
+        }
+        state.armed += 1;
+        Some(Armed(Arc::clone(self)))
+    }
+
+    /// Refuse new ones and wait for the others. False when one is left.
+    fn end(&self, limit: Duration) -> bool {
+        let mut state = self.lock();
+        state.ending = true;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| state.armed > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.armed == 0
+    }
+}
+
+struct Armed(Arc<ArmedProbes>);
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        self.0.lock().armed -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+static ARMED_PROBES: LazyLock<Arc<ArmedProbes>> = LazyLock::new(Default::default);
+
+/// The last thing the engine does with the chip, after every run has ended. A
+/// probe sentinel that outlives the engine locks the chip out at the next
+/// start, so a worker that is opening or closing gets the time to clear its
+/// own. The end of a run does not wait for that: a run that takes 2 s to end
+/// has the next recording refused.
+pub(crate) fn leave_no_probe_behind() {
+    if !ARMED_PROBES.end(STARTUP_TIMEOUT + TEARDOWN_TIMEOUT) {
+        tracing::warn!("The graphics chip did not answer before the engine ended");
+    }
+}
+
+/// Which limit the graphics chip passed, as the log names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChipLimit {
+    /// One wait inside a picture that is shown ([`FENCE_TIMEOUT`]).
+    Wait,
+    /// A whole picture ([`COMMAND_TIMEOUT`]).
+    Picture,
+    /// Opening a worker ([`STARTUP_TIMEOUT`]).
+    Start,
+    /// Practice pictures of a worker that is not used yet ([`PRACTICE_LIMIT`]).
+    Practice,
+    /// No limit: the driver refused something.
+    Error,
+}
+
+impl ChipLimit {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::Picture => "picture",
+            Self::Start => "start",
+            Self::Practice => "practice",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Why the graphics chip was left, and how long that took to find out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChipLoss {
+    pub(crate) limit: ChipLimit,
+    pub(crate) waited: Duration,
+    pub(crate) detail: Option<String>,
+}
+
+impl ChipLoss {
+    pub(crate) fn new(limit: ChipLimit, waited: Duration) -> Self {
+        Self {
+            limit,
+            waited,
+            detail: None,
+        }
+    }
+
+    pub(crate) fn error(detail: impl Into<String>) -> Self {
+        Self {
+            detail: Some(detail.into()),
+            ..Self::new(ChipLimit::Error, Duration::ZERO)
+        }
+    }
+}
+
+/// A worker that did not start: for good, or this time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenFailure {
+    /// There is nothing to try again: switched off, no usable chip, or a chip
+    /// that is locked out.
+    Final(GpuFallbackReason),
+    Lost(ChipLoss),
+}
+
+/// What became of a practice picture. The picture itself never leaves the
+/// worker.
+#[derive(Debug)]
+pub(crate) struct PracticeAnswer {
+    /// From handing the picture over to its last byte being read back.
+    pub(crate) took: Duration,
+    pub(crate) outcome: PracticeOutcome,
+}
+
+#[derive(Debug)]
+pub(crate) enum PracticeOutcome {
+    Drawn,
+    /// This one scene cannot be drawn; it says nothing about the chip.
+    Rejected,
+    Lost(ChipLoss),
+}
+
+/// Nobody waits for a practice picture, so a slow one is only slow.
+fn practice_outcome(drawn: Result<(), RenderFault>, took: Duration) -> PracticeOutcome {
+    match drawn {
+        Ok(()) => PracticeOutcome::Drawn,
+        Err(RenderFault::Wait(_)) => {
+            PracticeOutcome::Lost(ChipLoss::new(ChipLimit::Practice, took))
+        }
+        Err(fault) => fault
+            .into_loss()
+            .map_or(PracticeOutcome::Rejected, PracticeOutcome::Lost),
+    }
+}
+
+/// How long a picture may wait for the chip.
+#[derive(Clone, Debug)]
+enum ChipWait {
+    /// One that is shown: [`FENCE_TIMEOUT`] for a wait, as a recording cannot
+    /// wait for it.
+    Shown,
+    /// A practice picture: until [`PRACTICE_LIMIT`] after it was handed over,
+    /// all its waits together, or until its worker is let go: the engine may
+    /// be ending, and waits for its sentinel ([`leave_no_probe_behind`]).
+    Practice {
+        asked_at: Instant,
+        let_go: Arc<AtomicBool>,
+    },
+}
+
+impl ChipWait {
+    /// Ask `wait` for one slice after the other until the chip is done or the
+    /// time is up.
+    fn run(&self, mut wait: impl FnMut(Duration) -> u32) -> Result<(), RenderFault> {
+        let started = Instant::now();
+        loop {
+            let slice = match self {
+                Self::Shown => FENCE_TIMEOUT,
+                Self::Practice { asked_at, .. } => PRACTICE_LIMIT
+                    .saturating_sub(asked_at.elapsed())
+                    .min(PRACTICE_SLICE),
+            };
+            match wait(slice) {
+                glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => return Ok(()),
+                glow::TIMEOUT_EXPIRED => {}
+                status => {
+                    return Err(format!("pixel-pack fence wait returned {status:#x}").into());
+                }
+            }
+            let go_on = match self {
+                Self::Shown => false,
+                Self::Practice { asked_at, let_go } => {
+                    !let_go.load(Ordering::Relaxed) && asked_at.elapsed() < PRACTICE_LIMIT
+                }
+            };
+            if !go_on {
+                return Err(RenderFault::Wait(started.elapsed()));
+            }
+        }
+    }
+}
+
+struct WorkerFailure {
+    reason: GpuFallbackReason,
+    recycled: Vec<u8>,
+    loss: Option<ChipLoss>,
+}
+
+type WorkerResult = Result<GpuCompositeOutput, WorkerFailure>;
 type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
-    Composite(GpuCompositeRequest, mpsc::Sender<CompositeResult>),
+    Composite(GpuCompositeRequest, mpsc::Sender<WorkerResult>),
+    /// With the time it was handed over, and whether the worker was let go.
+    Practise(
+        GpuCompositeRequest,
+        Instant,
+        Arc<AtomicBool>,
+        mpsc::Sender<PracticeAnswer>,
+    ),
     Invalidate(mpsc::Sender<()>),
     Stop,
 }
@@ -379,44 +604,89 @@ pub(crate) struct LinuxGlCompositor {
     teardown_timeout: Duration,
     max_texture_size: u32,
     healthy: bool,
+    loss: Option<ChipLoss>,
+    practice: Option<mpsc::Receiver<PracticeAnswer>>,
+    /// The clearing the worker has not got to yet.
+    clearing: Option<mpsc::Receiver<()>>,
+    /// Set when this handle goes: a practice picture stops waiting.
+    let_go: Arc<AtomicBool>,
 }
 
 impl LinuxGlCompositor {
-    pub(crate) fn open() -> Result<Self, GpuFallbackReason> {
+    /// Blocks for up to [`TEARDOWN_TIMEOUT`] plus [`STARTUP_TIMEOUT`]: never
+    /// call it on the drawing thread, use [`Self::open_aside`].
+    fn open() -> Result<Self, OpenFailure> {
         if GpuCompositorMode::from_env() == GpuCompositorMode::Disabled {
-            return Err(GpuFallbackReason::Disabled);
+            return Err(OpenFailure::Final(GpuFallbackReason::Disabled));
         }
         Self::start()
     }
 
-    fn start() -> Result<Self, GpuFallbackReason> {
-        let Some(lease) = COMPOSITOR_CLEANUP.acquire(TEARDOWN_TIMEOUT) else {
-            tracing::warn!("Previous Linux GLES worker is still tearing down; refusing reopen");
-            return Err(GpuFallbackReason::ContextLost);
+    /// Open a worker on a thread of its own. A caller that stopped listening
+    /// has the worker closed on that thread too.
+    pub(crate) fn open_aside() -> mpsc::Receiver<Result<Self, OpenFailure>> {
+        Self::aside(Self::open)
+    }
+
+    fn aside(
+        open: impl FnOnce() -> Result<Self, OpenFailure> + Send + 'static,
+    ) -> mpsc::Receiver<Result<Self, OpenFailure>> {
+        let (opened, answer) = mpsc::channel();
+        // A thread that cannot be made drops `opened`, which the caller reads
+        // as a start that failed.
+        let _ = thread::Builder::new()
+            .name("linux-gpu-open".into())
+            .spawn(move || {
+                let _ = opened.send(open());
+            });
+        answer
+    }
+
+    fn start() -> Result<Self, OpenFailure> {
+        Self::start_on(&COMPOSITOR_CLEANUP, run_worker)
+    }
+
+    fn start_on(
+        cleanup: &Arc<CleanupTracker>,
+        run: impl FnOnce(
+            &mpsc::Sender<Result<u32, OpenFailure>>,
+            mpsc::Receiver<Command>,
+        ) -> Result<(), OpenFailure>
+        + Send
+        + 'static,
+    ) -> Result<Self, OpenFailure> {
+        // A worker stuck in the driver keeps its lease. Opening a second one
+        // beside it is what this refuses.
+        let Some(lease) = cleanup.acquire(TEARDOWN_TIMEOUT) else {
+            return Err(OpenFailure::Lost(ChipLoss {
+                detail: Some("the worker before it is still busy".into()),
+                ..ChipLoss::new(ChipLimit::Start, TEARDOWN_TIMEOUT)
+            }));
         };
-        let (commands, rx) = mpsc::sync_channel(1);
+        // A clearing and the picture after it: neither may find it full.
+        let (commands, rx) = mpsc::sync_channel(2);
         let (ready, startup) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("linux-gpu-compositor".into())
             .spawn(move || {
-                let outcome = run_worker(&ready, rx);
+                let outcome = run(&ready, rx);
                 // Release the cleanup lease only after Renderer, EGL context,
                 // and ArmedProbe have all finished dropping, and before telling
                 // Drop/startup callers that teardown is done.
                 drop(lease);
                 let _ = done_tx.send(());
-                if let Err(reason) = outcome {
-                    let _ = ready.send(Err(reason));
+                if let Err(failure) = outcome {
+                    let _ = ready.send(Err(failure));
                 }
             })
-            .map_err(|_| GpuFallbackReason::ContextLost)?;
+            .map_err(|error| OpenFailure::Lost(ChipLoss::error(error.to_string())))?;
         // Until startup succeeds the handle is detached on error. EGL setup or
         // cleanup may still be inside the driver when the deadline expires;
         // `lease` stays held by the worker until it exits.
         let max_texture_size = startup
             .recv_timeout(STARTUP_TIMEOUT)
-            .map_err(|_| GpuFallbackReason::ContextLost)??;
+            .map_err(|_| OpenFailure::Lost(ChipLoss::new(ChipLimit::Start, STARTUP_TIMEOUT)))??;
         Ok(Self {
             commands: Some(commands),
             done: Some(done_rx),
@@ -424,6 +694,10 @@ impl LinuxGlCompositor {
             teardown_timeout: TEARDOWN_TIMEOUT,
             max_texture_size,
             healthy: true,
+            loss: None,
+            practice: None,
+            clearing: None,
+            let_go: Arc::default(),
         })
     }
 
@@ -431,12 +705,13 @@ impl LinuxGlCompositor {
         self.max_texture_size
     }
 
-    fn round_trip<T>(
+    fn round_trip(
         &mut self,
         command: Command,
-        reply: mpsc::Receiver<T>,
-    ) -> Result<T, Option<Vec<u8>>> {
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        reply: mpsc::Receiver<WorkerResult>,
+    ) -> Result<WorkerResult, Option<Vec<u8>>> {
+        let asked_at = Instant::now();
+        let deadline = asked_at + COMMAND_TIMEOUT;
         let unsent = if self.healthy
             && let Some(commands) = self.commands.as_ref()
         {
@@ -444,8 +719,16 @@ impl LinuxGlCompositor {
                 Ok(()) => {
                     return reply
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .map_err(|_| {
+                        .map_err(|error| {
                             self.healthy = false;
+                            self.loss = Some(match error {
+                                mpsc::RecvTimeoutError::Timeout => {
+                                    ChipLoss::new(ChipLimit::Picture, asked_at.elapsed())
+                                }
+                                mpsc::RecvTimeoutError::Disconnected => {
+                                    ChipLoss::error(WORKER_ENDED)
+                                }
+                            });
                             None
                         });
                 }
@@ -457,6 +740,8 @@ impl LinuxGlCompositor {
             command
         };
         self.healthy = false;
+        self.loss
+            .get_or_insert_with(|| ChipLoss::error(WORKER_ENDED));
         Err(match unsent {
             Command::Composite(request, _) => Some(request.output_i420),
             _ => None,
@@ -465,65 +750,226 @@ impl LinuxGlCompositor {
 
     pub(crate) fn composite(&mut self, request: GpuCompositeRequest) -> CompositeResult {
         let (reply, rx) = mpsc::channel();
-        let result = self
-            .round_trip(Command::Composite(request, reply), rx)
-            .map_err(|bytes| (GpuFallbackReason::ContextLost, bytes))?;
-        if matches!(result, Err((GpuFallbackReason::ContextLost, _))) {
-            self.healthy = false;
-        }
-        result
+        self.round_trip(Command::Composite(request, reply), rx)
+            .map_err(|bytes| (GpuFallbackReason::ContextLost, bytes))?
+            .map_err(|failure| {
+                if failure.loss.is_some() {
+                    self.healthy = false;
+                    self.loss = failure.loss;
+                }
+                (failure.reason, Some(failure.recycled))
+            })
     }
 
-    pub(crate) fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason> {
-        let (reply, rx) = mpsc::channel();
-        self.round_trip(Command::Invalidate(reply), rx)
-            .map_err(|_| GpuFallbackReason::ContextLost)
+    /// Why the worker stopped being usable, once it did.
+    pub(crate) fn take_loss(&mut self) -> ChipLoss {
+        self.loss
+            .take()
+            .unwrap_or_else(|| ChipLoss::error(WORKER_ENDED))
+    }
+
+    /// Hand a practice picture over without waiting. False while the worker
+    /// has one, or has no room; try again on a later tick.
+    pub(crate) fn practise(&mut self, request: GpuCompositeRequest) -> bool {
+        let Some(commands) = self.commands.as_ref().filter(|_| self.practice.is_none()) else {
+            return false;
+        };
+        let (reply, answer) = mpsc::channel();
+        let let_go = self.let_go.clone();
+        match commands.try_send(Command::Practise(request, Instant::now(), let_go, reply)) {
+            Err(mpsc::TrySendError::Full(_)) => false,
+            // A worker that ended drops `reply`: the next look says so.
+            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.practice = Some(answer);
+                true
+            }
+        }
+    }
+
+    /// The answer to [`Self::practise`], if it is there. Never waits.
+    pub(crate) fn practice_answer(&mut self) -> Option<PracticeAnswer> {
+        let answer = match self.practice.as_ref()?.try_recv() {
+            Ok(answer) => answer,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => PracticeAnswer {
+                took: Duration::ZERO,
+                outcome: PracticeOutcome::Lost(ChipLoss::error(WORKER_ENDED)),
+            },
+        };
+        self.practice = None;
+        Some(answer)
+    }
+
+    /// Have the worker forget every picture it holds, before the next one it
+    /// draws. Never waits. False while it has not got to the clearing before
+    /// this one; ask again on a later tick.
+    pub(crate) fn forget_sources(&mut self) -> bool {
+        if let Some(clearing) = &self.clearing
+            && matches!(clearing.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return false;
+        }
+        self.clearing = None;
+        let (reply, cleared) = mpsc::channel();
+        let Some(commands) = self.commands.as_ref() else {
+            return true;
+        };
+        match commands.try_send(Command::Invalidate(reply)) {
+            Ok(()) => {
+                self.clearing = Some(cleared);
+                true
+            }
+            Err(mpsc::TrySendError::Full(_)) => false,
+            // A worker that ended holds nothing.
+            Err(mpsc::TrySendError::Disconnected(_)) => true,
+        }
+    }
+
+    /// Let go without waiting for the worker. It ends after what it is doing
+    /// (a practice picture stops waiting for the chip), and its lease keeps
+    /// the next one away until then.
+    pub(crate) fn abandon(mut self) {
+        self.healthy = false;
+    }
+}
+
+const WORKER_ENDED: &str = "the graphics worker ended";
+
+/// `VIDEORC_TEST_GL_STALL=first:700` or `after:100:600`: hold one picture of
+/// this process back by that many milliseconds, for the lab's before and
+/// after. Debug builds only; packaged builds refuse it.
+const TEST_STALL_ENV: &str = "VIDEORC_TEST_GL_STALL";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TestStall {
+    /// Pictures drawn before the one that is held back.
+    after: u64,
+    hold: Duration,
+}
+
+impl TestStall {
+    /// Pure: the stall a build honours for [`TEST_STALL_ENV`].
+    fn resolve(dev_build: bool, value: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Ok(None);
+        };
+        if !dev_build {
+            return Err(format!("{TEST_STALL_ENV} is refused in packaged builds."));
+        }
+        let parts: Vec<&str> = value.split(':').collect();
+        let stall = match parts.as_slice() {
+            ["first", hold] => hold.parse().ok().map(|hold| (0, hold)),
+            ["after", after, hold] => after.parse().ok().zip(hold.parse().ok()),
+            _ => None,
+        };
+        stall
+            .map(|(after, hold)| {
+                Some(Self {
+                    after,
+                    hold: Duration::from_millis(hold),
+                })
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{TEST_STALL_ENV} must be first:<ms> or after:<pictures>:<ms>, got {value}."
+                )
+            })
+    }
+
+    fn from_env() -> Option<Self> {
+        let value = std::env::var(TEST_STALL_ENV).ok();
+        Self::resolve(cfg!(debug_assertions), value.as_deref()).unwrap_or_else(|problem| {
+            tracing::warn!(%problem, "Graphics stall for tests is off");
+            None
+        })
+    }
+
+    /// Counted over the whole process, so a worker opened after the stall is
+    /// not held back again.
+    fn before_picture(self) {
+        static PICTURES: AtomicU64 = AtomicU64::new(0);
+        if PICTURES.fetch_add(1, Ordering::Relaxed) == self.after {
+            thread::sleep(self.hold);
+        }
     }
 }
 
 fn run_worker(
-    ready: &mpsc::Sender<Result<u32, GpuFallbackReason>>,
+    ready: &mpsc::Sender<Result<u32, OpenFailure>>,
     rx: mpsc::Receiver<Command>,
-) -> Result<(), GpuFallbackReason> {
-    let node = pick_compositor_node().map_err(|reason| match reason {
-        LiveBackgroundStillReason::QuarantinedNode => GpuFallbackReason::Quarantined,
-        _ => GpuFallbackReason::NoHardware,
+) -> Result<(), OpenFailure> {
+    let stall = TestStall::from_env();
+    let node = pick_compositor_node().map_err(|reason| {
+        OpenFailure::Final(match reason {
+            LiveBackgroundStillReason::QuarantinedNode => GpuFallbackReason::Quarantined,
+            _ => GpuFallbackReason::NoHardware,
+        })
     })?;
     let quarantine = compositor_quarantine();
+    let Some(armed) = ARMED_PROBES.arm() else {
+        return Err(OpenFailure::Lost(ChipLoss::error("the engine is ending")));
+    };
     let probe = quarantine
         .begin_probe(&node, "linux-gpu-compositor-gles")
         .map_err(|error| {
-            tracing::warn!(%error, "Could not arm the compositor probe sentinel");
-            GpuFallbackReason::ContextLost
+            OpenFailure::Lost(ChipLoss::error(format!(
+                "could not arm the probe sentinel: {error}"
+            )))
         })?;
-    let mut startup_probe = Some(probe);
+    // In this order: the sentinel is gone before it is said to be.
+    let mut startup_probe = Some((probe, armed));
     let context = HeadlessGlesContext::open(&node.path).map_err(|detail| {
         tracing::warn!(%detail, "Could not open compositor EGL context");
-        GpuFallbackReason::NoHardware
+        OpenFailure::Final(GpuFallbackReason::NoHardware)
     })?;
     if is_software_renderer(&context.renderer_name()) {
-        return Err(GpuFallbackReason::SoftwareRenderer);
+        return Err(OpenFailure::Final(GpuFallbackReason::SoftwareRenderer));
     }
-    let mut state = Renderer::new(&context).map_err(|detail| {
-        tracing::warn!(%detail, "Could not initialize compositor GL resources");
-        GpuFallbackReason::ContextLost
-    })?;
+    let mut state =
+        Renderer::new(&context).map_err(|detail| OpenFailure::Lost(ChipLoss::error(detail)))?;
     if ready.send(Ok(state.max_size)).is_err() {
         return Ok(());
     }
+    // The first good picture, practice or not, proves the chip.
+    let mut draw = |state: &mut Renderer<'_>, request: &mut GpuCompositeRequest, wait: ChipWait| {
+        if let Some(stall) = stall {
+            stall.before_picture();
+        }
+        let result = state.render(request, &wait);
+        if result.is_ok()
+            && let Some((probe, armed)) = startup_probe.take()
+        {
+            if let Err(error) = probe.finish() {
+                tracing::warn!(%error, "Could not clear the compositor probe sentinel");
+            }
+            drop(armed);
+        }
+        result
+    };
     while let Ok(command) = rx.recv() {
         match command {
             Command::Composite(mut request, reply) => {
-                let result = state.render(&mut request);
-                if result.is_ok()
-                    && let Some(probe) = startup_probe.take()
-                    && let Err(error) = probe.finish()
-                {
-                    tracing::warn!(%error, "Could not clear the compositor probe sentinel");
-                }
-                let lost = matches!(result, Err(GpuFallbackReason::ContextLost));
-                let result = result.map_err(|reason| (reason, Some(request.output_i420)));
+                let result = draw(&mut state, &mut request, ChipWait::Shown).map_err(|fault| {
+                    WorkerFailure {
+                        reason: fault.reason(),
+                        recycled: request.output_i420,
+                        loss: fault.into_loss(),
+                    }
+                });
+                let lost = matches!(&result, Err(failure) if failure.loss.is_some());
                 let _ = reply.send(result);
+                if lost {
+                    break;
+                }
+            }
+            Command::Practise(mut request, asked_at, let_go, reply) => {
+                let wait = ChipWait::Practice { asked_at, let_go };
+                // Only how it went is told; the picture is dropped here.
+                let drawn = draw(&mut state, &mut request, wait).map(drop);
+                let took = asked_at.elapsed();
+                let outcome = practice_outcome(drawn, took);
+                let lost = matches!(outcome, PracticeOutcome::Lost(_));
+                let _ = reply.send(PracticeAnswer { took, outcome });
                 if lost {
                     break;
                 }
@@ -540,6 +986,7 @@ fn run_worker(
 
 impl Drop for LinuxGlCompositor {
     fn drop(&mut self) {
+        self.let_go.store(true, Ordering::Relaxed);
         let commands = self.commands.take();
         if !self.healthy {
             drop(commands);
@@ -574,16 +1021,27 @@ uniform vec2 extent;
 uniform float radius;
 uniform bool mirrorX, bgra, opaque, premult, cpuScene, linearSample, keyed;
 uniform vec3 look;
+// The source column (row) for each one of the layer: see Axis.
+uniform highp sampler2D columns, rows;
 in highp vec2 local;
 out vec4 color;
+float listed(highp sampler2D list, float at) {
+    int i = int(at);
+    vec2 bytes = floor(texelFetch(list, ivec2(i & 2047, i >> 11), 0).rg * 255.0 + 0.5);
+    return bytes.x + bytes.y * 256.0;
+}
 void main() {
     vec2 halfSize = extent * 0.5;
-    vec2 distanceFromCenter = abs((local - 0.5) * extent);
+    // Whole pixels and squares, as SceneMaskTester has it: no root is rounded
+    // for one that lies right on the edge.
+    vec2 fromCenter = abs(floor(local * extent) + 0.5 - halfSize);
     if (radius < 0.0) {
-        if (length(distanceFromCenter) > min(halfSize.x, halfSize.y)) discard;
+        float r = min(halfSize.x, halfSize.y);
+        if (dot(fromCenter, fromCenter) > r * r) discard;
     } else if (radius > 0.0) {
         float r = min(radius, min(halfSize.x, halfSize.y));
-        if (length(max(distanceFromCenter - halfSize + r, 0.0)) > r) discard;
+        vec2 corner = max(fromCenter - halfSize + r, 0.0);
+        if (dot(corner, corner) > r * r) discard;
     }
     vec2 uv = vec2(mirrorX ? 1.0-local.x : local.x, local.y);
     vec2 size = vec2(textureSize(src, 0));
@@ -602,7 +1060,7 @@ void main() {
             vec2 mid = (lo + hi) * 0.5;
             uv = (clamp(pos, min(lo, mid), max(hi, mid)) + 0.5) / size;
         } else {
-            uv = (floor(origin + index * span / extent) + 0.5) / size;
+            uv = (vec2(listed(columns, index.x), listed(rows, index.y)) + 0.5) / size;
         }
         if (mirrorX) uv.x = 1.0 - uv.x;
     }
@@ -1413,6 +1871,39 @@ fn check_gl(gl: &glow::Context) -> Result<(), String> {
     }
 }
 
+/// Why a picture did not come out of the renderer.
+#[derive(Debug)]
+enum RenderFault {
+    Input(GpuFallbackReason),
+    /// The chip was not done when the time of [`ChipWait`] was up.
+    Wait(Duration),
+    Driver(String),
+}
+
+impl RenderFault {
+    fn reason(&self) -> GpuFallbackReason {
+        match self {
+            Self::Input(reason) => *reason,
+            Self::Wait(_) | Self::Driver(_) => GpuFallbackReason::ContextLost,
+        }
+    }
+
+    /// `None` when only this scene was at fault.
+    fn into_loss(self) -> Option<ChipLoss> {
+        match self {
+            Self::Input(_) => None,
+            Self::Wait(waited) => Some(ChipLoss::new(ChipLimit::Wait, waited)),
+            Self::Driver(detail) => Some(ChipLoss::error(detail)),
+        }
+    }
+}
+
+impl From<String> for RenderFault {
+    fn from(detail: String) -> Self {
+        Self::Driver(detail)
+    }
+}
+
 /// Number of meaningful bytes and padded bytes per row in each PBO transfer.
 #[derive(Clone, Copy)]
 struct Transfer {
@@ -1469,7 +1960,24 @@ impl<'g> PackBuffer<'g> {
         }
     }
 
-    fn collect(&mut self, i420: &mut Vec<u8>, preview: &mut Option<Vec<u8>>) -> Result<(), String> {
+    /// Give the bytes of the last picture back to the driver.
+    fn forget(&mut self) {
+        unsafe {
+            self.gl
+                .bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffer));
+            self.gl
+                .buffer_data_size(glow::PIXEL_PACK_BUFFER, 0, glow::STREAM_READ);
+            self.gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+        }
+        self.capacity = 0;
+    }
+
+    fn collect(
+        &mut self,
+        i420: &mut Vec<u8>,
+        preview: &mut Option<Vec<u8>>,
+        wait: &ChipWait,
+    ) -> Result<(), RenderFault> {
         let Some((fence, transfer)) = self.pending.take() else {
             return Ok(());
         };
@@ -1482,17 +1990,21 @@ impl<'g> PackBuffer<'g> {
         };
         out.reserve(transfer.row * transfer.rows);
         unsafe {
-            let status = gl.client_wait_sync(fence, glow::SYNC_FLUSH_COMMANDS_BIT, 250_000_000);
+            let waited = wait.run(|slice| {
+                gl.client_wait_sync(
+                    fence,
+                    glow::SYNC_FLUSH_COMMANDS_BIT,
+                    slice.as_nanos() as i32,
+                )
+            });
             gl.delete_sync(fence);
-            if !matches!(status, glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED) {
-                return Err(format!("pixel-pack fence wait returned {status:#x}"));
-            }
+            waited?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffer));
             let ptr =
                 gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, bytes as i32, glow::MAP_READ_BIT);
             if ptr.is_null() {
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-                return Err("could not map pixel pack buffer".into());
+                return Err("could not map pixel pack buffer".to_string().into());
             }
             let pixels = std::slice::from_raw_parts(ptr, bytes);
             if transfer.stride == transfer.row {
@@ -1505,10 +2017,13 @@ impl<'g> PackBuffer<'g> {
             let unmapped = (self.unmap_buffer)(glow::PIXEL_PACK_BUFFER);
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             if unmapped == glow::FALSE {
-                return Err("pixel pack buffer data store was corrupted".into());
+                return Err("pixel pack buffer data store was corrupted"
+                    .to_string()
+                    .into());
             }
-            check_gl(gl)
+            check_gl(gl)?;
         }
+        Ok(())
     }
 }
 
@@ -1535,12 +2050,56 @@ struct Renderer<'g> {
     sources: VecDeque<(SourceKey, Texture<'g>)>,
     cache_bytes: u64,
     keyed_cache: VecDeque<(KeyedCacheKey, Target<'g>)>,
+    /// They hold numbers and nothing of a picture, so a clearing leaves them.
+    axis_lists: VecDeque<(Axis, Texture<'g>)>,
     key_scratch: KeyScratch<'g>,
     generation: Option<u64>,
     scene: Option<Target<'g>>,
     // Luma, chroma (reused for U and V), and preview.
     targets: [Option<Target<'g>>; 3],
     pbos: [PackBuffer<'g>; 2],
+}
+
+/// The columns (or rows) of a layer that is not read bilinear. Where one falls
+/// exactly between two of the source, rounding decides which is shown, and a
+/// chip rounds in another place than the processor: single rows of a screen
+/// then jump when one takes over from the other. So the processor's own rule
+/// makes a list, and the chip reads from it.
+#[derive(Clone, Copy, PartialEq)]
+struct Axis {
+    origin: f64,
+    span: f64,
+    extent: u32,
+    source_len: u32,
+}
+
+/// Columns in one row of a list; every GLES 3 chip takes a texture this wide.
+const AXIS_LIST_WIDTH: u32 = 2048;
+/// Two for each layer that is not read bilinear, and some to spare.
+const AXIS_LISTS: usize = 32;
+
+impl Axis {
+    /// Four bytes for each: low, high, and two that are not used.
+    fn list(self) -> (Size, Vec<u8>) {
+        let size = (
+            AXIS_LIST_WIDTH,
+            self.extent.div_ceil(AXIS_LIST_WIDTH).max(1),
+        );
+        let mut bytes = Vec::with_capacity(rgba_bytes(size) as usize);
+        for at in 0..self.extent {
+            let source = crate::compositor::map_source_axis(
+                at,
+                0,
+                self.extent,
+                self.origin,
+                self.span,
+                self.source_len,
+            );
+            bytes.extend(source.unwrap_or(0).to_le_bytes());
+        }
+        bytes.resize(rgba_bytes(size) as usize, 0);
+        (size, bytes)
+    }
 }
 
 struct PreparedLayer {
@@ -1602,6 +2161,8 @@ impl<'g> Renderer<'g> {
                 "cpuScene",
                 "linearSample",
                 "keyed",
+                "columns",
+                "rows",
             ],
         )?;
         let pack = Program::new(gl, PACK, &["rect", "plane", "cpuScene"])?;
@@ -1630,6 +2191,7 @@ impl<'g> Renderer<'g> {
             sources: VecDeque::new(),
             cache_bytes: 0,
             keyed_cache: VecDeque::new(),
+            axis_lists: VecDeque::new(),
             key_scratch: KeyScratch::default(),
             generation: None,
             scene: None,
@@ -1640,11 +2202,17 @@ impl<'g> Renderer<'g> {
         Ok(renderer)
     }
 
+    /// Forget every picture: the sources, and what was last drawn from them.
     fn clear_sources(&mut self) {
         self.sources.clear();
         self.cache_bytes = 0;
         self.keyed_cache.clear();
         self.key_scratch = KeyScratch::default();
+        self.scene = None;
+        self.targets = [None, None, None];
+        for buffer in &mut self.pbos {
+            buffer.forget();
+        }
     }
 
     /// A cache hit returns no upload time. Sources above the byte budget live
@@ -2004,14 +2572,48 @@ impl<'g> Renderer<'g> {
         Ok(result)
     }
 
+    fn axis_list(&mut self, axis: Axis) -> Result<glow::Texture, String> {
+        let list = match self.axis_lists.iter().position(|(known, _)| *known == axis) {
+            Some(index) => self.axis_lists.remove(index).expect("a known list").1,
+            None => {
+                let (size, bytes) = axis.list();
+                Texture::new(self.gl, size, Some(&bytes))?
+            }
+        };
+        let name = list.name;
+        self.axis_lists.push_back((axis, list));
+        while self.axis_lists.len() > AXIS_LISTS {
+            self.axis_lists.pop_front();
+        }
+        Ok(name)
+    }
+
     fn draw_layer(
-        &self,
+        &mut self,
         layer: &GpuLayer,
         texture: glow::Texture,
         keyed_size: Option<Size>,
         canvas: Size,
-    ) {
+    ) -> Result<(), String> {
         let gl = self.gl;
+        let rect = layer.src_pixel_rect.map(|n| n as f32);
+        let lists = if layer.bilinear || keyed_size.is_some() {
+            None
+        } else {
+            let [x, y, width, height] = layer.src_pixel_rect;
+            let mut list = |origin, span, extent: i32, source_len| {
+                self.axis_list(Axis {
+                    origin,
+                    span,
+                    extent: extent.max(0) as u32,
+                    source_len,
+                })
+            };
+            Some([
+                list(x, width, layer.dest_rect[2], layer.source.width)?,
+                list(y, height, layer.dest_rect[3], layer.source.height)?,
+            ])
+        };
         let [x, y, w, h] = layer.dest_rect.map(|n| n as f32);
         self.draw.bind([
             x / canvas.0 as f32,
@@ -2033,17 +2635,12 @@ impl<'g> Renderer<'g> {
             let sx = size.0 as f32 / layer.source.width as f32;
             let sy = size.1 as f32 / layer.source.height as f32;
             (
-                [
-                    layer.src_pixel_rect[0] * sx,
-                    layer.src_pixel_rect[1] * sy,
-                    layer.src_pixel_rect[2] * sx,
-                    layer.src_pixel_rect[3] * sy,
-                ],
+                [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy],
                 true,
                 true,
             )
         } else {
-            (layer.src_pixel_rect, layer.bilinear, false)
+            (rect, layer.bilinear, false)
         };
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -2067,8 +2664,17 @@ impl<'g> Renderer<'g> {
             ] {
                 gl.uniform_1_i32(self.draw.at(name), i32::from(flag));
             }
+            if let Some([columns, rows]) = lists {
+                for (unit, name, list) in [(1, "columns", columns), (2, "rows", rows)] {
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(list));
+                    gl.uniform_1_i32(self.draw.at(name), unit as i32);
+                }
+                gl.active_texture(glow::TEXTURE0);
+            }
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
+        Ok(())
     }
 
     fn target(
@@ -2099,13 +2705,14 @@ impl<'g> Renderer<'g> {
     fn render(
         &mut self,
         request: &mut GpuCompositeRequest,
-    ) -> Result<GpuCompositeOutput, GpuFallbackReason> {
+        wait: &ChipWait,
+    ) -> Result<GpuCompositeOutput, RenderFault> {
         if self.generation != Some(request.privacy_generation) {
             self.clear_sources();
             self.generation = Some(request.privacy_generation);
         }
         let canvas = (request.canvas_width, request.canvas_height);
-        preflight(GpuCompositorMode::Auto, canvas, false, Ok(()))?;
+        preflight(GpuCompositorMode::Auto, canvas, false, Ok(())).map_err(RenderFault::Input)?;
         if !valid_texture_size(canvas, self.max_size)
             || request
                 .preview_size
@@ -2118,19 +2725,17 @@ impl<'g> Renderer<'g> {
                     || layer.chroma_key.is_some_and(|key| !key.is_valid())
             })
         {
-            return Err(GpuFallbackReason::InvalidInput);
+            return Err(RenderFault::Input(GpuFallbackReason::InvalidInput));
         }
-        self.render_frame(request, canvas).map_err(|detail| {
-            tracing::warn!(%detail, "GPU compositor failed");
-            GpuFallbackReason::ContextLost
-        })
+        self.render_frame(request, canvas, wait)
     }
 
     fn render_frame(
         &mut self,
         request: &mut GpuCompositeRequest,
         canvas: Size,
-    ) -> Result<GpuCompositeOutput, String> {
+        wait: &ChipWait,
+    ) -> Result<GpuCompositeOutput, RenderFault> {
         let started = Instant::now();
         let mut hits = 0;
         let mut misses = 0;
@@ -2184,7 +2789,7 @@ impl<'g> Renderer<'g> {
                 item.texture,
                 item.keyed_size,
                 canvas,
-            );
+            )?;
         }
         drop(transient_targets);
         drop(transient_sources);
@@ -2233,12 +2838,12 @@ impl<'g> Renderer<'g> {
                 preview: plane == 3,
             })?;
             if plane > 0 {
-                self.pbos[(plane - 1) % 2].collect(i420, &mut preview)?;
+                self.pbos[(plane - 1) % 2].collect(i420, &mut preview, wait)?;
             }
             readback += before.elapsed();
         }
         let before = Instant::now();
-        self.pbos[(passes - 1) % 2].collect(i420, &mut preview)?;
+        self.pbos[(passes - 1) % 2].collect(i420, &mut preview, wait)?;
         readback += before.elapsed();
         let render = started.elapsed().saturating_sub(upload + readback);
         Ok(GpuCompositeOutput {
@@ -2457,7 +3062,7 @@ mod tests {
                 pixels: Arc::new(pixels),
             },
             dest_rect: [0, 0, size.0 as i32, size.1 as i32],
-            src_pixel_rect: [0.0, 0.0, size.0 as f32, size.1 as f32],
+            src_pixel_rect: [0.0, 0.0, f64::from(size.0), f64::from(size.1)],
             mirror_x: false,
             bilinear: false,
             mask: GpuLayerMask::None,
@@ -2503,6 +3108,10 @@ mod tests {
                 teardown_timeout: TEARDOWN_TIMEOUT,
                 max_texture_size: 8,
                 healthy: true,
+                loss: None,
+                practice: None,
+                clearing: None,
+                let_go: Arc::default(),
             };
             // The first call encounters the send error. The second is already unhealthy.
             for _ in 0..2 {
@@ -2537,6 +3146,10 @@ mod tests {
             teardown_timeout: TEARDOWN_TIMEOUT,
             max_texture_size: 8,
             healthy: true,
+            loss: None,
+            practice: None,
+            clearing: None,
+            let_go: Arc::default(),
         };
         let frame = request((1, 1), layer((1, 1), vec![0; 4]), None, 0);
         assert!(matches!(
@@ -2571,6 +3184,10 @@ mod tests {
             teardown_timeout: Duration::from_millis(40),
             max_texture_size: 8,
             healthy: true,
+            loss: None,
+            practice: None,
+            clearing: None,
+            let_go: Arc::default(),
         };
         let started = Instant::now();
         drop(compositor);
@@ -2588,6 +3205,332 @@ mod tests {
             .acquire(Duration::from_secs(1))
             .expect("reopen should succeed after teardown finishes");
         drop(replacement);
+    }
+
+    /// A worker thread that answers as `serve` says, without a chip.
+    fn start_fake(
+        cleanup: &Arc<CleanupTracker>,
+        serve: impl FnOnce(mpsc::Receiver<Command>) + Send + 'static,
+    ) -> Result<LinuxGlCompositor, OpenFailure> {
+        LinuxGlCompositor::start_on(cleanup, move |ready, rx| {
+            let _ = ready.send(Ok(4096));
+            serve(rx);
+            Ok(())
+        })
+    }
+
+    fn small_request(generation: u64) -> GpuCompositeRequest {
+        request((1, 1), layer((1, 1), vec![0; 4]), None, generation)
+    }
+
+    /// Waits for what another thread is about to have ready.
+    fn soon<T>(mut look: impl FnMut() -> Option<T>) -> T {
+        let given_up_at = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(found) = look() {
+                return found;
+            }
+            assert!(Instant::now() < given_up_at, "it never came");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn practice_and_clearing_never_wait_for_a_busy_worker() {
+        let cleanup = Arc::new(CleanupTracker::default());
+        let (release, busy) = mpsc::channel::<()>();
+        let (seen, commands) = mpsc::channel();
+        let mut worker = start_fake(&cleanup, move |rx| {
+            while let Ok(command) = rx.recv() {
+                match command {
+                    Command::Practise(request, _, _, reply) => {
+                        let _ = seen.send(("practise", request.privacy_generation));
+                        let _ = busy.recv();
+                        let _ = reply.send(PracticeAnswer {
+                            took: Duration::from_millis(700),
+                            outcome: PracticeOutcome::Drawn,
+                        });
+                    }
+                    Command::Invalidate(_) => {
+                        let _ = seen.send(("clear", 0));
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .unwrap();
+        // The worker is inside its first picture until it is released, and
+        // every one of these returns all the same.
+        assert!(worker.practise(small_request(1)));
+        assert_eq!(commands.recv().unwrap(), ("practise", 1));
+        assert!(worker.practice_answer().is_none());
+        assert!(worker.forget_sources());
+        assert!(!worker.forget_sources(), "one clearing at a time");
+        assert!(!worker.practise(small_request(2)));
+        assert!(worker.practice_answer().is_none());
+        release.send(()).unwrap();
+        let answer = soon(|| worker.practice_answer());
+        assert_eq!(answer.took, Duration::from_millis(700));
+        // The clearing comes before the next picture.
+        assert_eq!(commands.recv().unwrap(), ("clear", 0));
+        soon(|| worker.practise(small_request(3)).then_some(()));
+        assert_eq!(commands.recv().unwrap(), ("practise", 3));
+        // Letting go does not wait for that picture either; the lease does.
+        worker.abandon();
+        assert!(cleanup.acquire(Duration::ZERO).is_none());
+        release.send(()).unwrap();
+        assert!(cleanup.acquire(Duration::from_secs(20)).is_some());
+    }
+
+    #[test]
+    fn the_engine_ends_only_once_no_probe_is_armed() {
+        let probes = Arc::new(ArmedProbes::default());
+        // One worker clears its sentinel after 700 ms, one never does.
+        let (slow, stuck) = (probes.arm().unwrap(), probes.arm().unwrap());
+        let cleared = Arc::new(AtomicBool::new(false));
+        let clearing = {
+            let cleared = cleared.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(700));
+                cleared.store(true, Ordering::SeqCst);
+                drop(slow);
+            })
+        };
+        assert!(!probes.end(Duration::from_millis(20)), "both are armed");
+        assert!(probes.arm().is_none(), "an engine that ends arms no more");
+        drop(stuck);
+        assert!(probes.end(Duration::from_secs(20)));
+        assert!(cleared.load(Ordering::SeqCst), "it did not wait");
+        clearing.join().unwrap();
+        // Nothing armed, nothing to wait for.
+        assert!(ArmedProbes::default().end(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_worker_is_armed_until_its_first_picture() {
+        let Some(_guard) = hardware_test_guard() else {
+            return;
+        };
+        let armed = || ARMED_PROBES.lock().armed;
+        for draws in [true, false] {
+            assert_eq!(armed(), 0);
+            let mut worker = LinuxGlCompositor::start().unwrap();
+            assert_eq!(armed(), 1);
+            if draws {
+                worker.composite(small_request(1)).unwrap();
+                assert_eq!(armed(), 0);
+            }
+            worker.abandon();
+            soon(|| (armed() == 0).then_some(()));
+            assert!(
+                COMPOSITOR_CLEANUP
+                    .acquire(Duration::from_secs(20))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn a_practice_picture_may_take_far_longer_than_a_shown_one() {
+        let practice = |asked_at| ChipWait::Practice {
+            asked_at,
+            let_go: Arc::default(),
+        };
+        // The chip is done in the eighth slice, after 700 ms.
+        let done_in_the_eighth = |slices: &mut Vec<Duration>, slice| {
+            slices.push(slice);
+            match slices.len() {
+                8 => glow::CONDITION_SATISFIED,
+                _ => glow::TIMEOUT_EXPIRED,
+            }
+        };
+        let mut slices = Vec::new();
+        let shown = ChipWait::Shown.run(|slice| done_in_the_eighth(&mut slices, slice));
+        assert!(matches!(shown, Err(RenderFault::Wait(_))));
+        assert_eq!(slices, [FENCE_TIMEOUT]);
+        slices.clear();
+        practice(Instant::now())
+            .run(|slice| done_in_the_eighth(&mut slices, slice))
+            .unwrap();
+        assert_eq!(slices, [PRACTICE_SLICE; 8]);
+        // One that never comes ends at the limit, counted from handing it
+        // over, whichever of its waits that is.
+        let asked_at = Instant::now() - (PRACTICE_LIMIT - Duration::from_millis(250));
+        let never = practice(asked_at).run(|slice| {
+            assert!(slice <= PRACTICE_SLICE);
+            thread::sleep(slice);
+            glow::TIMEOUT_EXPIRED
+        });
+        assert!(matches!(never, Err(RenderFault::Wait(_))));
+        let took = asked_at.elapsed();
+        assert!(took >= PRACTICE_LIMIT);
+        let PracticeOutcome::Lost(loss) = practice_outcome(never, took) else {
+            panic!("a picture that never comes is a loss");
+        };
+        assert_eq!((loss.limit, loss.waited), (ChipLimit::Practice, took));
+        // A driver that refuses to wait is not asked again.
+        let mut asked = 0;
+        let refused = practice(Instant::now()).run(|_| {
+            asked += 1;
+            glow::WAIT_FAILED
+        });
+        assert!(matches!(refused, Err(RenderFault::Driver(_))));
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn a_worker_that_is_let_go_stops_waiting_for_its_practice_picture() {
+        // It may be the end of the engine: the probe sentinel goes with the
+        // worker, so the worker has to go.
+        for close in [true, false] {
+            let cleanup = Arc::new(CleanupTracker::default());
+            let (waiting, is_waiting) = mpsc::channel();
+            let mut worker = start_fake(&cleanup, move |rx| {
+                let Ok(Command::Practise(_, asked_at, let_go, _)) = rx.recv() else {
+                    panic!("a practice picture comes first");
+                };
+                let _ = ChipWait::Practice { asked_at, let_go }.run(|slice| {
+                    let _ = waiting.send(());
+                    thread::sleep(slice);
+                    glow::TIMEOUT_EXPIRED
+                });
+            })
+            .unwrap();
+            assert!(worker.practise(small_request(1)));
+            is_waiting.recv().unwrap();
+            let let_go_at = Instant::now();
+            if close {
+                drop(worker);
+            } else {
+                worker.abandon();
+            }
+            assert!(cleanup.acquire(PRACTICE_LIMIT).is_some());
+            assert!(let_go_at.elapsed() < PRACTICE_LIMIT / 2);
+        }
+    }
+
+    #[test]
+    fn a_picture_right_after_a_clearing_is_no_loss() {
+        let cleanup = Arc::new(CleanupTracker::default());
+        let (release, busy) = mpsc::channel::<()>();
+        let mut worker = start_fake(&cleanup, move |rx| {
+            // Not even the clearing is read before the picture is there.
+            let _ = busy.recv();
+            let mut cleared = 0;
+            while let Ok(command) = rx.recv() {
+                match command {
+                    Command::Invalidate(reply) => {
+                        cleared += 1;
+                        let _ = reply.send(());
+                    }
+                    Command::Composite(request, reply) => {
+                        let _ = reply.send(Err(WorkerFailure {
+                            reason: GpuFallbackReason::InvalidInput,
+                            recycled: vec![cleared; request.output_i420.len()],
+                            loss: None,
+                        }));
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .unwrap();
+        assert!(worker.forget_sources());
+        assert!(!worker.forget_sources());
+        let releasing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            release.send(()).unwrap();
+        });
+        let Err((GpuFallbackReason::InvalidInput, Some(bytes))) =
+            worker.composite(small_request(1))
+        else {
+            panic!("the picture found no room behind the clearing");
+        };
+        assert_eq!(bytes[0], 1, "cleared before the picture");
+        assert!(worker.healthy);
+        releasing.join().unwrap();
+    }
+
+    #[test]
+    fn a_stuck_worker_is_never_joined_by_a_second_one() {
+        let cleanup = Arc::new(CleanupTracker::default());
+        let (release, stuck) = mpsc::channel::<()>();
+        let mut worker = start_fake(&cleanup, move |rx| {
+            let command = rx.recv();
+            let _ = stuck.recv();
+            drop(command);
+        })
+        .unwrap();
+        assert!(worker.composite(small_request(1)).is_err());
+        let loss = worker.take_loss();
+        assert_eq!(loss.limit, ChipLimit::Picture);
+        assert!(loss.waited >= COMMAND_TIMEOUT);
+        drop(worker);
+        // The next one is asked for on a thread of its own, and refused there
+        // before anything of it runs.
+        let started = Arc::new(Mutex::new(0));
+        let (tracker, count) = (cleanup.clone(), started.clone());
+        let opening = LinuxGlCompositor::aside(move || {
+            start_fake(&tracker, move |_| *count.lock().unwrap() += 1)
+        });
+        let Err(OpenFailure::Lost(loss)) = soon(|| opening.try_recv().ok()) else {
+            panic!("a second worker opened beside the stuck one");
+        };
+        assert_eq!(loss.limit, ChipLimit::Start);
+        assert_eq!(*started.lock().unwrap(), 0);
+        // Once the driver lets go, a new one may open.
+        release.send(()).unwrap();
+        assert!(cleanup.acquire(Duration::from_secs(20)).is_some());
+    }
+
+    #[test]
+    fn a_loss_names_its_limit() {
+        for (fault, limit, waited) in [
+            (
+                RenderFault::Wait(Duration::from_millis(251)),
+                ChipLimit::Wait,
+                Duration::from_millis(251),
+            ),
+            (
+                RenderFault::Driver("GL error 0x505".into()),
+                ChipLimit::Error,
+                Duration::ZERO,
+            ),
+        ] {
+            assert_eq!(fault.reason(), GpuFallbackReason::ContextLost);
+            let loss = fault.into_loss().unwrap();
+            assert_eq!((loss.limit, loss.waited), (limit, waited));
+        }
+        let input = RenderFault::Input(GpuFallbackReason::InvalidInput);
+        assert_eq!(input.reason(), GpuFallbackReason::InvalidInput);
+        assert_eq!(input.into_loss(), None, "one scene is no loss");
+        // A worker that ends without a word is an error, not a slow chip.
+        let cleanup = Arc::new(CleanupTracker::default());
+        let mut worker = start_fake(&cleanup, |rx| drop(rx.recv())).unwrap();
+        assert!(worker.composite(small_request(1)).is_err());
+        assert_eq!(worker.take_loss(), ChipLoss::error(WORKER_ENDED));
+    }
+
+    #[test]
+    fn the_stall_for_tests_is_refused_in_packaged_builds() {
+        let stall = |after, hold| {
+            Ok(Some(TestStall {
+                after,
+                hold: Duration::from_millis(hold),
+            }))
+        };
+        assert_eq!(TestStall::resolve(true, Some("first:700")), stall(0, 700));
+        assert_eq!(
+            TestStall::resolve(true, Some("after:100:600")),
+            stall(100, 600)
+        );
+        for unset in [None, Some(" ")] {
+            assert_eq!(TestStall::resolve(false, unset), Ok(None));
+        }
+        assert!(TestStall::resolve(false, Some("first:700")).is_err());
+        for wrong in ["700", "first", "first:x", "after:100", "later:1:2"] {
+            assert!(TestStall::resolve(true, Some(wrong)).is_err(), "{wrong}");
+        }
     }
 
     fn parity(worker: &mut LinuxGlCompositor, size: Size) {
@@ -2671,7 +3614,7 @@ mod tests {
         let fresh = composite(worker, &src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
         assert_eq!(fresh.preview_bgra.unwrap(), [51, 71, 91, 255].repeat(4));
-        worker.invalidate_sources().unwrap();
+        assert!(worker.forget_sources());
         let fresh = composite(worker, &src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
 
@@ -2843,16 +3786,11 @@ mod tests {
         };
         let mut worker = match LinuxGlCompositor::start() {
             Ok(worker) => worker,
-            Err(
-                reason @ (GpuFallbackReason::NoHardware
-                | GpuFallbackReason::SoftwareRenderer
-                | GpuFallbackReason::Quarantined
-                | GpuFallbackReason::Disabled),
-            ) => {
+            Err(OpenFailure::Final(reason)) => {
                 eprintln!("SKIP compositor hardware tests: {reason:?}");
                 return;
             }
-            Err(reason) => panic!("GPU compositor startup: {reason:?}"),
+            Err(OpenFailure::Lost(loss)) => panic!("GPU compositor startup: {loss:?}"),
         };
         let invalid = request((2, 2), layer((2, 2), vec![]), None, 0);
         let allocation = invalid.output_i420.as_ptr();
