@@ -41,6 +41,12 @@ const OUTPUT_BACKLOG_FRAMES: u64 = 0;
 /// the first second was refused. No more than [`MAX_FRAME_AGE`], since older
 /// capture is stale anyway: the queue then holds 3 s, 1.2 MB of stereo f32.
 const LATE_START_FRAMES: u64 = 2 * 48_000;
+/// The wider of the two backlogs: a late start on a stalled output.
+const LATE_START_BACKLOG_FRAMES: u64 = if OUTPUT_BACKLOG_FRAMES == 0 {
+    LATE_START_FRAMES
+} else {
+    OUTPUT_BACKLOG_FRAMES
+};
 /// Contiguous packets are merged until a queued packet reaches this size, so
 /// the queue length is independent of the device callback size.
 const COALESCE_LIMIT_FRAMES: u64 = 4_800;
@@ -3693,9 +3699,10 @@ impl BusPause {
 }
 impl OutputStall {
     /// W242: the bus begins, `lag` after its first chunk was due. The time
-    /// until now is time it did not run, for the sources it has. Beginning
-    /// later than [`LATE_START_FRAMES`] looks like plan 070's old epoch, so
-    /// that lag excuses no source, but what it silenced still counts.
+    /// until now is time it did not run, for each source that has delivered
+    /// since the start: another's silence is its own. Beginning later than
+    /// [`LATE_START_FRAMES`] looks like plan 070's old epoch, so that lag
+    /// excuses no source, but what it silenced still counts.
     fn begin(now: Instant, lag: u64, microphone: bool, system: bool) -> Self {
         let behind = Duration::from_nanos(lag * 1_000_000_000 / 48_000);
         Self {
@@ -3721,24 +3728,23 @@ impl OutputStall {
     /// (plan 257 S1), or a late start until it has caught up (W242). Otherwise
     /// the timeline is at fault, and the plain limit holds.
     fn backlog_frames(&self) -> u64 {
-        let stalled = if self.kept_pace {
-            OUTPUT_BACKLOG_FRAMES
-        } else {
-            0
-        };
-        let late_start = if self.late_start {
-            LATE_START_FRAMES
-        } else {
-            0
-        };
-        stalled.max(late_start)
+        match (self.late_start, self.kept_pace) {
+            (true, true) => LATE_START_BACKLOG_FRAMES,
+            (true, false) => LATE_START_FRAMES,
+            (false, true) => OUTPUT_BACKLOG_FRAMES,
+            (false, false) => 0,
+        }
     }
 
     /// Queued capture before this sample is stale. What the trailing cursor
     /// has yet to reach is not (plan 257 S1), so the floor leaves room for all
     /// the backlog may hold.
     fn stale_floor(&self, wall_cursor: u64) -> u64 {
-        let backlog = OUTPUT_BACKLOG_FRAMES.max(self.backlog_frames());
+        let backlog = if self.late_start {
+            LATE_START_BACKLOG_FRAMES
+        } else {
+            OUTPUT_BACKLOG_FRAMES
+        };
         wall_cursor.saturating_sub(MAX_BUFFERED_FRAMES + backlog)
     }
 
@@ -3979,10 +3985,13 @@ impl EarlySound {
         }
     }
 
-    /// The recording started at `epoch`: what ended before it is not part of
-    /// it.
-    fn start_at(&mut self, epoch: Instant) {
+    /// The recording started at `epoch`: takes what still waits, also what is
+    /// too old for the bus, and lets go of what ended before the start. `true`
+    /// when the source has delivered since.
+    fn start_at(&mut self, epoch: Instant, receiver: &mpsc::Receiver<AudioFrame>) -> bool {
+        self.0.extend(receiver.try_iter());
         self.0.retain(|frame| frame.captured_at > epoch);
+        !self.0.is_empty()
     }
 
     /// The source's next buffer, these first.
@@ -7026,10 +7035,12 @@ fn run_bus_owned(
         },
         None => Instant::now(),
     };
-    early.start_at(epoch);
-    if let Some(slot) = system.as_mut() {
-        slot.early.start_at(epoch);
-    }
+    let microphone_delivers = receiver
+        .as_ref()
+        .is_some_and(|receiver| early.start_at(epoch, receiver));
+    let system_delivers = system
+        .as_mut()
+        .is_some_and(|slot| slot.early.start_at(epoch, &slot.receiver));
     // Fixture producers may publish only after the bus has left the loop
     // that waits for the epoch. Publishing the epoch alone does not
     // acknowledge that transition to a concurrently scheduled producer.
@@ -7068,8 +7079,8 @@ fn run_bus_owned(
     let mut stall = OutputStall::begin(
         began,
         wall_cursor_at(began, epoch, playout_delay),
-        receiver.is_some(),
-        system.is_some(),
+        microphone_delivers,
+        system_delivers,
     );
     if stall.episode.is_some() {
         tracing::warn!(
@@ -13931,6 +13942,47 @@ mod mix_tests {
         (bus, observation)
     }
 
+    /// The mix, with its microphone, that has yet to be told `video_epoch`.
+    async fn start_bus_untold(
+        video_epoch: Arc<OnceLock<Instant>>,
+        microphone: Vec<AudioFrame>,
+    ) -> Bus {
+        let count = Arc::new(AtomicU64::new(0));
+        let producer = prepare_producer_with(
+            move || Ok(timed_source("microphone:coreaudio:41", microphone, None)),
+            Arc::new(AtomicBool::new(false)),
+            count.clone(),
+            spawn_owner,
+            |_| {},
+            false,
+        )
+        .await
+        .unwrap();
+        let path =
+            crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
+        crate::audio::create_native_audio_fifo(&path).unwrap();
+        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), None);
+        let session = attach_prepared_with(
+            Some(InitialAudioSource {
+                source: InitialInput::Owned { producer, count },
+            }),
+            path,
+            Some(video_epoch),
+            AudioProcessingSettings::default(),
+            crate::audio::NATIVE_AUDIO_SOURCE_STALL_TIMEOUT,
+            SessionAudioOptions {
+                echo_guard: false,
+                ..system_options()
+            },
+        );
+        Bus {
+            session,
+            reader,
+            progress,
+            observation: None,
+        }
+    }
+
     async fn start_bus_observed(
         epoch: Instant,
         microphone: Option<Vec<AudioFrame>>,
@@ -17574,6 +17626,296 @@ mod mix_tests {
             heard.iter().any(|sample| sample.abs() > 0.01),
             "the filter lets this voice through"
         );
+    }
+
+    /// W242: a mix that begins late finds everything since the start waiting,
+    /// for the microphone and for a system source that was there before it.
+    /// Its first look refused what lay more than a second past the cursor, and
+    /// with no backlog (macOS, Windows) dropped the oldest part as stale.
+    #[test]
+    fn the_first_look_of_a_late_mix_places_every_sample_since_the_start() {
+        for (late_ms, packet_frames, delay) in [
+            (300, 480, 0),
+            (1_300, 480, 0),
+            (1_300, 2_400, 0),
+            // A microphone that reports a long delay is placed later still.
+            (1_300, 480, 355 * 48),
+            (1_800, 960, 355 * 48),
+        ] {
+            let captured = late_ms as usize * 48;
+            let now = Instant::now();
+            let epoch = now - Duration::from_millis(late_ms);
+            let wall_cursor = wall_cursor_at(now, epoch, SYSTEM_AUDIO_PLAYOUT_DELAY);
+            let mut stall = OutputStall::begin(now, wall_cursor, true, true);
+            let placement = Placement {
+                epoch,
+                playout_delay: SYSTEM_AUDIO_PLAYOUT_DELAY,
+                output_behind: stall.output_behind(now),
+                backlog_frames: stall.backlog_frames(),
+            };
+            let (sender, receiver) = mpsc::channel();
+            for packet in signal_packets(epoch, 0, captured, packet_frames, placed_microphone) {
+                sender.send(packet).unwrap();
+            }
+            let mut microphone = AudioTimeline::new();
+            ingest_pending(
+                &mut EarlySound::default(),
+                &receiver,
+                &mut microphone,
+                &mut None,
+                0,
+                placement,
+                || delay as u64,
+                &AudioCaptureStats::default(),
+                &AudioCaptureStats::default(),
+                &mut SourceActivity::new(now),
+            );
+            let (mut slot, sender, _failure) = test_slot(0);
+            slot.output_behind = placement.output_behind;
+            slot.backlog_frames = placement.backlog_frames;
+            for packet in signal_packets(epoch, 0, captured, packet_frames, placed_system) {
+                sender.send(packet).unwrap();
+            }
+            assert_eq!(slot.ingest_at(epoch, now), None);
+            // As the bus does before it renders its first chunk.
+            assert_eq!(stall.observe(now, wall_cursor, BusWritten::default()), None);
+            let floor = stall.stale_floor(wall_cursor);
+            microphone.discard_before(floor);
+            slot.timeline.discard_before(floor);
+            type Placed = fn(usize) -> (f32, f32);
+            let sources: [(&str, &mut AudioTimeline, usize, Placed); 2] = [
+                ("microphone", &mut microphone, delay, placed_microphone),
+                ("system", &mut slot.timeline, 0, placed_system),
+            ];
+            for (name, timeline, delay, placed) in sources {
+                let mut samples = Vec::new();
+                while timeline.cursor() < (captured + delay) as u64 {
+                    samples.extend(timeline.render_chunk());
+                }
+                let wrong: Vec<_> = (0..captured + delay)
+                    .filter(|position| {
+                        let wanted = position
+                            .checked_sub(delay)
+                            .map_or(0.0, |position| placed(position).0);
+                        (samples[position * 2] - wanted).abs() >= 1.0e-5
+                    })
+                    .collect();
+                assert!(
+                    wrong.is_empty(),
+                    "{name}, {late_ms} ms late, {delay} samples of delay: {} wrong, {:?} to {:?}",
+                    wrong.len(),
+                    wrong.first(),
+                    wrong.last()
+                );
+            }
+        }
+    }
+
+    /// W242: the room a late start gets is bounded, never lets a source run
+    /// ahead of the wall clock, and is gone once the mix has caught up.
+    #[test]
+    fn a_late_start_gets_no_more_room_than_it_needs() {
+        let now = Instant::now();
+        let packet = || signal_packets(now, 0, 480, 480, placed_microphone).remove(0);
+        // Two seconds late at the first look, and 100 s: an old epoch.
+        for (lag, excused) in [(LATE_START_FRAMES, true), (100 * 48_000, false)] {
+            let stall = OutputStall::begin(now, lag, true, false);
+            assert_eq!(stall.output_behind(now), excused, "{lag}");
+            let mut timeline = AudioTimeline::new();
+            let backlog = Backlog {
+                wall_cursor: lag,
+                frames: LATE_START_FRAMES,
+            };
+            let mut queued = 0;
+            while timeline.push_outcome_at(0, queued, packet(), backlog) == PushOutcome::Placed {
+                queued += 480;
+            }
+            assert_eq!(queued, MAX_BUFFERED_FRAMES + LATE_START_FRAMES, "{lag}");
+        }
+        let mut timeline = AudioTimeline::new();
+        let backlog = Backlog {
+            wall_cursor: 24_000,
+            frames: LATE_START_FRAMES,
+        };
+        assert!(matches!(
+            timeline.push_outcome_at(0, 24_000 + 48_000, packet(), backlog),
+            PushOutcome::AheadOfCap { .. }
+        ));
+        let mut stall = OutputStall::begin(now, 62_400, true, false);
+        assert!(stall.backlog_frames() >= LATE_START_FRAMES);
+        stall.observe(now, 480, BusWritten::default());
+        assert_eq!(stall.backlog_frames(), OUTPUT_BACKLOG_FRAMES);
+        // A start on time never had it.
+        let stall = OutputStall::begin(now, 0, true, true);
+        assert_eq!(stall.backlog_frames(), OUTPUT_BACKLOG_FRAMES);
+        assert!(!stall.output_behind(now));
+    }
+
+    /// W242: a mix that begins 3 s late has lost the first second of the
+    /// microphone. That is said, once it has caught up.
+    #[test]
+    fn a_start_too_late_for_all_the_sound_says_what_is_missing() {
+        let now = Instant::now();
+        let mut stall = OutputStall::begin(now, 3 * 48_000, true, false);
+        let written = BusWritten {
+            microphone_silence: 48_000,
+            // Nobody was recording system audio.
+            system_silence: 96_000,
+            ..BusWritten::default()
+        };
+        assert_eq!(stall.sound_missing(written), 48_000);
+        let caught_up = now + Duration::from_millis(20);
+        let report = stall.observe(caught_up, 480, written).expect("a report");
+        assert_eq!((report.lost_ms, report.unwatched_ms), (1_000, 3_000));
+        assert!(report.mostly_unwatched());
+        assert_eq!(stall.sound_missing(written), 48_000);
+        // All of it kept: nothing to say.
+        let mut stall = OutputStall::begin(now, 62_400, true, true);
+        let report = stall.observe(caught_up, 480, BusWritten::default());
+        assert_eq!(report.expect("a report").lost_ms, 0);
+        assert_eq!(stall.sound_missing(BusWritten::default()), 0);
+    }
+
+    #[test]
+    fn early_sound_holds_no_more_than_two_seconds() {
+        let now = Instant::now();
+        let (sender, receiver) = mpsc::channel();
+        let mut early = EarlySound::default();
+        // 3 s of capture, the last of it now.
+        let from = now - Duration::from_secs(3);
+        for packet in signal_packets(from, 0, 144_000, 480, placed_microphone) {
+            sender.send(packet).unwrap();
+        }
+        early.keep(&receiver, now);
+        assert_eq!(early.0.len(), 201, "each no older than 2 s");
+        assert!(early.start_at(now - Duration::from_millis(100), &receiver));
+        assert_eq!(early.0.len(), 10, "only what the recording has");
+        assert!(!EarlySound::default().start_at(now, &receiver));
+        // A clock that is wrong and never grows old.
+        let from = now + Duration::from_secs(3_600);
+        for packet in signal_packets(from, 0, 3_000, 1, placed_microphone) {
+            sender.send(packet).unwrap();
+        }
+        early.keep(&receiver, now);
+        assert_eq!(early.0.len(), EARLY_SOUND_PACKETS);
+    }
+
+    fn assert_mix(bytes: &[u8], positions: std::ops::Range<usize>, wanted: impl Fn(usize) -> f32) {
+        let samples = decode(bytes);
+        assert!(samples.len() / 2 >= positions.end, "{}", samples.len() / 2);
+        let wrong: Vec<_> = positions
+            .filter(|at| (samples[at * 2] - wanted(*at)).abs() >= 1.0e-5)
+            .collect();
+        assert!(
+            wrong.is_empty(),
+            "{} wrong, {:?} to {:?}",
+            wrong.len(),
+            wrong.first(),
+            wrong.last()
+        );
+    }
+
+    /// W242, the whole mix: it begins 1.3 s after the recording's start and
+    /// writes every sample since, also when Stop comes while it catches up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mix_that_begins_late_writes_the_sound_since_the_start() {
+        const LATE: usize = 1_300 * 48;
+        for stops_at_once in [false, true] {
+            let epoch = Instant::now() - Duration::from_millis(1_300);
+            let bus = start_bus(
+                epoch,
+                Some(signal_packets(epoch, 0, 192_000, 480, placed_microphone)),
+                AudioProcessingSettings::default(),
+                system_options(),
+            )
+            .await;
+            let whole = if stops_at_once { LATE } else { LATE + 48_000 };
+            bus.wait_for_frames(if stops_at_once { 480 } else { whole })
+                .await;
+            let observation = bus.session.observation(false);
+            assert_eq!(observation.output_stalls, vec![], "nothing is missing");
+            assert_eq!(observation.sound_missing_ms, None);
+            let (bytes, _) = bus.finish();
+            assert_mix(&bytes, 0..whole, |at| placed_microphone(at).0);
+        }
+    }
+
+    /// W242: more than two seconds late, the oldest sound is stale, and more
+    /// than three, the queue is full before the newest. What fits is written in
+    /// its place, and the recording says how much is missing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mix_that_begins_too_late_says_how_much_sound_is_missing() {
+        for (late_ms, least_lost_ms) in [(2_700, 650), (4_000, 2_500)] {
+            let epoch = Instant::now() - Duration::from_millis(late_ms);
+            let bus = start_bus(
+                epoch,
+                Some(signal_packets(epoch, 0, 288_000, 480, placed_microphone)),
+                AudioProcessingSettings::default(),
+                system_options(),
+            )
+            .await;
+            let end = (late_ms as usize + 700) * 48;
+            bus.wait_for_frames(end).await;
+            let observation = bus.session.observation(false);
+            let [stall] = &observation.output_stalls[..] else {
+                panic!("one report: {:?}", observation.output_stalls);
+            };
+            assert!(stall.mostly_unwatched(), "{stall:?}");
+            assert!(stall.lost_ms >= least_lost_ms, "{stall:?}");
+            let (bytes, _) = bus.finish();
+            let from = if late_ms < 3_000 {
+                // Only the start is lost, no more of it than the report says.
+                (stall.lost_ms as usize + 1) * 48
+            } else {
+                assert!(observation.sound_missing_ms >= Some(least_lost_ms));
+                (late_ms as usize + 300) * 48
+            };
+            assert_mix(&bytes, from..end, |at| placed_microphone(at).0);
+        }
+    }
+
+    /// W242: the mix runs from the beginning, but is told the start 1.3 s after
+    /// the moment it names. What came meanwhile is in the recording, and what
+    /// came before the start is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_that_is_told_late_loses_no_sound() {
+        const BEFORE: usize = 4_800;
+        const COMPARED: usize = 96_000;
+        for with_system in [false, true] {
+            let opened = Instant::now() + Duration::from_millis(50);
+            let epoch = opened + Duration::from_millis(100);
+            let video_epoch = Arc::new(OnceLock::new());
+            let bus = start_bus_untold(
+                video_epoch.clone(),
+                signal_packets(opened, 0, 192_000, 480, placed_microphone),
+            )
+            .await;
+            if with_system {
+                let handle = bus.session.system_audio();
+                let packets = signal_packets(opened, 0, 192_000, 480, placed_system);
+                let source = prepare_system(&handle, packets, quiet_failure()).await;
+                bus.session.attach_system(source).await.unwrap();
+            }
+            let told = epoch + Duration::from_millis(1_300);
+            tokio::time::sleep(told.saturating_duration_since(Instant::now())).await;
+            video_epoch.set(epoch).unwrap();
+            bus.wait_for_frames(COMPARED).await;
+            let (bytes, _) = bus.finish();
+            // System audio fades in over its first samples.
+            let from = if with_system {
+                usize::from(RAMP_FRAMES) + 1
+            } else {
+                0
+            };
+            assert_mix(&bytes, from..COMPARED, |at| {
+                let system = if with_system {
+                    placed_system(at + BEFORE).0
+                } else {
+                    0.0
+                };
+                placed_microphone(at + BEFORE).0 + system
+            });
+        }
     }
 
     /// Without a Stop the bus ends with the main FFmpeg, as it always did.
