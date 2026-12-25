@@ -766,7 +766,20 @@ fn main() -> Result<()> {
     // The Dock's click with no window showing brings the main window back
     // (macOS keeps the app running when it closes, `app::exit`).
     application.on_reopen(ExitGuard::show_main_window);
+    // W238 proof build only, never merged.
+    startup_logger.log(
+        Level::Info,
+        &format!(
+            "[w238] app set up, {:.0} ms after start",
+            main_started.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
+    let w238_logger = logger.clone();
     application.run(move |cx: &mut App| {
+        w238_logger.log(
+            Level::Info,
+            &format!("[w238] GPUI is up, {:.0} ms after start", main_started.elapsed().as_secs_f64() * 1000.0),
+        );
         // GPUI needs the identity as well as the process AUMID to create its
         // WinRT toast notifier and deliver clicks to the notices hub.
         #[cfg(target_os = "windows")]
