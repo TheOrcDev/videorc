@@ -97,9 +97,9 @@ impl SoundsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look ([`Studio::watch`] says why).
-        let mut studio_rx = studio.watch();
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut studio_rx = studio_watch.watch();
             loop {
                 if studio_rx.changed().await.is_err() {
                     break;

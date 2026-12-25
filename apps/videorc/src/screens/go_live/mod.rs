@@ -151,12 +151,12 @@ impl GoLiveDialog {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look ([`Studio::watch`] says why).
-        let mut go_live_rx = studio.go_live();
-        let mut details_rx = studio.details();
-        let mut platforms_rx = studio.platforms();
-        let mut studio_rx = studio.watch();
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut go_live_rx = studio_watch.go_live();
+            let mut details_rx = studio_watch.details();
+            let mut platforms_rx = studio_watch.platforms();
+            let mut studio_rx = studio_watch.watch();
             loop {
                 tokio::select! {
                     changed = go_live_rx.changed() => if changed.is_err() { break },

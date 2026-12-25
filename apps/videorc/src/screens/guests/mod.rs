@@ -223,10 +223,10 @@ impl GuestsPanel {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look ([`Studio::watch`] says why).
-        let mut cloud_rx = studio.cloud();
-        let mut studio_rx = studio.watch();
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut cloud_rx = studio_watch.cloud();
+            let mut studio_rx = studio_watch.watch();
             loop {
                 tokio::select! {
                     changed = cloud_rx.changed() => if changed.is_err() { break },

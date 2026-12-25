@@ -206,9 +206,6 @@ impl ScenePage {
     ) -> Self {
         // The canvas follows the preview between docked and its own window.
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
-        // Before the first look ([`Studio::watch`] says why).
-        let mut states = studio.cloud();
-        let mut snapshots = studio.watch();
         let model = SceneModel::of(
             &studio.watch().borrow(),
             platform(),
@@ -235,7 +232,9 @@ impl ScenePage {
         // So does a computer that runs no more of them.
         crate::cameras::on_background_limits(cx, |page, cx| page.refresh_editor(cx));
         // The room's phase turns the Background's effects off (P580).
+        let cloud = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut states = cloud.cloud();
             while states.changed().await.is_ok() {
                 if this.update(cx, |page, cx| page.refresh_editor(cx)).is_err() {
                     break;
@@ -243,7 +242,9 @@ impl ScenePage {
             }
         })
         .detach();
+        let watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut snapshots = watch.watch();
             while snapshots.changed().await.is_ok() {
                 let snapshot = snapshots.borrow_and_update().clone();
                 if this
@@ -258,8 +259,9 @@ impl ScenePage {
 
         #[cfg(debug_assertions)]
         {
-            let mut seeds = studio.smoke_scene_banners_parity();
+            let smoke_studio = studio.clone();
             cx.spawn(async move |this, cx| {
+                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this

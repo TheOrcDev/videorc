@@ -383,12 +383,12 @@ impl OutputPanel {
         hotkeys: Hotkeys,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look ([`Studio::watch`] says why).
-        let mut studio_rx = studio.watch();
-        let mut cloud_rx = studio.cloud();
-        let mut events = studio.backend().subscribe();
         let model = OutputModel::of(&studio.watch().borrow(), None);
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut studio_rx = studio_watch.watch();
+            let mut cloud_rx = studio_watch.cloud();
+            let mut events = studio_watch.backend().subscribe();
             loop {
                 let event = tokio::select! {
                     changed = studio_rx.changed() => {

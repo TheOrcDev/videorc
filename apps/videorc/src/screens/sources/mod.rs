@@ -623,11 +623,6 @@ impl SourcesPanel {
         local_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Before the first look ([`Studio::watch`] says why).
-        let mut studio_rx = studio.watch();
-        let mut telemetry_rx = studio.telemetry();
-        let mut levels_rx = studio.mic_levels();
-        let mut cloud_rx = studio.cloud();
         let snap = studio.watch().borrow().clone();
         let levels_now = studio.mic_levels().borrow().clone();
         let room_open = talk_show_room(studio.cloud_now().status.as_ref()).open;
@@ -761,7 +756,12 @@ impl SourcesPanel {
         })
         .detach();
 
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut studio_rx = studio_watch.watch();
+            let mut telemetry_rx = studio_watch.telemetry();
+            let mut levels_rx = studio_watch.mic_levels();
+            let mut cloud_rx = studio_watch.cloud();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },

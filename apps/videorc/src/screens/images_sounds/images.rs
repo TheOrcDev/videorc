@@ -239,9 +239,9 @@ impl ImagesPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         crate::cameras::on_background_limits(cx, |panel, cx| panel.rebuild(cx));
-        // Before the first look ([`Studio::watch`] says why).
-        let mut studio_rx = studio.watch();
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut studio_rx = studio_watch.watch();
             loop {
                 if studio_rx.changed().await.is_err() {
                     break;
@@ -252,8 +252,9 @@ impl ImagesPanel {
         .detach();
         #[cfg(debug_assertions)]
         {
-            let mut seeds = studio.smoke_scene_banners_parity();
+            let smoke_studio = studio.clone();
             cx.spawn(async move |this, cx| {
+                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this

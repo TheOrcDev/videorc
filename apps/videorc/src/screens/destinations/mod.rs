@@ -299,19 +299,19 @@ impl DestinationsPanel {
             })
             .detach();
         }
-        // Before the first look ([`Studio::watch`] says why).
-        let mut studio_rx = studio.watch();
-        let mut platforms_rx = studio.platforms();
-        let mut telemetry_rx = studio.telemetry();
-        let mut go_live_rx = studio.go_live();
-        let mut cloud_rx = studio.cloud();
-        let mut details_rx = studio.details();
-        let mut chat_rx = studio.chat_commands();
-        let mut scheduled_rx = studio.scheduled();
-        let mut watchdog_rx = studio.watchdog_settings();
-        let mut stream_report_rx = studio.stream_report();
         let setup = Self::build_setup(&studio, &PageMemory::default(), entitlements.as_ref());
+        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
+            let mut studio_rx = studio_watch.watch();
+            let mut platforms_rx = studio_watch.platforms();
+            let mut telemetry_rx = studio_watch.telemetry();
+            let mut go_live_rx = studio_watch.go_live();
+            let mut cloud_rx = studio_watch.cloud();
+            let mut details_rx = studio_watch.details();
+            let mut chat_rx = studio_watch.chat_commands();
+            let mut scheduled_rx = studio_watch.scheduled();
+            let mut watchdog_rx = studio_watch.watchdog_settings();
+            let mut stream_report_rx = studio_watch.stream_report();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
