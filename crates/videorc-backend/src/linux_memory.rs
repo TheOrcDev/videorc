@@ -54,9 +54,6 @@ async fn last_and_quiet(request: u64, work: &FfmpegWorkCoordinator) -> bool {
             return true;
         }
         work.wait_until_no_session().await;
-        if over() {
-            return false;
-        }
     }
 }
 

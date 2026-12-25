@@ -861,8 +861,6 @@ pub async fn close(state: &AppState) -> PlaybackStatus {
     if let Some(player) = player {
         // Joining waits for FFmpeg to be reaped: off the async runtime.
         let _ = tokio::task::spawn_blocking(move || drop(player)).await;
-        #[cfg(target_os = "linux")]
-        crate::linux_memory::give_back_soon(state);
     }
     #[cfg(target_os = "macos")]
     {
