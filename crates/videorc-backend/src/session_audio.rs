@@ -7163,11 +7163,16 @@ fn run_bus_owned(
                 activity.arrival.elapsed(),
                 activity.live.elapsed(),
                 source_stall_timeout,
-            )
-            // After the main recording's end no loss is news.
-            .filter(|_| separate_rest.is_none());
+            );
         }
         match loss_reason {
+            // After the main recording's end no loss is news. Without its
+            // receiver a stopped microphone is not handed to the next recording.
+            Some(reason) if separate_rest.is_some() => {
+                if matches!(reason, SourceLossReason::CaptureStopped) {
+                    *receiver = None;
+                }
+            }
             Some(SourceLossReason::CaptureStopped) => {
                 *receiver = None;
                 microphone_fault = TimelineFault::default();
