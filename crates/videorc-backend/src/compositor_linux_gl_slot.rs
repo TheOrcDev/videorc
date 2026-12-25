@@ -28,7 +28,7 @@ use crate::screen_privacy::ScreenPrivacyView;
 /// Good practice pictures in a row before the chip draws the program.
 const GOOD_PRACTICES: u32 = 3;
 /// A practice picture slower than this is a slow chip, however slow the
-/// processor is: one wait inside a shown picture may take 250 ms.
+/// processor is: the wait inside a shown picture may take 250 ms.
 const PRACTICE_SLOW: Duration = Duration::from_millis(100);
 /// The chip answers well, but the processor is quicker for this scene (one
 /// camera in 4K is only copied): how long until the next practice pictures.
