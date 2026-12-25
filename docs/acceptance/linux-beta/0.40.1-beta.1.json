@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "kind": "videorc-linux-beta-owner-waiver",
+  "status": "OWNER_WAIVED",
+  "app": "gpui",
+  "releaseId": "0.40.1-beta.1",
+  "sourceCommit": "a57ee5dbe982738c91f7ed59581f97a3c01d00a0",
+  "candidateIdentity": "linux:gpui:0.40.1-beta.1:a57ee5dbe982738c91f7ed59581f97a3c01d00a0:sha256:98d79bbf035f38d241e01f43a7851cdccaed7ef7d58fcfdbb351b434236d959b",
+  "candidateStoragePrefix": "candidates/linux-alpha/0.40.1-beta.1/a57ee5dbe982738c91f7ed59581f97a3c01d00a0/gpui",
+  "artifact": {
+    "filename": "Videorc-0.40.1-linux-x64.AppImage",
+    "sha256": "98d79bbf035f38d241e01f43a7851cdccaed7ef7d58fcfdbb351b434236d959b",
+    "sizeBytes": 200014328
+  },
+  "decidedAt": "2026-12-25T15:37:03.000Z",
+  "decidedBy": "release-owner",
+  "basis": "owner-declared-stable",
+  "statement": "Linux 0.40.1 is a Beta on the release owner's waiver. No physical acceptance pass ran on the Tier 1 boxes. The owner judged the Linux app stable from Alpha use.",
+  "physicalAcceptance": {
+    "performed": false
+  }
+}

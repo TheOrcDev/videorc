@@ -7036,6 +7036,9 @@ export interface RemoteLanStatus {
   addresses: string[]
   devices: RemoteLanDevice[]
   bindError?: string
+  /** Windows' firewall blocks the engine, so no phone gets through. Absent
+   * when nothing says so. */
+  firewallBlocks?: boolean
   pairingExpiresAt?: string
   notesEnabled?: boolean
 }

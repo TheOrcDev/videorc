@@ -272,6 +272,7 @@ mod recording_finalization;
 mod recording_timeline;
 mod remote_control;
 mod remote_lan;
+mod remote_lan_firewall;
 mod remote_lan_server;
 mod repair;
 mod repair_service;
@@ -754,7 +755,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     let token = Uuid::new_v4().to_string();
     let (events, _) = broadcast::channel(256);
     boot.mark("listeners");
-    let database = Database::open_default()?;
+    let database = Database::open_default(|| boot.mark("database file"))?;
     boot.mark("database");
     database.recover_scheduled_operations_after_restart()?;
     // Plan 254 S7: what each CoreAudio microphone id named before this
@@ -14765,6 +14766,9 @@ async fn handle_text_message_with_role(
             Err(error) => ServerResponse::error(command.id, "remote-control", error.to_string()),
         },
         "remote.lan.status" => {
+            // Settings asks each time its window comes to the front, so also
+            // right after Windows' firewall question was answered.
+            crate::remote_lan_server::check_firewall(state);
             ServerResponse::ok(command.id, crate::remote_lan_server::status(state))
         }
         "remote.lan.enable" => {
