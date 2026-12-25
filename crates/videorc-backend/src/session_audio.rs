@@ -3999,7 +3999,8 @@ impl EarlySound {
     /// Takes what has arrived. Older than [`MAX_FRAME_AGE`] is stale for the
     /// bus and goes.
     fn keep(&mut self, receiver: &mpsc::Receiver<AudioFrame>, now: Instant) {
-        self.frames.extend(receiver.try_iter());
+        // RED CHECK: as before the fix, what comes early is thrown away.
+        while receiver.try_recv().is_ok() {}
         while let Some(frame) = self.frames.front() {
             let end = frame.captured_at;
             let old = now.saturating_duration_since(end) > MAX_FRAME_AGE;
