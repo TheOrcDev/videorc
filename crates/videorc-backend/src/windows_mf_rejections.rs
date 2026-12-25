@@ -10,7 +10,9 @@
 //! change the answer: the GPU driver identity and the app version
 //! invalidate the whole set, the encoder preference, profile and topology
 //! select an entry, and an entry expires after a week. Successes are never
-//! stored; a driver that starts working is found by probing again.
+//! stored; a driver that starts working is found by probing again. Neither is
+//! an encoder that only answered too slowly ([`is_slow_answer`]): a busy PC
+//! looks the same, so that is asked again after ten minutes.
 //!
 //! Pure: `recording.rs` owns the database handle and the Windows wiring.
 use std::collections::HashMap;
@@ -73,7 +75,8 @@ impl StoredRejections {
 
     /// The stored set when it was written for this driver and app version,
     /// with expired entries dropped; otherwise a fresh empty set, so a driver
-    /// update or an app update probes everything again.
+    /// update or an app update probes everything again. A slow answer an older
+    /// build stored for the week is dropped too.
     pub(crate) fn adopt(
         stored: Option<Self>,
         driver_identity: &str,
@@ -86,6 +89,9 @@ impl StoredRejections {
                     && stored.app_version == app_version =>
             {
                 stored.prune(now);
+                stored
+                    .entries
+                    .retain(|entry| !is_slow_answer(&entry.reason));
                 stored
             }
             _ => Self::empty(driver_identity, app_version),
@@ -142,6 +148,64 @@ impl StoredRejections {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn is_encoder_session_exhaustion(failure: &str) -> bool {
     failure.contains("set-output-type HRESULT=0xC00D6D76")
+}
+
+/// The probe stages that end because a wait ran out, not because the encoder
+/// answered with an error: no input credit, no reusable surface, a drain that
+/// never finished, or the whole probe past its deadline.
+const SLOW_STAGES: [&str; 6] = [
+    "need-input",
+    "d3d11-need-input",
+    "d3d11-surface-pool",
+    "d3d11-cpu-upload-surface-pool",
+    "drain",
+    "deadline",
+];
+
+/// Whether any attempt in `failure` ended because the encoder answered too
+/// slowly. A game or another export on the same chip does that to a healthy
+/// encoder, so it is no verdict on the profile. One slow attempt is enough in
+/// a ladder: the topology that was slow may be the one that works. A stage
+/// that carries an HRESULT is an error, whatever its name.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_slow_answer(failure: &str) -> bool {
+    let mut words = failure.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let Some(stage) = word.strip_prefix("stage=") else {
+            continue;
+        };
+        if SLOW_STAGES.contains(&stage.trim_end_matches([':', ';']))
+            && !words
+                .peek()
+                .is_some_and(|next| next.starts_with("HRESULT="))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// How long a failed probe answers for the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum FailureMemory {
+    /// Every encoder session was taken: ask again at the next start.
+    None,
+    /// Too slow: the ten minutes in memory, never the store.
+    TenMinutes,
+    /// The encoder can't: the store, for [`REJECTION_TTL`].
+    Week,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn failure_memory(failure: &str) -> FailureMemory {
+    if is_encoder_session_exhaustion(failure) {
+        FailureMemory::None
+    } else if is_slow_answer(failure) {
+        FailureMemory::TenMinutes
+    } else {
+        FailureMemory::Week
+    }
 }
 
 fn expired(rejected_at: &str, now: DateTime<Utc>) -> bool {
@@ -251,6 +315,91 @@ mod tests {
         assert!(!is_encoder_session_exhaustion(
             "Media Foundation probe stage=process-output HRESULT=0x8000FFFF encoder=\"Intel Quick Sync Video H.264 Encoder MFT\""
         ));
+    }
+
+    /// `text` as the real probe reports it: through the topology ladder's
+    /// shortening, then cut to what the store keeps.
+    fn shortened(attempts: [&str; 2]) -> String {
+        use crate::windows_d3d11_encoder_contract::{
+            MediaFoundationInputTopology, compact_media_foundation_probe_failures,
+        };
+        let [auto, system_memory] = attempts.map(str::to_string);
+        let summary = compact_media_foundation_probe_failures(
+            (3840, 2160, 60, 45_000),
+            &[
+                (MediaFoundationInputTopology::Auto, auto),
+                (MediaFoundationInputTopology::SystemMemory, system_memory),
+            ],
+        );
+        summary.chars().take(MAX_REASON_CHARS).collect()
+    }
+
+    const HARD: &str = "Media Foundation probe stage=process-output HRESULT=0x8000FFFF (a driver bug) encoder=\"Intel Quick Sync Video H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps";
+
+    #[test]
+    fn every_wait_that_ran_out_reads_as_a_slow_answer_after_the_shortening() {
+        for text in [
+            "Media Foundation probe stage=need-input encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps: no input credit within 3000ms",
+            "Media Foundation probe stage=drain encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps: bounded drain did not complete in 5000ms (pending timestamps=1)",
+            "Media Foundation probe stage=d3d11-surface-pool encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12-D3D11 profile=3840x2160@60 45000kbps: no reusable surface within 3000ms",
+            "Media Foundation probe stage=d3d11-cpu-upload-surface-pool encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12-D3D11 profile=3840x2160@60 45000kbps: no reusable surface within 3000ms",
+            "Media Foundation probe stage=d3d11-need-input encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps: no input credit within 3000ms",
+        ] {
+            assert!(is_slow_answer(text), "{text}");
+            for reason in [
+                shortened([text, text]),
+                // Slow in one topology, a real error in the other: the slow
+                // one may be the one that works.
+                shortened([text, HARD]),
+                shortened([HARD, text]),
+            ] {
+                assert_eq!(
+                    failure_memory(&reason),
+                    FailureMemory::TenMinutes,
+                    "{reason}"
+                );
+            }
+        }
+        assert!(is_slow_answer(
+            "Media Foundation hardware probe stage=deadline: the GPU encoder did not answer within 30 s"
+        ));
+    }
+
+    #[test]
+    fn a_broken_encoder_never_reads_as_a_slow_one() {
+        // The Iris Xe laptop the store was built for.
+        let iris_xe = shortened([HARD, HARD]);
+        assert!(iris_xe.contains("stage=process-output HRESULT=0x8000FFFF"));
+        assert_eq!(failure_memory(&iris_xe), FailureMemory::Week, "{iris_xe}");
+        for text in [
+            "Media Foundation probe stage=drain-command HRESULT=0x8000FFFF encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps",
+            "Media Foundation probe stage=drain HRESULT=0x887A0005 encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps",
+            "Media Foundation probe stage=drain-lost-frames encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps: the drain completed without 1 submitted frame(s)",
+            "Media Foundation probe stage=timestamp-order encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps: expected PTS 0, got 1",
+            "Media Foundation probe stage=enumerate encoder=<none> input=<unset> profile=1920x1080@30 6000kbps: no hardware H.264 MFT was available",
+            "Media Foundation hardware probe produced no IDR for 1920x1080@30 6000kbps",
+        ] {
+            assert!(!is_slow_answer(text), "{text}");
+            let reason = shortened([text, text]);
+            assert_eq!(failure_memory(&reason), FailureMemory::Week, "{reason}");
+        }
+        assert_eq!(
+            failure_memory(
+                "Media Foundation probe stage=set-output-type HRESULT=0xC00D6D76 encoder=\"NVIDIA H.264 Encoder MFT\""
+            ),
+            FailureMemory::None
+        );
+    }
+
+    #[test]
+    fn a_slow_answer_an_older_build_stored_for_the_week_is_dropped_on_load() {
+        const SLOW: &str = "Media Foundation probe stage=need-input encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=1920x1080@30 6000kbps: no input credit within 3000ms";
+        let mut stored = StoredRejections::empty("driver-a", "0.40.0");
+        stored.remember(key(1080), &shortened([SLOW, SLOW]), at(1));
+        stored.remember(key(720), &shortened([HARD, HARD]), at(1));
+        let adopted = StoredRejections::adopt(Some(stored), "driver-a", "0.40.0", at(2));
+        assert_eq!(adopted.lookup(&key(1080), at(2)), None);
+        assert!(adopted.lookup(&key(720), at(2)).is_some());
     }
 
     #[test]

@@ -5445,6 +5445,7 @@ async fn start_session_with_timeline(
             &ffmpeg_path,
             &encoder_output_topology,
             requested_session_video_output(&params, !compositor_encoder_bridge_ruled_out(&params)),
+            EncoderRecheck::Allowed,
         )
         .await?;
         if let Some(refusal) =
@@ -6041,6 +6042,7 @@ async fn start_session_with_timeline(
         &ffmpeg_path,
         &encoder_output_topology,
         requested_encoder_bridge_video_output,
+        EncoderRecheck::Allowed,
     )
     .await?;
     // Plan 181 (owner redesign, guard): the ring runs by default whenever
@@ -19246,6 +19248,28 @@ enum WindowsQsvVerdict {
     NoIntelAdapter,
     Passed(FfmpegH264Platform),
     Rejected(String),
+    /// The check never got an answer (see [`WindowsQsvProbeFailure`]).
+    NoAnswer(String),
+}
+
+/// Why a Quick Sync check failed. Only `Rejected` says something about the
+/// encoder and is kept until the app restarts; `NoAnswer` (the check ran out
+/// of time, or FFmpeg could not start) is asked again after
+/// [`MEDIA_FOUNDATION_PROBE_REJECTION_TTL`].
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsQsvProbeFailure {
+    NoAnswer(String),
+    Rejected(String),
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsQsvProbeFailure {
+    fn reason(&self) -> &str {
+        match self {
+            Self::NoAnswer(reason) | Self::Rejected(reason) => reason,
+        }
+    }
 }
 
 /// The raw-path encoder a verdict selects, or `None` to leave the decision
@@ -19269,7 +19293,7 @@ fn select_windows_raw_path_encoder(
         WindowsQsvVerdict::Passed(platform) => {
             Some(ResolvedFfmpegH264Encoder::for_platform(*platform))
         }
-        WindowsQsvVerdict::Rejected(reason) => Some(software(format!(
+        WindowsQsvVerdict::Rejected(reason) | WindowsQsvVerdict::NoAnswer(reason) => Some(software(format!(
             "Intel Quick Sync was selected but its check failed ({reason}); using the OpenH264 software encoder."
         ))),
     }
@@ -19359,7 +19383,7 @@ async fn run_windows_qsv_probe(
     ffmpeg_path: &str,
     args: &[String],
     deadline: Duration,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), WindowsQsvProbeFailure> {
     let mut command = Command::new(ffmpeg_path);
     command
         .args(args)
@@ -19369,23 +19393,27 @@ async fn run_windows_qsv_probe(
         // Dropping the timed-out future kills and reaps the owned child.
         .kill_on_drop(true);
     match timeout(deadline, command.output()).await {
-        Err(_) => Err(format!(
+        Err(_) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
             "the encoder did not answer within {} s",
             deadline.as_secs()
-        )),
-        Ok(Err(error)) => Err(format!("FFmpeg could not start: {error}")),
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(bounded_stream_output_topology_fallback_reason(&format!(
-            "{}: {}",
-            match output.status.code() {
-                Some(code) => format!("exit code {code}"),
-                None => "terminated".to_string(),
-            },
-            String::from_utf8_lossy(&output.stderr)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
         ))),
+        Ok(Err(error)) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
+            "FFmpeg could not start: {error}"
+        ))),
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(WindowsQsvProbeFailure::Rejected(
+            bounded_stream_output_topology_fallback_reason(&format!(
+                "{}: {}",
+                match output.status.code() {
+                    Some(code) => format!("exit code {code}"),
+                    None => "terminated".to_string(),
+                },
+                String::from_utf8_lossy(&output.stderr)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+        )),
     }
 }
 
@@ -19398,43 +19426,76 @@ const WINDOWS_QSV_LADDER: [FfmpegH264Platform; 2] = [
 ];
 
 #[cfg(any(test, target_os = "windows"))]
-async fn walk_windows_qsv_ladder<Probe, Outcome>(
-    mut probe: Probe,
-) -> std::result::Result<FfmpegH264Platform, String>
+async fn walk_windows_qsv_ladder<Probe, Outcome>(mut probe: Probe) -> WindowsQsvDecision
 where
     Probe: FnMut(FfmpegH264Platform) -> Outcome,
-    Outcome: std::future::Future<Output = std::result::Result<(), String>>,
+    Outcome: std::future::Future<Output = std::result::Result<(), WindowsQsvProbeFailure>>,
 {
     let mut rejections = Vec::new();
+    let mut unanswered = false;
     for platform in WINDOWS_QSV_LADDER {
         match probe(platform).await {
             Ok(()) => return Ok(platform),
-            Err(reason) => rejections.push(format!(
-                "{}: {reason}",
-                if platform == FfmpegH264Platform::WindowsQsv {
-                    "default"
-                } else {
-                    "low-power off"
-                }
-            )),
+            Err(failure) => {
+                unanswered |= matches!(failure, WindowsQsvProbeFailure::NoAnswer(_));
+                rejections.push(format!(
+                    "{}: {}",
+                    if platform == FfmpegH264Platform::WindowsQsv {
+                        "default"
+                    } else {
+                        "low-power off"
+                    },
+                    failure.reason()
+                ));
+            }
         }
     }
-    Err(rejections.join("; "))
+    let reason = rejections.join("; ");
+    // The step that never answered may be the one that works.
+    Err(if unanswered {
+        WindowsQsvProbeFailure::NoAnswer(reason)
+    } else {
+        WindowsQsvProbeFailure::Rejected(reason)
+    })
 }
+
+#[cfg(any(test, target_os = "windows"))]
+type WindowsQsvDecision = std::result::Result<FfmpegH264Platform, WindowsQsvProbeFailure>;
 
 /// One Quick Sync decision per backend lifetime per FFmpeg binary, adapter +
 /// driver and profile: the topology probe RPC and session start both resolve
-/// through here, and a rejecting PC must not pay for the ladder twice.
+/// through here, and a rejecting PC must not pay for the ladder twice. A
+/// check that got no answer is no decision about the encoder and counts for
+/// ten minutes only.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Default)]
+struct WindowsQsvDecisions {
+    entries: std::collections::HashMap<String, (Instant, WindowsQsvDecision)>,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsQsvDecisions {
+    fn get(&self, key: &str, now: Instant, recheck: EncoderRecheck) -> Option<WindowsQsvDecision> {
+        let (at, decision) = self.entries.get(key)?;
+        let settled = !matches!(decision, Err(WindowsQsvProbeFailure::NoAnswer(_)));
+        (settled || slow_answer_still_counts(*at, now, recheck)).then(|| decision.clone())
+    }
+
+    fn insert(&mut self, key: String, decision: WindowsQsvDecision, now: Instant) {
+        self.entries.insert(key, (now, decision));
+    }
+}
+
 #[cfg(target_os = "windows")]
-static WINDOWS_QSV_DECISIONS: std::sync::OnceLock<
-    StdMutex<std::collections::HashMap<String, std::result::Result<FfmpegH264Platform, String>>>,
-> = std::sync::OnceLock::new();
+static WINDOWS_QSV_DECISIONS: std::sync::OnceLock<StdMutex<WindowsQsvDecisions>> =
+    std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
 async fn windows_qsv_verdict(
     ffmpeg_path: &str,
     video: &VideoSettings,
     graphics_adapter_driver_identity: &str,
+    recheck: EncoderRecheck,
 ) -> WindowsQsvVerdict {
     if windows_h264_encoder_preference().0 != WindowsH264EncoderPreference::QuickSync {
         return WindowsQsvVerdict::NotRequested;
@@ -19448,7 +19509,7 @@ async fn windows_qsv_verdict(
     let cached = decisions
         .lock()
         .ok()
-        .and_then(|cache| cache.get(&key).cloned());
+        .and_then(|cache| cache.get(&key, Instant::now(), recheck));
     let resolved = match cached {
         Some(resolved) => resolved,
         None => {
@@ -19472,18 +19533,21 @@ async fn windows_qsv_verdict(
                     Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
                         "passed with low-power off".to_string(),
                     Ok(_) => "passed".to_string(),
-                    Err(reason) => format!("rejected ({reason})"),
+                    Err(WindowsQsvProbeFailure::Rejected(reason)) => format!("rejected ({reason})"),
+                    Err(WindowsQsvProbeFailure::NoAnswer(reason)) =>
+                        format!("no answer, asked again after 10 minutes ({reason})"),
                 }
             );
             if let Ok(mut cache) = decisions.lock() {
-                cache.insert(key, resolved.clone());
+                cache.insert(key, resolved.clone(), Instant::now());
             }
             resolved
         }
     };
     match resolved {
         Ok(platform) => WindowsQsvVerdict::Passed(platform),
-        Err(reason) => WindowsQsvVerdict::Rejected(reason),
+        Err(WindowsQsvProbeFailure::Rejected(reason)) => WindowsQsvVerdict::Rejected(reason),
+        Err(WindowsQsvProbeFailure::NoAnswer(reason)) => WindowsQsvVerdict::NoAnswer(reason),
     }
 }
 
@@ -22147,6 +22211,32 @@ static WINDOWS_RECORDABLE_VIDEO_CACHE: std::sync::OnceLock<
     StdMutex<std::collections::HashMap<WindowsRecordableVideoCacheKey, WindowsRecordableVideo>>,
 > = std::sync::OnceLock::new();
 
+/// Whether a record-only canvas may be kept until the app restarts. `probes`
+/// are the Media Foundation answers in ladder order, the requested canvas
+/// first. A canvas picked because an encoder was too slow to answer is only
+/// good for this start: the probes keep their own answers for ten minutes, so
+/// the next start walks the ladder from memory until they are asked again.
+#[cfg(any(test, target_os = "windows"))]
+fn windows_recordable_video_is_settled(
+    quick_sync: &WindowsQsvVerdict,
+    probes: &[MediaFoundationTopologyProbe],
+) -> bool {
+    if matches!(
+        probes.first(),
+        Some(MediaFoundationTopologyProbe::Passed { .. })
+    ) {
+        return true;
+    }
+    !matches!(quick_sync, WindowsQsvVerdict::NoAnswer(_))
+        && !probes.iter().any(|probe| {
+            matches!(
+                probe,
+                MediaFoundationTopologyProbe::Rejected { reason }
+                    if crate::windows_mf_rejections::is_slow_answer(reason)
+            )
+        })
+}
+
 /// Record-only Windows sessions: resolve the canvas BEFORE anything is sized
 /// from `params.output.video`. One rejected hardware probe used to demote
 /// capture, compositor and encoder to the CPU together at the full requested
@@ -22206,10 +22296,9 @@ async fn resolve_windows_record_only_video(
 
     // A passing Quick Sync tier encodes the requested canvas on the GPU, so
     // the software cap below does not apply to it.
-    if matches!(
-        windows_qsv_verdict(ffmpeg_path, &requested, &identity).await,
-        WindowsQsvVerdict::Passed(_)
-    ) {
+    let quick_sync =
+        windows_qsv_verdict(ffmpeg_path, &requested, &identity, EncoderRecheck::Allowed).await;
+    if matches!(quick_sync, WindowsQsvVerdict::Passed(_)) {
         let selected = WindowsRecordableVideo {
             video: requested,
             reason: None,
@@ -22223,14 +22312,20 @@ async fn resolve_windows_record_only_video(
     // The selector is synchronous; run the async topology probe per candidate
     // up front in ladder order and stop at the first acceptance.
     let mut verdicts: Vec<(VideoSettings, bool)> = Vec::new();
+    let mut probes = Vec::new();
     let mut candidates = vec![requested.clone()];
     candidates.extend(windows_recordable_video_rungs(&requested));
     for candidate in candidates {
         let plan = EncoderOutputTopologyPlan::shared(candidate.clone());
-        let accepted = matches!(
-            probe_windows_media_foundation_topology(ffmpeg_path, &plan, &identity).await,
-            MediaFoundationTopologyProbe::Passed { .. }
-        );
+        let probe = probe_windows_media_foundation_topology(
+            ffmpeg_path,
+            &plan,
+            &identity,
+            EncoderRecheck::Allowed,
+        )
+        .await;
+        let accepted = matches!(probe, MediaFoundationTopologyProbe::Passed { .. });
+        probes.push(probe);
         verdicts.push((candidate, accepted));
         if accepted {
             break;
@@ -22243,7 +22338,9 @@ async fn resolve_windows_record_only_video(
                 .iter()
                 .any(|(probed, accepted)| *accepted && probed == candidate)
         });
-    if let Ok(mut cache) = cache.lock() {
+    if windows_recordable_video_is_settled(&quick_sync, &probes)
+        && let Ok(mut cache) = cache.lock()
+    {
         cache.insert(key, selected.clone());
     }
     Some(selected)
@@ -22270,7 +22367,7 @@ pub(crate) async fn windows_take_feeds_d3d11_textures(params: &StartSessionParam
         return false;
     };
     let ffmpeg_path = resolve_ffmpeg_path(params.output.ffmpeg_path.clone());
-    resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested)
+    resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested, EncoderRecheck::Allowed)
         .await
         .is_ok_and(|decision| {
             matches!(
@@ -22284,6 +22381,7 @@ async fn resolve_windows_encoded_bridge_decision(
     ffmpeg_path: &str,
     plan: &EncoderOutputTopologyPlan,
     requested: EncoderBridgeVideoOutput,
+    recheck: EncoderRecheck,
 ) -> Result<WindowsEncodedBridgeDecision> {
     // Resolve the fallback backend FIRST and as a value: this function is
     // reachable on every platform (the topology-probe RPC calls it, and the
@@ -22307,6 +22405,7 @@ async fn resolve_windows_encoded_bridge_decision(
                 ffmpeg_path,
                 plan,
                 &graphics_adapter_driver_identity,
+                recheck,
             )
             .await,
         )
@@ -22331,6 +22430,7 @@ async fn resolve_windows_encoded_bridge_decision(
             ffmpeg_path,
             &profile.video,
             &graphics_adapter_driver_identity,
+            recheck,
         )
         .await;
         apply_windows_raw_path_encoder(&mut decision, &verdict);
@@ -22343,6 +22443,7 @@ async fn probe_windows_media_foundation_topology(
     ffmpeg_path: &str,
     plan: &EncoderOutputTopologyPlan,
     graphics_adapter_driver_identity: &str,
+    recheck: EncoderRecheck,
 ) -> MediaFoundationTopologyProbe {
     let mut probes = Vec::with_capacity(plan.profiles.len());
     for profile in &plan.profiles {
@@ -22351,6 +22452,7 @@ async fn probe_windows_media_foundation_topology(
             &profile.video,
             profile.role.capability_label(),
             graphics_adapter_driver_identity,
+            recheck,
         )
         .await
         {
@@ -22389,20 +22491,57 @@ async fn probe_windows_media_foundation_topology(
     _ffmpeg_path: &str,
     _plan: &EncoderOutputTopologyPlan,
     _graphics_adapter_driver_identity: &str,
+    _recheck: EncoderRecheck,
 ) -> MediaFoundationTopologyProbe {
     MediaFoundationTopologyProbe::Unsupported {
         reason: "Media Foundation encoded output is available only on Windows".to_string(),
     }
 }
 
+/// Whether an encoder that was too slow to answer may be asked again now.
+/// Asking builds a throwaway encoder on the same chip, so it never happens
+/// beside a recording or a stream: there the last answer keeps counting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncoderRecheck {
+    Allowed,
+    /// A recording or stream is starting, running or finishing.
+    NotNow,
+}
+
+/// The Clips buffer alone does not forbid it: with Clips on it runs whenever
+/// the app is open, and the encoder would never be asked again.
+pub async fn encoder_recheck(state: &AppState) -> EncoderRecheck {
+    let clips_buffer_only = state
+        .recording
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|active| active.replay_only);
+    if clips_buffer_only || state.capture_interruption.capture_admission_is_idle() {
+        EncoderRecheck::Allowed
+    } else {
+        EncoderRecheck::NotNow
+    }
+}
+
+/// A slow answer from `at` counts for ten minutes, and past them for as long
+/// as nobody may ask again.
+#[cfg(any(test, target_os = "windows"))]
+fn slow_answer_still_counts(at: Instant, now: Instant, recheck: EncoderRecheck) -> bool {
+    recheck == EncoderRecheck::NotNow
+        || now.saturating_duration_since(at) < MEDIA_FOUNDATION_PROBE_REJECTION_TTL
+}
+
 pub async fn probe_stream_output_topology(
     params: StreamOutputTopologyProbeParams,
+    recheck: EncoderRecheck,
 ) -> Result<StreamOutputTopologyProbeResult> {
     let params = normalize_stream_output_topology_probe_params(params)?;
     let plan = encoder_output_topology_plan_from_probe(&params);
     let ffmpeg_path = resolve_ffmpeg_path(params.ffmpeg_path.clone());
     let requested = recording_encoder_bridge_video_output(params.recording_profile.is_some(), true);
-    let decision = resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested).await?;
+    let decision =
+        resolve_windows_encoded_bridge_decision(&ffmpeg_path, &plan, requested, recheck).await?;
 
     Ok(StreamOutputTopologyProbeResult {
         capability_key: decision.capability_key,
@@ -22531,16 +22670,28 @@ struct MediaFoundationProbeRejections {
 
 #[cfg(any(test, target_os = "windows"))]
 impl MediaFoundationProbeRejections {
-    fn get(&self, key: &MediaFoundationProbeRejectionKey, now: Instant) -> Option<String> {
+    fn get(
+        &self,
+        key: &MediaFoundationProbeRejectionKey,
+        now: Instant,
+        recheck: EncoderRecheck,
+    ) -> Option<String> {
         self.entries.get(key).and_then(|(at, reason)| {
-            (now.saturating_duration_since(*at) < MEDIA_FOUNDATION_PROBE_REJECTION_TTL)
-                .then(|| reason.clone())
+            let counts = if crate::windows_mf_rejections::is_slow_answer(reason) {
+                slow_answer_still_counts(*at, now, recheck)
+            } else {
+                now.saturating_duration_since(*at) < MEDIA_FOUNDATION_PROBE_REJECTION_TTL
+            };
+            counts.then(|| reason.clone())
         })
     }
 
     fn insert(&mut self, key: MediaFoundationProbeRejectionKey, reason: String, now: Instant) {
-        self.entries.retain(|_, (at, _)| {
+        // A slow answer stays past its ten minutes: a session may still need
+        // it (`EncoderRecheck::NotNow`), and nothing else remembers it.
+        self.entries.retain(|_, (at, reason)| {
             now.saturating_duration_since(*at) < MEDIA_FOUNDATION_PROBE_REJECTION_TTL
+                || crate::windows_mf_rejections::is_slow_answer(reason)
         });
         self.entries.insert(key, (now, reason));
     }
@@ -22679,6 +22830,7 @@ pub(crate) fn spawn_windows_replay_ring_prewarm(state: &AppState) {
             &ffmpeg_path,
             &EncoderOutputTopologyPlan::shared(selected.video.clone()),
             recording_encoder_bridge_video_output(true, false),
+            EncoderRecheck::Allowed,
         )
         .await;
         tracing::info!(
@@ -22803,6 +22955,7 @@ async fn probe_windows_native_encoded_bridge(
     video: &VideoSettings,
     topology: &'static str,
     graphics_adapter_driver_identity: &str,
+    recheck: EncoderRecheck,
 ) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
     let success_key: WindowsNativeEncodedProbeSuccessKey = (
         graphics_adapter_driver_identity.to_string(),
@@ -22827,6 +22980,7 @@ async fn probe_windows_native_encoded_bridge(
         video,
         topology,
         graphics_adapter_driver_identity,
+        recheck,
     )
     .await?;
     if let Ok(mut cache) = successes.lock() {
@@ -22841,6 +22995,7 @@ async fn probe_windows_native_encoded_bridge_uncached(
     video: &VideoSettings,
     topology: &'static str,
     graphics_adapter_driver_identity: &str,
+    recheck: EncoderRecheck,
 ) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
     let config = MediaFoundationEncoderConfig {
         width: video.width,
@@ -22863,7 +23018,7 @@ async fn probe_windows_native_encoded_bridge_uncached(
     if let Some(reason) = rejections
         .lock()
         .ok()
-        .and_then(|cache| cache.get(&rejection_key, Instant::now()))
+        .and_then(|cache| cache.get(&rejection_key, Instant::now(), recheck))
     {
         bail!("{reason} (remembered from an earlier probe)");
     }
@@ -22883,6 +23038,7 @@ async fn probe_windows_native_encoded_bridge_uncached(
     {
         bail!("{reason} (remembered from an earlier app run)");
     }
+    let asked_at = Instant::now();
     let probe = match blocking_probe_with_deadline(
         &WINDOWS_MF_WEDGED_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
@@ -22892,14 +23048,26 @@ async fn probe_windows_native_encoded_bridge_uncached(
     {
         BlockingProbeOutcome::Finished(Ok(probe)) => probe,
         BlockingProbeOutcome::Finished(Err(error)) => {
+            use crate::windows_mf_rejections::{FailureMemory, failure_memory};
             let reason = format!("{error:#}");
             // A GPU with every encoder session taken can encode this profile
-            // once one frees up; remembering it would downgrade it for a week.
-            if !crate::windows_mf_rejections::is_encoder_session_exhaustion(&reason) {
-                if let Ok(mut cache) = rejections.lock() {
-                    cache.insert(rejection_key, reason.clone(), Instant::now());
+            // once one frees up, and a busy one once it has time again;
+            // storing either would downgrade it for a week.
+            let memory = failure_memory(&reason);
+            if memory != FailureMemory::None
+                && let Ok(mut cache) = rejections.lock()
+            {
+                cache.insert(rejection_key, reason.clone(), Instant::now());
+            }
+            match memory {
+                FailureMemory::None => {}
+                FailureMemory::TenMinutes => tracing::warn!(
+                    took_ms = asked_at.elapsed().as_millis() as u64,
+                    "The GPU encoder answered its check too slowly; it is asked again after 10 minutes: {reason}"
+                ),
+                FailureMemory::Week => {
+                    remember_mf_rejection(remembered_key, graphics_adapter_driver_identity, &reason)
                 }
-                remember_mf_rejection(remembered_key, graphics_adapter_driver_identity, &reason);
             }
             return Err(error);
         }
@@ -38450,9 +38618,10 @@ mod tests {
 
         let map = args.iter().position(|arg| arg == "-map").unwrap();
         args.drain(map..map + 2);
-        let reason = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
+        let failure = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
             .await
             .unwrap_err();
+        let reason = failure.reason();
         assert!(
             reason.contains("does not contain any stream"),
             "an unmapped tee output is what broke the probe: {reason}"
@@ -38475,7 +38644,7 @@ mod tests {
             attempts.borrow_mut().push(platform);
             async move {
                 if platform == FfmpegH264Platform::WindowsQsv {
-                    Err("unsupported".to_string())
+                    Err(WindowsQsvProbeFailure::Rejected("unsupported".to_string()))
                 } else {
                     Ok(())
                 }
@@ -38488,10 +38657,67 @@ mod tests {
         );
         assert_eq!(attempts.borrow().len(), 2);
 
-        let rejected = walk_windows_qsv_ladder(|_| async { Err("no runtime".to_string()) }).await;
-        let reason = rejected.unwrap_err();
-        assert!(reason.contains("default: no runtime"), "{reason}");
-        assert!(reason.contains("low-power off: no runtime"), "{reason}");
+        let rejected = walk_windows_qsv_ladder(|_| async {
+            Err(WindowsQsvProbeFailure::Rejected("no runtime".to_string()))
+        })
+        .await;
+        assert_eq!(
+            rejected,
+            Err(WindowsQsvProbeFailure::Rejected(
+                "default: no runtime; low-power off: no runtime".to_string()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_sync_without_an_answer_is_asked_again_after_ten_minutes_and_not_before() {
+        use WindowsQsvProbeFailure::{NoAnswer, Rejected};
+        // A busy PC: the first step never answers, the second one fails. The
+        // step that never answered may be the one that works.
+        let slow = walk_windows_qsv_ladder(|platform| async move {
+            Err(if platform == FfmpegH264Platform::WindowsQsv {
+                NoAnswer("the encoder did not answer within 15 s".to_string())
+            } else {
+                Rejected("exit code 187".to_string())
+            })
+        })
+        .await;
+        assert!(matches!(slow, Err(NoAnswer(_))), "{slow:?}");
+
+        let mut decisions = WindowsQsvDecisions::default();
+        let at = Instant::now();
+        let ten_minutes = Duration::from_secs(600);
+        let just_before = at + ten_minutes - Duration::from_secs(1);
+        decisions.insert("pc".to_string(), slow.clone(), at);
+        assert_eq!(
+            decisions.get("pc", just_before, EncoderRecheck::Allowed),
+            Some(slow.clone())
+        );
+        assert_eq!(
+            decisions.get("pc", at + ten_minutes, EncoderRecheck::Allowed),
+            None
+        );
+        // Beside a recording or a stream the old answer goes on counting.
+        assert_eq!(
+            decisions.get("pc", at + ten_minutes * 6, EncoderRecheck::NotNow),
+            Some(slow)
+        );
+
+        // Asked again it passes, and a pass is kept as before.
+        let passed = walk_windows_qsv_ladder(|_| async { Ok(()) }).await;
+        decisions.insert("pc".to_string(), passed.clone(), at + ten_minutes);
+        assert_eq!(
+            decisions.get("pc", at + ten_minutes * 60, EncoderRecheck::Allowed),
+            Some(passed)
+        );
+
+        // An encoder that answered with an error is not asked again.
+        let broken = Err(Rejected("default: exit code 187".to_string()));
+        decisions.insert("broken".to_string(), broken.clone(), at);
+        assert_eq!(
+            decisions.get("broken", at + ten_minutes * 60, EncoderRecheck::Allowed),
+            Some(broken)
+        );
     }
 
     #[cfg(unix)]
@@ -38542,9 +38768,11 @@ mod tests {
             directory.path(),
             "echo 'Error creating a MFX session: -9.' >&2\nexit 187",
         );
-        let reason = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
+        let failure = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::Rejected(_)));
+        let reason = failure.reason();
         assert!(reason.contains("exit code 187"), "{reason}");
         assert!(reason.contains("MFX session"), "{reason}");
         assert!(!reason.contains('\n'), "{reason}");
@@ -38554,17 +38782,21 @@ mod tests {
         // dropping the timed-out future kills it rather than a wrapper.
         let hanging = fake_ffmpeg(directory.path(), "exec sleep 600");
         let started = Instant::now();
-        let reason = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
+        let failure = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("did not answer"), "{reason}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let missing = directory.path().join("no-such-ffmpeg");
-        let reason =
+        let failure =
             run_windows_qsv_probe(&missing.to_string_lossy(), &args, Duration::from_secs(5))
                 .await
                 .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("could not start"), "{reason}");
     }
 
@@ -39416,28 +39648,104 @@ mod tests {
         let mut cache = MediaFoundationProbeRejections::default();
         let key = ("Intel Iris Xe 31.0.101".to_string(), 1920, 1080, 30, 6_000);
         let now = Instant::now();
-        assert_eq!(cache.get(&key, now), None);
+        let allowed = EncoderRecheck::Allowed;
+        assert_eq!(cache.get(&key, now, allowed), None);
         cache.insert(
             key.clone(),
             "E_UNEXPECTED at process-output".to_string(),
             now,
         );
         assert_eq!(
-            cache.get(&key, now + Duration::from_secs(60)).as_deref(),
+            cache
+                .get(&key, now + Duration::from_secs(60), allowed)
+                .as_deref(),
             Some("E_UNEXPECTED at process-output")
         );
         // Another canvas or driver is probed on its own.
         let smaller = ("Intel Iris Xe 31.0.101".to_string(), 1280, 720, 30, 4_000);
-        assert_eq!(cache.get(&smaller, now), None);
+        assert_eq!(cache.get(&smaller, now, allowed), None);
         // A driver update or a long break re-probes.
         let expired = now + MEDIA_FOUNDATION_PROBE_REJECTION_TTL;
-        assert_eq!(cache.get(&key, expired), None);
+        assert_eq!(cache.get(&key, expired, allowed), None);
         cache.insert(smaller.clone(), "rejected".to_string(), expired);
         assert!(
             !cache.entries.contains_key(&key),
             "expired entries are pruned"
         );
         assert!(cache.entries.contains_key(&smaller));
+    }
+
+    const SLOW_MEDIA_FOUNDATION_CHECK: &str = "Media Foundation probe requested=1920x1080@30 6000kbps; auto stage=need-input input=NV12 profile=1920x1080@30 6000kbps; system-memory stage=need-input input=NV12 profile=1920x1080@30 6000kbps";
+
+    #[test]
+    fn a_slow_media_foundation_answer_is_never_asked_again_beside_a_session() {
+        let mut cache = MediaFoundationProbeRejections::default();
+        let key = ("NVIDIA 32.0.15".to_string(), 1920, 1080, 30, 6_000);
+        let other = ("NVIDIA 32.0.15".to_string(), 1280, 720, 30, 4_000);
+        let now = Instant::now();
+        cache.insert(key.clone(), SLOW_MEDIA_FOUNDATION_CHECK.to_string(), now);
+        let later = now + MEDIA_FOUNDATION_PROBE_REJECTION_TTL;
+        assert!(
+            cache
+                .get(
+                    &key,
+                    later - Duration::from_secs(1),
+                    EncoderRecheck::Allowed
+                )
+                .is_some()
+        );
+        assert_eq!(cache.get(&key, later, EncoderRecheck::Allowed), None);
+        // Another profile failing meanwhile must not make room for a check
+        // in the middle of a stream.
+        cache.insert(other, "rejected".to_string(), later);
+        assert_eq!(
+            cache.get(&key, later, EncoderRecheck::NotNow).as_deref(),
+            Some(SLOW_MEDIA_FOUNDATION_CHECK)
+        );
+    }
+
+    #[test]
+    fn a_canvas_picked_on_a_slow_answer_is_not_kept_until_the_restart() {
+        let passed = || MediaFoundationTopologyProbe::Passed {
+            encoder_identity: "NVIDIA H.264 Encoder MFT".to_string(),
+            input_subtype: "NV12".to_string(),
+            bitrate_overrides: WindowsEncodedBridgeBitrateOverrides::default(),
+        };
+        let rejected = |reason: &str| MediaFoundationTopologyProbe::Rejected {
+            reason: format!(
+                "Media Foundation shared probe rejected 1920x1080@30 6000kbps: {reason}"
+            ),
+        };
+        let slow = || rejected(SLOW_MEDIA_FOUNDATION_CHECK);
+        let broken = || rejected("Media Foundation probe stage=process-output HRESULT=0x8000FFFF");
+        let settled = windows_recordable_video_is_settled;
+        let none = WindowsQsvVerdict::NotRequested;
+        let no_answer = WindowsQsvVerdict::NoAnswer("did not answer".to_string());
+        let refused = WindowsQsvVerdict::Rejected("exit code 187".to_string());
+
+        assert!(!settled(&none, &[slow(), slow()]), "software after slow");
+        assert!(!settled(&none, &[slow(), passed()]), "smaller after slow");
+        assert!(!settled(&no_answer, &[broken()]), "Quick Sync was slow");
+        // As today: a real answer is kept, and a canvas the chip accepts
+        // never waits for Quick Sync again.
+        assert!(settled(&none, &[broken(), passed()]));
+        assert!(settled(&refused, &[broken(), broken()]));
+        assert!(settled(&no_answer, &[passed()]));
+    }
+
+    #[tokio::test]
+    async fn the_encoder_is_only_asked_again_while_no_session_starts_or_runs() {
+        let state = test_state();
+        assert_eq!(encoder_recheck(&state).await, EncoderRecheck::Allowed);
+        let starting = state
+            .capture_interruption
+            .try_begin_session_start()
+            .unwrap();
+        assert_eq!(encoder_recheck(&state).await, EncoderRecheck::NotNow);
+        starting.commit();
+        assert_eq!(encoder_recheck(&state).await, EncoderRecheck::NotNow);
+        state.capture_interruption.capture_finished();
+        assert_eq!(encoder_recheck(&state).await, EncoderRecheck::Allowed);
     }
 
     #[test]

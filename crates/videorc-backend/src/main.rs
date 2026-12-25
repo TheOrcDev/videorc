@@ -17081,7 +17081,8 @@ async fn handle_text_message_with_role(
                     // long did the output check take and what did it find"
                     // without a reproduction (plan 090 B2).
                     let started = std::time::Instant::now();
-                    let outcome = probe_stream_output_topology(params).await;
+                    let recheck = recording::encoder_recheck(&state).await;
+                    let outcome = probe_stream_output_topology(params, recheck).await;
                     state.emit_log(
                         "info",
                         stream_output_topology_probe_log_line(

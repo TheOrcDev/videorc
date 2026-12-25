@@ -1341,13 +1341,24 @@ impl MediaFoundationH264Encoder {
 
     pub fn drain(&mut self, timeout: Duration) -> Result<Vec<MediaFoundationEncodedFrame>> {
         let drain = self.drain_within(timeout)?;
+        // `stage=drain` means "too slow" and is asked again
+        // (`windows_mf_rejections::is_slow_answer`); an encoder that finished
+        // its drain and still lost frames is broken and has its own stage.
         ensure!(
-            drain.is_complete(),
+            drain.complete,
             "Media Foundation probe stage=drain encoder={:?} input={} profile={}: bounded drain did not complete in {}ms (pending timestamps={})",
             self.identity,
             self.input_subtype.label(),
             self.config.profile_label(),
             timeout.as_millis(),
+            drain.abandoned_frames
+        );
+        ensure!(
+            drain.is_complete(),
+            "Media Foundation probe stage=drain-lost-frames encoder={:?} input={} profile={}: the drain completed without {} submitted frame(s)",
+            self.identity,
+            self.input_subtype.label(),
+            self.config.profile_label(),
             drain.abandoned_frames
         );
         Ok(drain.frames)
