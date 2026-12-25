@@ -16,9 +16,10 @@
   idea: Talk Show guests simulcast the show to their own channels (growth:
   each guest's audience sees it), plus an off-camera Producer who changes
   layouts, banners and highlights during the show.
-- **State:** P1 to P3 built in draft PR A (`feat/plan-267-producer`), G1
-  to G2 in draft PR B (`feat/plan-267-guest-channels`). W1 to W6 need new
-  cloud work and wait for an owner go.
+- **State (2026-12-25):** P1 to P3 and G1 to G2 are on main; G1 and G2 stay
+  hidden until the web says a show supports guest channels. The owner gave
+  the go for W1 to W3 on 2026-12-25; they are built as draft PRs from "The
+  exact cloud plan" below. W4 to W6 come after.
 - **Base:** `origin/main` `578f12c3a` (2026-12-20).
 - **Route:** Orchestrator, then Implementation with UI/Product Design, fit 8,
   Claude Hub Opus. A Neon thread reviews each PR (cross-model rule).
@@ -247,7 +248,15 @@ device, guest-owned legs in the cloud status, the guest-channels UI, and
 - Producers ending the show, going live or recording (D2).
 - Vertical guest legs (guest channels are horizontal in v1).
 
-## Owner decisions (building with the recommendation; all reversible)
+## Owner decisions
+
+**Answered by the owner on 2026-12-25:** guest channels are off by default and
+the host turns them on per show (D3); a guest's channel streams only while the
+host is live, from Go Live to End livestream (D4); they are part of Max at no
+extra charge, at most 3 per show, and the server enforces the cap (D5); the
+Producer ships on the Phone remote first and never records, goes live, ends,
+or touches the microphone or system audio (D1, D2); the cloud work is planned
+first, then built. The list below is the recommendation as it was asked.
 
 - **D1. Producer first ships on the Phone remote (same network)**, ahead
   of the cloud producer seat. *Recommended: yes.* Easy to change: the cloud
@@ -267,8 +276,7 @@ device, guest-owned legs in the cloud status, the guest-channels UI, and
   bandwidth and needs the owner before W2 ships.
 - **D6. Names:** "Producer"; host switch "Guests can stream the show to
   their channels"; guest page "Also stream to my channel". *Recommended.*
-- **Cloud go (W1 to W6):** new cloud work (web + runner). *Needs the
-  owner's go; not built from this plan.*
+- **Cloud go (W1 to W3):** given on 2026-12-25. W4 to W6 are not started.
 
 ## Slices
 
@@ -396,11 +404,11 @@ field, `features`, guest legs on the fake runner state).
 only `guestChannels` and an old room record parses; fmt and clippy clean.
 **Out of scope:** the guest page, egress, the runner (W1 to W3).
 
-### Slices W1 to W6: cloud (planned, not built here)
+### Slices W1 to W6: cloud
 
-As described under "How it works". Each needs the owner's go (new cloud
-work and bandwidth). Order: W2's runner owner-scoped replace first, then W1,
-W3; W4, W5, then W6 on the desktop.
+W1 to W3 are specified in "The exact cloud plan (W1 to W3)" below, which wins
+over "How it works" where they differ. Order: the runner first, then W1, W2,
+W3. W4, W5, then W6 on the desktop need their own go.
 
 ## Verification
 
@@ -416,3 +424,130 @@ W3; W4, W5, then W6 on the desktop.
 ## Untested until the cloud lands
 
 Guest legs and the switch against the real web; a producer from anywhere.
+
+## The exact cloud plan (W1 to W3)
+
+Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
+`bf544f4`, this repo at `48c39bd68`. No prices belong here (this repo is
+public); they are in the web PR.
+
+### What really exists, against what this plan assumed
+
+| Assumed on 2026-12-20 | What the code says | What follows |
+| --- | --- | --- |
+| Runner ("node") shows matter most, so owner-scoped replace comes first | No media node runs today: every cloud show is managed. The runner path is built and tested, not live | The runner work still goes first, but it blocks nothing in production |
+| A guest leg on a managed show is "one more `StreamOutput`" | Right, and it costs no extra transcode: one egress sends to every address | Guest legs share the horizontal egress |
+| The web can hand saved addresses to a show | The web stores **no** stream address. It forwards one and keeps keyed hashes. LiveKit removes a stream only by its full address | Guest addresses need their own encrypted store, and it must outlive the stop call |
+| A guest leg only needs to be left out of `legs` in the state | The stored `legs` also drive On air, the live interval, provider completion, `replace`, Stop recording and the egress-death rules | Guest legs get their own stored list (`state_json.guestLegs`), so no reader of `legs` can meet one |
+| The web adds guest legs to a runner show at Go Live | The web never hears of a runner show's Go Live: the desktop tells the runner directly | The web hands the runner the guest list; the runner starts it only while the host is live |
+| Ending a show ends the legs | Yes, but a host's `replace` restarts a managed egress, which drops every address on it | Guests are added again after every (re)start |
+| Every talk show can offer it | Talk shows are also in Premium, with one guest | The offer checks for Max |
+| Refusing a bad address is the platform guard's job | The guard checks the shape (so a key never shows in LiveKit's records). It allows any host and port | A guest's address gets a stricter check of its own |
+
+### Data (web, migration `0050`, only adds)
+
+- `cloud_rooms.guest_channels boolean not null default false`: the host's switch.
+- `cloud_guest_channels`, primary key (`show_id`, `guest_id`), cascade on the show:
+  `platform`, `sealed` (the encrypted address, null once stopped), `state`
+  (`saved`, `stopping`, `stopped`), `created_at`, `updated_at`.
+- `sealed` is AES-256-GCM with a fresh nonce, bound to its show and guest, under
+  a key of its own (`VIDEORC_CLOUD_GUEST_CHANNEL_KEY`, 32 bytes).
+- **Lifetime.** The address goes when the guest stops, leaves, is removed or
+  banned, when the host turns the switch off, and when the show ends. The
+  update that ends a show deletes its rows in the same transaction, whoever
+  ends it. The one-minute reaper deletes rows of any show that is over or past
+  its limit, so a crash or an abandoned show leaves nothing behind.
+- A stop that LiveKit did not confirm keeps the row as `stopping`, because the
+  removal needs the address; the reaper tries again every minute.
+
+### Routes (web)
+
+| Route | Who | What |
+| --- | --- | --- |
+| `PATCH /api/cloud/shows/:id/room` with `guestChannels` | Host | The switch. Off stops every guest channel |
+| Room answers | Host | `guestChannels` and `features.guestChannels` |
+| `GET /api/guest/:slug/channel` | The guest, by cookie, while let in | `{ available, channel: { platform, state } or null }`. Never the server or key |
+| `PUT /api/guest/:slug/channel` | The same | `{ platform, server, key }`. Checked, encrypted, saved |
+| `DELETE /api/guest/:slug/channel` | The same | Stops the channel and deletes the address |
+| `POST …/guests/:guestId` with `stop-channel` | Host | The same, for that guest. The guest stays in the room |
+
+- **The offer** (`features.guestChannels`) needs all of: the switch
+  `VIDEORC_CLOUD_GUEST_CHANNELS` (off unless explicitly on), the key, a talk
+  show, a host on Max, and for a runner show a node that supports it.
+- **The cap of 3** is part of the insert, under a lock per show, so four saves
+  at once leave three.
+- **The address.** YouTube, Twitch, Kick and X must name that platform's own
+  ingest hosts. Custom RTMP must be a public DNS name (no IP address, no
+  `localhost` or internal name) on a streaming port, and every address the name
+  resolves to must be public, checked on save and again before each start.
+  Errors to the guest are fixed sentences, so the page can't be used to probe
+  a network.
+
+### Managed shows (web)
+
+1. The host's Go Live runs as today. Then, holding the same per-show lease, one
+   function brings the guest legs in line with what is saved: it adds what is
+   missing and removes what is stopped (`UpdateStream`).
+2. A guest is never part of the host's `StartEgress`, so an address LiveKit
+   refuses can't stop the host's Go Live.
+3. The same function runs when LiveKit reports the egress active, after a
+   save, a stop, a leave, a removal or a ban, and in the reaper.
+4. A guest who saves while the host is already live starts at once. Waiting
+   for the next Go Live would mean never, in most shows.
+5. `room.guestLegs` carries `guestId`, `platform`, `state` and a fixed error.
+
+### Runner shows (runner and node agent)
+
+- A leg has an owner. A host's `destinations.set` upserts, replaces and
+  reconnects only host legs; `legs.end` and the show's end stop every leg.
+- `PUT /v1/shows/:id/guest-legs`, signed by the web, carries the whole guest
+  list. The runner keeps it in memory and runs it only while the host is live
+  (from the first host destination to `legs.end`). A second Go Live starts them
+  again. `GET` on the same path answers their states for the guest page.
+- The agent remembers host and guest lists apart, for a runner that crashed.
+- The runner's own proxy opens a guest's connection, after checking the
+  address it resolved. An address the proxy can't carry is refused, so FFmpeg
+  never connects to one by itself.
+- `room.guestLegs` is always present from a new runner, which is how the agent
+  knows the runner supports it.
+
+### Old next to new
+
+| Mix | What happens |
+| --- | --- |
+| Old desktop, new web | Never sees the switch, so guest channels stay off. It ignores `guestLegs` |
+| New desktop, old web | No `features`, so the switch stays hidden (today) |
+| New web, old node or runner | The node lacks the route: the web does not offer the feature for that show |
+| Old web, new runner | No guest list ever arrives. The host's `replace` behaves as before |
+| New web rolled back | The old code ignores the new table and column. **Turn the switch off first**: old code can't stop a guest leg by itself, though End livestream still does |
+
+### Order of deployment
+
+1. Runner and agent, before the first media node is rented.
+2. The web, switch off. Its production build applies the migration.
+3. The owner approves the guest page. Then set the key and turn the switch on
+   for a test show, then for everyone.
+4. The desktop is already out.
+
+### What it costs
+
+- **Bandwidth: about 2.8 GB per guest channel per hour** (6,000 kbps of video
+  and 160 kbps of sound), so at most about 8.3 GB per show hour with three.
+- No extra transcode minutes, egress, service or subscription.
+- Whether LiveKit counts sending to a platform as billable data transfer is not
+  confirmed. Check one bill before the switch goes on for everyone.
+- New settings: the key and the switch above.
+
+### What W4 to W6 need from this
+
+- The stop path and the lease-held "bring in line" function are reusable; a
+  producer must not get `stop-channel` by default (it is not on D2's list).
+- The runner's list of who may see the return is keyed by identity; a
+  `producer:` identity joins it there.
+- Guest legs already travel in the room block, so a producer page fed by that
+  block would see platforms and states, never an address.
+
+### Not tested by this work
+
+No real platform, account, guest room or deploy. Legs are proven against local
+receivers (runner) and a stand-in for LiveKit's API (web).
