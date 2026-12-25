@@ -271,8 +271,10 @@ mod tests {
     /// Through the real FFmpeg: 6 s of black, then one colour a second.
     #[tokio::test]
     async fn a_joined_takes_poster_skips_the_black_opening() {
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
+            return;
+        };
         let temp = crate::test_temp_dir::TestTempDir::new("joined-take-poster");
-        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
         let input = temp.join("take.mkv").display().to_string();
         let make = |filter: &str| {
             std::process::Command::new(&ffmpeg)
@@ -284,13 +286,7 @@ mod tests {
         let red_from = |at: u32| {
             format!("color=black:s=320x180:r=10:d=12,drawbox=c=red:t=fill:enable='gte(t,{at})'")
         };
-        match make(&red_from(6)) {
-            Ok(made) if made.status.success() => {}
-            _ => {
-                eprintln!("skipping: no FFmpeg at {ffmpeg} on this machine");
-                return;
-            }
-        }
+        assert!(make(&red_from(6)).unwrap().status.success());
         let poster = temp.join("take.jpg");
         let black = async |joined_at_ms: Option<i64>| {
             assert!(extract_poster(&ffmpeg, &input, &poster, Some(12_000), joined_at_ms).await);

@@ -69,6 +69,18 @@ test('only main stores the pinned Linux FFmpeg of the Linux gates', () => {
   assert.ok(save.if.includes(MAIN_ONLY_SAVE_IF.slice(4, -3)), save.if)
 })
 
+test('the Linux gates run the backend tests with the pinned FFmpeg, and require it', () => {
+  const { steps } = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8')).jobs.gates
+  const fetched = steps.findIndex((step) => step.run === 'node scripts/fetch-ffmpeg-linux.mjs')
+  const tested = steps.findIndex((step) => step.run === 'cargo test -p videorc-backend')
+  assert.ok(fetched >= 0 && fetched < tested, 'FFmpeg is fetched before the tests')
+  assert.equal(
+    steps[tested].env.VIDEORC_BUNDLED_FFMPEG_PATH,
+    '${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg'
+  )
+  assert.equal(steps[tested].env.VIDEORC_REQUIRE_FFMPEG, '1')
+})
+
 test('Linux Rust gates job timeout leaves headroom for a cold build', () => {
   const linux = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8'))
   assert.equal(linux.jobs.gates['timeout-minutes'], 90)
