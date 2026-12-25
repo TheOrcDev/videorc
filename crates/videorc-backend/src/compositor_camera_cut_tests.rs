@@ -481,13 +481,11 @@ async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file()
 }
 
 /// Plan 279 M11: the part of the camera a layout's main box shows, as viewers
-/// see it (0 at their left), by the rule each draw path has for a mirrored
-/// camera.
+/// see it (0 at their left).
 fn viewers_see(
     layout: &LayoutSettings,
     crop: [f64; 2],
     canvas: (u32, u32),
-    path: CropPath,
 ) -> crate::focus_zoom::VisibleArea {
     const CAMERA: (u32, u32) = (1920, 1080);
     let config = two_camera_config(LayoutPreset::CameraOnly, "camera-1", &[]).config;
@@ -504,7 +502,7 @@ fn viewers_see(
         crop_right: crop[1],
         crop_bottom: 0.0,
     };
-    let transform = main_camera_close_up(&source, &source.transform, layout, CAMERA, canvas, path)
+    let transform = main_camera_close_up(&source, &source.transform, layout, CAMERA, canvas)
         .unwrap_or_else(|| source.transform.clone());
     let fit = source_fit(
         CAMERA.0,
@@ -512,18 +510,14 @@ fn viewers_see(
         scene_source_rect_pixels(&transform, canvas.0, canvas.1).unwrap(),
         false,
         scene_crop_from_transform(&transform),
-        match path {
-            CropPath::D3d11 => (0.0, 0.0),
-            _ => source_cover_pan(&source.kind, layout),
-        },
+        source_cover_pan(&source.kind, layout),
     )
     .unwrap();
     let width = fit.source_width / f64::from(CAMERA.0);
     let left = fit.source_x / f64::from(CAMERA.0);
     crate::focus_zoom::VisibleArea {
-        // Mirrored inside the crop, viewers' left is the crop's right edge. The
-        // CPU's flip of the whole picture keeps the crop's side.
-        left: if layout.camera_mirror && path != CropPath::Cpu {
+        // Mirrored inside the crop, viewers' left is the crop's right edge.
+        left: if layout.camera_mirror {
             1.0 - left - width
         } else {
             left
@@ -535,43 +529,42 @@ fn viewers_see(
 }
 
 #[test]
-fn a_close_up_is_of_what_viewers_see_on_every_path() {
+fn a_close_up_is_of_what_viewers_see() {
     let mut layout = crate::protocol::default_layout_settings();
     layout.camera_fit = crate::protocol::CameraFit::Fill;
     // A close-up is of the slice the Position sliders picked, too.
     layout.camera_offset_x = 40;
-    for path in [CropPath::Metal, CropPath::Cpu, CropPath::D3d11] {
-        for canvas in [(1920, 1080), (1080, 1920), (1000, 1000)] {
-            for crop in [[0.0, 0.0], [0.3, 0.0], [0.1, 0.25]] {
-                for mirror in [false, true] {
-                    for offset_x in [-100, -56, 0, 56, 100] {
-                        let at = format!("{path:?} {canvas:?} {crop:?} {mirror} {offset_x}");
-                        layout.camera_mirror = mirror;
-                        layout.camera_close_up = None;
-                        let wide = viewers_see(&layout, crop, canvas, path);
-                        layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
-                            zoom_pct: 160,
-                            offset_x,
-                            offset_y: 0,
-                        });
-                        let close = viewers_see(&layout, crop, canvas, path);
-                        // The same picture, 1.6 times as close, moved by the
-                        // offset's share of the room towards viewers' right.
-                        let room = wide.width - wide.width / 1.6;
-                        let left = wide.left + room / 2.0 * (1.0 + f64::from(offset_x) / 100.0);
-                        assert!((close.width - wide.width / 1.6).abs() < 1e-3, "{at}");
-                        assert!((close.height - wide.height / 1.6).abs() < 1e-3, "{at}");
-                        assert!((close.left - left).abs() < 1e-3, "{at}: {close:?} {wide:?}");
-                    }
+    for canvas in [(1920, 1080), (1080, 1920), (1000, 1000)] {
+        for crop in [[0.0, 0.0], [0.3, 0.0], [0.1, 0.25]] {
+            for mirror in [false, true] {
+                for offset_x in [-100, -56, 0, 56, 100] {
+                    let at = format!("{canvas:?} {crop:?} {mirror} {offset_x}");
+                    layout.camera_mirror = mirror;
+                    layout.camera_close_up = None;
+                    let wide = viewers_see(&layout, crop, canvas);
+                    layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+                        zoom_pct: 160,
+                        offset_x,
+                        offset_y: 0,
+                    });
+                    let close = viewers_see(&layout, crop, canvas);
+                    // The same picture, 1.6 times as close, moved by the
+                    // offset's share of the room towards viewers' right.
+                    let room = wide.width - wide.width / 1.6;
+                    let left = wide.left + room / 2.0 * (1.0 + f64::from(offset_x) / 100.0);
+                    assert!((close.width - wide.width / 1.6).abs() < 1e-3, "{at}");
+                    assert!((close.height - wide.height / 1.6).abs() < 1e-3, "{at}");
+                    assert!((close.left - left).abs() < 1e-3, "{at}: {close:?} {wide:?}");
                 }
             }
         }
     }
 }
 
-/// The two rules `viewers_see` goes by, from the CPU's own column mapping.
+/// The Metal and D3D11 shaders' order, `cl + (1 - u) * kept`, on the CPU's two
+/// samplers: a mirrored crop is the same part of the camera, turned around.
 #[test]
-fn the_cpu_flips_a_mirrored_camera_across_the_whole_picture() {
+fn a_mirrored_crop_is_the_same_part_of_the_camera_turned_around() {
     let source = RgbaSource {
         bytes: &[],
         width: 1920,
@@ -579,20 +572,167 @@ fn the_cpu_flips_a_mirrored_camera_across_the_whole_picture() {
         format: SourcePixelFormat::Bgra,
     };
     let rect = PixelRect {
-        x: 0,
+        x: 40,
         y: 0,
         width: 960,
         height: 1080,
     };
-    let crop = SceneCrop {
-        left: 0.5,
-        ..SceneCrop::none()
+    for (left, right, pan) in [
+        (0.5, 0.0, 0.0),
+        (0.0, 0.5, 0.0),
+        (0.25, 0.0, 1.0),
+        (0.0, 0.0, -1.0),
+        (0.0, 0.0, 0.0),
+    ] {
+        let crop = SceneCrop {
+            left,
+            right,
+            ..SceneCrop::none()
+        };
+        let fit = source_fit(1920, 1080, rect, false, crop, (pan, 0.0)).unwrap();
+        for step in 0..960 {
+            let at = format!("{left} {right} {pan} {step}");
+            let u = (f64::from(step) + 0.5) / 960.0;
+            let shader = fit.source_x + (1.0 - u) * fit.source_width - 0.5;
+            let column = map_source_column(40 + step, &source, &fit, true).unwrap();
+            assert!((f64::from(column) - shader).abs() <= 1.0, "{at}: {column}");
+            let tap = linear_source_tap(
+                40 + step,
+                fit.x,
+                fit.width,
+                fit.source_x,
+                fit.source_width,
+                source.width,
+                true,
+            )
+            .unwrap();
+            let weight = f64::from(tap.weight) / 256.0;
+            let tapped = f64::from(tap.first) * (1.0 - weight) + f64::from(tap.second) * weight;
+            assert!((tapped - shader).abs() <= 0.51, "{at}: {tapped} {shader}");
+        }
+    }
+}
+
+/// A camera of four bars, 1 to 4 from its own left, as grey levels.
+fn four_bars() -> FrameHandle<PreviewCameraPixelFormat> {
+    let bars = [60_u8, 110, 160, 210];
+    let mut pixels = Vec::new();
+    for _ in 0..180 {
+        for x in 0..320 {
+            let grey = bars[x / 80];
+            pixels.extend([grey, grey, grey, 255]);
+        }
+    }
+    FrameStore::new(0).publish(
+        1,
+        320,
+        180,
+        PreviewCameraPixelFormat::Bgra8,
+        Instant::now(),
+        pixels,
+    )
+}
+
+/// The bars at `places` across the middle of what `layout` shows, drawn by the
+/// CPU: every Linux and Windows output that does not take the GPU, and what the
+/// Linux GPU is held to (`screen_camera_and_background_match_cpu_i420`).
+fn bars_shown(layout: &LayoutSettings, canvas: (u32, u32), places: &[f64]) -> Vec<u8> {
+    let mut config = two_camera_config(layout.layout_preset.clone(), "camera-1", &[]).config;
+    config.layout = layout.clone();
+    let mut snapshot =
+        tests::test_scene_snapshot(layout.layout_preset.clone(), None, Some("camera-1"));
+    snapshot.layout = layout.clone();
+    snapshot.scene = Some(crate::scene::scene_from_capture_config(config));
+    let camera = four_bars();
+    let snapshot = with_camera_close_up(snapshot, Some((camera.width, camera.height)), canvas);
+    let mut picture = vec![0; raw_yuv420p_len(canvas.0, canvas.1)];
+    render_compositor_yuv420p_frame_with_chrome(
+        CompositorRenderInputs {
+            sequence: 1,
+            width: canvas.0,
+            height: canvas.1,
+            snapshot: Some(&snapshot),
+            active_image_source: None,
+            background_image_source: None,
+            camera_frame: Some(&camera),
+            cameras: CameraBinding::default(),
+            screen_frame: None,
+            caption_overlay: None,
+            highlight_overlay: None,
+            chat_overlay: None,
+            buddy_overlay: None,
+            buddy_leg: None,
+            banners: &[],
+            live_background: None,
+            shared_live_frame: None,
+            shared_live_output: None,
+        },
+        &[],
+        &mut picture,
+    );
+    let row = (canvas.1 / 2 * canvas.0) as usize;
+    places
+        .iter()
+        .map(|place| {
+            let luma = f64::from(picture[row + (place * f64::from(canvas.0)) as usize]);
+            // Back from video range to the bar's number.
+            let grey = (luma - 16.0) * 255.0 / 219.0;
+            ((grey - 60.0) / 50.0).round() as u8 + 1
+        })
+        .collect()
+}
+
+/// A saved scene keeps Zoom and Position, not a crop, so it is read back here as
+/// it is stored. Program, 9:16, a close-up and the Fill cut alone.
+#[test]
+fn a_saved_scene_shows_a_mirrored_camera_as_the_mac_does() {
+    let saved = |fields: serde_json::Value| -> LayoutSettings {
+        let mut layout = serde_json::to_value(crate::protocol::default_layout_settings()).unwrap();
+        layout
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(layout).unwrap()
     };
-    let fit = source_fit(1920, 1080, rect, false, crop, (0.0, 0.0)).unwrap();
-    // The right half, mirrored: the left half of the camera, from its middle
-    // out. Viewers see the right half of the mirrored whole.
-    assert_eq!(map_source_column(0, &source, &fit, true), Some(959));
-    assert_eq!(map_source_column(959, &source, &fit, true), Some(0));
+    let halves = [0.25, 0.75];
+    // Zoom 200 at Position's right end: the camera's bars 3 and 4.
+    let mut layout = saved(serde_json::json!({
+        "layoutPreset": "camera-only", "cameraFit": "fill",
+        "cameraZoom": 200, "cameraOffsetX": 100,
+    }));
+    assert_eq!(bars_shown(&layout, (320, 180), &halves), [3, 4]);
+    layout.camera_mirror = true;
+    assert_eq!(bars_shown(&layout, (320, 180), &halves), [4, 3]);
+    layout.camera_offset_x = -100;
+    assert_eq!(bars_shown(&layout, (320, 180), &halves), [2, 1]);
+    // No crop: the whole camera, turned.
+    layout.camera_zoom = 100;
+    let quarters = [0.125, 0.375, 0.625, 0.875];
+    assert_eq!(bars_shown(&layout, (320, 180), &quarters), [4, 3, 2, 1]);
+
+    // Position alone, where Fill cuts the sides: a square canvas shows 9/16 of
+    // the camera, the right 9/16 of it here, so its left edge is in bar 2.
+    layout.camera_offset_x = 100;
+    assert_eq!(bars_shown(&layout, (180, 180), &[0.05, 0.95]), [4, 2]);
+    layout.camera_mirror = false;
+    assert_eq!(bars_shown(&layout, (180, 180), &[0.05, 0.95]), [2, 4]);
+
+    // 9:16, the vertical stream's scene.
+    let vertical = saved(serde_json::json!({
+        "layoutPreset": "vertical-camera-only", "cameraMirror": true,
+        "cameraZoom": 200, "cameraOffsetX": 100,
+    }));
+    assert_eq!(bars_shown(&vertical, (90, 160), &[0.5]), [4]);
+
+    // A close-up to viewers' left of bars 4 and 3: bar 4.
+    layout.camera_mirror = true;
+    layout.camera_zoom = 200;
+    layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+        zoom_pct: 150,
+        offset_x: -100,
+        offset_y: 0,
+    });
+    assert_eq!(bars_shown(&layout, (320, 180), &[0.1, 0.6]), [4, 4]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -786,7 +926,6 @@ fn a_close_up_narrows_the_main_box_and_no_other() {
             &layout,
             (1920, 1080),
             (1920, 1080),
-            CropPath::Metal,
         );
         assert_eq!(
             close.is_some_and(|close| close != source.transform),
