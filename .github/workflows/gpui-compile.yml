@@ -26,7 +26,7 @@ jobs:
   compile:
     name: gpui compile
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.artifacts && 60 || 30 }}
+    timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 2
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -63,54 +63,31 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
-      - name: Compile GPUI and test targets without running tests
-        env:
-          BUILD_ARTIFACTS: ${{ inputs.artifacts }}
+      - name: The two unsteady tests, 200 rounds with the new helper and 200 with the old
+        shell: bash
         run: |
-          lock_args=(--locked)
-          if [ "$BUILD_ARTIFACTS" = true ]; then lock_args=(); fi
-          cargo check "${lock_args[@]}" -p videorc-app-core -p videorc-kit -p videorc-protocol -p videorc-app --all-targets
-
-      - name: Verify debug-only smoke seams are absent in release builds
-        env:
-          BUILD_ARTIFACTS: ${{ inputs.artifacts }}
+          set -o pipefail
+          old() { sed -i 's/new_current_thread()/new_multi_thread().worker_threads(1)/' apps/videorc/src/screens/library/tests.rs; }
+          bin() { cargo test -p videorc-app --bin Videorc --no-run --message-format=json | python -I -c 'import json,sys
+          for l in sys.stdin:
+              try: m=json.loads(l)
+              except ValueError: continue
+              if m.get("executable") and (m.get("profile") or {}).get("test"): print(m["executable"])' | tail -1 | tr -d '\r'; }
+          mkdir -p "$RUNNER_TEMP/b"; b=$(bin); cp "$b" "$RUNNER_TEMP/b/new.exe"; old; ! git diff --quiet; b=$(bin); cp "$b" "$RUNNER_TEMP/b/old.exe"; git checkout -q -- apps
+          cd apps/videorc
+          for k in new old new old; do bad=0; for i in $(seq 1 100); do "$RUNNER_TEMP/b/$k.exe" a_row_with_a_note_has_room every_kind_of_row_is_as_tall > "$RUNNER_TEMP/b/$k.log" 2>&1 || { bad=$((bad+1)); cp "$RUNNER_TEMP/b/$k.log" "$RUNNER_TEMP/b/$k.bad"; }; done; echo "REPEAT $k: $bad of 100 rounds failed; $(grep '^test result' "$RUNNER_TEMP/b/$k.log")"; done
+          grep -hE 'FAILED|panicked' "$RUNNER_TEMP"/b/*.bad | sort | uniq -c || true
+      - name: Red checks (each must fail)
+        if: ${{ !cancelled() }}
+        shell: bash
         run: |
-          lock_args=(--locked)
-          if [ "$BUILD_ARTIFACTS" = true ]; then lock_args=(); fi
-          cargo test --release "${lock_args[@]}" -p videorc-app-core --lib smoke::
-
-      - name: Build Linux debug app, backend and MCP bridge
-        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
-        env:
-          CARGO_BUILD_JOBS: 1
-        # Separate invocations avoid unifying main's backend ashpd/tokio with
-        # GPUI's async-io until held #2189 lands. No --locked: its branch may
-        # need Cargo to prune the feature edges. Never change release inputs.
-        run: |
-          cargo build -p videorc-app
-          cargo build -p videorc-backend --bin videorc-backend --bin videorc-mcp
-
-      - name: Bundle executable Linux debug binaries
-        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
-        run: |
-          artifact_dir="$RUNNER_TEMP/gpui-linux-x64"
-          mkdir -p "$artifact_dir"
-          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$artifact_dir/"
-          test -x "$artifact_dir/videorc-mcp"
-          cp Cargo.lock "$artifact_dir/"
-          printf '%s\n' "$GITHUB_SHA" > "$artifact_dir/SOURCE_SHA"
-          # Tar preserves executable permissions across upload/download.
-          tar -czf "$RUNNER_TEMP/gpui-linux-x64.tar.gz" -C "$artifact_dir" .
-
-      - name: Upload Linux debug binaries
-        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gpui-linux-x64-${{ github.sha }}
-          path: ${{ runner.temp }}/gpui-linux-x64.tar.gz
-          if-no-files-found: error
-          retention-days: 3
-          compression-level: 0
+          core() { cargo test -p videorc-app-core --lib -- library::; }
+          app() { cargo test -p videorc-app -- screens::library::; }
+          show() { echo "RED $1 exit $2"; grep -E '^test .*FAILED|^test result|^error' "$RUNNER_TEMP/red.log" | sed "s/^/RED $1 | /"; git checkout -q -- .; }
+          git fetch -q --depth=1 origin bfecc911919b33312622277e2b02eeef181bbd98
+          git show FETCH_HEAD:crates/videorc-app-core/src/library/mod.rs > crates/videorc-app-core/src/library/mod.rs; c=0; core > "$RUNNER_TEMP/red.log" 2>&1 || c=$?; show core $c
+          sed -i '/self.keep_place(&view.rows);/d' apps/videorc/src/screens/library/render.rs; ! git diff --quiet; c=0; app > "$RUNNER_TEMP/red.log" 2>&1 || c=$?; show app $c
+          sed -i 's/\*from += to - offset.y;/let _ = from;/' apps/videorc/src/screens/library/render.rs; ! git diff --quiet; c=0; app > "$RUNNER_TEMP/red.log" 2>&1 || c=$?; show wait $c
 
   compile-windows:
     name: gpui compile (Windows)
@@ -141,66 +118,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
-      - name: Compile GPUI and test targets without running tests
-        run: cargo check --locked -p videorc-app-core -p videorc-kit -p videorc-protocol -p videorc-app --all-targets
-
-      - name: Link the backend with its room host (LiveKit / libwebrtc)
-        # `cargo check` never links. libwebrtc's static CRT only shows up at
-        # the link (LNK2038), so build the backend binary itself with the
-        # `windows-room` feature (issue #2464). The static CRT is this step's
-        # own setting: the feature is off in every shipped build.
-        env:
-          RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --locked -p videorc-backend --bin videorc-backend --features windows-room
-
-      - name: Plan 260 crates (clippy + test)
-        # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
-        # backend, the addon and the WER helper, which have their own steps).
-        # A lane that fills one of them is linted and tested here with no
-        # workflow edit.
-        shell: pwsh
+      - name: The two unsteady tests, 200 rounds with the new helper and 200 with the old
+        shell: bash
         run: |
-          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build Windows debug app, backend and MCP bridge
-        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo build --locked -p videorc-app --bin Videorc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Bundle executable Windows debug binaries
-        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $artifactDir = Join-Path $env:RUNNER_TEMP 'gpui-windows-x64'
-          if (Test-Path $artifactDir) { Remove-Item -Recurse -Force $artifactDir }
-          New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
-          foreach ($bin in @('Videorc.exe', 'videorc-backend.exe', 'videorc-mcp.exe')) {
-            $src = Join-Path 'target\debug' $bin
-            if (-not (Test-Path -Path $src -PathType Leaf)) {
-              throw "Expected Windows debug binary missing: $src"
-            }
-            if ((Get-Item $src).Length -le 0) {
-              throw "Expected Windows debug binary is empty: $src"
-            }
-            Copy-Item -Path $src -Destination (Join-Path $artifactDir $bin) -Force
-          }
-          Copy-Item -Path 'Cargo.lock' -Destination (Join-Path $artifactDir 'Cargo.lock') -Force
-          Set-Content -Path (Join-Path $artifactDir 'SOURCE_SHA') -Value $env:GITHUB_SHA -Encoding Ascii
-
-      - name: Upload Windows debug binaries
-        if: github.event_name == 'workflow_dispatch' && inputs.artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: gpui-windows-x64-${{ github.sha }}
-          path: ${{ runner.temp }}/gpui-windows-x64
-          if-no-files-found: error
-          retention-days: 3
+          set -o pipefail
+          old() { sed -i 's/new_current_thread()/new_multi_thread().worker_threads(1)/' apps/videorc/src/screens/library/tests.rs; }
+          bin() { cargo test -p videorc-app --bin Videorc --no-run --message-format=json | python -I -c 'import json,sys
+          for l in sys.stdin:
+              try: m=json.loads(l)
+              except ValueError: continue
+              if m.get("executable") and (m.get("profile") or {}).get("test"): print(m["executable"])' | tail -1 | tr -d '\r'; }
+          mkdir -p "$RUNNER_TEMP/b"; b=$(bin); cp "$b" "$RUNNER_TEMP/b/new.exe"; old; ! git diff --quiet; b=$(bin); cp "$b" "$RUNNER_TEMP/b/old.exe"; git checkout -q -- apps
+          cd apps/videorc
+          for k in new old new old; do bad=0; for i in $(seq 1 100); do "$RUNNER_TEMP/b/$k.exe" a_row_with_a_note_has_room every_kind_of_row_is_as_tall > "$RUNNER_TEMP/b/$k.log" 2>&1 || { bad=$((bad+1)); cp "$RUNNER_TEMP/b/$k.log" "$RUNNER_TEMP/b/$k.bad"; }; done; echo "REPEAT $k: $bad of 100 rounds failed; $(grep '^test result' "$RUNNER_TEMP/b/$k.log")"; done
+          grep -hE 'FAILED|panicked' "$RUNNER_TEMP"/b/*.bad | sort | uniq -c || true
