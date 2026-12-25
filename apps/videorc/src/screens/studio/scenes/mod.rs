@@ -67,6 +67,7 @@ use videorc_kit::chrome::{box_shadow, focus_ring};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::kebab_menu::{KEBAB_HOST, KebabMenu, KebabMenuItem, KebabReveal};
 use videorc_kit::label::{static_text, static_text_with_id};
+use videorc_kit::page::page_width;
 use videorc_kit::theme::{self, FONT, TypeScale, faded_over, hsla, with_alpha};
 use videorc_kit::tokens::{Color, Shadow, Theme, radius, text};
 use videorc_kit::tooltip::tooltip;
@@ -75,6 +76,7 @@ use videorc_kit::{
     Spinner, Switch,
 };
 
+use super::layout::preview_content_width;
 use super::transport::{AppStudio, OpenPage};
 use crate::app::a11y_disabled::A11yDisabledExt as _;
 use crate::app::bridge::Mirror;
@@ -329,7 +331,8 @@ pub struct ScenesSection {
     drag: Option<(usize, usize)>,
     /// The status line's instant this section will draw again at.
     wake: Option<u64>,
-    /// The cards' row width at the last paint.
+    /// The cards' row width at the last paint; before the first one, what
+    /// the page's width leaves for it.
     width: f32,
     /// Audit U19: the window bottom of the first card row at the last
     /// paint, or none with no cards. The Studio keeps it in view under the
@@ -1869,6 +1872,11 @@ impl Render for ScenesSection {
         // the window) takes its drop line along.
         if self.drag.is_some() && !cx.has_active_drag() {
             self.drag = None;
+        }
+        // The first drawing's cards are as tall as the next one's, so the
+        // stage's cap is right from the first picture on screen.
+        if self.width == 0. {
+            self.width = preview_content_width(page_width(window));
         }
         // The first card's canvas sets it again as it paints.
         self.fold_mark.set(None);

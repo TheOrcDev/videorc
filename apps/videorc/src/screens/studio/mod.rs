@@ -36,9 +36,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    KeyBinding, KeyDownEvent, KeyUpEvent, Pixels, Role, ScrollHandle, Task, Window, canvas, div,
-    point, prelude::*, px, relative,
+    AnyElement, App, Bounds, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, KeyBinding, KeyDownEvent, KeyUpEvent, Pixels, Role, ScrollHandle, Task, Window,
+    canvas, div, point, prelude::*, px, relative,
 };
 use videorc_app_core::StopOrigin;
 use videorc_app_core::desktop::permissions::{PermissionPlatform, SystemPermissionPane};
@@ -61,6 +61,7 @@ use videorc_app_core::studio::screen_views::{
 };
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
+use videorc_kit::page::page_width;
 use videorc_kit::scroll_area::ScrollArea;
 use videorc_kit::theme::{self, Appearance, TypeScale, hsla, is_forced};
 use videorc_kit::tokens::{Color, Theme, radius, size, text};
@@ -132,8 +133,6 @@ pub struct StudioPage {
     show_stage: Entity<ShowStage>,
     /// Talk-show room host (P395–P399): no chrome; recording watch + retire.
     talk_show_host: Entity<TalkShowRoomHost>,
-    /// The page's width at the last paint, for the breakpoint.
-    width: f32,
     /// Audit U19: the stage's box at the last paint, written by its canvas.
     stage_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Audit U19: what the stage's height cap reads, from the last paint.
@@ -274,7 +273,6 @@ impl StudioPage {
             vertical_stream,
             show_stage,
             talk_show_host,
-            width: 0.,
             stage_bounds: Rc::new(Cell::new(None)),
             stage_measure: None,
             space_held: false,
@@ -398,17 +396,6 @@ impl StudioPage {
             stage_slot_aspect(video.width, video.height),
             stage_slot_share(video.width, video.height),
         )
-    }
-
-    /// The page's width at a paint. True when something changed that the
-    /// next frame must draw.
-    fn measured(&mut self, width: f32, cx: &mut Context<Self>) -> bool {
-        let flips = StudioLayout::for_width(width) != StudioLayout::for_width(self.width);
-        self.width = width;
-        if flips {
-            cx.notify();
-        }
-        flips
     }
 
     /// Audit U19: what the stage's cap reads now, from the stage's box, the
@@ -537,6 +524,26 @@ struct PermissionFix {
     pane: SystemPermissionPane,
     action: SystemAccessAction,
     label: String,
+}
+
+/// The Wide page's two columns: the preview column takes what the inspector
+/// leaves, less the hairline between them
+/// ([`layout::preview_content_width`] counts on both).
+fn wide_grid<E: Styled + ParentElement + IntoElement>(preview_column: E, inspector: Div) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .min_h_full()
+        .child(preview_column.flex_1().border_r_1())
+        .child(
+            inspector
+                .flex()
+                .flex_col()
+                .w(px(INSPECTOR_MAX_PX))
+                .flex_shrink(0.)
+                .min_w_0(),
+        )
 }
 
 /// The docked frame's Close (`preview-stage.tsx:417`).
@@ -1274,24 +1281,10 @@ impl Render for StudioPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::resolve(None, window, cx);
         let border = hsla(theme.border);
-        let layout = StudioLayout::for_width(self.width);
-        let page = cx.entity().downgrade();
-        let measure = canvas(
-            move |bounds, window, cx| {
-                let width = f32::from(bounds.size.width);
-                // A change made mid-draw needs a frame of its own (a
-                // `refresh` here is a no-op).
-                if matches!(
-                    page.update(cx, |page, cx| page.measured(width, cx)),
-                    Ok(true)
-                ) {
-                    window.request_animation_frame();
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
+        // Known before any layout: a measured width made the first drawing
+        // Narrow, and the stage's cap it left behind drew the first picture
+        // on screen with a Preview that was too short.
+        let layout = StudioLayout::for_width(page_width(window));
 
         let preview_replaced = self.transport.read(cx).talk_show(cx).preview_replaced;
         // P116: "Preview" heads the stage while it isn't docked (in its own
@@ -1498,22 +1491,10 @@ impl Render for StudioPage {
         let (pinned_transport, grid) = match layout {
             StudioLayout::Wide => (
                 None,
-                div()
-                    .flex()
-                    .flex_row()
-                    .w_full()
-                    .min_h_full()
-                    .child(preview_column.flex_1().border_r_1().border_color(border))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w(px(INSPECTOR_MAX_PX))
-                            .flex_shrink(0.)
-                            .min_w_0()
-                            .child(transport)
-                            .child(inspector),
-                    ),
+                wide_grid(
+                    preview_column.border_color(border),
+                    div().child(transport).child(inspector),
+                ),
             ),
             StudioLayout::Narrow => {
                 let (pinned_transport, scrolled_transport) = if pinned {
@@ -1558,7 +1539,6 @@ impl Render for StudioPage {
             .size_full()
             .flex()
             .flex_col()
-            .child(measure)
             // P395: talk-show host draws nothing; keep it mounted for watches.
             .child(self.talk_show_host.clone())
             .children(pinned_transport)
@@ -1760,5 +1740,81 @@ mod stage_corner_tests {
             stage_corner_ground(0.32, LIGHT.glass_solid, LIGHT.video_ground),
             LIGHT.video_ground
         );
+    }
+}
+
+#[cfg(test)]
+mod first_drawing_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{
+        Context, IntoElement, Render, TestAppContext, Window, canvas, div, prelude::*, px, size,
+    };
+    use videorc_kit::PanelSection;
+    use videorc_kit::page::{SHELL_SIDEBAR, page_width};
+
+    use super::layout::{StudioLayout, preview_content_width};
+    use super::wide_grid;
+
+    /// The width a section under the Preview has, per drawing: what the page
+    /// expected before the layout, and what the layout gave.
+    type Widths = Rc<Cell<Option<(f32, f32)>>>;
+
+    struct Columns {
+        first: Widths,
+    }
+
+    impl Render for Columns {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let page = page_width(window);
+            assert_eq!(StudioLayout::for_width(page), StudioLayout::Wide);
+            let expected = preview_content_width(page);
+            let first = self.first.clone();
+            let row = div().relative().w_full().h(px(20.)).child(
+                canvas(
+                    move |bounds, _, _| {
+                        if first.get().is_none() {
+                            first.set(Some((expected, f32::from(bounds.size.width))));
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+            div()
+                .flex()
+                .size_full()
+                .child(div().w(px(SHELL_SIDEBAR)).flex_none())
+                .child(
+                    div().flex_1().min_w_0().child(wide_grid(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .child(PanelSection::new("row").child(row)),
+                        div(),
+                    )),
+                )
+        }
+    }
+
+    /// 25 Dec 2026: the page learned its width only from its first drawing,
+    /// so that one was Narrow, and the first picture on screen had a Preview
+    /// 50 px too short.
+    #[gpui::test]
+    fn the_first_drawing_knows_the_layout_and_the_cards_row(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        for width in [960., 1180., 1181., 1920.] {
+            let first = Widths::default();
+            let seen = first.clone();
+            cx.open_window(size(px(width), px(780.)), move |_, _| Columns { first });
+            let (expected, drawn) = seen.get().expect("the row was drawn");
+            assert!(
+                (expected - drawn).abs() < 0.5,
+                "{width}: {expected}, {drawn}"
+            );
+        }
     }
 }
