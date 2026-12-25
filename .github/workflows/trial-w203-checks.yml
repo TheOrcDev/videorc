@@ -14,7 +14,7 @@ concurrency:
 env:
   OLD: 621fba33f
   # A run of this workflow whose built apps are used again. Empty: build them.
-  APPS_RUN: ''
+  APPS_RUN: '51822866903'
   VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
   VIDEORC_SMOKE_HOST_LOCK: '0'
   VIDEORC_SMOKE_MEMORY_CHECK: '0'
@@ -120,11 +120,31 @@ jobs:
             ${{ runner.temp }}/w203/new/target
           if-no-files-found: error
           retention-days: 2
+      # No Videorc in it: does a window that rests and is woken get its frames on this machine?
+      - name: Frames on this Mac
+        if: matrix.system == 'Mac'
+        run: |
+          $frames = Join-Path $env:RUNNER_TEMP 'frames'
+          swiftc -O -target arm64-apple-macos14.0 scripts/trial-w203/frames.swift -o $frames
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "alone:          $(& $frames probe)"
+          $awake = Start-Process caffeinate -ArgumentList '-d', '-i', '-u', '-t', '60' -PassThru
+          Start-Sleep 2
+          "kept awake:     $(& $frames probe)"
+          Stop-Process -Id $awake.Id
+          $mover = Start-Process $frames -ArgumentList 'mover' -PassThru
+          Start-Sleep 2
+          "beside a mover: $(& $frames probe)"
+          Stop-Process -Id $mover.Id
+          "alone again:    $(& $frames probe)"
+          "TRIAL_FRAMES=$frames" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          exit 0
       - name: Old against new, taking turns
         timeout-minutes: 25
         run: |
           $T = (Join-Path $env:RUNNER_TEMP 'w203').Replace('\', '/')
-          node scripts/trial-w203/checks.mjs --out "$T/out" --old "$T/old/target/release/Videorc${{ matrix.exe }}" --new "$T/new/target/release/Videorc${{ matrix.exe }}"
+          $more = if ($env:TRIAL_FRAMES) { '--frames', $env:TRIAL_FRAMES } else { @() }
+          node scripts/trial-w203/checks.mjs @more --out "$T/out" --old "$T/old/target/release/Videorc${{ matrix.exe }}" --new "$T/new/target/release/Videorc${{ matrix.exe }}"
           exit $LASTEXITCODE
       - name: Keep the numbers and the pictures
         if: always()

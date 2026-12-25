@@ -7,7 +7,7 @@
 // The app is what is built; `scripts/backend-mitm.mjs` stands between it and its engine, pushes the livestream and
 // its chat, and answers for the avatar. Nothing goes live, no device is opened, no account is used.
 // Accessibility stays off until check 1 is over: with it on, every draw is dearer.
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   copyFileSync,
   existsSync,
@@ -44,6 +44,8 @@ const { values: a } = parseArgs({
     turns: { type: 'string', default: 'old,new,new,old' },
     // The main window in points, as `1008x681`: a hosted Windows screen has no more.
     size: { type: 'string' },
+    // `frames.swift` as a program: something that moves beside the app, on a Mac that sends no frames without it.
+    frames: { type: 'string' },
     // Tries the script itself: a wheel that moves nothing, as the hosted Mac had it.
     'dead-wheel': { type: 'boolean', default: false }
   }
@@ -218,6 +220,7 @@ async function turn(which, index) {
     onLine: () => {}
   })
   const row = { which, index, wheel: [], slowestScrollMs: 0 }
+  let mover
   try {
     const smoke = started.connections['preview-motion-ready']
     const pids = {
@@ -365,6 +368,16 @@ async function turn(which, index) {
       updatedAt: '2026-12-25T10:00:00Z'
     })
     await sleep(2000)
+    if (a.frames) {
+      // The on-air clock draws once a second: alone on the screen first, then with something moving beside it.
+      const alone = await measure(false)
+      picture(`${index}-${which}-alone`)
+      mover = spawn(resolve(a.frames), ['mover'], { stdio: 'ignore' })
+      await sleep(2000)
+      const beside = await measure(false)
+      row.frames = { alone: alone.drawsPerSecond, beside: beside.drawsPerSecond }
+      console.log(`FRAMES ${which} on air, no chat, draws a second: ${JSON.stringify(row.frames)}`)
+    }
     row.quiet = await measure(false)
     row.busy = await measure(true)
     console.log(`DRAWS ${which} ${JSON.stringify({ quiet: row.quiet, busy: row.busy })}`)
@@ -433,6 +446,7 @@ async function turn(which, index) {
     row.stopped = String(error.message ?? error).slice(0, 400)
     console.log(`STOPPED ${which} ${row.stopped}`)
   } finally {
+    mover?.kill()
     await started.stop()
   }
   return row
