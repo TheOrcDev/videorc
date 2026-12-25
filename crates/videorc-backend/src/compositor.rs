@@ -1730,8 +1730,7 @@ pub(crate) fn bind_other_cameras<'a>(
             Err(()) => held
                 .as_ref()
                 .map(|held| held.source.clone())
-                .filter(PreviewCameraFrameSource::publication_unchanged)
-                .or_else(|| state.cameras.scene_handle(camera_id)),
+                .filter(PreviewCameraFrameSource::publication_unchanged),
         };
         let Some(source) = source else { continue };
         let last_frame = held
