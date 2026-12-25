@@ -105,6 +105,7 @@ use crate::windows_d3d11_device::{
     WindowsD3d11TextureLeaseTicket,
 };
 pub(crate) use preview_frame_lease::{CompositorPreviewFrameLease, acquire_preview_frame};
+pub(crate) use unchanged_tick::{HeldTotal, always_compose as unchanged_hold_disabled};
 use videorc_protocol::cameras::is_other_camera_source_id;
 
 #[cfg(test)]
@@ -165,6 +166,10 @@ pub struct CompositorFrameExportHandle {
     /// picture: looked up in the evidence, a busy compositor lock lost it, and
     /// the Preview took the held second for a slow frame.
     held_total_ms: u32,
+    /// When the picture's source was last known to look like this
+    /// ([`content_current_at`]), for the Preview's CPU ring: its reader measures
+    /// the Preview's delay from here. `None` is the capture time.
+    content_current_at: Option<Instant>,
     #[cfg(target_os = "macos")]
     pub(crate) metal_target: Option<Arc<crate::metal_compositor::MetalCompositorTargetPixelBuffer>>,
     d3d11_texture: Option<WindowsD3d11TextureLeaseTicket>,
@@ -192,6 +197,15 @@ impl CompositorFrameExportHandle {
         self.held_total_ms
     }
 
+    pub(crate) fn with_content_current_at(mut self, at: Instant) -> Self {
+        self.content_current_at = Some(at);
+        self
+    }
+
+    pub(crate) fn content_current_at(&self) -> Option<Instant> {
+        self.content_current_at
+    }
+
     pub(crate) fn is_benchmark(&self) -> bool {
         self.benchmark
     }
@@ -215,6 +229,7 @@ impl CompositorFrameExportHandle {
             benchmark: false,
             test_pattern_scene: false,
             held_total_ms: 0,
+            content_current_at: None,
         }
     }
 
@@ -228,6 +243,7 @@ impl CompositorFrameExportHandle {
             benchmark: false,
             test_pattern_scene: false,
             held_total_ms: 0,
+            content_current_at: None,
         }
     }
 
@@ -7330,6 +7346,11 @@ pub(crate) async fn display_demand(state: &AppState) -> crate::preview_cpu_ring:
     state.compositor.lock().await.display_demand.clone()
 }
 
+/// How long pictures were held on purpose, for the Preview ring to add to.
+pub(crate) async fn held_total(state: &AppState) -> HeldTotal {
+    state.compositor.lock().await.held_total.clone()
+}
+
 /// The newest program frame's sequence, without reading its pixels.
 pub(crate) async fn latest_program_sequence(state: &AppState) -> Option<u64> {
     let compositor = state.compositor.lock().await;
@@ -13854,9 +13875,6 @@ fn publish_compositor_frame(
         .is_some_and(|draws| draws.buddy.is_some());
     #[cfg(not(target_os = "macos"))]
     let program_buddy = false;
-    let live_source =
-        scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
-            || scene_needs_live_screen_frame(snapshot.as_ref(), active_image_source.as_ref());
     let hold_key = live_sources
         .unchanged
         .enabled
@@ -13877,7 +13895,6 @@ fn publish_compositor_frame(
                         .unwrap_or_else(|p| p.into_inner())
                         .is_empty(),
                     display_demanded: display.demanded,
-                    live_source,
                 },
                 unchanged_tick::TickMotion {
                     live_background: render_cache.live_background.is_some(),
@@ -14139,7 +14156,8 @@ fn publish_compositor_frame(
                         render_cache.benchmark,
                         scene_shows_test_pattern_source(snapshot.as_ref()),
                     )
-                    .with_held_total_ms(held_total_ms),
+                    .with_held_total_ms(held_total_ms)
+                    .with_content_current_at(current_at),
                 captured_at,
                 bytes,
             );
@@ -14904,8 +14922,9 @@ fn compositor_frame_content_captured_at(
 /// When the picture was last known to be what its source shows. A screen that
 /// doesn't change sends no new picture, so the age of its last one is no
 /// delay: the capture's own word that nothing changed is. A capture that hangs
-/// says nothing, so its picture keeps ageing and still reads as late. Only
-/// ScreenCaptureKit gives that word; everywhere else this is the capture time.
+/// says nothing, so its picture keeps ageing and still reads as late.
+/// ScreenCaptureKit gives that word itself, and on Windows the capture thread
+/// checks a quiet display (`QuietDisplay`); on Linux this is the capture time.
 fn content_current_at(
     captured_at: Instant,
     from_screen: bool,
@@ -26317,7 +26336,6 @@ mod tests {
                 pixel_demanded: false,
                 picture_waiters: false,
                 display_demanded: false,
-                live_source: true,
             };
             tick_key(
                 HoldPlatform::MacOs,
@@ -26758,11 +26776,10 @@ mod tests {
         drop(camera);
         ticks.publishes_once("the camera's release").await;
 
-        // A screen in the scene, even one with no frame yet: never held.
+        // A screen in the scene holds too, until its next frame.
         let live = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
         ticks.scene(|snapshot| snapshot.scene = live.scene).await;
-        assert!(!ticks.held(33));
-        assert!(!ticks.held(33));
+        ticks.publishes_once("a screen in the scene").await;
     }
 
     #[tokio::test]
