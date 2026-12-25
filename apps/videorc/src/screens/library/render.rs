@@ -305,7 +305,7 @@ fn held(
             .clone();
         // As wide as a tooltip gets: the words wrap to this box, and the
         // cell itself is only as wide as the checkbox.
-        div().absolute().top(px(22.)).left_0().w(px(320.)).child(
+        div().absolute().top(px(22.)).left_0().child(
             gpui::deferred(
                 gpui::anchored()
                     .snap_to_window_with_margin(px(8.))
