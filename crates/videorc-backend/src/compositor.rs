@@ -17879,18 +17879,8 @@ fn blit_linear_rgba_to_yuv420p(
         });
 }
 
-#[cfg(test)]
 #[path = "green_screen_timing.rs"]
-mod green_screen_timing;
-/// Outside tests nothing is timed and today's steps run.
-#[cfg(not(test))]
-mod green_screen_timing {
-    pub(super) fn start() {}
-    pub(super) fn lap(_step: &'static str) {}
-    pub(super) const fn on_pool() -> bool {
-        false
-    }
-}
+pub(crate) mod green_screen_timing;
 
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.

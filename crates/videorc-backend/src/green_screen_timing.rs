@@ -2,8 +2,9 @@
 //! the processor, step by step, and what the one-thread steps cost with their
 //! rows spread over the pool. Never merged: it decides whether plan 6 is built.
 //!
-//! `cargo test --release -p videorc-backend --bin videorc-backend -- --ignored
-//! --exact --nocapture compositor::green_screen_timing::green_screen_timing`
+//! `cargo run --release -p videorc-backend -- --green-screen-timing`: the
+//! program as users get it. The engine's tests do not build in release, and
+//! debug assertions would put checks into the loops timed here.
 use std::cell::{Cell, RefCell};
 
 use super::*;
@@ -141,9 +142,7 @@ fn fresh_memory_ms(texels: usize, spread: bool) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
 
-#[test]
-#[ignore = "timed: run it alone, optimised"]
-fn green_screen_timing() {
+pub(crate) fn run() {
     let (width, height) = (1920_u32, 1080_u32);
     let mut layout = crate::protocol::default_layout_settings();
     layout.camera_chroma_key_enabled = true;
