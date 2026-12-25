@@ -142,6 +142,40 @@ pub fn studio_chat_counts(message: &LiveChatMessage) -> bool {
     !message.is_activity_only()
 }
 
+/// `ChatSeenMark`: the newest message the last time the Stream Manager came
+/// or went, on that livestream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSeenMark {
+    pub session_id: Option<String>,
+    pub last_seen_id: Option<String>,
+}
+
+impl ChatSeenMark {
+    pub fn of(chat: &LiveChat) -> Self {
+        Self {
+            session_id: chat.session_id.clone(),
+            last_seen_id: chat.messages.last().map(|message| message.id.clone()),
+        }
+    }
+}
+
+/// `chatNewSinceSeen`: the messages after the mark. A mark from another
+/// livestream, or one whose message has left the view, counts the whole view.
+pub fn chat_new_since_seen(chat: &LiveChat, mark: Option<&ChatSeenMark>) -> usize {
+    if chat.session_id.is_none() {
+        return 0;
+    }
+    let last_seen = mark
+        .filter(|mark| mark.session_id == chat.session_id)
+        .and_then(|mark| mark.last_seen_id.as_deref());
+    chat.messages
+        .iter()
+        .rev()
+        .take_while(|message| Some(message.id.as_str()) != last_seen)
+        .filter(|message| studio_chat_counts(message))
+        .count()
+}
+
 /// `commentCanHighlight`: a deleted or moderation row never goes on stream;
 /// a notice (system, membership or activity) only as an activity card.
 pub fn comment_can_highlight(message: &LiveChatMessage) -> bool {
@@ -604,6 +638,53 @@ mod tests {
             event_type: "message".into(),
             ..LiveChatMessage::default()
         }
+    }
+
+    // `studio-chat.test.ts`, `chatNewSinceSeen`.
+    #[test]
+    fn new_chat_counts_from_the_mark_or_from_the_start_of_the_livestream() {
+        let chat = |session: Option<&str>, rows: &[(&str, &str)]| LiveChat {
+            session_id: session.map(str::to_string),
+            messages: std::sync::Arc::new(
+                rows.iter()
+                    .map(|(id, event)| {
+                        std::sync::Arc::new(LiveChatMessage {
+                            event_type: (*event).into(),
+                            ..message(id)
+                        })
+                    })
+                    .collect(),
+            ),
+            ..LiveChat::default()
+        };
+        let mark = |session: &str, id: &str| ChatSeenMark {
+            session_id: Some(session.into()),
+            last_seen_id: Some(id.into()),
+        };
+        let (m1, m2, m3, f1) = (
+            ("m1", "message"),
+            ("m2", "message"),
+            ("m3", "message"),
+            ("f1", "follow"),
+        );
+        // Before the Stream Manager ever showed: all of it, never activity.
+        assert_eq!(
+            chat_new_since_seen(&chat(Some("s1"), &[m1, m2, f1]), None),
+            2
+        );
+        let seen = ChatSeenMark::of(&chat(Some("s1"), &[m1, m2]));
+        assert_eq!(seen, mark("s1", "m2"));
+        let later = chat(Some("s1"), &[m1, m2, m3, f1]);
+        assert_eq!(chat_new_since_seen(&later, Some(&seen)), 1);
+        assert_eq!(
+            chat_new_since_seen(&chat(Some("s1"), &[m1, m2]), Some(&seen)),
+            0
+        );
+        // Another livestream's mark, or a message that left the view.
+        let now = chat(Some("s1"), &[m2, m3]);
+        assert_eq!(chat_new_since_seen(&now, Some(&mark("s0", "m3"))), 2);
+        assert_eq!(chat_new_since_seen(&now, Some(&mark("s1", "gone"))), 2);
+        assert_eq!(chat_new_since_seen(&chat(None, &[m1]), None), 0);
     }
 
     // `studio-chat.test.ts`.

@@ -2585,6 +2585,7 @@ mod tests {
                 Box::new(move || Some(store.clone())),
                 Box::new(|_| None),
                 None,
+                crate::compositor::HeldTotal::default(),
             )
             .unwrap();
         let wait_for_size = async |size| {
