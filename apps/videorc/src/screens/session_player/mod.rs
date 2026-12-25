@@ -22,7 +22,6 @@ mod markers;
 mod native;
 mod render;
 
-use crate::app::undo::Undoable;
 use crate::screens::library::{Core, files::Files};
 use gpui::{Context, Entity, FocusHandle, Focusable, Window, prelude::*};
 use std::sync::Arc;
@@ -86,6 +85,8 @@ pub fn hosted(mode: Mode, window: &mut Window, cx: &mut gpui::App) -> Option<Ent
     }))
 }
 
+type DeleteFlush = std::rc::Rc<dyn Fn(&mut gpui::App)>;
+
 pub struct Player {
     mode: Mode,
     /// Removed spans to jump over while playing, normalized.
@@ -119,8 +120,8 @@ pub struct Player {
     opening_from: Option<String>,
     need_open: bool,
     marker_epoch: u64,
-    /// The deletes waiting for Undo or for their answer, by marker id.
-    deleting: std::collections::BTreeMap<String, Undoable>,
+    deleting: std::collections::BTreeMap<String, std::rc::Rc<std::cell::Cell<bool>>>,
+    delete_flushes: std::collections::BTreeMap<String, DeleteFlush>,
     native: Option<native::Native>,
     /// The slot the layer was last placed in (the player's own points), for
     /// the smokes' geometry read.
@@ -283,6 +284,7 @@ impl Player {
             need_open: false,
             marker_epoch: 0,
             deleting: Default::default(),
+            delete_flushes: Default::default(),
             native: None,
             smoke_slot: None,
             #[cfg(debug_assertions)]
