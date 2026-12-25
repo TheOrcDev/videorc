@@ -1,0 +1,105 @@
+# Trial, never merged: #3482 on hosted machines. A release app of main (old) and of #3482 (new) take
+# turns in one job, with the debug engine's test microphone playing. Window draws a second, the app's
+# processor time, and pictures of the meter. No real device, no camera, nothing leaves the machine.
+name: Trial W199 meter
+on:
+  push:
+    branches: [trial/w199-meter]
+permissions:
+  contents: read
+concurrency:
+  group: trial-w199-meter
+  cancel-in-progress: true
+env:
+  OLD: 048c9fae6
+  VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
+  VIDEORC_SMOKE_HOST_LOCK: '0'
+  VIDEORC_SMOKE_MEMORY_CHECK: '0'
+  VIDEORC_SMOKE_BUILD_SLOTS: '0'
+  VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+  CARGO_PROFILE_RELEASE_STRIP: 'false'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RUST_MIN_STACK: '8388608'
+jobs:
+  meter:
+    name: mic meter redraws, ${{ matrix.system }} release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Mac, os: macos-15, exe: '' }
+          - { system: Windows, os: windows-latest, exe: .exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: FFmpeg
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            command -v ffmpeg || brew install --quiet ffmpeg
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$(command -v ffmpeg)" >> "$GITHUB_ENV"
+          else
+            pnpm ffmpeg:fetch:windows
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$(cygpath -m "$PWD/vendor/ffmpeg/windows-x64/bin/ffmpeg.exe")" >> "$GITHUB_ENV"
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.system == 'Mac' && 'rust' || 'gpui-windows-runner' }}
+          save-if: false
+      - name: The debug engine, with the test microphone
+        run: |
+          rustc --version
+          cargo build --locked -p videorc-backend --bin videorc-backend
+      - name: The new app, then the old one, both release
+        run: |
+          T="$RUNNER_TEMP/w199"
+          for side in new old; do
+            if [ "$side" = old ]; then
+              git checkout -q "$OLD" -- apps/videorc crates patches Cargo.toml Cargo.lock
+              git diff --quiet "$OLD" -- apps/videorc crates patches Cargo.toml Cargo.lock
+              if grep -q recolor_painted patches/gpui-pre/src/window.rs; then echo 'old is not old'; exit 1; fi
+            else
+              grep -q recolor_painted patches/gpui-pre/src/window.rs
+            fi
+            cargo build --release --locked -p videorc-app --bin Videorc
+            mkdir -p "$T/$side/target/release"
+            cp "target/release/Videorc${{ matrix.exe }}" "target/debug/videorc-backend${{ matrix.exe }}" "$T/$side/target/release/"
+          done
+          cmp "$T/old/target/release/Videorc${{ matrix.exe }}" "$T/new/target/release/Videorc${{ matrix.exe }}" && { echo 'the same program twice'; exit 1; }
+          ls -l "$T"/*/target/release
+      - name: Old against new, taking turns
+        timeout-minutes: 25
+        run: |
+          T="$RUNNER_TEMP/w199"; [ "$RUNNER_OS" = Windows ] && T="$(cygpath -m "$T")"
+          node scripts/trial-w199/meter.mjs --out "$T/out" \
+            --old "$T/old/target/release/Videorc${{ matrix.exe }}" --new "$T/new/target/release/Videorc${{ matrix.exe }}"
+      - name: Keep the numbers and a few pictures
+        if: always()
+        run: |
+          K="$RUNNER_TEMP/keep"; mkdir -p "$K"; O="$RUNNER_TEMP/w199/out"
+          cp "$O"/result.json "$O"/*-meter.png "$K/" 2>/dev/null || true
+          for d in "$O"/*/pictures; do [ -f "$d/000.png" ] && cp "$d/000.png" "$K/$(basename "$(dirname "$d")")-screen.png"; done || true
+          ls -l "$K"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w199-meter-${{ matrix.system }}
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: warn
+          retention-days: 7
