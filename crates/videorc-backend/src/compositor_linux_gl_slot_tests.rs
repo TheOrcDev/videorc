@@ -206,6 +206,7 @@ struct Loop {
     screen: FrameHandle<PreviewScreenPixelFormat>,
     screen_key: SourceKey,
     camera: Option<FrameHandle<PreviewCameraPixelFormat>>,
+    cameras: Vec<SeenCamera>,
     /// Something the chip cannot draw is on top.
     chrome: Vec<ChromeQuad>,
     canvas: (u32, u32),
@@ -253,6 +254,7 @@ impl Loop {
             ),
             screen_key: SourceKey::screen("screen-1"),
             camera: None,
+            cameras: Vec::new(),
             chrome: Vec::new(),
             canvas: CANVAS,
         }
@@ -323,9 +325,9 @@ impl Loop {
         self.slot.observe_sources(
             self.now,
             self.privacy,
-            [Some(&self.screen_key), None],
+            Some(&self.screen_key),
             Some(&self.screen),
-            None,
+            self.cameras.clone(),
         );
     }
 
@@ -792,7 +794,7 @@ fn hide_screen_voids_the_round_of_a_run_that_starts() {
         if opened {
             run.bench.answer_opening(Ok(()));
         }
-        let old = run.slot.seen().1;
+        let old = run.slot.seen().2;
         hide(&mut run);
         // Nothing the chip proved before counts. Whoever draws next draws what
         // that tick sees.
@@ -1097,4 +1099,72 @@ fn something_new_on_top_is_no_other_scene_to_practise_on() {
         scene_shape(CANVAS, &linux_scene_layers(inputs, &[]).unwrap())
     };
     assert_eq!(shape(&[banner()]), shape(&[]));
+}
+
+#[test]
+fn every_camera_that_goes_or_changes_clears_the_chip() {
+    let seen = |capture, drawable| SeenCamera { capture, drawable };
+    let both = vec![seen(1, true), seen(2, true)];
+    for (what, after) in [
+        ("the second one goes", vec![seen(1, true)]),
+        ("the main one goes", vec![seen(2, true)]),
+        (
+            "the second one gets too old",
+            vec![seen(1, true), seen(2, false)],
+        ),
+        (
+            "the second one is another",
+            vec![seen(1, true), seen(3, true)],
+        ),
+        ("they change places", vec![seen(2, true), seen(1, true)]),
+        ("a third one comes", [&both[..], &[seen(3, true)]].concat()),
+    ] {
+        // While the chip draws: before the next picture, and only once.
+        let mut run = Loop::new();
+        run.cameras = both.clone();
+        run.tick();
+        run.opens_and_takes_over();
+        for _ in 0..5 {
+            assert_eq!(run.tick(), Drawn::Chip);
+        }
+        assert!(run.bench.chip().clearings.is_empty(), "nothing changed");
+        let before = *run.bench.chip().pictures.last().unwrap();
+        run.cameras = after.clone();
+        for _ in 0..5 {
+            assert_eq!(run.tick(), Drawn::Chip);
+        }
+        {
+            let chip = run.bench.chip();
+            assert_eq!(chip.clearings, ["told"], "{what}");
+            let new = &chip.pictures[chip.pictures.len() - 5..];
+            assert!(new.iter().all(|picture| *picture > before), "{what}");
+        }
+
+        // While it practises: what it had proved is void.
+        let mut run = Loop::new();
+        run.cameras = both.clone();
+        run.bench.chip().practice_takes = ms(15);
+        run.tick();
+        run.bench.answer_opening(Ok(()));
+        assert_eq!(run.tick(), Drawn::Processor);
+        let practised = run.bench.chip().practices.len();
+        let old = *run.bench.chip().practices.last().unwrap();
+        run.cameras = after;
+        let used = (0..10).any(|_| run.tick() == Drawn::Chip);
+        assert!(used, "{what}: the chip never took over");
+        let chip = run.bench.chip();
+        assert_eq!(chip.clearings, ["told"], "{what}");
+        let new = &chip.practices[practised..];
+        assert!(new.len() >= GOOD_PRACTICES as usize, "{what}: {new:?}");
+        assert!(new.iter().all(|picture| *picture > old), "{what}");
+        assert!(chip.pictures.iter().all(|picture| *picture > old), "{what}");
+    }
+    // A camera that has its first picture again is no reason.
+    let mut run = Loop::new();
+    run.cameras = vec![seen(1, true), seen(2, false)];
+    run.tick();
+    run.opens_and_takes_over();
+    run.cameras = both;
+    assert_eq!(run.tick(), Drawn::Chip);
+    assert!(run.bench.chip().clearings.is_empty());
 }

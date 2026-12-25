@@ -1,9 +1,11 @@
-//! The program on Linux with something on top of the scene: which scenes go to
-//! the graphics chip, and that nobody can see who drew it.
+//! The program on Linux with something on top of the scene, and with two
+//! cameras in it: which scenes go to the graphics chip, whose picture lands in
+//! which box, and that nobody can see who drew it.
 //!
 //! The first half needs no graphics chip. The second half draws on a real one
 //! where a test run is allowed to (`hardware_test_guard`), and skips elsewhere.
-use super::camera_cut_tests::two_camera_config;
+use super::camera_cut_tests::{HEIGHT, WIDTH, two_camera_config};
+use super::linux_gl_slot::try_linux_gl_compose;
 use super::tests::linux_gl_tests::{desktop, hardware_output, image};
 use super::tests::{graded_test_background, screen_crop_inputs, test_scene_snapshot};
 use super::*;
@@ -12,7 +14,10 @@ use crate::buddy_sprite::{
 };
 use crate::linux_gl_compositor::{GpuCompositeOutput, hardware_test_guard};
 use crate::overlay_layout::OverlayRect;
-use crate::protocol::VideoSettings;
+use crate::protocol::{ArrangementMode, CameraTransform, SourceTransformOverride, VideoSettings};
+use videorc_protocol::cameras::{
+    CameraKey, CameraOptions, MAIN_CAMERA_SOURCE_ID, other_camera_source_id,
+};
 
 const SCREEN: &str = "screen-1";
 const FIRST: &str = "camera-1";
@@ -72,6 +77,17 @@ impl Sources {
         Self::new((64, 36))
     }
 
+    /// `count` cameras, each with a picture of its own.
+    fn many(count: usize, size: Size) -> Self {
+        let mut sources = Self::new(size);
+        for number in 3..=count {
+            let picture = camera(size, desktop(size.0, size.1, 4 * number as u32));
+            let camera = Self::other(&id(number), number as u64, picture);
+            sources.others.push(camera);
+        }
+        sources
+    }
+
     fn of(screen: Size, first: Camera, second: Camera) -> Self {
         Self {
             screen: FrameStore::new(0).publish(
@@ -109,6 +125,97 @@ impl Sources {
             },
             ..screen_crop_inputs(scene, &self.screen, canvas.0, canvas.1)
         }
+    }
+
+    /// The pixels of the camera a box names.
+    fn pixels_of(&self, camera_id: &str) -> *const u8 {
+        if self.main.id == camera_id {
+            return self.main_frame.bytes.as_ptr();
+        }
+        let other = self.others.iter().find(|other| other.key.id == camera_id);
+        other.expect("a camera of this tick").frame.bytes.as_ptr()
+    }
+}
+
+fn two_cameras(
+    preset: LayoutPreset,
+    canvas: Size,
+    main: &str,
+    other: &str,
+    edit: impl FnOnce(&mut LayoutSettings),
+) -> CompositorSceneSnapshot {
+    let mut config = two_camera_config(preset.clone(), main, &[other]).config;
+    let video = config.video.as_mut().unwrap();
+    (video.width, video.height) = canvas;
+    edit(&mut config.layout);
+    CompositorSceneSnapshot {
+        layout: config.layout.clone(),
+        scene: Some(crate::scene::scene_from_capture_config(config)),
+        ..test_scene_snapshot(preset, None, None)
+    }
+}
+
+/// How many cameras the chip draws beside each other, arranged by hand.
+const COUNTS: [usize; 1] = [2];
+
+fn id(number: usize) -> String {
+    format!("camera-{number}")
+}
+
+/// Each camera in its own quarter of the canvas, the main one first. With
+/// `overlap` a box reaches into the next one.
+fn arrange<S: AsRef<str>>(layout: &mut LayoutSettings, cameras: &[S], overlap: f64) {
+    layout.arrangement_mode = ArrangementMode::Freeform;
+    layout.source_transform_overrides.clear();
+    for (place, camera) in cameras.iter().enumerate() {
+        let source = match place {
+            0 => MAIN_CAMERA_SOURCE_ID.to_string(),
+            _ => other_camera_source_id(camera.as_ref()),
+        };
+        let at = CameraTransform {
+            x: (place % 2) as f64 * (0.5 - overlap),
+            y: (place / 2) as f64 * (0.5 - overlap),
+            width: 0.5 + overlap,
+            height: 0.5 + overlap,
+        };
+        let over = SourceTransformOverride::from_box(at);
+        layout.source_transform_overrides.insert(source, over);
+    }
+}
+
+/// `count` cameras over a screen, their boxes one over the other.
+fn arranged(
+    count: usize,
+    canvas: Size,
+    look: impl FnOnce(&mut LayoutSettings),
+) -> CompositorSceneSnapshot {
+    let cameras: Vec<String> = (1..=count).map(id).collect();
+    let others: Vec<&str> = cameras[1..].iter().map(String::as_str).collect();
+    let mut config = two_camera_config(LayoutPreset::ScreenCamera, FIRST, &others).config;
+    config.sources.screen_id = Some(SCREEN.into());
+    let video = config.video.as_mut().unwrap();
+    (video.width, video.height) = canvas;
+    look(&mut config.layout);
+    arrange(&mut config.layout, &cameras, 0.06);
+    CompositorSceneSnapshot {
+        layout: config.layout.clone(),
+        scene: Some(crate::scene::scene_from_capture_config(config)),
+        ..test_scene_snapshot(LayoutPreset::ScreenCamera, Some(SCREEN), None)
+    }
+}
+
+const TWO_CAMERA_LAYOUTS: [LayoutPreset; 4] = [
+    LayoutPreset::DualSplit,
+    LayoutPreset::CameraPip,
+    LayoutPreset::VerticalDualSplit,
+    LayoutPreset::VerticalCameraPip,
+];
+
+fn canvas_of(preset: &LayoutPreset, (long, short): Size) -> Size {
+    if preset.is_vertical() {
+        (short, long)
+    } else {
+        (long, short)
     }
 }
 
@@ -227,6 +334,10 @@ fn layers_of(inputs: CompositorRenderInputs<'_>) -> Option<Vec<GpuLayer>> {
     linux_scene_layers(inputs, &[])
 }
 
+fn pixels(layer: &GpuLayer) -> *const u8 {
+    layer.source.pixels.as_ref().as_ref().as_ptr()
+}
+
 #[test]
 fn nothing_on_top_takes_the_scene_from_the_chip() {
     let mut scene = test_scene_snapshot(LayoutPreset::ScreenCamera, Some(SCREEN), Some(FIRST));
@@ -276,6 +387,141 @@ fn what_the_chip_was_never_measured_with_stays_the_processors() {
         ..sources.inputs(&moving, canvas)
     };
     assert!(layers_of(inputs).is_none());
+
+    // A third camera, with a picture of its own.
+    let mut three = two_cameras(LayoutPreset::DualSplit, canvas, FIRST, SECOND, |_| {});
+    let boxes = &mut three.scene.as_mut().unwrap().sources;
+    let mut third = boxes[1].clone();
+    third.device_id = Some("camera-3".into());
+    boxes.push(third);
+    let mut sources = Sources::small();
+    let picture = camera((64, 36), desktop(64, 36, 9));
+    sources.others.push(Sources::other("camera-3", 3, picture));
+    assert!(layers_of(sources.inputs(&three, canvas)).is_none());
+}
+
+#[test]
+fn each_camera_has_its_own_place_and_its_own_box() {
+    let mut sources = Sources::small();
+    for preset in TWO_CAMERA_LAYOUTS {
+        let canvas = canvas_of(&preset, (320, 180));
+        let mut places = Vec::new();
+        // As it is, and with the two cameras changed over.
+        for (main, other) in [(FIRST, SECOND), (SECOND, FIRST)] {
+            if sources.main.id != main {
+                let was_main = sources.main_frame.clone();
+                sources.main_frame = sources.others[0].frame.clone();
+                sources.main = SourceKey::camera(main);
+                sources.others = vec![Sources::other(other, 1, was_main)];
+            }
+            let scene = two_cameras(preset.clone(), canvas, main, other, |_| {});
+            let layers = layers_of(sources.inputs(&scene, canvas))
+                .unwrap_or_else(|| panic!("{preset:?} is for the chip"));
+            let boxes = &scene.scene.as_ref().unwrap().sources;
+            assert_eq!((layers.len(), boxes.len()), (2, 2), "{preset:?}");
+            for (layer, source) in layers.iter().zip(boxes) {
+                let camera_id = source.device_id.as_deref().unwrap();
+                assert_eq!(pixels(layer), sources.pixels_of(camera_id), "{preset:?}");
+                places.push((camera_id.to_string(), layer.source.source_key));
+            }
+        }
+        // A camera keeps its place in either box, and shares it with nobody.
+        places.sort();
+        places.dedup();
+        assert_eq!(places.len(), 2, "{preset:?}: {places:?}");
+        assert!(places.iter().all(|(_, place)| *place > 4));
+    }
+
+    // One camera in two boxes needs one place.
+    let canvas = (320, 180);
+    let mut scene = two_cameras(LayoutPreset::DualSplit, canvas, FIRST, SECOND, |_| {});
+    let boxes = &mut scene.scene.as_mut().unwrap().sources;
+    let again = boxes[1].clone();
+    boxes.push(again);
+    let layers = layers_of(Sources::small().inputs(&scene, canvas)).unwrap();
+    let place = |layer: usize| layers[layer].source.source_key;
+    assert_eq!((layers.len(), place(1)), (3, place(2)));
+    assert_ne!(place(0), place(1));
+}
+
+#[test]
+fn a_camera_that_is_gone_or_off_is_in_no_box() {
+    let canvas = (320, 180);
+    let scene = two_cameras(LayoutPreset::DualSplit, canvas, FIRST, SECOND, |_| {});
+    let live = Sources::small();
+    // Gone, or without a picture for too long: the processor's, as ever.
+    let gone = Sources {
+        others: Vec::new(),
+        ..Sources::small()
+    };
+    let mut frozen = Sources::small();
+    frozen.others[0].frame = FrameStore::new(0).publish(
+        1,
+        64,
+        36,
+        PreviewCameraPixelFormat::Bgra8,
+        Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER,
+        desktop(64, 36, 7),
+    );
+    for sources in [&gone, &frozen] {
+        assert!(layers_of(sources.inputs(&scene, canvas)).is_none());
+    }
+    // Switched off: only the other camera is handed to the chip.
+    for off in [FIRST, SECOND] {
+        let mut scene = scene.clone();
+        for source in &mut scene.scene.as_mut().unwrap().sources {
+            source.visible = source.device_id.as_deref() != Some(off);
+        }
+        let layers = layers_of(live.inputs(&scene, canvas)).unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_ne!(pixels(&layers[0]), live.pixels_of(off));
+    }
+}
+
+/// The cover of Hide screen and of a camera's background, and the picture a
+/// capture keeps up while Notes is on it, are all put in before the
+/// compositor. So the chip must be handed the pictures of this tick and no
+/// others, also with everything on top of them.
+#[test]
+fn the_chip_is_handed_only_the_pictures_of_this_tick() {
+    let canvas = (320, 180);
+    let mut scene = two_cameras(LayoutPreset::DualSplit, canvas, FIRST, SECOND, |_| {});
+    let with_screen = test_scene_snapshot(LayoutPreset::ScreenOnly, Some(SCREEN), None);
+    let screen = with_screen.scene.unwrap().sources.remove(0);
+    scene.scene.as_mut().unwrap().sources.insert(0, screen);
+    let on_top = OnTop::new(canvas);
+    let mut sources = Sources::small();
+    // Kept to the end: a picture let go could lend its address to a cover.
+    let screen_before = sources.screen.clone();
+    let cameras_before = [sources.main_frame.clone(), sources.others[0].frame.clone()];
+
+    // Hide screen, as the render loop covers what it holds.
+    let mut held = CompositorLiveSources {
+        last_screen_frame: Some(sources.screen.clone()),
+        ..CompositorLiveSources::default()
+    };
+    held.observe_privacy(crate::screen_privacy::ScreenPrivacyView {
+        hidden: true,
+        span: 1,
+        shown_at: None,
+    });
+    sources.screen = held.last_screen_frame.clone().unwrap();
+    // A background on each camera: its cover, before its first good picture.
+    let ground = crate::preview_camera::effect_stage::NEUTRAL_GROUND_BGRA;
+    let cover = || camera((64, 36), ground.repeat(64 * 36));
+    sources.main_frame = cover();
+    sources.others[0].frame = cover();
+
+    let layers = layers_of(on_top.all(sources.inputs(&scene, canvas))).unwrap();
+    let handed: Vec<_> = layers.iter().map(pixels).collect();
+    let [first, second] = [FIRST, SECOND].map(|camera_id| sources.pixels_of(camera_id));
+    assert_eq!(handed, [sources.screen.bytes.as_ptr(), first, second]);
+    assert!(!handed.contains(&screen_before.bytes.as_ptr()));
+    for camera in &cameras_before {
+        assert!(!handed.contains(&camera.bytes.as_ptr()));
+    }
+    let still = crate::screen_privacy::hidden_still_bgra(64, 36);
+    assert_eq!(layers[0].source.pixels.as_ref().as_ref(), still);
 }
 
 // ---- On a real graphics chip -------------------------------------------------
@@ -295,6 +541,33 @@ fn chip_scene(
 ) -> Option<GpuCompositeOutput> {
     let mut bytes = vec![0; raw_yuv420p_len(inputs.width, inputs.height)];
     hardware_output(slot, inputs, &mut bytes)
+}
+
+/// What one tick uploads. `None` where other work kept the chip busy for so
+/// long that it was lost: the next worker begins with nothing.
+fn uploads_of(
+    slot: &mut LinuxGlCompositorSlot,
+    inputs: CompositorRenderInputs<'_>,
+) -> Option<usize> {
+    let mut bytes = vec![0; raw_yuv420p_len(inputs.width, inputs.height)];
+    let interval = Duration::from_secs(1);
+    match try_linux_gl_compose(slot, Instant::now(), interval, inputs, &[], &mut bytes) {
+        LinuxGlComposeOutcome::Composed(output) => return Some(output.cache_misses),
+        LinuxGlComposeOutcome::Fallback(reason) if reason.contains("in time") => {}
+        _ => panic!("the chip draws already: {slot:?}"),
+    }
+    eprintln!("the chip was lost, that tick does not count");
+    chip_scene(slot, inputs).expect("the chip is there");
+    None
+}
+
+/// Ten ticks that count.
+fn ten(tick: impl FnMut() -> Option<usize>) -> Vec<usize> {
+    std::iter::repeat_with(tick)
+        .take(40)
+        .flatten()
+        .take(10)
+        .collect()
 }
 
 fn processor_scene(inputs: CompositorRenderInputs<'_>) -> Vec<u8> {
@@ -377,6 +650,174 @@ fn everything_on_top_looks_the_same_on_the_chip_and_the_processor() {
     drop(guard);
 }
 
+#[test]
+fn two_cameras_look_the_same_on_the_chip_and_the_processor() {
+    let Some(guard) = hardware_test_guard() else {
+        return;
+    };
+    fn green() -> CameraKey {
+        CameraKey {
+            color: "#00FF00".into(),
+            ..CameraKey::default()
+        }
+    }
+    fn plain(_: &mut LayoutSettings) {}
+    fn dressed(layout: &mut LayoutSettings) {
+        layout.camera_shape = CameraShape::Rounded;
+        layout.camera_corner_radius_pct = 25;
+        layout.camera_mirror = true;
+        layout.camera_zoom = 130;
+        layout.camera_offset_x = 40;
+        layout.camera_look.contrast = 1.15;
+        let second = CameraOptions {
+            shape: Some(CameraShape::Circle),
+            mirror: true,
+            zoom: 150,
+            offset_x: -30,
+            offset_y: 20,
+            look: crate::protocol::CameraLook {
+                brightness: 0.05,
+                saturation: 0.7,
+                ..Default::default()
+            },
+            ..CameraOptions::default()
+        };
+        layout.camera_options.insert(SECOND.into(), second);
+    }
+    fn one_keyed(layout: &mut LayoutSettings) {
+        let options = CameraOptions {
+            key: Some(green()),
+            ..CameraOptions::default()
+        };
+        layout.camera_options.insert(SECOND.into(), options);
+    }
+    /// Mirror turns a crop around, and a green screen is drawn by a way of its
+    /// own: both at once, on both cameras.
+    fn dressed_and_keyed(layout: &mut LayoutSettings) {
+        dressed(layout);
+        green_screen(layout);
+        let second = layout.camera_options.get_mut(SECOND).unwrap();
+        second.key = Some(green());
+    }
+    type Look = fn(&mut LayoutSettings);
+    let looks: [(Look, bool, Option<f64>); 7] = [
+        (plain, false, None),
+        (dressed, false, None),
+        (dressed, false, Some(100.0)),
+        (one_keyed, true, None),
+        (one_keyed, true, Some(100.0)),
+        (dressed_and_keyed, true, None),
+        (dressed_and_keyed, true, Some(100.0)),
+    ];
+    let mut slot = LinuxGlCompositorSlot::default();
+    let wallpaper = CompositorImageSource {
+        width: Some(2880),
+        height: Some(1800),
+        rgba: Some(Arc::new(desktop(2880, 1800, 3))),
+        content_revision: 7,
+        ..image()
+    };
+    let mut on_the_chip = 0;
+    for size in [(1280, 720), (1920, 1080)] {
+        let sources = Sources::many(COUNTS.into_iter().max().unwrap(), size);
+        for long_side in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+            for (look, keyed, background) in looks {
+                let presets = TWO_CAMERA_LAYOUTS.into_iter().map(|preset| {
+                    let canvas = canvas_of(&preset, long_side);
+                    let name = format!("{preset:?}");
+                    let scene = two_cameras(preset, canvas, FIRST, SECOND, look);
+                    (name, canvas, scene)
+                });
+                let by_hand = COUNTS.into_iter().map(|count| {
+                    let name = format!("{count} cameras over a screen");
+                    (name, long_side, arranged(count, long_side, look))
+                });
+                for (name, canvas, mut scene) in presets.chain(by_hand) {
+                    let name = format!(
+                        "{name} {canvas:?} from {size:?}, green screen {keyed}, \
+                         background {background:?}"
+                    );
+                    scene.scene.as_mut().unwrap().background =
+                        background.map(|scale| EffectiveSceneBackground {
+                            scale,
+                            ..graded_test_background(0.0)
+                        });
+                    let inputs = CompositorRenderInputs {
+                        background_image_source: Some(&wallpaper),
+                        ..sources.inputs(&scene, canvas)
+                    };
+                    if layers_of(inputs).is_none() {
+                        eprintln!("{name}: always the processor's");
+                        continue;
+                    }
+                    let Some(output) = chip_scene(&mut slot, inputs) else {
+                        return;
+                    };
+                    on_the_chip += 1;
+                    assert_alike(&output.i420, &processor_scene(inputs), keyed, &name);
+                }
+            }
+        }
+    }
+    assert!(on_the_chip >= 60, "only {on_the_chip} were the chip's");
+    drop(slot);
+    drop(guard);
+}
+
+/// 4K, and everything the chip's memory has to hold at once: a background, the
+/// screen and two cameras. Only what is new is uploaded.
+#[test]
+fn two_cameras_do_not_push_each_other_out_of_the_chips_memory() {
+    let Some(guard) = hardware_test_guard() else {
+        return;
+    };
+    const SIZE: Size = (3840, 2160);
+    let mut scene = two_cameras(LayoutPreset::CameraPip, SIZE, FIRST, SECOND, |_| {});
+    let with_screen = test_scene_snapshot(LayoutPreset::ScreenOnly, Some(SCREEN), None);
+    let screen = with_screen.scene.unwrap().sources.remove(0);
+    let composition = scene.scene.as_mut().unwrap();
+    composition.sources.insert(0, screen);
+    composition.background = Some(graded_test_background(0.0));
+    let wallpaper = CompositorImageSource {
+        width: Some(SIZE.0),
+        height: Some(SIZE.1),
+        rgba: Some(Arc::new(desktop(SIZE.0, SIZE.1, 3))),
+        ..image()
+    };
+    let mut sources = Sources::new(SIZE);
+    let mut slot = LinuxGlCompositorSlot::default();
+    fn inputs<'a>(
+        sources: &'a Sources,
+        scene: &'a CompositorSceneSnapshot,
+        wallpaper: &'a CompositorImageSource,
+        layers: usize,
+    ) -> CompositorRenderInputs<'a> {
+        let inputs = CompositorRenderInputs {
+            background_image_source: Some(wallpaper),
+            ..sources.inputs(scene, SIZE)
+        };
+        assert_eq!(layers_of(inputs).map(|layers| layers.len()), Some(layers));
+        inputs
+    }
+    if chip_scene(&mut slot, inputs(&sources, &scene, &wallpaper, 4)).is_none() {
+        return;
+    }
+    let still = ten(|| uploads_of(&mut slot, inputs(&sources, &scene, &wallpaper, 4)));
+    // Then a new picture of the second camera only, ten times.
+    let second = green_cloth(SIZE);
+    let moving = ten(|| {
+        sources.others[0].frame = camera(SIZE, second.clone());
+        uploads_of(&mut slot, inputs(&sources, &scene, &wallpaper, 4))
+    });
+    eprintln!("uploads a picture, all still: {still:?}, one camera moving: {moving:?}");
+    assert_eq!((still, moving), (vec![0; 10], vec![1; 10]));
+    drop(slot);
+    drop(guard);
+}
+
+/// One that was lost on a busy machine is back after 10 s, or 20 more.
+const CHIP_BACK: Duration = Duration::from_secs(90);
+
 /// The render loop itself, on the chip.
 struct Program<'a> {
     state: &'a AppState,
@@ -442,7 +883,7 @@ impl<'a> Program<'a> {
 
     /// Tick until the chip draws. False where there is none.
     fn until_on_the_chip(&mut self) -> bool {
-        let given_up_at = Instant::now() + Duration::from_secs(20);
+        let given_up_at = Instant::now() + CHIP_BACK;
         while self.tick() != CompositorBackend::Gles {
             if let Some(reason) = self.sources.linux_gl.off_reason() {
                 eprintln!("SKIP the program on the chip: {reason:?}");
@@ -467,6 +908,187 @@ impl<'a> Program<'a> {
             .bytes
             .to_vec()
     }
+
+    /// Which numbered camera is in each quarter of the picture, as [`arrange`]
+    /// fills them.
+    fn boxes(&self, count: usize) -> Boxes {
+        let picture = self.picture();
+        let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let camera_at = |across: f64, down: f64| {
+            let x = (across * width as f64) as usize;
+            let y = (down * height as f64) as usize;
+            let chroma = width * height + (y / 2) * (width / 2) + x / 2;
+            let seen = [
+                picture[y * width + x],
+                picture[chroma],
+                picture[chroma + (width / 2) * (height / 2)],
+            ];
+            let mut colours = crate::camera_fixture::NUMBERED_FIXTURE_COLOURS.iter();
+            let found = colours.position(|[r, g, b]| {
+                let (y, u, v) = rgb_to_yuv(*r, *g, *b);
+                [y, u, v].iter().zip(seen).all(|(a, b)| a.abs_diff(b) <= 8)
+            });
+            found.map(|place| place + 1)
+        };
+        (0..count)
+            .map(|place| {
+                camera_at(
+                    0.25 + 0.5 * (place % 2) as f64,
+                    0.2 + 0.5 * (place / 2) as f64,
+                )
+            })
+            .collect()
+    }
+}
+
+type Boxes = Vec<Option<usize>>;
+
+/// Running cameras in boxes of their own, through changes of place, a
+/// background put on each, one unplugged and started again, and all of them
+/// switched off. On no tick is a camera in another one's box, and none comes
+/// back that is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(
+    clippy::await_holding_lock,
+    reason = "the std lock also serializes the sync chip tests; this test owns its runtime, and no task on it takes the lock"
+)]
+async fn no_camera_is_ever_seen_in_another_ones_box() {
+    let Some(guard) = hardware_test_guard() else {
+        return;
+    };
+    for count in COUNTS {
+        if !each_camera_stays_in_its_box(count).await {
+            break;
+        }
+    }
+    drop(guard);
+}
+
+/// `count` numbered cameras, open and running. The first is the main one.
+async fn cameras_on_air(count: usize) -> (AppState, Vec<String>) {
+    use videorc_protocol::cameras::{CamerasReadySetParams, PoolCameraState, ReadyCamera};
+    let (state, first, _) = crate::camera_cut::tests::two_cameras_on_air().await;
+    state.cameras.test_run_effects_here();
+    let cameras: Vec<String> = (1..=count)
+        .map(crate::camera_fixture::numbered_fixture_device_id)
+        .collect();
+    assert_eq!(cameras[0], first);
+    let ready = |camera_id: &String| ReadyCamera {
+        camera_id: camera_id.clone(),
+        ..ReadyCamera::default()
+    };
+    let config = two_camera_config(LayoutPreset::DualSplit, &first, &[]).config;
+    let params = CamerasReadySetParams {
+        cameras: cameras.iter().map(ready).collect(),
+        video: config.video.unwrap(),
+        ffmpeg_path: Some("ffmpeg".into()),
+        camera_off: false,
+    };
+    crate::camera_pool::set_ready_cameras(&state, params)
+        .await
+        .unwrap();
+    for _ in 0..400 {
+        let status = crate::camera_pool::cameras_status(&state).await;
+        let running = |state: &PoolCameraState| *state == PoolCameraState::Running;
+        if status.cameras.iter().filter(|c| running(&c.state)).count() == count {
+            return (state, cameras);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{count} cameras never ran");
+}
+
+/// False where there is no chip.
+async fn each_camera_stays_in_its_box(count: usize) -> bool {
+    let (state, cameras) = cameras_on_air(count).await;
+    let show = async |order: &[usize], on: bool| {
+        let ids: Vec<&str> = order.iter().map(|at| cameras[at - 1].as_str()).collect();
+        let mut scene = two_camera_config(LayoutPreset::DualSplit, ids[0], &ids[1..]);
+        if count > 2 {
+            arrange(&mut scene.config.layout, &ids, 0.0);
+        }
+        scene.config.layout.source_visibility.camera = on;
+        crate::live_layout::apply_layout_preview(&state, scene)
+            .await
+            .unwrap();
+    };
+    let order: Vec<usize> = (1..=count).collect();
+    let all: Boxes = order.iter().copied().map(Some).collect();
+    let without = |number: usize| -> Boxes {
+        let seen = |at: &usize| (*at != number).then_some(*at);
+        order.iter().map(seen).collect()
+    };
+    show(&order, true).await;
+    let mut program = Program::new(&state, (WIDTH, HEIGHT), false).await;
+    if !program.until_on_the_chip() {
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+        return false;
+    }
+    // Every tick shows one of `allowed`, until the last of them has come and
+    // has been drawn ten times.
+    let until = |program: &mut Program<'_>, allowed: &[&Boxes], what: &str| {
+        let wanted = *allowed.last().unwrap();
+        let (mut good, given_up_at) = (0, Instant::now() + CHIP_BACK);
+        while good < 10 {
+            let backend = program.tick();
+            let boxes = program.boxes(count);
+            let what = format!("{count} cameras, {what}: {boxes:?} by {backend:?}");
+            assert!(allowed.contains(&&boxes), "{what}");
+            assert!(good == 0 || boxes == *wanted, "{what} came back");
+            // A box without its camera is the processor's to draw.
+            let chip = backend == CompositorBackend::Gles || wanted.contains(&None);
+            good += usize::from(boxes == *wanted && chip);
+            assert!(Instant::now() < given_up_at, "{what}, and no more");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until(&mut program, &[&all], "at rest");
+
+    // Everybody one box further, twice, and back.
+    let mut before = all.clone();
+    let mut turned = order.clone();
+    for _ in 0..2 {
+        turned.rotate_left(1);
+        let after: Boxes = turned.iter().copied().map(Some).collect();
+        show(&turned, true).await;
+        until(&mut program, &[&before, &after], "changed over");
+        before = after;
+    }
+    show(&order, true).await;
+    until(&mut program, &[&before, &all], "and back");
+
+    // A background on one at a time, by whatever fault not drawn: that one is
+    // covered from the next picture on, and only that one.
+    let mut layout = crate::protocol::default_layout_settings();
+    for number in 1..=count {
+        let (camera, covered) = (&cameras[number - 1], without(number));
+        layout.camera_background = Some(crate::protocol::CameraBackground {
+            mode: crate::protocol::CameraBackgroundMode::Blur,
+            blur_pct: 70,
+            edges: crate::protocol::CameraBackgroundEdges::Balanced,
+            asset_id: None,
+            key: None,
+        });
+        state.cameras.note_background(camera, &layout);
+        until(&mut program, &[&covered], "covered");
+        layout.camera_background = None;
+        state.cameras.note_background(camera, &layout);
+        until(&mut program, &[&covered, &all], "uncovered");
+    }
+
+    // Unplugged; without the hold it is back before a slow tick has looked.
+    let gone = state.cameras.test_hold_keeper().await;
+    let lost = state.cameras.entry_showing(Some(&cameras[count - 1]));
+    crate::preview_camera::close_ready_camera(&state, &lost).await;
+    let missing = without(count);
+    until(&mut program, &[&all, &missing], "unplugged");
+    drop(gone);
+    until(&mut program, &[&missing, &all], "started again");
+
+    show(&order, false).await;
+    until(&mut program, &[&all, &vec![None; count]], "switched off");
+    crate::preview_camera::shutdown_preview_camera(&state).await;
+    true
 }
 
 /// Hide screen with a comment on top, which used to be the processor's.
