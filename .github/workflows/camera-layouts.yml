@@ -1,0 +1,56 @@
+name: Camera layouts
+
+# W211, engine plan 7 step 0. Never merged. A workflow that is not on main
+# can't be started by hand, so it starts when its commit is pushed to the
+# branch below. Only the release lane does that:
+#   git push origin <sha>:refs/heads/hosted-timing/camera-layouts
+on:
+  push:
+    branches: [hosted-timing/camera-layouts]
+permissions:
+  contents: read
+concurrency:
+  group: camera-layouts
+  cancel-in-progress: true
+jobs:
+  # The id is the one of windows.yml's installer job on purpose: rust-cache
+  # keys by job id, and that job's release build has the same dependencies.
+  installer:
+    name: Camera layouts (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build the engine as users get it (release)
+        run: cargo build --release -p videorc-backend --bin videorc-backend
+
+      - name: Processor
+        shell: pwsh
+        run: |
+          $cpu = Get-CimInstance Win32_Processor
+          Write-Host "CAMERA LAYOUT processor: $($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $($cpu.NumberOfLogicalProcessors) threads"
+
+      - name: Times and pictures (two runs, alone)
+        shell: pwsh
+        run: |
+          foreach ($run in 1..2) {
+            Write-Host "Run $run of 2"
+            $result = & target/release/videorc-backend.exe --camera-layouts 2>&1 | Out-String
+            $status = $LASTEXITCODE
+            Write-Host $result
+            if ($status -ne 0 -or $result -notmatch 'CAMERA LAYOUT rule, picture, four cameras') {
+              throw 'The camera layouts failed or did not run'
+            }
+          }

@@ -1764,6 +1764,9 @@ pub(crate) fn bind_other_cameras<'a>(
     others
 }
 
+#[path = "camera_layout_timing.rs"]
+pub(crate) mod camera_layout_timing;
+
 /// One camera's frame for this tick, and which camera it is.
 #[derive(Debug, Clone)]
 struct LiveCameraFrame {
@@ -8108,7 +8111,7 @@ impl CompositorSourceEdit {
         self.primary.revision
     }
 
-    #[cfg(all(target_os = "windows", test))]
+    #[cfg(target_os = "windows")]
     pub(crate) fn test_from_scenes(
         primary: Scene,
         auxiliary: Option<Scene>,
@@ -12465,7 +12468,6 @@ struct MissingSourcePlaceholderBgra {
 /// Keep that frame fresh even when other CPU-heavy tests deschedule the fixture
 /// for longer than the real two-second cutoff. `Instant::elapsed` saturates at
 /// zero for this future timestamp. Time/staleness tests use their own instants.
-#[cfg(test)]
 fn sustained_camera_fixture_time() -> Instant {
     Instant::now() + Duration::from_secs(60 * 60)
 }

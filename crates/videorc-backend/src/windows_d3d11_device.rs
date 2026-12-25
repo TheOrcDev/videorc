@@ -2164,7 +2164,6 @@ mod runtime {
         /// Plan 193 S3: a media device around a raw device and context a
         /// test made (the hardware adapter, or WARP on CI), so a test can
         /// compose through the real `WindowsD3d11Compositor`.
-        #[cfg(test)]
         pub(crate) fn from_raw_for_test(
             device: ID3D11Device5,
             immediate_context: ID3D11DeviceContext4,
@@ -6695,7 +6694,6 @@ mod runtime {
 
     /// A media device on the hardware adapter, else on WARP (Windows CI
     /// runners have no GPU).
-    #[cfg(test)]
     pub(crate) fn media_device_for_test() -> Option<WindowsD3d11Device> {
         use windows::Win32::Graphics::Direct3D::{
             D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
@@ -6951,7 +6949,7 @@ pub(crate) use runtime::{
     WindowsD3d11TestPatternSubmission, WindowsD3d11TicketedTexture, WindowsD3d11UploadPixels,
 };
 
-#[cfg(all(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) use runtime::media_device_for_test;
 
 #[cfg(test)]

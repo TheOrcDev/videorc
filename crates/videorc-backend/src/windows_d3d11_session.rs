@@ -1132,7 +1132,12 @@ fn preview_store_copies_may_slow(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) use runtime::camera_layout_pictures::compare_camera_layout_pictures;
+
+#[cfg(target_os = "windows")]
 mod runtime {
+    pub(super) mod camera_layout_pictures;
+
     use std::collections::BTreeSet;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;

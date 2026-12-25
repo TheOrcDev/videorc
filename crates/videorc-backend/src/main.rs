@@ -571,6 +571,12 @@ fn main() -> Result<()> {
             return dock_presence::run_probe(presence);
         }
     }
+    // W211, never merged: time the camera layouts and leave, before any file,
+    // port or device is touched.
+    if std::env::args().nth(1).as_deref() == Some("--camera-layouts") {
+        compositor::camera_layout_timing::run();
+        return Ok(());
+    }
     // Before any room audio/video generation epoch can be captured.
     room_clock::init();
     if windows_mf_probe::run_cli(&std::env::args().skip(1).collect::<Vec<_>>())? {
