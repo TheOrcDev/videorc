@@ -27,6 +27,10 @@ use videorc_kit::{
     tokens::{Theme, radius, size, text},
     tooltip::tooltip,
 };
+/// The width a notice takes from the window's right edge: its 356 px card,
+/// 16 px from the edge, the close button on its corner, and 8 px of air.
+const NOTICE_ROOM: f32 = 16. + 356. + 7. + 8.;
+
 impl LibraryScreen {
     fn change<E: 'static>(
         cx: &Context<Self>,
@@ -915,24 +919,33 @@ impl Render for LibraryScreen {
                 ),
             );
         }
-        // The honest storage footer: real totals, and Load more.
+        // The honest storage footer: real totals, and Load more beside them,
+        // left of where the window's notices stand: "Recording saved" stays
+        // until it is closed, and over the button it took its click.
         if view.footer.is_some() || view.load_more.is_some() {
             panel = panel.child(
                 div()
                     .flex_none()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap(px(12.))
                     .px(px(size::GUTTER))
+                    .when(view.load_more.is_some(), |footer| {
+                        footer.pr(px(NOTICE_ROOM))
+                    })
                     .py(px(8.))
                     .border_t_1()
                     .border_color(hsla(t.border))
                     .type_scale(text::META)
                     .text_color(muted)
-                    .child(div().children(view.footer.clone().map(|footer| {
-                        videorc_kit::label::static_text_with_id("library-footer", footer)
-                    })))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .children(view.footer.clone().map(|footer| {
+                                videorc_kit::label::static_text_with_id("library-footer", footer)
+                            })),
+                    )
                     .children(view.load_more.map(|label| {
                         Button::new("library-load-more")
                             .variant(ButtonVariant::Outline)
