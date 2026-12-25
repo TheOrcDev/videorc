@@ -1241,6 +1241,7 @@ impl<B: StudioBackend> Studio<B> {
             SourceKind::Capture,
             &inner.sources.devices.devices,
         )
+        .filter(|_| false)
     }
 
     /// `resetSceneSource`: the source back to its layout's box. Freeform

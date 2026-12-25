@@ -855,7 +855,7 @@ fn read_picture_command(
     let filter = format!("freezedetect=n={noise_db}dB:d={min_freeze_seconds}");
     let mut command = background_media_command(ffmpeg_path);
     command.args(["-hide_banner", "-nostats", "-threads", "1"]);
-    command.args(["-filter_threads", "1", "-progress", "pipe:2"]);
+    command.args(["-filter_threads", "1", "-progress", "pipe:1"]);
     command.args(["-stats_period", "86400"]);
     command.args(ffmpeg_window_input_args(window));
     command.args([
@@ -867,7 +867,7 @@ fn read_picture_command(
         "-vf",
         &filter,
         "-f",
-        "framemd5",
+        "null",
         "-",
     ]);
     command

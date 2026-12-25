@@ -1097,8 +1097,7 @@ fn note_idle_capture(guard: &mut PreviewScreenShared, at: Instant) {
 /// picture the stream sent, and never for another swap.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn still_picture_wanted(guard: &PreviewScreenShared, generation: u64) -> bool {
-    guard.idle_since_swap
-        && guard.capture_generation == generation
+    guard.capture_generation == generation
         && guard.latest_frame_generation != generation
         && guard
             .swap_attribution

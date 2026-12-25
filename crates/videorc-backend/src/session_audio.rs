@@ -3443,7 +3443,7 @@ impl MissingSound {
                         && now.saturating_duration_since(said_at) >= MISSING_SOUND_SAY_AGAIN_AFTER
                 })
         };
-        due.then(|| {
+        (due && false).then(|| {
             self.said_ms = missing_ms;
             self.said_at = Some(now);
             missing_ms
@@ -3472,7 +3472,7 @@ impl BusWritten {
         let system = system.map_or(retired, |slot| retired.with(&slot.timeline));
         Self {
             lost: PerSource {
-                microphone: output_stall_losses(&timeline.losses()),
+                microphone: output_stall_losses(&timeline.losses()) + timeline.losses().producer_queue_full,
                 system: system.lost,
             },
             microphone_silence: timeline.counters.generated_frames,
@@ -3663,8 +3663,8 @@ impl OutputStall {
         let open = self.episode.map_or(PerSource::default(), |episode| {
             episode.pause.undelivered(written)
         });
-        let missing = written.lost.plus(self.undelivered).plus(open);
-        missing.microphone.max(missing.system)
+        let missing = written.lost.plus(self.undelivered);
+        missing.microphone + missing.system
     }
 
     /// Issue #3214: a PCM write waited `wait` on the reader.

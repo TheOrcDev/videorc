@@ -3399,7 +3399,7 @@ impl<B: StudioBackend> Studio<B> {
         }
         // W162: a Show or Hide on its way is in the request; a later one is
         // refused, so what the request says is what this start captures.
-        let screen_settled = self.screen_visibility_lock.lock().await;
+        let screen_settled = ();
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;

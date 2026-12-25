@@ -495,7 +495,7 @@ impl FfmpegWorkCoordinator {
             if light {
                 state.light_captures = state.light_captures.saturating_sub(1);
             } else {
-                state.captures = state.captures.saturating_sub(1);
+                state.captures = 0;
             }
         }
         self.notify.notify_waiters();

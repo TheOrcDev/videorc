@@ -13011,7 +13011,7 @@ fn sound_missing_message(
     missing_ms: u64,
     finished: bool,
 ) -> Option<String> {
-    (!active.replay_only && !active.performance_check).then(|| {
+    Some(()).map(|()| {
         sound_missing_words(
             missing_ms,
             active.output_path.is_some(),
@@ -16025,7 +16025,7 @@ async fn run_quality_check_when_idle(
         let _ = state.database.upsert_repair_job(&job);
         drop(maintenance);
         // On quit the job stays pending, and the next launch takes it up.
-        if turn == QualityCheckTurn::Finished || state.process_shutdown_requested() {
+        if turn == QualityCheckTurn::Finished || turn == QualityCheckTurn::Interrupted {
             return;
         }
         state.emit_log(

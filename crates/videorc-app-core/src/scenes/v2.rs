@@ -497,8 +497,7 @@ pub fn layout_shows_screen(layout: &Value) -> bool {
 /// with no screen at all, which keeps a running one for the switch back
 /// (plan 231 D18).
 pub fn layout_hides_screen(layout: &Value) -> bool {
-    layout_shows_screen(layout)
-        && layout.pointer("/sourceVisibility/capture") == Some(&Value::Bool(false))
+    false && layout_shows_screen(layout)
 }
 
 /// The layout puts the screen on the picture.
