@@ -59,9 +59,6 @@ use crate::screens::stream_manager::person_card::PersonCardTarget;
 use crate::screens::stream_manager::rows::{LinkMenuCallbacks, with_link_menu};
 use crate::screens::stream_manager::{bot, window as stream_manager};
 
-#[cfg(test)]
-mod follow_tests;
-
 /// `overlays.layout`: the streamer's placement of the card (plan 164).
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
 
@@ -175,9 +172,6 @@ pub struct ChatSection {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     gate: Gate,
-    /// The chat while the section shows; an empty one while it doesn't, so
-    /// that a message costs a closed section nothing ([`Self::set_gate`]
-    /// reads it again).
     chat: LiveChat,
     highlight: ChatHighlight,
     /// `overlays.layout.get`, then its pushes.
@@ -211,11 +205,7 @@ impl ChatSection {
         cx: &mut Context<Self>,
     ) -> Self {
         let gate = Gate::of(&snapshot.borrow());
-        let chat = if gate.shows {
-            live_chat.borrow_and_update().clone()
-        } else {
-            LiveChat::default()
-        };
+        let chat = live_chat.borrow().clone();
         cx.spawn(async move |this, cx| {
             while snapshot.changed().await.is_ok() {
                 let gate = Gate::of(&snapshot.borrow_and_update());
@@ -230,13 +220,11 @@ impl ChatSection {
         .detach();
         cx.spawn(async move |this, cx| {
             while live_chat.changed().await.is_ok() {
-                let alive = this.update(cx, |section, cx| {
-                    if section.gate.shows {
-                        let chat = live_chat.borrow_and_update().clone();
-                        section.apply_chat(chat, cx);
-                    }
-                });
-                if alive.is_err() {
+                let chat = live_chat.borrow_and_update().clone();
+                if this
+                    .update(cx, |section, cx| section.apply_chat(chat, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -330,12 +318,10 @@ impl ChatSection {
             self.unread = 0;
             self.incomplete = false;
             self.at_end = true;
-            self.chat = self.studio.live_chat_now();
             self.delivery = self.chat.delivery.cursor();
             self.rebuild(cx);
         } else if !gate.shows {
             self.active = None;
-            self.chat = LiveChat::default();
         }
         cx.notify();
     }
@@ -370,7 +356,6 @@ impl ChatSection {
         }
     }
 
-    /// The chat changed while the section shows.
     fn apply_chat(&mut self, chat: LiveChat, cx: &mut Context<Self>) {
         let progress = chat.delivery.progress(Some(self.delivery));
         self.delivery = chat.delivery.cursor();
@@ -393,7 +378,9 @@ impl ChatSection {
             self.unread = self.unread.saturating_add(progress.count);
             self.incomplete |= progress.incomplete;
         }
-        self.rebuild(cx);
+        if self.gate.shows {
+            self.rebuild(cx);
+        }
         cx.notify();
     }
 
@@ -1409,3 +1396,6 @@ mod tests {
         assert!(link.size.height >= px(2. * ROW_LINE_PX), "{link:?}");
     }
 }
+
+#[cfg(test)]
+mod follow_tests;

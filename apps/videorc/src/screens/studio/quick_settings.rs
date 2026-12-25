@@ -93,34 +93,22 @@ fn fill_select(id: &'static str, picker: &PickerView, disabled: bool) -> Select 
     select
 }
 
-/// What the Chat row reads of the chat. The chat itself is never kept here:
-/// a second holder makes every message copy the whole list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChatDoor {
-    has_chat: bool,
-    new_count: usize,
-}
-
-impl ChatDoor {
-    fn of(chat: &LiveChat, cursor: DeliveryCursor) -> Self {
-        Self {
-            has_chat: chat.session_id.is_some() && !chat.providers.is_empty(),
-            new_count: chat.delivery.progress(Some(cursor)).count,
-        }
-    }
-}
-
 fn section_view(
     snapshot: &StudioSnapshot,
     telemetry: &HealthTelemetry,
-    door: ChatDoor,
+    chat: &LiveChat,
+    door_cursor: DeliveryCursor,
 ) -> SourcesSectionView {
+    let chat_on_air = session_is_live(&snapshot.session.status)
+        && chat.session_id.is_some()
+        && !chat.providers.is_empty();
+    let chat_new_count = chat.delivery.progress(Some(door_cursor)).count;
     SourcesSectionView::from_snapshot(
         snapshot,
         telemetry,
         &SourcesExtras {
-            chat_on_air: session_is_live(&snapshot.session.status) && door.has_chat,
-            chat_new_count: door.new_count,
+            chat_on_air,
+            chat_new_count,
             images: &camera_images(&snapshot.background_registry),
             platform: Some(runtime_platform()),
         },
@@ -213,7 +201,7 @@ pub struct QuickSettingsSection {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     view: SourcesSectionView,
-    door: ChatDoor,
+    chat: LiveChat,
     door_cursor: DeliveryCursor,
     popover_open: bool,
     /// The popover's live picture: there only while the popover is drawn.
@@ -234,17 +222,15 @@ impl QuickSettingsSection {
         mut live_chat: watch::Receiver<LiveChat>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let chat = live_chat.borrow().clone();
         let health = telemetry.borrow().clone();
-        let (door, door_cursor) = {
-            let chat = live_chat.borrow_and_update();
-            let cursor = DeliveryCursor {
-                sequence: 0,
-                ..chat.delivery.cursor()
-            };
-            (ChatDoor::of(&chat, cursor), cursor)
+        let door_cursor = DeliveryCursor {
+            generation: chat.delivery.generation,
+            sequence: 0,
+            loss: chat.delivery.loss,
         };
         let snap = snapshot.borrow().clone();
-        let view = section_view(&snap, &health, door);
+        let view = section_view(&snap, &health, &chat, door_cursor);
         crate::cameras::on_background_limits(cx, |_, cx| cx.notify());
         cx.spawn(async move |this, cx| {
             loop {
@@ -258,17 +244,17 @@ impl QuickSettingsSection {
                 }
                 // The telemetry wakes this ~12 times a second at idle: read
                 // the snapshot and the telemetry through borrows (no deep
-                // clones; nothing awaits while they are held), and count the
+                // clones; nothing awaits while they are held), and copy the
                 // chat only when it is what changed.
                 let alive = this.update(cx, |section, cx| {
                     if chat_changed {
-                        section.door =
-                            ChatDoor::of(&live_chat.borrow_and_update(), section.door_cursor);
+                        section.chat = live_chat.borrow_and_update().clone();
                     }
                     let next = section_view(
                         &snapshot.borrow_and_update(),
                         &telemetry.borrow_and_update(),
-                        section.door,
+                        &section.chat,
+                        section.door_cursor,
                     );
                     if section.view != next {
                         if next.camera.background.is_none() && section.popover_open {
@@ -293,7 +279,7 @@ impl QuickSettingsSection {
             studio,
             runtime,
             view,
-            door,
+            chat,
             door_cursor,
             popover_open: false,
             viewer: None,
@@ -445,15 +431,10 @@ impl QuickSettingsSection {
     }
 
     fn open_stream_manager(&mut self, cx: &mut Context<Self>) {
-        {
-            let live_chat = self.studio.live_chat();
-            let chat = live_chat.borrow();
-            self.door_cursor = chat.delivery.cursor();
-            self.door = ChatDoor::of(&chat, self.door_cursor);
-        }
+        self.door_cursor = self.chat.delivery.cursor();
         let snap = self.studio.watch().borrow().clone();
         let telemetry = self.studio.telemetry_now();
-        self.view = section_view(&snap, &telemetry, self.door);
+        self.view = section_view(&snap, &telemetry, &self.chat, self.door_cursor);
         crate::screens::stream_manager::window::show(cx);
         cx.notify();
     }
