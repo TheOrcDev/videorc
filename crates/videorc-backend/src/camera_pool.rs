@@ -2838,18 +2838,42 @@ mod tests {
         runs_again(state, number, before).await;
     }
 
-    /// The recovery's restart of the main camera.
+    /// The recovery's restart of the main camera. Like the app's, it is let in
+    /// only once no change of the camera is still ending: a reconnect's camera
+    /// is Live a moment before the reconnect itself is over.
     async fn recover(state: &AppState) {
+        let ending = || {
+            state
+                .lock_capture_recovery_admission_gate()
+                .explicit_camera_mutation_is_active()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while ending() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the change before the recovery ends");
         let epoch = 77;
         state.set_capture_recovery_admission_epoch(epoch);
         let snapshot = crate::preview_camera::preview_camera_restart_snapshot(state)
             .await
             .expect("a running camera");
+        let before = test_camera_generation(&state.cameras.main()).await;
         let restarted =
             crate::preview_camera::force_restart_preview_camera(state.clone(), &snapshot, epoch)
                 .await;
-        let kind = crate::preview_camera::PreviewCameraForceRestartResult::RejectedStale;
-        assert!(restarted != kind, "the restart ran");
+        let crate::preview_camera::PreviewCameraForceRestartResult::Restarted {
+            status,
+            generation,
+        } = restarted
+        else {
+            panic!("the restart was refused");
+        };
+        assert_eq!(status.state, PreviewCameraState::Live, "{status:?}");
+        assert_ne!(Some(generation), before, "a restart");
+        let now = test_camera_generation(&state.cameras.main()).await;
+        assert_eq!(now, Some(generation), "and it is the one that runs");
     }
 
     /// The backend opens it again with a layout it kept, and at another rate.
