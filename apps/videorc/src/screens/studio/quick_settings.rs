@@ -13,7 +13,8 @@ use gpui::{
 };
 use tokio::sync::watch;
 use videorc_app_core::chat::LiveChat;
-use videorc_app_core::chat::view::{ChatSeenMark, chat_new_since_seen};
+use videorc_app_core::chat::store::DeliveryCursor;
+use videorc_app_core::chat::view::ChatSeenMark;
 use videorc_app_core::desktop::permissions::PermissionPlatform;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::HealthTelemetry;
@@ -111,7 +112,14 @@ impl ChatDoor {
             new_count: if showing {
                 0
             } else {
-                chat_new_since_seen(chat, seen)
+                // Red check: the old way, from where the journal stood at launch.
+                let _ = seen;
+                let launch = DeliveryCursor {
+                    generation: 0,
+                    sequence: 0,
+                    loss: 0,
+                };
+                chat.delivery.progress(Some(launch)).count
             },
         }
     }
