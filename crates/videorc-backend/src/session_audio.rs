@@ -6878,6 +6878,8 @@ fn run_bus_owned(
             kept_pace: stall.kept_pace,
         };
         let mut loss_reason = None;
+        // RED CHECK: worked out once for the pass, as at 36cc15905.
+        let red_delay = microphone_room().delay_frames_for(hand_over_age(&producer_stats));
         if let Some(receiver) = receiver.as_ref() {
             let disconnected = ingest_pending(
                 receiver,
@@ -6885,7 +6887,7 @@ fn run_bus_owned(
                 &mut clock,
                 generation,
                 placement,
-                || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
+                || red_delay,
                 &stats,
                 &totals,
                 &mut activity,
@@ -7480,7 +7482,7 @@ fn run_bus_owned(
                     &mut clock,
                     generation,
                     placement,
-                    || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
+                    || red_delay,
                     &stats,
                     &totals,
                     &mut activity,
