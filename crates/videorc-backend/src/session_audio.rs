@@ -3384,8 +3384,8 @@ struct OutputStall {
     /// How long PCM writes waited on the reader since the output last kept
     /// pace.
     write_wait: Duration,
-    /// Silence the finished episodes' pauses wrote, in frames.
-    undelivered: u64,
+    /// W162: silence the finished episodes' pauses wrote, of each source.
+    undelivered: PerSource,
 }
 #[derive(Debug, Clone, Copy)]
 struct StallEpisode {
@@ -3395,27 +3395,26 @@ struct StallEpisode {
     pause: BusPause,
 }
 
-impl StallEpisode {
-    /// What a source captured during a pause and handed over late is lost
-    /// and written as silence: it counts once, as lost. The rest of the
-    /// silence is the pause's for no longer than the pause lasted.
-    fn undelivered(&self, written: BusWritten) -> u64 {
-        self.pause
-            .silence(written)
-            .saturating_sub(written.lost.saturating_sub(self.lost_before))
-            .min(self.pause.unwatched.as_millis() as u64 * 48)
+/// Frames of the microphone and of system audio, each its own count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PerSource {
+    microphone: u64,
+    system: u64,
+}
+impl PerSource {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            microphone: self.microphone + other.microphone,
+            system: self.system + other.system,
+        }
     }
 }
 
-/// Captured frames of one source that a slow computer cost: a stalled output,
-/// a bus that ran too late to take them, or took them when they were stale.
-fn slow_computer_losses(losses: &BusLosses) -> u64 {
-    output_stall_losses(losses) + losses.producer_queue_full + losses.discarded_stale
-}
-
-/// W162: the take's missing sound and what was said about it. Every loss
-/// counts, however short: a computer that is slow all the time loses sound in
-/// pieces no [`OutputStallReport`] names, or in one stall that never ends.
+/// W162: the take's missing sound and what was said about it. Every loss to a
+/// stalled output or a pause counts, however short: a computer that is slow
+/// all the time loses sound in pieces no [`OutputStallReport`] names, or in
+/// one stall that never ends. What a capture drops or sends too old does not:
+/// a device's clock does that on a fast computer too.
 #[derive(Debug, Default)]
 struct MissingSound {
     /// Of the source that lost most, never the sum: a second without the
@@ -3455,8 +3454,8 @@ impl MissingSound {
 /// What the bus has written so far, running counts in frames.
 #[derive(Debug, Clone, Copy, Default)]
 struct BusWritten {
-    /// Captured frames, of every source, lost to a stalled output.
-    lost: u64,
+    /// Captured frames lost to a stalled output.
+    lost: PerSource,
     /// Silence written where the microphone had delivered nothing.
     microphone_silence: u64,
     /// The same for system audio.
@@ -3472,10 +3471,18 @@ impl BusWritten {
         // wrote stays written.
         let system = system.map_or(retired, |slot| retired.with(&slot.timeline));
         Self {
-            lost: output_stall_losses(&timeline.losses()) + system.lost,
+            lost: PerSource {
+                microphone: output_stall_losses(&timeline.losses()),
+                system: system.lost,
+            },
             microphone_silence: timeline.counters.generated_frames,
             system_silence: system.silence,
         }
+    }
+
+    /// Of both sources together, as a stall's report counts it.
+    fn lost_in_all(&self) -> u64 {
+        self.lost.microphone + self.lost.system
     }
 }
 
@@ -3503,6 +3510,8 @@ struct BusPause {
     unwatched: Duration,
     microphone_silence_before: Option<u64>,
     system_silence_before: Option<u64>,
+    /// What was lost until then: a loss after it is part of the silence.
+    lost_before: PerSource,
 }
 impl BusPause {
     /// The bus sees at `now` that it did not run for `unwatched`; each source
@@ -3524,16 +3533,21 @@ impl BusPause {
             microphone_silence_before: delivering(microphone_placed)
                 .then_some(written.microphone_silence),
             system_silence_before: delivering(system_placed).then_some(written.system_silence),
+            lost_before: written.lost,
         }
     }
 
     /// A later pause of the same episode: silence counts from the first.
     fn add(&mut self, later: Self) {
         self.unwatched += later.unwatched;
-        self.microphone_silence_before = self
-            .microphone_silence_before
-            .or(later.microphone_silence_before);
-        self.system_silence_before = self.system_silence_before.or(later.system_silence_before);
+        if self.microphone_silence_before.is_none() {
+            self.microphone_silence_before = later.microphone_silence_before;
+            self.lost_before.microphone = later.lost_before.microphone;
+        }
+        if self.system_silence_before.is_none() {
+            self.system_silence_before = later.system_silence_before;
+            self.lost_before.system = later.lost_before.system;
+        }
     }
 
     /// The silence written since the pause, of the source that had most.
@@ -3542,6 +3556,34 @@ impl BusPause {
             |before: Option<u64>, now: u64| before.map_or(0, |before| now.saturating_sub(before));
         since(self.microphone_silence_before, written.microphone_silence)
             .max(since(self.system_silence_before, written.system_silence))
+    }
+
+    /// W162: of each source, the silence since the pause that no loss
+    /// explains, for no longer than the pause lasted. What it captured and
+    /// handed over too late is lost and silent, and counts once, as lost.
+    fn undelivered(&self, written: BusWritten) -> PerSource {
+        let of = |silence_before: Option<u64>, silence: u64, lost_before: u64, lost: u64| {
+            silence_before.map_or(0, |before| {
+                silence
+                    .saturating_sub(before)
+                    .saturating_sub(lost.saturating_sub(lost_before))
+                    .min(self.unwatched.as_millis() as u64 * 48)
+            })
+        };
+        PerSource {
+            microphone: of(
+                self.microphone_silence_before,
+                written.microphone_silence,
+                self.lost_before.microphone,
+                written.lost.microphone,
+            ),
+            system: of(
+                self.system_silence_before,
+                written.system_silence,
+                self.lost_before.system,
+                written.lost.system,
+            ),
+        }
     }
 }
 impl OutputStall {
@@ -3571,7 +3613,7 @@ impl OutputStall {
                 self.episode = Some(StallEpisode {
                     started: now.checked_sub(behind).unwrap_or(now),
                     max_lag: lag,
-                    lost_before: written.lost,
+                    lost_before: written.lost_in_all(),
                     pause,
                 });
             }
@@ -3594,10 +3636,17 @@ impl OutputStall {
     fn finish(&mut self, now: Instant, written: BusWritten) -> Option<OutputStallReport> {
         let episode = self.episode.take()?;
         let duration = now.saturating_duration_since(episode.started);
-        let lost = written.lost.saturating_sub(episode.lost_before);
+        let lost = written.lost_in_all().saturating_sub(episode.lost_before);
         let unwatched_ms = episode.pause.unwatched.as_millis() as u64;
-        let undelivered = episode.undelivered(written);
-        self.undelivered += undelivered;
+        // What a source captured during a pause and handed over late is lost
+        // and written as silence: it counts once, as lost. The rest of the
+        // silence is the pause's for no longer than the pause lasted.
+        let undelivered = episode
+            .pause
+            .silence(written)
+            .saturating_sub(lost)
+            .min(unwatched_ms * 48);
+        self.undelivered = self.undelivered.plus(episode.pause.undelivered(written));
         Some(OutputStallReport {
             duration_ms: duration.as_millis() as u64,
             max_lag_ms: episode.max_lag * 1_000 / 48_000,
@@ -3608,13 +3657,14 @@ impl OutputStall {
         })
     }
 
-    /// W162: the sound missing so far, in frames, with `lost` of the source
-    /// that lost most. An episode that is still open counts.
-    fn sound_missing(&self, lost: u64, written: BusWritten) -> u64 {
-        let open = self
-            .episode
-            .map_or(0, |episode| episode.undelivered(written));
-        lost + self.undelivered + open
+    /// W162: the sound missing so far, in frames, of the source that misses
+    /// most. An episode that is still open counts.
+    fn sound_missing(&self, written: BusWritten) -> u64 {
+        let open = self.episode.map_or(PerSource::default(), |episode| {
+            episode.pause.undelivered(written)
+        });
+        let missing = written.lost.plus(self.undelivered).plus(open);
+        missing.microphone.max(missing.system)
     }
 
     /// Issue #3214: a PCM write waited `wait` on the reader.
@@ -6599,7 +6649,6 @@ fn run_bus_owned(
     let mut microphone_fault = TimelineFault::default();
     let mut stall = OutputStall::default();
     let mut retired_system = RetiredSystem::default();
-    let mut retired_system_losses = 0;
     // Plan 076: the microphone's band envelope, and the system slot's while
     // one mixes, feed the loop detector.
     let mut echo = crate::echo_guard::EchoWatch::default();
@@ -7561,13 +7610,11 @@ fn run_bus_owned(
         totals.record_generated_frames(after.generated_frames - accounted.generated_frames);
         totals.record_dropped_frames(after.dropped_frames - accounted.dropped_frames);
         accounted = after;
-        let system_losses = system
-            .as_ref()
-            .map_or(0, |slot| slow_computer_losses(&slot.timeline.losses()));
-        let sound_missing = stall.sound_missing(
-            slow_computer_losses(&timeline.losses()).max(retired_system_losses + system_losses),
-            BusWritten::so_far(&timeline, system.as_ref(), retired_system),
-        );
+        let sound_missing = stall.sound_missing(BusWritten::so_far(
+            &timeline,
+            system.as_ref(),
+            retired_system,
+        ));
         {
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
             shared.missing_sound.frames = sound_missing;
@@ -7631,7 +7678,6 @@ fn run_bus_owned(
         if system.as_ref().is_some_and(|slot| slot.ramp.closed()) {
             let slot = system.take().expect("closed system slot");
             retired_system = retired_system.with(&slot.timeline);
-            retired_system_losses += slow_computer_losses(&slot.timeline.losses());
             retire_system_slot(slot, shared, &system_stats, system_retired, &diagnostics);
         }
         retired.retain(CompletionTicket::running);
@@ -13812,7 +13858,10 @@ mod mix_tests {
     /// What the bus has written, in frames: `frames` captured and lost.
     fn lost(frames: u64) -> BusWritten {
         BusWritten {
-            lost: frames,
+            lost: PerSource {
+                microphone: frames,
+                system: 0,
+            },
             ..BusWritten::default()
         }
     }
@@ -13820,9 +13869,8 @@ mod mix_tests {
     /// The microphone lost `frames` and had `silence` written in all.
     fn microphone_wrote(frames: u64, silence: u64) -> BusWritten {
         BusWritten {
-            lost: frames,
             microphone_silence: silence,
-            system_silence: 0,
+            ..lost(frames)
         }
     }
 
@@ -13862,7 +13910,7 @@ mod mix_tests {
         };
         let mut stall = OutputStall::default();
         stall.observe(t0, 480, silence(0));
-        assert_eq!(stall.sound_missing(0, silence(0)), 0);
+        assert_eq!(stall.sound_missing(silence(0)), 0);
         // The bus did not run for 2 s with a microphone delivering until then.
         stall.note_pause(BusPause::noticed(
             ms(2_000),
@@ -13872,16 +13920,70 @@ mod mix_tests {
             None,
         ));
         stall.observe(t0 + ms(2_000), 96_000, silence(0));
-        assert_eq!(stall.sound_missing(0, silence(48_000)), 48_000);
+        assert_eq!(stall.sound_missing(silence(48_000)), 48_000);
         // More silence than the pause lasted is not the pause's.
-        assert_eq!(stall.sound_missing(0, silence(200_000)), 96_000);
+        assert_eq!(stall.sound_missing(silence(200_000)), 96_000);
         assert!(
             stall
                 .observe(t0 + ms(2_100), 480, silence(96_000))
                 .is_some()
         );
-        assert_eq!(stall.sound_missing(0, silence(96_000)), 96_000);
-        assert_eq!(stall.sound_missing(480, silence(400_000)), 96_480);
+        assert_eq!(stall.sound_missing(silence(96_000)), 96_000);
+        // A later loss adds to it, a later silence of the microphone does not.
+        let later = BusWritten {
+            microphone_silence: 400_000,
+            ..lost(480)
+        };
+        assert_eq!(stall.sound_missing(later), 96_480);
+    }
+
+    /// W162: each source's loss counts once, and two that miss the same two
+    /// seconds miss two seconds, not four and not one.
+    #[test]
+    fn two_sources_in_one_pause_miss_its_sound_once() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut stall = OutputStall::default();
+        // Lost and silent before the pause: 1 s of the microphone's silence is
+        // nobody's loss.
+        let before = BusWritten {
+            microphone_silence: 48_000,
+            ..lost(960)
+        };
+        stall.observe(t0, 480, before);
+        assert_eq!(stall.sound_missing(before), 960);
+        let now = t0 + ms(2_000);
+        stall.note_pause(BusPause::noticed(
+            ms(2_000),
+            now,
+            before,
+            Some(t0),
+            Some(t0),
+        ));
+        stall.observe(now, 96_000, before);
+        // Of the 2 s of silence, 1 s was captured and came too late.
+        let after = BusWritten {
+            lost: PerSource {
+                microphone: 960 + 48_000,
+                system: 48_000,
+            },
+            microphone_silence: 48_000 + 96_000,
+            system_silence: 96_000,
+        };
+        assert_eq!(stall.sound_missing(after), 960 + 96_000);
+        stall.observe(t0 + ms(2_100), 480, after);
+        assert_eq!(stall.sound_missing(after), 960 + 96_000);
+    }
+
+    /// W162: a device whose driver drops packets, or whose clock drifts, loses
+    /// sound on a fast computer too, so that is never blamed on a slow one.
+    #[test]
+    fn what_a_capture_drops_is_not_blamed_on_a_slow_computer() {
+        let mut timeline = AudioTimeline::new();
+        timeline.losses.producer_queue_full = 480_000;
+        timeline.losses.discarded_stale = 480_000;
+        let written = BusWritten::so_far(&timeline, None, RetiredSystem::default());
+        assert_eq!(OutputStall::default().sound_missing(written), 0);
     }
 
     #[test]
@@ -14082,9 +14184,9 @@ mod mix_tests {
         let ms = Duration::from_millis;
         let now = t0 + ms(10_000);
         let after = BusWritten {
-            lost: 0,
             microphone_silence: 120_000,
             system_silence: 96_000,
+            ..lost(0)
         };
         let noticed = |microphone, system| {
             BusPause::noticed(ms(2_500), now, BusWritten::default(), microphone, system)
