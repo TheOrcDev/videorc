@@ -81,6 +81,11 @@ pub mod copy {
         "Waiting for you to choose a screen in the share dialog.";
     pub const WAITS_FOR_CAMERA_PREVIEW: &str = "Waiting for the camera preview.";
     pub const WAITS_FOR_SCREEN_PREVIEW: &str = "Waiting for the screen preview.";
+    /// Above 1440p at more than 30 fps on a Mac the ring, like a recording,
+    /// has one whole camera. The backend's words for a refused Record
+    /// (`SEVERAL_CAMERAS_UNAVAILABLE_LEGACY`).
+    pub const RECORDS_ONE_CAMERA: &str =
+        "Two cameras or a close-up can't be recorded with this setting. Choose 30 fps.";
     /// The bell's detail when the ring stops asking a camera that sends nothing.
     pub const CAMERA_SENDS_NO_PICTURE: &str =
         "The camera is on but sends no picture. Clips start by themselves once it does.";
@@ -414,6 +419,10 @@ pub fn switch_description(
         return copy::RUNNING.to_string();
     }
     match wait {
+        // No source to wait for: the scene or the setting has to change.
+        Some(copy::RECORDS_ONE_CAMERA) => {
+            format!("Not running right now. {}", copy::RECORDS_ONE_CAMERA)
+        }
         Some(wait) => format!("Starts once a source is ready. {wait}"),
         None => copy::NOT_RUNNING.to_string(),
     }

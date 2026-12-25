@@ -562,6 +562,48 @@ async fn a_saved_camera_nobody_answers_to_is_not_guessed() {
     assert_eq!(cameras[1]["background"]["mode"], "blur");
 }
 
+/// A pick during a session always says what the camera has, also when nothing
+/// is saved: on a fresh install, and with settings of 0.39. The picker, an
+/// agent's tool and "use the camera that came back" all send it from here.
+#[tokio::test]
+async fn a_picked_camera_brings_its_own_background() {
+    let (_backend, studio) = studio();
+    let sent = |kind: SourceKind, device: Option<&str>| {
+        studio.lock().source_switch_params(&SwitchRequest {
+            session_id: "s1".into(),
+            request_id: "r1".into(),
+            expected_source_revision: 1,
+            kind: kind.as_str().into(),
+            device_id: device.map(str::to_string),
+            protected_overlay_window_ids: Vec::new(),
+        })
+    };
+    studio.lock().sources.devices.devices = vec![listed(NEW, Some(OLD)), listed(TWIN, None)];
+    for camera in [NEW, TWIN, "not listed"] {
+        let params = sent(SourceKind::Camera, Some(camera));
+        assert_eq!(params["camera"], json!({}), "{camera}");
+    }
+    studio
+        .update_studio_settings(|settings| {
+            settings.set(
+                "cameraBackgrounds",
+                json!({ OLD: { "mode": "blur", "blurPct": 60 } }),
+            );
+        })
+        .await
+        .ok();
+    // Saved under the camera's other id, and found.
+    let blurred = sent(SourceKind::Camera, Some(NEW));
+    assert_eq!(blurred["camera"]["background"]["mode"], "blur");
+    assert_eq!(blurred["deviceId"], NEW);
+    let another = sent(SourceKind::Camera, Some("another"));
+    assert_eq!(another["camera"], json!({}));
+    let microphone = sent(SourceKind::Microphone, Some("mic"));
+    for params in [sent(SourceKind::Camera, None), microphone] {
+        assert!(params.get("camera").is_none());
+    }
+}
+
 /// Blur turned off under the new id is off, whatever the old one had.
 #[tokio::test]
 async fn a_background_turned_off_stays_off() {
@@ -635,6 +677,44 @@ async fn an_agent_cannot_blur_a_camera_over_the_limit() {
     *backend.held.lock().unwrap() = vec![b(None)];
     let (message, _) = set("strong-blur").await;
     assert_ne!(message.as_deref(), Some(words));
+}
+
+/// Settings of 0.39 have no field for backgrounds: nothing the app sends for a
+/// camera names an effect, not the layout of a start or a scene, not the ready
+/// list, not a pick.
+#[tokio::test]
+async fn settings_without_backgrounds_send_no_effect() {
+    let old = json!({ "cameraLooks": {}, "readyCameras": [{ "id": "desk" }, { "id": NEW }] });
+    let settings = StudioSettings::load(Some(&old));
+    assert!(settings.get("cameraBackgrounds").is_none());
+    let devices = [listed(NEW, Some(OLD))];
+    // As a scene of 0.39 is saved, and as one of a newer version might be.
+    for scene in [
+        json!({ "layoutPreset": "screen-camera" }),
+        json!({ "layoutPreset": "camera-only", "cameraBackground": { "mode": "blur" } }),
+    ] {
+        for camera in ["desk", NEW] {
+            let sent = crate::studio::camera_background::camera_output_layout(
+                &scene,
+                Some(camera),
+                None,
+                false,
+                &settings,
+                &devices,
+            );
+            assert!(sent.get("cameraBackground").is_none(), "{camera}: {sent}");
+        }
+    }
+    let ready = ready_params(
+        &ids(&["desk", NEW]),
+        &json!({ "layout": {}, "video": {} }),
+        None,
+        &devices,
+        |_| None,
+    );
+    for camera in ready["cameras"].as_array().unwrap() {
+        assert!(camera.get("background").is_none(), "{camera}");
+    }
 }
 
 /// The same for the ready list: the blur in use is sent, never an old Off.
@@ -965,11 +1045,19 @@ async fn a_close_up_removed_without_a_cut_is_not_chosen_any_more() {
     let camera = one_camera_entry("a");
     studio.set_close_up(&camera, Some(close_up::first())).await;
     studio.cut_to_camera("a", true).await.unwrap();
+    // What the next start of the app begins with.
+    let at_the_next_start = || {
+        let inner = studio.lock();
+        let saved = crate::scenes::model::load_json(inner.settings.get(keys::WORKING_SCENE));
+        saved.expect("saved")["visual"]["sources"].clone()
+    };
+    assert!(close_up::is_chosen(&at_the_next_start()));
     *backend.refuse.lock().unwrap() = Some("camera-paused");
     studio.set_close_up(&camera, None).await;
     assert!(!close_up::is_chosen(
         &studio.lock().capture.config["sources"]
     ));
+    assert!(!close_up::is_chosen(&at_the_next_start()));
 }
 
 /// The same camera picked whole after a cut to its close-up is newer than
@@ -1147,4 +1235,50 @@ async fn clips_start_again_when_camera_sync_moves_the_microphone() {
     assert_eq!(queued(), []);
     studio.set_camera_trim("b", 20).await;
     assert_eq!(queued(), restart);
+}
+
+/// The way back from two cameras is never a layout that would be refused.
+#[test]
+fn the_way_back_fits_what_the_scene_shows() {
+    let display = SceneShows::TestPattern;
+    let back = |before: Option<Value>, shows: &SceneShows, screen: bool| {
+        layout_to_go_back_to(before.as_ref(), false, Some(shows), screen)
+    };
+    let canvas = json!({ "layoutPreset": "camera-only", "arrangementMode": "freeform" });
+    let side = json!({ "layoutPreset": "side-by-side" });
+    let camera = json!({ "layoutPreset": "camera-only" });
+    assert_eq!(back(Some(canvas.clone()), &display, true), canvas);
+    assert_eq!(back(Some(side.clone()), &display, true), side);
+    // A Freeform canvas asks for a screen whatever layout is under it.
+    assert_eq!(back(Some(canvas), &SceneShows::None, true), camera);
+    assert_eq!(back(Some(side), &display, false), camera);
+    assert_eq!(back(None, &display, true)["layoutPreset"], "screen-camera");
+    let vertical = layout_to_go_back_to(None, true, Some(&display), true);
+    assert_eq!(vertical["layoutPreset"], "vertical-screen-camera");
+}
+
+/// The scene's own layout has the pending mark only while it is on its way.
+#[test]
+fn only_the_way_back_marks_the_scenes_own_layout() {
+    let (_, studio) = studio();
+    let marked = |scene: Option<&str>, preset: &str| {
+        let mut inner = studio.lock();
+        let mut config = inner.capture.config.clone();
+        config["layout"]["layoutPreset"] = json!("dual-split");
+        inner.capture.replace_config(config);
+        inner.scenes.on_stream = Some("one".into());
+        inner.scenes.switch.pending_id = scene.map(str::to_string);
+        inner.scenes.switch.pending_layout = Some(LayoutTarget {
+            preset: preset.into(),
+            freeform: false,
+        });
+        drop(inner);
+        studio.studio_layouts().own_pending
+    };
+    // No screen is chosen: the way back is Camera only.
+    assert!(marked(None, "camera-only"));
+    assert!(marked(Some("one"), "camera-only"));
+    assert!(!marked(Some("two"), "camera-only"), "another scene");
+    assert!(!marked(None, "camera-pip"));
+    assert!(!marked(None, "vertical-camera-only"), "the orientation");
 }

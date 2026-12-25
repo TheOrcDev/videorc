@@ -281,7 +281,7 @@ pub fn separate_source_supported(platform: &str) -> bool {
 
 /// Plan 200 D4: the performance check counts the separate files' encoders
 /// when the next take would write them, on every platform that writes them
-/// (macOS and Windows, #1631).
+/// (macOS, Windows and Linux).
 pub fn performance_check_separate_files(
     platform: &str,
     record_enabled: bool,
@@ -292,7 +292,7 @@ pub fn performance_check_separate_files(
 
 /// `separateSourceRecordingsIneligibilityCopy('unsupported-platform')`.
 pub const SEPARATE_SOURCE_UNSUPPORTED: &str =
-    "Works on Mac and Windows only for now. On this computer every recording is the Combined file.";
+    "This computer can't save separate files. Every recording is the Combined file.";
 
 /// The Output page's "Separate source recordings" switch: what it shows,
 /// whether it is locked, and the warning line under the description.

@@ -1,6 +1,7 @@
 //! The Cameras strip under the Preview (plan 279 M3): one card per ready
 //! camera, in the ready list's order, then one per close-up (M11). A click cuts to it; the one on stream
-//! wears the chrome plate. A camera that can't be cut to says why.
+//! wears the chrome plate. A camera that can't be cut to says why. Under them,
+//! with two or more cameras, the scene's layout and the ones that show two.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,12 +17,15 @@ use videorc_app_core::cameras::options::is_mirrored;
 use videorc_app_core::cameras::pictures::{MAX_BYTES, POLL_INTERVAL, picture_path};
 use videorc_app_core::cameras::{StripCamera, StripView, copy};
 use videorc_app_core::client::ConnectionState;
+use videorc_app_core::editor::inspector::PresetOptionView;
 use videorc_app_core::studio::camera_background_frames::read_camera_poll;
 use videorc_app_core::studio::cameras::camera_ids;
 use videorc_app_core::studio::room_frames::{FrameCursor, POLL_DEADLINE};
+use videorc_app_core::studio::scene_on_stream::copy::LAYOUT;
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::label::static_text_with_id;
 use videorc_kit::media_card::MediaCard;
+use videorc_kit::segmented_control::SegmentedControl;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::spinner::Spinner;
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
@@ -30,6 +34,7 @@ use videorc_kit::tooltip::tooltip;
 
 use super::{CamerasController, picture_key};
 use crate::screens::chat_media::release_render_image;
+use crate::screens::scene::layout::layout_segment;
 use crate::screens::studio::quick_settings::{ViewerPoll, viewer_poll};
 use crate::screens::studio::room_tile_http::{tile_client, tile_get};
 
@@ -41,6 +46,8 @@ const CARD_MIN_WIDTH: f32 = 196.;
 const GAP: f32 = 8.;
 /// The polls between two checks that the strip is still drawn (about 2 s).
 const SEEN_TICKS: u32 = 4;
+/// The segment of the scene's own layout.
+const OWN: &str = "own";
 
 /// The part of a camera's picture its close-up shows. Cut here: GPUI can't
 /// round the corners of a picture it draws only a part of.
@@ -210,6 +217,38 @@ impl Strip {
             })
             .child(card.child(body))
             .into_any_element()
+    }
+
+    /// The scene's own layout, then Dual split and Picture in picture: what
+    /// Scene's Two cameras does, with the way back beside it. None with one
+    /// camera and its close-up.
+    fn layouts(&self, view: &StripView, cx: &App) -> Option<SegmentedControl> {
+        if !view.has_two_cameras() {
+            return None;
+        }
+        let layouts = &self.controller.read(cx).layouts;
+        let own = PresetOptionView {
+            id: OWN,
+            label: layouts.own.to_string(),
+            disabled: false,
+            pending: layouts.own_pending,
+            asks_for_screen: false,
+        };
+        let on = layouts.on.and_then(|on| layouts.two_cameras.get(on));
+        let controller = self.controller.clone();
+        let mut control = SegmentedControl::new("studio-two-cameras")
+            .accessibility_label(LAYOUT)
+            .manual(true)
+            .fit(true)
+            .value(Some(on.map_or(OWN, |option| option.id)))
+            .on_change(move |value, _, cx| {
+                let two_cameras = (value.as_ref() != OWN).then(|| value.to_string());
+                controller.read(cx).choose_layout(two_cameras);
+            });
+        for option in std::iter::once(&own).chain(&layouts.two_cameras) {
+            control = control.option(layout_segment(option));
+        }
+        Some(control)
     }
 
     /// Asks for the pictures while something shows them: the strip, or the
@@ -390,10 +429,18 @@ impl Render for Strip {
             .gap(px(GAP))
             .w_full()
             .child(measure);
-        row.children(
+        let row = row.children(
             view.cameras
                 .iter()
                 .map(|camera| self.card(camera, card_width, t, cx)),
-        )
+        );
+        div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(GAP))
+            .w_full()
+            .child(row)
+            .children(self.layouts(&view, cx))
     }
 }

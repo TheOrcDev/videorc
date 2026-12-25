@@ -1691,6 +1691,9 @@ impl OtherLiveCamera {
             }
             Ok(None) | Err(()) => {}
         }
+        if let Some(frame) = self.last_frame.as_mut() {
+            crate::preview_camera::guard::hide_if_plain(frame);
+        }
     }
 }
 
@@ -2388,8 +2391,15 @@ impl CompositorLiveSources {
     fn latest_camera_frame(
         &mut self,
     ) -> Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)> {
+        self.read_camera_frame();
+        let (frame, _layout) = self.last_camera_frame.as_mut()?;
+        crate::preview_camera::guard::hide_if_plain(frame);
+        self.last_camera_frame.clone()
+    }
+
+    fn read_camera_frame(&mut self) {
         let Some(source) = self.camera.clone() else {
-            return self.last_camera_frame.clone();
+            return;
         };
         if self.last_camera_frame.is_none() {
             match source.try_latest_frame_result() {
@@ -2399,7 +2409,7 @@ impl CompositorLiveSources {
                 }
                 Ok(None) | Err(()) => {}
             }
-            return self.last_camera_frame.clone();
+            return;
         }
 
         match source.try_latest_frame_result() {
@@ -2432,7 +2442,6 @@ impl CompositorLiveSources {
                 frame.captured_at.elapsed().as_millis() as u64,
             );
         }
-        self.last_camera_frame.clone()
     }
 
     /// Read Hide screen once for the tick, before anything is drawn. The
@@ -8132,7 +8141,7 @@ impl CompositorSourceEdit {
                 .filter_map(|snapshot| snapshot.scene.as_ref()),
         )
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn legs(&self) -> impl Iterator<Item = (&Scene, &LayoutSettings)> {
         std::iter::once(&self.primary)
             .chain(self.auxiliary.iter())
@@ -8187,6 +8196,14 @@ impl CompositorSourceEdit {
             }
         }
         Ok(changed)
+    }
+
+    /// Both layouts were the camera's before; `camera_id`'s own background and
+    /// green or blue screen from now on ([`crate::camera_pool::CameraPool::dress`]).
+    pub(crate) fn dress(&mut self, cameras: &crate::camera_pool::CameraPool, camera_id: &str) {
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            cameras.dress(camera_id, &mut snapshot.layout);
+        }
     }
 
     /// Plan 279 M11: the main camera box in `close_up`, or as the Lens frames
@@ -8685,6 +8702,8 @@ impl CompositorRuntime {
         self.simulcast_scene = edit.auxiliary;
         self.carry_source_edit_proof(state, &edit.primary, false);
         self.status.scene_revision = Some(revision);
+        // The next edit of a box starts from this layout.
+        self.status.scene_layout = Some(edit.primary.layout.clone());
         self.keep_scene_source_statuses(&edit.primary);
         self.status.updated_at = Utc::now().to_rfc3339();
         self.scene = Some(edit.primary);
@@ -8710,6 +8729,7 @@ impl CompositorRuntime {
             .expect("scene token exhausted");
         self.pending_scene_request = None;
         self.status.scene_revision = Some(revision);
+        self.status.scene_layout = Some(edit.primary.layout.clone());
         self.keep_scene_source_statuses(&edit.primary);
         self.status.updated_at = Utc::now().to_rfc3339();
         self.scene = Some(edit.primary);
@@ -14236,10 +14256,11 @@ fn publish_compositor_frame(
             // In a take with several cameras, one that is not running (unplugged,
             // or opening again) leaves its own file dark instead: without this
             // leg's frame the tick is not complete, and Combined would stand
-            // still until the camera is back.
+            // still until the camera is back. The same with one file, once a
+            // cut has put another camera on air.
             let camera_is_missing = scene_needs_live_camera_frame(leg_snapshot, image_source)
                 && leg_camera_frame.is_none()
-                && !(iso_stores.cameras.len() > 1
+                && !((iso_stores.cameras.len() > 1 || render_cache.iso_camera.is_some())
                     && leg_snapshot.is_some_and(|leg| leg_camera_is_not_running(state, leg)));
             if camera_is_missing
                 || (scene_needs_live_screen_frame(leg_snapshot, image_source)

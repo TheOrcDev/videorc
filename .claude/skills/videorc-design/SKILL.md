@@ -640,7 +640,8 @@ links home.
   gains the Ready cameras list (a switch and a reason line per camera; it
   shows once a second camera is connected), the
   Studio gains the Cameras strip under the Preview (small live pictures, a
-  bright frame and "On stream" on the one viewers see), and the Scene page
+  bright frame and "On stream" on the one viewers see) with the scene's own
+  layout, Dual split and Picture in picture under them, and the Scene page
   gains Two cameras and, in Freeform, Add camera. With one camera none of
   that shows. The screen belongs to the scene (D2): Sources → Screen is
   a mirror that changes the screen of the scene on stream and says so

@@ -121,6 +121,23 @@ Decision, in order:
 2. **Moving sources: cache the views around the Preview.** Wrap the sidebar, status bar and the Studio's panes other than the Preview in `AnyView::cached`, so that a frame rebuilds the Preview's own subtree and the root. A cached pane is reused until its entity notifies. Expected saving: up to about 2 ms a frame, roughly 6% of a core at 30 fps, and every other redraw cause (the recording clock, meters) gets cheaper too. Risk: a pane whose state changes without notifying its own view goes stale. Each wrapped view needs a test that a change to its state repaints it. Verify with `--phases ui` (Studio frame build) and `--phases idle` against a source the Preview shows: the S2.3 fixture or a labelled debug backend.
 3. **Not now: reusing one texture.** GPUI has no in-place atlas update for a `RenderImage`, so it needs a GPUI patch and saves only the allocation; the upload stays. A native presenter (a swapchain or DirectComposition visual over the slot, as macOS's layer) would remove the window work entirely, at a large cost. Revisit only if the ~1.7 ms left after step 2 still shows on weak iGPUs.
 
+## Launch: the app waited on PowerShell · 2026-12-23
+
+Seven saved launches on this PC show the backend's READY line 0.57 to 1.1 s before the app acted on it. In between, the supervisor re-read the backend's identity for the owned-process ledger (`refresh_wrapper_identity`), and on Windows that started PowerShell. It had started one already right after the spawn, before it read the backend's stdout. One PowerShell takes about 550 ms here, the first about 1,070 ms. The liveness check beside it started `tasklist`.
+
+Both now ask Windows directly (`crates/videorc-app-core/src/process_windows.rs`, `OpenProcess`, `GetProcessTimes` and `QueryFullProcessImageNameW`, about 0.2 ms). The start time is printed in the same ticks, so a ledger from an earlier version still matches. The path matches for a normal launch; it differs only for one through a junction or in another letter case. A path outside the console's code page, which PowerShell garbled, is now read whole.
+
+The app's own supervisor starting the release backend, debug build of the supervisor, no window, order before, after, after, before, four launches each:
+
+| Spawn to Ready  | Before          | After       |
+| --------------- | --------------- | ----------- |
+| A new profile   | 1,214, 978 ms   | 329, 322 ms |
+| A returning one | 923 to 1,121 ms | 63 to 70 ms |
+
+The GPUI app in release, `perf:gpui` launches, order before, after, after, before, three each. From the process start to the first Preview frame: 1,161, 1,192, 1,121 and 1,007, 1,081, 1,007 ms before; 962, 495, 499 and 499, 505, 492 ms after. The 962 is the first start of that binary, whose window also took twice as long to open.
+
+A new profile creates its database, about 250 ms. `perf:gpui` launches with a new profile each time, so its launch numbers include that, and a daily launch is quicker than it says.
+
 ## Shared performance follow-up
 
 Use [Plan 261](https://github.com/TheOrcDev/videorc/blob/b7924d69d/plans/261-make-the-app-100x-faster.md) for these existing work items. Run the same workload on each OS and compare changes within each machine. Pick the largest measured delay first. These are separate follow-ups outside the Windows recording patch.

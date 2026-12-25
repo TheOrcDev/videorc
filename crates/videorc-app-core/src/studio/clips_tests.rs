@@ -200,6 +200,10 @@ fn the_switch_says_what_the_ring_does() {
         "Starts once a source is ready. No screen is chosen. Choose one in Sources to use this scene."
     );
     assert_eq!(
+        switch_description(None, true, false, Some(copy::RECORDS_ONE_CAMERA)),
+        "Not running right now. Two cameras or a close-up can't be recorded with this setting. Choose 30 fps."
+    );
+    assert_eq!(
         switch_description(None, true, false, None),
         copy::NOT_RUNNING
     );
