@@ -97,7 +97,7 @@ export async function readFinalBridgeCounters({
 
 /**
  * Where a file's missing pictures went: skipped one by one while the encoder
- * was full, left out in gaps because the recording was 2 s or more behind, or
+ * was full, left out in gaps because the recording was half a second behind, or
  * neither (a loss no counter names). `notCounted` is negative when more was counted than
  * is missing, as when the last ticks before Stop were skipped. Null without
  * frame counts, and with separate record and stream encoders: their skips are

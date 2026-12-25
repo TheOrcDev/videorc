@@ -2534,6 +2534,10 @@ const ISO_SHED_LAG: Duration = Duration::from_millis(250);
 /// One host hiccup that the schedule absorbs is not encoder pressure.
 const ISO_SHED_LAG_HOLD: Duration = Duration::from_millis(500);
 
+/// How often the writer must be on time after a gap before the time that gap
+/// left out stops counting as lag.
+const ISO_SHED_ON_TIME_TICKS: u8 = 3;
+
 /// Watches one writer's schedule lag for the shed trigger.
 #[derive(Debug, Default)]
 struct IsoShedLagWatch {
@@ -2541,6 +2545,12 @@ struct IsoShedLagWatch {
     over: Option<(Instant, Duration)>,
     /// A file went for this lag already.
     asked: bool,
+    /// What gaps left out since the writer last kept up. A gap ends the lag but
+    /// not the pressure: an encoder that is too slow falls behind again, and
+    /// its lag alone may never stay over the line for the hold.
+    left_out: Duration,
+    /// Ticks on time since the last gap, in a row or not.
+    on_time_ticks: u8,
 }
 
 impl IsoShedLagWatch {
@@ -2548,6 +2558,13 @@ impl IsoShedLagWatch {
     /// and again after each further hold. A lag that shrinks after a shed is an
     /// encoder that is catching up: that file was enough.
     fn observe(&mut self, lag: Duration, now: Instant) -> bool {
+        if !self.left_out.is_zero() && lag <= ENCODER_BRIDGE_DEADLINE_LAG_THRESHOLD {
+            self.on_time_ticks += 1;
+            if self.on_time_ticks >= ISO_SHED_ON_TIME_TICKS {
+                self.left_out = Duration::ZERO;
+            }
+        }
+        let lag = lag + self.left_out;
         if lag <= ISO_SHED_LAG {
             *self = Self::default();
             return false;
@@ -2560,6 +2577,12 @@ impl IsoShedLagWatch {
         let enough = self.asked && lag <= before.mul_f64(0.9);
         self.asked |= !enough;
         !enough
+    }
+
+    /// The writer left `gap` out of its schedule.
+    fn leave_out(&mut self, gap: Duration) {
+        self.left_out += gap;
+        self.on_time_ticks = 0;
     }
 }
 
@@ -2605,6 +2628,13 @@ enum IsoTerminalVideoTick {
     MissingFinalFrame,
 }
 
+/// CFR frames a separate-files take has from its epoch to a Stop boundary.
+fn iso_frames_until(boundary: Instant, epoch: Instant, fps: u32) -> u64 {
+    let frames = (boundary.saturating_duration_since(epoch).as_nanos() * u128::from(fps.max(1)))
+        .div_ceil(1_000_000_000);
+    u64::try_from(frames).unwrap_or(u64::MAX)
+}
+
 fn iso_terminal_video_tick(
     boundary: Instant,
     epoch: Instant,
@@ -2613,11 +2643,10 @@ fn iso_terminal_video_tick(
     submitted: u64,
     now: Instant,
 ) -> IsoTerminalVideoTick {
-    let frames = (boundary.saturating_duration_since(epoch).as_nanos() * u128::from(fps.max(1)))
-        .div_ceil(1_000_000_000);
-    if u128::from(submitted) >= frames {
+    let frames = iso_frames_until(boundary, epoch, fps);
+    if submitted >= frames {
         IsoTerminalVideoTick::Complete
-    } else if u128::from(attempted) >= frames {
+    } else if attempted >= frames {
         IsoTerminalVideoTick::MissingFinalFrame
     } else if now >= boundary + ISO_TERMINAL_VIDEO_DRAIN {
         IsoTerminalVideoTick::TimedOut
@@ -2805,10 +2834,25 @@ fn classify_bridge_frame(last_fed: Option<u64>, fed: Option<u64>) -> BridgeFrame
 }
 
 /// Lag past which the schedule stops trying to catch up frame-by-frame and
-/// re-anchors with an explicit counted wall-time gap (app nap, display sleep).
-/// Raw FIFO frames are demuxed with wall-clock PTS, so they can use the same
-/// honest re-anchor as timestamped encoded outputs.
-const ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD: Duration = Duration::from_secs(2);
+/// re-anchors with an explicit counted wall-time gap (a slow encoder, app nap,
+/// display sleep). Raw FIFO frames are demuxed with wall-clock PTS, so they can
+/// use the same honest re-anchor as timestamped encoded outputs.
+///
+/// While the writer catches up, a late tick gets the newest picture, so the
+/// picture runs ahead of the sound by the lag. An encoder that is too slow
+/// never catches up: this is how far ahead it gets, and how long the hole is
+/// that follows. Both were 2 s, a round number from plan 026 that no
+/// measurement stood behind (W198).
+///
+/// Not lower: a gap costs a healthy take ticks it fills today. An ordinary
+/// NVENC stall is waited out for up to 250 ms
+/// ([`MEDIA_FOUNDATION_WRITER_INPUT_CREDIT_FLOOR`]), and of 78 hosted Mac
+/// takes the whole ones ran up to 409 ms behind (2026-12-25).
+const ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD: Duration = Duration::from_millis(500);
+
+/// A slow encoder leaves a gap every second or so: the log names the first one
+/// and then the total at most this often.
+const STALL_GAP_LOG_SPACING: Duration = Duration::from_secs(10);
 
 /// Per-tick schedule decision (plan 026). The writer schedule is ABSOLUTE
 /// (`next_frame_at += interval`); wall time is never silently dropped. The old
@@ -2828,24 +2872,40 @@ struct BridgeTickPlan {
     reanchor_skipped_intervals: u64,
 }
 
-fn plan_bridge_tick(lag: Duration, frame_interval: Duration) -> BridgeTickPlan {
+/// `gap_limit` is [`ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD`]; `gap_room` is how
+/// many ticks a gap may take at most (see [`gap_room_before_stop`]).
+fn plan_bridge_tick(
+    lag: Duration,
+    frame_interval: Duration,
+    gap_limit: Duration,
+    gap_room: u64,
+) -> BridgeTickPlan {
     if frame_interval.is_zero() {
         return BridgeTickPlan {
             skip_fresh_wait: false,
             reanchor_skipped_intervals: 0,
         };
     }
-    if lag >= ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD {
+    if lag >= gap_limit {
         let skipped = (lag.as_nanos() / frame_interval.as_nanos()) as u64;
         return BridgeTickPlan {
             skip_fresh_wait: true,
-            reanchor_skipped_intervals: skipped,
+            reanchor_skipped_intervals: skipped.min(gap_room),
         };
     }
     BridgeTickPlan {
         skip_fresh_wait: lag > Duration::ZERO,
         reanchor_skipped_intervals: 0,
     }
+}
+
+/// Ticks a gap may leave out once Stop is known: all but the last one due by
+/// then, so the video still reaches Stop and never runs past it.
+fn gap_room_before_stop(tick_at: Instant, stop_at: Instant, frame_interval: Duration) -> u64 {
+    if frame_interval.is_zero() {
+        return 0;
+    }
+    (stop_at.saturating_duration_since(tick_at).as_nanos() / frame_interval.as_nanos()) as u64
 }
 
 fn compositor_frame_wait_budget(
@@ -4898,6 +4958,11 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
     let mut max_deadline_lag_ms: Option<f64> = None;
     let mut late_deadline_ticks = 0_u64;
     let mut schedule_skipped_ms = 0_u64;
+    // The sum the milliseconds come from: rounding each short gap down would
+    // lose a picture every few gaps.
+    let mut schedule_skipped = Duration::ZERO;
+    let mut schedule_gaps = 0_u64;
+    let mut last_gap_logged_at: Option<Instant> = None;
     // Plan 218 S2: the window's encoded bytes and which limit tripped, so
     // the stream writer's own figures reach the diagnostics (the queue age
     // samples are declared with the queue above).
@@ -5402,23 +5467,48 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 "a separate source file was shed so the Combined recording keeps up"
             );
         }
-        let tick_plan = plan_bridge_tick(tick_lag, frame_interval);
+        let gap_room = if let Some(stop_at) = stop_catch_up.as_ref().and_then(|at| at.get()) {
+            gap_room_before_stop(next_frame_at, *stop_at, frame_interval)
+        } else if let Some(boundary) = graceful_stop_at.as_ref().and_then(|at| at.boundary())
+            && let Some(epoch) = video_epoch.get().copied()
+        {
+            iso_frames_until(boundary, epoch, target_fps).saturating_sub(sequence + 1)
+        } else {
+            u64::MAX
+        };
+        let tick_plan = plan_bridge_tick(
+            tick_lag,
+            frame_interval,
+            ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD,
+            gap_room,
+        );
         if tick_plan.reanchor_skipped_intervals > 0 {
-            // Pathological stall: drop whole intervals as an EXPLICIT gap. The
+            // Too far behind: drop whole intervals as an EXPLICIT gap. The
             // schedule stays wall-true (sequence advances by the same count,
             // keeping synthetic PTS honest on the encoded path) and the loss is
             // counted, never silent.
-            next_frame_at += frame_interval * tick_plan.reanchor_skipped_intervals as u32;
+            let gap = frame_interval * tick_plan.reanchor_skipped_intervals as u32;
+            let gap_from = sequence;
+            next_frame_at += gap;
             sequence = sequence.saturating_add(tick_plan.reanchor_skipped_intervals);
-            let skipped_ms = (frame_interval.as_secs_f64()
-                * tick_plan.reanchor_skipped_intervals as f64
-                * 1000.0) as u64;
-            schedule_skipped_ms = schedule_skipped_ms.saturating_add(skipped_ms);
-            tracing::warn!(
-                skipped_intervals = tick_plan.reanchor_skipped_intervals,
-                skipped_ms,
-                "encoder bridge schedule stalled; dropped intervals as an explicit gap"
-            );
+            schedule_skipped += gap;
+            schedule_skipped_ms = schedule_skipped.as_millis() as u64;
+            schedule_gaps = schedule_gaps.saturating_add(1);
+            iso_shed_lag.leave_out(gap);
+            if let Some(member) = iso_member.as_ref() {
+                member.store.note_gap(gap_from, sequence);
+            }
+            if last_gap_logged_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= STALL_GAP_LOG_SPACING)
+            {
+                last_gap_logged_at = Some(now);
+                tracing::warn!(
+                    skipped_ms = gap.as_millis() as u64,
+                    gaps = schedule_gaps,
+                    total_skipped_ms = schedule_skipped_ms,
+                    "encoder bridge fell behind; dropped intervals as an explicit gap"
+                );
+            }
         }
         let sleep_started_at = Instant::now();
         // The Clips ring is up (its first unit reached FFmpeg): build the
@@ -12477,7 +12567,10 @@ mod tests {
         for fps in [24, 30, 60, 120] {
             let cap = media_foundation_writer_input_credit_timeout(fps);
             assert!(cap >= Duration::from_millis(167), "{fps} fps cap {cap:?}");
-            assert!(cap < ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
+            // A stall waited out to the cap still leaves room to catch up:
+            // the tick it held and one more.
+            let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
+            assert!(cap + interval * 2 < ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
         }
         assert_eq!(
             media_foundation_writer_input_credit_timeout(60),
@@ -14489,6 +14582,30 @@ mod tests {
         let mut edge = IsoShedLagWatch::default();
         assert!(!edge.observe(ISO_SHED_LAG, start));
         assert!(!edge.observe(ISO_SHED_LAG, start + Duration::from_secs(5)));
+    }
+
+    /// W198: a gap puts the lag back to nothing, so a very slow encoder's lag
+    /// is never over the line for the hold. What the gap left out counts on.
+    #[test]
+    fn source_iso_shed_lag_counts_a_gap_until_the_writer_is_on_time() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        // Late again at once: pressure, though the lag itself is small.
+        let mut slow = IsoShedLagWatch::default();
+        assert!(!slow.observe(ms(520), start));
+        slow.leave_out(ms(500));
+        assert!(!slow.observe(ms(60), start + ms(50)));
+        assert!(!slow.observe(ms(200), start + ms(450)));
+        assert!(slow.observe(ms(220), start + ISO_SHED_LAG_HOLD));
+        // On time again, in a row or not: that was one stall.
+        let mut stalled = IsoShedLagWatch::default();
+        assert!(!stalled.observe(ms(900), start));
+        stalled.leave_out(ms(900));
+        for (at, lag) in [(40, 0), (75, 12), (110, 0), (145, 9), (180, 0)] {
+            assert!(!stalled.observe(ms(lag), start + ms(at)));
+        }
+        assert!(stalled.left_out.is_zero() && stalled.over.is_none());
+        assert!(!stalled.observe(ms(12), start + ms(900)));
     }
 
     #[test]
@@ -17524,6 +17641,16 @@ mod tests {
         assert_eq!(settings.bitrate_kbps, 30_000);
     }
 
+    /// What the writer does with a tick while the take records.
+    fn recording_tick(lag: Duration, interval: Duration) -> BridgeTickPlan {
+        plan_bridge_tick(
+            lag,
+            interval,
+            ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD,
+            u64::MAX,
+        )
+    }
+
     // Plan 026 S1: the writer schedule must NEVER silently compress the video
     // timeline. Simulates the loop arithmetic against a compositor slower than
     // the target fps (the exact shape that produced audio drifting ~0.7s/min on
@@ -17545,7 +17672,7 @@ mod tests {
 
         while wall < simulated {
             let lag = wall.saturating_sub(next_frame_at);
-            let plan = plan_bridge_tick(lag, interval);
+            let plan = recording_tick(lag, interval);
             assert_eq!(
                 plan.reanchor_skipped_intervals, 0,
                 "a merely-slow compositor must never trigger the stall gap"
@@ -17575,33 +17702,219 @@ mod tests {
     fn bridge_schedule_stall_gap_is_explicit_and_wall_true() {
         let interval = Duration::from_nanos(1_000_000_000 / 30);
 
-        // Sub-threshold lag: catch up with repeats, never drop intervals.
-        let behind = plan_bridge_tick(Duration::from_millis(500), interval);
+        // Sub-threshold lag: catch up with repeats, never drop intervals. The
+        // largest lag of a hosted Mac take that was whole (W198).
+        let behind = recording_tick(Duration::from_millis(410), interval);
         assert!(behind.skip_fresh_wait);
         assert_eq!(behind.reanchor_skipped_intervals, 0);
 
         // On schedule: normal fresh-frame wait.
-        let on_time = plan_bridge_tick(Duration::ZERO, interval);
+        let on_time = recording_tick(Duration::ZERO, interval);
         assert!(!on_time.skip_fresh_wait);
         assert_eq!(on_time.reanchor_skipped_intervals, 0);
 
         // Pathological stall (app nap): drop WHOLE intervals as an explicit,
         // counted gap so PTS stay wall-true instead of compressing.
-        let raw_stalled = plan_bridge_tick(Duration::from_secs(5), interval);
+        let raw_stalled = recording_tick(Duration::from_secs(5), interval);
         assert!(raw_stalled.skip_fresh_wait);
         assert_eq!(raw_stalled.reanchor_skipped_intervals, 150);
 
-        let raw_just_below_threshold = plan_bridge_tick(
+        let raw_just_below_threshold = recording_tick(
             ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD - Duration::from_nanos(1),
             interval,
         );
         assert_eq!(raw_just_below_threshold.reanchor_skipped_intervals, 0);
-        let raw_at_threshold = plan_bridge_tick(ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD, interval);
+        let raw_at_threshold = recording_tick(ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD, interval);
         assert!(raw_at_threshold.reanchor_skipped_intervals > 0);
 
-        let timestamped_stalled = plan_bridge_tick(Duration::from_secs(5), interval);
+        let timestamped_stalled = recording_tick(Duration::from_secs(5), interval);
         assert!(timestamped_stalled.skip_fresh_wait);
         assert_eq!(timestamped_stalled.reanchor_skipped_intervals, 150); // 5s / 33.33ms
+    }
+
+    /// W198: a gap taken after Stop ends one tick early, so the last tick due
+    /// by Stop is still written and none after it.
+    #[test]
+    fn a_gap_after_stop_leaves_the_last_tick_to_write() {
+        let interval = Duration::from_millis(20);
+        let limit = ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD;
+        let tick_at = Instant::now();
+        let stop_at = tick_at + Duration::from_millis(610);
+        let room = gap_room_before_stop(tick_at, stop_at, interval);
+        assert_eq!(room, 30);
+        // 300 ms after Stop: 45 ticks late, 31 of them due by Stop.
+        let plan = plan_bridge_tick(Duration::from_millis(910), interval, limit, room);
+        assert_eq!(plan.reanchor_skipped_intervals, 30);
+        let now = stop_at + Duration::from_millis(300);
+        let last = tick_at + interval * 30;
+        let next = |at| media_foundation_stop_catch_up(at, stop_at, now, interval);
+        assert_eq!(next(last), MediaFoundationStopCatchUp::Continue);
+        assert_eq!(next(last + interval), MediaFoundationStopCatchUp::Complete);
+        // The last tick itself is never left out.
+        assert_eq!(gap_room_before_stop(last, stop_at, interval), 0);
+        let plan = plan_bridge_tick(Duration::from_secs(1), interval, limit, 0);
+        assert_eq!(plan.reanchor_skipped_intervals, 0);
+        // The same count for separate files, whose Stop is a frame count.
+        let epoch = tick_at;
+        assert_eq!(iso_frames_until(stop_at, epoch, 50), 31);
+        let written = iso_terminal_video_tick(stop_at, epoch, 50, 31, 31, now);
+        assert_eq!(written, IsoTerminalVideoTick::Complete);
+    }
+
+    /// The limit before W198.
+    const OLD_GAP_LIMIT: Duration = Duration::from_secs(2);
+
+    /// A take as its file has it, in milliseconds.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct TakeShape {
+        /// The longest time from one picture to the next.
+        longest_hole: u128,
+        /// The furthest a picture is from its sound, early or late.
+        off_sound: u128,
+        /// Different pictures, without repeats.
+        pictures: usize,
+        /// When a separate file went.
+        sheds: Vec<u128>,
+    }
+
+    /// Runs the writer's schedule against a fake encoder that holds each
+    /// submission for `cost(now, files shed so far)`. The compositor keeps up:
+    /// picture `n` is ready at tick `n`, and a late tick gets the newest one.
+    /// A sleep ends 4 ms late, which is no lag: the loop measures that after
+    /// the work, against the next tick.
+    ///
+    /// This is a submission that blocks, the only way the writer falls behind.
+    /// A full queue is not: it skips the tick at once and keeps the schedule.
+    fn fake_take(
+        fps: u32,
+        gap_limit: Duration,
+        mut cost: impl FnMut(Duration, usize) -> Duration,
+    ) -> TakeShape {
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        let start = Instant::now();
+        let mut watch = IsoShedLagWatch::default();
+        let mut shape = TakeShape::default();
+        let (mut now, mut next_frame_at, mut index) = (Duration::ZERO, Duration::ZERO, 0_u64);
+        let mut last: Option<(u64, u64)> = None;
+        while now < Duration::from_secs(30) {
+            let lag = now.saturating_sub(next_frame_at);
+            if watch.observe(lag, start + now) {
+                shape.sheds.push(now.as_millis());
+            }
+            let plan = plan_bridge_tick(lag, interval, gap_limit, u64::MAX);
+            let gap = interval * plan.reanchor_skipped_intervals as u32;
+            if !gap.is_zero() {
+                watch.leave_out(gap);
+            }
+            next_frame_at += gap;
+            index += plan.reanchor_skipped_intervals;
+            if now < next_frame_at {
+                now = next_frame_at + Duration::from_millis(4);
+            }
+            next_frame_at += interval;
+            let picture = (now.as_nanos() / interval.as_nanos()) as u64;
+            let ms = |ticks: u64| (interval * ticks as u32).as_millis();
+            shape.off_sound = shape.off_sound.max(ms(picture.abs_diff(index)));
+            if let Some((last_index, last_picture)) = last {
+                shape.longest_hole = shape.longest_hole.max(ms(index - last_index));
+                // Shown until this one, while the sound goes on.
+                shape.off_sound = shape.off_sound.max(ms(index.abs_diff(last_picture)));
+                shape.pictures += usize::from(picture != last_picture);
+            } else {
+                shape.pictures = 1;
+            }
+            last = Some((index, picture));
+            index += 1;
+            now += cost(now, shape.sheds.len());
+        }
+        shape
+    }
+
+    /// One writer loop serves every output, so the encoder's speed is all that
+    /// tells them apart: a recording, a stream, one encoder for both, and each
+    /// of two that share a slow computer.
+    #[test]
+    fn a_slow_encoder_leaves_short_holes_and_stays_near_its_sound() {
+        for (output, fps, cost_ms) in [
+            ("recording, 18 of 60", 60, 55),
+            ("stream, 21 of 30", 30, 47),
+            ("recording and stream in one, 40 of 60", 60, 25),
+            ("recording beside a stream, 12 of 30", 30, 83),
+        ] {
+            let take = |gap_limit| fake_take(fps, gap_limit, |_, _| Duration::from_millis(cost_ms));
+            let before = take(OLD_GAP_LIMIT);
+            let after = take(ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
+            assert!((2_000..2_100).contains(&before.longest_hole), "{output}");
+            assert!((1_900..2_000).contains(&before.off_sound), "{output}");
+            assert!((500..600).contains(&after.longest_hole), "{output}");
+            assert!(after.off_sound < 500, "{output}");
+            // The encoder takes what it can either way.
+            assert_eq!(after.pictures, before.pictures, "{output}");
+        }
+    }
+
+    #[test]
+    fn a_short_stall_of_a_healthy_encoder_leaves_no_hole() {
+        let stalled = |fps, stall_ms, gap_limit| {
+            let mut stall = Some(Duration::from_millis(stall_ms));
+            fake_take(fps, gap_limit, |now, _| {
+                (now >= Duration::from_secs(5))
+                    .then(|| stall.take())
+                    .flatten()
+                    .unwrap_or(Duration::from_millis(5))
+            })
+        };
+        for fps in [30, 60] {
+            // NVENC's ordinary stalls, the wait's cap, the worst whole Mac take.
+            for stall_ms in [67, 167, 250, 409] {
+                let before = stalled(fps, stall_ms, OLD_GAP_LIMIT);
+                let after = stalled(fps, stall_ms, ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
+                assert_eq!(after, before, "{fps} fps, {stall_ms} ms");
+                assert!(after.longest_hole <= 34, "{fps} fps, {stall_ms} ms");
+            }
+            // A longer one is a hole now, and costs no picture: the ticks it
+            // owed would all have shown the one after the stall, early.
+            for stall_ms in [700, 1_000, 1_900] {
+                let before = stalled(fps, stall_ms, OLD_GAP_LIMIT);
+                let after = stalled(fps, stall_ms, ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
+                assert_eq!(after.pictures, before.pictures, "{fps} fps, {stall_ms} ms");
+                assert!(after.longest_hole.abs_diff(u128::from(stall_ms)) <= 34);
+                assert!(after.sheds.is_empty(), "one stall ends no separate file");
+            }
+        }
+    }
+
+    /// Separate files make way as early as before, however slow the encoder:
+    /// its lag alone would be over the line too briefly at half speed. And no
+    /// more of them, also when a shed relieves the encoder only a little.
+    #[test]
+    fn separate_files_make_way_for_a_slow_encoder_as_before() {
+        for fps in [30, 60] {
+            let interval_us = 1_000_000 / u64::from(fps);
+            for speed_percent in [95, 90, 80, 70, 60, 50, 30] {
+                for (enough, busy_percent) in [(1, 60), (2, 60), (1, 85), (2, 85), (1, 95), (2, 95)]
+                {
+                    let take = |gap_limit| {
+                        fake_take(fps, gap_limit, |_, shed| {
+                            let slow = interval_us * 100 / speed_percent;
+                            let relieved = interval_us * busy_percent / 100;
+                            Duration::from_micros(if shed < enough { slow } else { relieved })
+                        })
+                    };
+                    let before = take(OLD_GAP_LIMIT);
+                    let after = take(ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
+                    let case = format!(
+                        "{fps} fps at {speed_percent} %, {enough} to go, then {busy_percent} % busy"
+                    );
+                    assert_eq!(after.sheds[..enough], before.sheds[..enough], "{case}");
+                    assert!(after.sheds.len() <= before.sheds.len(), "{case}");
+                    if busy_percent == 60 {
+                        assert_eq!(after.sheds.len(), enough, "{case}");
+                    }
+                    assert!(after.off_sound <= before.off_sound, "{case}");
+                }
+            }
+        }
     }
 }
 

@@ -100,7 +100,7 @@ export function evaluateTransientFifoPressure({
   const scheduleSkippedMs = diagnostics?.encoderBridgeScheduleSkippedMs ?? 0
   if (scheduleSkippedMs > 0) {
     failures.push(
-      `transient FIFO pressure let the recording fall 2 s behind: ` +
+      `transient FIFO pressure let the recording fall half a second behind: ` +
         `${scheduleSkippedMs}ms of pictures were left out in stall gaps`
     )
   }

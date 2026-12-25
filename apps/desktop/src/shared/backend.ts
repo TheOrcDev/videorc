@@ -4020,7 +4020,7 @@ export interface DiagnosticStats {
   encoderBridgeDeadlineLagMaxMs?: number
   /** Cumulative bridge writer ticks that started late against their CFR deadline. */
   encoderBridgeLateDeadlineTicks: number
-  /** Milliseconds of video the schedule left out after falling 2 s or more behind. */
+  /** Milliseconds of video the schedule left out after falling half a second or more behind. */
   encoderBridgeScheduleSkippedMs: number
   /** Recording-leg bridge input FPS for split-output sessions. */
   encoderBridgeRecordingInputFps?: number
