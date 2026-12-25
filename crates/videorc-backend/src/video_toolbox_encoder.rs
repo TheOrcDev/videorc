@@ -791,8 +791,11 @@ impl VideoToolboxH264Session {
         // The same limit in seconds; the encoder keeps whichever comes first.
         // After a stall the frame count alone comes late by the whole stall,
         // and a viewer who joins or seeks waits that long for a picture. While
-        // frames come steadily both limits fall on the same frame. Best-effort:
-        // an encoder that refuses it goes on by its count.
+        // frames come steadily both limits fall on the same frame. The first
+        // frame after a stall can become one early: VideoToolbox does that when
+        // a gap as long as the last would pass the limit (measured, not
+        // documented). Best-effort: an encoder that refuses it goes on by its
+        // count.
         let max_key_frame_seconds =
             f64::from(max_key_frame_interval) / f64::from(expected_frame_rate);
         let max_key_frame_interval_duration = self.set_property_status(
@@ -1421,8 +1424,50 @@ mod tests {
         );
     }
 
-    /// After a stall the next key frame comes two seconds after the last one, not
-    /// two seconds' worth of frames after it. A steady recording keeps its own.
+    /// The key frames that break the rule for `frames`: each comes with the
+    /// first frame `limit` after the one before. Only the first frame after a
+    /// gap may be one sooner, when the same gap again would pass the limit.
+    fn misplaced_key_frames(frames: &[i64], keys: &[i64], limit: i64) -> Vec<String> {
+        let mut wrong = Vec::new();
+        if keys.first() != frames.first() {
+            wrong.push(format!("the first is {:?}", keys.first()));
+        }
+        for (index, last) in keys.iter().enumerate() {
+            let due = frames.iter().find(|frame| **frame >= last + limit);
+            let next = keys.get(index + 1);
+            let after_a_gap = next.is_some_and(|next| {
+                let before = frames.iter().rfind(|frame| *frame < next);
+                let gap = before.map_or(0, |before| next - before);
+                gap > 1 && *next < last + limit && next + gap > last + limit
+            });
+            if next != due && !after_a_gap {
+                wrong.push(format!("after {last} comes {next:?}, not {due:?}"));
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn misplaced_key_frames_are_found() {
+        let stalled: Vec<i64> = (0..75).chain(105..210).collect();
+        let wrong = |frames: &[i64], keys: &[i64]| misplaced_key_frames(frames, keys, 60).len();
+        assert_eq!(wrong(&stalled, &[0, 60, 105, 165]), 0, "after the gap");
+        assert_eq!(wrong(&stalled, &[0, 60, 120, 180]), 0, "or when it is due");
+        assert_eq!(wrong(&stalled, &[0, 60, 150]), 1, "by the count: late");
+        assert_eq!(
+            wrong(&stalled, &[0, 60, 110, 170]),
+            1,
+            "early, after no gap"
+        );
+        assert_eq!(wrong(&stalled, &[0, 60, 105, 120, 180]), 1, "one too many");
+        assert_eq!(wrong(&stalled, &[0, 60]), 1, "none at all");
+        let short_gap: Vec<i64> = (0..75).chain(80..210).collect();
+        assert_eq!(wrong(&short_gap, &[0, 60, 80, 140, 200]), 1, "too early");
+    }
+
+    /// After a stall the next key frame comes two seconds after the last one at
+    /// the latest, not two seconds' worth of frames after it. A steady recording
+    /// keeps its own.
     #[test]
     fn video_toolbox_key_frames_come_every_two_seconds_through_a_stall_or_skips() {
         const WIDTH: usize = 640;
@@ -1466,30 +1511,39 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
+        let mut wrong = Vec::new();
         for low_latency in [true, false] {
             for fps in [30, 60] {
                 let second = i64::from(fps);
-                assert_eq!(
-                    key_frames(fps, low_latency, (0..second * 7).collect()),
-                    [0, second * 2, second * 4, second * 6],
-                    "steady, {fps} fps"
-                );
-                let stalled = (0..second * 3).chain(second * 9 / 2..second * 7);
-                // The last key frame before the stall is at 2 s, so 4 s is over
-                // when the frames come back at 4.5 s.
-                assert_eq!(
-                    key_frames(fps, low_latency, stalled.collect()),
-                    [0, second * 2, second * 9 / 2, second * 13 / 2],
-                    "stalled from 3 s to 4.5 s, {fps} fps"
-                );
-                let stalled = (0..second * 5 / 2).chain(second * 7 / 2..second * 7);
-                assert_eq!(
-                    key_frames(fps, low_latency, stalled.collect()),
-                    [0, second * 2, second * 4, second * 6],
-                    "stalled from 2.5 s to 3.5 s, {fps} fps"
-                );
+                let end = second * 7;
+                let stalled = |from: i64, to: i64| (0..from).chain(to..end).collect::<Vec<_>>();
+                let cases = [
+                    ("steady", (0..end).collect()),
+                    // No frame at 4 s, two seconds after the last key frame.
+                    ("stalled over 4 s", stalled(second * 3, second * 9 / 2)),
+                    ("stalled for 1 s", stalled(second * 5 / 2, second * 7 / 2)),
+                    ("stalled for 0.5 s", stalled(second * 5 / 2, second * 3)),
+                    (
+                        "a tenth lost",
+                        (0..end).filter(|frame| frame % 10 != 7).collect(),
+                    ),
+                ];
+                for (case, frames) in cases {
+                    let keys = key_frames(fps, low_latency, frames.clone());
+                    let mut found = misplaced_key_frames(&frames, &keys, second * 2);
+                    if case == "steady" && keys != [0, second * 2, second * 4, second * 6] {
+                        found.push("a steady recording has other key frames".to_string());
+                    }
+                    let verdict = if found.is_empty() { "right" } else { "WRONG" };
+                    let what = format!("{case}, {fps} fps, low latency {low_latency}: {keys:?}");
+                    eprintln!("{verdict}: {what} {found:?}");
+                    if !found.is_empty() {
+                        wrong.push(what);
+                    }
+                }
             }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Plan 218 S1 on-box check for S3a: a running real-time stream session
