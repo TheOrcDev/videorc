@@ -441,7 +441,7 @@ fn a_tap_on_one_texel_is_that_texel() {
                         + texel(column.second, row.second)[channel] * wx;
                     top * (1.0 - wy) + bottom * wy
                 });
-                let now = plane.sample(column, row);
+                let now = plane.sample::<false>(column, row);
                 one_to_one += u32::from(weights == (0, 0) && now[3] > 0.0);
                 assert_eq!(now, mixed, "{x},{y} {weights:?}");
             }

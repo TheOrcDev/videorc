@@ -708,7 +708,6 @@ impl ChromaKeyEdges {
     /// Whether source texel (`x`, `y`) of a `width`×`height` frame survives;
     /// its centre is tested, like the shaders test the sample position.
     #[inline]
-    #[cfg(test)]
     pub fn keeps_texel(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
         if self.is_none() {
             return true;
@@ -910,7 +909,6 @@ pub fn chroma_key_alpha(spec: &ChromaKeySpec, r: u8, g: u8, b: u8) -> u8 {
 /// [`chroma_key_alpha`] for a colour in 0..=255 units that may be fractional
 /// (the neighbourhood mean). This f64 form is the reference the CPU path
 /// calls and the Metal and D3D11 shaders mirror in f32.
-#[cfg(test)]
 pub fn chroma_key_alpha_rgb(spec: &ChromaKeySpec, rgb: [f64; 3]) -> u8 {
     let Some((dir_cb, dir_cr)) = spec.key_direction() else {
         return 255;

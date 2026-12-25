@@ -1,0 +1,56 @@
+name: Green screen timing
+
+# W211, engine plan 6, steps 1 to 4 against main. Never merged. A workflow that is not on main
+# can't be started by hand, so it starts when its commit is pushed to the
+# branch below. Only the release lane does that:
+#   git push origin <sha>:refs/heads/hosted-timing/green-screen
+on:
+  push:
+    branches: [hosted-timing/green-screen]
+permissions:
+  contents: read
+concurrency:
+  group: green-screen-timing
+  cancel-in-progress: true
+jobs:
+  # The id is the one of windows.yml's installer job on purpose: rust-cache
+  # keys by job id, and that job's release build has the same dependencies.
+  installer:
+    name: Green screen timing (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+
+      - name: Build the engine as users get it (release)
+        run: cargo build --release -p videorc-backend --bin videorc-backend
+
+      - name: Processor
+        shell: pwsh
+        run: Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors | Format-List
+
+      - name: Green screen timing (two runs, alone)
+        shell: pwsh
+        env:
+          VIDEORC_GREEN_SCREEN_THREADS: '4'
+        run: |
+          foreach ($run in 1..2) {
+            Write-Host "Run $run of 2"
+            $result = & target/release/videorc-backend.exe --green-screen-timing 2>&1 | Out-String
+            $status = $LASTEXITCODE
+            Write-Host $result
+            if ($status -ne 0 -or $result -notmatch 'GREEN SCREEN noisy 4 threads, whole draw: today') {
+              throw 'The green screen timing failed or did not run'
+            }
+          }

@@ -17888,7 +17888,8 @@ fn blit_linear_rgba_to_yuv420p(
         });
 }
 
-#[cfg(test)]
+#[path = "green_screen_timing.rs"]
+pub(crate) mod green_screen_timing;
 #[path = "compositor_keyed_plane_reference.rs"]
 #[allow(dead_code)]
 mod keyed_plane_reference;
@@ -17954,7 +17955,9 @@ impl KeyedLevelPlane {
         previous: Option<&ChromaKeyMatte>,
         keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
+        green_screen_timing::start();
         let judged = KeyJudgedPlane::build(source);
+        green_screen_timing::lap("judged");
         let judge = ChromaKeyJudge::new(spec);
         let (kept_columns, kept_rows) = spec
             .edges
@@ -18028,6 +18031,7 @@ impl KeyedLevelPlane {
                 .enumerate()
                 .for_each(|(level_y, (row, luma_row))| key_row(level_y, row, luma_row, None));
         }
+        green_screen_timing::lap("pass 1");
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
         let specks = ChromaKeySpecks::find(
@@ -18036,6 +18040,7 @@ impl KeyedLevelPlane {
             chroma_key_speck_cell(source.width, source.height, block as u32),
             |x, y| raw_texels[y * level_width + x][3],
         );
+        green_screen_timing::lap("specks");
         // How near the keyed-out area each level texel is: the spill zone's
         // cells, a share of the camera frame (the Metal pass's two spill
         // kernels). The despill is stronger where that is high.
@@ -18045,6 +18050,7 @@ impl KeyedLevelPlane {
             chroma_key_spill_cell(source.width, source.height, block as u32),
             |x, y| raw_texels[y * level_width + x][3],
         );
+        green_screen_timing::lap("spill");
         // Guided luma matte refinement on 1:1 / lightly reduced draws (the
         // Metal pass's three matte kernels): suppresses shadow-edge boiling
         // while keeping edges snapped to the camera's full-resolution luma.
@@ -18067,6 +18073,7 @@ impl KeyedLevelPlane {
                 keep_history,
             )
         });
+        green_screen_timing::lap("matte");
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
         // noise-eaten edge pixels, despill (Spill removal, or more next to the
         // keyed-out area), then the camera look.
@@ -18134,6 +18141,7 @@ impl KeyedLevelPlane {
                 alpha,
             ];
         });
+        green_screen_timing::lap("pass 2");
         (
             Self {
                 width: level_width,
@@ -18151,9 +18159,9 @@ impl KeyedLevelPlane {
 
     /// One bilinear tap of the premultiplied plane.
     #[inline(always)]
-    fn sample(&self, column: LinearTap, row: LinearTap) -> [f32; 4] {
+    fn sample<const MIX_ALWAYS: bool>(&self, column: LinearTap, row: LinearTap) -> [f32; 4] {
         // Drawn 1:1, a tap sits on one texel: nothing to mix.
-        if column.weight == 0 && row.weight == 0 {
+        if !MIX_ALWAYS && column.weight == 0 && row.weight == 0 {
             return self.texel(column.first, row.first);
         }
         let (top_left, top_right) = (
@@ -18198,7 +18206,61 @@ fn blit_keyed_rgba_to_yuv420p(
         f64::from(fit.width),
         f64::from(fit.height),
     );
-    let plane = KeyedLevelPlane::build(source, spec, options.camera_look, level);
+    let plane = if green_screen_timing::on_pool() {
+        KeyedLevelPlane::build(source, spec, options.camera_look, level)
+    } else {
+        let (was, _) = keyed_plane_reference::KeyedLevelPlane::build_after(
+            source,
+            spec,
+            options.camera_look,
+            level,
+            None,
+        );
+        KeyedLevelPlane {
+            width: was.width,
+            height: was.height,
+            texels: was.texels,
+        }
+    };
+    // `build` just gave its working memory back.
+    green_screen_timing::lap("memory back");
+    // The old draw mixed four texels at every pixel. Read once: the loops
+    // below run on other threads.
+    let mix_always = !green_screen_timing::on_pool();
+    if mix_always {
+        draw_keyed_plane::<true>(
+            source,
+            &plane,
+            dest,
+            (canvas_width, canvas_height),
+            fit,
+            options,
+            (draw_left, draw_top, draw_right, draw_bottom),
+        );
+    } else {
+        draw_keyed_plane::<false>(
+            source,
+            &plane,
+            dest,
+            (canvas_width, canvas_height),
+            fit,
+            options,
+            (draw_left, draw_top, draw_right, draw_bottom),
+        );
+    }
+    green_screen_timing::lap("blend");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_keyed_plane<const MIX_ALWAYS: bool>(
+    source: &RgbaSource<'_>,
+    plane: &KeyedLevelPlane,
+    dest: &mut [u8],
+    (canvas_width, canvas_height): (usize, usize),
+    fit: &SourceFit,
+    options: SourceRenderOptions,
+    (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
+) {
     let scale_x = plane.width as f64 / f64::from(source.width.max(1));
     let scale_y = plane.height as f64 / f64::from(source.height.max(1));
     let y_len = canvas_width * canvas_height;
@@ -18235,7 +18297,7 @@ fn blit_keyed_rgba_to_yuv420p(
     // One sample's straight colour and its alpha in 0..=255; None where the
     // camera keys fully out.
     let sample = |column: LinearTap, row: LinearTap| -> Option<(u8, u8, u8, u16)> {
-        let [r, g, b, alpha] = plane.sample(column, row);
+        let [r, g, b, alpha] = plane.sample::<MIX_ALWAYS>(column, row);
         let key_alpha = (alpha * 255.0).round() as u16;
         if key_alpha == 0 {
             return None;

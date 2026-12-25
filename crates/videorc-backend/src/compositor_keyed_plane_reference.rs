@@ -361,7 +361,9 @@ impl KeyedLevelPlane {
         level: u32,
         previous: Option<&ChromaKeyMatte>,
     ) -> (Self, Option<ChromaKeyMatte>) {
+        green_screen_timing::start();
         let judged = KeyJudgedPlane::build(source);
+        green_screen_timing::lap("judged");
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
@@ -423,6 +425,7 @@ impl KeyedLevelPlane {
                     *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
             });
+        green_screen_timing::lap("pass 1");
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
         let specks = ChromaKeySpecks::find(
@@ -431,6 +434,7 @@ impl KeyedLevelPlane {
             chroma_key_speck_cell(source.width, source.height, block as u32),
             |x, y| raw_texels[y * level_width + x][3],
         );
+        green_screen_timing::lap("specks");
         // How near the keyed-out area each level texel is: the spill zone's
         // cells, a share of the camera frame (the Metal pass's two spill
         // kernels). The despill is stronger where that is high.
@@ -440,6 +444,7 @@ impl KeyedLevelPlane {
             chroma_key_spill_cell(source.width, source.height, block as u32),
             |x, y| raw_texels[y * level_width + x][3],
         );
+        green_screen_timing::lap("spill");
         // Guided luma matte refinement on 1:1 / lightly reduced draws (the
         // Metal pass's three matte kernels): suppresses shadow-edge boiling
         // while keeping edges snapped to the camera's full-resolution luma.
@@ -461,6 +466,7 @@ impl KeyedLevelPlane {
                 previous,
             )
         });
+        green_screen_timing::lap("matte");
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
         // noise-eaten edge pixels, despill (Spill removal, or more next to the
         // keyed-out area), then the camera look.
@@ -528,6 +534,7 @@ impl KeyedLevelPlane {
                 alpha,
             ];
         });
+        green_screen_timing::lap("pass 2");
         (
             Self {
                 width: level_width,
