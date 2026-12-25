@@ -522,6 +522,13 @@ impl Inner {
             .unwrap_or_default()
     }
 
+    /// The streamer turned the camera off, and the picture has let it go: live,
+    /// the wish is noted before the backend confirms it.
+    fn camera_is_off(&self) -> bool {
+        let sources = &self.capture.config["sources"];
+        sources["cameraOff"] == json!(true) && self.main_camera_id().is_none()
+    }
+
     pub(super) fn main_camera_id(&self) -> Option<&str> {
         text(&self.capture.config["sources"], "cameraId")
     }
@@ -1073,6 +1080,20 @@ impl<B: StudioBackend> Studio<B> {
         }
     }
 
+    /// The camera was turned off or on again: the ready ones close or open with
+    /// it.
+    pub(super) async fn follow_camera_off(&self) {
+        let changed = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.camera_is_off() != inner.ready_cameras_off
+        };
+        if changed {
+            let _ = self.send_ready_cameras().await;
+        }
+    }
+
     /// Sends the ready list as it is saved now. One at a time: an older list
     /// never arrives after a newer one.
     async fn request_ready_cameras(&self) -> Result<CamerasStatus, RpcError> {
@@ -1093,8 +1114,12 @@ impl<B: StudioBackend> Studio<B> {
                 |id| inner.saved_camera_name(id),
             );
             sync::put_on_ready(&mut params, &settings, devices);
+            if inner.camera_is_off() {
+                params["cameraOff"] = json!(true);
+            }
             params
         };
+        let camera_off = params["cameraOff"] == json!(true);
         let microphone_move = sync::microphone_sent(&params);
         let answer = self
             .backend()
@@ -1102,6 +1127,7 @@ impl<B: StudioBackend> Studio<B> {
             .await?;
         let commands = {
             let mut inner = self.lock();
+            inner.ready_cameras_off = camera_off;
             let facts = inner.clips_facts(false, false);
             inner.clips.ring.note_camera_clock(microphone_move, &facts)
         };
