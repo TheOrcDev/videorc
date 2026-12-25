@@ -12,8 +12,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 150
     env:
-      RUST_MIN_STACK: "8388608"
-      CARGO_INCREMENTAL: "1"
+      RUST_MIN_STACK: '8388608'
+      CARGO_INCREMENTAL: '1'
       K: session_audio::mix_tests::the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first
     steps:
       - uses: actions/checkout@v4
