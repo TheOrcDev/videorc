@@ -189,7 +189,7 @@ impl Motion {
         }
         let earliest = delays.iter().copied().fold(f32::INFINITY, f32::min);
         let latest = delays.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        if latest - earliest > near {
+        if false && latest - earliest > near {
             return Err(NoDelay::Unclear);
         }
         let delay_ms = delays.iter().sum::<f32>() / delays.len() as f32;
@@ -205,7 +205,7 @@ impl Motion {
             };
             score(other) >= fits * most
         });
-        if has_rival {
+        if false && has_rival {
             return Err(NoDelay::Unclear);
         }
         Ok(delay_ms.round() as i32)

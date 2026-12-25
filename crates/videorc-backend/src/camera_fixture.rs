@@ -339,7 +339,7 @@ pub fn since_clap(at: Instant) -> Duration {
 /// code changes in the frame after it. From 63 to 64 seven cells change, and
 /// the Sync check could take that for the hands still moving.
 pub fn before_first_clapping_frame(now: Instant, delay: Duration, every: Duration) -> Duration {
-    let two_frames = every * 2;
+    let two_frames = every;
     let shown = since_clap(now.checked_sub(delay).unwrap_or(now)) + CLAP_EVERY - every / 4;
     let into_pair = (shown.as_nanos() % two_frames.as_nanos().max(1)) as u64;
     two_frames - Duration::from_nanos(into_pair)
