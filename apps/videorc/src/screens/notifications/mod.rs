@@ -568,6 +568,7 @@ impl Hub {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
             || (id == "reveal" && self.clip_paths.contains_key(key))
             || (self.too_heavy_press(key, id) && self.too_heavy.offer.is_some())
+            || Self::update_press(key, id)
             || thumbnail_retry(key, id).is_some()
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
@@ -614,6 +615,7 @@ impl Hub {
                 }
             }
             _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key, cx),
+            _ if Self::update_press(key, id) => Self::try_update_again(cx),
             _ if thumbnail_retry(key, id).is_some() => {
                 if let Some(retry) = thumbnail_retry(key, id) {
                     self.retry_thumbnail(key, retry, cx);
@@ -692,6 +694,36 @@ impl Hub {
             });
         })
         .detach();
+    }
+    /// The last update did not install (Windows, W118): its bell entry.
+    #[cfg(any(target_os = "windows", test))]
+    pub fn update_not_installed(
+        &mut self,
+        failed: &videorc_app_core::updater::rules::windows_install::FailedUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        self.store
+            .publish(sources::app::update_not_installed(failed), now());
+        self.flush(cx);
+    }
+    /// Its Try again: installs the update when it is downloaded and nothing
+    /// records or streams; else looks for it, where About shows how far it is.
+    fn try_update_again(cx: &mut Context<Self>) {
+        use crate::app::updater;
+        if videorc_app_core::updater::is_update_installable(
+            &updater::status(cx),
+            updater::capture_active(cx),
+        ) {
+            updater::install_update(cx);
+        } else {
+            updater::check(cx);
+            cx.emit(Navigate::Settings(
+                videorc_app_core::settings_page::SettingsTab::About,
+            ));
+        }
+    }
+    fn update_press(key: &str, id: &str) -> bool {
+        sources::app::app_press(key, id) == Some(sources::app::AppPress::TryUpdateAgain)
     }
     /// The "too heavy" entry's "Use …" (`AppPress::UseLighterPreset`).
     fn too_heavy_press(&self, key: &str, id: &str) -> bool {
