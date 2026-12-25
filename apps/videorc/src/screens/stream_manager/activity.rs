@@ -47,6 +47,7 @@ use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tooltip::tooltip;
 
 use super::chat::HighlightAnchor;
+use super::chat_rows::moved_on;
 use super::layout::MEDIUM_MIN;
 
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
@@ -104,6 +105,8 @@ pub struct ActivityPane {
     runtime: Option<tokio::runtime::Handle>,
     session_id: Option<String>,
     items: Vec<ActivityItem>,
+    /// The platforms the filter offers ([`ActivityPane::platforms_now`]).
+    platforms: Vec<&'static str>,
     providers: Vec<LiveChatProviderState>,
     messages: Vec<Arc<LiveChatMessage>>,
     destination_events: Vec<DestinationEvent>,
@@ -194,12 +197,7 @@ impl ActivityPane {
                             break;
                         }
                         let chat = live_chat.borrow().clone();
-                        let alive = this.update(cx, |pane, cx| {
-                            pane.session_id = chat.session_id.clone();
-                            pane.providers = chat.providers.clone();
-                            pane.messages = chat.messages.iter().cloned().collect();
-                            pane.rebuild(cx);
-                        });
+                        let alive = this.update(cx, |pane, cx| pane.apply_chat(&chat, cx));
                         if alive.is_err() {
                             break;
                         }
@@ -227,6 +225,7 @@ impl ActivityPane {
             runtime,
             session_id,
             items,
+            platforms: Vec::new(),
             providers,
             messages,
             destination_events,
@@ -238,6 +237,7 @@ impl ActivityPane {
             overlay_layout: None,
             time_tick: None,
         };
+        pane.platforms = pane.platforms_now();
         pane.read_backend(cx);
         pane.schedule_time_tick(cx);
         pane
@@ -403,7 +403,7 @@ impl ActivityPane {
 
     /// The platforms chat reads (providers, plus any event platform), in
     /// `PlatformFilter` order.
-    fn platforms(&self) -> Vec<&'static str> {
+    fn platforms_now(&self) -> Vec<&'static str> {
         PLATFORM_ORDER
             .iter()
             .copied()
@@ -422,10 +422,40 @@ impl ActivityPane {
             .collect()
     }
 
+    /// A chat update. Most are one viewer's message, which is no row here:
+    /// the pane then has nothing new to draw. Anything but new messages (a
+    /// removal, a destination's state) redraws whatever the rows say: the
+    /// window reads those too.
+    fn apply_chat(&mut self, chat: &LiveChat, cx: &mut Context<Self>) {
+        let only_new = moved_on(self.messages.iter(), &chat.messages).is_some()
+            && self.providers == chat.providers
+            && self.session_id == chat.session_id;
+        self.session_id = chat.session_id.clone();
+        self.providers = chat.providers.clone();
+        self.messages = chat.messages.iter().cloned().collect();
+        if self.read_rows(cx) || !only_new {
+            cx.notify();
+        }
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.items = activity_items(&self.messages, &self.destination_events);
-        self.schedule_time_tick(cx);
+        self.read_rows(cx);
         cx.notify();
+    }
+
+    /// The rows and the filter's platforms, from what the pane was last told.
+    /// True when either changed. Rows that stay keep their timer.
+    fn read_rows(&mut self, cx: &mut Context<Self>) -> bool {
+        let items = activity_items(&self.messages, &self.destination_events);
+        let platforms = self.platforms_now();
+        let rows_changed = self.items != items;
+        let changed = rows_changed || self.platforms != platforms;
+        self.items = items;
+        self.platforms = platforms;
+        if rows_changed {
+            self.schedule_time_tick(cx);
+        }
+        changed
     }
 
     /// One timer for the rows' "N min ago": it sleeps until the soonest
@@ -1093,7 +1123,7 @@ impl Render for ActivityPane {
         let muted = hsla(t.muted_foreground);
         let border = hsla(t.border);
         let narrow = f32::from(window.viewport_size().width) < MEDIUM_MIN;
-        let platforms = self.platforms();
+        let platforms = self.platforms.clone();
         let shown = self.shown();
         let filtering = self.filter.is_some() || self.platform.is_some();
         let needs_bits_points = twitch_needs_bits_points(&platforms, self.audience.as_ref());
@@ -1342,5 +1372,79 @@ mod tests {
             .map(|(_, label)| label)
             .collect();
         assert_eq!(dest_actions, vec!["Copy"]);
+    }
+
+    /// A viewer's message is no row here: it redrew the window all the same
+    /// before W207. What the pane or the window around it says still does.
+    #[gpui::test]
+    fn only_what_the_pane_shows_redraws_it(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let runtime = crate::test_backend::runtime();
+        let _entered = runtime.enter();
+        cx.update(videorc_kit::init);
+        let (_backend, studio) = crate::test_backend::studio_alone();
+        let made = studio.clone();
+        let (pane, window) = cx.add_window_view(move |_, cx| {
+            ActivityPane::new(made.live_chat(), made.dashboard(), cx)
+        });
+        let redraws = std::rc::Rc::new(std::cell::Cell::new(0));
+        window.update(|_, cx| {
+            let redraws = redraws.clone();
+            cx.observe(&pane, move |_, _| redraws.set(redraws.get() + 1))
+                .detach();
+        });
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let say = |id: usize, extra: Value| {
+            let mut message = json!({
+                "id": format!("m{id}"),
+                "platform": "twitch",
+                "sessionId": "s",
+                "authorName": "Ada",
+                "messageText": "hello",
+                "eventType": "message",
+                "receivedAt": now,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            ("liveChat.message", message)
+        };
+        let mut land = |(event, payload): (&str, Value)| {
+            let event = BackendEvent::Untyped {
+                event: event.into(),
+                payload,
+            };
+            crate::test_backend::land(&studio, event);
+            window.run_until_parked();
+            redraws.replace(0)
+        };
+        land((
+            "liveChat.snapshot",
+            json!({ "sessionId": "s", "providers": [], "messages": [] }),
+        ));
+        land(say(1, json!({})));
+        assert_eq!(land(say(2, json!({}))), 0);
+        let follow = json!({ "eventType": "follow", "details": { "kind": "follow" } });
+        assert_eq!(land(say(3, follow)), 1);
+        assert_eq!(land(say(4, json!({}))), 0);
+        // Its platform joins the filter.
+        assert_eq!(land(say(5, json!({ "platform": "kick" }))), 1);
+        // Neither is a row, but the status bar and Sidekick's cards read them.
+        let removed = json!({ "isDeleted": true, "eventType": "deleted" });
+        assert_eq!(land(say(4, removed)), 1);
+        let provider = json!({
+            "id": "tw", "platform": "twitch", "state": "connected",
+            "read": "ready", "write": "ready", "message": ""
+        });
+        assert_eq!(land(("liveChat.providerStatus", provider)), 1);
+        assert_eq!(land(say(6, json!({}))), 0);
+        assert_eq!(
+            pane.read_with(window, |pane, _| (pane.items.len(), pane.messages.len())),
+            (1, 6)
+        );
+        // The follow's "just now" still turns into "1 min ago".
+        window.executor().advance_clock(Duration::from_secs(61));
+        window.run_until_parked();
+        assert!(redraws.get() >= 1);
     }
 }

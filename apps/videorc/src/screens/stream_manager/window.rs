@@ -702,13 +702,15 @@ impl StreamManager {
                     let (board, items, follows) = board_and_activity(&board, &sm.studio);
                     let pace = chat_per_minute(sm.studio.live_chat_now().messages.as_slice(), now);
                     let next = StatsView::from_dashboard(&board, &follows, pace, now);
-                    let changed = sm.stats != next || sm.facts.live != live;
+                    let mut changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
                     sm.facts.marker = !sm.facts.in_history;
                     let activity_total = items.len();
                     if activity_total != sm.activity_total {
                         sm.activity_total = activity_total;
+                        // The tab's count: no pane redraws for it.
+                        changed = true;
                         if activity_total > sm.activity_seen_count {
                             sm.activity_unseen = activity_total - sm.activity_seen_count;
                         }
@@ -1784,3 +1786,6 @@ fn parse_banner_rows(value: Value) -> Vec<BannerRow> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod draw_tests;
