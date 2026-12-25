@@ -122,6 +122,9 @@ struct BatchState {
     last_shed_at: Option<Instant>,
     /// The newest tick Combined was given out of turn, while it was behind.
     combined_reached: u64,
+    /// The indices the latest gap left out: from the first of them to the one
+    /// its writer went on with (W198).
+    gap: Option<(u64, u64)>,
 }
 
 impl BatchState {
@@ -192,6 +195,16 @@ impl BatchState {
             .map_or(0, |highest| highest.saturating_sub(index))
     }
 
+    /// How late a member is by its own doing. A writer that fell too far behind
+    /// leaves a gap and is on time at once; the others were as late as it was a
+    /// moment ago, and must not lose a file because it no longer is.
+    fn late_by_itself(&self, index: u64) -> u64 {
+        let left_out = self
+            .gap
+            .map_or(0, |(from, to)| to.saturating_sub(index.max(from)));
+        self.late_by(index).saturating_sub(left_out)
+    }
+
     /// Whether a member behind the history is close enough to catch up.
     fn may_catch_up(&self, index: u64, role: usize) -> bool {
         let starting = role != COMBINED && index * 1_000 < START_MS * self.fps;
@@ -200,7 +213,7 @@ impl BatchState {
         } else {
             LATE_LIMIT_MS
         };
-        self.late_by(index) * 1_000 <= limit_ms * self.fps
+        self.late_by_itself(index) * 1_000 <= limit_ms * self.fps
     }
 
     /// What a late member takes: the oldest tick kept, a picture a little newer
@@ -253,6 +266,7 @@ impl SourceIsoBatchStore {
                 fps: 0,
                 last_shed_at: None,
                 combined_reached: 0,
+                gap: None,
             }),
         }
     }
@@ -432,6 +446,16 @@ impl SourceIsoBatchStore {
             .shed_next(now, &mut retired);
         drop(retired);
         shed
+    }
+
+    /// W198: a writer left the indices from `from` up to `to` out and goes on
+    /// at `to`. Gaps of several writers in the same moment count as one.
+    pub fn note_gap(&self, from: u64, to: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.gap = Some(match state.gap {
+            Some((first, last)) if from < last => (first.min(from), last.max(to)),
+            _ => (from, to),
+        });
     }
 
     /// W135: Stop reached a separate file that is still catching up, further
@@ -693,6 +717,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// W198: every encoder was late together, and the first to reach the limit
+    /// left its gap. The others are no later than before.
+    #[test]
+    fn a_gap_of_one_member_costs_the_others_no_file() {
+        for first in ALL {
+            let store = SourceIsoBatchStore::new(true, 2);
+            store.set_fps(30);
+            let at = Instant::now();
+            for index in 0..=100 {
+                assert!(store.publish(store.membership(), index + 10, frames(index + 10, at)));
+                for role in ALL {
+                    store.select(index, role, |_| true).unwrap();
+                }
+            }
+            // 500 ms late, the first goes on at 116; the others owe 101 to 115.
+            store.note_gap(101, 116);
+            assert!(store.publish(store.membership(), 130, frames(130, at)));
+            store.select(116, first, |_| true).unwrap();
+            for role in ALL.into_iter().filter(|&role| role != first) {
+                for index in 101..=116 {
+                    let frame = store
+                        .select(index, role, |_| true)
+                        .unwrap_or_else(|error| panic!("member {role}: {error}"));
+                    assert_eq!(frame.expect("a picture").frame.sequence, 130);
+                }
+            }
+            assert_eq!(separate_files(&store), ALL[1..]);
+            // The gap excuses nobody afterwards: 8 ticks late is still too late.
+            for index in 117..=125 {
+                assert!(store.publish(store.membership(), index + 20, frames(index + 20, at)));
+                store.select(index, first, |_| true).unwrap();
+            }
+            let late = ALL.into_iter().find(|&role| role != first).unwrap();
+            let _ = store.select(117, late, |_| true);
+            assert_eq!(separate_files(&store).len(), ALL.len() - 2);
+        }
+    }
+
+    #[test]
+    fn a_gap_excuses_only_the_ticks_it_left_out() {
+        let excused = |gaps: &[(u64, u64)], index: u64| {
+            let store = one_member_pauses(30, COMBINED, 0, 40);
+            for (from, to) in gaps {
+                store.note_gap(*from, *to);
+            }
+            let state = store.state.lock().unwrap();
+            state.late_by(index) - state.late_by_itself(index)
+        };
+        assert_eq!(excused(&[], 20), 0);
+        assert_eq!(excused(&[(20, 35)], 10), 15, "the whole gap is ahead");
+        assert_eq!(excused(&[(20, 35)], 30), 5, "the rest of it");
+        assert_eq!(excused(&[(20, 35)], 35), 0, "past it");
+        assert_eq!(
+            excused(&[(20, 35), (22, 36)], 10),
+            16,
+            "one moment, one gap"
+        );
+        assert_eq!(
+            excused(&[(5, 15), (20, 35)], 18),
+            15,
+            "the latest one counts"
+        );
     }
 
     #[test]
