@@ -192,8 +192,8 @@ pub(crate) struct RungMeasurement {
     pub target_fps: u32,
     pub encoder_speed: Option<f64>,
     pub delivered_fps: Option<f64>,
-    /// Frames the bridge skipped before encode, dropped, or had to repeat
-    /// because no fresh frame arrived, during the measured window.
+    /// Frames the bridge skipped before encode, dropped, left out in a gap, or
+    /// had to repeat because no fresh frame arrived, during the measured window.
     pub stalled_frames: u64,
     pub queue_oldest_frame_age_ms: Option<u64>,
     pub writer_active_p95_ms: Option<f64>,
@@ -1475,7 +1475,8 @@ async fn measure_rung(
     measurement.finalized_cleanly =
         matches!(&stopped, Ok(status) if matches!(status.state, RecordingState::Idle));
 
-    measurement.stalled_frames = stalled_frames(&stats).saturating_sub(stalled_frames(&baseline));
+    measurement.stalled_frames =
+        stalled_frames(&stats, video.fps).saturating_sub(stalled_frames(&baseline, video.fps));
     measurement.queue_oldest_frame_age_ms =
         stats.encoder_bridge_output_queue_oldest_frame_age_high_water_ms;
     measurement.writer_active_p95_ms = stats
@@ -1555,10 +1556,13 @@ async fn stop_rung_yielding_to_capture(
     }
 }
 
-fn stalled_frames(stats: &DiagnosticStats) -> u64 {
+fn stalled_frames(stats: &DiagnosticStats, fps: u32) -> u64 {
+    // W198: a stall of half a second is a gap, no longer a run of repeats.
+    let left_out = (stats.encoder_bridge_schedule_skipped_ms * u64::from(fps) + 500) / 1_000;
     stats.encoder_bridge_output_pre_encode_skipped_frames
         + stats.encoder_bridge_dropped_frames
         + stats.encoder_bridge_repeated_frames
+        + left_out
 }
 
 async fn sleep_unless_cancelled(state: &AppState, duration: Duration) {
@@ -1930,6 +1934,25 @@ mod tests {
             let mut measurement = healthy(30);
             mutate(&mut measurement);
             assert_eq!(score_rung(&measurement), vec![expected.to_string()]);
+        }
+    }
+
+    /// W198: one 700 ms stall fails a rung, whether the bridge filled it with
+    /// repeats or left a gap.
+    #[test]
+    fn a_gap_counts_as_stalled_frames() {
+        for (fps, left_out) in [(30, 21), (60, 42)] {
+            let mut stats = crate::diagnostics::idle_diagnostics();
+            stats.encoder_bridge_repeated_frames = 1;
+            let before = stalled_frames(&stats, fps);
+            // Whole pictures, rounded down to a millisecond.
+            stats.encoder_bridge_schedule_skipped_ms = 699;
+            let measurement = RungMeasurement {
+                stalled_frames: stalled_frames(&stats, fps) - before,
+                ..healthy(fps)
+            };
+            assert_eq!(measurement.stalled_frames, left_out);
+            assert_eq!(score_rung(&measurement), ["frames-skipped-or-repeated"]);
         }
     }
 

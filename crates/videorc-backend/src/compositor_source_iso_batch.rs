@@ -366,7 +366,20 @@ impl SourceIsoBatchStore {
                     return Ok(Some(frame));
                 }
             }
-            let out_of_turn = state.behind(index);
+            // W198: after a gap nobody has read the index before the newest
+            // one. The newest completed tick may be past the one the others
+            // fixed for that, and the next picture would step back.
+            let latched = state.indexed.iter().any(|(at, _)| *at == index);
+            let passed_over = !latched && state.highest_index.is_some_and(|at| index < at);
+            if passed_over
+                && !state.behind(index)
+                && let Some(frame) = state.oldest_kept(role)
+            {
+                state.last_index[role] =
+                    Some(state.last_index[role].map_or(index, |at| at.max(index)));
+                return Ok(Some(frame));
+            }
+            let out_of_turn = passed_over || state.behind(index);
             let combined_reached = state.combined_reached;
             if let Some(selected) = state
                 .indexed
@@ -405,7 +418,6 @@ impl SourceIsoBatchStore {
             }
             let candidate = candidate.clone();
             let selected = candidate.frames[role].clone();
-            let latched = state.indexed.iter().any(|(at, _)| *at == index);
             if out_of_turn || latched {
                 // The others keep the ticks they fixed for these indices.
                 if role == COMBINED {
@@ -769,6 +781,28 @@ mod tests {
             let late = ALL.into_iter().find(|&role| role != first).unwrap();
             let _ = store.select(117, late, |_| true);
             assert_eq!(separate_files(&store).len(), ALL.len() - 2);
+        }
+    }
+
+    /// One writer goes on at 116 after a gap, another asks for 115, which
+    /// nobody has read, when the compositor is already a picture further.
+    #[test]
+    fn the_index_before_a_gap_ends_never_shows_a_newer_picture_than_the_next() {
+        for first in ALL {
+            for second in ALL.into_iter().filter(|&role| role != first) {
+                let store = one_member_pauses(30, second, 100, 100);
+                let at = Instant::now();
+                store.note_gap(101, 116);
+                assert!(store.publish(store.membership(), 130, frames(130, at)));
+                store.select(116, first, |_| true).unwrap();
+                assert!(store.publish(store.membership(), 131, frames(131, at)));
+                let shown = [115, 116, 117].map(|index| {
+                    let frame = store.select(index, second, |_| true).unwrap();
+                    frame.expect("a picture").frame.sequence
+                });
+                assert_eq!(shown, [130, 130, 131], "{second} after {first}");
+                assert_eq!(separate_files(&store), ALL[1..]);
+            }
         }
     }
 
