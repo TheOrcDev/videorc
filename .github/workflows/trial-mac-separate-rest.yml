@@ -381,9 +381,13 @@ jobs:
         run: |
           mkdir -p "$EVIDENCE"
           # The new timing tests on a Mac's pipes, which take a piece of sound by halves.
+          # Without the job's own ffprobe: one test puts a fake one next to its fake ffmpeg.
           for i in 1 2 3 4 5; do
-            "$EXE_CHANGE" --nocapture --test-threads 2 the_separate_files_get the_rest a_main_recording_that_leaves a_file_knows a_file_waits the_wait_for_sound 2>&1 | tee -a "$EVIDENCE/tests.txt" | grep -E '^test |after Stop|panicked|test result' || true
+            env -u VIDEORC_BUNDLED_FFPROBE_PATH "$EXE_CHANGE" --nocapture --test-threads 2 the_separate_files_get the_rest a_main_recording_that_leaves a_file_knows a_file_waits the_wait_for_sound > "$EVIDENCE/tests-$i.txt" 2>&1 || true
+            grep -E '^test |after Stop|panicked|FAILED|test result' "$EVIDENCE/tests-$i.txt" || true
           done
+          echo "=== TESTS, 5 times"
+          grep -hE '^test result|FAILED|panicked' "$EVIDENCE"/tests-?.txt || true
           node "$TOOLS/run.mjs"
       - uses: actions/upload-artifact@v4
         if: always()
