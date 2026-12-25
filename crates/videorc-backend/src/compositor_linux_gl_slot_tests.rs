@@ -214,6 +214,7 @@ struct Loop {
     scene: CompositorSceneSnapshot,
     screen: FrameHandle<PreviewScreenPixelFormat>,
     screen_key: SourceKey,
+    camera: Option<FrameHandle<PreviewCameraPixelFormat>>,
     /// Something the chip cannot draw is on top.
     chrome: Vec<ChromeQuad>,
     canvas: (u32, u32),
@@ -263,6 +264,7 @@ impl Loop {
                 vec![90; (CANVAS.0 * CANVAS.1 * 4) as usize],
             ),
             screen_key: SourceKey::screen("screen-1"),
+            camera: None,
             chrome: Vec::new(),
             canvas: CANVAS,
         }
@@ -302,7 +304,10 @@ impl Loop {
         );
         let mut bytes = vec![UNTOUCHED; raw_yuv420p_len(self.canvas.0, self.canvas.1)];
         let len = bytes.len();
-        let inputs = screen_crop_inputs(&self.scene, &self.screen, self.canvas.0, self.canvas.1);
+        let inputs = CompositorRenderInputs {
+            camera_frame: self.camera.as_ref(),
+            ..screen_crop_inputs(&self.scene, &self.screen, self.canvas.0, self.canvas.1)
+        };
         let outcome = try_linux_gl_compose(
             &mut self.slot,
             self.now,
@@ -667,6 +672,63 @@ fn a_slow_processor_does_not_hold_the_chip_back() {
     assert_eq!(run.bench.chip().naps, 0);
 }
 
+/// A camera with a green screen, all of the picture.
+fn green_screen() -> Loop {
+    let mut run = Loop::new();
+    run.scene = test_scene_snapshot(LayoutPreset::CameraOnly, None, Some("camera-1"));
+    run.scene.layout.camera_chroma_key_enabled = true;
+    run.scene.layout.camera_chroma_key_color = "#00FF00".into();
+    run.camera = Some(FrameStore::new(0).publish(
+        1,
+        CANVAS.0,
+        CANVAS.1,
+        PreviewCameraPixelFormat::Bgra8,
+        run.now,
+        vec![90; (CANVAS.0 * CANVAS.1 * 4) as usize],
+    ));
+    // Over half a frame, as a real one is.
+    run.bench.chip().practice_takes = ms(20);
+    run
+}
+
+/// That one is slow on every processor, so its first picture is not begun
+/// before the chip had its chance.
+#[test]
+fn a_run_that_starts_with_a_green_screen_waits_before_its_first_picture() {
+    for (opens_after, waits, drawn) in [
+        (Some(40), 120, Drawn::Chip),
+        (Some(150), 200, Drawn::Processor),
+        (None, 200, Drawn::Processor),
+    ] {
+        let mut run = green_screen();
+        run.bench.chip().opens_after = opens_after;
+        assert_eq!(run.tick_drawn_in(ms(110)), drawn, "{opens_after:?}");
+        assert_eq!(run.bench.chip().naps, waits, "{opens_after:?}");
+        for _ in 0..5 {
+            run.tick_drawn_in(ms(110));
+        }
+        assert_eq!(run.bench.chip().naps, waits, "only once");
+    }
+    // One the worker turns down is not asked for twice.
+    let mut run = green_screen();
+    run.bench.chip().opens_after = Some(40);
+    run.bench.chip().rejects = true;
+    for _ in 0..5 {
+        assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
+    }
+    assert_eq!(run.bench.chip().practices.len(), 1);
+    // In a run that goes on, nothing waits when it is switched on.
+    let mut run = Loop::new();
+    run.tick();
+    run.tick();
+    let green = green_screen();
+    (run.scene, run.camera) = (green.scene, green.camera);
+    for _ in 0..5 {
+        run.tick_drawn_in(ms(110));
+    }
+    assert_eq!(run.bench.chip().naps, 0);
+}
+
 /// Its second picture starts just before the chip is through: waiting for that
 /// is shorter than drawing it.
 #[test]
@@ -677,7 +739,7 @@ fn a_run_that_starts_waits_once_and_no_longer_than_for_the_processor() {
         (ms(110), Some(20), 80, Drawn::Chip),
         (ms(110), Some(60), 110, Drawn::Processor),
         (ms(110), None, 110, Drawn::Processor),
-        (ms(270), None, 150, Drawn::Processor),
+        (ms(270), None, 200, Drawn::Processor),
         // Not where the processor is in time.
         (ms(30), None, 0, Drawn::Processor),
     ] {

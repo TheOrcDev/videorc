@@ -35,7 +35,7 @@ const ROUND: u32 = 1 + GOOD_PRACTICES;
 const OUTDONE_FOR: Duration = Duration::from_secs(10);
 /// The longest wait for the first round of a run, see
 /// [`LinuxGlCompositorSlot::await_first_round`].
-const FIRST_ROUND: Duration = Duration::from_millis(150);
+const FIRST_ROUND: Duration = Duration::from_millis(200);
 /// The pauses after one loss, a second, and so on.
 const PAUSES: [Duration; 6] = [
     Duration::from_secs(10),
@@ -128,6 +128,10 @@ fn scene_shape(canvas: (u32, u32), layers: &[GpuLayer]) -> SceneShape {
         (source.source_key, source.width, source.height, keyed)
     };
     (canvas, layers.iter().map(layer).collect())
+}
+
+fn has_green_screen(layers: &[GpuLayer]) -> bool {
+    layers.iter().any(|layer| layer.chroma_key.is_some())
 }
 
 impl<W> Warming<W> {
@@ -602,21 +606,31 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     }
 
     /// The one time the drawing thread waits for a chip that is not drawing:
-    /// once, as a run starts, when the first picture took the processor longer
-    /// than a frame lasts. No longer than its next one would take, so no
-    /// picture is lost by it, and a recording that starts gets its pictures in
-    /// time that much sooner.
-    fn await_first_round(&mut self, now: Instant) {
+    /// once, as a run starts, for a scene that takes the processor longer than
+    /// a frame lasts. A recording that starts waits for pictures in time, and
+    /// has none of them yet, so none is lost.
+    ///
+    /// A green screen is that slow on every processor, so that wait comes
+    /// before the first picture. For any other scene the first picture tells,
+    /// and the wait is no longer than the next one would take.
+    fn await_first_round(&mut self, now: Instant, green_screen: bool) {
         let processor_took = match &self.state {
             ChipState::Opening(opening) => opening.processor_took,
             ChipState::Warming(warming) => warming.processor_took,
             _ => return,
         };
+        let limit = if green_screen {
+            FIRST_ROUND
+        } else if processor_took.is_zero() {
+            return; // It has drawn nothing yet.
+        } else {
+            processor_took.min(FIRST_ROUND)
+        };
         let starting = std::mem::take(&mut self.starting);
-        if !starting || self.lost.is_some() || processor_took <= self.good_under * 2 {
+        let slow = green_screen || processor_took > self.good_under * 2;
+        if !starting || !slow || self.lost.is_some() {
             return;
         }
-        let limit = processor_took.min(FIRST_ROUND);
         let mut waited = Duration::ZERO;
         while waited < limit
             && match &self.state {
@@ -633,6 +647,12 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     /// Ask for a worker, and hand it the scene for its first round.
     fn begin_opening(&mut self, now: Instant, canvas: (u32, u32), layers: Vec<GpuLayer>) {
         let shape = scene_shape(canvas, &layers);
+        // Until the processor has drawn it: one with a green screen takes it
+        // longer than any quick practice picture.
+        let expected = match has_green_screen(&layers) {
+            true => PRACTICE_SLOW,
+            false => Duration::ZERO,
+        };
         // What the chip can take is known once it is open: the worker checks.
         let any_size = u32::MAX;
         let generation = self.privacy_generation;
@@ -646,7 +666,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 opened: (self.open)(scene, ROUND),
                 asked_at: now,
                 scene: shape,
-                processor_took: Duration::ZERO,
+                processor_took: expected,
                 stale: false,
             });
         }
@@ -661,6 +681,9 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             return;
         }
         let scene = scene_shape(canvas, &layers);
+        if self.rejected.as_ref() == Some(&scene) {
+            return;
+        }
         if warming
             .outdone
             .as_ref()
@@ -706,7 +729,6 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     };
     slot.good_under = frame_interval / 2;
     slot.look(now);
-    slot.await_first_round(now);
     let canvas = (inputs.width, inputs.height);
     if !matches!(slot.state, ChipState::On { .. })
         && slot.rejected.is_some()
@@ -714,21 +736,25 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     {
         return LinuxGlComposeOutcome::UseCpu;
     }
+    let due = match &slot.state {
+        ChipState::Unopened => true,
+        ChipState::Resting { until } => now >= *until,
+        _ => false,
+    };
+    if due {
+        slot.begin_opening(now, canvas, layers.clone());
+    }
+    slot.await_first_round(now, has_green_screen(&layers));
     let privacy_generation = slot.privacy_generation;
     let (worker, pictures) = match &mut slot.state {
         ChipState::On {
             worker, pictures, ..
         } => (worker, pictures),
-        ChipState::Resting { until } if now < *until => return slot.processor(),
-        ChipState::Unopened | ChipState::Resting { .. } => {
-            slot.begin_opening(now, canvas, layers);
-            return slot.processor();
-        }
         ChipState::Warming(_) => {
             slot.practise(now, canvas, layers);
             return slot.processor();
         }
-        ChipState::Opening(_) | ChipState::Off(_) => return slot.processor(),
+        _ => return slot.processor(),
     };
     let Some(request) = GpuCompositeRequest::scene(
         canvas,
