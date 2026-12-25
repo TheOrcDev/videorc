@@ -565,6 +565,10 @@ Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
   settles which. The web repo's cost file counts it as **not billed today: an
   assumption, not a fact**. Correct it once it is settled.
 - [ ] The owner approved the guest page.
+- [ ] **The privacy page is updated in the same step.** It says today that
+  stream keys are passed on and not stored. That stays true for the host's keys
+  and would be false for a guest's, which is stored encrypted until their
+  channel or the show ends. The words are the owner's.
 - [ ] The web is deployed with the switch off, and migration `0050` ran.
 - [ ] `VIDEORC_CLOUD_GUEST_CHANNEL_KEY` is set (32 random bytes). Changing it
   later makes saved addresses unreadable, so change it only while no show runs.
