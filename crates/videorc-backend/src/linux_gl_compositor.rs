@@ -440,7 +440,7 @@ pub(crate) fn leave_no_probe_behind() {
 /// Which limit the graphics chip passed, as the log names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChipLimit {
-    /// One wait inside a picture that is shown ([`FENCE_TIMEOUT`]).
+    /// The one wait inside a picture that is shown ([`FENCE_TIMEOUT`]).
     Wait,
     /// A whole picture ([`COMMAND_TIMEOUT`]).
     Picture,
@@ -837,7 +837,9 @@ const WORKER_ENDED: &str = "the graphics worker ended";
 
 /// `VIDEORC_TEST_GL_STALL=first:700` or `after:100:600`: hold one picture of
 /// this process back by that many milliseconds, for the lab's before and
-/// after. Debug builds only; packaged builds refuse it.
+/// after. `wait:100:600`: the picture is handed over in time, and it is the
+/// chip that is not done with it for so long. Debug builds only; packaged
+/// builds refuse it.
 const TEST_STALL_ENV: &str = "VIDEORC_TEST_GL_STALL";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -845,6 +847,8 @@ struct TestStall {
     /// Pictures drawn before the one that is held back.
     after: u64,
     hold: Duration,
+    /// Held back in the wait for the chip, not before the drawing.
+    in_the_wait: bool,
 }
 
 impl TestStall {
@@ -859,7 +863,7 @@ impl TestStall {
         let parts: Vec<&str> = value.split(':').collect();
         let stall = match parts.as_slice() {
             ["first", hold] => hold.parse().ok().map(|hold| (0, hold)),
-            ["after", after, hold] => after.parse().ok().zip(hold.parse().ok()),
+            ["after" | "wait", after, hold] => after.parse().ok().zip(hold.parse().ok()),
             _ => None,
         };
         stall
@@ -867,11 +871,13 @@ impl TestStall {
                 Some(Self {
                     after,
                     hold: Duration::from_millis(hold),
+                    in_the_wait: parts[0] == "wait",
                 })
             })
             .ok_or_else(|| {
                 format!(
-                    "{TEST_STALL_ENV} must be first:<ms> or after:<pictures>:<ms>, got {value}."
+                    "{TEST_STALL_ENV} must be first:<ms>, after:<pictures>:<ms> or \
+                     wait:<pictures>:<ms>, got {value}."
                 )
             })
     }
@@ -885,12 +891,18 @@ impl TestStall {
     }
 
     /// Counted over the whole process, so a worker opened after the stall is
-    /// not held back again.
-    fn before_picture(self) {
+    /// not held back again. Returns how long the chip is to be busy with this
+    /// picture once it has it.
+    fn before_picture(self) -> Duration {
         static PICTURES: AtomicU64 = AtomicU64::new(0);
-        if PICTURES.fetch_add(1, Ordering::Relaxed) == self.after {
-            thread::sleep(self.hold);
+        if PICTURES.fetch_add(1, Ordering::Relaxed) != self.after {
+            return Duration::ZERO;
         }
+        if self.in_the_wait {
+            return self.hold;
+        }
+        thread::sleep(self.hold);
+        Duration::ZERO
     }
 }
 
@@ -932,9 +944,7 @@ fn run_worker(
     }
     // The first good picture, practice or not, proves the chip.
     let mut draw = |state: &mut Renderer<'_>, request: &mut GpuCompositeRequest, wait: ChipWait| {
-        if let Some(stall) = stall {
-            stall.before_picture();
-        }
+        state.hold_wait = stall.map_or(Duration::ZERO, TestStall::before_picture);
         let result = state.render(request, &wait);
         if result.is_ok()
             && let Some((probe, armed)) = startup_probe.take()
@@ -1918,6 +1928,9 @@ impl From<String> for RenderFault {
     }
 }
 
+/// The most planes one picture has: Y, U, V, and the preview tests ask for.
+const MAX_PLANES: usize = 4;
+
 /// Number of meaningful bytes and padded bytes per row in each PBO transfer.
 #[derive(Clone, Copy)]
 struct Transfer {
@@ -1927,12 +1940,14 @@ struct Transfer {
     preview: bool,
 }
 
+/// Where the chip puts one plane. What is in it belongs to a picture only
+/// between that picture's [`PackBuffer::issue`] and its wait; nothing here
+/// remembers a plane that was handed over ([`read_back`] does).
 struct PackBuffer<'g> {
     gl: &'g glow::Context,
     buffer: glow::Buffer,
     unmap_buffer: UnmapBuffer,
     capacity: usize,
-    pending: Option<(glow::Fence, Transfer)>,
 }
 
 impl<'g> PackBuffer<'g> {
@@ -1942,12 +1957,11 @@ impl<'g> PackBuffer<'g> {
             buffer: unsafe { gl.create_buffer()? },
             unmap_buffer,
             capacity: 0,
-            pending: None,
         })
     }
 
+    /// Ask the chip to put the plane it drew last in here. Does not wait.
     fn issue(&mut self, transfer: Transfer) -> Result<(), String> {
-        debug_assert!(self.pending.is_none());
         let gl = self.gl;
         let bytes = transfer.stride * transfer.rows;
         unsafe {
@@ -1966,12 +1980,8 @@ impl<'g> PackBuffer<'g> {
                 glow::PixelPackData::BufferOffset(0),
             );
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-            self.pending = Some((
-                gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)?,
-                transfer,
-            ));
-            check_gl(gl)
         }
+        check_gl(gl)
     }
 
     /// Give the bytes of the last picture back to the driver.
@@ -1986,39 +1996,18 @@ impl<'g> PackBuffer<'g> {
         self.capacity = 0;
     }
 
-    fn collect(
-        &mut self,
-        i420: &mut Vec<u8>,
-        preview: &mut Option<Vec<u8>>,
-        wait: &ChipWait,
-    ) -> Result<(), RenderFault> {
-        let Some((fence, transfer)) = self.pending.take() else {
-            return Ok(());
-        };
+    /// Add the plane to `out`. Only after [`wait_for_chip`].
+    fn collect(&self, transfer: Transfer, out: &mut Vec<u8>) -> Result<(), String> {
         let gl = self.gl;
         let bytes = transfer.stride * transfer.rows;
-        let out = if transfer.preview {
-            preview.as_mut().expect("requested preview")
-        } else {
-            i420
-        };
         out.reserve(transfer.row * transfer.rows);
         unsafe {
-            let waited = wait.run(|slice| {
-                gl.client_wait_sync(
-                    fence,
-                    glow::SYNC_FLUSH_COMMANDS_BIT,
-                    slice.as_nanos() as i32,
-                )
-            });
-            gl.delete_sync(fence);
-            waited?;
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(self.buffer));
             let ptr =
                 gl.map_buffer_range(glow::PIXEL_PACK_BUFFER, 0, bytes as i32, glow::MAP_READ_BIT);
             if ptr.is_null() {
                 gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-                return Err("could not map pixel pack buffer".to_string().into());
+                return Err("could not map pixel pack buffer".into());
             }
             let pixels = std::slice::from_raw_parts(ptr, bytes);
             if transfer.stride == transfer.row {
@@ -2031,25 +2020,82 @@ impl<'g> PackBuffer<'g> {
             let unmapped = (self.unmap_buffer)(glow::PIXEL_PACK_BUFFER);
             gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
             if unmapped == glow::FALSE {
-                return Err("pixel pack buffer data store was corrupted"
-                    .to_string()
-                    .into());
+                return Err("pixel pack buffer data store was corrupted".into());
             }
-            check_gl(gl)?;
         }
-        Ok(())
+        check_gl(gl)
     }
 }
 
 impl Drop for PackBuffer<'_> {
     fn drop(&mut self) {
         unsafe {
-            if let Some((fence, _)) = self.pending.take() {
-                self.gl.delete_sync(fence);
-            }
             self.gl.delete_buffer(self.buffer);
         }
     }
+}
+
+/// Wait until the chip is done with everything it was handed, as long as
+/// `wait` allows. For so long as `hold` the chip is not done (the stall for
+/// tests, [`TestStall`]).
+fn wait_for_chip(gl: &glow::Context, wait: &ChipWait, hold: Duration) -> Result<(), RenderFault> {
+    let fence = unsafe { gl.fence_sync(glow::SYNC_GPU_COMMANDS_COMPLETE, 0)? };
+    let since = Instant::now();
+    let waited = wait.run(|slice| {
+        let held = hold.saturating_sub(since.elapsed()).min(slice);
+        if !held.is_zero() {
+            thread::sleep(held);
+            if held == slice {
+                return glow::TIMEOUT_EXPIRED;
+            }
+        }
+        // The flush is what sends the chip everything, the fence included.
+        let flush = glow::SYNC_FLUSH_COMMANDS_BIT;
+        unsafe { gl.client_wait_sync(fence, flush, slice.as_nanos() as i32) }
+    });
+    unsafe { gl.delete_sync(fence) };
+    waited
+}
+
+/// Draw `planes` one after the other, each into a buffer of its own, wait for
+/// the chip once ([`wait_for_chip`]), and copy them out in order. Returns the
+/// time that took without the drawing.
+///
+/// Once, because a wait between two planes sends the second one to the end of
+/// the chip's queue, behind whatever another program has handed over
+/// meanwhile. On a busy chip each plane then waits its turn again.
+///
+/// Which planes are on their way is known in here only. A picture that fails
+/// leaves none behind for the next one to pick up, and not a byte in `i420`
+/// or `preview` when it was the wait that failed.
+fn read_back(
+    buffers: &mut [PackBuffer<'_>; MAX_PLANES],
+    planes: usize,
+    mut draw: impl FnMut(usize) -> Result<Transfer, String>,
+    wait: impl FnOnce() -> Result<(), RenderFault>,
+    i420: &mut Vec<u8>,
+    preview: &mut Option<Vec<u8>>,
+) -> Result<Duration, RenderFault> {
+    let mut took = Duration::ZERO;
+    let mut on_the_way = Vec::with_capacity(planes);
+    for (plane, buffer) in buffers.iter_mut().enumerate().take(planes) {
+        let transfer = draw(plane)?;
+        let before = Instant::now();
+        buffer.issue(transfer)?;
+        took += before.elapsed();
+        on_the_way.push((buffer, transfer));
+    }
+    let before = Instant::now();
+    wait()?;
+    for (buffer, transfer) in on_the_way {
+        let out = if transfer.preview {
+            preview.as_mut().expect("requested preview")
+        } else {
+            &mut *i420
+        };
+        buffer.collect(transfer, out)?;
+    }
+    Ok(took + before.elapsed())
 }
 
 struct Renderer<'g> {
@@ -2071,7 +2117,9 @@ struct Renderer<'g> {
     scene: Option<Target<'g>>,
     // Luma, chroma (reused for U and V), and preview.
     targets: [Option<Target<'g>>; 3],
-    pbos: [PackBuffer<'g>; 2],
+    pbos: [PackBuffer<'g>; MAX_PLANES],
+    /// How long the chip is held up with the next picture ([`TestStall`]).
+    hold_wait: Duration,
 }
 
 /// The columns (or rows) of a layer that is not read bilinear. Where one falls
@@ -2182,7 +2230,10 @@ impl<'g> Renderer<'g> {
         let pack = Program::new(gl, PACK, &["rect", "plane", "cpuScene"])?;
         let preview = Program::new(gl, PREVIEW, &["rect"])?;
         let key = KeyPrograms::new(gl)?;
+        // A buffer nobody asks a plane of holds no memory.
         let pbos = [
+            PackBuffer::new(gl, unmap_buffer)?,
+            PackBuffer::new(gl, unmap_buffer)?,
             PackBuffer::new(gl, unmap_buffer)?,
             PackBuffer::new(gl, unmap_buffer)?,
         ];
@@ -2211,6 +2262,7 @@ impl<'g> Renderer<'g> {
             scene: None,
             targets: [None, None, None],
             pbos,
+            hold_wait: Duration::ZERO,
         };
         check_gl(gl)?;
         Ok(renderer)
@@ -2818,17 +2870,15 @@ impl<'g> Renderer<'g> {
         if let Some(bytes) = &mut preview {
             bytes.clear();
         }
-        let mut readback = std::time::Duration::ZERO;
         let chroma = (canvas.0.div_ceil(2), canvas.1.div_ceil(2));
-        let passes = if preview.is_some() { 4 } else { 3 };
-        // Submit the next plane before collecting the preceding one. At most
-        // two transfers are outstanding, and every result belongs to this frame.
-        for plane in 0..passes {
+        let passes = if preview.is_some() { MAX_PLANES } else { 3 };
+        let preview_size = request.preview_size;
+        let draw = |plane: usize| -> Result<Transfer, String> {
             let (target, size, row) = match plane {
                 0 => (0, (canvas.0.div_ceil(4), canvas.1), canvas.0),
                 1 | 2 => (1, (chroma.0.div_ceil(4), chroma.1), chroma.0),
                 _ => {
-                    let size = request.preview_size.expect("preview pass");
+                    let size = preview_size.expect("preview pass");
                     (2, size, size.0 * 4)
                 }
             };
@@ -2844,21 +2894,22 @@ impl<'g> Renderer<'g> {
                 gl.uniform_1_i32(program.at("plane"), plane as i32);
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
             }
-            let before = Instant::now();
-            self.pbos[plane % 2].issue(Transfer {
+            Ok(Transfer {
                 row: row as usize,
                 stride: size.0 as usize * 4,
                 rows: size.1 as usize,
                 preview: plane == 3,
-            })?;
-            if plane > 0 {
-                self.pbos[(plane - 1) % 2].collect(i420, &mut preview, wait)?;
-            }
-            readback += before.elapsed();
-        }
-        let before = Instant::now();
-        self.pbos[(passes - 1) % 2].collect(i420, &mut preview, wait)?;
-        readback += before.elapsed();
+            })
+        };
+        let hold = self.hold_wait;
+        let readback = read_back(
+            &mut self.pbos,
+            passes,
+            draw,
+            || wait_for_chip(gl, wait, hold),
+            i420,
+            &mut preview,
+        )?;
         let render = started.elapsed().saturating_sub(upload + readback);
         Ok(GpuCompositeOutput {
             i420: std::mem::take(i420),
@@ -3531,6 +3582,7 @@ mod tests {
             Ok(Some(TestStall {
                 after,
                 hold: Duration::from_millis(hold),
+                in_the_wait: false,
             }))
         };
         assert_eq!(TestStall::resolve(true, Some("first:700")), stall(0, 700));
@@ -3538,11 +3590,29 @@ mod tests {
             TestStall::resolve(true, Some("after:100:600")),
             stall(100, 600)
         );
+        let in_the_wait = TestStall {
+            after: 100,
+            hold: Duration::from_millis(600),
+            in_the_wait: true,
+        };
+        assert_eq!(
+            TestStall::resolve(true, Some("wait:100:600")),
+            Ok(Some(in_the_wait))
+        );
         for unset in [None, Some(" ")] {
             assert_eq!(TestStall::resolve(false, unset), Ok(None));
         }
-        assert!(TestStall::resolve(false, Some("first:700")).is_err());
-        for wrong in ["700", "first", "first:x", "after:100", "later:1:2"] {
+        for refused in ["first:700", "wait:100:600"] {
+            assert!(TestStall::resolve(false, Some(refused)).is_err());
+        }
+        for wrong in [
+            "700",
+            "first",
+            "first:x",
+            "after:100",
+            "later:1:2",
+            "wait:1",
+        ] {
             assert!(TestStall::resolve(true, Some(wrong)).is_err(), "{wrong}");
         }
     }
@@ -3812,7 +3882,8 @@ mod tests {
             panic!("invalid texture must return the supplied I420 buffer");
         };
         assert_eq!(bytes.as_ptr(), allocation);
-        for size in [(640, 360), (322, 182), (17, 9)] {
+        // Smaller and larger in turn: the buffers keep their larger size.
+        for size in [(640, 360), (322, 182), (17, 9), (1, 1), (642, 362), (2, 2)] {
             parity(&mut worker, size);
         }
         cache_and_preview(&mut worker);
@@ -3821,3 +3892,7 @@ mod tests {
         chroma_key_composites_and_caches(&mut worker);
     }
 }
+
+#[cfg(test)]
+#[path = "linux_gl_read_back_tests.rs"]
+mod read_back_tests;

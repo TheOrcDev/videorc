@@ -75,8 +75,13 @@ impl ChipWorker for FakeWorker {
         request: GpuCompositeRequest,
     ) -> Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)> {
         let mut chip = self.chip();
-        if chip.fails_with.is_some() {
-            return Err((GpuFallbackReason::ContextLost, None));
+        if let Some(loss) = &chip.fails_with {
+            // A worker whose wait ran out answers, and gives the buffer back
+            // empty. One that is stuck keeps it.
+            let mut recycled = request.output_i420;
+            recycled.clear();
+            let recycled = (loss.limit == ChipLimit::Wait).then_some(recycled);
+            return Err((GpuFallbackReason::ContextLost, recycled));
         }
         chip.pictures.push(request.privacy_generation);
         let mut i420 = request.output_i420;
@@ -853,17 +858,19 @@ fn what_lies_on_top_is_added_once_whoever_drew_the_scene() {
 
     // The chip fails in the middle: that very picture is the processor's,
     // whole, and so is every one until the chip has proved itself again.
-    run.bench.chip().fails_with = Some(ChipLoss::new(ChipLimit::Picture, ms(500)));
-    let (drawn, bytes, alone) = run.program(&banners);
-    assert_eq!((drawn, &bytes), (Drawn::Fallback, &alone));
-    run.pause();
-    run.bench.answer_opening(Ok(()));
-    for _ in 0..ROUND {
+    for (limit, waited) in [(ChipLimit::Picture, 500), (ChipLimit::Wait, 250)] {
+        run.bench.chip().fails_with = Some(ChipLoss::new(limit, ms(waited)));
         let (drawn, bytes, alone) = run.program(&banners);
         assert_eq!((drawn, &bytes), (Drawn::Fallback, &alone));
+        run.pause();
+        run.bench.answer_opening(Ok(()));
+        for _ in 0..ROUND {
+            let (drawn, bytes, alone) = run.program(&banners);
+            assert_eq!((drawn, &bytes), (Drawn::Fallback, &alone));
+        }
+        let (drawn, bytes, _) = run.program(&banners);
+        assert_eq!((drawn, &bytes), (Drawn::Chip, &on_the_chips));
     }
-    let (drawn, bytes, _) = run.program(&banners);
-    assert_eq!((drawn, &bytes), (Drawn::Chip, &on_the_chips));
 
     // A canvas above the chip's limit, known only once the request is made.
     run.canvas = (4098, 8);
