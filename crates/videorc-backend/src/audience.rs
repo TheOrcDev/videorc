@@ -1227,6 +1227,11 @@ pub fn session_audience(
         .and_then(|message| serde_json::from_str(message).ok()))
 }
 
+/// YouTube returns a subscriber total exactly below this and rounds it down to
+/// three significant figures from here up, for the channel's owner too. The
+/// API never says which it did.
+const YOUTUBE_ROUNDS_FROM: u64 = 1_000;
+
 /// How one platform's audience changed over a whole session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudienceChange {
@@ -1235,6 +1240,8 @@ pub struct AudienceChange {
     /// The last reading minus the first. For a platform without a total, its
     /// counted follows.
     pub change: i64,
+    /// Whether the platform gave both of those readings unrounded.
+    pub exact: bool,
 }
 
 /// Reads every saved snapshot of a session, not only the last one: a restart
@@ -1278,13 +1285,18 @@ pub fn audience_change(snapshots: &[AudienceSnapshot]) -> Vec<AudienceChange> {
                         platform: entry.platform,
                         metric: entry.metric,
                         change: 0,
+                        exact: true,
                     },
                 ));
                 seen.len() - 1
             });
         let (first, held) = &mut seen[index];
         held.change = match entry.total {
-            Some(total) => signed_difference(total, *first),
+            Some(total) => {
+                held.exact = entry.platform != StreamPlatform::Youtube
+                    || (*first).max(total) < YOUTUBE_ROUNDS_FROM;
+                signed_difference(total, *first)
+            }
             None => held.change.max(counted.unwrap_or(0)),
         };
     }
@@ -1716,6 +1728,7 @@ mod tests {
         assert_eq!(of(X), Some(0), "up and down again, then the sign-in lapsed");
         assert_eq!(of(Youtube), Some(-3));
         assert_eq!(of(Kick), Some(1));
+        assert!(changes.iter().all(|entry| entry.exact));
 
         let mut hub = AudienceHub::default();
         hub.begin("s", &[Youtube], "t0");
@@ -1724,6 +1737,27 @@ mod tests {
             .filter_map(|reading| hub.apply("s", Youtube, reading, "t1"))
             .collect::<Vec<_>>();
         assert!(audience_change(&hidden).is_empty());
+    }
+
+    #[test]
+    fn a_youtube_change_is_exact_only_with_both_totals_below_1000() {
+        let exact = |platform, totals: &[u64]| {
+            let mut hub = AudienceHub::default();
+            hub.begin("s", &[platform], "t0");
+            let saved: Vec<_> = totals
+                .iter()
+                .filter_map(|total| hub.apply("s", platform, &AudienceReading::Count(*total), "t1"))
+                .collect();
+            audience_change(&saved)[0].exact
+        };
+        assert!(exact(StreamPlatform::Youtube, &[980, 990]));
+        assert!(exact(StreamPlatform::Youtube, &[999]));
+        assert!(!exact(StreamPlatform::Youtube, &[995, 1_010]));
+        assert!(!exact(StreamPlatform::Youtube, &[1_010, 995]));
+        assert!(!exact(StreamPlatform::Youtube, &[1_000]));
+        // Up and back again: the first and the last reading decide.
+        assert!(exact(StreamPlatform::Youtube, &[995, 1_000, 998]));
+        assert!(exact(StreamPlatform::Twitch, &[11_378, 11_380]));
     }
 
     #[test]
