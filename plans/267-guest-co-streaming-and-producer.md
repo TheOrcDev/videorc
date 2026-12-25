@@ -486,6 +486,15 @@ Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
   Errors to the guest are fixed sentences, so the page can't be used to probe
   a network.
 
+**A limit on managed shows, accepted for the first version.** We check a Custom
+RTMP name when it is saved and again right before each start. LiveKit then looks
+the name up itself. A name that changes after our check, or a redirect LiveKit's
+client may follow, is therefore not refused by us. It can reach LiveKit's own
+network only, never our servers or a key, and LiveKit takes any address from any
+of its customers. If a review finds a way from there to our servers or keys,
+Custom RTMP is left out of the first version. On our own nodes this limit does
+not exist: the runner connects only to the addresses it has just checked.
+
 ### Managed shows (web)
 
 1. The host's Go Live runs as today. Then, holding the same per-show lease, one
