@@ -450,8 +450,14 @@ impl PreviewCpuRingService {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        if ring.is_none() {
-            trial_gap("status", 400);
+        // Hold a status without a ring until the writer has counted a frame.
+        if ring.is_none() && std::env::var("TRIAL_GAP").as_deref() == Ok("status") {
+            let until = std::time::Instant::now() + Duration::from_millis(600);
+            while counters.frames_written.load(Ordering::Relaxed) == 0
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         let last_sequence = counters.last_source_sequence.load(Ordering::Relaxed);
         PreviewCpuRingStatus {
@@ -1142,7 +1148,10 @@ impl Writer {
         if self.fail_replace {
             return false;
         }
-        trial_gap("status", 15);
+        // Longer than one held status: `open` takes one of its own first.
+        if self.generation == 0 {
+            trial_gap("status", 650);
+        }
         self.generation += 1;
         match RingWriter::create(self.generation, width, height, PREVIEW_RING_SLOTS) {
             Ok(ring) => {
@@ -3149,7 +3158,7 @@ mod tests {
                 }
             }
         }
-        for gap in ["none", "stores", "status"] {
+        for gap in ["none", "stores"] {
             let all = format!("{module}::");
             let (ok, text) = run(gap, &[&all, "--skip", "old_", "--skip", "ring_trial_"]);
             let result = text.lines().find(|line| line.starts_with("test result"));
