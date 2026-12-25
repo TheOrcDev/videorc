@@ -1888,9 +1888,10 @@ async fn supervise_role(
             end_reason = Some(SourceIsoEarlyEnd::Shed.reason(&writer.subject));
             break;
         }
-        if let Some(error) =
-            role_audio_tap(&taps, writer.file).and_then(SourceAudioTap::terminal_failure)
-        {
+        if let Some(error) = role_audio_tap(&taps, writer.file).and_then(|tap| {
+            let stopping = stop.load(std::sync::atomic::Ordering::Acquire);
+            tap.failure_while_recording(stopping)
+        }) {
             failure = Some(format!("{} audio failed: {error}", writer.subject));
             break;
         }

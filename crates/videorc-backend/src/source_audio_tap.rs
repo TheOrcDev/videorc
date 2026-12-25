@@ -171,6 +171,18 @@ impl SourceAudioTap {
             .clone()
     }
 
+    /// The failure that ends the file at once. After Stop FFmpeg may already
+    /// have all its sound and be gone before the file's end is set, so from
+    /// then on [`Self::failure_after_end`] judges instead. Linux asks here
+    /// until its supervisor has seen the Stop.
+    pub fn failure_while_recording(&self, stopping: bool) -> Option<String> {
+        self.failure_while_recording_on(stopping, cfg!(target_os = "linux"))
+    }
+
+    fn failure_while_recording_on(&self, stopping: bool, linux: bool) -> Option<String> {
+        self.terminal_failure().filter(|_| linux || !stopping)
+    }
+
     /// The failure once the file's end is set. FFmpeg leaves as soon as it has
     /// the sound for the last picture, often before the tap has written all of
     /// its own. Its exit status and the file's length then tell whether the file
@@ -182,6 +194,8 @@ impl SourceAudioTap {
     }
 
     fn failure_after_end_on(&self, linux: bool) -> Option<String> {
+        // The error first: the writer sets `reader_left` before it.
+        let failure = self.terminal_failure()?;
         let left = self.reader_left.load(Ordering::Acquire);
         let ffmpeg_tells = if linux {
             left || self.forced.load(Ordering::Acquire)
@@ -189,7 +203,7 @@ impl SourceAudioTap {
             left && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
                 >= self.needed_frames.load(Ordering::Acquire)
         };
-        self.terminal_failure().filter(|_| !ffmpeg_tells)
+        (!ffmpeg_tells).then_some(failure)
     }
 
     pub fn path(&self) -> &Path {
@@ -726,6 +740,26 @@ mod tests {
         tap.taken_bytes.store(u64::MAX, Ordering::Release);
         tap.reader_left.store(true, Ordering::Release);
         *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+        assert!(tap.failure_after_end_on(false).is_some());
+    }
+
+    #[test]
+    fn a_muxer_that_left_at_stop_is_judged_by_the_files_end() {
+        let (tap, _receiver) = queued_test_tap();
+        tap.taken_bytes
+            .store(48_000 * STEREO_F32_FRAME_BYTES, Ordering::Release);
+        tap.reader_left.store(true, Ordering::Release);
+        *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+        // Before Stop nobody may leave; Linux asks until it has seen the Stop.
+        for linux in [false, true] {
+            assert!(tap.failure_while_recording_on(false, linux).is_some());
+        }
+        assert!(tap.failure_while_recording_on(true, true).is_some());
+        assert_eq!(tap.failure_while_recording_on(true, false), None);
+        // Then the file's end decides, and a short sound still fails.
+        tap.file_needs_frames(48_000);
+        assert_eq!(tap.failure_after_end_on(false), None);
+        tap.file_needs_frames(48_001);
         assert!(tap.failure_after_end_on(false).is_some());
     }
 
