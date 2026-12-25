@@ -21,6 +21,11 @@ const optionalMs = (value) => (value === 'n/a' ? null : Number.parseInt(value, 1
  * The encoder's final counters out of one accounting line, by their
  * `diagnostics.stats` names, or null when any part of them is missing: a
  * changed line must fail the run, never read as zeros.
+ *
+ * With separate record and stream encoders the line counts pressure, skips and
+ * gaps over both, but submitted and encoded pictures for the recording alone.
+ * `separateLegs` says so, and the recording's own counts stay out: under the
+ * `diagnostics.stats` names they would read as both encoders' totals.
  */
 export function parseFinalBridgeCounters(message) {
   const text = typeof message === 'string' ? message : ''
@@ -28,13 +33,15 @@ export function parseFinalBridgeCounters(message) {
     /output pressure: depth \d+ \(high-water (\d+)\), oldest \S+ \(high-water (n\/a|\d+ms)\), last progress [^,]+, pressure (\d+) \/ recoveries (\d+) \/ pre-encode skips (\d+) \/ schedule gaps (\d+)ms, stages [^,]+, encoded-AU drops (\d+)/
   )
   const submitted = text.match(
-    /submitted(?: \(recording leg\))?: \d+ \(mf \d+\), coalesced-dropped (\d+), encoder-dropped (\d+)/
+    /submitted( \(recording leg\))?: \d+ \(mf \d+\), coalesced-dropped (\d+), encoder-dropped (\d+)/
   )
   const encoded = text.match(
     /encoded output(?: \(recording leg\))?: (\d+) frames \(\d+ bytes, (\d+) errors\)/
   )
   if (!pressure || !submitted || !encoded) return null
+  const separateLegs = submitted[1] !== undefined
   return {
+    separateLegs,
     encoderBridgeOutputQueueHighWaterFrames: Number(pressure[1]),
     encoderBridgeOutputQueueOldestFrameAgeHighWaterMs: optionalMs(pressure[2]),
     encoderBridgeOutputQueueCapacityPressureEvents: Number(pressure[3]),
@@ -42,18 +49,21 @@ export function parseFinalBridgeCounters(message) {
     encoderBridgeOutputPreEncodeSkippedFrames: Number(pressure[5]),
     encoderBridgeScheduleSkippedMs: Number(pressure[6]),
     encoderBridgeEncodedAccessUnitDroppedFrames: Number(pressure[7]),
-    encoderBridgeOutputQueueDroppedFrames: Number(submitted[1]),
-    encoderBridgeDroppedFrames: Number(submitted[2]),
-    encoderBridgeEncodedOutputFrames: Number(encoded[1]),
-    encoderBridgeEncodedOutputErrors: Number(encoded[2])
+    ...(separateLegs
+      ? {}
+      : {
+          encoderBridgeOutputQueueDroppedFrames: Number(submitted[2]),
+          encoderBridgeDroppedFrames: Number(submitted[3]),
+          encoderBridgeEncodedOutputFrames: Number(encoded[1]),
+          encoderBridgeEncodedOutputErrors: Number(encoded[2])
+        })
   }
 }
 
 /** The final counters in a session's health events, or null. */
 export function finalBridgeCountersFromEvents(events, sessionId) {
   const event = (Array.isArray(events) ? events : []).find(
-    (entry) =>
-      entry?.code === FRAME_ACCOUNTING_CODE && (!entry.sessionId || entry.sessionId === sessionId)
+    (entry) => entry?.code === FRAME_ACCOUNTING_CODE && entry.sessionId === sessionId
   )
   return event ? parseFinalBridgeCounters(event.message) : null
 }
@@ -87,15 +97,17 @@ export async function readFinalBridgeCounters({
 
 /**
  * Where a file's missing pictures went: skipped one by one while the encoder
- * was full, left out in one gap after a stall of 2 s or more, or neither (a
- * loss no counter names). `notCounted` is negative when more was counted than
+ * was full, left out in gaps because the recording was 2 s or more behind, or
+ * neither (a loss no counter names). `notCounted` is negative when more was counted than
  * is missing, as when the last ticks before Stop were skipped. Null without
- * frame counts.
+ * frame counts, and with separate record and stream encoders: their skips are
+ * counted together, so they don't explain the recording's file.
  */
 export function explainMissingPictures({ metrics, counters, fps }) {
   const expected = metrics?.expectedFrames
   const observed = metrics?.observedFrames
   if (!Number.isInteger(expected) || !Number.isInteger(observed) || !(fps > 0)) return null
+  if (counters?.separateLegs) return null
   const skipped = counters?.encoderBridgeOutputPreEncodeSkippedFrames ?? 0
   const stallGapMs = counters?.encoderBridgeScheduleSkippedMs ?? 0
   const stallGapPictures = Math.round((stallGapMs * fps) / 1000)

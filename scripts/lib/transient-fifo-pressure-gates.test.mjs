@@ -79,7 +79,7 @@ describe('transient VideoToolbox FIFO pressure gate', () => {
     // The 60 pictures of the gap are explained, so the only failure is the gap.
     assert.deepEqual(failures, [
       'transient FIFO pressure let the recording fall 2 s behind: ' +
-        '2000ms of pictures were left out in one gap'
+        '2000ms of pictures were left out in stall gaps'
     ])
   })
 

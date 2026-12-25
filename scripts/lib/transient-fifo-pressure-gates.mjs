@@ -101,7 +101,7 @@ export function evaluateTransientFifoPressure({
   if (scheduleSkippedMs > 0) {
     failures.push(
       `transient FIFO pressure let the recording fall 2 s behind: ` +
-        `${scheduleSkippedMs}ms of pictures were left out in one gap`
+        `${scheduleSkippedMs}ms of pictures were left out in stall gaps`
     )
   }
   const loss = explainMissingPictures({

@@ -29,6 +29,7 @@ const accounting = (message, sessionId = 'take-1') => ({
 describe('final encoder counters of a take', () => {
   it('reads every counter from the accounting line', () => {
     assert.deepEqual(parseFinalBridgeCounters(line()), {
+      separateLegs: false,
       encoderBridgeOutputQueueHighWaterFrames: 16,
       encoderBridgeOutputQueueOldestFrameAgeHighWaterMs: 528,
       encoderBridgeOutputQueueCapacityPressureEvents: 9,
@@ -43,10 +44,25 @@ describe('final encoder counters of a take', () => {
     })
   })
 
-  it('reads the recording leg of a take with separate encoders, and an unmeasured age', () => {
-    const counters = parseFinalBridgeCounters(line({ leg: ' (recording leg)', oldest: 'n/a' }))
-    assert.equal(counters.encoderBridgeEncodedOutputFrames, 220)
+  it('keeps an unmeasured age apart from zero', () => {
+    const counters = parseFinalBridgeCounters(line({ oldest: 'n/a' }))
     assert.equal(counters.encoderBridgeOutputQueueOldestFrameAgeHighWaterMs, null)
+  })
+
+  it("never passes the recording's own counts off as both encoders' totals", () => {
+    const counters = parseFinalBridgeCounters(line({ leg: ' (recording leg)' }))
+    assert.equal(counters.separateLegs, true)
+    assert.equal(counters.encoderBridgeOutputPreEncodeSkippedFrames, 7)
+    assert.equal('encoderBridgeEncodedOutputFrames' in counters, false)
+    assert.equal('encoderBridgeDroppedFrames' in counters, false)
+    assert.equal(
+      explainMissingPictures({
+        metrics: { expectedFrames: 355, observedFrames: 220 },
+        counters,
+        fps: 60
+      }),
+      null
+    )
   })
 
   it('never reads a changed line as zeros', () => {
@@ -75,6 +91,8 @@ describe('final encoder counters of a take', () => {
       5
     )
     assert.equal(finalBridgeCountersFromEvents(events, 'take-9'), null)
+    const unnamed = { ...accounting(line()), sessionId: undefined }
+    assert.equal(finalBridgeCountersFromEvents([unnamed], 'take-1'), null)
   })
 
   it('waits for the line, and fails when it never comes', async () => {
