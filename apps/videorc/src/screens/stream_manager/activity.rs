@@ -1346,4 +1346,78 @@ mod tests {
             .collect();
         assert_eq!(dest_actions, vec!["Copy"]);
     }
+
+    /// A viewer's message is no row here: it redrew the window all the same
+    /// before W207. What the pane or the window around it says still does.
+    #[gpui::test]
+    fn only_what_the_pane_shows_redraws_it(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let runtime = crate::test_backend::runtime();
+        let _entered = runtime.enter();
+        cx.update(videorc_kit::init);
+        let (_backend, studio) = crate::test_backend::studio_alone();
+        let made = studio.clone();
+        let (pane, window) = cx.add_window_view(move |_, cx| {
+            ActivityPane::new(made.live_chat(), made.dashboard(), cx)
+        });
+        let redraws = std::rc::Rc::new(std::cell::Cell::new(0));
+        window.update(|_, cx| {
+            let redraws = redraws.clone();
+            cx.observe(&pane, move |_, _| redraws.set(redraws.get() + 1))
+                .detach();
+        });
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let say = |id: usize, extra: Value| {
+            let mut message = json!({
+                "id": format!("m{id}"),
+                "platform": "twitch",
+                "sessionId": "s",
+                "authorName": "Ada",
+                "messageText": "hello",
+                "eventType": "message",
+                "receivedAt": now,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            ("liveChat.message", message)
+        };
+        let land = |(event, payload): (&str, Value)| {
+            let event = BackendEvent::Untyped {
+                event: event.into(),
+                payload,
+            };
+            crate::test_backend::land(&studio, event);
+            window.run_until_parked();
+            redraws.replace(0)
+        };
+        land((
+            "liveChat.snapshot",
+            json!({ "sessionId": "s", "providers": [], "messages": [] }),
+        ));
+        land(say(1, json!({})));
+        assert_eq!(land(say(2, json!({}))), 0);
+        let follow = json!({ "eventType": "follow", "details": { "kind": "follow" } });
+        assert_eq!(land(say(3, follow)), 1);
+        assert_eq!(land(say(4, json!({}))), 0);
+        // Its platform joins the filter.
+        assert_eq!(land(say(5, json!({ "platform": "kick" }))), 1);
+        // Neither is a row, but the status bar and Sidekick's cards read them.
+        let removed = json!({ "isDeleted": true, "eventType": "deleted" });
+        assert_eq!(land(say(4, removed)), 1);
+        let provider = json!({
+            "id": "tw", "platform": "twitch", "state": "connected",
+            "read": "ready", "write": "ready", "message": ""
+        });
+        assert_eq!(land(("liveChat.providerStatus", provider)), 1);
+        assert_eq!(land(say(6, json!({}))), 0);
+        assert_eq!(
+            pane.read_with(window, |pane, _| (pane.items.len(), pane.messages.len())),
+            (1, 6)
+        );
+        // The follow's "just now" still turns into "1 min ago".
+        window.executor().advance_clock(Duration::from_secs(61));
+        window.run_until_parked();
+        assert!(redraws.get() >= 1);
+    }
 }

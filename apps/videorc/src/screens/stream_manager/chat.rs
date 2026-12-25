@@ -4214,3 +4214,6 @@ mod tests {
         assert!(!cohost_act_awaits_result("not-found"));
     }
 }
+
+#[cfg(test)]
+mod follow_tests;
