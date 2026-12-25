@@ -34,6 +34,7 @@ use super::source_selection::{
 use super::{Connection, Inner, Studio, StudioBackend};
 use crate::cameras::options::{box_id, camera_reset_patch, patch_for_camera, patch_for_main};
 use crate::client::RpcError;
+use crate::editor::inspector::copy::VISIBILITY_LOCK_REASON;
 use crate::editor::inspector::normalize_camera_look;
 use crate::editor::stage::{CommitOutcome, StageRect};
 use crate::log::Logger;
@@ -1099,7 +1100,8 @@ impl<B: StudioBackend> Studio<B> {
     ///
     /// W162: hiding the screen ends its capture, and showing it starts the
     /// same screen again. A screen that is gone stays hidden, never replaced
-    /// by the one that stands in for it.
+    /// by the one that stands in for it. One Show or Hide of the screen at a
+    /// time, and none once a start has read what it captures.
     pub async fn set_source_visible(&self, source_id: &str, visible: bool) -> bool {
         let is_screen = self.lock().sources.scene.as_ref().is_some_and(|scene| {
             scene.sources.iter().any(|source| {
@@ -1111,10 +1113,8 @@ impl<B: StudioBackend> Studio<B> {
             })
         });
         if is_screen && visible {
-            if self.screen_stand_in().is_some() {
-                // It may be back since the last look.
-                self.reconcile_working_sources().await;
-            }
+            // It may be gone, or back, since the last look.
+            self.reconcile_working_sources().await;
             if let Some(stand_in) = self.screen_stand_in() {
                 self.post(vec![NoticeCommand::Show(
                     ToastRequest::warning(SCREEN_NOT_SHOWN)
@@ -1124,6 +1124,18 @@ impl<B: StudioBackend> Studio<B> {
                 )]);
                 return false;
             }
+        }
+        let in_turn = if is_screen {
+            Some(self.screen_visibility_lock.lock().await)
+        } else {
+            None
+        };
+        if is_screen && self.session_holds_captures() && !self.lock().session.start_waits() {
+            self.report_scene_error(Failure::Sentence {
+                text: VISIBILITY_LOCK_REASON,
+                warning: true,
+            });
+            return false;
         }
         let before = {
             let mut guard = self.lock();
@@ -1202,6 +1214,8 @@ impl<B: StudioBackend> Studio<B> {
             let now = (self.config.clock)();
             inner.commit_editor_layout(patch, &now, &self.config.logger)
         };
+        // Before the capture: a share dialog can hold that for minutes.
+        drop(in_turn);
         self.publish();
         let saved = async {
             if kept {

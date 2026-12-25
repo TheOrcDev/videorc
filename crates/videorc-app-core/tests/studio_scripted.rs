@@ -117,6 +117,8 @@ struct Script {
     /// S1.6b part 3c: `scene.layout.apply_*` waits for a permit here when
     /// set.
     apply_gate: Option<Arc<Semaphore>>,
+    /// W162: a Show or Hide waits for a permit here when set.
+    visibility_gate: Option<Arc<Semaphore>>,
     /// The next commits fail with this error; `true` lands the scene anyway
     /// (an answer lost on its way back).
     apply_failures: VecDeque<(RpcError, bool)>,
@@ -735,8 +737,17 @@ impl StudioBackend for Scripted {
         if let (true, Some(gate)) = (applying, gate) {
             gate.acquire().await.unwrap().forget();
         }
-        if matches!(method, "cameras.ready.set" | "compositor.cameraCut") {
+        if matches!(
+            method,
+            "cameras.ready.set" | "compositor.cameraCut" | "scene.source.visibility.update"
+        ) {
             self.note(method);
+        }
+        let visibility_gate = (method == "scene.source.visibility.update")
+            .then(|| self.script.lock().unwrap().visibility_gate.clone())
+            .flatten();
+        if let Some(gate) = visibility_gate {
+            gate.acquire().await.unwrap().forget();
         }
         let ready_gate = (method == "cameras.ready.set")
             .then(|| self.script.lock().unwrap().ready_gate.take())
@@ -5629,10 +5640,11 @@ async fn a_screen_its_scene_hides_has_no_capture_and_show_starts_the_same_one() 
 }
 
 /// W162: launched with the screen hidden, neither the launch nor a recording
-/// opens it; with separate files on, the Screen file still needs it.
+/// opens it; with separate files on, the Screen file still needs it, and a
+/// change of the windows to leave out still reaches its capture.
 #[tokio::test]
 async fn a_hidden_screen_stays_closed_at_launch_and_through_a_recording() {
-    for (separate_files, starts) in [(false, 0), (true, 1)] {
+    for (separate_files, starts) in [(false, 0), (true, 2)] {
         let mut config = capture_config_with_camera();
         config["layout"] = json!({ "sourceVisibility": { "camera": true, "capture": false } });
         config["separateSourceRecordings"] =
@@ -5643,11 +5655,51 @@ async fn a_hidden_screen_stays_closed_at_launch_and_through_a_recording() {
         assert_eq!(studio.start_recording().await, StartOutcome::Started);
         studio.set_protected_overlay_window_ids(vec![40]).await;
         assert_eq!(
-            backend.count("preview.screen.start").min(1),
+            backend.count("preview.screen.start"),
             starts,
             "separate files: {separate_files}"
         );
     }
+}
+
+/// W162: Record pressed while a Hide is on its way starts with the screen
+/// hidden, and a Show pressed once the start is sent changes nothing.
+#[tokio::test]
+async fn a_start_records_the_hide_before_it_and_refuses_the_show_after_it() {
+    let (backend, studio) = studio_with_a_screen(capture_config_with_camera()).await;
+    let hide_gate = Arc::new(Semaphore::new(0));
+    let start_gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.visibility_gate = Some(hide_gate.clone());
+        script.start_gate = Some(start_gate.clone());
+    });
+    let hiding = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, false).await }
+    });
+    until_count(&backend, "scene.source.visibility.update", 1).await;
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(studio.snapshot().session.start_pending);
+    assert_eq!(backend.count("session.start"), 0, "waits for the Hide");
+
+    hide_gate.add_permits(1);
+    assert!(hiding.await.unwrap());
+    until_count(&backend, "session.start", 1).await;
+    let mut notices = studio.notices();
+    assert!(!studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("scene.source.visibility.update"), 1);
+    assert!(notices.try_recv().is_ok(), "says that it is locked");
+
+    start_gate.add_permits(1);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    let script = backend.script.lock().unwrap();
+    let layout = serde_json::to_value(&script.started_with[0].layout).unwrap();
+    assert_eq!(layout["sourceVisibility"]["capture"], json!(false));
 }
 
 /// W162: a screen that went away while it was hidden stays hidden: Show never

@@ -1124,6 +1124,11 @@ struct Exclusion {
     /// The sources and video the current session's screen capture started
     /// with (`None` when it captures no screen or window).
     session_capture: Option<(SourceSelection, VideoSettings)>,
+    /// W162: the current session records the screen to its own file, whatever
+    /// its scene shows.
+    session_screen_file: bool,
+    /// The current session has a vertical stream beside its program.
+    session_vertical_leg: bool,
     /// The current session's video, whatever it captures (plan 263 R3): a
     /// screen it switches to mid-session runs at it.
     session_video: Option<VideoSettings>,
@@ -1389,18 +1394,36 @@ fn screen_is_put_away(config: &Value) -> bool {
 /// separate Screen file still records it.
 fn session_hides_screen(params: &StartSessionParams) -> bool {
     let layout = |layout: &LayoutSettings| serde_json::to_value(layout).unwrap_or(Value::Null);
-    let separate_files = params
+    !records_screen_file(params)
+        && crate::scenes::v2::layout_hides_screen(&layout(&params.layout))
+        && params
+            .simulcast
+            .as_ref()
+            .is_none_or(|leg| !crate::scenes::v2::layout_draws_screen(&layout(&leg.layout)))
+}
+
+fn records_screen_file(params: &StartSessionParams) -> bool {
+    params
         .output
         .separate_source_recordings
         .as_ref()
-        .is_some_and(|separate| separate.enabled);
-    !separate_files
-        && crate::scenes::v2::layout_hides_screen(&layout(&params.layout))
-        && params.simulcast.as_ref().is_none_or(|leg| {
-            let leg = layout(&leg.layout);
-            crate::scenes::v2::layout_hides_screen(&leg)
-                || !crate::scenes::v2::layout_shows_screen(&leg)
-        })
+        .is_some_and(|separate| separate.enabled)
+}
+
+/// Whether the session's scene hides the screen in every output it has, so its
+/// capture ended with the switch to that scene.
+fn session_put_screen_away(inner: &Inner) -> bool {
+    let vertical_shows_it = || {
+        inner
+            .scenes
+            .on_stream
+            .as_deref()
+            .and_then(|id| inner.stored_scene(id))
+            .is_some_and(|scene| crate::scenes::v2::layout_draws_screen(&scene.vertical))
+    };
+    crate::scenes::v2::layout_hides_screen(&inner.capture.config["layout"])
+        && !inner.exclusion.session_screen_file
+        && !(inner.exclusion.session_vertical_leg && vertical_shows_it())
 }
 
 /// The driver. See the module docs.
@@ -1441,6 +1464,9 @@ pub struct Studio<B: StudioBackend> {
     /// `exclusion_lock`) before any screen start: a late stop never ends the
     /// capture that On or a recording started after it.
     screen_stop_lock: tokio::sync::Mutex<()>,
+    /// W162: held from a screen's Show or Hide until its scene landed, and
+    /// while a start reads what it sends.
+    screen_visibility_lock: tokio::sync::Mutex<()>,
     /// The same for [`PROTECTED_WINDOWS_METHOD`], which never waits for a
     /// filter.
     protected_windows_lock: tokio::sync::Mutex<()>,
@@ -1701,6 +1727,7 @@ impl<B: StudioBackend> Studio<B> {
             stop_lock: tokio::sync::Mutex::new(()),
             exclusion_lock: tokio::sync::Mutex::new(()),
             screen_stop_lock: tokio::sync::Mutex::new(()),
+            screen_visibility_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
             camera_cut_lock: tokio::sync::Mutex::new(()),
@@ -3370,6 +3397,9 @@ impl<B: StudioBackend> Studio<B> {
             self.publish();
             return StartOutcome::Cancelled;
         }
+        // W162: a Show or Hide on its way is in the request; a later one is
+        // refused, so what the request says is what this start captures.
+        let screen_settled = self.screen_visibility_lock.lock().await;
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3465,6 +3495,7 @@ impl<B: StudioBackend> Studio<B> {
                 view.capture_doc["sources"].clone(),
             )
         };
+        drop(screen_settled);
         if let Some(message) = still_finishing {
             return self.refuse_start(message, shown);
         }
@@ -3726,6 +3757,8 @@ impl<B: StudioBackend> Studio<B> {
         let request = {
             let mut inner = self.lock();
             inner.exclusion.session_video = Some(video.clone());
+            inner.exclusion.session_screen_file = records_screen_file(params);
+            inner.exclusion.session_vertical_leg = params.simulcast.is_some();
             if !captures_screen(sources) || session_hides_screen(params) {
                 inner.exclusion.session_capture = None;
                 return;
@@ -5283,8 +5316,8 @@ fn running_screen_params(
         // No status says a capture runs: a session that started on a
         // screen still holds its capture, as before, unless its scene hides
         // the screen now: that ended it.
-        let hidden = crate::scenes::v2::layout_hides_screen(&inner.capture.config["layout"]);
-        return match (&inner.exclusion.session_capture, in_session && !hidden) {
+        let holds_it = in_session && !session_put_screen_away(inner);
+        return match (&inner.exclusion.session_capture, holds_it) {
             (Some((sources, video)), true) => Some(PreviewScreenStartParams {
                 sources: sources.clone(),
                 video: video.clone(),

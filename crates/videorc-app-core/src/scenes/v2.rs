@@ -501,6 +501,11 @@ pub fn layout_hides_screen(layout: &Value) -> bool {
         && layout.pointer("/sourceVisibility/capture") == Some(&Value::Bool(false))
 }
 
+/// The layout puts the screen on the picture.
+pub fn layout_draws_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout) && !layout_hides_screen(layout)
+}
+
 /// The sources a layout has to wait for: a screen it hides counts as Off.
 pub fn sources_in_use(sources: &Value, layout: &Value) -> Value {
     let mut sources = sources.clone();
