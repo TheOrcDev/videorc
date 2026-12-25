@@ -115,9 +115,8 @@ fn camera_at(store: &CompositorFrameStore, across: f64) -> Option<usize> {
 async fn a_cut_lands_on_every_output_on_the_same_tick_and_never_shows_black() {
     let (state, first, second) = two_cameras_on_air().await;
     let outputs = outputs(&state).await;
-    let mut sources = CompositorLiveSources::default();
+    let (mut sources, mut sequence) = first_camera_showing(&state, &outputs).await;
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
-    let mut sequence = 1;
     tick(&state, sequence, &mut sources, &mut cache);
     assert_eq!(camera_in(&outputs.program), Some(1));
     assert_eq!(camera_in(&outputs.vertical), Some(1));
@@ -421,10 +420,9 @@ fn band_width(store: &CompositorFrameStore) -> f64 {
 async fn a_close_up_reaches_every_output_on_one_tick_but_never_the_camera_file() {
     let (state, first, second) = two_cameras_on_air().await;
     let outputs = outputs(&state).await;
-    let mut sources = CompositorLiveSources::default();
+    let (mut sources, mut sequence) = first_camera_showing(&state, &outputs).await;
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
     let widths = || [&outputs.program, &outputs.vertical, &outputs.camera_file].map(band_width);
-    let mut sequence = 1;
     tick(&state, sequence, &mut sources, &mut cache);
     let wide = widths();
     let close = videorc_protocol::cameras::CameraCloseUp {
