@@ -122,9 +122,10 @@ struct BatchState {
     last_shed_at: Option<Instant>,
     /// The newest tick Combined was given out of turn, while it was behind.
     combined_reached: u64,
-    /// The indices the latest gap left out: from the first of them to the one
-    /// its writer went on with (W198).
-    gap: Option<(u64, u64)>,
+    /// The indices recent gaps left out and no member had reached: from the
+    /// first of them to the one the writer went on with (W198). In order, and
+    /// none twice.
+    gaps: VecDeque<(u64, u64)>,
 }
 
 impl BatchState {
@@ -199,9 +200,13 @@ impl BatchState {
     /// leaves a gap and is on time at once; the others were as late as it was a
     /// moment ago, and must not lose a file because it no longer is.
     fn late_by_itself(&self, index: u64) -> u64 {
-        let left_out = self
-            .gap
-            .map_or(0, |(from, to)| to.saturating_sub(index.max(from)));
+        // A shed can take the history back to before a gap.
+        let highest = self.highest_index.unwrap_or(0);
+        let left_out: u64 = self
+            .gaps
+            .iter()
+            .map(|&(from, to)| to.min(highest).saturating_sub(index.max(from)))
+            .sum();
         self.late_by(index).saturating_sub(left_out)
     }
 
@@ -266,7 +271,7 @@ impl SourceIsoBatchStore {
                 fps: 0,
                 last_shed_at: None,
                 combined_reached: 0,
-                gap: None,
+                gaps: VecDeque::new(),
             }),
         }
     }
@@ -449,13 +454,21 @@ impl SourceIsoBatchStore {
     }
 
     /// W198: a writer left the indices from `from` up to `to` out and goes on
-    /// at `to`. Gaps of several writers in the same moment count as one.
+    /// at `to`. Only the ones ahead of every member count: a late writer that
+    /// leaves out what another one has encoded excuses nobody.
     pub fn note_gap(&self, from: u64, to: u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.gap = Some(match state.gap {
-            Some((first, last)) if from < last => (first.min(from), last.max(to)),
-            _ => (from, to),
-        });
+        let ahead = state.highest_index.map_or(0, |highest| highest + 1);
+        let noted = state.gaps.back().map_or(0, |&(_, last)| last);
+        let from = from.max(ahead).max(noted);
+        if from < to {
+            state.gaps.push_back((from, to));
+        }
+        // No member is further behind than a start allows.
+        let oldest = to.saturating_sub(2 * START_LATE_LIMIT_MS * state.fps / 1_000);
+        while state.gaps.front().is_some_and(|&(_, last)| last < oldest) {
+            state.gaps.pop_front();
+        }
     }
 
     /// W135: Stop reached a separate file that is still catching up, further
@@ -475,6 +488,8 @@ impl SourceIsoBatchStore {
                 else {
                     continue;
                 };
+                // Everything it owes, a gap of the others too: this is about
+                // what the drain has time to encode.
                 let late = state.late_by(last);
                 if late * 1_000 > STOP_LATE_LIMIT_MS * state.fps {
                     state.shed_frames[role] = Some(last + 1);
@@ -758,29 +773,55 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_excuses_only_the_ticks_it_left_out() {
-        let excused = |gaps: &[(u64, u64)], index: u64| {
-            let store = one_member_pauses(30, COMBINED, 0, 40);
+    fn a_gap_excuses_only_the_ticks_no_member_had_reached() {
+        let fps = 30;
+        // Every member has read up to 100, then the gaps, then Combined reads
+        // on at `reached`. How many ticks is a member at `index` excused?
+        let excused = |gaps: &[(u64, u64)], reached: u64, index: u64| {
+            let store = one_member_pauses(fps, SCREEN, 100, 100);
             for (from, to) in gaps {
                 store.note_gap(*from, *to);
             }
+            let at = Instant::now();
+            assert!(store.publish(store.membership(), 300, frames(300, at)));
+            store.select(reached, COMBINED, |_| true).unwrap();
             let state = store.state.lock().unwrap();
             state.late_by(index) - state.late_by_itself(index)
         };
-        assert_eq!(excused(&[], 20), 0);
-        assert_eq!(excused(&[(20, 35)], 10), 15, "the whole gap is ahead");
-        assert_eq!(excused(&[(20, 35)], 30), 5, "the rest of it");
-        assert_eq!(excused(&[(20, 35)], 35), 0, "past it");
+        assert_eq!(excused(&[], 116, 101), 0);
         assert_eq!(
-            excused(&[(20, 35), (22, 36)], 10),
-            16,
-            "one moment, one gap"
-        );
-        assert_eq!(
-            excused(&[(5, 15), (20, 35)], 18),
+            excused(&[(101, 116)], 116, 95),
             15,
-            "the latest one counts"
+            "the whole gap is ahead"
         );
+        assert_eq!(excused(&[(101, 116)], 116, 110), 6, "the rest of it");
+        assert_eq!(excused(&[(101, 116)], 116, 116), 0, "past it");
+        // A late writer leaves out what the others have: nobody is excused.
+        assert_eq!(excused(&[(80, 96)], 101, 80), 0);
+        assert_eq!(excused(&[(80, 101)], 101, 91), 0);
+        // Only the part ahead of them counts, whichever gap comes first.
+        assert_eq!(excused(&[(101, 116), (85, 115)], 116, 85), 15);
+        assert_eq!(excused(&[(85, 115), (101, 116)], 116, 85), 15);
+        // A second gap soon after adds to the first.
+        assert_eq!(excused(&[(101, 114), (117, 120)], 120, 100), 16);
+        // Not reached yet, as after a shed that took the history back.
+        assert_eq!(excused(&[(101, 116)], 101, 95), 0);
+    }
+
+    /// Combined is on time and two files are not. The gap one of them takes
+    /// must not keep the other.
+    #[test]
+    fn a_gap_of_a_late_file_does_not_excuse_another_late_file() {
+        let store = one_member_pauses(30, SCREEN, 92, 100);
+        store.note_gap(80, 100);
+        assert!(store.select(93, SCREEN, |_| true).unwrap().is_some());
+        let at = Instant::now();
+        assert!(store.publish(store.membership(), 111, frames(111, at)));
+        store.select(101, COMBINED, |_| true).unwrap();
+        store.select(102, COMBINED, |_| true).unwrap();
+        // 8 ticks late, past the limit.
+        assert_eq!(store.select(94, SCREEN, |_| true).unwrap_err(), LEFT_BATCH);
+        assert_eq!(separate_files(&store), ALL[2..]);
     }
 
     #[test]

@@ -17776,6 +17776,11 @@ mod tests {
     /// Runs the writer's schedule against a fake encoder that holds each
     /// submission for `cost(now, files shed so far)`. The compositor keeps up:
     /// picture `n` is ready at tick `n`, and a late tick gets the newest one.
+    /// A sleep ends 4 ms late, which is no lag: the loop measures that after
+    /// the work, against the next tick.
+    ///
+    /// This is a submission that blocks, the only way the writer falls behind.
+    /// A full queue is not: it skips the tick at once and keeps the schedule.
     fn fake_take(
         fps: u32,
         gap_limit: Duration,
@@ -17799,7 +17804,9 @@ mod tests {
             }
             next_frame_at += gap;
             index += plan.reanchor_skipped_intervals;
-            now = now.max(next_frame_at);
+            if now < next_frame_at {
+                now = next_frame_at + Duration::from_millis(4);
+            }
             next_frame_at += interval;
             let picture = (now.as_nanos() / interval.as_nanos()) as u64;
             let ms = |ticks: u64| (interval * ticks as u32).as_millis();
@@ -17833,7 +17840,6 @@ mod tests {
             let take = |gap_limit| fake_take(fps, gap_limit, |_, _| Duration::from_millis(cost_ms));
             let before = take(OLD_GAP_LIMIT);
             let after = take(ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
-            println!("{output}: before {before:?}, after {after:?}");
             assert!((2_000..2_100).contains(&before.longest_hole), "{output}");
             assert!((1_900..2_000).contains(&before.off_sound), "{output}");
             assert!((500..600).contains(&after.longest_hole), "{output}");
@@ -17875,25 +17881,32 @@ mod tests {
     }
 
     /// Separate files make way as early as before, however slow the encoder:
-    /// its lag alone would be over the line too briefly at half speed.
+    /// its lag alone would be over the line too briefly at half speed. And no
+    /// more of them, also when a shed relieves the encoder only a little.
     #[test]
     fn separate_files_make_way_for_a_slow_encoder_as_before() {
         for fps in [30, 60] {
             let interval_us = 1_000_000 / u64::from(fps);
             for speed_percent in [95, 90, 80, 70, 60, 50, 30] {
-                for enough in [1, 2] {
+                for (enough, busy_percent) in [(1, 60), (2, 60), (1, 85), (2, 85), (1, 95), (2, 95)]
+                {
                     let take = |gap_limit| {
                         fake_take(fps, gap_limit, |_, shed| {
                             let slow = interval_us * 100 / speed_percent;
-                            let relieved = interval_us * 60 / 100;
+                            let relieved = interval_us * busy_percent / 100;
                             Duration::from_micros(if shed < enough { slow } else { relieved })
                         })
                     };
                     let before = take(OLD_GAP_LIMIT);
                     let after = take(ENCODER_BRIDGE_STALL_REANCHOR_THRESHOLD);
-                    let case = format!("{fps} fps at {speed_percent} %, {enough} to go");
-                    assert_eq!(after.sheds.len(), enough, "{case}");
-                    assert_eq!(after.sheds, before.sheds, "{case}");
+                    let case = format!(
+                        "{fps} fps at {speed_percent} %, {enough} to go, then {busy_percent} % busy"
+                    );
+                    assert_eq!(after.sheds[..enough], before.sheds[..enough], "{case}");
+                    assert!(after.sheds.len() <= before.sheds.len(), "{case}");
+                    if busy_percent == 60 {
+                        assert_eq!(after.sheds.len(), enough, "{case}");
+                    }
                     assert!(after.off_sound <= before.off_sound, "{case}");
                 }
             }
