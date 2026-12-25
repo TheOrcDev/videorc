@@ -182,55 +182,81 @@ fn should_skip_camera_capture_cpu_copy(zero_copy_source_handle_available: bool) 
 #[cfg(target_os = "macos")]
 use crate::metal_compositor::source_zerocopy_enabled;
 
-/// Plan 258 S3: put the layout's camera background (the renderer injects
-/// the selected camera's at the output boundary) on a camera session's
-/// stage. A picture resolves through the managed background registry; one
-/// that does not resolve still arms, and its cover shows the neutral ground.
-/// An effect the camera has under its other id stays on (plan 279).
+/// Plan 258 S3: put the camera's own background on its session's stage: what
+/// the app last said about this camera, whatever layout it is started, restarted
+/// or shown with (plan 279). `layout` counts only for a camera the app has said
+/// nothing about yet. A picture resolves through the managed background
+/// registry; one that does not resolve still arms, and its cover shows the
+/// neutral ground.
 pub(crate) fn apply_camera_background_to_shared(
     state: &AppState,
     camera_id: &str,
     shared: &Arc<StdMutex<PreviewCameraShared>>,
     layout: &LayoutSettings,
 ) {
+    let look = state.cameras.look_or(camera_id, layout);
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last_guard
+        .watch(camera_id, look.plain);
     effect_stage::arm_camera_background(
         &state.resource_authority,
         shared,
-        state.cameras.background_for(camera_id, layout).as_ref(),
-        layout.camera_mirror,
+        look.background.as_ref(),
+        look.mirror,
     );
 }
 
-/// Plan 258 S3: a committed layout's camera background reaches the live
-/// camera even when the commit does not restart or reuse it (a scene
-/// switch mid-session leaves the camera alone). It is `camera_id`'s, the
-/// camera the committed scene shows: with several cameras open (plan 279)
-/// it must never be put on another one, whose own effect it would replace.
+/// The app's word about `camera_id`, in a layout it made for that camera: kept
+/// for every later start, and on the running session now. No camera, no word:
+/// with several open (plan 279) a background must never land on another one.
+#[cfg(test)]
 pub(crate) async fn apply_camera_background(
     state: &AppState,
     camera_id: Option<&str>,
     layout: &LayoutSettings,
 ) {
-    let running = state
-        .cameras
-        .entry_showing(camera_id)
-        .lock()
-        .await
+    let Some(camera_id) = camera_id else { return };
+    state.cameras.note_background(camera_id, layout);
+    renew_camera_background(state, camera_id, layout).await;
+}
+
+/// The app's word about `camera_id`, in a layout it made for that camera. An
+/// effect it names starts now: what comes next may wait for a source, or fail,
+/// and until the effect runs the last guard shows nothing but its ground. An
+/// Off waits for the commit it came with.
+pub(crate) async fn note_camera_background(
+    state: &AppState,
+    camera_id: &str,
+    layout: &LayoutSettings,
+) {
+    state.cameras.note_background(camera_id, layout);
+    if state.cameras.wants_effect(camera_id) {
+        renew_camera_background(state, camera_id, layout).await;
+    }
+}
+
+/// Plan 258 S3: a commit reaches the live camera's stage even when it does not
+/// restart or reuse the camera (a scene switch mid-session leaves it alone).
+/// The camera gets its own background, never the layout's
+/// ([`apply_camera_background_to_shared`]). The entry stays held, so of two at
+/// once the last one puts the newest word on.
+pub(crate) async fn renew_camera_background(
+    state: &AppState,
+    camera_id: &str,
+    layout: &LayoutSettings,
+) {
+    let camera = state.cameras.entry_showing(Some(camera_id));
+    let slot = camera.lock().await;
+    // By either id: an effect turned on under the camera's new id must reach
+    // the session that runs under the old one.
+    if let Some(active) = slot
         .active
         .as_ref()
-        // By either id: an effect turned on under the camera's new id must
-        // reach the session that runs under the old one.
-        .filter(|active| {
-            camera_id
-                .is_none_or(|camera_id| state.cameras.same_camera(&active.camera_id, camera_id))
-        })
-        .map(|active| (active.camera_id.clone(), Arc::clone(&active.shared)));
-    if let Some(camera_id) = camera_id {
-        state.cameras.note_background(camera_id, layout);
-    }
-    if let Some((running_id, shared)) = running {
-        let camera_id = camera_id.unwrap_or(&running_id);
-        apply_camera_background_to_shared(state, camera_id, &shared, layout);
+        .filter(|active| state.cameras.same_camera(&active.camera_id, camera_id))
+    {
+        apply_camera_background_to_shared(state, camera_id, &active.shared, layout);
     }
 }
 
@@ -258,6 +284,10 @@ async fn record_camera_source_stats(
 /// Plan 258 S3: the camera effect stage at this module's publish points.
 #[path = "camera_effect_stage.rs"]
 pub(crate) mod effect_stage;
+
+/// Plan 279: no plain picture of a camera with an effect leaves this module.
+#[path = "camera_guard.rs"]
+pub(crate) mod guard;
 
 /// Plan 278 F1: reading a camera's newest frame, beside the compositor.
 #[path = "camera_frames.rs"]
@@ -832,7 +862,7 @@ impl PreviewCameraFrameSource {
             Err(TryLockError::WouldBlock) => return Err(()),
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
-        let frame = guard.frame_store.on_show();
+        let frame = guard.on_show();
         Ok(frame.map(|frame| (frame, self.layout.clone())))
     }
 
@@ -844,7 +874,6 @@ impl PreviewCameraFrameSource {
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .frame_store
             .on_show()?;
         Some((frame, self.layout.clone()))
     }
@@ -855,8 +884,7 @@ impl PreviewCameraFrameSource {
         self.shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .frame_store
-            .latest()
+            .newest()
     }
 }
 
@@ -878,6 +906,8 @@ pub struct PreviewCameraShared {
     /// Plan 258 S3: the camera effect stage. Kept behind this lock, so the
     /// store's lock is the stage's: a raw publish and an arm never race.
     effect: effect_stage::CameraEffectStage,
+    /// Plan 279: what every frame passes on its way out of `frame_store`.
+    last_guard: guard::LastGuard,
     /// Plan 278 D2: small grey copies from before the effect, made only while
     /// somebody reads them. Never in `frame_store`, so no output can draw one.
     grey_tap: camera_frames::GreyTap,
@@ -962,6 +992,18 @@ impl PreviewCameraShared {
             frame_store: FrameStore::new_with_surface_backing_tracker(1, tracker),
             ..Self::default()
         }
+    }
+
+    /// The frame an output shows now, past the last guard.
+    fn on_show(&mut self) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
+        let frame = self.frame_store.on_show()?;
+        Some(self.last_guard.pass(frame))
+    }
+
+    /// The camera's newest frame, past the last guard.
+    fn newest(&mut self) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
+        let frame = self.frame_store.latest()?;
+        Some(self.last_guard.pass(frame))
     }
 
     /// The camera's newest frame, once an output has one to show: a camera held
@@ -1269,7 +1311,35 @@ fn camera_start_rejected_for_shutdown(mut status: PreviewCameraStatus) -> Previe
     status
 }
 
+/// The app's own start. Its layout is the app's word about the camera it names.
+/// No other start is: they pass a layout kept from before, or one that was made
+/// for another camera, and the camera keeps the background it has.
 pub async fn start_preview_camera(
+    state: AppState,
+    params: PreviewCameraStartParams,
+) -> PreviewCameraStatus {
+    note_started_camera(&state, &params).await;
+    reopen_preview_camera(state, params).await
+}
+
+async fn note_started_camera(state: &AppState, params: &PreviewCameraStartParams) {
+    if let Some(camera_id) = params.sources.camera_id.as_deref() {
+        note_camera_background(state, camera_id, &params.layout).await;
+    }
+}
+
+/// [`start_preview_camera`], waiting for the outcome on every system.
+#[cfg(test)]
+pub(crate) async fn start_preview_camera_and_wait(
+    state: AppState,
+    params: PreviewCameraStartParams,
+) -> PreviewCameraStatus {
+    note_started_camera(&state, &params).await;
+    reopen_preview_camera_and_wait(state, params).await
+}
+
+/// The backend starts the camera again with a layout it kept.
+pub(crate) async fn reopen_preview_camera(
     state: AppState,
     params: PreviewCameraStartParams,
 ) -> PreviewCameraStatus {
@@ -1283,7 +1353,7 @@ pub async fn start_preview_camera(
 /// the command budget on every platform, where the public command on Windows
 /// replies at admission (`public_camera_start_wait`), so a DirectShow camera
 /// still opening would read as `Starting` and refuse the take.
-pub(crate) async fn start_preview_camera_and_wait(
+pub(crate) async fn reopen_preview_camera_and_wait(
     state: AppState,
     params: PreviewCameraStartParams,
 ) -> PreviewCameraStatus {
@@ -2263,6 +2333,8 @@ async fn start_registered_preview_camera(
                 )
             };
             let capture_target = camera_capture_target_dimensions(&params.layout, &params.video);
+            #[cfg(test)]
+            state.cameras.test_before_install().await;
             let installed = {
                 let mut slot = start_lease.camera.lock().await;
                 let pending_matches = slot
@@ -2279,6 +2351,9 @@ async fn start_registered_preview_camera(
                 {
                     false
                 } else {
+                    // What the app said while the camera opened, before
+                    // anybody can read a frame of it.
+                    apply_camera_background_to_shared(&state, &camera_id, &shared, &params.layout);
                     let mut owned = slot
                         .pending_native
                         .take()
@@ -4135,10 +4210,10 @@ pub async fn latest_preview_camera_png(
         let shared = Arc::clone(&active.shared);
         let layout = active.layout.clone();
         drop(slot);
-        let guard = shared
+        let mut guard = shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        (guard.frame_store.latest()?, layout)
+        (guard.newest()?, layout)
     };
 
     let max_width = preview_camera_png_max_width(requested_max_width);
@@ -4190,7 +4265,7 @@ pub async fn latest_camera_picture(
 async fn latest_camera_bmp(
     slot: tokio::sync::OwnedMutexGuard<PreviewCameraRuntime>,
     requested_max_width: Option<u32>,
-    cursor: Option<PreviewBmpCursor>,
+    mut cursor: Option<PreviewBmpCursor>,
     format: crate::preview_bmp::PreviewFrameFormat,
 ) -> Option<LatestPreviewBmpPoll> {
     let (generation, frame, shared, raw_epoch) = {
@@ -4198,10 +4273,15 @@ async fn latest_camera_bmp(
         let generation = slot.run_id.clone()?;
         let shared = Arc::clone(&active.shared);
         drop(slot);
-        let guard = shared
+        let mut guard = shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let frame = guard.frame_store.latest()?;
+        let frame = guard.newest()?;
+        // The last guard's ground has the number of the frame it stands in for,
+        // and the client may have that one: it is never "unchanged".
+        let replaced =
+            (guard.frame_store.latest()).is_some_and(|newest| newest.as_ptr() != frame.as_ptr());
+        cursor = cursor.filter(|_| !replaced);
         let raw_epoch = guard.effect.raw_read_epoch();
         drop(guard);
         (generation, frame, shared, raw_epoch)
@@ -4222,7 +4302,11 @@ async fn latest_camera_bmp(
         // Plan 258 S5 (D2): a frame read while the stage was off is raw. If
         // an effect armed while it was being copied, arming replaced it in
         // the store, so this copy must never be served: the next poll reads
-        // the cover. Checked after the copy, under the store's lock.
+        // the cover. Checked after the copy, under the store's lock. The same
+        // for one the last guard would replace by now.
+        if guard::must_hide(&frame) {
+            return None;
+        }
         if let Some(epoch) = raw_epoch {
             let guard = shared
                 .lock()
@@ -6930,7 +7014,7 @@ fn publish_srt_frame(
         }
         return false;
     }
-    guard.frame_store.publish_with_source_handles(
+    let frame = guard.frame_store.publish_with_source_handles(
         sequence,
         width,
         height,
@@ -6940,6 +7024,9 @@ fn publish_srt_frame(
         None,
         pixel_buffer,
     );
+    if picture == SrtPicture::Still {
+        frame.mark_camera_picture(crate::frame_store::CameraPicture::Safe);
+    }
     let publish_ms = started_at.elapsed().as_secs_f64() * 1000.0;
     guard
         .capture_timings

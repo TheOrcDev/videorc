@@ -715,6 +715,10 @@ pub async fn apply_source_device_switch_live(
         } else {
             params.sources.window_id.or(params.sources.screen_id)
         };
+        // This layout was made for the picked camera.
+        let camera = camera_changed.then_some(crate::live_source_switch::PickedCamera {
+            background: params.layout.camera_background,
+        });
         let result = crate::live_source_switch::switch(
             state,
             crate::live_source_switch::SourceSwitchParams {
@@ -724,6 +728,7 @@ pub async fn apply_source_device_switch_live(
                 kind,
                 device_id,
                 protected_overlay_window_ids: params.protected_overlay_window_ids,
+                camera,
             },
         )
         .await
@@ -859,6 +864,13 @@ pub(crate) async fn switch_session_video_source(
     let target_sources = edit_source_selection(&previous, request);
     let mut edit = original.clone();
     edit.patch(request.kind, request.device_id.as_deref(), &target_sources);
+    let picked_camera = request
+        .device_id
+        .as_deref()
+        .filter(|_| request.kind == SourceKind::Camera);
+    if let Some(camera_id) = picked_camera {
+        edit.dress(&state.cameras, camera_id);
+    }
     let needs = source_edit_needs(&edit);
     let mut preparation_needs = needs;
     match request.kind {
@@ -880,7 +892,7 @@ pub(crate) async fn switch_session_video_source(
     });
     let params = SceneConfigParams {
         sources: target_sources.clone(),
-        layout: original.layout().clone(),
+        layout: edit.layout().clone(),
         video,
         background: original.primary().background.clone(),
         protected_overlay_window_ids: request.protected_overlay_window_ids.clone(),
@@ -972,6 +984,7 @@ pub(crate) async fn switch_session_video_source(
                 }
                 let restore = SceneConfigParams {
                     sources: previous.clone(),
+                    layout: original.layout().clone(),
                     ..params.clone()
                 };
                 let restored = async {
@@ -1044,6 +1057,10 @@ pub(crate) async fn switch_session_video_source(
         }
         if !compositor.source_edit_is_current(&original) {
             bail!("The scene changed while this source was preparing.");
+        }
+        if let Some(camera_id) = picked_camera {
+            // Once more: the app may have said something while it opened.
+            edit.dress(&state.cameras, camera_id);
         }
         let committed_layout = edit.layout().clone();
         let (status, snapshot) = {
@@ -1282,6 +1299,12 @@ async fn apply_scene_transaction(
         Some(&params.sources),
     )
     .await?;
+    // The app made this layout for the camera its own sources name. Noted once,
+    // now: the starts and the commit below read it back, so what the app says
+    // while they wait is not lost.
+    if let Some(camera_id) = target_sources.camera_id.as_deref() {
+        crate::preview_camera::note_camera_background(state, camera_id, &params.layout).await;
+    }
     let session_active = state.recording.lock().await.is_some();
     // Plan 216 D1: readiness covers only composition additions. Retention
     // owns intent/retirement only; `needs` alone owns readiness and resync.
@@ -2716,6 +2739,9 @@ pub async fn commit_idle_scene_with_layout(
     message: Option<String>,
     sources: &SourceSelection,
 ) -> Result<SceneCommitStatus> {
+    if let Some(camera_id) = sources.camera_id.as_deref() {
+        state.cameras.note_background(camera_id, &layout);
+    }
     let now_millis = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
     commit_scene_with_layout_at_time_with_policy(
         state,
@@ -2777,14 +2803,16 @@ async fn commit_scene_with_layout_at_time_with_policy(
         return Err(IdleSceneReloadSuperseded.into());
     }
     // Plan 258 S3: the camera's background is per camera (D3), so a commit
-    // that carries it reaches the live camera's stage now, before the
-    // compositor draws the new scene.
-    crate::preview_camera::apply_camera_background(
-        state,
-        crate::compositor::scene_camera_id(scene).as_deref(),
-        &layout,
-    )
-    .await;
+    // reaches the live camera's stage now, before the compositor draws the new
+    // scene: the camera the scene shows, and the one it is made for, which a
+    // scene without a camera only names. Each gets its own background; the
+    // layout may still be the one of the camera before a cut.
+    let shown = crate::compositor::scene_camera_id(scene);
+    let selected = selected_sources.and_then(|sources| sources.camera_id.clone());
+    let hidden = selected.filter(|selected| Some(selected) != shown.as_ref());
+    for camera_id in shown.into_iter().chain(hidden) {
+        crate::preview_camera::renew_camera_background(state, &camera_id, &layout).await;
+    }
 
     {
         let mut guard = state.scene.lock().await;
@@ -3155,6 +3183,7 @@ mod tests {
                 kind: crate::live_source_switch::SourceKind::Microphone,
                 device_id: Some("microphone:new".into()),
                 protected_overlay_window_ids: vec![],
+                camera: None,
             };
             owner.admit(&mic).unwrap();
             owner.commit_microphone(&mic).unwrap();
@@ -4052,6 +4081,7 @@ mod tests {
                     kind: SourceKind::Camera,
                     device_id: Some("camera:B".into()),
                     protected_overlay_window_ids: vec![],
+                    camera: Some(Default::default()),
                 },
                 &identity,
             )
@@ -4106,6 +4136,7 @@ mod tests {
             kind: SourceKind::Camera,
             device_id: Some("camera:B".into()),
             protected_overlay_window_ids: vec![],
+            camera: Some(Default::default()),
         };
         {
             let mut coordinator = state.live_source_switch.lock().unwrap();

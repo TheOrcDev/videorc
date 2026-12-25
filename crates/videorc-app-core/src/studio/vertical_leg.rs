@@ -53,6 +53,9 @@ pub(super) struct VerticalLeg {
     own_screen_asked: Option<String>,
     /// The scene the drain puts on again with its own screen.
     own_screen_due: Option<String>,
+    /// The other cameras the running stream was last asked to show; none known
+    /// before its start.
+    pub(super) cameras: Option<Vec<String>>,
 }
 
 /// Plan 269 S4: the `transitionMs` a vertical-leg request carries, the
@@ -106,6 +109,7 @@ impl Inner {
             return false;
         };
         let others = self.other_cameras_of(&request["layout"], &request["sources"], scene);
+        self.vertical_leg.cameras = Some(others.clone());
         name_other_cameras(&mut request["sources"], &others);
         let studio = self.aligned_studio_settings();
         let devices = &self.sources.devices.devices;

@@ -10939,6 +10939,8 @@ export interface SourceSwitchParams {
   kind: SessionSourceKind
   deviceId: string | null
   protectedOverlayWindowIds?: number[]
+  /** Kind `camera`, plan 279: the picked camera's own background; `{}` when none is saved. */
+  camera?: { background?: CameraBackground }
 }
 export interface SourceSwitchOperation {
   requestId: string

@@ -3369,6 +3369,8 @@ impl<B: StudioBackend> Studio<B> {
             });
             // Plan 231 D4 (S1.6b part 4c-2): the vertical stream starts on
             // the 9:16 layout of the scene on stream.
+            inner.vertical_leg.cameras = None;
+            inner.note_second_camera(intent.stream);
             let simulcast = inner
                 .start_simulcast(
                     &view,

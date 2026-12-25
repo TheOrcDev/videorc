@@ -1,6 +1,9 @@
 // Pure helpers of `pnpm probe:multi-camera` (plan 279 M2a).
 import { readFileSync, readdirSync, realpathSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { posix } from 'node:path'
+
+// Every path here is Linux's (/sys, /proc), also when the tests run on Windows.
+const { basename, dirname, join } = posix
 
 const LINUX_CAMERA_PREFIX = 'camera:linux-v4l2:'
 const WINDOWS_CAMERA_PREFIX = 'camera:windows-dshow:'

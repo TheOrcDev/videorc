@@ -1108,3 +1108,28 @@ export function renderNsisScript({
     ''
   ].join('\n')
 }
+
+/**
+ * Renames a folder, and waits a moment when Windows refuses because something
+ * (a virus scanner, a program that just ran in it) still holds a file inside.
+ * A refusal that stays is thrown as it is.
+ */
+export function renameWhenFree(
+  from,
+  to,
+  {
+    rename = fs.renameSync,
+    pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+    tries = 40,
+    everyMs = 250
+  } = {}
+) {
+  for (let left = tries - 1; ; left -= 1) {
+    try {
+      return rename(from, to)
+    } catch (error) {
+      if (left <= 0 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error
+      pause(everyMs)
+    }
+  }
+}

@@ -1852,6 +1852,7 @@ async fn source_edit_required_capture_none_is_rejected_before_any_mutation() {
             kind: crate::live_source_switch::SourceKind::Capture,
             device_id: None,
             protected_overlay_window_ids: vec![],
+            camera: None,
         },
     )
     .await
@@ -1973,6 +1974,7 @@ async fn source_edit_publication_refuses_stale_camera_and_failed_auxiliary_outpu
             kind: SourceKind::Camera,
             device_id: Some("camera:B".into()),
             protected_overlay_window_ids: vec![],
+            camera: Some(Default::default()),
         };
         {
             let mut coordinator = state.live_source_switch.lock().unwrap();
@@ -2186,6 +2188,7 @@ async fn source_edit_takeover_pixels_do_not_prove_hidden_capture_and_clear_revea
         kind: SourceKind::Capture,
         device_id: Some("screen:fixture".into()),
         protected_overlay_window_ids: vec![],
+        camera: None,
     };
     {
         let mut coordinator = state.live_source_switch.lock().unwrap();

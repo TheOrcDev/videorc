@@ -10135,6 +10135,7 @@ mod tests {
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: device_id.map(str::to_string),
             protected_overlay_window_ids: vec![],
+            camera: None,
         }
     }
 
@@ -15231,6 +15232,7 @@ mod mix_tests {
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: Some("microphone:coreaudio:7".into()),
             protected_overlay_window_ids: vec![],
+            camera: None,
         };
         let cancelled = {
             let mut coordinator = coordinator.lock().unwrap();
@@ -15307,6 +15309,7 @@ mod mix_tests {
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: Some(target.into()),
             protected_overlay_window_ids: vec![],
+            camera: None,
         };
         initial.admit(&request).unwrap();
         let cancelled = initial.cancellation(&request).unwrap();

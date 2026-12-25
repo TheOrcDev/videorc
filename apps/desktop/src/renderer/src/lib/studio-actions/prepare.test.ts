@@ -425,8 +425,7 @@ describe('get_settings and update_settings (plan 209 S14, D16)', () => {
       )
     ).toEqual({
       ok: false,
-      message:
-        'Works on Mac and Windows only for now. On this computer every recording is the Combined file.'
+      message: "This computer can't save separate files. Every recording is the Combined file."
     })
     expect(
       await executeAgentIntent(

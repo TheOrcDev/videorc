@@ -152,9 +152,8 @@ impl Default for StatsView {
 
 impl StatsView {
     /// Map the core's [`LiveDashboard`] at `now_ms` (for the ON AIR clock).
-    /// `follows` is what Activity lists this stream
-    /// ([`videorc_app_core::stream_manager::activity::follows_this_stream`]),
-    /// so the followers' "+N" is the follow rows the streamer can read; the
+    /// `follows` is this stream's new followers, the followers' "+N"
+    /// ([`videorc_app_core::stream_manager::activity::follows_this_stream`]). The
     /// board's audience should already carry the live follows
     /// (`with_live_follows`). `chat_per_minute` is the chat's last minute
     /// ([`videorc_app_core::stream_manager::activity::chat_per_minute`]).
