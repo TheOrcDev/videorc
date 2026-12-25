@@ -12,7 +12,7 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     FollowMode, IntoElement, KeyBinding, ListAlignment, ListState, ScrollHandle, SharedString,
-    Subscription, Window, actions, div, list, prelude::*, px,
+    Subscription, Task, Window, actions, div, list, prelude::*, px,
 };
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -436,6 +436,10 @@ pub struct ChatPane {
     on_person: OnPerson,
     _search: Subscription,
     _draft: Subscription,
+    /// What the pane listens to. It ends with the pane: detached, each
+    /// opening of the window left its listeners behind, reading every
+    /// backend event until one they wanted came.
+    _follows: [Task<()>; 4],
 }
 
 impl ChatPane {
@@ -506,7 +510,7 @@ impl ChatPane {
         let command_failures = initial_commands.failures;
         let list_focus = cx.focus_handle().tab_stop(true);
         let mut events = studio.backend().subscribe();
-        cx.spawn(async move |this, cx| {
+        let follow_events = cx.spawn(async move |this, cx| {
             loop {
                 let event = match events.recv().await {
                     Ok(event) => event,
@@ -526,9 +530,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_commands = cx.spawn(async move |this, cx| {
             while chat_commands_rx.changed().await.is_ok() {
                 let store = chat_commands_rx.borrow().clone();
                 let summary = store.summary();
@@ -542,9 +545,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_chat = cx.spawn(async move |this, cx| {
             loop {
                 if live_chat.changed().await.is_err() {
                     break;
@@ -559,9 +561,8 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        });
+        let follow_operations = cx.spawn(async move |this, cx| {
             loop {
                 if moderation.changed().await.is_err() {
                     break;
@@ -575,8 +576,7 @@ impl ChatPane {
                     break;
                 }
             }
-        })
-        .detach();
+        });
         cx.on_release(|pane, cx| pane.drop_all_pictures(cx))
             .detach();
         let mut pane = Self {
@@ -645,6 +645,12 @@ impl ChatPane {
             on_person,
             _search: search_sub,
             _draft: draft_sub,
+            _follows: [
+                follow_events,
+                follow_commands,
+                follow_chat,
+                follow_operations,
+            ],
         };
         pane.read_backend(cx);
         pane
