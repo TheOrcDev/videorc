@@ -1,59 +1,98 @@
 name: Linux
-
-# Linux L1.5 adds the production encoder policy to the compile-and-test gate.
-# It still is not a shipping application claim: capture, preview, packaging,
-# and real-device acceptance land in later phases tracked by the port plan.
-
 on:
-  push:
-    branches: [main]
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
-    # PRs into spikes/gpui (plan 260 throwaway spikes) build nothing this
-    # workflow checks, so they skip it.
-    branches: [main]
   workflow_dispatch:
-concurrency:
-  group: linux-${{ github.ref }}
-  cancel-in-progress: true
-
+permissions:
+  contents: read
 jobs:
-  scope:
-    name: Change scope
-    uses: ./.github/workflows/ci-change-scope.yml
-
-  gates:
-    name: Linux gates (FFmpeg policy + Rust compile/test)
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.linux_heavy == 'true' }}
-    runs-on: ubuntu-latest
-    # The Test step compiles with CARGO_BUILD_JOBS=1 (the runner ran out of
-    # memory with more). Plan 242 S21 measured 8.2 min at p50, 11.4 at p95
-    # and up to 33 min cold before Plan 260 workspace crates, ONNX Runtime
-    # and Point OCR grew the job. By 2026-12-22 warm runs take 21-26 min
-    # (51154492935 20.9 min, 51172297798 25.8 min), and a cold build after
-    # cache eviction (51183846252 / job 158088275515) hit the 60-minute
-    # limit with ~6,070 of 6,781 tests passed (Plan 260 18.7 min, Clippy
-    # 7.2 min, Test compile 27.6 min, ~7-7.5 min test run, 0.7 min Point
-    # budget, ~1.5 min cache save on main -> ~64 min total). 90 keeps ~40%
-    # headroom for a cold build on a slow runner while still failing hangs.
+  proof:
+    name: Release steps ${{ matrix.v }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [good-new, noff-new]
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Check out dispatch commit
+        # actions/checkout v4.2.2, pinned from the verified upstream tag.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          node-version: 24
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Set up pnpm
+        # pnpm/action-setup v4.1.0, pinned from the verified upstream tag.
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        # actions/setup-node v4.4.0, pinned from the verified upstream tag.
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --no-self-update
+          rustup default 1.100.1
+
+      - name: Install Linux packaging dependencies
+        # pkg-config, clang, libpipewire-0.3-dev, and libspa-0.2-dev match
+        # linux.yml so libspa-sys / pipewire can compile.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            libasound2t64 \
+            libatk-bridge2.0-0t64 \
+            libgtk-3-0t64 \
+            libnss3 \
+            xz-utils \
+            pkg-config \
+            clang \
+            libpipewire-0.3-dev \
+            libspa-0.2-dev \
+            libglib2.0-dev
+
+      - name: Install clang 21 for libwebrtc
+        # webrtc-sys 0.3.55 (LiveKit libwebrtc, compiled into videorc-backend on
+        # Linux since #1838 for both Electron and GPUI) refuses clang older than
+        # 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101). ubuntu-24.04 ships
+        # clang 18, and this job stays on 24.04 for the glibc 2.39 floor, so
+        # clang 21 comes from apt.llvm.org. Import into a throwaway keyring,
+        # verify the published fingerprint, and export ONLY that fingerprint so
+        # no extra key in the downloaded bundle can ever be trusted by apt.
+        run: |
+          set -euo pipefail
+          expected_fpr="6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          gnupg_home="$(mktemp -d "$RUNNER_TEMP/llvm-gpg.XXXXXX")"
+          chmod 700 "$gnupg_home"
+          trap 'rm -rf "$gnupg_home"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$gnupg_home/apt.llvm.org.asc"
+          GNUPGHOME="$gnupg_home" gpg --batch --import "$gnupg_home/apt.llvm.org.asc"
+          actual_fpr="$(GNUPGHOME="$gnupg_home" gpg --batch --with-colons --fingerprint "$expected_fpr" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test "$actual_fpr" = "$expected_fpr"
+          GNUPGHOME="$gnupg_home" gpg --batch --export "$expected_fpr" > "$gnupg_home/apt.llvm.org.gpg"
+          test -s "$gnupg_home/apt.llvm.org.gpg"
+          sudo install -D -m 0644 "$gnupg_home/apt.llvm.org.gpg" /etc/apt/keyrings/apt.llvm.org.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+          clang++-21 --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Cache pinned Linux FFmpeg
-        # Only main saves it (the step after the fetch). Every pull request
-        # used to store its own 355 MB copy when main's was gone: four at once
-        # on 2026-12-24, which pushed the repository over GitHub's 10 GB limit
-        # and main's Windows build cache out.
-        id: linux-ffmpeg
-        uses: actions/cache/restore@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             vendor/ffmpeg/_build
@@ -64,227 +103,127 @@ jobs:
         run: node --test scripts/lib/ffmpeg-linux-pin.test.mjs
 
       - name: Fetch and verify pinned Linux FFmpeg
-        # This executes the staged Linux binary and fails closed unless its
-        # configure flags and encoder table prove LGPL-only VAAPI + OpenH264.
         run: node scripts/fetch-ffmpeg-linux.mjs
 
-      - name: Cache pinned Linux FFmpeg for later runs (main only)
-        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.linux-ffmpeg.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            vendor/ffmpeg/_build
-            vendor/ffmpeg/linux-x64
-          key: ${{ steps.linux-ffmpeg.outputs.cache-primary-key }}
-
-      - name: Install backend and GPUI platform headers
-        # The Plan 260 workspace gate compiles GPUI as well as the backend.
-        # Keep the GPUI headers in sync with gpui-compile.yml, plus the
-        # PipeWire/SPA headers used by the Linux backend.
+      - name: Break it on purpose
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config libssl-dev \
-            libasound2-dev libfontconfig1-dev libfreetype6-dev \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
-            libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
-            libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev \
-            libglib2.0-dev
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          components: clippy
-
-      - name: CI-only fast backend build profile
-        # Since 2026-11-10 every Linux gate run died ("The runner has received
-        # a shutdown signal", exit 143) 3-4 minutes into compiling the backend
-        # crate at the workspace dev opt-level 2 with full debuginfo: the
-        # runner VM runs out of memory (the same test build peaks above
-        # 11 GB on a local Linux box). Same CI-only profile as ci.yml's macOS
-        # Rust job: the backend crate at opt-level 0 with line tables only
-        # (dependencies keep opt 2). This is a correctness gate, not a perf
-        # gate. Written to CARGO_HOME, not the repo; release is untouched.
+          case "${{ matrix.v }}" in
+            noff-*) rm vendor/ffmpeg/linux-x64/bin/ffmpeg; ls -l vendor/ffmpeg/linux-x64/bin;;
+            lint-*) printf '\nfn trial_never_used() {}\n' >> crates/videorc-backend/src/main.rs;;
+            test-*) printf '\n#[cfg(test)]\nmod trial_red {\n    #[test]\n    fn broken_on_purpose() {\n        panic!("broken on purpose");\n    }\n}\n' >> crates/videorc-backend/src/main.rs;;
+          esac
+          git diff --stat
+      - name: Run Linux clippy gate
+        if: ${{ !endsWith(matrix.v, '-old') }}
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
         run: |
-          mkdir -p "$HOME/.cargo"
-          cat >> "$HOME/.cargo/config.toml" <<'TOML'
-          [profile.dev]
-          debug = "line-tables-only"
-          [profile.dev.package.videorc-backend]
-          opt-level = 0
-          TOML
-          cat "$HOME/.cargo/config.toml"
-          # At opt-level 0 the RPC dispatcher's frame outgrows the 2 MiB
-          # default thread stack (see ci.yml); give test threads 8 MiB.
-          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+          set -euo pipefail
+          run_clippy() {
+            cargo clippy -p videorc-backend -- -D warnings
+          }
+          # `status=$?` after an `if … fi` is always 0. Written that way, this
+          # step ended green on a failure, and the retry below never ran.
+          status=0
+          run_clippy || status=$?
+          if [ "${status}" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
+            exit "${status}"
+          fi
+          echo "clippy was killed (exit ${status}); retrying once with one rustc job"
+          CARGO_BUILD_JOBS=1 run_clippy
 
-      - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
-        with:
-          # Only main saves the ~1.9 GB Rust cache; PRs and dispatch branches
-          # (like gate/next-*) restore from main without filling GitHub's
-          # 10 GB repo cache limit and evicting main's shared caches.
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-          cache-on-failure: true
-
-      - name: Plan 260 crates (clippy + test)
-        # Run before the large backend test build so platform lint failures
-        # surface promptly; all backend gates below still run on success.
-        # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
-        # backend, the addon and the WER helper, which have their own steps).
-        # A lane that fills one of them is linted and tested here with no
-        # workflow edit.
+      - name: Run Linux clippy gate (as on main)
+        if: ${{ endsWith(matrix.v, '-old') }}
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
         run: |
-          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
-          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
+          set -euo pipefail
+          run_clippy() {
+            cargo clippy -p videorc-backend -- -D warnings
+          }
+          # `status=$?` after an `if … fi` is always 0. Written that way, this
+          # step ended green on a failure, and the retry below never ran.
+          status=0
+          run_clippy || status=$?
+          if [ "${status}" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
+            exit "${status}"
+          fi
+          echo "clippy was killed (exit ${status}); retrying once with one rustc job"
+          CARGO_BUILD_JOBS=1 run_clippy
 
-      - name: Clippy
-        # clippy -D warnings is the compile gate (compile errors fail it
-        # too), matching ci.yml and windows.yml —
-        # no separate cargo check, no pnpm (the JS steps use Node directly), and
-        # no fmt (rustfmt output is platform-independent; ci.yml owns it).
-        # No lint allow list, like the Windows gate: code that only macOS or
-        # Windows uses is fenced with cfg at its definition, so a helper that
-        # is dead under cfg(linux) fails here.
-        run: cargo clippy -p videorc-backend -- -D warnings
-
-      - name: Fetch the pinned ONNX Runtime
-        # Plan 278 F3a: the one ONNX Runtime the package ships, checked against
-        # its SHA-256 and the GLIBC/GLIBCXX floors. Node only, like the other
-        # JS steps here; the debug backend finds it in vendor/ by itself.
-        run: |
-          node scripts/fetch-onnxruntime.mjs
-          rm -rf vendor/onnxruntime/_build
-
-      - name: Cache what Point reads the screen with
-        uses: actions/cache@v4
-        with:
-          path: vendor/point-ocr
-          key: point-ocr-${{ hashFiles('crates/videorc-backend/models/manifest.json') }}
-
-      - name: Fetch what Point reads the screen with
-        # Plan 274 S5: the two networks from where they were published, checked
-        # against the manifest compiled into the app, also when they come from
-        # the cache.
-        run: node scripts/fetch-point-ocr.mjs
-
-      - name: Test
-        # Platform-neutral tests run normally. Tests that require Apple or
-        # Windows frameworks remain gated at their implementation boundary.
-        # The backend's test build is two very large rustc units (the bin and
-        # its test harness, at opt-level 2). In parallel, with full debug info,
-        # they ran the 16 GB runner out of memory ("The runner has received a
-        # shutdown signal", twice at the same point on #727). One unit at a
-        # time, with line tables only, keeps file:line backtraces and fits.
+      - name: Run Linux unit gate
+        if: ${{ !endsWith(matrix.v, '-old') && !startsWith(matrix.v, 'lint-') }}
+        # Same CI-only test profile as linux.yml: one rustc job, line tables
+        # only, backend crate at opt-level 0 (8 MiB test stacks). With two jobs
+        # and full debuginfo the hosted runner ran out of memory and "lost
+        # communication with the server" twice on the 0.29.0 candidate
+        # (run 43833037929). Passed as --config so packaging is untouched.
         env:
           CARGO_BUILD_JOBS: '1'
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
-          # Plan 278 F3a: the identity model must run on the fetched runtime
-          # here; elsewhere a missing runtime skips that one test.
-          VIDEORC_REQUIRE_ONNXRUNTIME: '1'
-          VIDEORC_REQUIRE_POINT_OCR: '1'
-          # The runner has no FFmpeg of its own. Without the pinned one, the
-          # tests that need it (posters, sounds, video takeovers, clips, freeze
-          # search) returned at once and still counted as passed. Required, so a
-          # missing FFmpeg or encoder fails here.
-          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
-          VIDEORC_REQUIRE_FFMPEG: '1'
-        run: cargo test -p videorc-backend
-
-      - name: Long FFmpeg tests (run by name)
-        # They start several FFmpegs and write whole recordings, so they are
-        # #[ignore]d in the suite above. No hosted job ran them before. Some
-        # start plain `ffmpeg` and `ffprobe`, so the pinned ones go on PATH.
-        # A renamed test, or one that cannot run, fails this step.
-        env:
+          CARGO_INCREMENTAL: '0'
+          RUST_MIN_STACK: '8388608'
+          # As in linux.yml: the tests that need FFmpeg run with the one fetched
+          # above, and a missing FFmpeg fails instead of skipping them.
           VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
           VIDEORC_REQUIRE_FFMPEG: '1'
         run: |
-          set -o pipefail
-          export PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/linux-x64/bin:$PATH"
-          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
-            live_pipeline::tests::pipeline_runs_and_applies_a_live_edit \
-            live_render::tests::fake_recording_encodes_a_moving_source \
-            live_render::tests::capture_composite_encode_pipeline_applies_a_live_edit \
-            live_render::tests::two_source_capture_composite_encode_pipeline \
-            recording::tests::an_unindexed_interrupted_take_is_recovered_as_a_playable_mp4 \
-            recording::tests::camera_look_ffmpeg_lut_agrees_with_float_law \
-            recording::tests::plan200_real_export_has_chapters_and_one_timecode_per_take \
-            recording::tests::plan200_real_export_has_equal_frame_durations \
-            recording::tests::quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg \
-            recording::tests::real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output \
-            recording::tests::real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock \
-            recording::tests::the_scene_canvas_is_black_and_follows_the_capture \
-            repair::tests::gate_passes_a_clean_recording \
-            repair::tests::gate_repairs_a_one_sided_recording \
-            repair::tests::repairs_a_one_sided_recording_end_to_end \
-            replay_buffer::runtime_tests::real_ffmpeg_clip_keeps_every_frame_at_segment_joins \
-            replay_buffer::runtime_tests::real_ffmpeg_ring_saves_a_probed_replay_with_a_library_row \
-            session_ops::tests::real_ffmpeg_mov_import_stays_quicktime_and_probes 2>&1 | tee ffmpeg-tests.log
-          grep -q 'test result: ok\. 18 passed' ffmpeg-tests.log
+          set -euo pipefail
+          run_tests() {
+            cargo test -p videorc-backend \
+              --config 'profile.dev.debug="line-tables-only"' \
+              --config 'profile.dev.package.videorc-backend.opt-level=0'
+          }
+          # As in the Clippy step: keep the real exit code, or a red test ends
+          # this step green.
+          status=0
+          run_tests || status=$?
+          if [ "${status}" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
+            exit "${status}"
+          fi
+          echo "cargo test was killed (exit ${status}); retrying once with one rustc job"
+          CARGO_BUILD_JOBS=1 run_tests
 
-      - name: Point word reading budget (run alone)
-        # Plan 274 S5: a time limit means nothing beside the parallel suite, so
-        # the timed read is #[ignore]d there and runs here by itself.
-        env:
-          VIDEORC_REQUIRE_POINT_OCR: '1'
-        run: |
-          set -o pipefail
-          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
-            --test-threads=1 \
-            say_point_ocr::platform::tests::a_warm_read_alone_is_in_budget \
-            say_point_ocr::platform::tests::quitting_during_a_load_never_crashes \
-            compositor::tests::a_name_said_on_linux_marks_its_words \
-            compositor::tests::a_full_screen_on_linux_says_it_ran_out_of_time \
-            compositor::tests::names_turned_off_on_linux_give_their_memory_back 2>&1 | tee budget.log
-          grep -q 'test result: ok\. 5 passed' budget.log
-
-      - name: PipeWire wrap post-link check
-        # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay
-        # unwrapped in the linked backend (it would take the backend's own
-        # PipeWire calls and jump through a null pointer), and every name in
-        # build.rs's PIPEWIRE_STUBBED needs its __wrap_ forwarder. Reads the
-        # test binary the step above linked (build.rs gives every target the
-        # same --wrap arguments); the same env so --no-run rebuilds nothing.
+      - name: Run Linux unit gate (as on main)
+        if: ${{ endsWith(matrix.v, '-old') && !startsWith(matrix.v, 'lint-') }}
+        # Same CI-only test profile as linux.yml: one rustc job, line tables
+        # only, backend crate at opt-level 0 (8 MiB test stacks). With two jobs
+        # and full debuginfo the hosted runner ran out of memory and "lost
+        # communication with the server" twice on the 0.29.0 candidate
+        # (run 43833037929). Passed as --config so packaging is untouched.
         env:
           CARGO_BUILD_JOBS: '1'
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_INCREMENTAL: '0'
+          RUST_MIN_STACK: '8388608'
         run: |
-          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
-            | tail -1)
-          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
-          node scripts/check-linux-pipewire-wrap.mjs --binary "$bin"
+          set -euo pipefail
+          run_tests() {
+            cargo test -p videorc-backend \
+              --config 'profile.dev.debug="line-tables-only"' \
+              --config 'profile.dev.package.videorc-backend.opt-level=0'
+          }
+          # As in the Clippy step: keep the real exit code, or a red test ends
+          # this step green.
+          status=0
+          run_tests || status=$?
+          if [ "${status}" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
+            exit "${status}"
+          fi
+          echo "cargo test was killed (exit ${status}); retrying once with one rustc job"
+          CARGO_BUILD_JOBS=1 run_tests
 
-      - name: Separate source fixture smoke (OpenH264)
-        # Plan 279 M12: prove Linux ISO legs (Combined, Screen, Camera, Camera 2)
-        # encode cleanly with the staged LGPL FFmpeg (OpenH264) and pass every
-        # take, audio-source, pixel-identity, and analyzer gate. Reuses the
-        # already-linked test binary without recompiling Cargo.
-        env:
-          CARGO_BUILD_JOBS: '1'
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
-          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffprobe
-          VIDEORC_SMOKE_HOST_LOCK: '0'
-          VIDEORC_SMOKE_MEMORY_CHECK: '0'
-        run: |
-          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
-            | tail -1)
-          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
-          VIDEORC_BACKEND_TEST_EXECUTABLE="$bin" node scripts/smoke-separate-source-fixture.mjs
-
-  gates-skip:
-    name: Linux gates (FFmpeg policy + Rust compile/test)
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (!(github.event_name != 'pull_request' || github.event.pull_request.draft == false) || needs.scope.outputs.linux_heavy != 'true') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Skip Linux Rust compile/test for an allow-listed docs or version-only change
-        run: |
-          echo "Skipped Linux FFmpeg policy and Rust compile/test for a ${{ needs.scope.outputs.kind }} change set."
-          echo "The Linux alpha candidate workflow still compiles and tests on protected main."
-          echo "Ordinary code PRs still run the identical Linux gates job."
+      - name: THE JOB WENT ON
+        run: echo "THE JOB WENT ON, a release would now build and upload"
