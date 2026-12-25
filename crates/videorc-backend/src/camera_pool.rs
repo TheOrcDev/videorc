@@ -148,8 +148,8 @@ struct PoolState {
     /// iPhones, by the device list's word.
     iphones: BTreeSet<String>,
     keeper_running: bool,
-    /// The newest scene's other cameras, each as read when that scene was put
-    /// together ([`CameraPool::scene_handle`]).
+    /// The cameras scenes show beside their main one, each as read when the
+    /// newest such scene was put together ([`CameraPool::scene_handle`]).
     scene_handles: Vec<PreviewCameraFrameSource>,
     /// [`MAX_BACKGROUND_EFFECTS`]; a test sets its own.
     max_effects: usize,
@@ -550,6 +550,27 @@ impl CameraPool {
                     && source.publication_unchanged()
             })
             .cloned()
+    }
+
+    /// Keeps `handles` for [`Self::scene_handle`], and drops those of cameras
+    /// something has happened to. The rest stay: the vertical scene is put
+    /// together on its own, and must not take the program's away.
+    fn hand_over(&self, handles: Vec<PreviewCameraFrameSource>) {
+        let mut pool = self.lock();
+        let (mut kept, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut pool.scene_handles)
+            .into_iter()
+            .partition(|held| {
+                held.publication_unchanged()
+                    && !handles
+                        .iter()
+                        .any(|new| new.source_key() == held.source_key())
+            });
+        kept.extend(handles);
+        pool.scene_handles = kept;
+        // A closed camera's last pictures are freed after the lock: the render
+        // thread takes it too.
+        drop(pool);
+        drop(gone);
     }
 
     /// The entry of a camera that is delivering frames and the key it is held
@@ -1056,7 +1077,6 @@ pub(crate) async fn keep_running_cameras(
     let mut handles = Vec::new();
     let mut renamed = RenamedCameras::default();
     if sources.cameras.is_empty() {
-        state.cameras.lock().scene_handles.clear();
         return renamed;
     }
     let main = sources.camera_id.as_ref().map(|main| {
@@ -1090,7 +1110,7 @@ pub(crate) async fn keep_running_cameras(
         }
     }
     sources.cameras = running;
-    state.cameras.lock().scene_handles = handles;
+    state.cameras.hand_over(handles);
     renamed
 }
 
@@ -1260,6 +1280,8 @@ async fn keep_once(state: &AppState) {
     let used = crate::compositor::cameras_in_use(state).await;
     follow_scene_camera(state, &used.all).await;
     open_and_close(state, &used.all).await;
+    // Of a camera that has closed nothing is kept.
+    state.cameras.hand_over(Vec::new());
     state.cameras.hold_cameras(state).await;
     settle_consumers(state).await;
     publish_if_changed(state).await;
@@ -2946,8 +2968,22 @@ mod tests {
         assert_eq!(handed(&second), None, "never the session before");
         scene(&[&second]).await;
         assert_eq!(handed(&second), Some(second.clone()));
+        // The vertical scene, say, that doesn't show it.
         scene(&[]).await;
-        assert_eq!(handed(&second), None, "nor one no scene shows");
+        assert_eq!(handed(&second), Some(second.clone()), "the program does");
+        assert_eq!(state.cameras.lock().scene_handles.len(), 1, "one each");
+        set_ready_cameras(&state, ready(&[1])).await.unwrap();
+        let kept = async || {
+            keep_once(&state).await;
+            state.cameras.lock().scene_handles.len()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while kept().await > 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("nothing is kept of a closed camera");
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 
