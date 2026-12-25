@@ -465,7 +465,7 @@ impl FfmpegWorkCoordinator {
     #[cfg(target_os = "linux")]
     pub fn session_runs(&self) -> bool {
         let state = self.state.lock().expect("ffmpeg work state poisoned");
-        state.capture_active
+        state.captures > 0
             || state.capture_waiting > 0
             || state.live_holds > 0
             || state.finalizing_active
