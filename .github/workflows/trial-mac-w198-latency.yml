@@ -79,6 +79,8 @@ jobs:
         env:
           EVIDENCE: ${{ runner.temp }}/evidence
           VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+          # The engine's own lines go into the log: the report misses the stop steps of some records.
+          VIDEORC_RECORD_LATENCY_DEBUG: '1'
         run: |
           mkdir -p "$EVIDENCE"
           # The dev app starts its engine with "cargo run": here that is the engine named in this file.
@@ -106,10 +108,24 @@ jobs:
           import { existsSync, readFileSync, readdirSync } from 'node:fs'
           const root = process.env.EVIDENCE
           const all = { main: [], change: [] }
+          const steps = { main: {}, change: {} }
+          const stops = { main: 0, change: 0 }
           for (const name of readdirSync(root).sort().slice(2)) {
             const file = `${root}/${name}/record-latency-report.json`
             if (!existsSync(file)) { console.log(`${name}: no report`); continue }
             all[name.slice(3)].push(...JSON.parse(readFileSync(file, 'utf8')).cycles)
+            const side = name.slice(3)
+            const marks = {}
+            for (const raw of readFileSync(`${root}/${name}/log.txt`, 'utf8').split('\n')) {
+              const m = /recording timeline mark kind="stop" session="([^"]+)" phase="([^"]+)" at_ms=(\d+)/.exec(raw.replace(/\x1b\[[0-9;]*m/g, ''))
+              if (m && m[1] !== '-') (marks[m[1]] ??= new Map()).set(m[2], Number(m[3]))
+            }
+            for (const list of Object.values(marks)) {
+              stops[side]++
+              let before = 0
+              for (const [phase, at] of list) { (steps[side][phase] ??= []).push(at - before); before = at }
+              ;(steps[side]['whole stop'] ??= []).push(before)
+            }
           }
           const line = (values) => {
             const v = values.filter(Number.isFinite).sort((a, b) => a - b)
@@ -124,9 +140,8 @@ jobs:
             ['idle to finished file', 'idleToFinalizedMs', () => true]
           ]) for (const side of ['main', 'change']) console.log(`${label} | ${side}: ${line(all[side].filter(pick).map((c) => c[key]))}`)
           for (const side of ['main', 'change']) {
-            const sum = {}
-            for (const c of all[side]) { let before = 0; for (const m of c.backend?.stopTimeline?.marks ?? []) { (sum[m.phase] ??= []).push(m.atMs - before); before = m.atMs } }
-            console.log(`stop steps | ${side}: ${Object.entries(sum).filter(([, v]) => Math.max(...v) >= 8).map(([k, v]) => `${k} (${line(v)})`).join('; ')}`)
+            console.log(`stop steps | ${side}, ${stops[side]} stops read from the engine's log`)
+            for (const [phase, v] of Object.entries(steps[side])) console.log(`  ${phase}: ${line(v)}`)
           }
           JS
           node "$RUNNER_TEMP/sum.mjs"
