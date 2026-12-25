@@ -24,8 +24,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, ImageSource, KeyDownEvent, ObjectFit,
-    PathPromptOptions, Role, SharedString, Transformation, Window, div, img, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, ImageSource, KeyDownEvent, ObjectFit,
+    PathPromptOptions, Role, SharedString, Task, Transformation, Window, div, img, prelude::*, px,
     radians, relative,
 };
 use serde_json::{Value, json};
@@ -48,6 +48,9 @@ use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, size, text};
+
+use crate::app::thumbnails::thumbnail;
+use crate::screens::chat_media::release_image;
 
 use super::creator_view::{
     self as view, ATLAS_SHEETS, BuildProgress, Creation, IdentityRead, Marks, Notes, NotesDraft,
@@ -75,6 +78,11 @@ const CHECK_PREVIEW_PX: f32 = 160.;
 const REFERENCE_PX: f32 = 160.;
 /// The pilot sheet, at most.
 const PILOT_PX: f32 = 320.;
+/// The copy of it the app keeps: twice the size it is drawn at.
+const PILOT_EDGE: u32 = 640;
+/// The parity seed's stand-in for a built sheet: the app's own default
+/// picture, which other places draw too.
+const SMOKE_ATLAS: &str = "smoke-atlas";
 
 /// A call this window started and waits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +186,9 @@ pub struct Creator {
     focus_root: bool,
     atlas_key: String,
     atlas: Option<Atlas>,
+    /// The read of the sheet `atlas_key` names. It ends with that key, so a
+    /// late one never takes the place of a sheet that is drawn.
+    atlas_read: Option<Task<()>>,
     /// Check's living preview, made the first time Check shows.
     preview: Option<Entity<PetPreview>>,
     preview_active: bool,
@@ -219,6 +230,7 @@ impl Creator {
             focus_root: false,
             atlas_key: String::new(),
             atlas: None,
+            atlas_read: None,
             preview: None,
             preview_active: false,
             cancel_handle: DialogHandle::new(false),
@@ -226,6 +238,19 @@ impl Creator {
             cancel_was_open: false,
             #[cfg(debug_assertions)]
             smoke_pilot: false,
+        }
+    }
+
+    /// Lets go of the built moves' sheet, GPUI's copies too: it keeps the
+    /// decoded one and the one on the GPU until it is told, about 130 MB a
+    /// sheet. The next look at Check reads it again.
+    fn release_sheet(&mut self, cx: &mut App) {
+        self.atlas_read = None;
+        let key = std::mem::take(&mut self.atlas_key);
+        if let Some(atlas) = self.atlas.take()
+            && key != SMOKE_ATLAS
+        {
+            release_image(atlas.image, cx);
         }
     }
 
@@ -335,8 +360,15 @@ impl AvatarScreen {
             creator.cancel_want_open = false;
             creator.generation += 1;
         }
+        self.release_creator_sheet(cx);
         self.sync_creator_preview(cx);
         cx.notify();
+    }
+
+    pub(super) fn release_creator_sheet(&mut self, cx: &mut App) {
+        if let Some(creator) = self.creator.as_mut() {
+            creator.release_sheet(cx);
+        }
     }
 
     pub(super) fn creator_open(&self) -> bool {
@@ -1340,6 +1372,15 @@ impl AvatarScreen {
         let Some(creator) = self.creator.as_mut() else {
             return;
         };
+        // Cancelled, or started over: that sheet is not coming back. A row
+        // drawn again keeps it until its new moves are built.
+        let own = creator.creation.as_ref().is_some_and(|creation| {
+            let build = format!("{persona_id}/{}/", creation.build_id);
+            creator.atlas_key.starts_with(&build)
+        });
+        if !own {
+            creator.release_sheet(cx);
+        }
         let Some((build_id, stamp)) = creator.creation.as_ref().and_then(|creation| {
             let build = creation.build.as_ref()?;
             (build.state == "built").then(|| (creation.build_id.clone(), build.finished_at.clone()))
@@ -1350,12 +1391,12 @@ impl AvatarScreen {
         if creator.atlas_key == key {
             return;
         }
+        creator.release_sheet(cx);
         creator.atlas_key = key.clone();
-        creator.atlas = None;
         let read = cx.background_spawn(async move {
             files::load_atlas(&user_data_dir, &persona_id, &build_id)
         });
-        cx.spawn(async move |this, cx| {
+        creator.atlas_read = Some(cx.spawn(async move |this, cx| {
             let atlas = read.await;
             let _ = this.update(cx, |screen, cx| {
                 if let Some(creator) = screen.creator.as_mut()
@@ -1365,8 +1406,7 @@ impl AvatarScreen {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     #[cfg(debug_assertions)]
@@ -1434,6 +1474,7 @@ impl AvatarScreen {
                 }
             }
         }
+        creator.release_sheet(cx);
         if cfg.get("syntheticAtlas").and_then(Value::as_bool) == Some(true)
             && let Some(image) = super::pictures::default_idle()
         {
@@ -1450,7 +1491,7 @@ impl AvatarScreen {
                 }
             }
             frames.push(("neutral".into(), rect));
-            creator.atlas_key = "smoke-atlas".into();
+            creator.atlas_key = SMOKE_ATLAS.into();
             creator.atlas = Some(Atlas {
                 image,
                 width: 256.0,
@@ -1458,21 +1499,17 @@ impl AvatarScreen {
                 frames,
                 neutral: "neutral".into(),
             });
-        } else {
-            creator.atlas = None;
-            creator.atlas_key.clear();
         }
         cx.notify();
     }
 
     #[cfg(debug_assertions)]
-    pub(super) fn clear_creator_for_smoke(&mut self) {
+    pub(super) fn clear_creator_for_smoke(&mut self, cx: &mut App) {
         if let Some(creator) = self.creator.as_mut() {
+            creator.release_sheet(cx);
             creator.open = false;
             creator.cancel_want_open = false;
             creator.smoke_pilot = false;
-            creator.atlas = None;
-            creator.atlas_key.clear();
             creator.reset();
             creator.naming = false;
             creator.choosing_picture = false;
@@ -2210,7 +2247,7 @@ fn pilot_step(
                         &pilot.file,
                     )
                 })
-                .map(Into::into)
+                .map(|path| thumbnail(path, PILOT_EDGE))
         }
         #[cfg(not(debug_assertions))]
         {
@@ -2224,7 +2261,7 @@ fn pilot_step(
                         &pilot.file,
                     )
                 })
-                .map(Into::into)
+                .map(|path| thumbnail(path, PILOT_EDGE))
         }
     };
     let sheet = match (making, pilot_image) {
@@ -2794,4 +2831,140 @@ fn cancel_dialog(creator: &Creator, cx: &mut Context<AvatarScreen>) -> AnyElemen
             .on_click(move |_, _, cx| cancel.update(cx, |screen, cx| screen.creator_cancel(cx))),
     )
     .into_any_element()
+}
+
+#[cfg(test)]
+mod sheet_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use gpui::{Image, Render, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::test_backend;
+
+    /// One built cell, as Check draws it.
+    struct Check(Entity<AvatarScreen>);
+
+    impl Render for Check {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let t = theme::resolve(None, window, cx);
+            let creator = self.0.read(cx).creator.as_ref();
+            let atlas = creator.and_then(|creator| creator.atlas.as_ref());
+            div().children(
+                atlas.map(|sheet| atlas_cell(Some(sheet), "neutral", 72., "Neutral".into(), t)),
+            )
+        }
+    }
+
+    fn write_sheet(folder: &Path, shade: u8) {
+        let manifest = json!({
+            "neutral": "neutral",
+            "frames": [{ "id": "neutral", "rect": [0, 0, 8, 8] }],
+        });
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("manifest.json"), manifest.to_string()).unwrap();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([shade, 0, 0, 255]))
+            .save_with_format(folder.join("mascot.webp"), image::ImageFormat::WebP)
+            .unwrap();
+    }
+
+    /// Reads the sheet of the build that finished at `finished_at`, as a
+    /// draw of the open creator does, and answers its picture once drawn.
+    fn look(
+        screen: &Entity<AvatarScreen>,
+        finished_at: &str,
+        window: &mut VisualTestContext,
+    ) -> Arc<Image> {
+        let creation = serde_json::from_value(json!({
+            "buildId": "b1", "step": "review",
+            "pilotsAllowed": 3, "sheetsRemaining": 0, "redosRemaining": 3, "pilotsUsed": 1,
+            "build": { "state": "built", "fresh": true, "finishedAt": finished_at },
+        }))
+        .unwrap();
+        screen.update(window, |screen, cx| {
+            let creator = screen.creator.get_or_insert_with(Creator::new);
+            creator.open = true;
+            creator.creation = Some(creation);
+            screen.load_creator_atlas(cx);
+        });
+        window.run_until_parked();
+        let image = screen.read_with(window, |screen, _| {
+            let atlas = screen.creator.as_ref().unwrap().atlas.as_ref();
+            atlas.expect("the sheet was read").image.clone()
+        });
+        assert!(held(&image, window), "Check drew it");
+        image
+    }
+
+    /// Whether GPUI still has the picture decoded.
+    fn held(image: &Arc<Image>, window: &mut VisualTestContext) -> bool {
+        window.run_until_parked();
+        window.update(|_, cx| image.is_asset_cached(cx))
+    }
+
+    #[gpui::test]
+    fn the_creator_lets_go_of_a_sheet_it_no_longer_shows(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let user_data_dir =
+            std::env::temp_dir().join(format!("videorc-w203-sheet-{}", std::process::id()));
+        let pack = user_data_dir.join("buddy-assets/p1/creations/b1/pack");
+        let handle = runtime.handle().clone();
+        let dir = user_data_dir.clone();
+        let screen = cx.new(|cx| AvatarScreen::new(studio, handle, backend.subscribe(), dir, cx));
+        screen.update(cx, |screen, _| {
+            screen.persona =
+                Some(serde_json::from_value(json!({ "id": "p1", "name": "Grim" })).unwrap());
+        });
+        let shown = screen.clone();
+        let (_, window) = cx.add_window_view(|_, _| Check(shown));
+
+        write_sheet(&pack, 10);
+        let first = look(&screen, "1", window);
+        let texture = window
+            .update(|window, cx| first.clone().get_render_image(window, cx))
+            .expect("the sheet decoded");
+        assert!(window.update(|window, _| window.has_image_atlas_entry(&texture)));
+
+        // A row drawn again: a new sheet, and the one before it goes.
+        write_sheet(&pack, 20);
+        let second = look(&screen, "2", window);
+        assert_ne!(first.id(), second.id());
+        assert!(!held(&first, window), "the sheet before the redo stayed");
+        assert!(!window.update(|window, _| window.has_image_atlas_entry(&texture)));
+
+        // Built again to the same picture: still shown.
+        let same = look(&screen, "3", window);
+        assert_eq!(second.id(), same.id());
+
+        screen.update(window, |screen, cx| screen.close_creator(cx));
+        assert!(!held(&same, window), "the closed creator kept its sheet");
+
+        // Opened again, the same build shows again.
+        let again = look(&screen, "3", window);
+        assert_eq!(again.id(), same.id());
+
+        // A row being drawn again keeps it on screen meanwhile.
+        let draw = |screen: &mut AvatarScreen, cx: &mut Context<AvatarScreen>| {
+            screen.load_creator_atlas(cx);
+            cx.notify();
+        };
+        screen.update(window, |screen, cx| {
+            let creator = screen.creator.as_mut().unwrap();
+            creator.creation.as_mut().unwrap().build = None;
+            draw(screen, cx);
+        });
+        assert!(held(&again, window), "the redo cleared Check");
+
+        // Cancelled, with the creator still open on its first step.
+        screen.update(window, |screen, cx| {
+            screen.creator.as_mut().unwrap().reset();
+            draw(screen, cx);
+        });
+        assert!(!held(&again, window), "a cancelled creation kept its sheet");
+        let _ = std::fs::remove_dir_all(&user_data_dir);
+    }
 }

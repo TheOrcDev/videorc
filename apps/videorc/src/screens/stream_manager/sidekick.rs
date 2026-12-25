@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{AnyElement, Context, IntoElement, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, IntoElement, SharedString, Task, Window, div, prelude::*, px};
 use serde_json::json;
 use videorc_app_core::BackendEvent;
 use videorc_app_core::buddy::copy as words;
@@ -70,6 +70,10 @@ pub struct SidekickPane {
     pub(super) seed_force_nudge: bool,
     #[cfg(debug_assertions)]
     pub(super) seed_reconnect_platforms: Vec<String>,
+    /// What the pane listens to. It ends with the pane: detached, each
+    /// opening of the window left its listeners behind, reading every
+    /// backend event until one they wanted came.
+    pub(super) follows: Vec<Task<()>>,
 }
 
 /// Whether a backend event requires re-reading Sidekick settings in the
@@ -130,7 +134,7 @@ impl SidekickPane {
         let posting_consented = studio.read_ui_settings(families::buddy_auto_chat_consent);
         let mut events = studio.backend().subscribe();
         let studio_for_events = studio.clone();
-        cx.spawn(async move |this, cx| {
+        let follow_events = cx.spawn(async move |this, cx| {
             loop {
                 match events.recv().await {
                     // Only the events it reads hop to the UI thread.
@@ -195,12 +199,11 @@ impl SidekickPane {
                     Err(_) => break,
                 }
             }
-        })
-        .detach();
+        });
         // The removal ledger: Sidekick's removal cards ask about it.
         let mut moderation = studio.moderation_operations();
         let operations = moderation.borrow().clone();
-        cx.spawn(async move |this, cx| {
+        let follow_operations = cx.spawn(async move |this, cx| {
             while moderation.changed().await.is_ok() {
                 let operations = moderation.borrow().clone();
                 let alive = this.update(cx, |pane, cx| {
@@ -211,8 +214,7 @@ impl SidekickPane {
                     break;
                 }
             }
-        })
-        .detach();
+        });
         let cohost = Cohost::new(window, cx);
         let mut pane = Self {
             studio,
@@ -241,6 +243,7 @@ impl SidekickPane {
             seed_force_nudge: false,
             #[cfg(debug_assertions)]
             seed_reconnect_platforms: Vec::new(),
+            follows: vec![follow_events, follow_operations],
         };
         pane.refresh_settings(cx);
         pane.cohost_start(cx);

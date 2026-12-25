@@ -60,6 +60,10 @@ struct FfmpegWorkState {
 pub struct FfmpegWorkCoordinator {
     state: Mutex<FfmpegWorkState>,
     notify: Notify,
+    /// How often freed memory was asked back (`linux_memory`): only the
+    /// newest request trims.
+    #[cfg(target_os = "linux")]
+    pub(crate) memory_requests: std::sync::atomic::AtomicU64,
 }
 
 impl FfmpegWorkCoordinator {
@@ -430,6 +434,39 @@ impl FfmpegWorkCoordinator {
             }
             notified.await;
         }
+    }
+
+    /// Wait until no recording or live session runs or finalizes. Clips does
+    /// not count: it runs whenever Videorc is open.
+    #[cfg(target_os = "linux")]
+    pub async fn wait_until_no_session(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            if !self.session_runs() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Videorc quits (`cancel_maintenance_for_shutdown`).
+    #[cfg(target_os = "linux")]
+    pub fn shutting_down(&self) -> bool {
+        self.state
+            .lock()
+            .expect("ffmpeg work state poisoned")
+            .shutdown_cancel
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn session_runs(&self) -> bool {
+        let state = self.state.lock().expect("ffmpeg work state poisoned");
+        state.capture_active
+            || state.capture_waiting > 0
+            || state.live_holds > 0
+            || state.finalizing_active
     }
 
     fn maintenance_cancelled_since(&self, generation: u64) -> bool {
