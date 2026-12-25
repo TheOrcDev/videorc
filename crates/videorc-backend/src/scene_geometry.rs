@@ -1070,68 +1070,129 @@ pub fn chroma_key_speck_cell(source_width: u32, source_height: u32, block: u32) 
 /// cells, enclosed windows, dropped cells) in three small kernels.
 pub struct ChromaKeySpecks {
     cell: usize,
-    cells_width: usize,
-    dropped: Vec<bool>,
+    /// `u64`s a row of cells takes; empty `dropped` when nothing is dropped.
+    row_words: usize,
+    /// One bit a cell.
+    dropped: Vec<u64>,
 }
+
+/// Rows of cells one task takes at least: a small picture stays on one
+/// thread.
+const SPECK_ROWS_PER_TASK: usize = 32;
 
 impl ChromaKeySpecks {
     pub fn find(
         width: usize,
         height: usize,
         cell: usize,
-        alpha_at: impl Fn(usize, usize) -> f32,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
+        const RING: usize = CHROMA_KEY_SPECK_RING;
+        const REACH: usize = RING - 1;
         let cell = cell.max(1);
         let (cells_width, cells_height) = (width.div_ceil(cell), height.div_ceil(cell));
+        let row_words = cells_width.div_ceil(64);
+        let nothing = Self {
+            cell,
+            row_words,
+            dropped: Vec::new(),
+        };
+        // No cell has a whole ring inside so small a picture.
+        if cells_width <= 2 * RING || cells_height <= 2 * RING {
+            return nothing;
+        }
         let threshold = CHROMA_KEY_SPECK_KEPT_ALPHA as f32;
-        let mut kept = vec![false; cells_width * cells_height];
-        for y in 0..height {
-            for x in 0..width {
-                if alpha_at(x, y) > threshold {
-                    kept[(y / cell) * cells_width + x / cell] = true;
+        // Kept cells, one bit each, with RING cells before and after every
+        // row. Out past the frame is kept for the ring (it may hide more of
+        // the patch): those bits stay set.
+        let padded_words = (cells_width + 2 * RING).div_ceil(64) + 1;
+        let mut kept = vec![u64::MAX; padded_words * cells_height];
+        kept.par_chunks_mut(padded_words)
+            .with_min_len(SPECK_ROWS_PER_TASK)
+            .enumerate()
+            .for_each(|(cy, row)| {
+                let rows = cy * cell..((cy + 1) * cell).min(height);
+                for cx in 0..cells_width {
+                    let columns = cx * cell..((cx + 1) * cell).min(width);
+                    let is_kept = rows
+                        .clone()
+                        .any(|y| columns.clone().any(|x| alpha_at(x, y) > threshold));
+                    if !is_kept {
+                        row[(cx + RING) / 64] &= !(1 << ((cx + RING) % 64));
+                    }
+                }
+            });
+        // Bit `cx` of the result is the cell `shift - RING` to the right of
+        // `cx`, for the word `word` of a padded row.
+        let shifted = |row: &[u64], word: usize, shift: usize| -> u64 {
+            if shift == 0 {
+                row[word]
+            } else {
+                row[word] >> shift | row[word + 1] << (64 - shift)
+            }
+        };
+        let last_word = match cells_width % 64 {
+            0 => u64::MAX,
+            used => (1 << used) - 1,
+        };
+        // Enclosed: no kept cell on the ring, never closer than RING to the
+        // frame's top or bottom (its left and right are the set bits above).
+        let mut enclosed = vec![0u64; row_words * cells_height];
+        let mut any = false;
+        for cy in RING..cells_height - RING {
+            let kept_row = |y: usize| &kept[y * padded_words..][..padded_words];
+            for word in 0..row_words {
+                let mut on_ring = 0;
+                for shift in 0..=2 * RING {
+                    on_ring |= shifted(kept_row(cy - RING), word, shift)
+                        | shifted(kept_row(cy + RING), word, shift);
+                }
+                for y in cy - REACH..=cy + REACH {
+                    on_ring |= shifted(kept_row(y), word, 0) | shifted(kept_row(y), word, 2 * RING);
+                }
+                let mask = if word + 1 == row_words {
+                    last_word
+                } else {
+                    u64::MAX
+                };
+                let clear = !on_ring & mask;
+                any |= clear != 0;
+                enclosed[cy * row_words + word] = clear;
+            }
+        }
+        if !any {
+            return nothing;
+        }
+        // Dropped: any enclosed cell within REACH, across, then down.
+        let mut across = vec![0u64; row_words * cells_height];
+        for (row, out) in enclosed
+            .chunks_exact(row_words)
+            .zip(across.chunks_exact_mut(row_words))
+        {
+            for (word, out) in out.iter_mut().enumerate() {
+                let here = row[word];
+                let before = if word > 0 { row[word - 1] } else { 0 };
+                let after = row.get(word + 1).copied().unwrap_or(0);
+                *out = here;
+                for shift in 1..=REACH {
+                    *out |= here << shift
+                        | before >> (64 - shift)
+                        | here >> shift
+                        | after << (64 - shift);
                 }
             }
         }
-        let ring = CHROMA_KEY_SPECK_RING as isize;
-        let inside = |x: isize, y: isize| -> bool {
-            x >= 0 && y >= 0 && (x as usize) < cells_width && (y as usize) < cells_height
-        };
-        // Out past the frame is kept for the ring (it may hide more of the
-        // patch) and never an enclosed window.
-        let kept_at = |x: isize, y: isize| -> bool {
-            !inside(x, y) || kept[y as usize * cells_width + x as usize]
-        };
-        let mut enclosed = vec![false; cells_width * cells_height];
-        for cy in 0..cells_height as isize {
-            for cx in 0..cells_width as isize {
-                let ring_is_clear = (-ring..=ring).all(|dy| {
-                    let step = if dy.abs() == ring {
-                        1
-                    } else {
-                        (2 * ring) as usize
-                    };
-                    (-ring..=ring)
-                        .step_by(step)
-                        .all(|dx| !kept_at(cx + dx, cy + dy))
-                });
-                enclosed[cy as usize * cells_width + cx as usize] = ring_is_clear;
-            }
-        }
-        let reach = ring - 1;
-        let mut dropped = vec![false; cells_width * cells_height];
-        for cy in 0..cells_height as isize {
-            for cx in 0..cells_width as isize {
-                dropped[cy as usize * cells_width + cx as usize] = (-reach..=reach).any(|dy| {
-                    (-reach..=reach).any(|dx| {
-                        let (x, y) = (cx + dx, cy + dy);
-                        inside(x, y) && enclosed[y as usize * cells_width + x as usize]
-                    })
-                });
+        let mut dropped = vec![0u64; row_words * cells_height];
+        for (cy, out) in dropped.chunks_exact_mut(row_words).enumerate() {
+            for y in cy.saturating_sub(REACH)..=(cy + REACH).min(cells_height - 1) {
+                for (out, row) in out.iter_mut().zip(&across[y * row_words..]) {
+                    *out |= row;
+                }
             }
         }
         Self {
             cell,
-            cells_width,
+            row_words,
             dropped,
         }
     }
@@ -1139,7 +1200,11 @@ impl ChromaKeySpecks {
     /// Whether keyed texel (`x`, `y`) is dropped.
     #[inline]
     pub fn drops(&self, x: usize, y: usize) -> bool {
-        self.dropped[(y / self.cell) * self.cells_width + x / self.cell]
+        if self.dropped.is_empty() {
+            return false;
+        }
+        let cx = x / self.cell;
+        self.dropped[(y / self.cell) * self.row_words + cx / 64] >> (cx % 64) & 1 != 0
     }
 }
 
@@ -1237,13 +1302,13 @@ impl ChromaKeySpillZone {
         width: usize,
         height: usize,
         cell: usize,
-        alpha_at: impl Fn(usize, usize) -> f32,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
         let cell = cell.max(1);
         let (cells_width, cells_height) =
             (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
         let mut means = vec![0.0f32; cells_width * cells_height];
-        for (index, mean) in means.iter_mut().enumerate() {
+        means.par_iter_mut().enumerate().for_each(|(index, mean)| {
             let (cx, cy) = (index % cells_width, index / cells_width);
             let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
             let mut sum = 0.0f32;
@@ -1254,7 +1319,7 @@ impl ChromaKeySpillZone {
             }
             let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
             *mean = if count > 0.0 { sum / count } else { 1.0 };
-        }
+        });
         let at = |x: isize, y: isize| -> f32 {
             let x = x.clamp(0, cells_width as isize - 1) as usize;
             let y = y.clamp(0, cells_height as isize - 1) as usize;

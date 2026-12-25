@@ -221,3 +221,78 @@ fn the_matte_is_the_same_bit_for_bit_with_and_without_a_picture_before() {
         }
     }
 }
+
+/// The speck cleanup alone: widths around 64 cells, where its words end, and
+/// patches of every size near every edge.
+#[test]
+fn the_speck_cleanup_drops_the_same_texels() {
+    let mut dropped = 0;
+    for (width, height, cell) in [
+        (1usize, 1usize, 1usize),
+        (6, 40, 1),
+        (7, 7, 1),
+        // With 3 cells more on each side, 58 fill one word to its last bit.
+        (57, 30, 1),
+        (58, 30, 1),
+        (59, 30, 1),
+        (63, 30, 1),
+        (64, 30, 1),
+        (65, 30, 1),
+        (130, 41, 2),
+        (200, 90, 1),
+        (255, 77, 3),
+        (400, 60, 2),
+    ] {
+        for density in [0u32, 3, 40, 400] {
+            let mut noise = Noise(11 + density + width as u32);
+            let mut alpha = vec![0.0f32; width * height];
+            for _ in 0..(width * height) as u32 * density / 10_000 {
+                let (x, y) = (
+                    noise.next() as usize % width,
+                    noise.next() as usize % height,
+                );
+                let size = 1 + noise.next() as usize % 8;
+                for dy in 0..size.min(height - y) {
+                    for dx in 0..size.min(width - x) {
+                        alpha[(y + dy) * width + x + dx] = noise.unit();
+                    }
+                }
+            }
+            let at = |x: usize, y: usize| alpha[y * width + x];
+            let was = before::ChromaKeySpecks::find(width, height, cell, at);
+            let now = on_threads(2, || ChromaKeySpecks::find(width, height, cell, at));
+            for y in 0..height {
+                for x in 0..width {
+                    dropped += usize::from(was.drops(x, y));
+                    assert_eq!(
+                        now.drops(x, y),
+                        was.drops(x, y),
+                        "{width}x{height} cell {cell} density {density} at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(dropped > 1_000, "the pictures had specks: {dropped}");
+}
+
+#[test]
+fn the_spill_zone_is_the_same_bit_for_bit() {
+    for (width, height, cell) in [
+        (1usize, 1usize, 1usize),
+        (64, 8, 1),
+        (90, 61, 15),
+        (131, 77, 7),
+    ] {
+        let mut noise = Noise(5);
+        let alpha: Vec<f32> = (0..width * height).map(|_| noise.unit()).collect();
+        let at = |x: usize, y: usize| alpha[y * width + x];
+        let was = before::ChromaKeySpillZone::find(width, height, cell, at);
+        let now = on_threads(4, || ChromaKeySpillZone::find(width, height, cell, at));
+        for y in 0..height {
+            for x in 0..width {
+                assert_eq!(now.proximity(x, y).to_bits(), was.proximity(x, y).to_bits());
+            }
+        }
+    }
+}
