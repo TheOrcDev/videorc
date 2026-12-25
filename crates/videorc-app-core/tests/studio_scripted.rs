@@ -13984,6 +13984,7 @@ async fn a_fixed_picture_turns_no_second_camera_on() {
             assert!(!press.await.unwrap());
             assert!(ready_lists(&backend).last().unwrap().is_empty());
         }
+        assert!(scene_names(&backend, "default-camera-only").is_empty());
         assert_eq!(said(&mut notices), [fixed_picture_notice()]);
         assert!(saved_ready_ids(&studio).is_empty());
         assert_eq!(layout_commits(&backend).len(), commits);
@@ -14033,6 +14034,138 @@ async fn a_newer_press_decides_about_the_camera_on_its_way() {
     assert_eq!(sent["layout"]["layoutPreset"], "screen-camera");
     assert!(ready_lists(&backend).last().unwrap().is_empty());
     assert!(told(&mut notices).is_empty(), "the streamer went on");
+}
+
+/// Dual split with cameras 1 and 2, and a pick of camera 3 that waits for its
+/// picture.
+async fn a_second_camera_on_its_way() -> (
+    Arc<Scripted>,
+    Arc<Studio<Scripted>>,
+    tokio::task::JoinHandle<bool>,
+) {
+    let two = ["camera:1", "camera:2"];
+    let (backend, studio) = connected_cameras_studio(4, &two, json!({})).await;
+    for id in two {
+        camera_is(&backend, id, json!({ "state": "running" }));
+    }
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    let pick = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.choose_second_camera("camera:3").await })
+    };
+    a_moment().await;
+    let all = ["camera:1", "camera:2", "camera:3"];
+    assert_eq!(ready_lists(&backend).last().unwrap(), &all);
+    (backend, studio, pick)
+}
+
+/// Found in review: a newer pick of a camera that is ready already ends the
+/// wait of the older one, whose camera goes off.
+#[tokio::test(start_paused = true)]
+async fn a_newer_pick_of_a_ready_camera_ends_the_older_one() {
+    let (backend, studio, older) = a_second_camera_on_its_way().await;
+    assert!(studio.choose_second_camera("camera:2").await);
+    settled(&studio).await;
+    camera_is(&backend, "camera:3", json!({ "state": "running" }));
+    assert!(!older.await.unwrap());
+    settled(&studio).await;
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+    assert_eq!(saved_ready_ids(&studio), ["camera:1", "camera:2"]);
+    let sent = ready_lists(&backend);
+    assert_eq!(sent.last().unwrap(), &["camera:1", "camera:2"]);
+}
+
+/// Found in review: two picks at once keep the list of the newer one, and the
+/// older one's camera is off.
+#[tokio::test(start_paused = true)]
+async fn two_picks_at_once_leave_only_the_newer_camera_on() {
+    let (backend, studio, older) = a_second_camera_on_its_way().await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.ready_gate = Some(gate.clone()));
+    let press = |id: &'static str| {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.choose_second_camera(id).await })
+    };
+    let newer = press("camera:4");
+    a_moment().await;
+    // The answer to that list is still on its way.
+    let newest = press("camera:3");
+    a_moment().await;
+    gate.add_permits(9);
+    for id in ["camera:3", "camera:4"] {
+        camera_is(&backend, id, json!({ "state": "running" }));
+    }
+    assert!(newest.await.unwrap());
+    assert!(!older.await.unwrap() && !newer.await.unwrap());
+    settled(&studio).await;
+    let kept = ["camera:1", "camera:2", "camera:3"];
+    assert_eq!(saved_ready_ids(&studio), kept);
+    assert_eq!(ready_lists(&backend).last().unwrap(), &kept);
+    assert_eq!(sent_cameras(&backend), json!(["camera:3"]));
+}
+
+/// Found in review: a layout pressed while a picked camera is on its way shows
+/// that camera, not the one before.
+#[tokio::test(start_paused = true)]
+async fn a_layout_pressed_meanwhile_shows_the_camera_on_its_way() {
+    let (backend, studio, older) = a_second_camera_on_its_way().await;
+    let press = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.show_two_cameras("camera-pip").await })
+    };
+    a_moment().await;
+    assert!(!older.await.unwrap());
+    camera_is(&backend, "camera:3", json!({ "state": "running" }));
+    assert!(press.await.unwrap());
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["layoutPreset"], "camera-pip");
+    assert_eq!(sent["sources"]["cameras"], json!(["camera:3"]));
+}
+
+/// The layout that is on, pressed while a camera is on its way for another one.
+#[tokio::test(start_paused = true)]
+async fn the_layout_that_is_on_pressed_again_ends_the_wait() {
+    let (backend, studio) = connected_cameras_studio(2, &[], json!({})).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    let press = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.show_two_cameras("dual-split").await })
+    };
+    a_moment().await;
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    camera_is(&backend, "camera:2", json!({ "state": "running" }));
+    assert!(!press.await.unwrap());
+    settled(&studio).await;
+    assert!(ready_lists(&backend).last().unwrap().is_empty());
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["layoutPreset"], "camera-only");
+}
+
+/// Found in review: with Camera Off there is no second camera to pick, and one
+/// that is on its way goes off again.
+#[tokio::test(start_paused = true)]
+async fn camera_off_offers_no_second_camera_and_ends_the_wait() {
+    let (backend, studio, pick) = a_second_camera_on_its_way().await;
+    studio
+        .select_source_device(SourceKind::Camera, None)
+        .await
+        .unwrap();
+    camera_is(&backend, "camera:3", json!({ "state": "running" }));
+    assert!(!pick.await.unwrap());
+    settled(&studio).await;
+    assert!(!saved_ready_ids(&studio).contains(&"camera:3".to_string()));
+
+    assert!(!studio.studio_layouts().second.has_choice());
+    let lists = ready_lists(&backend).len();
+    let mut notices = studio.notices();
+    assert!(!studio.choose_second_camera("camera:4").await);
+    let why = "Choose a camera in Sources first.".to_string();
+    assert_eq!(told(&mut notices), [(why, None)]);
+    assert_eq!(ready_lists(&backend).len(), lists);
 }
 
 /// With one camera the layouts say what they need, and a press opens nothing.

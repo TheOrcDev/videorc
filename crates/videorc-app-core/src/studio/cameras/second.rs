@@ -78,7 +78,7 @@ pub struct SecondCameraView {
     /// Every camera but the main one: the ready ones in their order, then the
     /// other connected ones.
     pub cameras: Vec<CameraToShow>,
-    /// Whether a layout with two cameras is on.
+    /// Whether a layout with two cameras is on, with a main camera in it.
     pub two_on: bool,
     /// The one it shows, plugged in or not; none when that one is off the ready
     /// list.
@@ -105,11 +105,12 @@ impl SecondCameraView {
 
 /// How the wait for a camera ended.
 enum Opened {
-    /// It sends pictures. The id is the one it goes by now.
-    Running(String),
-    Failed(String, Option<Box<(CameraEntry, Vec<CameraEntry>)>>),
-    /// The scene or its layout is another one now: nobody waits any more.
-    Left(String),
+    /// It sends pictures.
+    Running,
+    Failed(Option<Box<(CameraEntry, Vec<CameraEntry>)>>),
+    /// The scene, its layout or its main camera is another one now: nobody
+    /// waits any more.
+    Left,
     /// A newer press has the camera, or the streamer took it off the list.
     NotOurs,
 }
@@ -201,7 +202,7 @@ impl Inner {
         let config = &self.capture.config;
         let cameras = self.cameras_to_show();
         let turn_on = self.camera_to_turn_on(&cameras);
-        let two_on = is_two_camera_layout(&config["layout"]);
+        let two_on = is_two_camera_layout(&config["layout"]) && self.main_camera_id().is_some();
         let shown = config["sources"]["cameras"][0].as_str();
         let mut devices = self.sources.devices.devices.iter();
         let opening = self.scenes.switch.second_camera.opening.as_ref();
@@ -245,6 +246,18 @@ impl Inner {
         )
     }
 
+    /// Whether the scene on stream shows `camera` beside the main one in
+    /// `layout`; yes for none.
+    pub(super) fn scene_shows(&self, layout: &Value, camera: Option<&str>) -> bool {
+        let scene = self.scenes.on_stream.as_deref();
+        let scene = scene.and_then(|id| self.stored_scene(id));
+        let sources = &self.capture.config["sources"];
+        camera.is_none_or(|camera| {
+            let shown = self.other_cameras_of(layout, sources, scene.as_ref());
+            shown.iter().any(|id| id == camera)
+        })
+    }
+
     /// Whether another switch is on its way: it is the newer wish.
     fn goes_elsewhere(&self) -> bool {
         let switch = &self.scenes.switch;
@@ -265,8 +278,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            match &inner.scenes.switch.second_camera.opening {
-                // Another layout for the camera that is on its way.
+            let opening = inner.scenes.switch.second_camera.opening.as_ref();
+            match opening.filter(|_| inner.main_camera_id().is_some()) {
+                // This layout for the camera that is on its way.
                 Some(opening) => Ok(Some(opening.camera_id.clone())),
                 None => inner
                     .camera_to_turn_on(&inner.cameras_to_show())
@@ -293,19 +307,19 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The camera, turned on when it isn't ready yet. `Err(())` when it
-    /// didn't open, with the reason said.
+    /// didn't open, with the reason said. Another one that is on its way for an
+    /// older press goes off.
     pub(super) async fn turned_on(self: &Arc<Self>, camera_id: &str) -> Result<(String, bool), ()> {
         let waits = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            let opening = &inner.scenes.switch.second_camera.opening;
-            opening
-                .as_ref()
-                .is_some_and(|opening| opening.camera_id == camera_id)
+            let opening = inner.scenes.switch.second_camera.opening.as_ref();
+            opening.is_some_and(|opening| opening.camera_id == camera_id)
                 || !inner.cameras_ready_now().iter().any(|id| id == camera_id)
         };
         if !waits {
+            self.stop_opening().await;
             return Ok((camera_id.to_string(), false));
         }
         let opened = self.turn_on(camera_id, None).await;
@@ -320,16 +334,18 @@ impl<B: StudioBackend> Studio<B> {
         layout: Option<LayoutTarget>,
     ) -> Option<String> {
         self.wait_for_layout_proof().await;
-        let (turn, from, list) = {
+        // The list is read and kept under the lock that says whose press it is:
+        // two presses at once can't write over each other.
+        let (turn, from, kept) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
             let from = inner.scene_and_layout();
             // One that is on its way for an older press goes off for this one.
-            let before = inner.scenes.switch.second_camera.opening.take();
-            let before = before.map(|opening| opening.camera_id);
-            let list = (before.as_deref() != Some(camera_id)).then(|| {
-                let mut list = inner.ready_without(before.as_deref());
+            let before = inner.scenes.switch.second_camera.opening.as_ref();
+            let before = before.map(|opening| opening.camera_id.as_str());
+            let list = (before != Some(camera_id)).then(|| {
+                let mut list = inner.ready_without(before);
                 if list.is_empty() {
                     list.extend(inner.main_camera_id().map(str::to_string));
                 }
@@ -338,6 +354,12 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 list
             });
+            if list.as_ref().is_some_and(|list| list.len() > MAX_READY) {
+                drop(guard);
+                self.say_second_camera(copy::FULL_LOCKED, None);
+                return None;
+            }
+            let kept = list.map(|list| inner.keep_ready_cameras(&list, &self.config.logger));
             let second = &mut inner.scenes.switch.second_camera;
             second.turn += 1;
             second.opening = Some(Opening {
@@ -345,23 +367,18 @@ impl<B: StudioBackend> Studio<B> {
                 camera_id: camera_id.to_string(),
                 layout,
             });
-            (second.turn, from, list)
+            (second.turn, from, kept)
         };
         self.publish();
-        if list.as_ref().is_some_and(|list| list.len() > MAX_READY) {
-            self.end_opening(turn);
-            self.say_second_camera(copy::FULL_LOCKED, None);
-            return None;
-        }
-        if let Some(list) = list
-            && let Err(error) = self.set_ready_cameras(&list).await
+        if let Some(kept) = kept
+            && let Err(error) = self.send_kept_ready_cameras(kept).await
         {
             self.config.logger.warn(format!(
                 "Studio: a second camera wasn't turned on: {} ({})",
                 error.message, error.code
             ));
-            if self.end_opening(turn) {
-                self.turn_off_unused(camera_id).await;
+            if let Some(camera) = self.end_opening(turn) {
+                self.turn_off_unused(&camera).await;
                 self.say_second_camera(
                     copy::COULDNT_CHANGE_READY,
                     Some(live_sources::copy::TRY_AGAIN.to_string()),
@@ -370,18 +387,19 @@ impl<B: StudioBackend> Studio<B> {
             return None;
         }
         let opened = self.wait_for_pictures(turn, &from).await;
-        // A press made since the last look has the camera now.
-        if !matches!(opened, Opened::NotOurs) && !self.end_opening(turn) {
+        if matches!(opened, Opened::NotOurs) {
             return None;
         }
+        // None: a press made since the last look has the camera now.
+        let id = self.end_opening(turn)?;
         match opened {
-            Opened::Running(id) => Some(id),
+            Opened::Running => Some(id),
             Opened::NotOurs => None,
-            Opened::Left(id) => {
+            Opened::Left => {
                 self.turn_off_unused(&id).await;
                 None
             }
-            Opened::Failed(id, status) => {
+            Opened::Failed(status) => {
                 let name = {
                     let inner = self.lock();
                     let known = inner.camera_by_id(&id).name;
@@ -415,14 +433,14 @@ impl<B: StudioBackend> Studio<B> {
             if state == Some(State::Running) {
                 // The scene may have moved on while the backend answered.
                 return match self.camera_waited_for(turn, from) {
-                    Ok(camera) => Opened::Running(camera),
+                    Ok(_) => Opened::Running,
                     Err(ended) => ended,
                 };
             }
             if state == Some(State::Failed) || kept_off || late {
                 // The newest press answers for the camera, not this one.
                 return match self.camera_waited_for(turn, from) {
-                    Ok(camera) => Opened::Failed(camera, entry.map(|entry| Box::new((entry, all)))),
+                    Ok(_) => Opened::Failed(entry.map(|entry| Box::new((entry, all)))),
                     Err(ended) => ended,
                 };
             }
@@ -449,26 +467,55 @@ impl<B: StudioBackend> Studio<B> {
             inner.scenes.switch.second_camera.opening = None;
             return Err(Opened::NotOurs);
         }
-        if inner.goes_elsewhere() || inner.scene_and_layout() != *from {
-            return Err(Opened::Left(camera));
+        let main = inner.main_camera_id();
+        if main.is_none_or(|main| main == camera)
+            || inner.goes_elsewhere()
+            || inner.scene_and_layout() != *from
+        {
+            return Err(Opened::Left);
         }
         Ok(camera)
     }
 
-    /// Whether the press still had the camera.
-    fn end_opening(&self, turn: u64) -> bool {
+    /// The camera, by the id it goes by now, if the press still had it.
+    fn end_opening(&self, turn: u64) -> Option<String> {
         let ended = {
             let mut inner = self.lock();
             let opening = &mut inner.scenes.switch.second_camera.opening;
-            opening.take_if(|opening| opening.turn == turn).is_some()
+            opening.take_if(|opening| opening.turn == turn)
         };
         self.publish();
-        ended
+        ended.map(|opening| opening.camera_id)
+    }
+
+    /// A newer press that needs no camera opened: the one that is on its way
+    /// goes off, and its press ends.
+    pub(in crate::studio) async fn stop_opening(&self) {
+        let opening = self.lock().scenes.switch.second_camera.opening.take();
+        if let Some(opening) = opening {
+            self.publish();
+            self.turn_off_unused(&opening.camera_id).await;
+        }
+    }
+
+    /// Whether there is a main camera to put another one beside; says so when
+    /// there is none.
+    pub(super) fn has_main_camera(&self) -> bool {
+        let has = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner.main_camera_id().is_some()
+        };
+        if !has {
+            self.say_second_camera(copy::NO_MAIN_CAMERA, None);
+        }
+        has
     }
 
     /// Turns a camera off again that a press turned on and no scene shows.
     pub(super) async fn turn_off_unused(&self, camera_id: &str) {
-        let list = {
+        let kept = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
@@ -485,9 +532,10 @@ impl<B: StudioBackend> Studio<B> {
             if wanted || shown || !listed {
                 return;
             }
-            inner.ready_without(Some(camera_id))
+            let list = inner.ready_without(Some(camera_id));
+            inner.keep_ready_cameras(&list, &self.config.logger)
         };
-        if let Err(error) = self.set_ready_cameras(&list).await {
+        if let Err(error) = self.send_kept_ready_cameras(kept).await {
             self.config.logger.warn(format!(
                 "Studio: a camera nobody waits for wasn't turned off: {} ({})",
                 error.message, error.code

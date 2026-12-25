@@ -660,6 +660,34 @@ impl Inner {
         );
     }
 
+    /// The ready list, kept and shown at once. The caller saves and sends it:
+    /// whoever reads the list and changes it does both under one lock.
+    fn keep_ready_cameras(
+        &mut self,
+        ids: &[String],
+        logger: &crate::log::Logger,
+    ) -> Result<(), RpcError> {
+        // With the main camera, which the switches don't name while it is
+        // alone: a cut away from it would leave a list of one camera.
+        let main = self.main_camera_id().filter(|id| !id.is_empty());
+        let ids = list_to_send(ids, main).unwrap_or_else(|| ids.to_vec());
+        let named = |id: &String| SceneCamera {
+            id: id.clone(),
+            name: ids::connected(&self.sources.devices.devices, id)
+                .map(|device| device.name.clone())
+                .or_else(|| self.saved_camera_name(id)),
+            close_up: false,
+        };
+        let cameras: Vec<SceneCamera> = ids.iter().map(named).collect();
+        let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        settings.set(READY_CAMERAS_KEY, ready_json(&cameras));
+        let write = SettingWrite::Put {
+            key: keys::SETTINGS.to_string(),
+            value: settings.stored(),
+        };
+        self.stage_writes(&[write], logger)
+    }
+
     /// Every camera id the app saved, moved. The ready cameras after it;
     /// `None` when none of them had moved.
     fn move_camera_ids(
@@ -906,28 +934,27 @@ impl<B: StudioBackend> Studio<B> {
     /// The ready list, saved and sent. The save comes first: a backend that
     /// is away gets the list when it is back ([`Self::send_ready_cameras`]).
     pub async fn set_ready_cameras(&self, ids: &[String]) -> Result<CamerasStatus, RpcError> {
-        let cameras: Vec<SceneCamera> = {
+        let kept = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            // With the main camera, which the switches don't name while it is
-            // alone: a cut away from it would leave a list of one camera.
-            let main = inner.main_camera_id().filter(|id| !id.is_empty());
-            let ids = list_to_send(ids, main).unwrap_or_else(|| ids.to_vec());
-            let named = |id: &String| SceneCamera {
-                id: id.clone(),
-                name: ids::connected(&inner.sources.devices.devices, id)
-                    .map(|device| device.name.clone())
-                    .or_else(|| inner.saved_camera_name(id)),
-                close_up: false,
-            };
-            ids.iter().map(named).collect()
+            inner.keep_ready_cameras(ids, &self.config.logger)
         };
-        let saved = self
-            .update_studio_settings(|settings| {
-                settings.set(READY_CAMERAS_KEY, ready_json(&cameras));
-            })
-            .await;
+        self.send_kept_ready_cameras(kept).await
+    }
+
+    /// Saves and sends the list [`Inner::keep_ready_cameras`] kept.
+    async fn send_kept_ready_cameras(
+        &self,
+        kept: Result<(), RpcError>,
+    ) -> Result<CamerasStatus, RpcError> {
+        let saved = match kept {
+            Ok(()) => {
+                self.publish();
+                self.flush_settings().await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = saved
             && !super::settings_write_kept(&error)
         {
@@ -1403,7 +1430,11 @@ impl<B: StudioBackend> Studio<B> {
         let Ok(turned_on) = self.second_camera_for_layout(preset).await else {
             return false;
         };
-        {
+        // After the wait: a recording may have begun in it.
+        if turned_on.is_some() && self.refuse_fixed_picture() {
+            return self.keep_if_shown(false, turned_on).await;
+        }
+        let shows = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
@@ -1422,7 +1453,10 @@ impl<B: StudioBackend> Studio<B> {
                 before.insert((id.clone(), vertical), now.clone());
             }
             let layout = json!({ "layoutPreset": preset });
-            let second = inner.second_camera_for(&layout, &sources, scene.as_ref());
+            // One that was turned on for this is the one that was asked for.
+            let second = turned_on
+                .clone()
+                .or_else(|| inner.second_camera_for(&layout, &sources, scene.as_ref()));
             // The scene's own main camera, away while another has its place, is
             // not saved as its second one.
             let first = scene.as_ref().and_then(|scene| scene.cameras.first());
@@ -1433,17 +1467,19 @@ impl<B: StudioBackend> Studio<B> {
             if let Some(second) = second.filter(|id| !main.contains(&Some(id.as_str()))) {
                 inner.remember_second_camera(&second, &(self.config.clock)());
             }
-        }
-        let shown = self.apply_layout_preset(preset).await;
-        self.keep_if_shown(shown, turned_on).await
+            inner.scene_shows(&layout, turned_on.as_deref())
+        };
+        let shown = self.apply_preset(preset).await;
+        self.keep_if_shown(shown && shows, turned_on).await;
+        shown
     }
 
-    /// A camera turned on for a change of the scene that was refused goes off
-    /// again. The answer is the change's.
+    /// A camera turned on for a change of the scene that was refused, or that
+    /// doesn't show it, goes off again. The answer is the change's.
     async fn keep_if_shown(&self, shown: bool, turned_on: Option<String>) -> bool {
-        if let Some(camera) = turned_on.filter(|_| !shown)
-            && !self.lock().scenes.switch.transaction_pending
-        {
+        if let Some(camera) = turned_on.filter(|_| !shown) {
+            // The newer change that took this one's place may show it.
+            self.wait_for_layout_proof().await;
             self.turn_off_unused(&camera).await;
         }
         shown
@@ -1452,6 +1488,7 @@ impl<B: StudioBackend> Studio<B> {
     /// Back to the layout the scene had before it showed two cameras: a
     /// Freeform canvas as it was, any other layout as when it is picked.
     pub async fn leave_two_cameras(self: &Arc<Self>) -> bool {
+        self.stop_opening().await;
         let before = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -1524,7 +1561,7 @@ impl<B: StudioBackend> Studio<B> {
     /// until then.
     pub async fn choose_second_camera(self: &Arc<Self>, camera_id: &str) -> bool {
         self.wait_for_layout_proof().await;
-        if self.refuse_fixed_picture() {
+        if self.refuse_fixed_picture() || !self.has_main_camera() {
             return false;
         }
         let Ok((camera_id, turned_on)) = self.turned_on(camera_id).await else {
@@ -1537,16 +1574,19 @@ impl<B: StudioBackend> Studio<B> {
             }
             return false;
         }
-        let layout = {
+        let turned_on = turned_on.then(|| camera_id.clone());
+        let (layout, shows) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
             inner.remember_second_camera(&camera_id, &(self.config.clock)());
-            inner.capture.config["layout"].clone()
+            let layout = inner.capture.config["layout"].clone();
+            let shows = inner.scene_shows(&layout, turned_on.as_deref());
+            (layout, shows)
         };
         let shown = self.send_scene_again(layout).await;
-        self.keep_if_shown(shown, turned_on.then_some(camera_id))
-            .await
+        self.keep_if_shown(shown && shows, turned_on).await;
+        shown
     }
 
     /// Freeform's Add camera (plan 279 M6): another camera on the canvas, in a

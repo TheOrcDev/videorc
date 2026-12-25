@@ -2655,6 +2655,12 @@ impl<B: StudioBackend> Studio<B> {
 
     /// `applyCameraPreset({layoutPreset})`.
     pub async fn apply_layout_preset(self: &Arc<Self>, preset: &str) -> bool {
+        // The newer press, also when it is the layout that is on already.
+        self.stop_opening().await;
+        self.apply_preset(preset).await
+    }
+
+    pub(super) async fn apply_preset(self: &Arc<Self>, preset: &str) -> bool {
         let mut patch = Map::new();
         patch.insert("layoutPreset".into(), json!(preset));
         self.apply_camera_preset(patch, false).await
