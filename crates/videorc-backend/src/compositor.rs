@@ -6315,6 +6315,9 @@ async fn stop_compositor_if_run_id_with_lifecycle(
         "compositor-stopped",
     )
     .await;
+    // Closing the Preview ends here, with every camera still open.
+    #[cfg(target_os = "linux")]
+    crate::linux_memory::give_back_soon(state);
     Some(status)
 }
 
@@ -30565,6 +30568,8 @@ mod tests {
             .expect("preview run arms in place");
         assert!(stop_compositor_if_run_id(&state, &run_id).await.is_some());
         assert!(compositor_capture_lease_run_id(&state).await.is_none());
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 1, "closed Preview");
         assert!(
             release_compositor_capture_lease(&state, "session-arm")
                 .await

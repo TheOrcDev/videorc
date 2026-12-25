@@ -196,6 +196,8 @@ mod kick_chat;
 mod linux_desktop_check;
 #[cfg(target_os = "linux")]
 mod linux_gl_compositor;
+#[cfg(target_os = "linux")]
+mod linux_memory;
 mod linux_pipewire_shim;
 #[cfg(any(test, target_os = "linux"))]
 mod linux_pipewire_stream;
@@ -21309,6 +21311,8 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                         room_camera_source::set_kept_for_room(false);
                         preview_camera::return_camera_from_talk_show(&state).await;
                         captions::sync_point_after_room(&state).await;
+                        #[cfg(target_os = "linux")]
+                        linux_memory::give_back_soon(&state);
                         Ok(())
                     }
                 }

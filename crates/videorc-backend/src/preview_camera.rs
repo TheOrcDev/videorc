@@ -3776,6 +3776,8 @@ async fn run_camera_stop_supervisor(
     };
     record_camera_source_stats(&state, &camera, &status).await;
     emit_camera_status(&state, &camera, status.clone());
+    #[cfg(target_os = "linux")]
+    crate::linux_memory::give_back_soon(&state);
     status
 }
 
@@ -16495,6 +16497,8 @@ Error opening input file video=HP HD Camera."#;
         // is still discovering/starting its device.
         let stopped = stop_preview_camera(&state).await;
         assert_eq!(stopped.state, PreviewCameraState::DeviceMissing);
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 1, "closed camera");
         let stale_start_claimed = {
             let mut slot = state.cameras.lock_main().await;
             claim_camera_start(&mut slot, &lease)
