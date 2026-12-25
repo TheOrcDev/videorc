@@ -3389,7 +3389,7 @@ mod tests {
 
 #[cfg(test)]
 mod hear_tests {
-    use gpui::{AppContext as _, TestAppContext};
+    use gpui::TestAppContext;
     use videorc_app_core::studio::StudioConfig;
     use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio};
 

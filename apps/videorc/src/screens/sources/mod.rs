@@ -2305,7 +2305,7 @@ impl Render for SourcesPanel {
 
 #[cfg(test)]
 mod level_tests {
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
     use videorc_app_core::studio::StudioConfig;
     use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio};
 
@@ -2364,7 +2364,8 @@ mod level_tests {
             seen.insert(meter.lit);
             window.update(|window, cx| {
                 let drawn = &panel.read(cx).mic_drawn;
-                assert_eq!(drawn.picture(window), drawn.expected(meter));
+                // Muted: the page's device list doesn't have the microphone.
+                assert_eq!(drawn.picture(window), drawn.expected(meter, true));
             });
         }
         assert!(seen.len() > 2, "the level has to move: {seen:?}");

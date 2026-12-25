@@ -192,9 +192,7 @@ pub fn meta_line(theme: &Theme, text_value: impl Into<SharedString>) -> impl Int
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use gpui::{
-        AppContext as _, Context, Entity, Render, TestAppContext, VisualTestContext, Window,
-    };
+    use gpui::{Context, Entity, Render, TestAppContext, VisualTestContext, Window};
 
     /// A page in a window of its own that counts how often it is drawn.
     pub struct Counted<V: Render>(Entity<V>, usize);
@@ -226,9 +224,12 @@ pub(crate) mod testing {
             window.recolorable_colors(self.key)
         }
 
-        /// What the picture has to be for `meter`.
-        pub fn expected(&self, meter: MeterView) -> Vec<Hsla> {
-            self.drawn.get().expect("drawn").inks.fills(meter).into()
+        /// What the picture has to be for `meter`, at half the strength on a
+        /// `muted` one.
+        pub fn expected(&self, meter: MeterView, muted: bool) -> Vec<Hsla> {
+            let fills = self.drawn.get().expect("drawn").inks.fills(meter);
+            let opacity = if muted { 0.5 } else { 1. };
+            fills.map(|fill| fill.opacity(opacity)).into()
         }
     }
 }
@@ -237,8 +238,8 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use gpui::{
-        AppContext as _, Bounds, ContentMask, Context, Quad, Render, ScaledPixels, Scene,
-        TestAppContext, Underline, Window, point, size,
+        Bounds, ContentMask, Context, Quad, Render, ScaledPixels, Scene, TestAppContext, Underline,
+        Window, point, size,
     };
     use videorc_app_core::smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector};
     use videorc_kit::tokens::{DARK, LIGHT};

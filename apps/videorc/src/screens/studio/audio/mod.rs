@@ -994,7 +994,7 @@ mod reason_line_tests {
 
 #[cfg(test)]
 mod level_tests {
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
     use videorc_app_core::studio::StudioConfig;
     use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio};
 
@@ -1048,7 +1048,7 @@ mod level_tests {
             seen.insert(meter.lit);
             window.update(|window, cx| {
                 let drawn = &section.read(cx).mic_drawn;
-                assert_eq!(drawn.picture(window), drawn.expected(meter));
+                assert_eq!(drawn.picture(window), drawn.expected(meter, false));
             });
         }
         assert!(seen.len() > 2, "the level has to move: {seen:?}");
