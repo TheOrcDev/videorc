@@ -26,7 +26,6 @@ pub trait ShowsScreenPrivacy: Sized + 'static {
 /// The view keeps the task: dropped with it, it ends there. Detached, it read
 /// every backend event after its view was gone, until the screen was hidden
 /// or shown again.
-#[must_use]
 pub fn watch<V: ShowsScreenPrivacy>(
     view: &mut V,
     studio: Arc<AppStudio>,
