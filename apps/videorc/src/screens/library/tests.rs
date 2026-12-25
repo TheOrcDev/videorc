@@ -12,9 +12,10 @@ use videorc_app_core::{
 
 use super::*;
 
+/// Never driven, so what the page starts on it stays undone: a thread of its
+/// own would wake the page beside the test, which gpui's test scheduler stops.
 fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
