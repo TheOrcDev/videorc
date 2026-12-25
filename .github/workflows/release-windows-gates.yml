@@ -244,7 +244,8 @@ jobs:
         # Executes the Windows-only unit tests (named pipes, process Job
         # Objects, dshow input builders) that `pnpm check:windows` can only
         # compile. Tests that need FFmpeg use the one fetched above; the long
-        # ones that write whole recordings are #[ignore]d and run nowhere here.
+        # ones that write whole recordings are #[ignore]d; the Linux gates run
+        # those by name.
         #
         # Process and lifecycle races have previously passed once on a fork
         # before failing on the identical upstream commit (and under full-suite

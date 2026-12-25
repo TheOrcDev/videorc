@@ -880,8 +880,8 @@ mod tests {
     }
 
     /// A genuine QuickTime file (not a renamed MP4): imported unchanged, still
-    /// QuickTime, and FFmpeg probes its duration. Ignored in default CI, which
-    /// has no FFmpeg; run with --ignored on a host with ffmpeg on PATH.
+    /// QuickTime, and FFmpeg probes its duration. Ignored because it needs
+    /// FFmpeg on PATH; the Linux gates run it by name.
     #[tokio::test]
     #[ignore = "spawns ffmpeg and writes media; run with --ignored"]
     async fn real_ffmpeg_mov_import_stays_quicktime_and_probes() {

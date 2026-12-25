@@ -81,6 +81,20 @@ test('the Linux gates run the backend tests with the pinned FFmpeg, and require 
   assert.equal(steps[tested].env.VIDEORC_REQUIRE_FFMPEG, '1')
 })
 
+test('the Linux gates run the long FFmpeg tests by name, each of them ignored in the suite', () => {
+  const { steps } = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8')).jobs.gates
+  const { env, run } = steps.find((step) => step.name === 'Long FFmpeg tests (run by name)')
+  assert.equal(env.VIDEORC_REQUIRE_FFMPEG, '1')
+  assert.ok(run.includes('PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/linux-x64/bin:$PATH"'), run)
+  const names = [...run.matchAll(/^ *(\w+)::\w+::(\w+)/gm)]
+  assert.ok(run.includes(`ok\\. ${names.length} passed`), `${names.length} tests are named`)
+  for (const [, module, name] of names) {
+    const url = new URL(`../../crates/videorc-backend/src/${module}.rs`, import.meta.url)
+    const source = readFileSync(url, 'utf8')
+    assert.match(source, new RegExp(`#\\[ignore[^\\n]*\\n\\s*(async )?fn ${name}\\(`))
+  }
+})
+
 test('the Windows gates fetch the pinned FFmpeg before any backend test, and require it', () => {
   const { steps } = load(readFileSync(new URL('release-windows-gates.yml', workflowsDir), 'utf8'))
     .jobs.rust
