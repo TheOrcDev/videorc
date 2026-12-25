@@ -114,21 +114,28 @@ function findMeter(dir) {
       throw new Error(`${name}: ${String(run.stderr).slice(0, 200)}`)
     return run.stdout
   })
-  const span = Array.from({ length: height }, () => null)
   const line = width * 3
-  for (let y = 0; y < height; y += 1) {
-    const first = frames[0].subarray(y * line, (y + 1) * line)
-    for (const frame of frames) {
-      const row = frame.subarray(y * line, (y + 1) * line)
-      if (row.equals(first)) continue
-      let left = 0
-      while (row[left] === first[left]) left += 1
-      let right = line - 1
-      while (row[right] === first[right]) right -= 1
-      const [x0, x1] = [Math.floor(left / 3), Math.floor(right / 3) + 1]
-      span[y] = span[y] ? [Math.min(span[y][0], x0), Math.max(span[y][1], x1)] : [x0, x1]
+  const moved = new Uint8Array(width * height)
+  for (const frame of frames)
+    for (let y = 0; y < height; y += 1) {
+      const start = y * line
+      if (frame.compare(frames[0], start, start + line, start, start + line) === 0) continue
+      for (let x = 0; x < width; x += 1)
+        if (frame.readUIntBE(start + x * 3, 3) !== frames[0].readUIntBE(start + x * 3, 3))
+          moved[y * width + x] = 1
     }
-  }
+  // A picture that moves (the Preview) is tall; the meter is a few pixels high beside it.
+  const tall = Array.from({ length: width }, (_, x) => {
+    let rows = 0
+    for (let y = 0; y < height; y += 1) rows += moved[y * width + x]
+    return rows > 60
+  })
+  const span = Array.from({ length: height }, (_, y) => {
+    let found = null
+    for (let x = 0; x < width; x += 1)
+      if (moved[y * width + x] && !tall[x]) found = found ? [found[0], x + 1] : [x, x + 1]
+    return found
+  })
   const bands = []
   for (let y = 0; y < height; y += 1) {
     if (!span[y]) continue
@@ -228,7 +235,11 @@ async function turn(which, index) {
       .flat()
     if (!listed.some((d) => d?.id === MIC))
       throw new Error('the engine has no test microphone (a release engine?)')
-    await command('studio-capture-configure', { config: { sources: { microphoneId: MIC } } })
+    await command('studio-capture-configure', {
+      config: { sources: { microphoneId: MIC, screenId: null, windowId: null } }
+    })
+    // Windows picks the first screen by itself: a layout without one keeps the Preview still.
+    await command('select-layout-preset', { preset: 'camera-only' }).catch(() => undefined)
     await sleep(3000)
     row.speaking = await measure()
     // The numbers count without them, but the run doesn't pass.
