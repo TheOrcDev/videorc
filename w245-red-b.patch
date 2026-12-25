@@ -1,0 +1,40 @@
+diff --git a/apps/videorc/src/point.rs b/apps/videorc/src/point.rs
+index f0b743c79..5b8be748c 100644
+--- a/apps/videorc/src/point.rs
++++ b/apps/videorc/src/point.rs
+@@ -96,7 +96,11 @@ impl PointController {
+     /// one undoes the first however slow the backend is.
+     fn on(&self) -> bool {
+         let backend_on = self.status.as_ref().is_some_and(|status| status.enabled);
+-        self.prefs.enabled || (self.switching.is_none() && backend_on)
++        if self.switching.is_none() && self.status.is_some() {
++            backend_on
++        } else {
++            self.prefs.enabled
++        }
+     }
+ 
+     /// The button: from what it shows now, not from what it last drew.
+diff --git a/crates/videorc-app-core/src/studio/point.rs b/crates/videorc-app-core/src/studio/point.rs
+index 64a2ab2d6..569c74ea8 100644
+--- a/crates/videorc-app-core/src/studio/point.rs
++++ b/crates/videorc-app-core/src/studio/point.rs
+@@ -560,17 +560,8 @@ impl<B: StudioBackend> Studio<B> {
+                 changed.notified().await;
+                 continue;
+             }
+-            let asked = self.point_prefs().enabled;
+             match self.sync_point().await {
+-                Ok(status) if self.point_is_as_left(&status) => return status,
+-                // Clicked since: the newest settings go out at once.
+-                Ok(_) if self.point_prefs().enabled != asked => continue,
+-                // It took them and does something else. Its own word on that
+-                // is a `changed` too, so the pause here never gives way.
+-                Ok(_) => {
+-                    tokio::time::sleep(HAND_OVER_RETRY).await;
+-                    continue;
+-                }
++                Ok(status) => return status,
+                 Err(_) if !self.is_connected() => continue,
+                 Err(error) if !said => {
+                     said = true;
