@@ -100,7 +100,14 @@ pub enum SourceIsoEarlyEnd {
     SourceRemoved,
     /// Plan 200 D1: shed under encoder pressure so Combined keeps up.
     Shed,
+    /// At most [`UNSEEN_SHORTFALL`] short of Stop. Nobody sees that, so it is
+    /// saved and logged, and neither a notice nor the Library mentions it.
+    JustBeforeStop,
 }
+
+/// A file at most this much short of Stop raises no notice (decided 2026-12-25):
+/// a warning about one missing picture would only worry people.
+const UNSEEN_SHORTFALL: Duration = Duration::from_millis(500);
 
 impl SourceIsoEarlyEnd {
     /// `sourceIsoOutcome` in the row's diagnostics and the session log code.
@@ -108,6 +115,7 @@ impl SourceIsoEarlyEnd {
         match self {
             Self::SourceRemoved => "source-removed",
             Self::Shed => "shed",
+            Self::JustBeforeStop => "just-before-stop",
         }
     }
 
@@ -118,6 +126,9 @@ impl SourceIsoEarlyEnd {
             }
             Self::Shed => {
                 format!("{subject} recording stopped to keep the main recording smooth.")
+            }
+            Self::JustBeforeStop => {
+                format!("{subject} recording ended at its last picture, just before Stop.")
             }
         }
     }
@@ -1680,18 +1691,36 @@ fn source_iso_file_sound_frames(elapsed: Duration, track_shift_ms: i32) -> u64 {
     (nanos * 48_000).div_ceil(1_000_000_000) as u64
 }
 
+/// How much a separate file holds when its encoder kept only `kept` frames and
+/// they end before the file's own end. `None` for a file that reached its end,
+/// and for one without a picture, which is empty and says so itself.
+fn source_iso_short_end(
+    kept: Option<u64>,
+    fps: u32,
+    epoch: Instant,
+    ended_at: Instant,
+) -> Option<(u64, Duration)> {
+    let frames = kept.filter(|frames| *frames > 0)?;
+    let end = crate::compositor::source_iso_batch::source_iso_frame_boundary(epoch, fps, frames);
+    (end < ended_at).then(|| (frames, end.saturating_duration_since(epoch)))
+}
+
 pub(crate) async fn wait_for_source_iso_audio_boundary(
     tap: &SourceAudioTap,
     required_frames: u64,
-    needed_frames: u64,
+    needed_frames: impl Fn() -> u64,
 ) -> std::result::Result<(), String> {
     tap.end_at_frame(required_frames);
-    tap.file_needs_frames(needed_frames);
+    tap.file_needs_frames(needed_frames());
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut readiness = tokio::time::interval(Duration::from_millis(5));
         while tap.offered_frames() < required_frames {
-            if let Some(error) = tap.failure_after_end() {
-                return Err(error);
+            if tap.failure_after_end().is_some() {
+                // The file may have ended short since the last look.
+                tap.file_needs_frames(needed_frames());
+                if let Some(error) = tap.failure_after_end() {
+                    return Err(error);
+                }
             }
             readiness.tick().await;
         }
@@ -1822,11 +1851,13 @@ async fn supervise_role(
                 return None;
             }
             if let Some((frames, origin)) = linux.gave_way().zip(epoch.get().copied()) {
-                report_shed(state, session_id, &writer.name, frames, fps, live);
                 let end = crate::compositor::source_iso_batch::source_iso_frame_boundary;
-                ended_at = Some(end(origin, fps, frames));
-                early_end = Some(SourceIsoEarlyEnd::Shed);
-                end_reason = Some(SourceIsoEarlyEnd::Shed.reason(&writer.subject));
+                let end = end(origin, fps, frames);
+                let (id, stop) = (session_id, stop_at.get().copied());
+                let early = report_early_end(state, id, &writer.name, frames, fps, end, stop, live);
+                ended_at = Some(end);
+                early_end = Some(early);
+                end_reason = Some(early.reason(&writer.subject));
                 break;
             }
         }
@@ -1872,26 +1903,24 @@ async fn supervise_role(
                     "a separate source file was shed: one encoder fell too far behind the others"
                 );
             }
-            // A file with no picture is empty and says so itself.
-            if frames > 0 {
-                let recording = !stop.load(std::sync::atomic::Ordering::Acquire);
-                let _ = crate::recording::emit_health_event(
-                    state,
-                    Some(session_id),
-                    crate::protocol::HealthLevel::Warn,
-                    HEALTH_SHED,
-                    &shed_message(&writer.name, frames, fps, recording),
-                );
-            }
+            let early = report_early_end(
+                state,
+                session_id,
+                &writer.name,
+                frames,
+                fps,
+                boundary,
+                stop_at.get().copied(),
+                !stop.load(std::sync::atomic::Ordering::Acquire),
+            );
             ended_at = Some(boundary);
-            early_end = Some(SourceIsoEarlyEnd::Shed);
-            end_reason = Some(SourceIsoEarlyEnd::Shed.reason(&writer.subject));
+            early_end = Some(early);
+            end_reason = Some(early.reason(&writer.subject));
             break;
         }
-        if let Some(error) = role_audio_tap(&taps, writer.file).and_then(|tap| {
-            let stopping = stop.load(std::sync::atomic::Ordering::Acquire);
-            tap.failure_while_recording(stopping)
-        }) {
+        if let Some(error) =
+            role_audio_tap(&taps, writer.file).and_then(|tap| tap.failure_while_recording(&stop))
+        {
             failure = Some(format!("{} audio failed: {error}", writer.subject));
             break;
         }
@@ -2000,6 +2029,15 @@ async fn supervise_role(
             bridge.stop();
         }
     }
+    // One slow picture after Stop ends the file at the picture before it.
+    let kept_frames = writer
+        .bridge
+        .as_ref()
+        .map(EncoderBridgeRecordingSession::source_iso_shed_reader);
+    let short_end = || {
+        let (origin, ended_at) = epoch.get().copied().zip(ended_at)?;
+        source_iso_short_end(kept_frames.as_ref()?(), fps, origin, ended_at)
+    };
     // The bus intentionally trails capture by its playout delay. Keep this
     // role's tap open until the real samples covering its source boundary have
     // arrived; closing at Stop would replace the last ~150ms with apad silence.
@@ -2009,7 +2047,10 @@ async fn supervise_role(
     {
         let required_frames =
             source_iso_audio_boundary_frames(writer.file.role, elapsed, track_shift_ms);
-        let needed_frames = source_iso_file_sound_frames(elapsed, track_shift_ms);
+        let needed_frames = || {
+            let elapsed = short_end().map_or(elapsed, |(_, elapsed)| elapsed);
+            source_iso_file_sound_frames(elapsed, track_shift_ms)
+        };
         if let Err(error) =
             wait_for_source_iso_audio_boundary(tap, required_frames, needed_frames).await
         {
@@ -2047,6 +2088,24 @@ async fn supervise_role(
                 failure.get_or_insert(format!("Encoder teardown failed: {error}"));
             }
         }
+        if let Some((frames, elapsed)) = short_end().filter(|_| failure.is_none()) {
+            duration_ms = Some(elapsed.as_millis() as i64);
+            if let Some(tap) = role_audio_tap(&taps, file) {
+                tap.file_needs_frames(source_iso_file_sound_frames(elapsed, track_shift_ms));
+            }
+            // A file whose source was turned off keeps that reason, and one the
+            // user heard about is not named twice.
+            if matches!(early_end, None | Some(SourceIsoEarlyEnd::JustBeforeStop))
+                && let Some(origin) = epoch.get().copied()
+            {
+                let (end, stop) = (origin + elapsed, stop_at.get().copied());
+                let name = &writer.name;
+                let early =
+                    report_early_end(state, session_id, name, frames, fps, end, stop, false);
+                early_end = Some(early);
+                end_reason = Some(early.reason(&subject));
+            }
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(mut linux) = writer.linux.take() {
@@ -2080,10 +2139,17 @@ async fn supervise_role(
                 }
                 // It could not write all it owed at Stop: it keeps what it has.
                 if let Some(frames) = linux.gave_way().filter(|_| early_end.is_none()) {
-                    report_shed(state, session_id, &writer.name, frames, fps, false);
-                    early_end = Some(SourceIsoEarlyEnd::Shed);
-                    end_reason = Some(SourceIsoEarlyEnd::Shed.reason(&subject));
-                    duration_ms = Some((frames * 1_000 / u64::from(fps.max(1))) as i64);
+                    let length = Duration::from_millis(frames * 1_000 / u64::from(fps.max(1)));
+                    let stop = stop_at.get().copied();
+                    let end = epoch
+                        .get()
+                        .map_or_else(Instant::now, |origin| *origin + length);
+                    let name = &writer.name;
+                    let early =
+                        report_early_end(state, session_id, name, frames, fps, end, stop, false);
+                    early_end = Some(early);
+                    end_reason = Some(early.reason(&subject));
+                    duration_ms = Some(length.as_millis() as i64);
                 }
             }
             Err(error) => {
@@ -2228,9 +2294,14 @@ async fn supervise_role(
                 reason,
             );
         }
+        let level = if early_end == SourceIsoEarlyEnd::JustBeforeStop {
+            crate::protocol::HealthLevel::Info
+        } else {
+            crate::protocol::HealthLevel::Warn
+        };
         let _ = state.database.add_session_log(
             &file.session_id(session_id),
-            crate::protocol::HealthLevel::Warn,
+            level,
             early_end.outcome(),
             reason,
             None,
@@ -2449,16 +2520,49 @@ impl SourceIsoStartGuard {
     }
 }
 
-/// A Linux file ended early with `frames` in it.
-#[cfg(target_os = "linux")]
-fn report_shed(state: &AppState, session_id: &str, file: &str, frames: u64, fps: u32, live: bool) {
-    let _ = crate::recording::emit_health_event(
-        state,
-        Some(session_id),
-        crate::protocol::HealthLevel::Warn,
-        HEALTH_SHED,
-        &shed_message(file, frames, fps, live),
-    );
+/// Whether the user hears that a file ends at `end`. While the take records
+/// there is no Stop to measure against, so they always do.
+fn shed_or_just_before_stop(end: Instant, stop_at: Option<Instant>) -> SourceIsoEarlyEnd {
+    match stop_at {
+        Some(stop) if stop.saturating_duration_since(end) <= UNSEEN_SHORTFALL => {
+            SourceIsoEarlyEnd::JustBeforeStop
+        }
+        _ => SourceIsoEarlyEnd::Shed,
+    }
+}
+
+/// A separate file ended early with `frames` in it, at `end`: tells the user,
+/// or only the log when nobody would see the difference.
+#[allow(clippy::too_many_arguments)]
+fn report_early_end(
+    state: &AppState,
+    session_id: &str,
+    file: &str,
+    frames: u64,
+    fps: u32,
+    end: Instant,
+    stop_at: Option<Instant>,
+    live: bool,
+) -> SourceIsoEarlyEnd {
+    let early_end = shed_or_just_before_stop(end, stop_at);
+    if early_end == SourceIsoEarlyEnd::JustBeforeStop {
+        tracing::info!(
+            file,
+            frames,
+            missing_ms = stop_at.map(|stop| stop.saturating_duration_since(end).as_millis() as u64),
+            "a separate source file ended just before Stop"
+        );
+    } else if frames > 0 {
+        // A file with no picture is empty and says so itself.
+        let _ = crate::recording::emit_health_event(
+            state,
+            Some(session_id),
+            crate::protocol::HealthLevel::Warn,
+            HEALTH_SHED,
+            &shed_message(file, frames, fps, live),
+        );
+    }
+    early_end
 }
 
 impl SourceIsoWriter {
@@ -3401,6 +3505,61 @@ echo "videorc-iso-in=0" >&2"#;
         assert_eq!(source_iso_file_sound_frames(elapsed, 200), 43_200);
         assert_eq!(source_iso_file_sound_frames(elapsed, -200), 62_400);
         assert_eq!(source_iso_file_sound_frames(elapsed, 2_000), 0);
+    }
+
+    /// Every event the user would see for a file that ends `short_ms` early.
+    fn told_about_a_file_that_ends(short_ms: Option<u64>) -> (SourceIsoEarlyEnd, Vec<String>) {
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let end = Instant::now();
+        let stop = short_ms.map(|short| end + Duration::from_millis(short));
+        let early = report_early_end(&state, "take", "Camera", 124, 30, end, stop, stop.is_none());
+        let mut told = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            told.push(format!("{event:?}"));
+        }
+        (early, told)
+    }
+
+    #[test]
+    fn a_file_half_a_second_short_of_stop_is_logged_and_nobody_is_worried() {
+        for short_ms in [1, 33, 500] {
+            let (early, told) = told_about_a_file_that_ends(Some(short_ms));
+            assert_eq!(early, SourceIsoEarlyEnd::JustBeforeStop);
+            assert_eq!(told, Vec::<String>::new());
+        }
+        // The Library's "Ended early" line reads this word.
+        assert_ne!(SourceIsoEarlyEnd::JustBeforeStop.outcome(), "shed");
+    }
+
+    #[test]
+    fn a_file_more_than_half_a_second_short_says_where_it_ends() {
+        // While the take records nobody knows how much will be missing.
+        for short_ms in [Some(501), Some(2_000), None] {
+            let (early, told) = told_about_a_file_that_ends(short_ms);
+            assert_eq!(early, SourceIsoEarlyEnd::Shed);
+            assert_eq!(told.len(), 1, "one notice: {told:?}");
+            assert!(told[0].contains("The Camera file ends at 0:04."));
+        }
+    }
+
+    #[test]
+    fn a_file_that_kept_less_than_its_end_is_as_long_as_its_pictures() {
+        let epoch = Instant::now();
+        let stop = epoch + Duration::from_millis(4_137);
+        // One picture of 125 missing at 30 fps.
+        assert_eq!(
+            source_iso_short_end(Some(120), 30, epoch, stop),
+            Some((120, Duration::from_secs(4)))
+        );
+        assert!(source_iso_short_end(Some(124), 30, epoch, stop).is_some());
+        // It reached its end, also when that end is its own last picture.
+        assert_eq!(source_iso_short_end(Some(125), 30, epoch, stop), None);
+        let at_120 = epoch + Duration::from_secs(4);
+        assert_eq!(source_iso_short_end(Some(120), 30, epoch, at_120), None);
+        // It recorded to the end, or it has no picture.
+        assert_eq!(source_iso_short_end(None, 30, epoch, stop), None);
+        assert_eq!(source_iso_short_end(Some(0), 30, epoch, stop), None);
     }
 
     /// A muxer that dies closes the sound pipe too. Its exit code still fails

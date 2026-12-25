@@ -173,14 +173,11 @@ impl SourceAudioTap {
 
     /// The failure that ends the file at once. After Stop FFmpeg may already
     /// have all its sound and be gone before the file's end is set, so from
-    /// then on [`Self::failure_after_end`] judges instead. Linux asks here
-    /// until its supervisor has seen the Stop.
-    pub fn failure_while_recording(&self, stopping: bool) -> Option<String> {
-        self.failure_while_recording_on(stopping, cfg!(target_os = "linux"))
-    }
-
-    fn failure_while_recording_on(&self, stopping: bool, linux: bool) -> Option<String> {
-        self.terminal_failure().filter(|_| linux || !stopping)
+    /// then on [`Self::failure_after_end`] judges instead. Reads the failure
+    /// before `stop`: one that Stop caused must not look like an earlier one.
+    pub fn failure_while_recording(&self, stop: &AtomicBool) -> Option<String> {
+        self.terminal_failure()
+            .filter(|_| !stop.load(Ordering::Acquire))
     }
 
     /// The failure once the file's end is set. FFmpeg leaves as soon as it has
@@ -474,7 +471,9 @@ mod tests {
             assert_eq!(required, expected);
             tap.offer(&vec![0.25; (required as usize - 480) * 2]);
             let mut wait = std::pin::pin!(crate::source_iso::wait_for_source_iso_audio_boundary(
-                &tap, required, required
+                &tap,
+                required,
+                || required
             ));
             assert!(
                 futures_util::poll!(wait.as_mut()).is_pending(),
@@ -750,17 +749,49 @@ mod tests {
             .store(48_000 * STEREO_F32_FRAME_BYTES, Ordering::Release);
         tap.reader_left.store(true, Ordering::Release);
         *tap.failure.lock().unwrap() = Some("Broken pipe".into());
-        // Before Stop nobody may leave; Linux asks until it has seen the Stop.
-        for linux in [false, true] {
-            assert!(tap.failure_while_recording_on(false, linux).is_some());
-        }
-        assert!(tap.failure_while_recording_on(true, true).is_some());
-        assert_eq!(tap.failure_while_recording_on(true, false), None);
+        // Before Stop nobody may leave.
+        let stop = AtomicBool::new(false);
+        assert!(tap.failure_while_recording(&stop).is_some());
+        stop.store(true, Ordering::Release);
+        assert_eq!(tap.failure_while_recording(&stop), None);
         // Then the file's end decides, and a short sound still fails.
         tap.file_needs_frames(48_000);
         assert_eq!(tap.failure_after_end_on(false), None);
         tap.file_needs_frames(48_001);
         assert!(tap.failure_after_end_on(false).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_ends_short_while_its_sound_is_awaited_needs_less_of_it() {
+        // The muxer left with 1 s of sound; the file's own end is at 1.1 s.
+        for (short, clean) in [(true, true), (false, false)] {
+            let (tap, _receiver) = queued_test_tap();
+            tap.taken_bytes
+                .store(48_000 * STEREO_F32_FRAME_BYTES, Ordering::Release);
+            tap.reader_left.store(true, Ordering::Release);
+            *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+            let asked = std::cell::Cell::new(0);
+            // The encoder gives up only after the wait has begun.
+            let needed = || {
+                asked.set(asked.get() + 1);
+                if short && asked.get() > 1 {
+                    48_000
+                } else {
+                    52_800
+                }
+            };
+            let mut wait = std::pin::pin!(crate::source_iso::wait_for_source_iso_audio_boundary(
+                &tap, 52_800, needed
+            ));
+            let first = futures_util::poll!(wait.as_mut());
+            if cfg!(target_os = "linux") || clean {
+                assert!(first.is_pending(), "it still waits for the bus");
+                tap.offer(&vec![0.1; 52_800 * 2]);
+                wait.await.expect("the file has all the sound it needs");
+            } else {
+                assert!(matches!(first, std::task::Poll::Ready(Err(_))));
+            }
+        }
     }
 
     /// An FFmpeg on a computer that can't keep up reads in bursts, and needs
