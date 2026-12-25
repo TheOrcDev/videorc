@@ -32,6 +32,12 @@ pub const STRICT_MAX_AUDIO_GAP_MS: f64 = 20.0;
 pub const STRICT_AUDIO_GAP_TOLERANCE_MS: f64 = 5.0;
 pub const STRICT_MAX_REPEATED_FRAME_RUN: usize = 2;
 pub const STRICT_MAX_FREEZE_SECONDS: f64 = 0.100;
+/// A repair fills a hole in the picture with pictures it makes up from the two
+/// at its edges. Compared with the real ones (scrolling text, a zoom and a
+/// moving head, 2026-12-25) they beat a picture that stands still up to a
+/// quarter second. From half a second on, text gets worse and the rest gains
+/// little, and every other picture of the file is encoded again for it.
+pub const LONGEST_HOLE_WORTH_FILLING_SECONDS: f64 = 0.300;
 
 // --- Raw FFprobe JSON ---
 
@@ -545,6 +551,13 @@ pub enum QualityIssue {
         bursts: usize,
         max_run: usize,
     },
+    /// The picture stands still because pictures are missing for longer than
+    /// [`LONGEST_HOLE_WORTH_FILLING_SECONDS`], and the rest of the file runs
+    /// steadily. No repair makes that better, so the recording stays as it is.
+    PictureHoles {
+        count: usize,
+        longest_seconds: f64,
+    },
     /// A packet timestamp gap in the final audio stream.
     AudioGap {
         count: usize,
@@ -873,10 +886,18 @@ fn read_picture_command(
     command
 }
 
+/// What one read of a file's pictures found.
+struct PictureRead {
+    freezes: Vec<FreezeSegment>,
+    repeats: RepeatedFrameSummary,
+    /// When each picture is shown, in seconds.
+    shown_at: Vec<f64>,
+}
+
 /// Reads a file's video stream once, or one window of it: the freeze segments
 /// FFmpeg's `freezedetect` reports (on stderr at info level, with the
-/// `-progress` lines beside them) and the exact repeats among the decoded
-/// frames' hashes (`framemd5` on stdout).
+/// `-progress` lines beside them), and the exact repeats among the decoded
+/// frames' hashes and their times (`framemd5` on stdout).
 fn read_picture_in(
     ffmpeg_path: &str,
     file_path: &str,
@@ -885,7 +906,7 @@ fn read_picture_in(
     max_repeated_frame_run: usize,
     window: Option<AnalysisWindow>,
     is_cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<FreezeSegment>, RepeatedFrameSummary), String> {
+) -> Result<PictureRead, String> {
     let mut command =
         read_picture_command(ffmpeg_path, file_path, noise_db, min_freeze_seconds, window);
     let output = run_output_cancellable(&mut command, is_cancelled)
@@ -894,13 +915,12 @@ fn read_picture_in(
     if !output.status.success() && output.stdout.is_empty() {
         return Err(format!("reading the picture failed: {}", report.trim()));
     }
-    Ok((
-        parse_freezedetect(&report, parse_progress_end(&report)),
-        repeated_frame_summary(
-            &parse_framemd5_hashes(&String::from_utf8_lossy(&output.stdout)),
-            max_repeated_frame_run,
-        ),
-    ))
+    let pictures = String::from_utf8_lossy(&output.stdout);
+    Ok(PictureRead {
+        freezes: parse_freezedetect(&report, parse_progress_end(&report)),
+        repeats: repeated_frame_summary(&parse_framemd5_hashes(&pictures), max_repeated_frame_run),
+        shown_at: parse_framemd5_times(&pictures),
+    })
 }
 
 /// Parse FFmpeg `-f framemd5` output into an ordered sequence of decoded-frame hashes.
@@ -917,6 +937,72 @@ pub fn parse_framemd5_hashes(output: &str) -> Vec<String> {
                 .map(|hash| hash.trim().to_string())
         })
         .collect()
+}
+
+/// When each picture of an FFmpeg `-f framemd5` output is shown, in seconds.
+/// Empty when the output does not state its time base.
+pub fn parse_framemd5_times(output: &str) -> Vec<f64> {
+    let Some(tick) = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("#tb 0:"))
+        .and_then(|time_base| parse_fraction(time_base.trim()))
+    else {
+        return Vec::new();
+    };
+    output
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .filter_map(|line| line.split(',').nth(2)?.trim().parse::<i64>().ok())
+        .map(|pts| pts as f64 * tick)
+        .collect()
+}
+
+/// The seconds without a picture of their own in each hole that is too long to
+/// be worth filling.
+pub fn long_picture_holes(shown_at: &[f64], fps: f64) -> Vec<f64> {
+    shown_at
+        .windows(2)
+        .map(|pair| pair[1] - pair[0] - 1.0 / fps)
+        .filter(|missing| *missing > LONGEST_HOLE_WORTH_FILLING_SECONDS)
+        .collect()
+}
+
+/// A wrong frame rate or missing frames that long holes alone explain become
+/// [`QualityIssue::PictureHoles`]: the rest of the file runs steadily, so there
+/// is nothing a repair could make better. A file that also lacks pictures all
+/// over keeps its issues, and its repair.
+pub fn explain_long_picture_holes(
+    report: &mut QualityReport,
+    probe: &MediaProbe,
+    thresholds: &QualityThresholds,
+    expectations: &QualityExpectations,
+    shown_at: &[f64],
+) {
+    let Some(video) = &probe.video else { return };
+    let intended = expectations.intended_fps.or(video.nominal_fps);
+    let (Some(fps), Some(pictures), Some(duration)) = (intended, video.nb_frames, video.duration)
+    else {
+        return;
+    };
+    if fps <= 0.0 {
+        return;
+    }
+    let holes = long_picture_holes(shown_at, fps);
+    let expected = (duration - holes.iter().sum::<f64>()) * fps;
+    let steady = (pictures as f64 - expected).abs() <= expected * thresholds.frame_count_tolerance;
+    if holes.is_empty() || !steady {
+        return;
+    }
+    let before = report.issues.len();
+    report
+        .issues
+        .retain(|issue| !needs_transcode_repair(std::slice::from_ref(issue)));
+    if report.issues.len() < before {
+        report.issues.push(QualityIssue::PictureHoles {
+            count: holes.len(),
+            longest_seconds: holes.into_iter().fold(0.0, f64::max),
+        });
+    }
 }
 
 /// One run of consecutive byte-identical decoded frames (frame indices).
@@ -1361,15 +1447,13 @@ pub fn has_user_impacting_issue(issues: &[QualityIssue]) -> bool {
 }
 
 /// Whether any issue in a report would need a video transcode (as opposed to a
-/// stream-copy or audio-only repair) to fix.
+/// stream-copy or audio-only repair) to fix. A picture that is there and stands
+/// still is none: a transcode keeps it exactly so.
 pub fn needs_transcode_repair(issues: &[QualityIssue]) -> bool {
     issues.iter().any(|issue| {
         matches!(
             issue,
-            QualityIssue::VariableFrameRate { .. }
-                | QualityIssue::DroppedFrames { .. }
-                | QualityIssue::FrozenSegments { .. }
-                | QualityIssue::RepeatedFrames { .. }
+            QualityIssue::VariableFrameRate { .. } | QualityIssue::DroppedFrames { .. }
         )
     })
 }
@@ -1384,6 +1468,7 @@ pub enum VideoRepair {
     /// Variable/wrong frame rate; re-encode to a constant rate (visually lossless).
     CfrTranscode,
     /// Dropped/missing frames cause visible stutter; motion-interpolate to fill them.
+    /// Makes pictures only where the file has none.
     Interpolate,
 }
 
@@ -1416,7 +1501,7 @@ pub struct RepairPlan {
 
 /// Selects the max-quality FFmpeg repair plan, or `None` when nothing can/should be
 /// repaired (already clean, or only FFmpeg-unrepairable issues like a missing stream).
-/// Quality-first: dropped/frozen frames get motion interpolation, plain VFR gets a CFR
+/// Quality-first: dropped frames get motion interpolation, plain VFR gets a CFR
 /// transcode, one-sided audio is centered, and A/V skew is resynced.
 pub fn select_repair_plan(
     report: &QualityReport,
@@ -1439,9 +1524,7 @@ pub fn select_repair_plan(
             // Transcode-style repairs need a real H.264 encoder in the resolved
             // FFmpeg. Without one (LGPL bundle without a probed hardware encoder),
             // skip them honestly — never plan a command guaranteed to fail.
-            QualityIssue::DroppedFrames { .. }
-            | QualityIssue::FrozenSegments { .. }
-            | QualityIssue::RepeatedFrames { .. } => {
+            QualityIssue::DroppedFrames { .. } => {
                 if encoder.is_some() {
                     video = VideoRepair::Interpolate;
                     repairable = true;
@@ -1469,12 +1552,16 @@ pub fn select_repair_plan(
                 }
                 repairable = true;
             }
-            // FFmpeg-only repair cannot synthesise a missing stream, and still
-            // content (low motion) is not a defect to repair.
+            // FFmpeg-only repair cannot synthesise a missing stream, still
+            // content (low motion) is not a defect to repair, and a picture that
+            // stood still stays so, whether it is repeated or a long hole.
             QualityIssue::MissingVideo
             | QualityIssue::MissingAudio
             | QualityIssue::AudioInputLost
             | QualityIssue::AudioGap { .. }
+            | QualityIssue::FrozenSegments { .. }
+            | QualityIssue::RepeatedFrames { .. }
+            | QualityIssue::PictureHoles { .. }
             | QualityIssue::LowMotionSegments { .. } => {}
         }
     }
@@ -1744,8 +1831,9 @@ pub fn restore_from_backup(original: &Path) -> Result<bool, SafeReplaceError> {
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "m4v"];
 
-/// Recomputes a verdict from a full issue list. Missing streams and audio packet
-/// gaps need review; video cadence issues and one-sided audio are repairable.
+/// Recomputes a verdict from a full issue list. Missing streams, audio packet
+/// gaps and a picture that stood still need review; a wrong frame rate, short
+/// holes and one-sided audio are repairable.
 fn verdict_for(issues: &[QualityIssue]) -> QualityVerdict {
     // Low-motion segments are informational (still content, not a defect) and
     // never move the verdict away from Clean.
@@ -1763,6 +1851,9 @@ fn verdict_for(issues: &[QualityIssue]) -> QualityVerdict {
                 | QualityIssue::MissingAudio
                 | QualityIssue::AudioInputLost
                 | QualityIssue::AudioGap { .. }
+                | QualityIssue::FrozenSegments { .. }
+                | QualityIssue::RepeatedFrames { .. }
+                | QualityIssue::PictureHoles { .. }
         )
     });
     if needs_review {
@@ -1911,7 +2002,7 @@ fn analyze_probed_recording(
     windows: Option<&[AnalysisWindow]>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(MediaProbe, QualityReport), String> {
-    let base = classify_quality(&probe, thresholds, expectations);
+    let mut base = classify_quality(&probe, thresholds, expectations);
     let whole_file = [None];
     let sampled: Vec<Option<AnalysisWindow>> = windows
         .map(|windows| windows.iter().copied().map(Some).collect())
@@ -1962,7 +2053,11 @@ fn analyze_probed_recording(
             });
         }
         if probe.video.is_some() {
-            let (segments, repeats) = read_picture_in(
+            let PictureRead {
+                freezes,
+                repeats,
+                shown_at,
+            } = read_picture_in(
                 ffmpeg_path,
                 file_path,
                 -60.0,
@@ -1971,7 +2066,11 @@ fn analyze_probed_recording(
                 window,
                 is_cancelled,
             )?;
-            let freezes = long_freezes(&segments, thresholds.min_freeze_seconds);
+            // The pace is judged over the whole file, so sampled windows can't.
+            if window.is_none() {
+                explain_long_picture_holes(&mut base, &probe, thresholds, expectations, &shown_at);
+            }
+            let freezes = long_freezes(&freezes, thresholds.min_freeze_seconds);
             // W50: a freeze the pipeline reported itself always wins.
             let still_opening_ms = expectations
                 .still_source
@@ -2279,6 +2378,17 @@ pub fn repair_recording(
     )
 }
 
+/// Whether a repaired file can take the original's place: it is clean, or only
+/// has the holes no repair fills, which must not cost it the sound repair.
+fn nothing_left_to_repair(report: &QualityReport) -> bool {
+    report.issues.iter().all(|issue| {
+        matches!(
+            issue,
+            QualityIssue::PictureHoles { .. } | QualityIssue::LowMotionSegments { .. }
+        )
+    })
+}
+
 pub fn repair_recording_cancellable(
     ffmpeg_path: &str,
     ffprobe_path: &str,
@@ -2331,7 +2441,7 @@ pub fn repair_recording_cancellable(
             expectations,
             is_cancelled,
         )?;
-        if report.verdict == QualityVerdict::Clean {
+        if nothing_left_to_repair(&report) {
             Ok(())
         } else {
             Err(format!(
@@ -2507,6 +2617,14 @@ fn describe_issue(issue: &QualityIssue) -> String {
         QualityIssue::RepeatedFrames { bursts, max_run } => {
             format!("{bursts} repeated-frame burst(s), max run {max_run}")
         }
+        QualityIssue::PictureHoles {
+            count,
+            longest_seconds,
+        } => format!(
+            "the picture stood still {count} time(s), longest {longest_seconds:.1}s, because \
+             pictures are missing; a repair could only make them up, so the recording was \
+             kept as it is"
+        ),
         QualityIssue::AudioGap { count, max_ms } => {
             format!("{count} audio packet gap(s), largest {max_ms:.0} ms")
         }
@@ -3214,7 +3332,7 @@ mod tests {
     fn freezes_in(ffmpeg: &str, file: &str, window: Option<AnalysisWindow>) -> Vec<FreezeSegment> {
         read_picture_in(ffmpeg, file, -60.0, 0.1, 2, window, &never_cancelled)
             .unwrap()
-            .0
+            .freezes
     }
 
     /// W162: when the engine is killed nothing else ends the check's FFmpeg on
@@ -3463,7 +3581,7 @@ mod tests {
         }];
         let report = combine_report(base, None, &freezes, &[], None, None, &thresholds());
 
-        assert_eq!(report.verdict, QualityVerdict::Repairable);
+        assert_eq!(report.verdict, QualityVerdict::NeedsReview);
         assert!(report.issues.iter().any(|issue| matches!(
             issue,
             QualityIssue::FrozenSegments {
@@ -3738,7 +3856,7 @@ mod tests {
         assert!(!still_screen_explains_repeats(&expectations));
         let report = report_for(b7_still_screen_read(), &expectations);
 
-        assert_eq!(report.verdict, QualityVerdict::Repairable);
+        assert_eq!(report.verdict, QualityVerdict::NeedsReview);
         assert!(
             report
                 .issues
@@ -3820,7 +3938,7 @@ mod tests {
             expectations_with(None, false),
         ] {
             let report = report_for(read.clone(), &expectations);
-            assert_eq!(report.verdict, QualityVerdict::Repairable, "{report:?}");
+            assert_eq!(report.verdict, QualityVerdict::NeedsReview, "{report:?}");
             assert!(reports_a_freeze(&report), "{report:?}");
         }
     }
@@ -4005,21 +4123,117 @@ mod tests {
         assert!(plan.interpolated);
     }
 
+    /// The interpolation makes pictures only where the file has none, so it
+    /// would encode the whole recording again and leave these as they are.
     #[test]
-    fn repeated_frames_select_interpolation() {
-        let report = report_with(vec![QualityIssue::RepeatedFrames {
-            bursts: 1,
-            max_run: 7,
-        }]);
-        let plan = select_repair_plan(
-            &report,
-            &probe_for_strategy(),
-            &QualityExpectations::default(),
-            Some(RepairVideoEncoder::Libx264),
-        )
-        .unwrap();
-        assert_eq!(plan.video, VideoRepair::Interpolate);
-        assert!(plan.interpolated);
+    fn a_picture_that_stood_still_selects_no_repair() {
+        for issue in [
+            QualityIssue::RepeatedFrames {
+                bursts: 1,
+                max_run: 7,
+            },
+            QualityIssue::FrozenSegments {
+                count: 1,
+                longest_seconds: 0.7,
+            },
+            QualityIssue::PictureHoles {
+                count: 1,
+                longest_seconds: 0.7,
+            },
+        ] {
+            let report = report_with(vec![issue]);
+            let plan = select_repair_plan(
+                &report,
+                &probe_for_strategy(),
+                &QualityExpectations::default(),
+                Some(RepairVideoEncoder::Libx264),
+            );
+            assert_eq!(plan, None, "{:?}", report.issues);
+        }
+    }
+
+    #[test]
+    fn framemd5_times_follow_the_time_base() {
+        let output = "#format: frame checksums\n#tb 0: 1/90000\n\
+            0, 0, 0, 3000, 115200, aa\n0, 3000, 3000, 63000, 115200, bb\n\
+            0, 66000, 66000, 3000, 115200, cc\n";
+        let shown_at = parse_framemd5_times(output);
+        assert_eq!(shown_at.len(), 3);
+        let holes = long_picture_holes(&shown_at, 30.0);
+        assert!(matches!(holes[..], [hole] if (hole - 20.0 / 30.0).abs() < 1.0e-9));
+        assert!(parse_framemd5_times("0, 0, 0, 1, 1, aa\n").is_empty());
+    }
+
+    /// Pictures at 30 fps that leave out each `(first, count)`, and the plan for them.
+    fn plan_for_holes(seconds: usize, holes: &[(usize, usize)]) -> (QualityReport, bool) {
+        let shown_at: Vec<f64> = (0..seconds * 30)
+            .filter(|picture| {
+                !holes
+                    .iter()
+                    .any(|(first, count)| (*first..first + count).contains(picture))
+            })
+            .map(|picture| picture as f64 / 30.0)
+            .collect();
+        let mut probe = probe_for_strategy();
+        let video = probe.video.as_mut().unwrap();
+        video.duration = Some(seconds as f64);
+        video.nb_frames = Some(shown_at.len() as u64);
+        video.nominal_fps = Some(30.0);
+        video.avg_fps = Some(shown_at.len() as f64 / seconds as f64);
+        let thresholds = QualityThresholds::default();
+        let expectations = QualityExpectations::default();
+        let mut report = classify_quality(&probe, &thresholds, &expectations);
+        explain_long_picture_holes(&mut report, &probe, &thresholds, &expectations, &shown_at);
+        let encoder = Some(RepairVideoEncoder::Libx264);
+        let plan = select_repair_plan(&report, &probe, &expectations, encoder);
+        (report, plan.is_some())
+    }
+
+    #[test]
+    fn a_long_hole_keeps_the_recording_and_short_ones_are_filled() {
+        // One hole of 0.7 s, in a short take and in one of a minute.
+        for seconds in [12, 60] {
+            let (report, repaired) = plan_for_holes(seconds, &[(100, 21)]);
+            assert!(!repaired, "{:?}", report.issues);
+            assert!(matches!(
+                report.issues[..],
+                [QualityIssue::PictureHoles { count: 1, longest_seconds }]
+                    if (longest_seconds - 0.7).abs() < 1.0e-6
+            ));
+        }
+        // Both sides of the limit: 9 pictures are 0.3 s, 10 are more.
+        assert!(plan_for_holes(8, &[(100, 9)]).1);
+        assert!(!plan_for_holes(8, &[(100, 10)]).1);
+        // Two long holes are no reason either.
+        assert!(!plan_for_holes(12, &[(60, 15), (200, 30)]).1);
+        // Single pictures missing all over: that stutter is worth a repair, also
+        // beside a long hole.
+        let stutter: Vec<_> = (0..30).map(|at| (10 + at * 11, 1)).collect();
+        assert!(plan_for_holes(12, &stutter).1);
+        let both: Vec<_> = stutter.into_iter().chain([(341, 15)]).collect();
+        assert!(plan_for_holes(12, &both).1);
+        // A hole too small for the take's length was never repaired, nor named.
+        let (report, repaired) = plan_for_holes(120, &[(100, 21)]);
+        assert!(!repaired && report.issues.is_empty(), "{:?}", report.issues);
+    }
+
+    /// A long hole does not cost a recording the repair of its sound.
+    #[test]
+    fn a_long_hole_does_not_refuse_the_repaired_sound() {
+        let hole = QualityIssue::PictureHoles {
+            count: 1,
+            longest_seconds: 0.7,
+        };
+        let one_sided = QualityIssue::OneSidedAudio { silent_channel: 2 };
+        let report = report_with(vec![hole.clone(), one_sided.clone()]);
+        let encoder = Some(RepairVideoEncoder::Libx264);
+        let expectations = QualityExpectations::default();
+        let plan = select_repair_plan(&report, &probe_for_strategy(), &expectations, encoder);
+        let plan = plan.unwrap();
+        assert_eq!(plan.video, VideoRepair::Copy);
+        assert!(!nothing_left_to_repair(&report));
+        assert!(nothing_left_to_repair(&report_with(vec![hole])));
+        assert!(nothing_left_to_repair(&report_with(Vec::new())));
     }
 
     #[test]
@@ -4558,7 +4772,7 @@ mod tests {
             avg_fps: 24.0,
             nominal_fps: 30.0,
         }]));
-        assert!(needs_transcode_repair(&[QualityIssue::FrozenSegments {
+        assert!(!needs_transcode_repair(&[QualityIssue::FrozenSegments {
             count: 1,
             longest_seconds: 0.5,
         }]));
@@ -4762,7 +4976,7 @@ mod tests {
             duration: 3.5,
         }];
         let report = combine_report(base, Some(2), &freezes, &[], None, None, &thresholds());
-        assert_eq!(report.verdict, QualityVerdict::Repairable);
+        assert_eq!(report.verdict, QualityVerdict::NeedsReview);
         assert!(
             report
                 .issues
@@ -5296,6 +5510,91 @@ mod tests {
             "got {status:?}"
         );
         assert!(backup_path_for(&path).unwrap().exists(), "backup kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One hole of 0.7 s keeps the recording's pictures, also while its sound is
+    /// repaired. Single missing pictures all over are still filled.
+    #[test]
+    #[ignore = "spawns ffmpeg/ffprobe to build and gate recordings with holes"]
+    fn gate_leaves_a_long_hole_and_fills_short_ones() {
+        let test = "gate_leaves_a_long_hole_and_fills_short_ones";
+        let Some(video_args) = test_h264_encode_args("ffmpeg", test) else {
+            return;
+        };
+        let dir = scratch_dir("gate-holes");
+        let gate = |name: &str, kept: &str, sound: &str| {
+            let path = dir.join(name);
+            let built = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=320x240:rate=30:d=6",
+                ])
+                .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+                .args(["-vf", &format!("select='{kept}'"), "-fps_mode", "vfr"])
+                .args(["-af", sound])
+                .args(&video_args)
+                .args(["-c:a", "aac", path.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&built.stderr).into_owned();
+            assert!(built.status.success(), "fixture build failed: {said}");
+            let before = fs::read(&path).unwrap();
+            let status = gate_recording(
+                "ffmpeg",
+                "ffprobe",
+                path.to_str().unwrap(),
+                &QualityThresholds::default(),
+                &sample_expectations(),
+            );
+            (status, fs::read(&path).unwrap() == before)
+        };
+        let (both, one_side) = ("pan=stereo|c0=c0|c1=c0", "pan=stereo|c0=c0|c1=0*c0");
+        let hole = "not(between(n,60,80))";
+
+        let (status, untouched) = gate("hole.mp4", hole, both);
+        let GateStatus::NotHundredPercent {
+            reasons,
+            needs_attention: false,
+            ..
+        } = &status
+        else {
+            panic!("{status:?}");
+        };
+        assert!(
+            reasons[0].contains("stood still 1 time(s), longest 0.7s"),
+            "{reasons:?}"
+        );
+        assert!(untouched);
+
+        let (status, untouched) = gate("hole-one-side.mp4", hole, one_side);
+        assert!(
+            matches!(
+                status,
+                GateStatus::Repaired {
+                    interpolated: false,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert!(!untouched);
+
+        let (status, untouched) = gate("stutter.mp4", "mod(n+5,10)", both);
+        assert!(
+            matches!(
+                status,
+                GateStatus::Repaired {
+                    interpolated: true,
+                    ..
+                }
+            ),
+            "{status:?}"
+        );
+        assert!(!untouched);
         let _ = fs::remove_dir_all(&dir);
     }
 
