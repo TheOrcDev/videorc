@@ -315,6 +315,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         screen: Option<&FrameHandle<PreviewScreenPixelFormat>>,
         cameras: Vec<SeenCamera>,
     ) {
+        let cameras: Vec<SeenCamera> = cameras.into_iter().take(1).collect();
         let captures = |cameras: &[SeenCamera]| -> Vec<u64> {
             cameras.iter().map(|camera| camera.capture).collect()
         };
