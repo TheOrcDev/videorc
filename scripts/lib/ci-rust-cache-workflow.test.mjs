@@ -81,6 +81,18 @@ test('the Linux gates run the backend tests with the pinned FFmpeg, and require 
   assert.equal(steps[tested].env.VIDEORC_REQUIRE_FFMPEG, '1')
 })
 
+test('the Windows gates fetch the pinned FFmpeg before any backend test, and require it', () => {
+  const { steps } = load(readFileSync(new URL('release-windows-gates.yml', workflowsDir), 'utf8'))
+    .jobs.rust
+  const fetched = steps.findIndex((step) => step.run?.includes('pnpm ffmpeg:fetch:windows'))
+  const tested = steps.findIndex((step) => step.run?.includes('cargo test'))
+  assert.ok(fetched >= 0 && fetched < tested, 'FFmpeg is fetched before the tests')
+  const { run } = steps[fetched]
+  assert.ok(run.includes("'vendor\\ffmpeg\\windows-x64\\bin\\ffmpeg.exe'"), run)
+  assert.match(run, /GITHUB_ENV -Value "VIDEORC_BUNDLED_FFMPEG_PATH=\$ffmpeg"/)
+  assert.match(run, /GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'/)
+})
+
 test('Linux Rust gates job timeout leaves headroom for a cold build', () => {
   const linux = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8'))
   assert.equal(linux.jobs.gates['timeout-minutes'], 90)

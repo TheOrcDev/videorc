@@ -172,8 +172,9 @@ jobs:
         run: brew install srt
 
       - name: Test
-        # ffmpeg-spawning tests are #[ignore]d, so the default run needs no
-        # ffmpeg binary and no capture devices.
+        # Needs no capture devices. This runner has no FFmpeg: the tests that
+        # need one and are not #[ignore]d print a SKIP line and count as passed
+        # here. The Linux and Windows gates run them with the pinned FFmpeg.
         timeout-minutes: 15
         env:
           VIDEORC_REQUIRE_LIBSRT: '1'
