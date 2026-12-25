@@ -1865,6 +1865,17 @@ impl AppState {
             .spawn(future)
     }
 
+    /// The same for work that may be left out: nothing without a runtime.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_spawn_process_task(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if let Some(runtime) = &self.process_runtime {
+            runtime.spawn(future);
+        }
+    }
+
     /// Drop paths cannot await, but cancellation/error must still reconcile a
     /// terminal recovery incident against the lease's final epoch. A missing
     /// process runtime is possible only in narrow construction tests; Drop
