@@ -462,6 +462,15 @@ impl SourceIsoBatchStore {
         drop(retired);
     }
 
+    /// A separate file whose encoder was still behind when its Stop drain ran
+    /// out ends like a shed one, at the `frames` it encoded. A file that shed
+    /// before keeps the shorter of the two.
+    pub fn end_short_at_stop(&self, role: usize, frames: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = &mut state.shed_frames[role];
+        *kept = Some(kept.map_or(frames, |shed| shed.min(frames)));
+    }
+
     /// Frames a shed member's file keeps, or `None` while it records (or
     /// when it left the batch any other way).
     pub fn shed_frames(&self, role: usize) -> Option<u64> {
@@ -806,6 +815,18 @@ mod tests {
                 assert_eq!(store.shed_frames(late), None);
             }
         }
+    }
+
+    #[test]
+    fn a_file_that_ran_out_of_time_at_stop_keeps_what_it_encoded() {
+        let store = SourceIsoBatchStore::default();
+        store.end_short_at_stop(CAMERA, 124);
+        assert_eq!(store.shed_frames(CAMERA), Some(124));
+        assert_eq!(store.shed_frames(SCREEN), None, "the other file is whole");
+        // Shed before, and then even its own last tick was too slow.
+        store.end_short_at_stop(CAMERA, 120);
+        store.end_short_at_stop(CAMERA, 122);
+        assert_eq!(store.shed_frames(CAMERA), Some(120));
     }
 
     #[test]
