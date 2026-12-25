@@ -674,7 +674,7 @@ async fn a_backend_that_outlives_its_wrapper_is_killed_exactly() {
     };
     assert_eq!(exit.code, Some(4));
     assert!(
-        !process_is_alive(bootstrap.pid),
+        all_gone(&[bootstrap.pid]),
         "the straggler {} is killed before the restart",
         bootstrap.pid
     );
