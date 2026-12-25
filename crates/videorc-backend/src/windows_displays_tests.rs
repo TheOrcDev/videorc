@@ -364,3 +364,243 @@ fn a_device_path_names_the_monitors_registry_key() {
     assert_eq!(monitor_registry_instance("WinDisc"), None);
     assert_eq!(monitor_registry_instance(r"\\?\DISPLAY#ABC1234"), None);
 }
+
+fn remembered_entry(
+    model: &str,
+    instance: &str,
+    present: Option<bool>,
+    parent: Option<&str>,
+) -> RememberedMonitor {
+    RememberedMonitor {
+        model: model.to_string(),
+        instance: instance.to_string(),
+        present,
+        parent: parent.map(str::to_string),
+    }
+}
+
+/// W183: Windows leaves a non-present `DISPLAY\DEFAULT_MONITOR` placeholder
+/// under `ROOT\BasicDisplay\0000` on single-monitor VMs and PCs that once
+/// booted on the basic display adapter. It must not count as a second monitor.
+#[test]
+fn a_leftover_basic_display_default_monitor_does_not_block_the_only_real_monitor() {
+    const QEMU_PATH: &str =
+        r"\\?\DISPLAY#RHT1234#4&1B0E5CB1&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    let qemu_key = WindowsMonitorKey::new(QEMU_PATH, None);
+    let attached_instances = vec![monitor_registry_instance(QEMU_PATH)];
+    let old = WindowsScreenId::parse("screen:dxgi:0000000000006021:0").unwrap();
+
+    for (model, parent) in [
+        ("DEFAULT_MONITOR", r"ROOT\BasicDisplay\0000"),
+        ("Default_Monitor", r"root\basicdisplay\0001"),
+    ] {
+        let entries = vec![
+            remembered_entry(model, "1&8713BCA&0&UID0", Some(false), Some(parent)),
+            remembered_entry(
+                "RHT1234",
+                "4&1B0E5CB1&0&UID0",
+                Some(true),
+                Some(r"PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01\3&11583659&0&08"),
+            ),
+        ];
+        let count = count_remembered_monitors(&entries, &attached_instances);
+        assert_eq!(count, 1, "model={model} parent={parent}");
+
+        let snapshot = DisplaySnapshot {
+            displays: vec![display(Some(qemu_key), 0)],
+            remembered_monitors: Some(count),
+        };
+        assert_eq!(snapshot.only_known_display().unwrap().key, Some(qemu_key));
+        assert_eq!(snapshot.find(old).unwrap().key, Some(qemu_key));
+    }
+}
+
+/// A PC or VM whose only attached monitor IS `Default_Monitor` on BasicDisplay
+/// must keep counting it as 1 (never drop from 1 to 0).
+#[test]
+fn an_attached_default_monitor_still_counts_as_the_only_monitor() {
+    const BASIC_PATH: &str =
+        r"\\?\DISPLAY#Default_Monitor#1&8713bca&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
+    let basic_key = WindowsMonitorKey::new(BASIC_PATH, None);
+    let entries = vec![remembered_entry(
+        "DEFAULT_MONITOR",
+        "1&8713BCA&0&UID0",
+        Some(true),
+        Some(r"ROOT\BasicDisplay\0000"),
+    )];
+    let count = count_remembered_monitors(&entries, &[monitor_registry_instance(BASIC_PATH)]);
+    assert_eq!(count, 1);
+
+    let snapshot = DisplaySnapshot {
+        displays: vec![display(Some(basic_key), 0)],
+        remembered_monitors: Some(count),
+    };
+    let old = WindowsScreenId::parse("screen:dxgi:0000000000006021:0").unwrap();
+    assert_eq!(snapshot.find(old).unwrap().key, Some(basic_key));
+}
+
+/// Safety first: a `Default_Monitor` entry under a real GPU (VGA, KVM,
+/// projector without EDID), or whose presence or parent cannot be proven to be
+/// an unattached `ROOT\BasicDisplay\` device, must still count as a monitor.
+#[test]
+fn a_default_monitor_under_a_gpu_or_with_unknown_parent_or_presence_still_counts() {
+    let attached_instances = vec![monitor_registry_instance(LEFT_PATH)];
+    let real_monitor = remembered_entry(
+        "ABC1234",
+        "5&1a2b3c4d&0&UID4352",
+        Some(true),
+        Some(r"PCI\VEN_10DE&DEV_1C82\3&11583659&0&08"),
+    );
+    let old = WindowsScreenId::parse("screen:dxgi:0000000000006021:0").unwrap();
+
+    for (label, extra) in [
+        (
+            "real GPU parent (VGA/KVM/projector)",
+            remembered_entry(
+                "Default_Monitor",
+                "5&deadbeef&0&UID256",
+                Some(false),
+                Some(r"PCI\VEN_10DE&DEV_1C82\3&11583659&0&08"),
+            ),
+        ),
+        (
+            "unreadable parent",
+            remembered_entry("Default_Monitor", "1&8713bca&0&UID0", Some(false), None),
+        ),
+        (
+            "root of device tree",
+            remembered_entry(
+                "Default_Monitor",
+                "1&8713bca&0&UID0",
+                Some(false),
+                Some(r"HTREE\ROOT\0"),
+            ),
+        ),
+        (
+            "missing BasicDisplay instance suffix",
+            remembered_entry(
+                "Default_Monitor",
+                "1&8713bca&0&UID0",
+                Some(false),
+                Some(r"ROOT\BasicDisplay\"),
+            ),
+        ),
+        (
+            "other ROOT device prefix",
+            remembered_entry(
+                "Default_Monitor",
+                "1&8713bca&0&UID0",
+                Some(false),
+                Some(r"ROOT\BasicDisplayOther\0000"),
+            ),
+        ),
+        (
+            "unreadable presence",
+            remembered_entry(
+                "Default_Monitor",
+                "1&8713bca&0&UID0",
+                None,
+                Some(r"ROOT\BasicDisplay\0000"),
+            ),
+        ),
+        (
+            "present in PnP",
+            remembered_entry(
+                "Default_Monitor",
+                "1&8713bca&0&UID0",
+                Some(true),
+                Some(r"ROOT\BasicDisplay\0000"),
+            ),
+        ),
+    ] {
+        let count = count_remembered_monitors(&[real_monitor.clone(), extra], &attached_instances);
+        assert_eq!(count, 2, "{label}");
+        let snapshot = DisplaySnapshot {
+            displays: vec![display(Some(left()), 0)],
+            remembered_monitors: Some(count),
+        };
+        assert_eq!(snapshot.only_known_display(), None, "{label}");
+        assert_eq!(
+            snapshot.find(old),
+            Err(ScreenLookupError::PickAgain),
+            "{label}"
+        );
+    }
+}
+
+/// Two connected real monitors, a second real monitor unplugged at launch, an
+/// unreadable registry count, or an attached display missing from
+/// `Enum\DISPLAY` must all refuse old IDs and ask the user.
+#[test]
+fn two_real_monitors_or_an_unplugged_real_monitor_still_ask_even_with_default_monitor() {
+    let old = WindowsScreenId::parse("screen:dxgi:0000000000006021:0").unwrap();
+    let placeholder = remembered_entry(
+        "DEFAULT_MONITOR",
+        "1&8713BCA&0&UID0",
+        Some(false),
+        Some(r"ROOT\BasicDisplay\0000"),
+    );
+    let first_reg = remembered_entry(
+        "ABC1234",
+        "5&1a2b3c4d&0&UID4352",
+        Some(true),
+        Some(r"PCI\VEN_10DE\0000"),
+    );
+    let second_reg = remembered_entry(
+        "ABC1234",
+        "5&1a2b3c4d&0&UID4353",
+        Some(false),
+        Some(r"PCI\VEN_10DE\0000"),
+    );
+
+    // 1. Two connected real monitors + leftover placeholder: still asks.
+    let two_connected_count = count_remembered_monitors(
+        &[placeholder.clone(), first_reg.clone(), second_reg.clone()],
+        &[
+            monitor_registry_instance(LEFT_PATH),
+            monitor_registry_instance(RIGHT_PATH),
+        ],
+    );
+    assert_eq!(two_connected_count, 2);
+    let two_connected = DisplaySnapshot {
+        displays: vec![display(Some(left()), 0), display(Some(right()), 1)],
+        remembered_monitors: Some(two_connected_count),
+    };
+    assert_eq!(two_connected.only_known_display(), None);
+    assert_eq!(two_connected.find(old), Err(ScreenLookupError::PickAgain));
+
+    // 2. One real monitor connected, second real monitor unplugged at launch
+    //    (+ leftover placeholder): the unplugged real monitor still counts.
+    let unplugged_count = count_remembered_monitors(
+        &[placeholder, first_reg.clone(), second_reg],
+        &[monitor_registry_instance(LEFT_PATH)],
+    );
+    assert_eq!(unplugged_count, 2);
+    let one_with_unplugged = DisplaySnapshot {
+        displays: vec![display(Some(left()), 0)],
+        remembered_monitors: Some(unplugged_count),
+    };
+    assert_eq!(one_with_unplugged.only_known_display(), None);
+    assert_eq!(
+        one_with_unplugged.find(old),
+        Err(ScreenLookupError::PickAgain)
+    );
+
+    // 3. Registry unreadable (`None`): unknown, must ask.
+    let unknown = DisplaySnapshot {
+        displays: vec![display(Some(left()), 0)],
+        remembered_monitors: None,
+    };
+    assert_eq!(unknown.only_known_display(), None);
+    assert_eq!(unknown.find(old), Err(ScreenLookupError::PickAgain));
+
+    // 4. An attached display whose instance is not in `Enum\DISPLAY` while an
+    //    unplugged real monitor IS in `Enum\DISPLAY`: counts as 2, must ask.
+    let unrepresented_count = count_remembered_monitors(&[first_reg], &[None]);
+    assert_eq!(unrepresented_count, 2);
+    let unrepresented = DisplaySnapshot {
+        displays: vec![display(Some(right()), 0)],
+        remembered_monitors: Some(unrepresented_count),
+    };
+    assert_eq!(unrepresented.find(old), Err(ScreenLookupError::PickAgain));
+}

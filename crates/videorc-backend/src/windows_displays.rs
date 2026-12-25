@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 const SCREEN_PREFIX: &str = "screen:dxgi:";
 const MONITOR_MARK: &str = "monitor:";
 const KEY_BYTES: usize = 16;
+const DEFAULT_MONITOR_MODEL: &str = "Default_Monitor";
+const BASIC_DISPLAY_PARENT_PREFIX: &str = r"ROOT\BasicDisplay\";
 
 /// The digest of one monitor's identity. It says nothing about the monitor
 /// (no serial number or model) in a log or a support bundle.
@@ -124,7 +126,7 @@ fn monitor_registry_instance(device_path: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowsScreenId {
     Monitor(WindowsMonitorKey),
-    /// Saved before 0.39.14: `screen:dxgi:<adapter LUID>:<output number>`. The
+    /// Saved before 0.40.0: `screen:dxgi:<adapter LUID>:<output number>`. The
     /// numbers are dropped on purpose. Neither belongs to a monitor (Windows
     /// deals out adapter LUIDs again at every start), so nothing may open one.
     OldPosition,
@@ -185,7 +187,7 @@ impl AttachedDisplay {
 pub(crate) enum ScreenLookupError {
     /// The chosen monitor is not attached.
     NotAttached,
-    /// An ID from before 0.39.14 that more than one monitor could mean.
+    /// An ID from before 0.40.0 that more than one monitor could mean.
     PickAgain,
     /// Windows gave no usable answer: a display change is under way.
     Unreadable,
@@ -199,6 +201,77 @@ impl fmt::Display for ScreenLookupError {
             Self::Unreadable => "Windows did not list its displays",
         })
     }
+}
+
+/// One monitor entry remembered under `Enum\DISPLAY\<model>\<instance>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RememberedMonitor {
+    pub(crate) model: String,
+    pub(crate) instance: String,
+    /// Whether Windows PnP reports the device as currently present.
+    /// `None` when presence could not be read.
+    pub(crate) present: Option<bool>,
+    /// `DEVPKEY_Device_Parent`, when read.
+    pub(crate) parent: Option<String>,
+}
+
+impl RememberedMonitor {
+    fn registry_instance(&self) -> String {
+        format!(r"{}\{}", self.model, self.instance)
+    }
+
+    /// True only for Windows' leftover no-EDID Basic Display placeholder:
+    /// model `Default_Monitor`, not attached now, not present in PnP, and
+    /// parent under `ROOT\BasicDisplay\`. Any other entry — including an
+    /// attached `Default_Monitor`, a real non-EDID monitor under a GPU, or an
+    /// entry whose presence or parent could not be read — still counts.
+    fn is_unattached_basic_display_placeholder(&self, attached_instances: &[String]) -> bool {
+        self.model.eq_ignore_ascii_case(DEFAULT_MONITOR_MODEL)
+            && !attached_instances
+                .iter()
+                .any(|attached| attached.eq_ignore_ascii_case(&self.registry_instance()))
+            && self.present == Some(false)
+            && self.parent.as_deref().is_some_and(is_basic_display_parent)
+    }
+}
+
+fn is_basic_display_parent(parent: &str) -> bool {
+    let trimmed = parent.trim();
+    trimmed.len() > BASIC_DISPLAY_PARENT_PREFIX.len()
+        && trimmed
+            .get(..BASIC_DISPLAY_PARENT_PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(BASIC_DISPLAY_PARENT_PREFIX))
+}
+
+/// How many monitors Windows remembers on this computer, leaving out only
+/// unattached, non-present `Default_Monitor` placeholders under
+/// `ROOT\BasicDisplay\`.
+///
+/// Every currently attached display must also be accounted for: an attached
+/// display whose registry instance is not among the counted `Enum\DISPLAY`
+/// entries (or that has no `DISPLAY` registry instance) still counts as its
+/// own monitor so an unplugged monitor in the registry is never mistaken for
+/// a different attached display.
+pub(crate) fn count_remembered_monitors(
+    entries: &[RememberedMonitor],
+    attached_instances: &[Option<String>],
+) -> usize {
+    let attached_known: Vec<String> = attached_instances.iter().flatten().cloned().collect();
+    let counted: Vec<String> = entries
+        .iter()
+        .filter(|entry| !entry.is_unattached_basic_display_placeholder(&attached_known))
+        .map(RememberedMonitor::registry_instance)
+        .collect();
+    let missing_attached = attached_instances
+        .iter()
+        .filter(|attached| match attached {
+            Some(instance) => !counted
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(instance)),
+            None => true,
+        })
+        .count();
+    counted.len() + missing_attached
 }
 
 /// The displays attached at one moment.
@@ -238,7 +311,7 @@ impl DisplaySnapshot {
             .or_else(|| (self.displays.len() == 1).then(WindowsMonitorKey::only_unidentified))
     }
 
-    /// The display every ID from before 0.39.14 must mean: the only one
+    /// The display every ID from before 0.40.0 must mean: the only one
     /// attached, on a computer Windows never saw another monitor on. With a
     /// second monitor now or in the past, the old position could be either.
     pub(crate) fn only_known_display(&self) -> Option<&AttachedDisplay> {
@@ -382,12 +455,20 @@ mod platform {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_DevNode_PropertyW, CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM,
+        CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_SUCCESS,
+    };
     use windows::Win32::Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO,
         DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
         QueryDisplayConfig,
+    };
+    use windows::Win32::Devices::Properties::{
+        DEVPKEY_Device_IsPresent, DEVPKEY_Device_Parent, DEVPROP_FALSE, DEVPROP_TYPE_BOOLEAN,
+        DEVPROP_TYPE_STRING, DEVPROPTYPE,
     };
     use windows::Win32::Foundation::{
         ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS,
@@ -424,17 +505,17 @@ mod platform {
 
     /// The attached display `id` means right now.
     pub(crate) fn lookup(id: WindowsScreenId) -> Result<AttachedDisplay, ScreenLookupError> {
-        let mut snapshot = attached_displays()?;
+        let (mut snapshot, attached_instances) = attached_displays()?;
         if id == WindowsScreenId::OldPosition {
-            snapshot.remembered_monitors = remembered_monitors();
+            snapshot.remembered_monitors = remembered_monitors(&attached_instances);
         }
         snapshot.find(id).cloned()
     }
 
     /// Every attached display, for the screen list.
     pub(crate) fn snapshot() -> Result<DisplaySnapshot, ScreenLookupError> {
-        let mut snapshot = attached_displays()?;
-        snapshot.remembered_monitors = remembered_monitors();
+        let (mut snapshot, attached_instances) = attached_displays()?;
+        snapshot.remembered_monitors = remembered_monitors(&attached_instances);
         Ok(snapshot)
     }
 
@@ -453,17 +534,21 @@ mod platform {
     /// DXGI's outputs joined with their monitors. The configuration is read
     /// before and after DXGI, so a display change between the two never pairs
     /// one monitor's identity with another one's output.
-    fn attached_displays() -> Result<DisplaySnapshot, ScreenLookupError> {
+    fn attached_displays() -> Result<(DisplaySnapshot, Vec<Option<String>>), ScreenLookupError> {
         for _ in 0..SNAPSHOT_ATTEMPTS {
             let before = configured_monitors();
             let Ok(displays) = dxgi_displays(&before) else {
                 continue;
             };
             if configured_monitors() == before {
-                return Ok(DisplaySnapshot {
-                    displays,
-                    remembered_monitors: None,
-                });
+                let (displays, instances): (Vec<_>, Vec<_>) = displays.into_iter().unzip();
+                return Ok((
+                    DisplaySnapshot {
+                        displays,
+                        remembered_monitors: None,
+                    },
+                    instances,
+                ));
             }
         }
         Err(ScreenLookupError::Unreadable)
@@ -471,7 +556,7 @@ mod platform {
 
     fn dxgi_displays(
         monitors: &[ConfiguredMonitor],
-    ) -> windows::core::Result<Vec<AttachedDisplay>> {
+    ) -> windows::core::Result<Vec<(AttachedDisplay, Option<String>)>> {
         // SAFETY: DXGI hands back owned COM interfaces and plain descriptors.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
         let mut displays = Vec::new();
@@ -513,15 +598,18 @@ mod platform {
                     .filter(|monitor| monitor.gdi_name.eq_ignore_ascii_case(&gdi_name))
                     .collect();
                 if shown.is_empty() {
-                    displays.push(display);
+                    displays.push((display, None));
                     continue;
                 }
                 for monitor in shown {
-                    displays.push(AttachedDisplay {
-                        key: monitor_key(&monitor.device_path),
-                        friendly_name: monitor.friendly_name.clone(),
-                        ..display.clone()
-                    });
+                    displays.push((
+                        AttachedDisplay {
+                            key: monitor_key(&monitor.device_path),
+                            friendly_name: monitor.friendly_name.clone(),
+                            ..display.clone()
+                        },
+                        monitor_registry_instance(&monitor.device_path),
+                    ));
                 }
             }
         }
@@ -794,12 +882,131 @@ mod platform {
         }
     }
 
-    /// Every monitor Windows installed on this computer, attached or not.
-    fn remembered_monitors() -> Option<usize> {
+    /// Every monitor Windows installed on this computer, attached or not,
+    /// leaving out only unattached, non-present `Default_Monitor` placeholders
+    /// under `ROOT\BasicDisplay\`.
+    fn remembered_monitors(attached_instances: &[Option<String>]) -> Option<usize> {
+        let attached_known: Vec<String> = attached_instances.iter().flatten().cloned().collect();
         let models = registry_subkeys(MONITOR_CLASS_ROOT)?;
-        models.iter().try_fold(0, |count, model| {
-            Some(count + registry_subkeys(&format!(r"{MONITOR_CLASS_ROOT}\{model}"))?.len())
-        })
+        let mut entries = Vec::new();
+        for model in models {
+            let instances = registry_subkeys(&format!(r"{MONITOR_CLASS_ROOT}\{model}"))?;
+            let is_default_model = model.eq_ignore_ascii_case(DEFAULT_MONITOR_MODEL);
+            for instance in instances {
+                let registry_instance = format!(r"{model}\{instance}");
+                let attached = attached_known
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&registry_instance));
+                // Only unattached `Default_Monitor` entries can ever be skipped;
+                // avoid querying PnP for every other remembered monitor.
+                let (present, parent) = if is_default_model && !attached {
+                    pnp_monitor_presence_and_parent(&format!(r"DISPLAY\{registry_instance}"))
+                } else {
+                    (None, None)
+                };
+                entries.push(RememberedMonitor {
+                    model: model.clone(),
+                    instance,
+                    present,
+                    parent,
+                });
+            }
+        }
+        Some(count_remembered_monitors(&entries, attached_instances))
+    }
+
+    /// Reads whether a remembered monitor is present in PnP and, when it is
+    /// not present, its `DEVPKEY_Device_Parent`. Any unreadable answer returns
+    /// `None` so the caller counts the monitor rather than guessing.
+    fn pnp_monitor_presence_and_parent(device_instance_id: &str) -> (Option<bool>, Option<String>) {
+        let wide_id: Vec<u16> = device_instance_id.encode_utf16().chain(Some(0)).collect();
+        let mut devinst: u32 = 0;
+        // SAFETY: `devinst` is a local out parameter and `wide_id` is NUL-terminated.
+        let live = unsafe {
+            CM_Locate_DevNodeW(
+                &raw mut devinst,
+                PCWSTR(wide_id.as_ptr()),
+                CM_LOCATE_DEVNODE_NORMAL,
+            )
+        };
+        if live == CR_SUCCESS {
+            return (Some(true), None);
+        }
+        if live != CR_NO_SUCH_DEVNODE {
+            return (None, None);
+        }
+        // SAFETY: same as above, querying the non-present (phantom) devnode.
+        let phantom = unsafe {
+            CM_Locate_DevNodeW(
+                &raw mut devinst,
+                PCWSTR(wide_id.as_ptr()),
+                CM_LOCATE_DEVNODE_PHANTOM,
+            )
+        };
+        if phantom != CR_SUCCESS {
+            return (None, None);
+        }
+        if devnode_is_present(devinst) == Some(true) {
+            return (Some(true), None);
+        }
+        let parent = devnode_string_property(devinst, &DEVPKEY_Device_Parent);
+        (Some(false), parent)
+    }
+
+    fn devnode_is_present(devinst: u32) -> Option<bool> {
+        let mut prop_type = DEVPROPTYPE(0);
+        let mut value: u8 = 0;
+        let mut size = std::mem::size_of::<u8>() as u32;
+        // SAFETY: `value` is 1 byte, matching `size`.
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                devinst,
+                &DEVPKEY_Device_IsPresent,
+                &raw mut prop_type,
+                Some(&raw mut value),
+                &raw mut size,
+                0,
+            )
+        };
+        (cr == CR_SUCCESS && prop_type == DEVPROP_TYPE_BOOLEAN && size == 1)
+            .then_some(value != DEVPROP_FALSE.0)
+    }
+
+    fn devnode_string_property(
+        devinst: u32,
+        key: &windows::Win32::Foundation::DEVPROPKEY,
+    ) -> Option<String> {
+        let mut prop_type = DEVPROPTYPE(0);
+        let mut size: u32 = 0;
+        // SAFETY: sizing query with `propertybuffer: None`.
+        let sized = unsafe {
+            CM_Get_DevNode_PropertyW(devinst, key, &raw mut prop_type, None, &raw mut size, 0)
+        };
+        if (sized != CR_BUFFER_SMALL && sized != CR_SUCCESS) || size < 2 || !size.is_multiple_of(2)
+        {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        // SAFETY: `buf` is `size` bytes long and outlives the call.
+        let cr = unsafe {
+            CM_Get_DevNode_PropertyW(
+                devinst,
+                key,
+                &raw mut prop_type,
+                Some(buf.as_mut_ptr()),
+                &raw mut size,
+                0,
+            )
+        };
+        if cr != CR_SUCCESS || prop_type != DEVPROP_TYPE_STRING {
+            return None;
+        }
+        let len = (size as usize).min(buf.len());
+        let units: Vec<u16> = buf[..len]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        utf16_z(&units)
     }
 
     fn registry_subkeys(path: &str) -> Option<Vec<String>> {
