@@ -44,8 +44,7 @@ use videorc_app_core::stream_manager::pane::{
     self, ChatFilter, ChatRowMove, chat_pane_messages, filter_platforms,
 };
 use videorc_app_core::stream_manager::removal::{
-    self, ModerationOperation, OutcomeKind, latest_by_message, removal_outcome_toast,
-    remove_from_chat_available,
+    self, ModerationOperation, latest_by_message, remove_from_chat_available,
 };
 use videorc_app_core::stream_manager::send::{
     CommentsSendOperation, chat_draft_max_chars, destination_badges, destination_notes,
@@ -88,6 +87,7 @@ use super::rows::{
     OnCopy, OnHighlight, OnMarkAsBot, OnOpenLink, OnPerson, OnRemove, OnReply, OnSelectRow,
     RowCallbacks, chat_row,
 };
+use crate::app::undo::Undoable;
 use crate::screens::chat_media::{self, Picture};
 
 /// How many emote/GIF pictures to keep for the visible chat.
@@ -337,6 +337,8 @@ pub struct ChatPane {
     operations: Vec<ModerationOperation>,
     /// Message ids with Remove in flight (Undo toast or the RPC).
     requesting: Vec<String>,
+    /// The removals whose Undo still counts, by message id.
+    removals: HashMap<String, Undoable>,
     toaster: Entity<Toaster>,
     /// P962: the destinations whose chat only a sign-in brings.
     sign_in_rows: Vec<pane::SignInRow>,
@@ -584,8 +586,11 @@ impl ChatPane {
                 }
             }
         });
-        cx.on_release(|pane, cx| pane.drop_all_pictures(cx))
-            .detach();
+        cx.on_release(|pane, cx| {
+            pane.send_removals(cx);
+            pane.drop_all_pictures(cx);
+        })
+        .detach();
         let mut pane = Self {
             studio,
             runtime,
@@ -598,6 +603,7 @@ impl ChatPane {
             can_send,
             operations,
             requesting: Vec::new(),
+            removals: HashMap::new(),
             toaster,
             sign_in_rows,
             live_question_messages: Vec::new(),
@@ -1242,6 +1248,9 @@ impl ChatPane {
         // P973: composer mounts whenever not in history (live or local commands).
         self.composer = !self.history;
         if session_changed {
+            // The next livestream takes no Undo for the last one's chat:
+            // what the streamer removed goes out.
+            self.send_removals(cx);
             self.requesting.clear();
             self.dismissed_failures.clear();
             self.send_operation = None;
@@ -1363,8 +1372,9 @@ impl ChatPane {
             && removal::remove_from_chat_blocked_reason(message, &self.providers).is_none()
     }
 
-    /// Manual Remove from chat (⋯ menu or Co-host Shift+Backspace): 3 s Undo
-    /// toast, then `liveChat.moderation.request`.
+    /// Manual Remove from chat (⋯ menu or Co-host Shift+Backspace): the row
+    /// waits `REMOVE_UNDO` for Undo, then `liveChat.moderation.request`. The
+    /// time is the removal's own (`app::undo`); the toast only offers Undo.
     pub fn remove_from_chat(
         &mut self,
         message_id: &str,
@@ -1379,92 +1389,102 @@ impl ChatPane {
         };
         self.requesting.push(message.id.clone());
         let toast_id = SharedString::from(removal::undo_toast_id(&message.id));
-        let title = removal::undo_toast_title(&message.author_name);
-        let message_id = message.id.clone();
-        let toaster = self.toaster.clone();
-        let entity = cx.entity();
-        let mut toast = ToastData::new(ToastKind::Plain, title);
-        toast.timeout = Some(Some(removal::REMOVE_UNDO));
-        toast = toast.action(UNDO, {
-            let message_id = message_id.clone();
+        let send = {
+            let pane = cx.weak_entity();
+            let studio = self.studio.clone();
+            let runtime = self.runtime.clone();
+            let toaster = self.toaster.downgrade();
+            let window = window.window_handle();
             let toast_id = toast_id.clone();
-            let toaster = toaster.clone();
-            let entity = entity.clone();
-            move |window, cx| {
-                entity.update(cx, |pane, cx| {
+            let message_id = message.id.clone();
+            move |cx: &mut App| {
+                // It goes out: Undo leaves with it.
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |_, window, cx| {
+                        let _ = toaster
+                            .update(cx, |toaster, cx| toaster.dismiss(&toast_id, window, cx));
+                    });
+                });
+                let (done, answered) = tokio::sync::oneshot::channel();
+                let job = {
+                    let message_id = message_id.clone();
+                    runtime.spawn(async move {
+                        let result = studio.request_chat_removal(&message_id).await;
+                        let _ = done.send(());
+                        result
+                    })
+                };
+                cx.spawn(async move |cx| {
+                    let result = job.await;
+                    let _ = pane.update(cx, |pane, cx| {
+                        pane.removals.remove(&message_id);
+                        pane.requesting.retain(|id| id != &message_id);
+                        if let Ok(Err(error)) = result {
+                            pane.removal_failed(&message_id, &error);
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                answered
+            }
+        };
+        let removal = Undoable::after(removal::REMOVE_UNDO, cx, send);
+        let mut toast = ToastData::new(
+            ToastKind::Plain,
+            removal::undo_toast_title(&message.author_name),
+        )
+        .action(UNDO, {
+            let pane = cx.weak_entity();
+            let removal = removal.clone();
+            let message_id = message.id.clone();
+            move |_, cx| {
+                // Pressed as it went out: the message is on its way off.
+                if !removal.undo() {
+                    return;
+                }
+                let _ = pane.update(cx, |pane, cx| {
+                    pane.removals.remove(&message_id);
                     pane.requesting.retain(|id| id != &message_id);
                     cx.notify();
                 });
-                toaster.update(cx, |toaster, cx| toaster.dismiss(&toast_id, window, cx));
             }
         });
-        let flush = Rc::new({
-            let message_id = message_id.clone();
-            let entity = entity.clone();
+        toast.timeout = Some(None);
+        toast.on_close = Some(Rc::new({
+            let removal = removal.clone();
             move |_: &mut Window, cx: &mut App| {
-                entity.update(cx, |pane, cx| {
-                    pane.flush_removal(&message_id, cx);
-                });
+                removal.now(cx);
             }
-        });
-        toast.on_auto_close = Some(flush.clone());
-        toast.on_close = Some(flush);
+        }));
+        self.removals.insert(message.id.clone(), removal);
         self.toaster.update(cx, |toaster, cx| {
             toaster.show(toast_id, toast, window, cx);
         });
         cx.notify();
     }
 
-    fn flush_removal(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        if !self.requesting.iter().any(|id| id == message_id) {
-            return;
+    /// Sends every removal that still waits for Undo.
+    fn send_removals(&mut self, cx: &mut App) {
+        for (_, removal) in self.removals.drain() {
+            removal.now(cx);
         }
-        let studio = self.studio.clone();
-        let runtime = self.runtime.clone();
-        let message_id = message_id.to_string();
-        let job = {
-            let message_id = message_id.clone();
-            runtime.spawn(async move { studio.request_chat_removal(&message_id).await })
-        };
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |pane, cx| {
-                pane.requesting.retain(|id| id != &message_id);
-                match result {
-                    Ok(Ok(operation)) => {
-                        if let Some((kind, text)) = removal_outcome_toast(&operation, false) {
-                            let toast_kind = match kind {
-                                OutcomeKind::Success => ToastKind::Success,
-                                OutcomeKind::Warning => ToastKind::Warning,
-                                OutcomeKind::Error => ToastKind::Error,
-                                OutcomeKind::Message => ToastKind::Plain,
-                            };
-                            let id = format!("chat-removal:{}", operation.operation_id);
-                            // Outcome toasts go through the notice store on
-                            // the main window; the Stream Manager only needs
-                            // the row chip from the ledger.
-                            let _ = (toast_kind, text, id);
-                        }
-                    }
-                    Ok(Err(error)) => {
-                        let toast_id = format!("chat-removal:{message_id}");
-                        if let Some(command) = toast_user_error(
-                            Failure::Sentence {
-                                text: &error.message,
-                                warning: false,
-                            },
-                            REMOVE_THE_MESSAGE,
-                            &toast_id,
-                        ) {
-                            pane.studio.post_press_answers(vec![command]);
-                        }
-                    }
-                    Err(_) => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    }
+
+    /// The outcome of a removal that went through is the row's chip, from the
+    /// ledger; only a refusal says something here.
+    fn removal_failed(&self, message_id: &str, error: &videorc_app_core::client::RpcError) {
+        let toast_id = format!("chat-removal:{message_id}");
+        if let Some(command) = toast_user_error(
+            Failure::Sentence {
+                text: &error.message,
+                warning: false,
+            },
+            REMOVE_THE_MESSAGE,
+            &toast_id,
+        ) {
+            self.studio.post_press_answers(vec![command]);
+        }
     }
 
     fn follow_newest(&mut self, cx: &mut Context<Self>) {
@@ -1516,6 +1536,9 @@ impl ChatPane {
             },
             true,
         );
+        // The live chat leaves the screen, and its Undo with it; the same
+        // livestream's History would keep the session.
+        self.send_removals(cx);
         self.history = true;
         self.following = true;
         self.filter.questions = false;
