@@ -52,6 +52,9 @@ impl DrawnMeter {
     /// window. The caller keeps `meter` for the next draw. False: the page has
     /// to be drawn for it, so notify. That is so while assistive technology
     /// reads the window, as only a draw tells it the new level.
+    ///
+    /// Never call it while a window is drawn (`render`, paint, a focus
+    /// listener): a notify is lost there, and the meter would stand still.
     pub fn show(&self, meter: MeterView, cx: &mut App) -> bool {
         // Not on the page: nothing there to change.
         let Some(Drawn { window, inks }) = self.drawn.get() else {
