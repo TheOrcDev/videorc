@@ -14,7 +14,12 @@ pub(crate) struct KeyFrameLimit {
     /// The encoder's own count: it makes a key frame every this many frames.
     every_frames: u32,
     last_key_100ns: Option<i64>,
+    last_key_asked_for: bool,
     frames_since: u32,
+    /// With its own key frame this many frames away or fewer, the encoder is not
+    /// asked: a few lost frames would give two key frames in a row.
+    near_frames: u32,
+    asked: u32,
 }
 
 impl KeyFrameLimit {
@@ -22,16 +27,19 @@ impl KeyFrameLimit {
         Self {
             every_frames,
             last_key_100ns: None,
+            last_key_asked_for: false,
             frames_since: 0,
+            near_frames: every_frames / 8,
+            asked: 0,
         }
     }
 
     /// Whether the frame at `pts` has to become a key frame. Never while frames
-    /// come steadily: the encoder's own count is reached first.
+    /// come steadily, or only a few are lost: the encoder's own count does it.
     pub(crate) fn is_due(&self, pts_100ns: i64) -> bool {
         self.last_key_100ns.is_some_and(|last| {
             pts_100ns.saturating_sub(last) >= LIMIT_100NS
-                && self.frames_since.saturating_add(1) < self.every_frames
+                && self.frames_since.saturating_add(1 + self.near_frames) < self.every_frames
         })
     }
 
@@ -39,7 +47,9 @@ impl KeyFrameLimit {
     pub(crate) fn submitted(&mut self, pts_100ns: i64, forced: bool) {
         if forced || self.last_key_100ns.is_none() {
             self.last_key_100ns = Some(pts_100ns);
+            self.last_key_asked_for = forced;
             self.frames_since = 0;
+            self.asked += u32::from(forced);
         } else {
             self.frames_since = self.frames_since.saturating_add(1);
         }
@@ -48,9 +58,30 @@ impl KeyFrameLimit {
     /// The encoder put out a key frame, with `pending` later frames still in it.
     pub(crate) fn key_frame_out(&mut self, pts_100ns: i64, pending: usize) {
         if self.last_key_100ns.is_none_or(|last| pts_100ns > last) {
+            let pending = u32::try_from(pending).unwrap_or(u32::MAX);
+            let apart = self.frames_since.saturating_sub(pending);
+            if self.last_key_asked_for && apart.saturating_add(self.near_frames) < self.every_frames
+            {
+                // This encoder's count went on through the key frame it was
+                // asked for, so each request costs an extra one. Where frames
+                // are lost all the time that would double them: from here on
+                // only a long stall is worth it.
+                self.near_frames = self.every_frames / 2;
+            }
             self.last_key_100ns = Some(pts_100ns);
-            self.frames_since = u32::try_from(pending).unwrap_or(u32::MAX);
+            self.last_key_asked_for = false;
+            self.frames_since = pending;
         }
+    }
+
+    /// How many key frames the encoder was asked for.
+    pub(crate) const fn asked(&self) -> u32 {
+        self.asked
+    }
+
+    /// Whether the encoder's own count went on through one of them.
+    pub(crate) const fn count_went_on(&self) -> bool {
+        self.near_frames > self.every_frames / 8
     }
 }
 
@@ -119,16 +150,79 @@ mod tests {
             let waits = self.keys.iter().zip(next).map(|(from, to)| to - from);
             waits.max().unwrap() as f64 / f64::from(self.fps)
         }
+
+        /// How many key frames come within a second of the one before.
+        fn close_together(&self) -> usize {
+            let pairs = self.keys.windows(2);
+            pairs
+                .filter(|pair| pair[1] - pair[0] < u64::from(self.fps))
+                .count()
+        }
+    }
+
+    /// Ten minutes of frames, of which `lost` in a thousand never come.
+    fn frames_with_losses(fps: u32, lost: u64) -> Vec<u64> {
+        let mut random = 1_u64;
+        (0..u64::from(fps) * 600)
+            .filter(|frame| {
+                random = random
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *frame == 0 || (random >> 33) % 1_000 >= lost
+            })
+            .collect()
     }
 
     #[test]
     fn a_steady_recording_keeps_exactly_the_key_frames_it_had() {
         for fps in [24, 25, 30, 50, 60] {
             for delay in [0, 1, 3, 8] {
-                let mut encoder = Encoder::new(fps, delay, true);
-                encoder.encode(0..u64::from(fps) * 60);
-                assert_eq!(encoder.asked, 0, "{fps} fps, {delay} frames late");
-                assert_eq!(encoder.keys.len(), 30);
+                for restarts in [true, false] {
+                    let mut encoder = Encoder::new(fps, delay, restarts);
+                    encoder.encode(0..u64::from(fps) * 60);
+                    assert_eq!(encoder.asked, 0, "{fps} fps, {delay} frames late");
+                    assert_eq!(encoder.keys.len(), 30);
+                }
+            }
+        }
+    }
+
+    /// Single lost frames are ordinary on a weak graphics chip. An encoder whose
+    /// count goes on through a request must not make two key frames in a row.
+    #[test]
+    fn single_lost_frames_bring_no_extra_key_frame() {
+        for (fps, lost) in [(24, 5), (24, 20), (30, 5), (30, 20), (60, 5), (60, 20)] {
+            for delay in [0, 3, 8] {
+                for restarts in [true, false] {
+                    let mut encoder = Encoder::new(fps, delay, restarts);
+                    encoder.encode(frames_with_losses(fps, lost));
+                    let what = format!("{fps} fps, {lost} in 1000 lost, {delay} frames late");
+                    assert_eq!((encoder.asked, encoder.close_together()), (0, 0), "{what}");
+                    let longest = encoder.longest_wait(u64::from(fps) * 600);
+                    assert!(longest <= 2.25, "{what}: {longest} s");
+                }
+            }
+        }
+    }
+
+    /// A computer that loses a tenth to a third of its frames all the time.
+    #[test]
+    fn lasting_losses_do_not_double_the_key_frames() {
+        for fps in [30, 60] {
+            for lost in [100, 150, 200, 300] {
+                let mut encoder = Encoder::new(fps, 3, false);
+                encoder.encode(frames_with_losses(fps, lost));
+                let extra = encoder.close_together();
+                assert!(extra <= 1, "{fps} fps, {lost} in 1000: {extra}");
+                let limit = encoder.limit.as_ref().unwrap();
+                assert!(limit.asked() <= 2 && limit.count_went_on());
+
+                let mut encoder = Encoder::new(fps, 3, true);
+                encoder.encode(frames_with_losses(fps, lost));
+                assert_eq!(encoder.close_together(), 0, "{fps} fps, {lost} in 1000");
+                let longest = encoder.longest_wait(u64::from(fps) * 600);
+                assert!(longest < 2.5, "{fps} fps, {lost} in 1000: {longest} s");
+                assert!(!encoder.limit.as_ref().unwrap().count_went_on());
             }
         }
     }

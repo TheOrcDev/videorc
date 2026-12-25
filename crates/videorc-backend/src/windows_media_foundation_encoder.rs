@@ -3623,6 +3623,18 @@ fn key_frame_if_due(
     asked.is_ok()
 }
 
+/// What this encoder made of the key frames it was asked for, once at its end:
+/// no test machine has a real one.
+fn log_key_frame_requests(key_frames: &KeyFrameLimit, identity: &str) {
+    if key_frames.asked() > 0 {
+        tracing::info!(
+            asked = key_frames.asked(),
+            count_went_on = key_frames.count_went_on(),
+            "Media Foundation encoder {identity:?} was asked for a key frame after a stall."
+        );
+    }
+}
+
 fn configure_codec_api(
     transform: &IMFTransform,
     config: &MediaFoundationEncoderConfig,
@@ -3920,6 +3932,7 @@ fn retry_after_encoder_session_exhaustion(failure: &str, profile: &str) -> bool 
 
 impl Drop for MediaFoundationH264Encoder {
     fn drop(&mut self) {
+        log_key_frame_requests(&self.key_frames, &self.identity);
         unsafe {
             stop_async_transform_streaming(&self.transform, self.drained);
             retire_transform(RetiredTransform {
@@ -3944,6 +3957,7 @@ impl Drop for MediaFoundationH264Encoder {
 
 impl Drop for MediaFoundationD3d11H264Encoder {
     fn drop(&mut self) {
+        log_key_frame_requests(&self.key_frames, &self.identity);
         unsafe {
             shutdown_async_transform(&self.transform, self.drained);
             let activation = ManuallyDrop::take(&mut self.activation);

@@ -1421,20 +1421,6 @@ mod tests {
         );
     }
 
-    /// Plan 218 S1 on-box check for S3a: a running real-time stream session
-    /// follows a lowered `AverageBitRate` within 2 s, with no dropped or
-    /// failed frame across the change. Per-frame noise keeps the encoder
-    /// working; its grain size decides whether a target is reachable at all
-    /// (4 px grains cost 18 Mbps at 720p30 at the highest quantizer, measured
-    /// 2026-11-05, so no rate control can bound them; 16 px grains followed
-    /// 6 then 2 Mbps as 5.7 then 2.8 Mbps there). The sweep prints what each
-    /// grain size encodes at on the smoke's 1080p30 canvas with the target
-    /// out of the way, then at 6 Mbps, then at 3 Mbps (the adaptive floor);
-    /// the assertions hold the grain the thin-uplink smoke paints
-    /// (`VIDEORC_SYNTHETIC_HARD_CONTENT_GRAIN=32`: 16 and 24 px grains floor
-    /// above 6 Mbps at 1080p, so no target could lower them). Hardware-bound;
-    /// run with
-    /// `cargo test -p videorc-backend video_toolbox_average_bit_rate -- --ignored --nocapture`.
     /// After a stall the next key frame comes two seconds after the last one, not
     /// two seconds' worth of frames after it. A steady recording keeps its own.
     #[test]
@@ -1506,6 +1492,20 @@ mod tests {
         }
     }
 
+    /// Plan 218 S1 on-box check for S3a: a running real-time stream session
+    /// follows a lowered `AverageBitRate` within 2 s, with no dropped or
+    /// failed frame across the change. Per-frame noise keeps the encoder
+    /// working; its grain size decides whether a target is reachable at all
+    /// (4 px grains cost 18 Mbps at 720p30 at the highest quantizer, measured
+    /// 2026-11-05, so no rate control can bound them; 16 px grains followed
+    /// 6 then 2 Mbps as 5.7 then 2.8 Mbps there). The sweep prints what each
+    /// grain size encodes at on the smoke's 1080p30 canvas with the target
+    /// out of the way, then at 6 Mbps, then at 3 Mbps (the adaptive floor);
+    /// the assertions hold the grain the thin-uplink smoke paints
+    /// (`VIDEORC_SYNTHETIC_HARD_CONTENT_GRAIN=32`: 16 and 24 px grains floor
+    /// above 6 Mbps at 1080p, so no target could lower them). Hardware-bound;
+    /// run with
+    /// `cargo test -p videorc-backend video_toolbox_average_bit_rate -- --ignored --nocapture`.
     #[test]
     #[ignore = "on-box VideoToolbox rate-control check (plan 218)"]
     fn video_toolbox_average_bit_rate_change_takes_effect_within_2s() {
