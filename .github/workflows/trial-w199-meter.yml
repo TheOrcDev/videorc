@@ -90,11 +90,18 @@ jobs:
           }
           $hashes = 'old', 'new' | ForEach-Object { (Get-FileHash (Join-Path $T "$_/target/release/Videorc.exe")).Hash }
           if ($hashes[0] -eq $hashes[1]) { throw 'the same program twice' }
-      - name: Old against new, taking turns
+      - name: Keep the two apps, so that a change to the check needs no new build
+        uses: actions/upload-artifact@v4
+        with:
+          name: w199-kit-Windows
+          path: ${{ runner.temp }}/w199/*/target/release/*.exe
+          if-no-files-found: error
+          retention-days: 3
+      - name: Old against new, taking turns, recording, the Preview closed
         timeout-minutes: 25
         run: |
           T="$RUNNER_TEMP/w199"; [ "$RUNNER_OS" = Windows ] && T="$(cygpath -m "$T")"
-          node scripts/trial-w199/meter.mjs --out "$T/out" \
+          node scripts/trial-w199/meter.mjs --recording --out "$T/out" \
             --old "$T/old/target/release/Videorc${{ matrix.exe }}" --new "$T/new/target/release/Videorc${{ matrix.exe }}"
       - name: Keep the numbers and a few pictures
         if: always()

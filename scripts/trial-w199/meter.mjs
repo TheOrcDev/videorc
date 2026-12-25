@@ -30,7 +30,8 @@ const { values: a } = parseArgs({
     seconds: { type: 'string', default: '15' },
     shots: { type: 'string', default: '120' },
     turns: { type: 'string', default: 'old,new,new,old' },
-    judge: { type: 'boolean', default: false }
+    judge: { type: 'boolean', default: false },
+    recording: { type: 'boolean', default: false }
   }
 })
 const MIC = 'microphone:coreaudio:4294967295'
@@ -229,6 +230,14 @@ async function turn(which, index) {
       await command('studio-replay-buffer', { armed: false }).catch(() => undefined)
       await sleep(700)
     }
+    if (a.recording) {
+      // Windows paints the live Preview inside the app's window: it would draw 30 times a second
+      // whatever the meter does. And there the test microphone is heard only in a recording.
+      if (!(await command('preview-window-state')).closed) await command('preview-toggle-open')
+      await sleep(2500)
+      row.previewClosed = (await command('preview-window-state')).closed
+      if (!row.previewClosed) throw new Error('the Preview did not close')
+    }
     row.quiet = await measure()
     const listed = Object.values(await rpc('devices.list'))
       .filter(Array.isArray)
@@ -241,12 +250,17 @@ async function turn(which, index) {
     // Windows picks the first screen by itself: a layout without one keeps the Preview still.
     await command('select-layout-preset', { preset: 'camera-only' }).catch(() => undefined)
     await sleep(3000)
+    if (a.recording) {
+      await command('studio-record', { timeoutMs: 25000 })
+      await sleep(5000)
+    }
     row.speaking = await measure()
     // The numbers count without them, but the run doesn't pass.
     await pictures(join(dir, 'pictures'), Number(a.shots)).catch((error) => {
       row.pictures = String(error.message).slice(0, 300)
     })
     row.speakingAgain = await measure()
+    if (a.recording) await command('studio-stop', { timeoutMs: 25000 })
     ws.close()
   } finally {
     await app.stop()
@@ -331,9 +345,9 @@ else
 const of = (which) => turns.filter((row) => row.which === which)
 const speaking = (which) => of(which).flatMap((row) => [row.speaking, row.speakingAgain])
 const problems = []
-if (speaking('old').some((s) => s.drawsPerSecond < 2))
+if (speaking('old').some((s) => s.drawsPerSecond < (a.recording ? 5 : 2)))
   problems.push('the old build does not show the fault here: this run proves nothing')
-if (speaking('new').some((s) => s.drawsPerSecond > 1))
+if (speaking('new').some((s) => s.drawsPerSecond > (a.recording ? 2 : 1)))
   problems.push('the new build still draws the window while somebody speaks')
 if (turns.some((row) => row.speaking.loudestDb < -20))
   problems.push('the test microphone was not heard')
