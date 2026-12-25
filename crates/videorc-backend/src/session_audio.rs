@@ -3719,6 +3719,10 @@ impl OutputStall {
     /// counts either way ([`BusLosses::began_late`]); a source's silence does
     /// not, since it may not have delivered yet.
     fn begin(now: Instant, lag: u64) -> Self {
+        // RED CHECK: as before the fix, a late start is not known.
+        if lag > 0 {
+            return Self::default();
+        }
         let behind = Duration::from_nanos(lag * 1_000_000_000 / 48_000);
         Self {
             kept_pace: lag <= LATE_START_FRAMES,
