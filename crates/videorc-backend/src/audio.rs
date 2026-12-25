@@ -1268,7 +1268,7 @@ fn coreaudio_input_hal_latency_duration(
 /// Backs out input HAL hardware latency from a callback arrival instant while
 /// clamping safely so subtraction never underflows or exceeds the cap.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
+pub(crate) fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
     let clamped = hal_latency.min(MAX_COREAUDIO_INPUT_HAL_LATENCY);
     callback_at.checked_sub(clamped).unwrap_or(callback_at)
 }

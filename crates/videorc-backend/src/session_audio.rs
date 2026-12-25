@@ -8960,6 +8960,45 @@ mod tests {
         }
     }
 
+    /// A Mac microphone's buffers are stamped back by the input latency its
+    /// driver reports. A driver that reports a great deal (or nonsense) must
+    /// not push them behind the mix's cursor: every buffer would be dropped
+    /// and the whole recording silent, with nothing to re-anchor to.
+    #[test]
+    fn a_microphone_that_reports_a_long_latency_is_still_heard() {
+        let epoch = Instant::now();
+        for reported in [0, 12, 80, 120, 150, 200, 250, 5_000].map(Duration::from_millis) {
+            let mut timeline = AudioTimeline::new();
+            let mut clock = None;
+            let mut placed = 0;
+            for buffer in 0..200_u64 {
+                let callback_at = epoch + Duration::from_millis(1_000 + buffer * 10);
+                let mut frame = frame(0.25, 480);
+                frame.timestamp_micros = buffer * 10_000;
+                frame.captured_at = crate::audio::compensate_capture_instant(callback_at, reported);
+                // The bus reads it up to a chunk later, and noise reduction
+                // reads that much past the chunk it writes.
+                timeline.packets.clear();
+                timeline.cursor = wall_cursor_at(
+                    callback_at + CHUNK_DURATION + MICROPHONE_DENOISE_PLAYOUT_HEADROOM,
+                    epoch,
+                    SYSTEM_AUDIO_PLAYOUT_DELAY,
+                );
+                let clock = clock.get_or_insert_with(|| SourceClock::new(&frame, epoch));
+                let (start, frames) = clock.interval(&frame).unwrap();
+                let frame = resample_frame(frame, frames);
+                if timeline.push_outcome_at(0, start, frame, 0) == PushOutcome::Placed {
+                    placed += 1;
+                }
+            }
+            assert_eq!(
+                (placed, timeline.losses().discarded_overlap),
+                (200, 0),
+                "buffers placed and frames cut with {reported:?} reported"
+            );
+        }
+    }
+
     /// Plan 257 S1: a trailing output keeps on-time capture on Linux (the
     /// raw bridge's FFmpeg holds the cursor back for as long as its encode
     /// runs below realtime) and refuses capture ahead of the wall clock.
