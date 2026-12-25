@@ -428,8 +428,7 @@ Guest legs and the switch against the real web; a producer from anywhere.
 ## The exact cloud plan (W1 to W3)
 
 Written on 2026-12-25 from the code: the web at `f6c536f8`, the runner repo at
-`bf544f4`, this repo at `48c39bd68`. No prices belong here (this repo is
-public); they are in the web PR.
+`bf544f4`, this repo at `48c39bd68`.
 
 ### What really exists, against what this plan assumed
 
@@ -448,17 +447,21 @@ public); they are in the web PR.
 
 - `cloud_rooms.guest_channels boolean not null default false`: the host's switch.
 - `cloud_guest_channels`, primary key (`show_id`, `guest_id`), cascade on the show:
-  `platform`, `sealed` (the encrypted address, null once stopped), `state`
-  (`saved`, `stopping`, `stopped`), `created_at`, `updated_at`.
+  `platform`, `sealed` (the encrypted address), `wanted`, `blocked` (the host
+  stopped it), `created_at`, `updated_at`.
 - `sealed` is AES-256-GCM with a fresh nonce, bound to its show and guest, under
   a key of its own (`VIDEORC_CLOUD_GUEST_CHANNEL_KEY`, 32 bytes).
 - **Lifetime.** The address goes when the guest stops, leaves, is removed or
-  banned, when the host turns the switch off, and when the show ends. The
-  update that ends a show deletes its rows in the same transaction, whoever
-  ends it. The one-minute reaper deletes rows of any show that is over or past
-  its limit, so a crash or an abandoned show leaves nothing behind.
-- A stop that LiveKit did not confirm keeps the row as `stopping`, because the
-  removal needs the address; the reaper tries again every minute.
+  banned, when the host turns the switch off, and when the show ends, whoever
+  ends it. Ending a show never waits on that delete: the one-minute reaper
+  deletes the rows of any show that is over or past its limit, so a failed
+  delete, a crash or an abandoned show leaves nothing behind.
+- A stop that LiveKit did not confirm keeps the address with `wanted` false,
+  because the removal needs it; the reaper tries again every minute.
+- The host's stop is final for that guest in that show. A guest's own Stop is
+  not: they can save again.
+- A guest who is out of the room for two minutes (a closed tab says nothing)
+  loses the channel as if they had left.
 
 ### Routes (web)
 
@@ -531,12 +534,29 @@ public); they are in the web PR.
 
 ### What it costs
 
-- **Bandwidth: about 2.8 GB per guest channel per hour** (6,000 kbps of video
-  and 160 kbps of sound), so at most about 8.3 GB per show hour with three.
-- No extra transcode minutes, egress, service or subscription.
-- Whether LiveKit counts sending to a platform as billable data transfer is not
-  confirmed. Check one bill before the switch goes on for everyone.
-- New settings: the key and the switch above.
+- **Traffic: about 2.8 GB per guest channel per hour** (6,000 kbps of video and
+  160 kbps of sound), so about 8.3 GB per show hour at the cap of three.
+- **No extra transcode minutes.** LiveKit counts the minutes a composite egress
+  runs ([pricing guide](https://kb.livekit.io/articles/3947254704-understanding-livekit-cloud-pricing)),
+  and one egress "transcodes once while sending output to multiple
+  destinations" ([outputs](https://docs.livekit.io/transport/media/ingress-egress/egress/outputs/)).
+  A guest channel joins the egress the host already runs.
+- **Whether the traffic is billed is not settled by LiveKit's public pages**
+  (read on 2026-12-25). None names RTMP. The
+  [price page](https://livekit.com/pricing) defines data transfer as "from our
+  network to participants", which leaves a platform out: then a guest channel
+  costs nothing more. [Quotas and limits](https://docs.livekit.io/deploy/admin/quotas-and-limits/)
+  defines it as all data "transferred out of LiveKit Cloud during a session",
+  which would count it. The highest it can be, past the plan's included traffic:
+
+| LiveKit plan | Price past the included traffic | One guest channel, per hour | Three, per show hour | Included traffic covers |
+| --- | --- | --- | --- | --- |
+| Ship | $0.12 per GB after 250 GB a month | $0.33 | $1.00 | about 90 channel hours, shared with everything else |
+| Scale | $0.10 per GB after 3 TB a month | $0.28 | $0.83 | about 1,080 channel hours, shared with everything else |
+
+- To settle it: ask LiveKit's support, or compare the usage page before and
+  after one test show. Do that before the switch goes on for everyone.
+- New settings: the key and the switch above. No new service.
 
 ### What W4 to W6 need from this
 
