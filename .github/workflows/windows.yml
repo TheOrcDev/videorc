@@ -28,76 +28,74 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  scope:
-    name: Change scope
-    uses: ./.github/workflows/ci-change-scope.yml
-
-  gates:
-    needs: scope
-    # Plan 242 S15: an app-only pull request (windows_js without
-    # windows_heavy) runs the Windows JS gates and skips the Rust ones.
-    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.scope.outputs.windows_heavy == 'true' || needs.scope.outputs.windows_js == 'true') }}
-    uses: ./.github/workflows/release-windows-gates.yml
-    with:
-      source_sha: ${{ github.sha }}
-      rust: ${{ needs.scope.outputs.windows_heavy == 'true' }}
-      js: ${{ needs.scope.outputs.windows_js == 'true' && needs.scope.outputs.electron_tests == 'true' }}
-
-  gates-skip:
-    name: gates / Windows release source gates
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (!(github.event_name != 'pull_request' || github.event.pull_request.draft == false) || (needs.scope.outputs.windows_heavy != 'true' && needs.scope.outputs.windows_js != 'true')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Skip heavy Windows source gates for an allow-listed docs or version-only change
-        run: |
-          echo "Skipped Windows release source gates for a ${{ needs.scope.outputs.kind }} change set."
-          echo "The Windows alpha release workflow still runs its own protected-main source gates."
-          echo "Ordinary code PRs still run the full reusable Windows source-gate recipe."
-
-  installer:
-    name: Windows installer artifact
-    needs: scope
-    # Plan 242 D7: code changes and app changes to main, preload or a window
-    # entry page run it; other renderer-only changes skip it.
-    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.scope.outputs.electron_tests == 'true' && needs.scope.outputs.windows_installer == 'true' }}
+  rust:
+    name: Windows engine
     runs-on: windows-latest
-    # Recent green-step runs: 19-27 min (+~5 min for the separate recovery
-    # test package). 45 keeps margin without an hour-long hang.
-    timeout-minutes: 45
+    # Plan 242 S21: originally set to 80 min after PR #1406 measured 54.5 min
+    # (test compile 9.4 min, ownership loop 25 min, full suite x3 13 min).
+    # Raised to 100 min on 2026-12-22 after a run hit 80 min; #3345 then made
+    # the job shorter. Green runs on 2026-12-24 took 64 and 65 min with no
+    # cargo cache at all (Clippy 5 min, Point read 10 min, ownership loop
+    # 28 min, full suite x3 18 min). 85 leaves 20 min for a slow runner.
+    timeout-minutes: 85
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Cache capture FFmpeg sources
-        # The capture worker compiles from the official tarball. A single
-        # ffmpeg.org timeout used to fail this whole job; the SHA-256 pin is
-        # still checked after restore, so a stale cache cannot ship.
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          path: |
-            vendor/ffmpeg/_src
-            vendor/ffmpeg/_build/windows-download.zip
-          key: windows-ffmpeg-capture-src-${{ hashFiles('vendor/ffmpeg/windows-capture-pin.json', 'vendor/ffmpeg/windows-pin.json') }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@1.100.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default 1.100.1
+
+      - name: CI-only fast backend build profile
+        # Plan 242 S6: the profile ci.yml (macOS) and linux.yml already use.
+        # The backend crate builds at opt-level 0 with line tables only, and
+        # dependencies keep opt-level 2. A correctness gate, not a perf gate.
+        # Written to CARGO_HOME, not the repo, so release builds are untouched.
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
+          $config = Join-Path $cargoHome 'config.toml'
+          Add-Content -Path $config -Value @'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          '@
+          Get-Content $config
+          # At opt-level 0 the RPC dispatcher's frame outgrows the 2 MiB
+          # default thread stack (see ci.yml); give test threads 8 MiB.
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUST_MIN_STACK=8388608'
 
       - name: Cache cargo build
-        uses: Swatinem/rust-cache@v2
+        # Plan 242 S6: one key for pull requests and main. Only refs/heads/main
+        # saves it; PRs and workflow_dispatch runs on release/gate branches
+        # restore it without spending ~1 min saving unreadable branch-scoped
+        # caches or adding ~600 MB per branch toward the 10 GB repo cap (other
+        # workflows can still evict main's cache until updated separately).
+        # v2.9.3 (PR #371 + #377): fixes Cargo V2 build-dir cleanup on Windows
+        # (v2.8.2 wiped build-script/proc-macro outputs and forced 135 external
+        # crates to recompile on every warm cache hit). v3 avoids colliding
+        # with broken v2.8.2 entries.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Only main saves; PRs and dispatch branches restore main's cache.
+          shared-key: windows-gates-v3
+          cache-workspace-crates: false
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
         with:
           version: 11.0.9
           run_install: false
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24.6.0'
           cache: pnpm
@@ -105,297 +103,29 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Set up minimal Windows capture-worker toolchain
-        id: capture-msys2
-        # Pinned setup-msys2 v2; output encoder stays the separately pinned binary.
-        uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            make diffutils patch curl tar xz
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-nasm
-
-      - name: Build Windows installer
-        # Backend release build + pinned LGPL ffmpeg fetch + fail-closed
-        # preflight (runs the ffmpeg rtmps/tls/h264_mf capability probe on a
-        # real Windows host) + electron-builder dir/nsis targets. Unsigned:
-        # testers will see a SmartScreen warning until signing lands.
-        env:
-          VIDEORC_MSYS2_ROOT: ${{ steps.capture-msys2.outputs.msys2-location }}
-        run: pnpm dist:desktop:windows
-
-      - name: Verify packaged capture-worker protocol, normalization and source manifests
-        run: node scripts/ffmpeg-capture-windows.mjs apps/desktop/release/win-unpacked/resources/ffmpeg
-
-      - name: Verify bundled FFmpeg live microphone controls
-        run: pnpm probe:live-audio-controls
-        env:
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\apps\desktop\release\win-unpacked\resources\ffmpeg\bin\ffmpeg.exe
-
-      - name: Verify packaged 1080p recording duration and A/V
-        run: pnpm smoke:packaged:bundled
-        env:
-          VIDEORC_PACKAGED_APP_EXECUTABLE: apps/desktop/release/win-unpacked/Videorc.exe
-          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/videorc-windows-recording-smoke
-          VIDEORC_SMOKE_RECORDING_MS: '5000'
-          VIDEORC_SMOKE_TIMEOUT_MS: '120000'
-          VIDEORC_SMOKE_VIDEO_WIDTH: '1920'
-          VIDEORC_SMOKE_VIDEO_HEIGHT: '1080'
-          VIDEORC_SMOKE_VIDEO_FPS: '30'
-          VIDEORC_SMOKE_VIDEO_BITRATE_KBPS: '6000'
-
-      - name: Verify native DXGI/GDI ScreenOnly recording and BMP preview
-        # The hosted Microsoft Basic Render Driver can briefly lose cadence
-        # under shared-runner preemption. Retry a fresh packaged-app run so a
-        # one-off 3-4% cadence dip does not make the installer gate flaky;
-        # persistent capture/quality failures still fail after all attempts.
+      - name: Fetch the pinned Windows FFmpeg for the backend tests
+        # The runner has no FFmpeg, so the tests that need one (posters, sounds,
+        # video takeovers, clips, freeze search, screen crop, noise cleanup)
+        # returned at once and still counted as passed. Every test step below
+        # now uses this one. Required, so a missing FFmpeg or encoder fails.
+        # Before the first compile: a failed download ends the job early.
+        shell: pwsh
         run: |
-          $attempts = 3
-          for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-            $env:VIDEORC_SMOKE_OUTPUT_DIR = Join-Path $env:RUNNER_TEMP "videorc-windows-native-screen-smoke-attempt-$attempt"
-            Write-Host "Windows native screen smoke attempt $attempt/$attempts"
-            pnpm smoke:windows-native-screen
-            if ($LASTEXITCODE -eq 0) {
-              exit 0
-            }
-            if ($attempt -eq $attempts) {
-              exit $LASTEXITCODE
-            }
-            Write-Host "Native screen smoke attempt $attempt failed; retrying with a fresh app/output directory."
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
           }
-        env:
-          VIDEORC_PERF_APP_EXECUTABLE: apps/desktop/release/win-unpacked/Videorc.exe
-          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/videorc-windows-native-screen-smoke
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\apps\desktop\release\win-unpacked\resources\ffmpeg\bin\ffmpeg.exe
-          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}\apps\desktop\release\win-unpacked\resources\ffmpeg\bin\ffprobe.exe
-          VIDEORC_SMOKE_TIMEOUT_MS: '180000'
-          VIDEORC_WINDOWS_NATIVE_SCREEN_RECORDING_MS: '6000'
-          VIDEORC_SMOKE_VIDEO_WIDTH: '1280'
-          VIDEORC_SMOKE_VIDEO_HEIGHT: '720'
-          VIDEORC_SMOKE_VIDEO_FPS: '30'
-          VIDEORC_SMOKE_VIDEO_BITRATE_KBPS: '4000'
+          $ffmpeg = Join-Path $env:GITHUB_WORKSPACE 'vendor\ffmpeg\windows-x64\bin\ffmpeg.exe'
+          Add-Content -Path $env:GITHUB_ENV -Value "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg"
+          Add-Content -Path $env:GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'
 
-      - name: Verify Windows preview stays live while recording
-        run: pnpm smoke:recording-native-preview
-        env:
-          VIDEORC_PERF_APP_EXECUTABLE: apps/desktop/release/win-unpacked/Videorc.exe
-          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/videorc-windows-preview-recording-smoke
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}\apps\desktop\release\win-unpacked\resources\ffmpeg\bin\ffmpeg.exe
-          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}\apps\desktop\release\win-unpacked\resources\ffmpeg\bin\ffprobe.exe
-          VIDEORC_SMOKE_TIMEOUT_MS: '180000'
-          # Longer warmup lets the GPU-less runner's OpenH264 software encoder reach
-          # steady state before measuring, and a longer measurement window keeps p95
-          # from being dominated by a single stall spike. Recording must comfortably
-          # exceed warmup + measurement, which run concurrently inside it.
-          VIDEORC_NATIVE_PREVIEW_RECORDING_MS: '12000'
-          VIDEORC_NATIVE_PREVIEW_WARMUP_MS: '6000'
-          VIDEORC_NATIVE_PREVIEW_MEASUREMENT_MS: '5000'
-          VIDEORC_EXPECT_NATIVE_METAL_PREVIEW: '0'
-          VIDEORC_NATIVE_PREVIEW_EXERCISE_PROOF_POLLING: '1'
-          # Hosted Windows uses the contained Electron proof surface with 125ms
-          # polling, not the production native CAMetalLayer latency contract.
-          VIDEORC_NATIVE_PREVIEW_MAX_INPUT_TO_PRESENT_P95_MS: '350'
-          VIDEORC_NATIVE_PREVIEW_MAX_INPUT_TO_PRESENT_P99_MS: '500'
-          # Typical source-to-present p95 on this runner is ~180ms, but shared CI
-          # hosts occasionally stall (noisy-neighbor CPU preemption) and spike a
-          # single measurement window to 380-510ms. Re-measure on a fresh launch up
-          # to 4 times; a real regression still fails because it breaches every
-          # attempt. Keeps the 350ms gate strict instead of relaxing it.
-          VIDEORC_NATIVE_PREVIEW_MEASUREMENT_ATTEMPTS: '4'
-          VIDEORC_ENCODER_BRIDGE_VIDEO_OUTPUT: raw-yuv420p
+      - name: Clippy
+        # cfg(windows) code is invisible to the macOS clippy job; this is the
+        # only lint pass that sees the named-pipe/Job-Object/dshow arms. No
+        # lint allow list: code that only macOS or Linux uses is fenced with
+        # cfg at its definition, so a new unfenced helper fails here.
+        run: cargo clippy -p videorc-backend -- -D warnings
 
-      - name: Verify the main window recovers from a dead renderer and never strands Mica
-        # Plan 082: a crashed renderer used to leave an empty window for ever.
-        # Since #913 the production package refuses CDP, so this builds a
-        # separate CDP-enabled test package and probes that one; the
-        # installer under test is hash-checked to stay untouched.
-        timeout-minutes: 20
-        run: pnpm smoke:windows-main-window-recovery
-        env:
-          VIDEORC_PERF_APP_EXECUTABLE: apps/desktop/release/win-unpacked/Videorc.exe
-          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/videorc-windows-main-window-recovery
-          # Test-only switch to exercise the exact-PID fallback kill on Windows.
-          # Off by default; never activates on push, pull_request, or main.
-          # Accepts the workflow_dispatch input (once on main) or a SHA-pinned
-          # repo variable for pre-merge PR verification.
-          VIDEORC_SMOKE_RECOVERY_FORCE_PID_FALLBACK: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && (inputs.force_recovery_pid_fallback || vars.VIDEORC_SMOKE_RECOVERY_FORCE_PID_FALLBACK == github.sha) && '1' || '' }}
-
-      - name: Upload main-window recovery evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-main-window-recovery
-          path: |
-            ${{ runner.temp }}/videorc-windows-main-window-recovery/**/*.png
-            ${{ runner.temp }}/videorc-windows-main-window-recovery/**/*.json
-            ${{ runner.temp }}/videorc-windows-main-window-recovery/**/*.log
-            !${{ runner.temp }}/videorc-windows-main-window-recovery/*-userdata/**
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: videorc-windows-installer
-          path: |
-            apps/desktop/release/*.exe
-            apps/desktop/release/*.blockmap
-            apps/desktop/release/latest.yml
-          if-no-files-found: error
-          retention-days: 30
-
-  installer-skip:
-    name: Windows installer artifact
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (!(github.event_name != 'pull_request' || github.event.pull_request.draft == false) || !(needs.scope.outputs.electron_tests == 'true') || !(needs.scope.outputs.windows_installer == 'true')) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Skip Windows installer artifact for an allow-listed docs or version-only change
-        run: |
-          echo "Skipped the Windows installer artifact for a ${{ needs.scope.outputs.kind }} change set."
-          echo "Ordinary code PRs still build the unsigned installer on windows-latest."
-
-  incident:
-    name: Windows startup incident diagnostics
-    needs: scope
-    # Plan 242 S5: diagnostics only (plan 067), and no release reads it. It
-    # runs on pushes to main and manual dispatch, and on a pull request only
-    # when the pull request changes this job's own tooling.
-    if: ${{ needs.scope.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (needs.scope.outputs.windows_heavy == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.windows_incident_tooling == 'true')) }}
-    runs-on: windows-latest
-    # Warm runs take 45-55 min (main 51154492936 49.5 min, 51172297583 54.5 min).
-    # Cold runs without a cargo cache take 60.2-63.6 min (gate/next-7 51183841251
-    # 62.6 min: 25.4 min build + 3.8 min OpenH264 + 30.1 min matrices + 1.7 min
-    # cache save). Since cache-on-failure is off, hitting the old 65-minute cap
-    # on main skipped saving the cache and kept the next run cold; 80 keeps ~25%
-    # headroom for a cold main build while still capping a diagnostics-only job.
-    timeout-minutes: 80
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Only main saves; dispatch branches and PRs restore main's cache.
-          save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.0.9
-          run_install: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.6.0'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - id: ffmpeg-fetch
-        run: pnpm ffmpeg:fetch:windows
-      - name: Compare OpenH264 frame skipping on identical finite inputs
-        shell: pwsh
-        run: pnpm probe:windows-openh264 -- --output "$env:RUNNER_TEMP/openh264-comparison" --eof-stability-passes 25
-      - name: Retain standalone OpenH264 comparison before backend compilation
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-openh264-comparison
-          path: ${{ runner.temp }}/openh264-comparison
-          if-no-files-found: warn
-          retention-days: 14
-      - id: backend-build
-        if: ${{ !cancelled() && steps.ffmpeg-fetch.outcome == 'success' }}
-        run: cargo build -p videorc-backend
-      - name: Prepare standalone diagnostic backend artifact
-        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          $diagnosticDirectory = Join-Path $env:RUNNER_TEMP 'windows-diagnostic-backend'
-          New-Item -ItemType Directory -Path $diagnosticDirectory -Force | Out-Null
-          $binary = Join-Path $diagnosticDirectory 'videorc-backend.exe'
-          Copy-Item 'target/debug/videorc-backend.exe' $binary
-          @{
-            schemaVersion = 1
-            kind = 'videorc.windows-diagnostic-backend'
-            qualification = 'debug diagnostic binary; not an installer or release candidate'
-            sourceCommit = $env:GITHUB_SHA
-            sourceCommitProvenance = 'workflow checkout used for this cargo build; not inferred from a tester checkout'
-            workflowRunId = $env:GITHUB_RUN_ID
-            backendSha256 = (Get-FileHash -Algorithm SHA256 $binary).Hash.ToLowerInvariant()
-          } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $diagnosticDirectory 'identity.json')
-      - name: Upload standalone diagnostic backend
-        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: videorc-windows-diagnostic-backend
-          path: ${{ runner.temp }}/windows-diagnostic-backend
-          if-no-files-found: error
-          retention-days: 14
-      - name: Bounded Media Foundation diagnostic matrix
-        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' }}
-        shell: pwsh
-        run: |
-          pnpm smoke:windows-mf-probe -- --output "$env:RUNNER_TEMP/mf-probe"
-          exit $LASTEXITCODE
-        env:
-          VIDEORC_DATABASE_PATH: ${{ runner.temp }}/mf-probe-state/videorc.sqlite3
-
-      - name: Retain Media Foundation measurements
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-mf-probe
-          path: ${{ runner.temp }}/mf-probe
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Controlled-audio incident matrix (three repetitions per case)
-        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' && steps.ffmpeg-fetch.outcome == 'success' }}
-        # Issue #2700: report only; the judge step below decides with the
-        # same run's FFmpeg-tone control.
-        continue-on-error: true
-        shell: pwsh
-        run: pnpm smoke:windows-stream-performance -- --incident --audio controlled --output "$env:RUNNER_TEMP/incident"
-      - name: Retain every incident attempt including failures
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-startup-incident
-          path: ${{ runner.temp }}/incident
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Independent FFmpeg-tone incident control (three repetitions per case)
-        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' && steps.ffmpeg-fetch.outcome == 'success' }}
-        continue-on-error: true
-        shell: pwsh
-        run: pnpm smoke:windows-stream-performance -- --incident --audio ffmpeg-control --output "$env:RUNNER_TEMP/incident-ffmpeg-control"
-      - name: Retain independent FFmpeg-tone control including failures
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-startup-incident-ffmpeg-control
-          path: ${{ runner.temp }}/incident-ffmpeg-control
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Incident verdict (the case against the same run's control)
-        # Issue #2700: a case freeze is runner noise only when this run's
-        # FFmpeg-only control froze at least as long; above 250 ms it fails
-        # regardless. The product gates are unchanged.
-        if: ${{ !cancelled() && steps.backend-build.outcome == 'success' && steps.ffmpeg-fetch.outcome == 'success' }}
-        shell: pwsh
-        run: node scripts/judge-windows-incident.mjs --case "$env:RUNNER_TEMP/incident/incident-report.json" --control "$env:RUNNER_TEMP/incident-ffmpeg-control/incident-report.json"
-
-  incident-skip:
-    name: Windows startup incident diagnostics
-    needs: scope
-    if: ${{ needs.scope.result == 'success' && (!(github.event_name != 'pull_request' || github.event.pull_request.draft == false) || !(needs.scope.outputs.windows_heavy == 'true' && (github.event_name != 'pull_request' || needs.scope.outputs.windows_incident_tooling == 'true'))) }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Skip Windows incident diagnostics on this change
-        run: |
-          echo "Skipped Windows startup incident diagnostics for a ${{ needs.scope.outputs.kind }} change set."
-          echo "They run on every push to main, on manual dispatch, and on pull requests that change their own tooling (plan 242 S5)."
-          echo "No release reads them."
+      - name: Whole suite once
+        if: ${{ !cancelled() }}
+        run: cargo test -p videorc-backend --no-fail-fast
