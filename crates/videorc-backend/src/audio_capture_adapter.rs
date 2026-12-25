@@ -2742,7 +2742,7 @@ fn assemble_pcm_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4834,6 +4834,91 @@ mod tests {
             }
             Err(mpsc::TryRecvError::Empty)
         }
+    }
+
+    /// [`steady_pulse_microphone`]'s time: packet `n` is all there at
+    /// `arrivals[n]`, and only reading it moves the clock.
+    struct ArrivalTime {
+        start: Instant,
+        now: std::cell::Cell<Instant>,
+        arrivals: std::cell::RefCell<VecDeque<Instant>>,
+    }
+
+    impl CaptureTime for ArrivalTime {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn wall_now(&self) -> Option<(Instant, i128)> {
+            let now = self.now.get();
+            Some((
+                now,
+                1_000_000_000 + now.duration_since(self.start).as_nanos() as i128,
+            ))
+        }
+        fn recv_pcm(
+            &self,
+            _raw: &RawPcmReceiver,
+            _poll: Duration,
+        ) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
+            let arrival = self.arrivals.borrow_mut().pop_front();
+            let arrival = arrival.ok_or(mpsc::RecvTimeoutError::Disconnected)?;
+            self.now.set(arrival);
+            Ok((0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect())
+        }
+        fn try_recv_pcm(&self, _raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError> {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+
+    /// What a Linux microphone hands to the session: 10 ms packets, one each
+    /// 10 ms, that PulseAudio says are `latency_ms(n)` old when they arrive.
+    /// Each frame comes with when it arrived.
+    pub(crate) fn steady_pulse_microphone(
+        start: Instant,
+        packets: u64,
+        latency_ms: impl Fn(u64) -> u64,
+    ) -> (Vec<(Instant, AudioFrame)>, AudioCaptureStats) {
+        // The wall clock reads 1 s at `start`; the first packet comes a
+        // second later.
+        let arrival_ms = |n: u64| 1_000 + (n + 1) * 10 + latency_ms(n) - latency_ms(0);
+        let (meta_tx, meta_rx) = mpsc::channel();
+        for n in 0..packets {
+            let captured_ms = 1_000 + arrival_ms(n) - latency_ms(n) - 10;
+            meta_tx.send(pcm(n, captured_ms as i64 * 48, 480)).unwrap();
+        }
+        drop(meta_tx);
+        let time = ArrivalTime {
+            start,
+            now: std::cell::Cell::new(start + Duration::from_millis(1_000)),
+            arrivals: std::cell::RefCell::new(
+                (0..packets)
+                    .map(|n| start + Duration::from_millis(arrival_ms(n)))
+                    .collect(),
+            ),
+        };
+        let (_raw_tx, raw_rx) = raw_pcm_queue();
+        let (out_tx, out_rx) = mpsc::sync_channel(packets as usize);
+        let stats = AudioCaptureStats::default();
+        let result = assemble_pcm_with(
+            &time,
+            CaptureProtocol::Pulse,
+            pair(start),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &stats,
+        );
+        let ended = result.unwrap_err().to_string();
+        assert!(ended.contains("stopped producing"), "{ended}");
+        let frames = out_rx
+            .try_iter()
+            .map(|frame| {
+                let n = frame.timestamp_micros / 10_000;
+                (start + Duration::from_millis(arrival_ms(n)), frame)
+            })
+            .collect();
+        (frames, stats)
     }
 
     /// Runs `assemble_pcm_with` on `ScriptedTime`: the records are read at

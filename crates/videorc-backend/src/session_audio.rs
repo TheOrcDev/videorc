@@ -9162,6 +9162,51 @@ mod tests {
         assert!(fits.placed > 48_000 && fits.cut == 0 && fits.holes == 0);
     }
 
+    /// FFmpeg stamps a Linux microphone's sound back by what PulseAudio
+    /// reports. A take that starts 1.5 s after the microphone opened must hold
+    /// it, whole, also when that steadily is more than the mix waits.
+    #[test]
+    fn a_linux_microphone_that_steadily_reports_a_long_latency_is_heard() {
+        let mut lossy = Vec::new();
+        for latency_ms in [20, 80, 130, 150, 200, 240, 300, 400] {
+            let start = Instant::now();
+            let (frames, stats) =
+                crate::audio_capture_adapter::tests::steady_pulse_microphone(start, 400, |_| {
+                    latency_ms
+                });
+            let epoch = start + Duration::from_millis(2_507);
+            let room = MicrophoneRoom::new(SYSTEM_AUDIO_PLAYOUT_DELAY, 0, false);
+            let mut timeline = AudioTimeline::new();
+            let mut clock = None;
+            let mut frames = frames.into_iter().peekable();
+            let (mut placed, mut holes) = (0, 0);
+            for pass in 1..=200_u32 {
+                let at = epoch + SYSTEM_AUDIO_PLAYOUT_DELAY + CHUNK_DURATION * pass;
+                while let Some((_, packet)) = frames.next_if(|(arrived, _)| *arrived <= at) {
+                    let trimmed = crate::audio::trim_audio_frame_before_epoch(packet, epoch);
+                    let Some(packet) = trimmed.frame else {
+                        continue;
+                    };
+                    let clock = clock.get_or_insert_with(|| SourceClock::new(&packet, epoch));
+                    clock.raise_delay(room.delay_frames_for(stats.hand_over_age()));
+                    let (start, frames) = clock.interval(&packet).unwrap();
+                    timeline.push_outcome_at(0, start, resample_frame(packet, frames), 0);
+                }
+                for captured in timeline.render_with_provenance().captured {
+                    if captured {
+                        placed += 1;
+                    } else if placed > 0 {
+                        holes += 1;
+                    }
+                }
+            }
+            if placed < 48_000 || holes > 0 {
+                lossy.push((latency_ms, placed, holes));
+            }
+        }
+        assert_eq!(lossy, [], "(ms reported, samples placed, missing)");
+    }
+
     /// A microphone moves only by what does not fit: in time up to the edge,
     /// and past it later by exactly the milliseconds past it.
     #[test]
