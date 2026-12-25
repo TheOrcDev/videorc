@@ -1,13 +1,20 @@
 use std::sync::Arc;
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{
+    Context, Entity, IntoElement, Render, TestAppContext, VisualTestContext, Window, div, px,
+};
 use serde_json::json;
 use videorc_app_core::{
     Logger,
     client::{BackendClient, ClientConfig},
     library::LibraryData,
+    smoke::{gpui_tree::parse_gpui_tree, ui_tree::UiSelector},
     studio::{Studio, StudioConfig},
     supervisor::BackendState,
+};
+use videorc_kit::{
+    toast::{ToastData, ToastKind, Toaster},
+    tokens::size::STATUS_BAR,
 };
 
 use super::*;
@@ -55,6 +62,17 @@ fn library<'a>(
     data: LibraryData,
     cx: &'a mut TestAppContext,
 ) -> (Entity<LibraryScreen>, &'a mut VisualTestContext) {
+    let (page, window) = cx.add_window_view(|window, cx| screen(runtime, data, window, cx));
+    window.run_until_parked();
+    (page, window)
+}
+
+fn screen(
+    runtime: &tokio::runtime::Runtime,
+    data: LibraryData,
+    window: &mut Window,
+    cx: &mut Context<LibraryScreen>,
+) -> LibraryScreen {
     let (_, backend) = tokio::sync::watch::channel(BackendState::Starting {
         generation: 0,
         attempt: None,
@@ -65,21 +83,17 @@ fn library<'a>(
     let files = files::Files::new(backend);
     let core = Arc::new(Core::new(client, files.clone()));
     let handle = runtime.handle().clone();
-    let (page, window) = cx.add_window_view(|window, cx| {
-        let mut page = LibraryScreen::new(
-            core,
-            files,
-            studio,
-            handle,
-            Logger::new(None, false),
-            window,
-            cx,
-        );
-        page.test_data = Some(data);
-        page
-    });
-    window.run_until_parked();
-    (page, window)
+    let mut page = LibraryScreen::new(
+        core,
+        files,
+        studio,
+        handle,
+        Logger::new(None, false),
+        window,
+        cx,
+    );
+    page.test_data = Some(data);
+    page
 }
 
 /// The frames a frame asks for; a test window has none of its own.
@@ -657,6 +671,75 @@ fn a_library_frame_by_rows(cx: &mut TestAppContext) {
             "{count} rows: frame {:.2} ms, of it the page's own facts {:.2} ms",
             median(&mut frames),
             median(&mut views)
+        );
+    }
+}
+
+/// The page where the main window has it: right of the sidebar, above the
+/// status bar, under the window's notices.
+struct MainWindow {
+    page: Entity<LibraryScreen>,
+    notices: Entity<Toaster>,
+}
+
+impl Render for MainWindow {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let page = div().flex_1().min_w(px(0.)).child(self.page.clone());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .child(div().flex_none().w(px(208.)))
+                    .child(page),
+            )
+            .child(div().flex_none().h(px(STATUS_BAR)))
+            .child(self.notices.clone())
+    }
+}
+
+/// "Recording saved" has a Play, so it stays until it is closed. It lay over
+/// Load more, and a click there loaded nothing.
+#[gpui::test]
+fn a_notice_never_lies_over_load_more(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let mut data = recordings(50);
+    data.next_cursor = Some("more".into());
+    // A count too long for the room beside the notice: it gives way, not the
+    // button.
+    data.totals = Some((i64::MAX, i64::MAX));
+    let (view, window) = cx.add_window_view(|window, cx| MainWindow {
+        page: cx.new(|cx| screen(&runtime, data, window, cx)),
+        notices: cx.new(Toaster::new),
+    });
+    window.update(|window, _| window.activate_a11y_in_process());
+    view.update_in(window, |view, window, cx| {
+        view.notices.update(cx, |notices, cx| {
+            let saved = ToastData::new(ToastKind::Success, "Recording saved");
+            notices.show("saved", saved.action("Play", |_, _| {}), window, cx);
+        });
+    });
+    // The smallest window, the one it opens with, and a large one.
+    for (width, height) in [(960., 660.), (1180., 780.), (1920., 1080.)] {
+        window.simulate_resize(gpui::size(px(width), px(height)));
+        settle(window);
+        let notice = window.debug_bounds("toast-card").expect("the notice shows");
+        let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree = parse_gpui_tree(&dump).unwrap();
+        let button = UiSelector::label("Load more").find(&tree).expect("drawn");
+        let button = button.bounds.expect("placed");
+        assert!(button.width > 40. && button.x > 208., "whole: {button:?}");
+        // Beside it, whatever its height: up to three stand on each other.
+        // The close button sticks out by 7 px.
+        assert!(
+            button.x + button.width + 7. < f64::from(notice.left()),
+            "at {width} px: {button:?} under {notice:?}"
         );
     }
 }
