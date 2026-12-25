@@ -2627,6 +2627,48 @@ fn iso_terminal_video_tick(
     }
 }
 
+/// More than this missing at the end is an encoder that stopped, not one that
+/// was slow at Stop.
+const ISO_MAIN_FILE_SHORTFALL_LIMIT: Duration = Duration::from_secs(2);
+
+/// Ends a writer whose Stop drain did not reach the boundary, and answers the
+/// failure, if it is one. The main recording (Combined) that only ran out of
+/// time ends at its last picture, as a recording without separate files does:
+/// one slow picture at Stop must not mark a whole take as failed. FFmpeg's
+/// `-shortest` ends its sound there too. It still fails when no picture
+/// arrived, when more than [`ISO_MAIN_FILE_SHORTFALL_LIMIT`] is missing, or
+/// when the encoder reported an error. A separate file has its own rules.
+fn end_iso_video_short_of_stop(
+    tick: IsoTerminalVideoTick,
+    member: Option<&IsoBatchMember>,
+    terminal_failure: &Arc<StdMutex<Option<String>>>,
+    boundary: Instant,
+    epoch: Instant,
+    fps: u32,
+    submitted: u64,
+) -> Option<String> {
+    let missing = boundary.saturating_duration_since(source_iso_batch::source_iso_frame_boundary(
+        epoch, fps, submitted,
+    ));
+    if tick == IsoTerminalVideoTick::TimedOut
+        && member.is_some_and(|member| member.role == source_iso_batch::COMBINED)
+        && submitted > 0
+        && missing <= ISO_MAIN_FILE_SHORTFALL_LIMIT
+        && read_encoder_bridge_terminal_failure(terminal_failure).is_none()
+    {
+        tracing::warn!(
+            missing_ms = missing.as_millis() as u64,
+            drain_ms = ISO_TERMINAL_VIDEO_DRAIN.as_millis() as u64,
+            "the recording's encoder was still behind after Stop; the recording ends at its last picture"
+        );
+        return None;
+    }
+    Some(record_encoder_bridge_terminal_failure(
+        terminal_failure,
+        "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
+    ))
+}
+
 struct HeldIsoCompositorFrame {
     frame: FedCompositorFrame,
     #[cfg(target_os = "macos")]
@@ -5362,12 +5404,19 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             ) {
                 IsoTerminalVideoTick::Complete => break,
                 IsoTerminalVideoTick::Continue => {}
-                IsoTerminalVideoTick::TimedOut | IsoTerminalVideoTick::MissingFinalFrame => {
-                    let error = record_encoder_bridge_terminal_failure(
+                tick @ (IsoTerminalVideoTick::TimedOut
+                | IsoTerminalVideoTick::MissingFinalFrame) => {
+                    if let Some(error) = end_iso_video_short_of_stop(
+                        tick,
+                        iso_member.as_ref(),
                         &terminal_failure,
-                        "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
-                    );
-                    terminal_writer_error.get_or_insert(error);
+                        boundary,
+                        epoch,
+                        target_fps,
+                        last_submitted_video_end,
+                    ) {
+                        terminal_writer_error.get_or_insert(error);
+                    }
                     break;
                 }
             }
@@ -5881,12 +5930,19 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 ) {
                     IsoTerminalVideoTick::Complete => break,
                     IsoTerminalVideoTick::Continue => {}
-                    IsoTerminalVideoTick::TimedOut | IsoTerminalVideoTick::MissingFinalFrame => {
-                        let error = record_encoder_bridge_terminal_failure(
+                    tick @ (IsoTerminalVideoTick::TimedOut
+                    | IsoTerminalVideoTick::MissingFinalFrame) => {
+                        if let Some(error) = end_iso_video_short_of_stop(
+                            tick,
+                            iso_member.as_ref(),
                             &terminal_failure,
-                            "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
-                        );
-                        terminal_writer_error.get_or_insert(error);
+                            boundary,
+                            epoch,
+                            target_fps,
+                            last_submitted_video_end,
+                        ) {
+                            terminal_writer_error.get_or_insert(error);
+                        }
                         break;
                     }
                 }
@@ -14425,6 +14481,73 @@ mod tests {
                 ),
                 IsoTerminalVideoTick::Complete
             );
+        }
+    }
+
+    /// Runs the drain's end as the writer does and answers the take's failure.
+    fn end_short_of_stop(
+        role: usize,
+        attempted: u64,
+        submitted: u64,
+        stop_ms: u64,
+        encoder_error: Option<&str>,
+    ) -> Option<String> {
+        let epoch = Instant::now();
+        let boundary = epoch + Duration::from_millis(stop_ms);
+        let member = IsoBatchMember {
+            store: Arc::new(SourceIsoBatchStore::default()),
+            role,
+        };
+        let terminal_failure = Arc::new(StdMutex::new(encoder_error.map(str::to_owned)));
+        let tick = iso_terminal_video_tick(
+            boundary,
+            epoch,
+            30,
+            attempted,
+            submitted,
+            boundary + ISO_TERMINAL_VIDEO_DRAIN,
+        );
+        let answered = end_iso_video_short_of_stop(
+            tick,
+            Some(&member),
+            &terminal_failure,
+            boundary,
+            epoch,
+            30,
+            submitted,
+        );
+        let recorded = read_encoder_bridge_terminal_failure(&terminal_failure);
+        assert_eq!(answered, recorded, "the session reads the recorded failure");
+        recorded
+    }
+
+    #[test]
+    fn a_main_recording_that_is_slow_at_stop_ends_at_its_last_picture() {
+        let combined = source_iso_batch::COMBINED;
+        // Hosted Mac takes: one picture of 125 missing, and 0.37 s missing.
+        assert_eq!(end_short_of_stop(combined, 124, 124, 4_137, None), None);
+        assert_eq!(end_short_of_stop(combined, 48, 48, 1_967, None), None);
+        // Up to the limit, at the end of a longer take.
+        assert_eq!(end_short_of_stop(combined, 240, 240, 10_000, None), None);
+    }
+
+    #[test]
+    fn a_main_recording_that_is_really_short_still_fails() {
+        let combined = source_iso_batch::COMBINED;
+        // More than 2 s missing: the encoder stopped long before Stop.
+        assert!(end_short_of_stop(combined, 239, 239, 10_000, None).is_some());
+        // No picture at all, however short the take.
+        assert!(end_short_of_stop(combined, 0, 0, 300, None).is_some());
+        // The encoder's own error is the take's error.
+        assert_eq!(
+            end_short_of_stop(combined, 124, 124, 4_137, Some("encoder error")).as_deref(),
+            Some("encoder error")
+        );
+        // The last picture was tried and refused.
+        assert!(end_short_of_stop(combined, 125, 124, 4_137, None).is_some());
+        // A separate file keeps its own rules.
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            assert!(end_short_of_stop(role, 124, 124, 4_137, None).is_some());
         }
     }
 
