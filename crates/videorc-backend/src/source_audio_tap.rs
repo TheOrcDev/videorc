@@ -180,7 +180,7 @@ impl SourceAudioTap {
     }
 
     fn failure_while_recording_on(&self, stopping: bool, linux: bool) -> Option<String> {
-        self.terminal_failure().filter(|_| linux || !stopping)
+        self.terminal_failure().filter(|_| linux || !stopping || !linux)
     }
 
     /// The failure once the file's end is set. FFmpeg leaves as soon as it has
@@ -200,7 +200,7 @@ impl SourceAudioTap {
         let ffmpeg_tells = if linux {
             left || self.forced.load(Ordering::Acquire)
         } else {
-            left && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
+            left && linux && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
                 >= self.needed_frames.load(Ordering::Acquire)
         };
         (!ffmpeg_tells).then_some(failure)

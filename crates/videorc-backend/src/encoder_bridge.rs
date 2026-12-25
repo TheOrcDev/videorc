@@ -2650,7 +2650,7 @@ fn end_iso_video_short_of_stop(
     let missing = boundary.saturating_duration_since(source_iso_batch::source_iso_frame_boundary(
         epoch, fps, submitted,
     ));
-    if tick == IsoTerminalVideoTick::TimedOut
+    if tick == IsoTerminalVideoTick::Continue
         && member.is_some_and(|member| member.role == source_iso_batch::COMBINED)
         && submitted > 0
         && missing <= ISO_MAIN_FILE_SHORTFALL_LIMIT
