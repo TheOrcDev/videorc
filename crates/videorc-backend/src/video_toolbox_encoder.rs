@@ -18,6 +18,7 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
     kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
@@ -69,6 +70,7 @@ pub struct VideoToolboxRealtimePropertyStatuses {
     pub allow_frame_reordering: OSStatus,
     pub expected_frame_rate: OSStatus,
     pub max_key_frame_interval: OSStatus,
+    pub max_key_frame_interval_duration: OSStatus,
     pub average_bit_rate: Option<OSStatus>,
     pub prioritize_encoding_speed: OSStatus,
     pub max_frame_delay_count: Option<OSStatus>,
@@ -386,6 +388,7 @@ impl VideoToolboxH264Session {
                 allow_frame_reordering: NO_ERR,
                 expected_frame_rate: NO_ERR,
                 max_key_frame_interval: NO_ERR,
+                max_key_frame_interval_duration: NO_ERR,
                 average_bit_rate: None,
                 prioritize_encoding_speed: NO_ERR,
                 max_frame_delay_count: None,
@@ -785,6 +788,17 @@ impl VideoToolboxH264Session {
             unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval },
             max_key_frame_interval_value.as_ref(),
         )?;
+        // The same limit in seconds; the encoder keeps whichever comes first.
+        // After a stall the frame count alone comes late by the whole stall,
+        // and a viewer who joins or seeks waits that long for a picture. While
+        // frames come steadily both limits fall on the same frame. Best-effort:
+        // an encoder that refuses it goes on by its count.
+        let max_key_frame_seconds =
+            f64::from(max_key_frame_interval) / f64::from(expected_frame_rate);
+        let max_key_frame_interval_duration = self.set_property_status(
+            unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration },
+            CFNumber::new_f64(max_key_frame_seconds).as_ref(),
+        );
         let average_bit_rate = average_bit_rate_bps.map(|bit_rate| {
             let average_bit_rate_value = CFNumber::new_i64(bit_rate);
             self.set_property_status(
@@ -852,6 +866,7 @@ impl VideoToolboxH264Session {
             allow_frame_reordering,
             expected_frame_rate: expected_frame_rate_status,
             max_key_frame_interval: max_key_frame_interval_status,
+            max_key_frame_interval_duration,
             average_bit_rate,
             prioritize_encoding_speed,
             max_frame_delay_count,
@@ -1404,6 +1419,77 @@ mod tests {
             copied_sequence_bytes > 0,
             "VideoToolbox sequence copied no encoded bytes"
         );
+    }
+
+    /// After a stall the next key frame comes two seconds after the last one, not
+    /// two seconds' worth of frames after it. A steady recording keeps its own.
+    #[test]
+    fn video_toolbox_key_frames_come_every_two_seconds_through_a_stall_or_skips() {
+        const WIDTH: usize = 640;
+        const HEIGHT: usize = 360;
+        let Some(mut compositor) = MetalSceneCompositor::new() else {
+            eprintln!("skipping: no Metal device available in this environment");
+            return;
+        };
+        compositor
+            .compose_bgra(WIDTH, HEIGHT, [0.2, 0.4, 0.6, 1.0], &[])
+            .expect("compose retained Metal target");
+        let Some(target) = compositor.latest_target_pixel_buffer() else {
+            eprintln!("skipping: IOSurface-backed Metal target unavailable");
+            return;
+        };
+        if let Err(error) = probe_h264_session_ready(WIDTH, HEIGHT) {
+            eprintln!("skipping: VideoToolbox H.264 session unavailable: {error:#}");
+            return;
+        }
+        let key_frames = |fps: i32, low_latency: bool, frames: Vec<i64>| {
+            let session = VideoToolboxH264Session::new_tuned(
+                WIDTH,
+                HEIGHT,
+                fps,
+                fps * 2,
+                Some(2_000_000),
+                low_latency,
+            )
+            .expect("VideoToolbox H.264 session");
+            session.prepare().expect("VideoToolbox session prepares");
+            let statuses = session.property_statuses;
+            assert_eq!(statuses.max_key_frame_interval_duration, NO_ERR);
+            frames
+                .into_iter()
+                .filter(|frame| {
+                    let timing = VideoToolboxFrameTiming::frame_index(*frame, fps).expect("timing");
+                    session
+                        .encode_retained_target_annex_b_with_timing(&target, timing)
+                        .expect("encode a frame")
+                        .is_idr
+                })
+                .collect::<Vec<_>>()
+        };
+        for low_latency in [true, false] {
+            for fps in [30, 60] {
+                let second = i64::from(fps);
+                assert_eq!(
+                    key_frames(fps, low_latency, (0..second * 7).collect()),
+                    [0, second * 2, second * 4, second * 6],
+                    "steady, {fps} fps"
+                );
+                let stalled = (0..second * 3).chain(second * 9 / 2..second * 7);
+                // The last key frame before the stall is at 2 s, so 4 s is over
+                // when the frames come back at 4.5 s.
+                assert_eq!(
+                    key_frames(fps, low_latency, stalled.collect()),
+                    [0, second * 2, second * 9 / 2, second * 13 / 2],
+                    "stalled from 3 s to 4.5 s, {fps} fps"
+                );
+                let stalled = (0..second * 5 / 2).chain(second * 7 / 2..second * 7);
+                assert_eq!(
+                    key_frames(fps, low_latency, stalled.collect()),
+                    [0, second * 2, second * 4, second * 6],
+                    "stalled from 2.5 s to 3.5 s, {fps} fps"
+                );
+            }
+        }
     }
 
     /// Plan 218 S1 on-box check for S3a: a running real-time stream session
