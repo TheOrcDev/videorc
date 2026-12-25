@@ -1949,6 +1949,7 @@ mod tests {
             stats.encoder_bridge_schedule_skipped_ms = 699;
             let measurement = RungMeasurement {
                 stalled_frames: stalled_frames(&stats, fps) - before,
+                tick_gap_p95_ms: Some(17.0),
                 ..healthy(fps)
             };
             assert_eq!(measurement.stalled_frames, left_out);
