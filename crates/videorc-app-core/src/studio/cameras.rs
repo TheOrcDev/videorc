@@ -54,6 +54,10 @@ use crate::scenes::v2::{
 /// The ready cameras (id and name) in the strip's order, in the Studio's settings.
 pub const READY_CAMERAS_KEY: &str = "readyCameras";
 
+/// The second camera each scene started with, by scene, in the Studio's
+/// settings. Beside the scenes: a scene itself only changes by a pick.
+const SECOND_CAMERAS_KEY: &str = "sceneSecondCameras";
+
 /// One warning at a time, however often a key is pressed.
 const CUT_TOAST_ID: &str = "camera-cut";
 
@@ -392,9 +396,47 @@ impl Inner {
             let in_its_place = text(sources, "cameraId").map(str::to_string);
             if waits { in_its_place } else { Some(second) }
         });
-        if let Some(second) = second {
-            self.scenes.seconds.entry(scene.id).or_insert(second);
+        if let Some(second) = second
+            && !self.scenes.seconds.contains_key(&scene.id)
+        {
+            self.scenes.seconds.insert(scene.id, second);
+            self.save_second_cameras();
         }
+    }
+
+    pub(super) fn load_second_cameras(&mut self) {
+        let settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        let saved = settings.get(SECOND_CAMERAS_KEY).and_then(Value::as_object);
+        self.scenes.seconds = saved
+            .into_iter()
+            .flatten()
+            .filter_map(|(scene, id)| Some((scene.clone(), id.as_str()?.to_string())))
+            .filter(|(_, id)| !id.is_empty())
+            .collect();
+    }
+
+    /// Writes [`SECOND_CAMERAS_KEY`] when it changed, without the scenes that
+    /// are gone.
+    pub(super) fn save_second_cameras(&mut self) {
+        let Some(state) = &self.scenes.state else {
+            return;
+        };
+        let scenes = &state.library.scenes;
+        let known = |id: &String| scenes.iter().any(|scene| scene.id == *id);
+        self.scenes.seconds.retain(|scene, _| known(scene));
+        let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        let next = (!self.scenes.seconds.is_empty()).then(|| json!(self.scenes.seconds));
+        if settings.get(SECOND_CAMERAS_KEY) == next.as_ref() {
+            return;
+        }
+        match next {
+            Some(next) => settings.set(SECOND_CAMERAS_KEY, next),
+            None => settings.remove(SECOND_CAMERAS_KEY),
+        }
+        self.stage_quietly(&[SettingWrite::Put {
+            key: keys::SETTINGS.to_string(),
+            value: settings.stored(),
+        }]);
     }
 
     fn is_plugged_in(&self, id: &str) -> bool {
@@ -581,6 +623,7 @@ impl Inner {
             self.write_library(library, false);
             if let Some(scene) = &self.scenes.on_stream {
                 self.scenes.seconds.remove(scene);
+                self.save_second_cameras();
             }
         }
     }
@@ -655,6 +698,7 @@ impl Inner {
         for second in self.scenes.seconds.values_mut() {
             *second = ids::move_ids(&[std::mem::take(second)], moved).remove(0);
         }
+        self.save_second_cameras();
         let mut writes = Vec::new();
 
         let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
@@ -1376,6 +1420,7 @@ impl<B: StudioBackend> Studio<B> {
                 || shown.iter().chain(&vertical).any(|id| began.contains(id));
             (connected && again).then(|| config["layout"].clone())
         };
+        self.flush_scene_writes().await;
         if let Some(layout) = again {
             self.send_scene_again(layout).await;
         }
