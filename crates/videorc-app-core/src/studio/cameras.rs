@@ -644,6 +644,82 @@ impl Inner {
         );
     }
 
+    /// The ready list, kept and shown at once. The caller saves and sends it:
+    /// whoever reads the list and changes it does both under one lock.
+    fn keep_ready_cameras(
+        &mut self,
+        ids: &[String],
+        logger: &crate::log::Logger,
+    ) -> Result<(), RpcError> {
+        // With the main camera, which the switches don't name while it is
+        // alone: a cut away from it would leave a list of one camera. Alone it
+        // is on the list only for its close-up, or it would stay on after
+        // another one is picked.
+        let main = self.main_camera_id().filter(|id| !id.is_empty());
+        let ids = list_to_send(ids, main).unwrap_or_else(|| {
+            let close_up = ids.iter().filter(|id| self.close_up_of(id).is_some());
+            close_up.cloned().collect()
+        });
+        let named = |id: &String| SceneCamera {
+            id: id.clone(),
+            name: ids::connected(&self.sources.devices.devices, id)
+                .map(|device| device.name.clone())
+                .or_else(|| self.saved_camera_name(id)),
+            close_up: false,
+        };
+        let cameras: Vec<SceneCamera> = ids.iter().map(named).collect();
+        let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        settings.set(READY_CAMERAS_KEY, ready_json(&cameras));
+        let write = SettingWrite::Put {
+            key: keys::SETTINGS.to_string(),
+            value: settings.stored(),
+        };
+        self.stage_writes(&[write], logger)
+    }
+
+    fn saved_ready_ids(&self) -> Vec<String> {
+        let settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
+        ids_of(&saved_ready(&settings))
+    }
+
+    /// The ready list as it is now, with one camera switched; a new one goes
+    /// last. `None` when it can't be: the main camera is always ready, and a
+    /// full list takes no other.
+    fn ready_after_switch(&self, id: &str, on: bool) -> Option<Vec<String>> {
+        let main = self.main_camera_id();
+        let mut ids = ready_list(&self.saved_ready_ids(), main);
+        let id = self.id_in_use(&ids, id).unwrap_or(id).to_string();
+        let known = ids.contains(&id);
+        if on && !known {
+            if ids.len() >= MAX_READY {
+                return None;
+            }
+            ids.push(id);
+        } else if !on {
+            if main == Some(id.as_str()) {
+                return None;
+            }
+            ids.retain(|ready| *ready != id);
+        }
+        Some(ids)
+    }
+
+    /// Up to 0.40.0 the last switch turned off left the main camera saved as a
+    /// list of one, which came back with the next pick. True when it was there.
+    fn drop_list_of_main_alone(&mut self, logger: &crate::log::Logger) -> bool {
+        let sources = &self.capture.config["sources"];
+        let alone = match self.saved_ready_ids().as_slice() {
+            [id] => {
+                self.close_up_of(id).is_none()
+                    && ["cameraId", "wantedCameraId"]
+                        .iter()
+                        .any(|key| text(sources, key) == Some(id.as_str()))
+            }
+            _ => false,
+        };
+        alone && self.keep_ready_cameras(&[], logger).is_ok()
+    }
+
     /// Every camera id the app saved, moved. The ready cameras after it;
     /// `None` when none of them had moved.
     fn move_camera_ids(
@@ -918,28 +994,27 @@ impl<B: StudioBackend> Studio<B> {
     /// The ready list, saved and sent. The save comes first: a backend that
     /// is away gets the list when it is back ([`Self::send_ready_cameras`]).
     pub async fn set_ready_cameras(&self, ids: &[String]) -> Result<CamerasStatus, RpcError> {
-        let cameras: Vec<SceneCamera> = {
+        let kept = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            // With the main camera, which the switches don't name while it is
-            // alone: a cut away from it would leave a list of one camera.
-            let main = inner.main_camera_id().filter(|id| !id.is_empty());
-            let ids = list_to_send(ids, main).unwrap_or_else(|| ids.to_vec());
-            let named = |id: &String| SceneCamera {
-                id: id.clone(),
-                name: ids::connected(&inner.sources.devices.devices, id)
-                    .map(|device| device.name.clone())
-                    .or_else(|| inner.saved_camera_name(id)),
-                close_up: false,
-            };
-            ids.iter().map(named).collect()
+            inner.keep_ready_cameras(ids, &self.config.logger)
         };
-        let saved = self
-            .update_studio_settings(|settings| {
-                settings.set(READY_CAMERAS_KEY, ready_json(&cameras));
-            })
-            .await;
+        self.send_kept_ready_cameras(kept).await
+    }
+
+    /// Saves and sends the list [`Inner::keep_ready_cameras`] kept.
+    async fn send_kept_ready_cameras(
+        &self,
+        kept: Result<(), RpcError>,
+    ) -> Result<CamerasStatus, RpcError> {
+        let saved = match kept {
+            Ok(()) => {
+                self.publish();
+                self.flush_settings().await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = saved
             && !super::settings_write_kept(&error)
         {
@@ -948,10 +1023,35 @@ impl<B: StudioBackend> Studio<B> {
         self.request_ready_cameras_again().await
     }
 
+    /// A camera's switch in Ready cameras, or its Try again. The list changes
+    /// here and now, from what it is and not from what the switches show: they
+    /// follow the backend, so a quick second press would bring back what the
+    /// first one changed. The future saves and sends it.
+    pub fn switch_ready_camera(
+        self: &Arc<Self>,
+        camera_id: &str,
+        on: bool,
+    ) -> impl Future<Output = ()> + Send + use<B> {
+        let kept = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            inner
+                .ready_after_switch(camera_id, on)
+                .map(|ids| inner.keep_ready_cameras(&ids, &self.config.logger))
+        };
+        let studio = self.clone();
+        async move {
+            if let Some(kept) = kept {
+                studio.send_ready_change(kept).await;
+            }
+        }
+    }
+
     /// The streamer's own change of the list. One that the backend never took
     /// is said, or the switch would say ready for a camera that isn't.
-    pub async fn choose_ready_cameras(&self, ids: &[String]) {
-        let Err(error) = self.set_ready_cameras(ids).await else {
+    async fn send_ready_change(&self, kept: Result<(), RpcError>) {
+        let Err(error) = self.send_kept_ready_cameras(kept).await else {
             return;
         };
         self.config.logger.warn(format!(
@@ -973,13 +1073,21 @@ impl<B: StudioBackend> Studio<B> {
     /// background changed, which a camera that is only ready hears of nowhere
     /// else. Nothing with one camera and no close-up.
     pub(super) async fn send_ready_cameras(&self) -> Result<(), RpcError> {
-        {
+        let (dropped, nothing) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-            if inner.cameras_to_choose(inner.main_camera_id()).is_empty() {
-                return Ok(());
-            }
+            let dropped = inner.drop_list_of_main_alone(&self.config.logger);
+            let ready = inner.cameras_to_choose(inner.main_camera_id());
+            (dropped, ready.is_empty())
+        };
+        if dropped {
+            self.publish();
+            // Kept for the next save when this one fails.
+            let _ = self.flush_settings().await;
+        }
+        if nothing {
+            return Ok(());
         }
         self.request_ready_cameras_again().await.map(|_| ())
     }
@@ -1237,12 +1345,7 @@ impl<B: StudioBackend> Studio<B> {
             return;
         }
         if next.is_some() && !camera.ready {
-            let ready = {
-                let inner = self.lock();
-                let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
-                ready_list(&ids_of(&saved_ready(&settings)), Some(&camera.id))
-            };
-            self.choose_ready_cameras(&ready).await;
+            self.switch_ready_camera(&camera.id, true).await;
         }
         if shows
             && !self
@@ -1257,17 +1360,17 @@ impl<B: StudioBackend> Studio<B> {
         if next.is_none() {
             // The list held it for its close-up: nobody would find the switch
             // of a camera that is alone again.
-            let alone = {
-                let inner = self.lock();
-                let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
-                let saved = saved_ready(&settings);
+            let kept = {
+                let mut inner = self.lock();
                 let others = |id: &str| id != camera.id;
-                !saved.is_empty()
-                    && !saved.iter().any(|ready| others(&ready.id))
-                    && !inner.main_camera_id().is_some_and(others)
+                let saved = inner.saved_ready_ids();
+                let alone = !saved.is_empty()
+                    && !saved.iter().any(|id| others(id))
+                    && !inner.main_camera_id().is_some_and(others);
+                alone.then(|| inner.keep_ready_cameras(&[], &self.config.logger))
             };
-            if alone {
-                self.choose_ready_cameras(&[]).await;
+            if let Some(kept) = kept {
+                self.send_ready_change(kept).await;
             }
         }
     }
@@ -1295,7 +1398,7 @@ impl<B: StudioBackend> Studio<B> {
         scene: Option<String>,
         previous: Option<SceneCamera>,
     ) {
-        let joins = {
+        let kept = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
@@ -1310,14 +1413,14 @@ impl<B: StudioBackend> Studio<B> {
                 inner.remember_scene_camera(&scene, previous.as_ref(), &picked, &now);
             }
             let ready = inner.cameras_to_choose(Some(&picked.id));
-            let settings = StudioSettings::load(inner.settings.get(keys::SETTINGS));
-            (!ready.is_empty() && ready != ids_of(&saved_ready(&settings))).then_some(ready)
+            (!ready.is_empty() && ready != inner.saved_ready_ids())
+                .then(|| inner.keep_ready_cameras(&ready, &self.config.logger))
         };
         self.publish();
-        let Some(ready) = joins else {
+        let Some(kept) = kept else {
             return;
         };
-        if let Err(error) = self.set_ready_cameras(&ready).await {
+        if let Err(error) = self.send_kept_ready_cameras(kept).await {
             self.config.logger.warn(format!(
                 "Studio: the picked camera didn't join the ready ones: {} ({})",
                 error.message, error.code

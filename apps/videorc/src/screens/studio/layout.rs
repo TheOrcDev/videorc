@@ -2,6 +2,8 @@
 //! the page's own width, not the window's: the sidebar and a narrow window
 //! both push the inspector under the preview.
 
+use videorc_kit::tokens::size;
+
 /// From this content width the inspector sits beside the preview
 /// (`STUDIO_WIDE_MIN_PX`).
 pub const STUDIO_WIDE_MIN_PX: f32 = 720.;
@@ -33,6 +35,17 @@ impl StudioLayout {
     pub fn transport_sticky(self, preview_docked: bool) -> bool {
         self == StudioLayout::Narrow && !preview_docked
     }
+}
+
+/// The width of what stands in the preview column, inside the gutters its
+/// stage and sections keep, on a page this wide: known before any layout.
+pub fn preview_content_width(page_width: f32) -> f32 {
+    let column = match StudioLayout::for_width(page_width) {
+        // Less the inspector and the hairline before it.
+        StudioLayout::Wide => page_width - INSPECTOR_MAX_PX - 1.,
+        StudioLayout::Narrow => page_width,
+    };
+    (column - 2. * size::GUTTER).max(0.)
 }
 
 /// `previewFootprintRatio` (`preview-stage.tsx:268`): the stage's width over
@@ -308,6 +321,14 @@ mod tests {
         assert_eq!(StudioLayout::for_width(719.9), StudioLayout::Narrow);
         assert_eq!(StudioLayout::for_width(720.), StudioLayout::Wide);
         assert_eq!(StudioLayout::for_width(0.), StudioLayout::Narrow);
+    }
+
+    #[test]
+    fn the_preview_columns_content_is_the_page_less_the_inspector_and_gutters() {
+        assert_eq!(preview_content_width(972.), 619.);
+        assert_eq!(preview_content_width(720.), 367.);
+        assert_eq!(preview_content_width(700.), 668.);
+        assert_eq!(preview_content_width(0.), 0.);
     }
 
     #[test]

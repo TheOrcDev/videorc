@@ -145,7 +145,13 @@ fn what_is_saved_reads_back_in_range() {
     assert_eq!(read(&studio, "b"), CameraSync::default());
     assert_eq!(read(&studio, "c"), CameraSync::default());
 
-    // A camera the check missed keeps its time, and every one its trim.
+    // A camera the check missed or couldn't measure keeps its time, and every
+    // one its trim.
+    let unclear = [missed("a", CameraSyncMiss::Unclear)];
+    save_results(&mut studio, &[], &unclear, NOW);
+    let a = read(&studio, "a");
+    assert_eq!((a.delay_ms, a.trim_ms), (Some(40), 250));
+    assert_eq!(a.checked_at.as_deref(), Some(CHECKED));
     let results = [
         found("a", 90),
         missed("d", CameraSyncMiss::Unseen),
@@ -304,21 +310,33 @@ fn a_finished_check_says_what_each_camera_does_now() {
 
 #[test]
 fn a_camera_that_missed_the_claps_is_named_with_what_to_do() {
-    for miss in [CameraSyncMiss::Unseen, CameraSyncMiss::Unclear] {
+    let done = |miss| {
         let results = vec![
             found("Desk", 40),
             missed("Overhead", miss),
             found("iPhone", 90),
         ];
-        let done = view(CheckStage::Done(results), &three(), &CameraSyncs::default());
-        assert_eq!(done.title, "Some cameras missed your claps");
-        assert_eq!(lines(&done)[1], "Didn't see your claps");
-        assert_eq!(
-            done.alerts,
-            [
-                "Overhead camera didn't see your claps. Move your hands into its picture and check again. The other cameras are lined up."
-            ]
-        );
+        view(CheckStage::Done(results), &three(), &CameraSyncs::default())
+    };
+    let unseen = done(CameraSyncMiss::Unseen);
+    assert_eq!(unseen.title, "Some cameras missed your claps");
+    assert_eq!(lines(&unseen)[1], "Didn't see your claps");
+    assert_eq!(
+        unseen.alerts,
+        [
+            "Overhead camera didn't see your claps. Move your hands into its picture and check again. The other cameras are lined up."
+        ]
+    );
+    let unclear = done(CameraSyncMiss::Unclear);
+    assert_eq!(unclear.title, "Some cameras couldn't be measured");
+    assert_eq!(lines(&unclear)[1], "Couldn't measure your claps");
+    assert_eq!(
+        unclear.alerts,
+        [
+            "Videorc couldn't measure your claps with Overhead camera. Clap firmly, about a second apart, away from other sounds and movement, and check again. The other cameras are lined up."
+        ]
+    );
+    for done in [unseen, unclear] {
         assert_eq!(buttons(&done), [Some("Done"), Some("Check again")]);
     }
     // One camera alone is lined up with nothing.
@@ -383,7 +401,7 @@ fn a_failed_check_says_what_happened_and_what_to_try() {
         (
             failed(CameraSyncFailure::Unclear, true),
             "Couldn't measure your claps",
-            "They came out too different. Clap more slowly, away from other sounds, then try again.",
+            "Clap firmly, about a second apart, away from other sounds and movement, then try again.",
             try_again,
         ),
         (

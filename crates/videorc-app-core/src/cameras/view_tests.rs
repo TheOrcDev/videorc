@@ -1,7 +1,7 @@
 use serde_json::json;
 use videorc_protocol::cameras::{CameraCutRefusal, CamerasStatus};
 
-use super::super::{CloseUps, close_up, cut_refusal, entries, is_newer, ready_ids_after};
+use super::super::{CloseUps, close_up, cut_refusal, entries, is_newer};
 use super::*;
 
 /// A status as the backend sends it. `state` is its word on the wire.
@@ -70,28 +70,6 @@ fn a_main_camera_outside_the_list_still_shows_as_ready() {
         with(main("Face"), json!({ "ready": false })),
     ]);
     assert!(all[1].ready);
-    // Switching another one on puts it into the list, so a cut away from it
-    // doesn't close it.
-    assert_eq!(
-        ready_ids_after(&all, "camera:Wide", true),
-        ["camera:Desk", "camera:Face", "camera:Wide"]
-    );
-}
-
-#[test]
-fn switching_one_off_keeps_the_others_in_order() {
-    let all = held(vec![
-        main("Face"),
-        camera("Desk", "running"),
-        camera("Wide", "running"),
-    ]);
-    assert_eq!(
-        ready_ids_after(&all, "camera:Desk", false),
-        ["camera:Face", "camera:Wide"]
-    );
-    // The scenes' camera never leaves the list.
-    assert_eq!(ready_ids_after(&all, "camera:Face", false).len(), 3);
-    assert_eq!(ready_ids_after(&all, "camera:Desk", true).len(), 3);
 }
 
 #[test]

@@ -5120,10 +5120,62 @@ impl Window {
         {
             return false;
         }
+        self.present_again();
+        true
+    }
+
+    /// Shows the scene of the last draw again, with what was changed in it.
+    fn present_again(&mut self) {
         self.needs_present.set(true);
         self.platform_window.schedule_frame();
         self.invalidator.wake_platform();
+    }
+
+    /// Paints a rectangle filled with `color` that [`Self::recolor_painted`]
+    /// can fill anew without the window being drawn again. `key` names it,
+    /// and all others painted with it, in this window.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_recolorable_quad(&mut self, key: u64, bounds: Bounds<Pixels>, color: Hsla) {
+        self.invalidator.debug_assert_paint();
+
+        let quad = Quad {
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            ..Default::default()
+        };
+        let opacity = self.element_opacity();
+        self.next_frame
+            .scene
+            .insert_recolorable_quad(key, quad, color, opacity);
+    }
+
+    /// Fills what [`Self::paint_recolorable_quad`] painted under `key` with
+    /// `colors`, in the order it was painted, and presents the window again
+    /// without drawing it. Elements aren't told: a color that comes from their
+    /// state has to be in that state too, for the next draw.
+    ///
+    /// Returns false, changing nothing, when the window has to be drawn
+    /// instead: it is about to be anyway, or the last draw didn't paint one
+    /// rectangle for each color.
+    pub fn recolor_painted(&mut self, key: u64, colors: &[Hsla]) -> bool {
+        if self.invalidator.is_dirty() {
+            return false;
+        }
+        let Some(changed) = self.rendered_frame.scene.recolor(key, colors) else {
+            return false;
+        };
+        if changed {
+            self.present_again();
+        }
         true
+    }
+
+    /// Test support (Videorc): the colors the rectangles under `key` show, as
+    /// far as they aren't clipped away.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recolorable_colors(&self, key: u64) -> Vec<Hsla> {
+        self.rendered_frame.scene.recolorable_colors(key)
     }
 
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
