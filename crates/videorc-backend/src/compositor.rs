@@ -24301,6 +24301,96 @@ mod tests {
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
 
+        /// A person with soft edges in front of a green wall that is not lit
+        /// evenly.
+        fn green_wall(width: u32, height: u32) -> Vec<u8> {
+            let (centre_x, centre_y) = (width as f32 / 2.0, height as f32 * 0.6);
+            let radius = height as f32 / 3.0;
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            for y in 0..height {
+                for x in 0..width {
+                    let away = (x as f32 - centre_x).hypot(y as f32 - centre_y) - radius;
+                    // Hair: the edge is a few pixels wide.
+                    let person = (0.5 - away / (height as f32 / 180.0)).clamp(0.0, 1.0);
+                    let light = 190.0 + 40.0 * (x as f32 / width as f32);
+                    let skin = [90.0 + (y % 64) as f32, 130.0, 200.0];
+                    let mix = |wall: f32, of: f32| (wall + (of - wall) * person).round() as u8;
+                    pixels.extend([
+                        mix(40.0, skin[0]),
+                        mix(light, skin[1]),
+                        mix(35.0, skin[2]),
+                        255,
+                    ]);
+                }
+            }
+            pixels
+        }
+
+        #[test]
+        fn the_chip_cuts_out_a_green_wall_as_the_processor_does() {
+            let Some(hardware_guard) = crate::linux_gl_compositor::hardware_test_guard() else {
+                return;
+            };
+            let screen = screen_frame(Instant::now());
+            let mut slot = LinuxGlCompositorSlot::default();
+            let mut worst_of_all = 0;
+            for (source, canvas) in [
+                ((1920, 1080), (1920, 1080)),
+                ((1280, 720), (1920, 1080)),
+                ((3840, 2160), (1920, 1080)),
+                ((1920, 1080), (1280, 720)),
+                ((1920, 1080), (1080, 1920)),
+                ((3840, 2160), (3840, 2160)),
+            ] {
+                let camera = FrameStore::new(0).publish(
+                    1,
+                    source.0,
+                    source.1,
+                    PreviewCameraPixelFormat::Bgra8,
+                    sustained_camera_fixture_time(),
+                    green_wall(source.0, source.1),
+                );
+                for mirror in [false, true] {
+                    let mut scene = test_scene_snapshot(
+                        LayoutPreset::CameraOnly,
+                        Some("screen-1"),
+                        Some("camera-1"),
+                    );
+                    scene.layout.camera_mirror = mirror;
+                    scene.layout.camera_chroma_key_enabled = true;
+                    scene.layout.camera_chroma_key_color = "#00FF00".into();
+                    let inputs = CompositorRenderInputs {
+                        camera_frame: Some(&camera),
+                        ..screen_crop_inputs(&scene, &screen, canvas.0, canvas.1)
+                    };
+                    let mut processor = vec![0xee; raw_yuv420p_len(canvas.0, canvas.1)];
+                    render_compositor_yuv420p_frame_with_chrome(inputs, &[], &mut processor);
+                    // The corner is wall, so it is gone; the middle is not.
+                    let middle = (canvas.0 * (canvas.1 * 3 / 5) + canvas.0 / 2) as usize;
+                    assert!(processor[0] <= 17, "the wall is still there");
+                    assert!(processor[middle] > 60, "the person is gone");
+                    let mut bytes = vec![0; processor.len()];
+                    let Some(output) = hardware_output(&mut slot, inputs, &mut bytes) else {
+                        return;
+                    };
+                    let mut off = [0usize; 256];
+                    for (chip, processor) in output.i420.iter().zip(&processor) {
+                        off[usize::from(chip.abs_diff(*processor))] += 1;
+                    }
+                    let worst = off.iter().rposition(|count| *count > 0).unwrap_or(0);
+                    eprintln!(
+                        "green wall {source:?} in {canvas:?}, mirrored {mirror}: worst {worst}, over 3: {} of {}",
+                        off[4..].iter().sum::<usize>(),
+                        processor.len()
+                    );
+                    worst_of_all = worst_of_all.max(worst);
+                }
+            }
+            drop(slot);
+            drop(hardware_guard);
+            assert!(worst_of_all <= 3, "{worst_of_all}");
+        }
+
         #[test]
         fn screen_camera_and_background_match_cpu_i420() {
             let mut scene = test_scene_snapshot(
