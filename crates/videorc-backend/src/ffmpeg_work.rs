@@ -31,7 +31,9 @@ impl MaintenanceDeferral {
 #[derive(Debug, Default)]
 struct FfmpegWorkState {
     capture_waiting: usize,
-    capture_active: bool,
+    /// Recordings and streams. A count, so one that ends never clears
+    /// another's while it runs.
+    captures: usize,
     live_holds: usize,
     /// Buffer-only sessions' captures (plan 181): the ring runs by default
     /// whenever Videorc is open, muxing a copy of the hardware encode, so it
@@ -87,7 +89,7 @@ impl FfmpegWorkCoordinator {
                     if waiting_registered {
                         state.capture_waiting = state.capture_waiting.saturating_sub(1);
                     }
-                    state.capture_active = true;
+                    state.captures += 1;
                     true
                 } else {
                     if !waiting_registered {
@@ -188,7 +190,7 @@ impl FfmpegWorkCoordinator {
         pressure: Option<crate::host_pressure::HostPressureSample>,
     ) -> Result<MaintenancePermit, MaintenanceDeferral> {
         let mut state = self.state.lock().expect("ffmpeg work state poisoned");
-        if state.capture_active || state.live_holds > 0 {
+        if state.captures > 0 || state.live_holds > 0 {
             return Err(MaintenanceDeferral::CaptureActive);
         }
         if state.capture_waiting > 0 {
@@ -266,7 +268,7 @@ impl FfmpegWorkCoordinator {
             let _ = notified.as_mut().enable();
             let acquired = {
                 let mut state = self.state.lock().expect("ffmpeg work state poisoned");
-                if !state.capture_active
+                if state.captures == 0
                     && state.live_holds == 0
                     && state.capture_waiting == 0
                     && !state.finalizing_active
@@ -400,7 +402,7 @@ impl FfmpegWorkCoordinator {
         let state = self.state.lock().expect("ffmpeg work state poisoned");
         FfmpegWorkSnapshot {
             capture_waiting: state.capture_waiting,
-            capture_active: state.capture_active,
+            capture_active: state.captures > 0,
             live_show_active: state.live_holds > 0,
             light_capture_active: state.light_captures > 0,
             finalizing_active: state.finalizing_active,
@@ -424,7 +426,7 @@ impl FfmpegWorkCoordinator {
             let _ = notified.as_mut().enable();
             let idle = {
                 let state = self.state.lock().expect("ffmpeg work state poisoned");
-                !state.capture_active
+                state.captures == 0
                     && state.light_captures == 0
                     && !state.finalizing_active
                     && state.export_active == 0
@@ -463,7 +465,7 @@ impl FfmpegWorkCoordinator {
     #[cfg(target_os = "linux")]
     pub fn session_runs(&self) -> bool {
         let state = self.state.lock().expect("ffmpeg work state poisoned");
-        state.capture_active
+        state.captures > 0
             || state.capture_waiting > 0
             || state.live_holds > 0
             || state.finalizing_active
@@ -493,7 +495,7 @@ impl FfmpegWorkCoordinator {
             if light {
                 state.light_captures = state.light_captures.saturating_sub(1);
             } else {
-                state.capture_active = false;
+                state.captures = state.captures.saturating_sub(1);
             }
         }
         self.notify.notify_waiters();
@@ -938,6 +940,23 @@ mod tests {
         drop(capture);
         drop(export);
         assert_eq!(coordinator.snapshot().export_active, 0);
+    }
+
+    /// W162: of two overlapping captures, the first to end leaves the other's
+    /// protection in place.
+    #[tokio::test]
+    async fn a_capture_that_ends_never_opens_the_gate_under_another() {
+        let coordinator = Arc::new(FfmpegWorkCoordinator::new());
+        let first = coordinator.begin_capture_when_available().await;
+        let second = coordinator.begin_capture_when_available().await;
+        drop(first);
+        assert!(coordinator.snapshot().capture_active);
+        assert_eq!(
+            coordinator.try_begin_maintenance().unwrap_err(),
+            MaintenanceDeferral::CaptureActive
+        );
+        drop(second);
+        assert!(coordinator.try_begin_maintenance().is_ok());
     }
 
     /// Plan 181 (redesign R2): the default ring's capture is light. Posters
