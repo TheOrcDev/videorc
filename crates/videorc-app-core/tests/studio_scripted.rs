@@ -4158,6 +4158,54 @@ async fn a_camera_switched_off_leaves_the_ready_list() {
     assert!(saved().is_empty());
 }
 
+/// The saved ready list.
+fn saved_ready_list(backend: &Scripted) -> Vec<Value> {
+    let settings = stored_json(backend, keys::SETTINGS).unwrap();
+    let cameras = settings["readyCameras"].as_array().unwrap().iter();
+    cameras.map(|camera| camera["id"].clone()).collect()
+}
+
+/// W217 as the app on main does it: both presses work out the list from the
+/// cameras the switches show, which the backend hasn't answered yet.
+#[tokio::test]
+async fn red_on_main_two_quick_switches_off() {
+    use videorc_app_core::cameras::{entries, ready_ids_after};
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    let camera = |id: &str, main: bool| {
+        json!({ "cameraId": id, "name": id, "state": "running", "main": main,
+            "ready": true, "onStream": main })
+    };
+    let cameras = [
+        camera("camera:1", true),
+        camera("camera:2", false),
+        camera("camera:3", false),
+    ];
+    let status = serde_json::from_value(json!({ "revision": 1, "cameras": cameras })).unwrap();
+    let shown = entries(&status, &[]);
+    let first = ready_ids_after(&shown, "camera:2", false);
+    let second = ready_ids_after(&shown, "camera:3", false);
+    studio.choose_ready_cameras(&first).await;
+    studio.choose_ready_cameras(&second).await;
+    let sent = last_ready_list(&backend);
+    assert!(
+        !sent.contains(&json!("camera:2")),
+        "camera:2 stayed on: {sent:?}"
+    );
+}
+
+/// W187: with two cameras and one switched off, a pick changes the camera and
+/// turns no second one on.
+#[tokio::test]
+async fn red_on_main_a_camera_switched_off_stays_off_after_a_pick() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.choose_ready_cameras(&["camera:1".to_string()]).await;
+    let picked = studio.select_source_device(SourceKind::Camera, Some("camera:2"));
+    picked.await.unwrap();
+    let saved = saved_ready_list(&backend);
+    assert!(saved.len() < 2, "both are ready again: {saved:?}");
+}
+
 /// A cut while another scene is going on: until that one is on, the app would
 /// start with the scene from before it, whole, and no scene is changed.
 #[tokio::test]
