@@ -51,8 +51,8 @@ const SCREEN_PRIVACY_CHANGED: &str = "screen.privacy.changed";
 /// Where "View Premium" goes (as the Avatar page's gate).
 const PREMIUM_URL: &str = "https://videorc.com/premium";
 
-/// How long the backend has to take a switch before the button shows what it
-/// does instead: until the first retry.
+/// How long the backend has to take a switch-off before the button shows that
+/// Point is still on: until the first retry.
 const SWITCH_TIME: Duration = HAND_OVER_RETRY;
 
 /// What the controller hears from the core's runtime.
@@ -89,15 +89,14 @@ impl PointController {
         self.prefs
     }
 
-    /// Whether Point is on, as the button shows it: what the backend does.
-    /// The setting while there is no backend to ask, and for a moment after
-    /// a click, so a second click undoes the first however slow the backend
-    /// is. A switch it doesn't take shows as not taken after that.
+    /// Whether the button reads on: the backend has Point on, or was asked to
+    /// and still will be, until it does (Neon review). So a click on a
+    /// button that reads on always asks for off, a refused off and a slow on
+    /// alike. For a moment after a click it is the click alone, so a second
+    /// one undoes the first however slow the backend is.
     fn on(&self) -> bool {
-        match &self.status {
-            Some(status) if self.switching.is_none() => status.enabled,
-            _ => self.prefs.enabled,
-        }
+        let backend_on = self.status.as_ref().is_some_and(|status| status.enabled);
+        self.prefs.enabled || (self.switching.is_none() && backend_on)
     }
 
     /// The button: from what it shows now, not from what it last drew.
@@ -1301,6 +1300,98 @@ mod tests {
         }
     }
 
+    /// The backend refuses to switch on. The button reads on for as long as
+    /// that is asked for, nothing says that Point listens, and a press on
+    /// the button ends it. The button went back to off while the asking went
+    /// on, and every press asked for on.
+    #[gpui::test]
+    fn a_refused_on_can_be_taken_back(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let wrote = sent.clone();
+        let (studio, controller, _backend, _tell) = installed(
+            &runtime,
+            move |method, params| match method {
+                "ui.settings.get" => Ok(saved_off()),
+                "point.set" => {
+                    let on = params["enabled"].as_bool().unwrap();
+                    wrote.lock().unwrap().push(on);
+                    if on {
+                        return Err(serde_json::json!({
+                            "code": "command-expired-before-dispatch",
+                            "message": "Not applied.",
+                        }));
+                    }
+                    Ok(told(false))
+                }
+                "point.get" => Ok(told(false)),
+                _ => Err(crate::test_backend::not_here()),
+            },
+            cx,
+        );
+        let ons = || sent.lock().unwrap().iter().filter(|on| **on).count();
+        run_until_quiet(&runtime, cx, || sent.lock().unwrap().len());
+        controller.update(cx, |controller, cx| controller.toggle(cx));
+        run_until(&runtime, cx, "it is asked for again", |_| ons() > 1);
+        cx.executor().advance_clock(SWITCH_TIME);
+        cx.run_until_parked();
+        controller.read_with(cx, |controller, _| {
+            assert!(controller.on(), "nobody could take the On back");
+            let lines = status_lines(controller.status(), false);
+            assert!(lines.is_empty(), "it doesn't listen: {lines:?}");
+        });
+
+        controller.update(cx, |controller, cx| controller.toggle(cx));
+        assert!(!studio.point_prefs().enabled);
+        run_until(&runtime, cx, "the Off goes out", |_| {
+            sent.lock().unwrap().last() == Some(&false)
+        });
+        let before = ons();
+        let since = Instant::now();
+        run_until(&runtime, cx, "two retries' time", |_| {
+            since.elapsed() > HAND_OVER_RETRY * 2
+        });
+        assert_eq!(ons(), before, "On is still asked for");
+        cx.executor().advance_clock(SWITCH_TIME);
+        cx.run_until_parked();
+        assert!(!controller.read_with(cx, |controller, _| controller.on()));
+    }
+
+    /// A backend that takes "off" and says it is on is asked again, with a
+    /// pause each time, whatever it says in between.
+    #[gpui::test]
+    fn a_backend_that_ignores_off_is_asked_with_a_pause(cx: &mut gpui::TestAppContext) {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let offs = Arc::new(std::sync::Mutex::new(0));
+        let counted = offs.clone();
+        let (_studio, controller, _backend, tell) = installed(
+            &runtime,
+            move |method, _| match method {
+                "ui.settings.get" => Ok(saved_off()),
+                "point.set" => {
+                    *counted.lock().unwrap() += 1;
+                    Ok(told(true))
+                }
+                "point.get" => Ok(told(true)),
+                _ => Err(crate::test_backend::not_here()),
+            },
+            cx,
+        );
+        run_until(&runtime, cx, "it is asked", |_| *offs.lock().unwrap() > 0);
+        let (first, since) = (*offs.lock().unwrap(), Instant::now());
+        run_until(&runtime, cx, "it is asked twice more", |_| {
+            let _ = tell.send(serde_json::json!({ "event": CHANGED_EVENT, "payload": told(true) }));
+            *offs.lock().unwrap() >= first + 2
+        });
+        assert!(
+            since.elapsed() > HAND_OVER_RETRY,
+            "it is asked without a pause"
+        );
+        assert!(controller.read_with(cx, |controller, _| controller.on()));
+    }
+
     /// A switch-on that got no answer lands after the switch-off that
     /// followed it. The button says what the backend does, and Point goes
     /// off again without another click.
@@ -1350,14 +1441,16 @@ mod tests {
             controller.read_with(cx, |controller, _| controller.on())
         };
         run_until_quiet(&runtime, cx, || held.lock().unwrap().offs);
-        cx.update(|cx| set_enabled(true, cx));
+        controller.update(cx, |controller, cx| controller.toggle(cx));
         run_until(&runtime, cx, "the On goes out", |_| {
             held.lock().unwrap().ons > 0
         });
         cx.executor().advance_clock(SWITCH_TIME);
         cx.run_until_parked();
-        assert!(!button(cx), "the backend doesn't have it on");
-        cx.update(|cx| set_enabled(false, cx));
+        // It is still asked for, so the button says so, and a click ends it.
+        assert!(button(cx), "nobody could take the On back");
+        controller.update(cx, |controller, cx| controller.toggle(cx));
+        assert!(!studio.point_prefs().enabled);
         run_until_quiet(&runtime, cx, || held.lock().unwrap().offs);
         cx.executor().advance_clock(SWITCH_TIME);
         cx.run_until_parked();

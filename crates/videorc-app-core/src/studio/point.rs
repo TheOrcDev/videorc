@@ -551,6 +551,8 @@ impl<B: StudioBackend> Studio<B> {
     /// microphone went on to the service, in the next recording too.
     /// `changed` cuts the wait short; each try reads the newest settings.
     /// Without a backend it only waits for `changed`: a connection is one.
+    /// A backend that answers with Point the other way round doesn't have
+    /// them either.
     pub async fn hand_over_point(&self, changed: &Notify) -> PointStatus {
         let mut said = false;
         loop {
@@ -558,8 +560,17 @@ impl<B: StudioBackend> Studio<B> {
                 changed.notified().await;
                 continue;
             }
+            let asked = self.point_prefs().enabled;
             match self.sync_point().await {
-                Ok(status) => return status,
+                Ok(status) if self.point_is_as_left(&status) => return status,
+                // Clicked since: the newest settings go out at once.
+                Ok(_) if self.point_prefs().enabled != asked => continue,
+                // It took them and does something else. Its own word on that
+                // is a `changed` too, so the pause here never gives way.
+                Ok(_) => {
+                    tokio::time::sleep(HAND_OVER_RETRY).await;
+                    continue;
+                }
                 Err(_) if !self.is_connected() => continue,
                 Err(error) if !said => {
                     said = true;
