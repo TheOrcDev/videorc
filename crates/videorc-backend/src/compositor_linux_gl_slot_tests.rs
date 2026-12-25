@@ -42,10 +42,8 @@ struct Chip {
     abandoned: usize,
     closed: usize,
     now: Option<Instant>,
-    /// Milliseconds the drawing thread waited for it.
-    naps: u64,
-    /// The worker opens at that one of them.
-    opens_after: Option<u64>,
+    /// What the chip says a shown picture took.
+    picture_takes: Duration,
 }
 
 /// Where the answer to one opening goes, and its first round.
@@ -89,7 +87,7 @@ impl ChipWorker for FakeWorker {
             i420,
             preview_bgra: None,
             upload_us: 0,
-            render_us: 0,
+            render_us: chip.picture_takes.as_micros() as u64,
             readback_us: 0,
             cache_hits: 0,
             cache_misses: 0,
@@ -174,18 +172,6 @@ impl Bench {
         self.chip.lock().unwrap()
     }
 
-    /// The drawing thread waits for a millisecond.
-    fn nap(&self) {
-        let mut chip = self.chip();
-        chip.naps += 1;
-        chip.now = chip.now.map(|now| now + ms(1));
-        let opens = chip.opens_after == Some(chip.naps);
-        drop(chip);
-        if opens {
-            self.answer_opening(Ok(()));
-        }
-    }
-
     fn opened(&self) -> usize {
         self.opening.lock().unwrap().len()
     }
@@ -226,6 +212,8 @@ enum Drawn {
     Processor,
     /// The processor, and Health is told so.
     Fallback,
+    /// No picture yet.
+    Nothing,
 }
 
 impl Loop {
@@ -233,17 +221,12 @@ impl Loop {
         let bench = Bench::default();
         let opening = bench.opening.clone();
         let now = Instant::now();
-        let mut slot = LinuxGlCompositorSlot::opening_with(Arc::new(move |scene, pictures| {
+        let slot = LinuxGlCompositorSlot::opening_with(Arc::new(move |scene, pictures| {
             let (opened, answer) = mpsc::channel();
             let round = Some((scene, pictures));
             opening.lock().unwrap().push((opened, round));
             answer
         }));
-        let napping = bench.clone();
-        slot.nap = Arc::new(move || {
-            napping.nap();
-            ms(1)
-        });
         Self {
             slot,
             bench,
@@ -321,6 +304,7 @@ impl Loop {
                 assert!(output.i420.iter().all(|byte| *byte == CHIP));
                 return Drawn::Chip;
             }
+            LinuxGlComposeOutcome::NotYet => return Drawn::Nothing,
             LinuxGlComposeOutcome::UseCpu => Drawn::Processor,
             LinuxGlComposeOutcome::Fallback(reason) => {
                 assert!(reason.contains("GLES"), "{reason}");
@@ -671,7 +655,6 @@ fn a_slow_processor_does_not_hold_the_chip_back() {
     run.bench.answer_opening(Ok(()));
     run.now += ms(270) - FRAME;
     assert_eq!(run.tick_drawn_in(ms(270)), Drawn::Chip);
-    assert_eq!(run.bench.chip().naps, 0);
 }
 
 /// A camera with a green screen, all of the picture.
@@ -696,94 +679,118 @@ fn green_screen() -> Loop {
 /// That one is slow on every processor, so its first picture is not begun
 /// before the chip had its chance.
 #[test]
-fn a_run_that_starts_with_a_green_screen_waits_before_its_first_picture() {
-    for (opens_after, waits, drawn) in [
-        (Some(40), 120, Drawn::Chip),
-        (Some(150), 200, Drawn::Processor),
-        (None, 200, Drawn::Processor),
-    ] {
-        let mut run = green_screen();
-        run.bench.chip().opens_after = opens_after;
-        assert_eq!(run.tick_drawn_in(ms(110)), drawn, "{opens_after:?}");
-        assert_eq!(run.bench.chip().naps, waits, "{opens_after:?}");
-        for _ in 0..5 {
-            run.tick_drawn_in(ms(110));
-        }
-        assert_eq!(run.bench.chip().naps, waits, "only once");
-    }
-    // One the worker turns down is not asked for twice.
+fn a_run_that_starts_with_a_green_screen_shows_nothing_until_the_chip_is_ready() {
     let mut run = green_screen();
-    run.bench.chip().opens_after = Some(40);
+    let since = Instant::now();
+    assert_eq!(run.tick(), Drawn::Nothing);
+    // It opens in 40 ms and practises for 80.
+    run.bench.chip().now = Some(run.now + ms(40));
+    run.bench.answer_opening(Ok(()));
+    let ticks = (0..10).take_while(|_| run.tick() == Drawn::Nothing);
+    assert_eq!(ticks.count(), 3);
+    assert_eq!(run.bench.chip().pictures.len(), 1);
+
+    // One that hangs costs a moment, once, and is the processor's then.
+    let mut run = green_screen();
+    let ticks = (0..20).take_while(|_| run.tick_drawn_in(ms(110)) == Drawn::Nothing);
+    let nothing = FRAME * ticks.count() as u32;
+    assert!(nothing.abs_diff(FIRST_ROUND) <= FRAME, "{nothing:?}");
+    for _ in 0..20 {
+        assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
+    }
+    // One the worker turns down is the processor's at once, and is not asked
+    // for twice.
+    let mut run = green_screen();
     run.bench.chip().rejects = true;
+    assert_eq!(run.tick(), Drawn::Nothing);
+    run.bench.answer_opening(Ok(()));
     for _ in 0..5 {
         assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
     }
     assert_eq!(run.bench.chip().practices.len(), 1);
-    // In a run that goes on, nothing waits when it is switched on.
+    // No tick ever waits: a Hide screen in that time would come too late for
+    // its picture.
+    assert!(since.elapsed() < ms(250), "{:?}", since.elapsed());
+
+    // A run that goes on shows every picture when it is switched on.
     let mut run = Loop::new();
     run.tick();
     run.tick();
     let green = green_screen();
     (run.scene, run.camera) = (green.scene, green.camera);
     for _ in 0..5 {
-        run.tick_drawn_in(ms(110));
+        assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
     }
-    assert_eq!(run.bench.chip().naps, 0);
 }
 
-/// Its second picture starts just before the chip is through: waiting for that
-/// is shorter than drawing it.
 #[test]
-fn a_run_that_starts_waits_once_and_no_longer_than_for_the_processor() {
-    // (the processor's picture, the worker opens after so many ms of waiting,
-    // how long the wait is, does the chip draw then?)
-    for (processor, opens_after, waits, drawn) in [
-        (ms(110), Some(20), 80, Drawn::Chip),
-        (ms(110), Some(60), 110, Drawn::Processor),
-        (ms(110), None, 110, Drawn::Processor),
-        (ms(270), None, 200, Drawn::Processor),
-        // Not where the processor is in time.
-        (ms(30), None, 0, Drawn::Processor),
-    ] {
-        let mut run = Loop::new();
-        run.bench.chip().practice_takes = ms(15);
-        run.bench.chip().opens_after = opens_after;
-        assert_eq!(run.tick_drawn_in(processor), Drawn::Processor);
-        assert_eq!(run.bench.chip().naps, 0, "the processor draws first");
-        assert_eq!(run.tick_drawn_in(processor), drawn, "{processor:?}");
-        assert_eq!(run.bench.chip().naps, waits, "{processor:?}");
-        // Only as the run starts, however long the chip takes.
-        for _ in 0..5 {
-            run.tick_drawn_in(processor);
+fn hide_screen_voids_the_round_of_a_run_that_starts() {
+    let hide = |run: &mut Loop| {
+        run.privacy.hidden = true;
+        run.privacy.span += 1;
+    };
+    // While the worker opens, and once its round is through but not seen.
+    for opened in [false, true] {
+        let mut run = green_screen();
+        run.bench.chip().practice_takes = ms(4);
+        assert_eq!(run.tick(), Drawn::Nothing);
+        if opened {
+            run.bench.answer_opening(Ok(()));
         }
-        assert_eq!(run.bench.chip().naps, waits, "{processor:?}");
+        let old = run.slot.seen().1;
+        hide(&mut run);
+        // Nothing the chip proved before counts. Whoever draws next draws what
+        // that tick sees.
+        assert_ne!(run.tick_drawn_in(ms(110)), Drawn::Chip, "{opened}");
+        if !opened {
+            run.bench.answer_opening(Ok(()));
+        }
+        let used = (0..10).any(|_| run.tick_drawn_in(ms(110)) == Drawn::Chip);
+        assert!(used, "the chip never took over");
+        let chip = run.bench.chip();
+        assert_eq!(chip.clearings, ["told"]);
+        assert!(chip.pictures.iter().all(|generation| *generation > old));
     }
-    // Not when the chip comes back after a loss: that may be in the middle of
-    // a recording. And not for a round that is void.
-    let mut run = Loop::on_the_chip();
-    run.bench.chip().fails_with = Some(ChipLoss::new(ChipLimit::Wait, ms(250)));
-    run.tick_drawn_in(ms(110));
-    let naps = run.bench.chip().naps;
-    run.pause();
-    for _ in 0..5 {
-        run.tick_drawn_in(ms(110));
+}
+
+#[test]
+fn a_green_screen_is_compared_with_a_time_the_processor_really_took() {
+    for (chip, processor, good) in [
+        (ms(150), ms(80), false),
+        (ms(150), ms(220), true),
+        (ms(20), ms(80), true),
+    ] {
+        let mut run = green_screen();
+        run.bench.chip().practice_takes = chip;
+        assert_eq!(run.tick(), Drawn::Nothing);
+        run.bench.answer_opening(Ok(()));
+        let used = (0..40).any(|_| run.tick_drawn_in(processor) == Drawn::Chip);
+        assert_eq!(used, good, "chip {chip:?}, processor {processor:?}");
     }
-    assert_eq!(run.bench.chip().naps, naps);
-    let mut run = Loop::new();
-    run.tick_drawn_in(ms(110));
-    run.bench
-        .answer_opening(Err(OpenFailure::Lost(ChipLoss::error("test"))));
-    while run.bench.opened() == 1 {
-        run.tick_drawn_in(ms(110));
+}
+
+#[test]
+fn a_chip_that_draws_slowly_is_compared_again_for_another_scene() {
+    // (a shown picture, a practice picture of the other scene, who draws it)
+    for (shown, practice, drawn) in [
+        (ms(190), ms(45), Drawn::Processor),
+        (ms(190), ms(4), Drawn::Chip),
+        (ms(20), ms(45), Drawn::Chip),
+    ] {
+        let mut run = Loop::on_the_chip();
+        run.bench.chip().picture_takes = shown;
+        run.bench.chip().practice_takes = practice;
+        for _ in 0..10 {
+            assert_eq!(run.tick(), Drawn::Chip, "the same scene is no reason");
+        }
+        run.canvas = (32, 16);
+        run.bench.chip().picture_takes = ms(4);
+        let compared = run.tick() != Drawn::Chip;
+        assert_eq!(compared, shown > FRAME, "{shown:?}");
+        let last = (0..20).map(|_| run.tick()).last();
+        assert_eq!(last, Some(drawn), "{shown:?} {practice:?}");
+        assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 0));
     }
-    run.tick_drawn_in(ms(110));
-    assert_eq!(run.bench.chip().naps, 0);
-    let mut run = Loop::new();
-    run.tick_drawn_in(ms(110));
-    run.privacy.hidden = true;
-    run.privacy.span += 1;
-    assert_eq!(run.tick_drawn_in(ms(110)), Drawn::Processor);
-    assert_eq!(run.bench.chip().naps, 0);
 }
 
 #[test]

@@ -5,8 +5,7 @@
 //! wait for it. It is tried again after a pause, and it has to prove itself
 //! first: a new worker draws practice pictures beside the processor, which are
 //! never published, and takes over after three good ones in a row. Nothing
-//! here waits on the drawing thread unless the chip is the one drawing, but
-//! for one short moment as a run starts (`await_first_round`).
+//! here waits on the drawing thread unless the chip is the one drawing.
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -33,9 +32,15 @@ const ROUND: u32 = 1 + GOOD_PRACTICES;
 /// The chip answers well, but the processor is quicker for this scene (one
 /// camera in 4K is only copied): how long until the next practice pictures.
 const OUTDONE_FOR: Duration = Duration::from_secs(10);
-/// The longest wait for the first round of a run, see
-/// [`LinuxGlCompositorSlot::await_first_round`].
+/// How long a run that starts with a green screen may show nothing yet, see
+/// [`LinuxGlCompositorSlot::meanwhile`].
 const FIRST_ROUND: Duration = Duration::from_millis(200);
+/// What the processor takes for a green screen, as long as it has not drawn
+/// one: less than it does on nearly every computer.
+const GREEN_SCREEN: Duration = Duration::from_millis(100);
+/// Shown pictures in a row that took the chip longer than a frame lasts,
+/// before another scene is a reason to compare it with the processor again.
+const SLOW_PICTURES: u32 = 3;
 /// The pauses after one loss, a second, and so on.
 const PAUSES: [Duration; 6] = [
     Duration::from_secs(10),
@@ -111,8 +116,7 @@ struct Opening<W> {
     /// The tick that asked for it.
     asked_at: Instant,
     scene: SceneShape,
-    /// What the processor took for the scene of that tick.
-    processor_took: Duration,
+    processor_took: ProcessorTook,
     /// A source went, or Hide screen came or went: the round is of no use.
     stale: bool,
 }
@@ -134,7 +138,57 @@ fn has_green_screen(layers: &[GpuLayer]) -> bool {
     layers.iter().any(|layer| layer.chroma_key.is_some())
 }
 
+/// What the processor takes for the scene of a round.
+#[derive(Clone, Copy, Debug)]
+struct ProcessorTook {
+    time: Duration,
+    /// It has not drawn that scene yet. A practice picture that is slower than
+    /// this then says nothing, for or against the chip.
+    assumed: bool,
+}
+
+impl ProcessorTook {
+    fn unknown(layers: &[GpuLayer]) -> Self {
+        let assumed = has_green_screen(layers);
+        let time = if assumed {
+            GREEN_SCREEN
+        } else {
+            Duration::ZERO
+        };
+        Self { time, assumed }
+    }
+
+    fn measured(time: Duration) -> Self {
+        Self {
+            time,
+            assumed: false,
+        }
+    }
+}
+
 impl<W> Warming<W> {
+    fn new(worker: W, now: Instant) -> Self {
+        Self {
+            worker,
+            in_flight: None,
+            stale: false,
+            processor_took: ProcessorTook::measured(Duration::ZERO),
+            scene: SceneShape::default(),
+            scene_at: None,
+            awake: false,
+            good: 0,
+            outdone_pictures: 0,
+            outdone: None,
+            proven: false,
+            since: now,
+            drawn: 0,
+            slowest: Duration::ZERO,
+            idle_since: now,
+            spent: Duration::ZERO,
+            owes_clear: false,
+        }
+    }
+
     /// The end of a practice round. Nothing of a camera or screen stays in a
     /// worker that is not drawing.
     fn end_round(&mut self) {
@@ -162,8 +216,7 @@ struct Warming<W> {
     in_flight: Option<Instant>,
     /// Those were asked for before a clearing: how they went no longer counts.
     stale: bool,
-    /// What the processor took for the scene of that same tick.
-    processor_took: Duration,
+    processor_took: ProcessorTook,
     /// The scene of the last practice picture.
     scene: SceneShape,
     /// The last tick with a scene the chip could draw.
@@ -200,6 +253,9 @@ enum ChipState<W> {
         worker: W,
         since: Instant,
         pictures: u64,
+        /// The scene it draws, and how many pictures of it in a row were slow.
+        scene: SceneShape,
+        slow: u32,
         owes_clear: bool,
     },
     Resting {
@@ -235,10 +291,10 @@ struct Lost {
 pub(super) struct LinuxGlCompositorSlot<W: ChipWorker = LinuxGlCompositor> {
     state: ChipState<W>,
     open: Arc<Open<W>>,
-    /// Sleeps for a moment, and says how long.
-    nap: Arc<dyn Fn() -> Duration + Send + Sync>,
-    /// The first round of this run is still to be waited for.
-    starting: bool,
+    /// When this run asked for its first worker, and whether it has shown a
+    /// picture since it began.
+    first_asked_at: Option<Instant>,
+    begun: bool,
     lost: Option<Lost>,
     /// Losses since the chip last did well for [`GOOD_FOR`].
     losses: usize,
@@ -295,12 +351,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         Self {
             state: ChipState::Unopened,
             open,
-            nap: Arc::new(|| {
-                let nap = Duration::from_millis(1);
-                std::thread::sleep(nap);
-                nap
-            }),
-            starting: true,
+            first_asked_at: None,
+            begun: false,
             lost: None,
             losses: 0,
             rejected: None,
@@ -377,23 +429,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             ChipState::Opening(opening) => match opening.opened.try_recv() {
                 Ok(Ok(worker)) => {
                     self.state = ChipState::Warming(Warming {
-                        worker,
                         in_flight: Some(now),
                         stale: opening.stale,
                         processor_took: opening.processor_took,
                         scene: std::mem::take(&mut opening.scene),
-                        scene_at: None,
-                        awake: false,
-                        good: 0,
-                        outdone_pictures: 0,
-                        outdone: None,
-                        proven: false,
                         since: opening.asked_at,
-                        drawn: 0,
-                        slowest: Duration::ZERO,
-                        idle_since: now,
-                        spent: Duration::ZERO,
                         owes_clear: opening.stale,
+                        ..Warming::new(worker, now)
                     });
                     // Its round may be through already.
                     self.look(now);
@@ -424,7 +466,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 }
                 let limit = self
                     .good_under
-                    .max(warming.processor_took)
+                    .max(warming.processor_took.time)
                     .min(PRACTICE_SLOW);
                 while warming.in_flight.is_some() && warming.good < GOOD_PRACTICES {
                     let answer = match warming.worker.practice_news() {
@@ -452,6 +494,11 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         PracticeOutcome::Drawn if !warming.awake => warming.awake = true,
                         PracticeOutcome::Drawn if answer.took <= limit => {
                             warming.good += 1;
+                        }
+                        PracticeOutcome::Drawn
+                            if warming.processor_took.assumed && answer.took <= PRACTICE_SLOW =>
+                        {
+                            warming.good = 0;
                         }
                         PracticeOutcome::Drawn if answer.took <= PRACTICE_SLOW => {
                             warming.good = 0;
@@ -481,7 +528,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     warming.outdone = Some(Outdone {
                         until: now + OUTDONE_FOR,
                         scene: warming.scene.clone(),
-                        processor_in_time: warming.processor_took <= self.good_under,
+                        processor_in_time: warming.processor_took.time <= self.good_under,
                     });
                     if let Some(lost) = self.lost.take() {
                         tracing::info!(
@@ -527,7 +574,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 after_ms = now.saturating_duration_since(warming.since).as_millis() as u64,
                 practice_pictures = warming.drawn,
                 slowest_ms = warming.slowest.as_millis() as u64,
-                processor_ms = warming.processor_took.as_millis() as u64,
+                processor_ms = warming.processor_took.time.as_millis() as u64,
+                processor_assumed = warming.processor_took.assumed,
                 "Linux compositor using hardware EGL/GLES"
             ),
         }
@@ -535,6 +583,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             worker: warming.worker,
             since: now,
             pictures: 0,
+            scene: warming.scene,
+            slow: 0,
             owes_clear: false,
         };
     }
@@ -594,10 +644,11 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     /// How long the processor took for the scene of the tick at `now`, drawing
     /// only. It is what a practice picture of that tick is measured against.
     pub(super) fn processor_drew(&mut self, now: Instant, took: Duration) {
+        self.begun = true;
         let warming = match &mut self.state {
             ChipState::Opening(opening) => {
-                if opening.asked_at == now {
-                    opening.processor_took = took;
+                if opening.asked_at == now || opening.processor_took.assumed {
+                    opening.processor_took = ProcessorTook::measured(took);
                 }
                 return;
             }
@@ -607,8 +658,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         if warming.scene_at != Some(now) {
             return;
         }
-        if warming.in_flight == Some(now) {
-            warming.processor_took = took;
+        if warming.in_flight == Some(now) || warming.processor_took.assumed {
+            warming.processor_took = ProcessorTook::measured(took);
         }
         if took > self.good_under
             && warming
@@ -620,54 +671,54 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         }
     }
 
-    /// The one time the drawing thread waits for a chip that is not drawing:
-    /// once, as a run starts, for a scene that takes the processor longer than
-    /// a frame lasts. A recording that starts waits for pictures in time, and
-    /// has none of them yet, so none is lost.
-    ///
-    /// A green screen is that slow on every processor, so that wait comes
-    /// before the first picture. For any other scene the first picture tells,
-    /// and the wait is no longer than the next one would take.
-    fn await_first_round(&mut self, now: Instant, green_screen: bool) {
-        let processor_took = match &self.state {
-            ChipState::Opening(opening) => opening.processor_took,
-            ChipState::Warming(warming) => warming.processor_took,
-            _ => return,
+    /// What a tick shows that the chip does not draw. That is the processor's
+    /// picture, but for a run that starts with a green screen: one of those
+    /// takes the processor longer than the chip needs to open and to practise,
+    /// and a recording that starts would wait for it. So for a moment such a
+    /// run shows nothing yet. No tick waits: each one looks at the screen, the
+    /// camera and Hide screen anew.
+    fn meanwhile(&self, now: Instant, green_screen: bool) -> LinuxGlComposeOutcome {
+        let on_its_way = match &self.state {
+            ChipState::Opening(opening) => !opening.stale,
+            ChipState::Warming(warming) => warming.in_flight.is_some() && !warming.stale,
+            _ => false,
         };
-        let limit = if green_screen {
-            FIRST_ROUND
-        } else if processor_took.is_zero() {
-            return; // It has drawn nothing yet.
-        } else {
-            processor_took.min(FIRST_ROUND)
-        };
-        let starting = std::mem::take(&mut self.starting);
-        let slow = green_screen || processor_took > self.good_under * 2;
-        if !starting || !slow || self.lost.is_some() {
+        let starting = !self.begun
+            && self.lost.is_none()
+            && self
+                .first_asked_at
+                .is_some_and(|asked_at| now.saturating_duration_since(asked_at) < FIRST_ROUND);
+        if green_screen && starting && on_its_way {
+            return LinuxGlComposeOutcome::NotYet;
+        }
+        self.processor()
+    }
+
+    /// The chip draws, but slowly, and now another scene. It may have passed
+    /// only beside a processor that was slower still: compare them again.
+    fn compare_again(&mut self, now: Instant, canvas: (u32, u32), layers: &[GpuLayer]) {
+        if !matches!(&self.state, ChipState::On { slow, scene, .. }
+            if *slow >= SLOW_PICTURES && *scene != scene_shape(canvas, layers))
+        {
             return;
         }
-        let mut waited = Duration::ZERO;
-        while waited < limit
-            && match &self.state {
-                ChipState::Opening(opening) => !opening.stale,
-                ChipState::Warming(warming) => warming.in_flight.is_some() && !warming.stale,
-                _ => false,
-            }
+        if let ChipState::On {
+            worker, owes_clear, ..
+        } = std::mem::replace(&mut self.state, ChipState::Unopened)
         {
-            waited += (self.nap)();
-            self.look(now);
+            self.state = ChipState::Warming(Warming {
+                awake: true,
+                proven: true,
+                owes_clear,
+                ..Warming::new(worker, now)
+            });
         }
     }
 
     /// Ask for a worker, and hand it the scene for its first round.
     fn begin_opening(&mut self, now: Instant, canvas: (u32, u32), layers: Vec<GpuLayer>) {
         let shape = scene_shape(canvas, &layers);
-        // Until the processor has drawn it: one with a green screen takes it
-        // longer than any quick practice picture.
-        let expected = match has_green_screen(&layers) {
-            true => PRACTICE_SLOW,
-            false => Duration::ZERO,
-        };
+        let processor_took = ProcessorTook::unknown(&layers);
         // What the chip can take is known once it is open: the worker checks.
         let any_size = u32::MAX;
         let generation = self.privacy_generation;
@@ -677,11 +728,12 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             if let (ChipState::Resting { .. }, Some(lost)) = (&self.state, &mut self.lost) {
                 lost.tries += 1;
             }
+            self.first_asked_at.get_or_insert(now);
             self.state = ChipState::Opening(Opening {
                 opened: (self.open)(scene, ROUND),
                 asked_at: now,
                 scene: shape,
-                processor_took: expected,
+                processor_took,
                 stale: false,
             });
         }
@@ -709,6 +761,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         // The sources are shared with the picture the processor draws; the
         // output is the worker's own and stays there.
         let missing = u32::from(!warming.awake) + GOOD_PRACTICES - warming.good;
+        let processor_took = ProcessorTook::unknown(&layers);
         if let Some(request) = GpuCompositeRequest::scene(
             canvas,
             layers,
@@ -718,7 +771,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         ) && warming.worker.practise(request, missing)
         {
             warming.in_flight = Some(now);
-            warming.processor_took = Duration::ZERO;
+            warming.processor_took = processor_took;
             warming.scene = scene;
             warming.outdone = None;
         }
@@ -729,6 +782,8 @@ pub(super) enum LinuxGlComposeOutcome {
     Composed(GpuCompositeOutput),
     UseCpu,
     Fallback(&'static str),
+    /// No picture in this tick: the first ones are the chip's, in a moment.
+    NotYet,
 }
 
 pub(super) fn try_linux_gl_compose<W: ChipWorker>(
@@ -759,18 +814,24 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     if due {
         slot.begin_opening(now, canvas, layers.clone());
     }
-    slot.await_first_round(now, has_green_screen(&layers));
+    slot.compare_again(now, canvas, &layers);
+    let green_screen = has_green_screen(&layers);
     let privacy_generation = slot.privacy_generation;
-    let (worker, pictures) = match &mut slot.state {
+    let (worker, pictures, slow, scene) = match &mut slot.state {
         ChipState::On {
-            worker, pictures, ..
-        } => (worker, pictures),
+            worker,
+            pictures,
+            slow,
+            scene,
+            ..
+        } => (worker, pictures, slow, scene),
         ChipState::Warming(_) => {
             slot.practise(now, canvas, layers);
-            return slot.processor();
+            return slot.meanwhile(now, green_screen);
         }
-        _ => return slot.processor(),
+        _ => return slot.meanwhile(now, green_screen),
     };
+    *scene = scene_shape(canvas, &layers);
     let Some(request) = GpuCompositeRequest::scene(
         canvas,
         layers,
@@ -783,6 +844,12 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     match worker.composite(request) {
         Ok(output) => {
             *pictures += 1;
+            slot.begun = true;
+            let took = output.upload_us + output.render_us + output.readback_us;
+            *slow = match u128::from(took) > frame_interval.as_micros() {
+                true => *slow + 1,
+                false => 0,
+            };
             LinuxGlComposeOutcome::Composed(output)
         }
         Err((reason, recycled)) => {

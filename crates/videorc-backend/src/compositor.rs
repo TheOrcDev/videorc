@@ -14095,8 +14095,17 @@ fn publish_compositor_frame(
                             compositor_fallback_reason = Some(reason.to_string());
                         }
                         LinuxGlComposeOutcome::UseCpu => {}
+                        LinuxGlComposeOutcome::NotYet => {
+                            retain_previous_native_frame = true;
+                            // Whoever asked for a picture gets the next one.
+                            render_cache
+                                .program_picture_waiters
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .append(&mut picture_waiters);
+                        }
                     }
-                    if primary_gpu_timings.is_none() {
+                    if primary_gpu_timings.is_none() && !retain_previous_native_frame {
                         // Counted only for a scene the chip could draw, and
                         // those have no overlays: the time is the scene's own.
                         #[cfg(target_os = "linux")]
@@ -23684,7 +23693,7 @@ mod tests {
                     LinuxGlComposeOutcome::Fallback(reason) => {
                         panic!("eligible GLES scene fell back: {reason} ({slot:?})")
                     }
-                    LinuxGlComposeOutcome::UseCpu => {}
+                    LinuxGlComposeOutcome::UseCpu | LinuxGlComposeOutcome::NotYet => {}
                 }
                 if let Some(reason) = slot.off_reason() {
                     eprintln!("SKIP Linux scene parity: {reason:?}");
