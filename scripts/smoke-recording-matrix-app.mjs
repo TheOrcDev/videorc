@@ -42,6 +42,11 @@ import { siblingFfprobePath } from './lib/ffmpeg-sibling-paths.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 import { selectRecordingMatrixProfiles } from './lib/recording-matrix-profiles.mjs'
 import {
+  explainMissingPictures,
+  missingPicturesLine,
+  readFinalBridgeCounters
+} from './lib/recording-final-counters.mjs'
+import {
   hardContentContract,
   softwareSkipGates,
   softwareSkipWarning
@@ -269,7 +274,9 @@ async function recordCombo({
   const streamTargetsSnapshot = streamTarget
     ? await request(ws, timeoutMs, 'stream.targets.snapshot')
     : null
-  const diagnostics = await request(ws, timeoutMs, 'diagnostics.stats')
+  // Rates, waits and the output path come from the running take. Its counters
+  // don't: this report can be 2 s old, so they are read again after Stop.
+  const statsBeforeStop = await request(ws, timeoutMs, 'diagnostics.stats')
   const bridgeDiagnostics = Object.fromEntries(
     [
       'encodeBackend',
@@ -314,22 +321,29 @@ async function recordCombo({
       'compositorFallbackReason',
       'encoderBridgeEncodedOutputFallbackReason'
     ]
-      .filter((key) => diagnostics[key] !== undefined)
-      .map((key) => [key, diagnostics[key]])
+      .filter((key) => statsBeforeStop[key] !== undefined)
+      .map((key) => [key, statsBeforeStop[key]])
   )
   const transientFifoPauseFiredCount =
     getTransientFifoPauseFiredCount() - transientFifoPauseFiredBefore
   if (requireTransientFifoPressure) {
     bridgeDiagnostics.transientFifoTestPauseFiredCount = transientFifoPauseFiredCount
   }
+  const recordWallSeconds = (performance.now() - recordWallStartedAt) / 1000
+  const stopped = await request(ws, timeoutMs, 'session.stop')
+  const finalCounters = await readFinalBridgeCounters({
+    sessionId: stopped.sessionId ?? started.sessionId,
+    listHealthEvents: (sessionId) =>
+      request(ws, timeoutMs, 'sessions.healthEvents.list', { sessionId, limit: 120 })
+  })
+  const diagnostics = { ...statsBeforeStop, ...finalCounters }
+  Object.assign(bridgeDiagnostics, finalCounters)
   if (
     process.env.VIDEORC_MATRIX_PRINT_BRIDGE_DIAGNOSTICS === '1' ||
     process.env.VIDEORC_SMOKE_PRINT_APP_OUTPUT === '1'
   ) {
     console.log(`[matrix:${combo.label}] bridge diagnostics ${JSON.stringify(bridgeDiagnostics)}`)
   }
-  const recordWallSeconds = (performance.now() - recordWallStartedAt) / 1000
-  const stopped = await request(ws, timeoutMs, 'session.stop')
   let transientFifoCleanFfmpegExitCount = 0
   let lifecycleEntries = []
   if (requireTransientFifoPressure) {
@@ -402,6 +416,14 @@ async function recordCombo({
         })
       : null
 
+  const pictureLoss = explainMissingPictures({
+    metrics: quality.metrics,
+    counters: finalCounters,
+    fps: combo.fps
+  })
+  const pictureLossLine = missingPicturesLine(combo.label, pictureLoss)
+  if (pictureLossLine) console.log(pictureLossLine)
+
   const failures = [...quality.verdict.failures]
   if (livenessFailure) {
     failures.push(livenessFailure)
@@ -459,6 +481,7 @@ async function recordCombo({
     recordWallSeconds,
     vfrUnderspeedWarning: vfrUnderspeed?.warning ?? null,
     metrics: quality.metrics,
+    pictureLoss,
     bridgeDiagnostics,
     transientFifoPauseFiredCount,
     transientFifoCleanFfmpegExitCount,

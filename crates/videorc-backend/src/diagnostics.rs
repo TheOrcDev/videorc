@@ -689,7 +689,7 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             legs.recording_encoder_dropped
         ),
         format!(
-            "output pressure: depth {} (high-water {}), oldest {} (high-water {}), last progress {}, pressure {} / recoveries {} / pre-encode skips {}, stages encode {} + fifo {}, encoded-AU drops {}",
+            "output pressure: depth {} (high-water {}), oldest {} (high-water {}), last progress {}, pressure {} / recoveries {} / pre-encode skips {} / schedule gaps {}ms, stages encode {} + fifo {}, encoded-AU drops {}",
             stats.encoder_bridge_queue_depth,
             stats.encoder_bridge_output_queue_high_water_frames,
             format_optional_age_ms(stats.encoder_bridge_output_queue_oldest_frame_age_ms),
@@ -700,6 +700,7 @@ pub fn format_recording_frame_accounting(stats: &DiagnosticStats, duration_ms: i
             stats.encoder_bridge_output_queue_capacity_pressure_events,
             stats.encoder_bridge_output_pressure_recovery_events,
             stats.encoder_bridge_output_pre_encode_skipped_frames,
+            stats.encoder_bridge_schedule_skipped_ms,
             stats.encoder_bridge_video_toolbox_pending_encode_frames,
             stats.encoder_bridge_video_toolbox_pending_fifo_frames,
             stats.encoder_bridge_encoded_access_unit_dropped_frames,
@@ -4503,6 +4504,8 @@ mod tests {
         stats.encoder_bridge_synthetic_frames = 0;
         stats.encoder_bridge_zero_copy_frames = 119;
         stats.encoder_bridge_output_queue_dropped_frames = 0;
+        stats.encoder_bridge_output_pre_encode_skipped_frames = 7;
+        stats.encoder_bridge_schedule_skipped_ms = 2_016;
         stats.encoder_bridge_dropped_frames = 0;
         stats.encoder_bridge_encoded_output_frames = 119;
         stats.encoder_bridge_encoded_output_bytes = 4_096;
@@ -4582,7 +4585,7 @@ mod tests {
              surface backing: camera 2 live / 4 peak (64 live bytes / 128 peak bytes, oldest 42ms), screen 3 live / 6 peak (96 live bytes / 192 peak bytes, oldest 31ms); \
              bridge input: 119 (116 fresh, 3 repeat, 0 synthetic) at 17.7 fps; \
              submitted: 119 (mf 119), coalesced-dropped 0, encoder-dropped 0; \
-             output pressure: depth 0 (high-water 0), oldest n/a (high-water n/a), last progress n/a, pressure 0 / recoveries 0 / pre-encode skips 0, stages encode 0 + fifo 0, encoded-AU drops 0; \
+             output pressure: depth 0 (high-water 0), oldest n/a (high-water n/a), last progress n/a, pressure 0 / recoveries 0 / pre-encode skips 7 / schedule gaps 2016ms, stages encode 0 + fifo 0, encoded-AU drops 0; \
              encoded output: 119 frames (4096 bytes, 0 errors); \
              mf input credit: wait p95 12.5ms, 2 timeouts."
         );
