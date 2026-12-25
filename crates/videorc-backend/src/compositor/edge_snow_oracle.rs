@@ -1625,6 +1625,7 @@ fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
                 crate::protocol::CameraLook::default(),
                 0,
                 previous.as_ref(),
+                true,
             );
             previous = matte;
             let alpha: Vec<f32> = plane.texels.iter().map(|texel| texel[3]).collect();
@@ -1721,7 +1722,7 @@ fn cpu_alphas(
                 format: SourcePixelFormat::Rgba,
             };
             let (plane, matte) =
-                KeyedLevelPlane::build_after(&source, spec, look, 0, previous.as_ref());
+                KeyedLevelPlane::build_after(&source, spec, look, 0, previous.as_ref(), in_turn);
             if in_turn {
                 previous = matte;
             }

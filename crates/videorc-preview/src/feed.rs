@@ -394,6 +394,26 @@ pub enum FeedCommand {
     Stop,
 }
 
+/// A frame of the CPU ring. Weak: the ring's reader decides how long the ring
+/// stays mapped.
+#[derive(Clone)]
+pub(crate) struct CpuRingFrame {
+    pub(crate) ring: std::sync::Weak<videorc_preview_ring::RingReader>,
+    pub(crate) frame_id: u64,
+}
+
+impl CpuRingFrame {
+    fn held_sequence(&self) -> Option<u64> {
+        self.ring.upgrade()?.held_sequence(self.frame_id)
+    }
+}
+
+impl std::fmt::Debug for CpuRingFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ring frame {}", self.frame_id)
+    }
+}
+
 /// What the contracts' watchdog and the UI read each tick.
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
@@ -439,6 +459,9 @@ pub struct Telemetry {
     pub cpu_ring_generation: u64,
     /// The producer's sequence of the frame presented last.
     pub cpu_last_source_sequence: Option<u64>,
+    /// The ring's id of that frame, and the ring: it says how many later
+    /// pictures were left out because they look the same.
+    pub(crate) cpu_ring_frame: Option<CpuRingFrame>,
     /// Source evidence for the last shown D3D11 read-back frame.
     pub cpu_source_live: Option<bool>,
     /// The most recent frame ID known by the surface before our next CPU report.
@@ -989,8 +1012,15 @@ impl Telemetry {
             if self.cpu_source_live.is_some() {
                 return None;
             }
+            // A picture the ring's writer left out is on screen already: it
+            // looks like this one.
+            let held = self
+                .cpu_ring_frame
+                .as_ref()
+                .and_then(CpuRingFrame::held_sequence);
             return self
                 .cpu_last_source_sequence
+                .map(|sequence| sequence.max(held.unwrap_or(0)))
                 .map(|sequence| self.frames_rendered.saturating_sub(sequence));
         }
         Some(self.frames_rendered.saturating_sub(self.presented_frame_id))
@@ -4269,6 +4299,45 @@ mod tests {
         let wire = serde_json::to_value(&params).unwrap();
         let back: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(back, params);
+    }
+
+    /// Plan 272: on a still screen the ring's writer leaves out the pictures
+    /// that look like the one before. The app is not behind by those, or
+    /// Health would call it busy (from 3 frames); it is by a picture that
+    /// waits to be shown.
+    #[test]
+    fn pictures_left_out_because_nothing_changed_are_no_lag() {
+        let mut writer = videorc_preview_ring::RingWriter::create(961, 2, 2, 3).expect("ring");
+        let reader = videorc_preview_ring::RingReader::open(writer.handle()).unwrap();
+        let ring = Arc::new(reader);
+        let mut t = Telemetry {
+            cpu_route: true,
+            ..Telemetry::default()
+        };
+        let mut show = |t: &mut Telemetry, sequence| {
+            let frame_id = writer.begin().unwrap().publish(sequence, 0);
+            t.note_cpu_frame(sequence, None, None, true);
+            t.cpu_ring_frame = Some(CpuRingFrame {
+                ring: Arc::downgrade(&ring),
+                frame_id,
+            });
+        };
+        let lag = |t: &Telemetry| t.present_params().compositor_frame_lag;
+        show(&mut t, 100);
+        t.frames_rendered = 127;
+        assert_eq!(lag(&t), Some(27), "nobody said these look the same");
+        writer.note_held(127);
+        assert_eq!(lag(&t), Some(0));
+        t.frames_rendered = 132;
+        assert_eq!(lag(&t), Some(5), "the writer itself is behind");
+
+        // A changed picture is there and the app has not shown it.
+        writer.begin().unwrap().publish(133, 0);
+        writer.note_held(140);
+        t.frames_rendered = 140;
+        assert_eq!(lag(&t), Some(40));
+        drop(ring);
+        assert_eq!(lag(&t), Some(40), "the ring is gone");
     }
 
     #[test]

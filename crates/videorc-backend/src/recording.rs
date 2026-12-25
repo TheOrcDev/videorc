@@ -14978,6 +14978,8 @@ async fn monitor_session(
             .withdraw_primary_export(&stop_timeline_session_id);
     }
     state.capture_interruption.capture_finished();
+    #[cfg(target_os = "linux")]
+    let clips_only = terminal_status.replay_only;
     state.emit_event("recording.status", terminal_status);
     publish_stop_timeline(&state, &stop_timeline_session_id, terminal_outcome).await;
     if let Some(job) = pending_finalization_job.take() {
@@ -14994,6 +14996,10 @@ async fn monitor_session(
         recover_interrupted_takes(&state, Some(&failed_session_id));
     }
     drop(finalizing_permit);
+    #[cfg(target_os = "linux")]
+    if !clips_only {
+        crate::linux_memory::give_back_soon(&state);
+    }
 
     restart_idle_live_preview_if_desired(state).await;
 }
@@ -43134,6 +43140,8 @@ mod tests {
             .expect("monitor completes")
             .expect("monitor task");
 
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 1, "ended recording");
         assert!(matches!(stopped.state, RecordingState::Failed));
         let message = stopped.message.expect("failed stop says why");
         assert!(
@@ -44074,6 +44082,8 @@ mod tests {
         })
         .await
         .expect("the note is stored once the database is free");
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 0, "only Clips ended");
     }
 
     #[tokio::test(flavor = "current_thread")]
