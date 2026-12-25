@@ -1,0 +1,124 @@
+// Does this Mac still send frames to a window that rests? No Videorc code in here (W203, never merged).
+// It draws only in its own 300x200 window for about 50 seconds and ends by itself, after 80 at the latest. It takes
+// no focus and no clicks, sends no events, and uses no screen recording, camera, microphone, network or file.
+// Once a second it asks for a picture, as the app does: its CAMetalDisplayLink is paused while there is nothing to
+// draw and woken for the next one. It prints the milliseconds each picture took, or "-" where none came in that second.
+import AppKit
+import Metal
+import QuartzCore
+
+DispatchQueue.global().asyncAfter(deadline: .now() + 80) {
+    print("RESULT: stopped after 80 seconds, no answer")
+    exit(2)
+}
+
+func fact(_ name: String) -> String {
+    var size = 0
+    guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 0 else { return "unknown" }
+    var bytes = [UInt8](repeating: 0, count: size)
+    guard sysctlbyname(name, &bytes, &size, nil, 0) == 0 else { return "unknown" }
+    if name == "kern.hv_vmm_present" { return bytes[0] == 0 ? "no" : "yes" }
+    return String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+}
+
+final class Probe: NSObject, CAMetalDisplayLinkDelegate {
+    let device = MTLCreateSystemDefaultDevice()!
+    let layer = CAMetalLayer()
+    lazy var queue = device.makeCommandQueue()!
+    var link: CAMetalDisplayLink!
+    var askedAt: Double?
+    var took: [Int?] = []
+
+    func start(in view: NSView) {
+        layer.device = device
+        layer.frame = view.bounds
+        layer.drawableSize = layer.frame.size
+        view.layer!.addSublayer(layer)
+        link = CAMetalDisplayLink(metalLayer: layer)
+        link.delegate = self
+        link.add(to: .main, forMode: .common)
+    }
+
+    func ask() {
+        took.append(nil)
+        askedAt = CACurrentMediaTime()
+        link.isPaused = false
+    }
+
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        guard let asked = askedAt else {
+            link.isPaused = true
+            return
+        }
+        askedAt = nil
+        took[took.count - 1] = Int((CACurrentMediaTime() - asked) * 1000)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = update.drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(took.count % 2) / 3, green: 0.3, blue: 0.4, alpha: 1)
+        let buffer = queue.makeCommandBuffer()!
+        buffer.makeRenderCommandEncoder(descriptor: pass)!.endEncoding()
+        buffer.present(update.drawable)
+        buffer.commit()
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let info = ProcessInfo.processInfo
+print("system: macOS \(info.operatingSystemVersionString), \(fact("hw.model")), \(fact("machdep.cpu.brand_string")), virtual machine: \(fact("kern.hv_vmm_present")), low power mode: \(info.isLowPowerModeEnabled)")
+for screen in NSScreen.screens {
+    let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    let rate = CGDisplayCopyDisplayMode(id)?.refreshRate ?? -1
+    print("display: \(Int(screen.frame.width))x\(Int(screen.frame.height)) at \(screen.backingScaleFactor)x, \(rate) Hz (0 = not told), at most \(screen.maximumFramesPerSecond) a second, built in: \(CGDisplayIsBuiltin(id) != 0), asleep: \(CGDisplayIsAsleep(id) != 0)")
+}
+
+let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 300, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+window.level = .floating
+window.ignoresMouseEvents = true
+window.isReleasedWhenClosed = false
+let view = window.contentView!
+view.wantsLayer = true
+window.orderFrontRegardless()
+let probe = Probe()
+probe.start(in: view)
+
+// The spot moves only in the second part, inside this window.
+let spot = CALayer()
+spot.frame = CGRect(x: 0, y: 0, width: 24, height: 24)
+spot.zPosition = 1
+var moving = false
+var turn = 0
+Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+    guard moving else { return }
+    turn += 1
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    spot.backgroundColor = NSColor(white: turn % 2 == 0 ? 0.3 : 0.6, alpha: 1).cgColor
+    CATransaction.commit()
+}
+
+let parts: [(name: String, wakes: Int, moves: Bool)] = [("resting", 30, false), ("beside a moving spot", 8, true), ("resting again", 10, false)]
+var part = 0
+var missed: [Int] = []
+Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
+    if probe.took.count == parts[part].wakes {
+        let came = probe.took.compactMap { $0 }.count
+        let each = probe.took.map { $0.map(String.init) ?? "-" }.joined(separator: " ")
+        let seen = window.occlusionState.contains(.visible)
+        print("\(parts[part].name): \(came) of \(parts[part].wakes) pictures came, ms: \(each); window visible: \(seen)")
+        missed.append(parts[part].wakes - came)
+        part += 1
+        if part == parts.count {
+            print(missed[0] + missed[2] == 0 ? "RESULT: no picture missed while resting" : "RESULT: \(missed[0] + missed[2]) of 40 pictures missed while resting, \(missed[1]) of 8 beside a moving spot")
+            exit(0)
+        }
+        probe.took = []
+        probe.askedAt = nil
+        moving = parts[part].moves
+        if moving { view.layer!.addSublayer(spot) } else { spot.removeFromSuperlayer() }
+    }
+    probe.ask()
+}
+app.run()

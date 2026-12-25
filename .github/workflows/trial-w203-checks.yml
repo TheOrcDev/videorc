@@ -1,164 +1,24 @@
-# Trial, never merged: #3484, #3485 and #3490 on hosted machines. A release app of main (old) and of the three
-# together (new) take turns in one job, behind the relay that pushes the chat and answers for the avatar. Window
-# draws, processor time, the Chat row's words and the app's memory. No device, no account, nothing goes live.
+# Trial, never merged: does a window that rests still get frames on this Mac? No Videorc is built or started. The same
+# program then runs once on a real Mac, so it must show the known fault here first.
 name: Trial W203 checks
 on:
   push:
     branches: [trial/w203-checks]
 permissions:
   contents: read
-  actions: read
 concurrency:
   group: trial-w203-checks
   cancel-in-progress: true
-env:
-  OLD: 621fba33f
-  # A run of this workflow whose built apps are used again. Empty: build them.
-  APPS_RUN: '51822866903'
-  VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
-  VIDEORC_SMOKE_HOST_LOCK: '0'
-  VIDEORC_SMOKE_MEMORY_CHECK: '0'
-  VIDEORC_SMOKE_BUILD_SLOTS: '0'
-  VIDEORC_SMOKE_SKIP_PREBUILD: '1'
-  CARGO_PROFILE_RELEASE_STRIP: 'false'
-  CARGO_PROFILE_RELEASE_DEBUG: '0'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  RUST_MIN_STACK: '8388608'
 jobs:
-  checks:
-    name: busy chat, Chat row, avatar sheet, ${{ matrix.system }} release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { system: Mac, os: macos-15, exe: '', cache: rust }
-          # Windows passed in 51822866903.
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
-    # PowerShell everywhere, as the repo's Windows workflows: Git Bash puts its own tar and link first.
-    defaults:
-      run:
-        shell: pwsh
+  frames:
+    name: frames for a resting window, hosted Mac
+    runs-on: macos-15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 11.0.9
-          run_install: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.6.0'
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: FFmpeg
-        run: |
-          if ($IsMacOS) {
-            if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { brew install --quiet ffmpeg }
-            $ffmpeg = (Get-Command ffmpeg).Source
-          } else {
-            pnpm ffmpeg:fetch:windows
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $ffmpeg = (Resolve-Path 'vendor/ffmpeg/windows-x64/bin/ffmpeg.exe').Path.Replace('\', '/')
-          }
-          & $ffmpeg -version | Select-Object -First 1
-          "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: The apps of an earlier run
-        if: env.APPS_RUN != ''
-        uses: actions/download-artifact@v4
-        with:
-          name: w203-apps-${{ matrix.system }}
-          path: ${{ runner.temp }}/w203
-          run-id: ${{ env.APPS_RUN }}
-          github-token: ${{ github.token }}
-      - name: They may run
-        if: env.APPS_RUN != '' && matrix.system == 'Mac'
-        run: chmod +x $env:RUNNER_TEMP/w203/old/target/release/* $env:RUNNER_TEMP/w203/new/target/release/*
-      - uses: Swatinem/rust-cache@v2
-        if: env.APPS_RUN == ''
-        with:
-          shared-key: ${{ matrix.cache }}
-          save-if: false
-      - name: The engine
-        if: env.APPS_RUN == ''
-        run: |
-          rustc --version
-          cargo build --locked -p videorc-backend --bin videorc-backend
-          exit $LASTEXITCODE
-      - name: The new app, then the old one, both release
-        if: env.APPS_RUN == ''
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $parts = 'apps/videorc', 'crates', 'patches', 'Cargo.toml', 'Cargo.lock'
-          $mark = 'apps/videorc/src/screens/studio/chat/follow_tests.rs'
-          $T = Join-Path $env:RUNNER_TEMP 'w203'
-          foreach ($side in 'new', 'old') {
-            if ($side -eq 'old') {
-              # `restore`, not `checkout`: it also takes away the files only the new side has.
-              git restore "--source=$env:OLD" --staged --worktree -- $parts
-              git diff --quiet $env:OLD -- $parts
-              if ($LASTEXITCODE -ne 0) { throw 'the old files are not all there' }
-            }
-            if ((Test-Path $mark) -ne ($side -eq 'new')) { throw "$side is not $side" }
-            cargo build --release --locked -p videorc-app --bin Videorc
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $to = Join-Path $T "$side/target/release"
-            New-Item -ItemType Directory -Force -Path $to | Out-Null
-            Copy-Item 'target/release/Videorc${{ matrix.exe }}', 'target/debug/videorc-backend${{ matrix.exe }}' $to
-          }
-          $hashes = 'old', 'new' | ForEach-Object { (Get-FileHash (Join-Path $T "$_/target/release/Videorc${{ matrix.exe }}")).Hash }
-          if ($hashes[0] -eq $hashes[1]) { throw 'the same program twice' }
-      - name: Keep the apps for a next run
-        if: env.APPS_RUN == ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: w203-apps-${{ matrix.system }}
-          path: |
-            ${{ runner.temp }}/w203/old/target
-            ${{ runner.temp }}/w203/new/target
-          if-no-files-found: error
-          retention-days: 2
-      # No Videorc in it: does a window that rests and is woken get its frames on this machine?
-      - name: Frames on this Mac
-        if: matrix.system == 'Mac'
-        run: |
-          $frames = Join-Path $env:RUNNER_TEMP 'frames'
-          swiftc -O -target arm64-apple-macos14.0 scripts/trial-w203/frames.swift -o $frames
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $frames facts
-          "alone:          $(& $frames probe)"
-          $awake = Start-Process caffeinate -ArgumentList '-d', '-i', '-u', '-t', '60' -PassThru
-          Start-Sleep 2
-          "kept awake:     $(& $frames probe)"
-          Stop-Process -Id $awake.Id
-          $mover = Start-Process $frames -ArgumentList 'mover' -PassThru
-          Start-Sleep 2
-          "beside a mover: $(& $frames probe)"
-          Stop-Process -Id $mover.Id
-          "alone again:    $(& $frames probe)"
-          "TRIAL_FRAMES=$frames" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          exit 0
-      - name: Old against new, taking turns
-        timeout-minutes: 25
-        run: |
-          $T = (Join-Path $env:RUNNER_TEMP 'w203').Replace('\', '/')
-          $more = if ($env:TRIAL_FRAMES) { '--frames', $env:TRIAL_FRAMES } else { @() }
-          node scripts/trial-w203/checks.mjs @more --out "$T/out" --old "$T/old/target/release/Videorc${{ matrix.exe }}" --new "$T/new/target/release/Videorc${{ matrix.exe }}"
-          exit $LASTEXITCODE
-      - name: Keep the numbers and the pictures
-        if: always()
-        run: |
-          $keep = Join-Path $env:RUNNER_TEMP 'keep'
-          New-Item -ItemType Directory -Force -Path $keep | Out-Null
-          $from = Join-Path $env:RUNNER_TEMP 'w203/out'
-          Get-ChildItem $from -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.png', '.json' } | Copy-Item -Destination $keep
-          Get-ChildItem $keep | Select-Object Name, Length
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: w203-checks-${{ matrix.system }}
-          path: ${{ runner.temp }}/keep
-          if-no-files-found: warn
-          retention-days: 7
+      - run: |
+          shasum -a 256 scripts/trial-w203/restframes.swift
+          swiftc -O -target arm64-apple-macos14.0 scripts/trial-w203/restframes.swift -o "$RUNNER_TEMP/restframes"
+          time "$RUNNER_TEMP/restframes"
