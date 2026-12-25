@@ -4095,7 +4095,7 @@ fn last_ready_list(backend: &Scripted) -> Vec<Value> {
 async fn a_scene_comes_back_with_its_cut(recording: bool) {
     let (backend, studio) = cameras_studio(&[]).await;
     assert!(apply(&studio, "default-camera-only").await);
-    studio.choose_ready_cameras(&["camera:2".to_string()]).await;
+    studio.switch_ready_camera("camera:2", true).await;
     assert_eq!(last_ready_list(&backend), ["camera:1", "camera:2"]);
     if recording {
         assert_eq!(studio.start_recording().await, StartOutcome::Started);
@@ -4130,7 +4130,7 @@ async fn a_scene_comes_back_with_its_cut_in_a_recording() {
 async fn the_ready_cameras_stay_on_after_a_cut_and_a_restart() {
     let (backend, studio) = cameras_studio(&[]).await;
     assert!(apply(&studio, "default-camera-only").await);
-    studio.choose_ready_cameras(&["camera:2".to_string()]).await;
+    studio.switch_ready_camera("camera:2", true).await;
     studio.cut_to_camera("camera:2", false).await.unwrap();
     backend.with(|script| script.ready_lists.clear());
     let studio = new_studio(&backend);
@@ -4144,18 +4144,105 @@ async fn the_ready_cameras_stay_on_after_a_cut_and_a_restart() {
 #[tokio::test]
 async fn a_camera_switched_off_leaves_the_ready_list() {
     let (backend, studio) = cameras_studio(&[]).await;
-    let saved = || {
-        let settings = stored_json(&backend, keys::SETTINGS).unwrap();
-        let cameras = settings["readyCameras"].as_array().unwrap().clone();
-        let ids = cameras.iter().map(|camera| camera["id"].clone());
-        ids.collect::<Vec<_>>()
-    };
-    studio.choose_ready_cameras(&["camera:2".to_string()]).await;
+    let saved = || saved_ready_list(&backend);
+    studio.switch_ready_camera("camera:2", true).await;
     assert_eq!(saved(), ["camera:1", "camera:2"]);
-    studio.choose_ready_cameras(&["camera:1".to_string()]).await;
-    assert_eq!(saved(), ["camera:1"]);
-    studio.choose_ready_cameras(&[]).await;
+    studio.switch_ready_camera("camera:2", false).await;
     assert!(saved().is_empty());
+    assert!(last_ready_list(&backend).is_empty());
+}
+
+/// The saved ready list.
+fn saved_ready_list(backend: &Scripted) -> Vec<Value> {
+    let settings = stored_json(backend, keys::SETTINGS).unwrap();
+    let cameras = settings["readyCameras"].as_array().unwrap().iter();
+    cameras.map(|camera| camera["id"].clone()).collect()
+}
+
+/// Two quick presses of the Ready cameras switches: the second one comes
+/// before the backend's answer to the first, and brings back nothing the first
+/// one changed.
+#[tokio::test]
+async fn quick_switches_of_the_ready_cameras_all_count() {
+    let on = ["camera:1", "camera:2", "camera:3"];
+    let list = |ids: &[&str]| ids.iter().map(|id| json!(id)).collect::<Vec<_>>();
+    for (ready, presses, after) in [
+        // Both off: the first one stayed on.
+        (&on[..], [(2, false), (3, false)], &[][..]),
+        (&on, [(3, false), (2, false)], &[]),
+        // Both on: the first one stayed off.
+        (&[], [(2, true), (3, true)], &on),
+        (&on[..2], [(2, false), (3, true)], &["camera:1", "camera:3"]),
+        (&on[..2], [(3, true), (2, false)], &["camera:1", "camera:3"]),
+        // The same one, there and back.
+        (
+            &on,
+            [(2, false), (2, true)],
+            &["camera:1", "camera:3", "camera:2"],
+        ),
+        (&on, [(2, true), (2, false)], &["camera:1", "camera:3"]),
+    ] {
+        let at = format!("{ready:?} {presses:?}");
+        let (backend, studio) = cameras_studio(ready).await;
+        let press =
+            |(camera, on): (u8, bool)| studio.switch_ready_camera(&format!("camera:{camera}"), on);
+        let (first, second) = (press(presses[0]), press(presses[1]));
+        // Whichever of them is sent first.
+        second.await;
+        first.await;
+        assert_eq!(last_ready_list(&backend), list(after), "{at}");
+        assert_eq!(saved_ready_list(&backend), list(after), "{at}");
+    }
+}
+
+/// What the switches lock is locked for a quick press, too.
+#[tokio::test]
+async fn a_quick_switch_never_goes_past_the_limit_or_takes_the_main_camera() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    let fourth = studio.switch_ready_camera("camera:4", true);
+    let fifth = studio.switch_ready_camera("camera:5", true);
+    let main = studio.switch_ready_camera("camera:1", false);
+    tokio::join!(fourth, fifth, main);
+    let four = ["camera:1", "camera:2", "camera:3", "camera:4"];
+    assert_eq!(last_ready_list(&backend), four);
+    assert_eq!(saved_ready_list(&backend), four);
+}
+
+async fn pick_camera(studio: &Arc<Studio<Scripted>>, id: &str) {
+    let picked = studio.select_source_device(SourceKind::Camera, Some(id));
+    picked.await.unwrap();
+}
+
+/// With two cameras and one switched off, a pick changes the camera and turns
+/// no second one on.
+#[tokio::test]
+async fn a_camera_switched_off_stays_off_after_a_pick() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio
+        .set_ready_cameras(&["camera:1".to_string()])
+        .await
+        .unwrap();
+    for camera in ["camera:2", "camera:1", "camera:2"] {
+        pick_camera(&studio, camera).await;
+        assert_eq!(camera_in_use(&studio), camera);
+        assert!(last_ready_list(&backend).is_empty(), "{camera}");
+        assert!(saved_ready_list(&backend).is_empty(), "{camera}");
+    }
+}
+
+/// The same with the list an older version saved: the main camera alone.
+#[tokio::test]
+async fn a_saved_list_of_the_main_camera_alone_turns_nothing_on() {
+    let (backend, _) = cameras_studio(&["camera:1"]).await;
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.start_scene_captures().await;
+    pick_camera(&studio, "camera:2").await;
+    assert!(saved_ready_list(&backend).is_empty());
+    let script = backend.script.lock().unwrap();
+    let sent = script.ready_lists.iter();
+    assert!(sent.clone().all(|list| list["cameras"] == json!([])));
 }
 
 /// A cut while another scene is going on: until that one is on, the app would
@@ -4383,16 +4470,13 @@ async fn a_change_of_the_ready_cameras_never_fails_without_a_word() {
     let mut notices = studio.notices();
     let lists = || backend.script.lock().unwrap().ready_lists.len();
     let before = lists();
-    let kept = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
     backend.with(|script| script.ready_refusals = 1);
-    studio
-        .choose_ready_cameras(&kept(&["camera:1", "camera:2", "camera:3"]))
-        .await;
+    studio.switch_ready_camera("camera:3", true).await;
     assert_eq!(lists(), before + 2);
     assert!(said(&mut notices).is_empty());
-    // Down to one camera too: the others would stay open.
+    // Off too: the camera would stay open.
     backend.with(|script| script.ready_refusals = 9);
-    studio.choose_ready_cameras(&kept(&["camera:1"])).await;
+    studio.switch_ready_camera("camera:3", false).await;
     assert_eq!(lists(), before + 5);
     let titles: Vec<String> = said(&mut notices)
         .into_iter()
