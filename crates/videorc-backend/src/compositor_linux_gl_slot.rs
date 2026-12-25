@@ -40,11 +40,9 @@ const PAUSES: [Duration; 6] = [
 ];
 /// How long a worker may have nothing to practise on. One that has drawn then
 /// forgets its pictures. One that has not is closed: until its first picture
-/// the probe sentinel is armed, and an engine that ends then locks the chip
-/// out.
+/// the probe sentinel is armed, and an engine that is killed then locks the
+/// chip out.
 const IDLE_FOR: Duration = Duration::from_secs(1);
-/// What the end of a run waits for a worker that is still opening.
-const OPENING_AT_THE_END: Duration = Duration::from_millis(500);
 /// This long without a loss, and the next pause is the first one again.
 const GOOD_FOR: Duration = Duration::from_secs(300);
 
@@ -117,7 +115,8 @@ impl<W> Warming<W> {
     fn end_round(&mut self) {
         self.awake = false;
         self.good = 0;
-        self.outdone_in_a_row = 0;
+        self.outdone_pictures = 0;
+        self.spent = Duration::ZERO;
         self.owes_clear = true;
     }
 }
@@ -146,14 +145,16 @@ struct Warming<W> {
     /// be slow for a reason that says nothing about the scene.
     awake: bool,
     good: u32,
-    /// Practice pictures in a row that were quick, but not good.
-    outdone_in_a_row: u32,
+    /// Practice pictures of this round that were quick, but not good. Good
+    /// ones in between do not take them back, or a chip that is now a little
+    /// quicker and now a little slower would practise for ever.
+    outdone_pictures: u32,
     outdone: Option<Outdone>,
     /// It has drawn a picture, however long that took.
     proven: bool,
     /// When it was last without a practice picture to draw.
     idle_since: Instant,
-    /// Spent on slow practice pictures.
+    /// Spent on slow practice pictures of this round.
     spent: Duration,
     /// The worker still has to be told to forget its pictures.
     owes_clear: bool,
@@ -227,6 +228,7 @@ impl<W: ChipWorker> std::fmt::Debug for LinuxGlCompositorSlot<W> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LinuxGlCompositorSlot")
             .field("state", &self.state.name())
+            .field("off", &self.off_reason())
             .field("lost", &self.lost)
             .field("losses", &self.losses)
             .field("privacy_generation", &self.privacy_generation)
@@ -235,17 +237,17 @@ impl<W: ChipWorker> std::fmt::Debug for LinuxGlCompositorSlot<W> {
 }
 
 impl<W: ChipWorker> Drop for LinuxGlCompositorSlot<W> {
-    /// The end of a run waits a moment for a worker that draws, as ever. One
-    /// that has not drawn yet is waited for too: the engine may be about to
-    /// end, and its probe sentinel must not outlive a healthy chip.
+    /// The end of a run waits a moment for a worker that draws, as ever, and
+    /// for no other: the next run may be waiting to start. What the end of the
+    /// engine has to wait for is `leave_no_probe_behind`'s.
     fn drop(&mut self) {
         match std::mem::replace(&mut self.state, ChipState::Unopened) {
             ChipState::On { worker, .. } => worker.close(),
-            ChipState::Warming(warming) if warming.proven => warming.worker.abandon(),
-            ChipState::Warming(warming) => warming.worker.close(),
+            ChipState::Warming(warming) => warming.worker.abandon(),
+            // One that comes later is closed by the thread that opened it.
             ChipState::Opening(opening) => {
-                if let Ok(Ok(worker)) = opening.recv_timeout(OPENING_AT_THE_END) {
-                    worker.close();
+                if let Ok(Ok(worker)) = opening.try_recv() {
+                    worker.abandon();
                 }
             }
             ChipState::Unopened | ChipState::Resting { .. } | ChipState::Off(_) => {}
@@ -266,6 +268,14 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             present: [false; 2],
             privacy: (false, 0),
             privacy_generation: 0,
+        }
+    }
+
+    /// Why the chip is never tried again.
+    pub(super) fn off_reason(&self) -> Option<GpuFallbackReason> {
+        match self.state {
+            ChipState::Off(reason) => Some(reason),
+            _ => None,
         }
     }
 
@@ -332,7 +342,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         scene_at: None,
                         awake: false,
                         good: 0,
-                        outdone_in_a_row: 0,
+                        outdone_pictures: 0,
                         outdone: None,
                         proven: false,
                         idle_since: now,
@@ -378,15 +388,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         PracticeOutcome::Drawn if !warming.awake => warming.awake = true,
                         PracticeOutcome::Drawn if answer.took <= limit => {
                             warming.good += 1;
-                            warming.outdone_in_a_row = 0;
                         }
                         PracticeOutcome::Drawn if answer.took <= PRACTICE_SLOW => {
                             warming.good = 0;
-                            warming.outdone_in_a_row += 1;
+                            warming.outdone_pictures += 1;
                         }
                         PracticeOutcome::Drawn => {
                             warming.good = 0;
-                            warming.outdone_in_a_row = 0;
                             warming.spent += answer.took;
                         }
                         PracticeOutcome::Rejected => {
@@ -404,9 +412,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     self.lose(now, ChipLoss::new(ChipLimit::Practice, spent));
                 } else if warming.good >= GOOD_PRACTICES {
                     self.take_over(now);
-                } else if warming.outdone_in_a_row >= GOOD_PRACTICES {
+                } else if warming.outdone_pictures >= GOOD_PRACTICES {
                     warming.end_round();
-                    warming.spent = Duration::ZERO;
                     warming.outdone = Some(Outdone {
                         until: now + OUTDONE_FOR,
                         scene: warming.scene.clone(),
@@ -594,7 +601,7 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         && slot.rejected.is_some()
         && slot.rejected == Some(scene_shape(canvas, &layers))
     {
-        return slot.processor();
+        return LinuxGlComposeOutcome::UseCpu;
     }
     let privacy_generation = slot.privacy_generation;
     let (worker, pictures) = match &mut slot.state {
@@ -656,13 +663,6 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
 impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     pub(super) fn is_unopened(&self) -> bool {
         matches!(self.state, ChipState::Unopened)
-    }
-
-    pub(super) fn off_reason(&self) -> Option<GpuFallbackReason> {
-        match self.state {
-            ChipState::Off(reason) => Some(reason),
-            _ => None,
-        }
     }
 
     pub(super) fn is_resting(&self) -> bool {

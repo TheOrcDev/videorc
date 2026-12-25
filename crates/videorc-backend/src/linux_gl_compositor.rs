@@ -198,7 +198,7 @@ pub(crate) struct GpuLayer {
     /// x, y, width, height in top-down canvas pixels.
     pub(crate) dest_rect: [i32; 4],
     /// Origin and extent in top-down source pixels, before normalization.
-    pub(crate) src_pixel_rect: [f32; 4],
+    pub(crate) src_pixel_rect: [f64; 4],
     pub(crate) mirror_x: bool,
     pub(crate) bilinear: bool,
     pub(crate) mask: GpuLayerMask,
@@ -372,6 +372,71 @@ impl Drop for WorkerLease {
 
 static COMPOSITOR_CLEANUP: LazyLock<Arc<CleanupTracker>> = LazyLock::new(Default::default);
 
+/// How many workers have a probe sentinel armed: from before the driver is
+/// opened until the first picture, or until the worker is gone.
+#[derive(Debug, Default)]
+struct ArmedProbes {
+    state: Mutex<ArmedState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ArmedState {
+    armed: usize,
+    ending: bool,
+}
+
+impl ArmedProbes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ArmedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `None` once the engine is ending: no sentinel is armed any more.
+    fn arm(self: &Arc<Self>) -> Option<Armed> {
+        let mut state = self.lock();
+        if state.ending {
+            return None;
+        }
+        state.armed += 1;
+        Some(Armed(Arc::clone(self)))
+    }
+
+    /// Refuse new ones and wait for the others. False when one is left.
+    fn end(&self, limit: Duration) -> bool {
+        let mut state = self.lock();
+        state.ending = true;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| state.armed > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.armed == 0
+    }
+}
+
+struct Armed(Arc<ArmedProbes>);
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        self.0.lock().armed -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+static ARMED_PROBES: LazyLock<Arc<ArmedProbes>> = LazyLock::new(Default::default);
+
+/// The last thing the engine does with the chip, after every run has ended. A
+/// probe sentinel that outlives the engine locks the chip out at the next
+/// start, so a worker that is opening or closing gets the time to clear its
+/// own. The end of a run does not wait for that: a run that takes 2 s to end
+/// has the next recording refused.
+pub(crate) fn leave_no_probe_behind() {
+    if !ARMED_PROBES.end(STARTUP_TIMEOUT + TEARDOWN_TIMEOUT) {
+        tracing::warn!("The graphics chip did not answer before the engine ended");
+    }
+}
+
 /// Which limit the graphics chip passed, as the log names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChipLimit {
@@ -470,8 +535,8 @@ enum ChipWait {
     /// wait for it.
     Shown,
     /// A practice picture: until [`PRACTICE_LIMIT`] after it was handed over,
-    /// all its waits together, or until its worker is let go. An engine that
-    /// ends must not find the probe sentinel still armed by it.
+    /// all its waits together, or until its worker is let go: the engine may
+    /// be ending, and waits for its sentinel ([`leave_no_probe_behind`]).
     Practice {
         asked_at: Instant,
         let_go: Arc<AtomicBool>,
@@ -841,6 +906,9 @@ fn run_worker(
         })
     })?;
     let quarantine = compositor_quarantine();
+    let Some(armed) = ARMED_PROBES.arm() else {
+        return Err(OpenFailure::Lost(ChipLoss::error("the engine is ending")));
+    };
     let probe = quarantine
         .begin_probe(&node, "linux-gpu-compositor-gles")
         .map_err(|error| {
@@ -848,7 +916,8 @@ fn run_worker(
                 "could not arm the probe sentinel: {error}"
             )))
         })?;
-    let mut startup_probe = Some(probe);
+    // In this order: the sentinel is gone before it is said to be.
+    let mut startup_probe = Some((probe, armed));
     let context = HeadlessGlesContext::open(&node.path).map_err(|detail| {
         tracing::warn!(%detail, "Could not open compositor EGL context");
         OpenFailure::Final(GpuFallbackReason::NoHardware)
@@ -868,10 +937,12 @@ fn run_worker(
         }
         let result = state.render(request, &wait);
         if result.is_ok()
-            && let Some(probe) = startup_probe.take()
-            && let Err(error) = probe.finish()
+            && let Some((probe, armed)) = startup_probe.take()
         {
-            tracing::warn!(%error, "Could not clear the compositor probe sentinel");
+            if let Err(error) = probe.finish() {
+                tracing::warn!(%error, "Could not clear the compositor probe sentinel");
+            }
+            drop(armed);
         }
         result
     };
@@ -950,16 +1021,27 @@ uniform vec2 extent;
 uniform float radius;
 uniform bool mirrorX, bgra, opaque, premult, cpuScene, linearSample, keyed;
 uniform vec3 look;
+// The source column (row) for each one of the layer: see Axis.
+uniform highp sampler2D columns, rows;
 in highp vec2 local;
 out vec4 color;
+float listed(highp sampler2D list, float at) {
+    int i = int(at);
+    vec2 bytes = floor(texelFetch(list, ivec2(i & 2047, i >> 11), 0).rg * 255.0 + 0.5);
+    return bytes.x + bytes.y * 256.0;
+}
 void main() {
     vec2 halfSize = extent * 0.5;
-    vec2 distanceFromCenter = abs((local - 0.5) * extent);
+    // Whole pixels and squares, as SceneMaskTester has it: no root is rounded
+    // for one that lies right on the edge.
+    vec2 fromCenter = abs(floor(local * extent) + 0.5 - halfSize);
     if (radius < 0.0) {
-        if (length(distanceFromCenter) > min(halfSize.x, halfSize.y)) discard;
+        float r = min(halfSize.x, halfSize.y);
+        if (dot(fromCenter, fromCenter) > r * r) discard;
     } else if (radius > 0.0) {
         float r = min(radius, min(halfSize.x, halfSize.y));
-        if (length(max(distanceFromCenter - halfSize + r, 0.0)) > r) discard;
+        vec2 corner = max(fromCenter - halfSize + r, 0.0);
+        if (dot(corner, corner) > r * r) discard;
     }
     vec2 uv = vec2(mirrorX ? 1.0-local.x : local.x, local.y);
     vec2 size = vec2(textureSize(src, 0));
@@ -976,7 +1058,7 @@ void main() {
             vec2 mid = (lo + hi) * 0.5;
             uv = (clamp(pos, min(lo, mid), max(hi, mid)) + 0.5) / size;
         } else {
-            uv = (floor(origin + index * span / extent) + 0.5) / size;
+            uv = (vec2(listed(columns, index.x), listed(rows, index.y)) + 0.5) / size;
         }
         if (mirrorX) uv.x = 1.0 - uv.x;
     }
@@ -1966,12 +2048,56 @@ struct Renderer<'g> {
     sources: VecDeque<(SourceKey, Texture<'g>)>,
     cache_bytes: u64,
     keyed_cache: VecDeque<(KeyedCacheKey, Target<'g>)>,
+    /// They hold numbers and nothing of a picture, so a clearing leaves them.
+    axis_lists: VecDeque<(Axis, Texture<'g>)>,
     key_scratch: KeyScratch<'g>,
     generation: Option<u64>,
     scene: Option<Target<'g>>,
     // Luma, chroma (reused for U and V), and preview.
     targets: [Option<Target<'g>>; 3],
     pbos: [PackBuffer<'g>; 2],
+}
+
+/// The columns (or rows) of a layer that is not read bilinear. Where one falls
+/// exactly between two of the source, rounding decides which is shown, and a
+/// chip rounds in another place than the processor: single rows of a screen
+/// then jump when one takes over from the other. So the processor's own rule
+/// makes a list, and the chip reads from it.
+#[derive(Clone, Copy, PartialEq)]
+struct Axis {
+    origin: f64,
+    span: f64,
+    extent: u32,
+    source_len: u32,
+}
+
+/// Columns in one row of a list; every GLES 3 chip takes a texture this wide.
+const AXIS_LIST_WIDTH: u32 = 2048;
+/// Two for each layer that is not read bilinear, and some to spare.
+const AXIS_LISTS: usize = 32;
+
+impl Axis {
+    /// Four bytes for each: low, high, and two that are not used.
+    fn list(self) -> (Size, Vec<u8>) {
+        let size = (
+            AXIS_LIST_WIDTH,
+            self.extent.div_ceil(AXIS_LIST_WIDTH).max(1),
+        );
+        let mut bytes = Vec::with_capacity(rgba_bytes(size) as usize);
+        for at in 0..self.extent {
+            let source = crate::compositor::map_source_axis(
+                at,
+                0,
+                self.extent,
+                self.origin,
+                self.span,
+                self.source_len,
+            );
+            bytes.extend(source.unwrap_or(0).to_le_bytes());
+        }
+        bytes.resize(rgba_bytes(size) as usize, 0);
+        (size, bytes)
+    }
 }
 
 struct PreparedLayer {
@@ -2033,6 +2159,8 @@ impl<'g> Renderer<'g> {
                 "cpuScene",
                 "linearSample",
                 "keyed",
+                "columns",
+                "rows",
             ],
         )?;
         let pack = Program::new(gl, PACK, &["rect", "plane", "cpuScene"])?;
@@ -2061,6 +2189,7 @@ impl<'g> Renderer<'g> {
             sources: VecDeque::new(),
             cache_bytes: 0,
             keyed_cache: VecDeque::new(),
+            axis_lists: VecDeque::new(),
             key_scratch: KeyScratch::default(),
             generation: None,
             scene: None,
@@ -2441,14 +2570,48 @@ impl<'g> Renderer<'g> {
         Ok(result)
     }
 
+    fn axis_list(&mut self, axis: Axis) -> Result<glow::Texture, String> {
+        let list = match self.axis_lists.iter().position(|(known, _)| *known == axis) {
+            Some(index) => self.axis_lists.remove(index).expect("a known list").1,
+            None => {
+                let (size, bytes) = axis.list();
+                Texture::new(self.gl, size, Some(&bytes))?
+            }
+        };
+        let name = list.name;
+        self.axis_lists.push_back((axis, list));
+        while self.axis_lists.len() > AXIS_LISTS {
+            self.axis_lists.pop_front();
+        }
+        Ok(name)
+    }
+
     fn draw_layer(
-        &self,
+        &mut self,
         layer: &GpuLayer,
         texture: glow::Texture,
         keyed_size: Option<Size>,
         canvas: Size,
-    ) {
+    ) -> Result<(), String> {
         let gl = self.gl;
+        let rect = layer.src_pixel_rect.map(|n| n as f32);
+        let lists = if layer.bilinear || keyed_size.is_some() {
+            None
+        } else {
+            let [x, y, width, height] = layer.src_pixel_rect;
+            let mut list = |origin, span, extent: i32, source_len| {
+                self.axis_list(Axis {
+                    origin,
+                    span,
+                    extent: extent.max(0) as u32,
+                    source_len,
+                })
+            };
+            Some([
+                list(x, width, layer.dest_rect[2], layer.source.width)?,
+                list(y, height, layer.dest_rect[3], layer.source.height)?,
+            ])
+        };
         let [x, y, w, h] = layer.dest_rect.map(|n| n as f32);
         self.draw.bind([
             x / canvas.0 as f32,
@@ -2470,17 +2633,12 @@ impl<'g> Renderer<'g> {
             let sx = size.0 as f32 / layer.source.width as f32;
             let sy = size.1 as f32 / layer.source.height as f32;
             (
-                [
-                    layer.src_pixel_rect[0] * sx,
-                    layer.src_pixel_rect[1] * sy,
-                    layer.src_pixel_rect[2] * sx,
-                    layer.src_pixel_rect[3] * sy,
-                ],
+                [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy],
                 true,
                 true,
             )
         } else {
-            (layer.src_pixel_rect, layer.bilinear, false)
+            (rect, layer.bilinear, false)
         };
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
@@ -2504,8 +2662,17 @@ impl<'g> Renderer<'g> {
             ] {
                 gl.uniform_1_i32(self.draw.at(name), i32::from(flag));
             }
+            if let Some([columns, rows]) = lists {
+                for (unit, name, list) in [(1, "columns", columns), (2, "rows", rows)] {
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(list));
+                    gl.uniform_1_i32(self.draw.at(name), unit as i32);
+                }
+                gl.active_texture(glow::TEXTURE0);
+            }
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
+        Ok(())
     }
 
     fn target(
@@ -2620,7 +2787,7 @@ impl<'g> Renderer<'g> {
                 item.texture,
                 item.keyed_size,
                 canvas,
-            );
+            )?;
         }
         drop(transient_targets);
         drop(transient_sources);
@@ -2893,7 +3060,7 @@ mod tests {
                 pixels: Arc::new(pixels),
             },
             dest_rect: [0, 0, size.0 as i32, size.1 as i32],
-            src_pixel_rect: [0.0, 0.0, size.0 as f32, size.1 as f32],
+            src_pixel_rect: [0.0, 0.0, f64::from(size.0), f64::from(size.1)],
             mirror_x: false,
             bilinear: false,
             mask: GpuLayerMask::None,
@@ -3114,6 +3281,54 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_ends_only_once_no_probe_is_armed() {
+        let probes = Arc::new(ArmedProbes::default());
+        // One worker clears its sentinel after 700 ms, one never does.
+        let (slow, stuck) = (probes.arm().unwrap(), probes.arm().unwrap());
+        let cleared = Arc::new(AtomicBool::new(false));
+        let clearing = {
+            let cleared = cleared.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(700));
+                cleared.store(true, Ordering::SeqCst);
+                drop(slow);
+            })
+        };
+        assert!(!probes.end(Duration::from_millis(20)), "both are armed");
+        assert!(probes.arm().is_none(), "an engine that ends arms no more");
+        drop(stuck);
+        assert!(probes.end(Duration::from_secs(20)));
+        assert!(cleared.load(Ordering::SeqCst), "it did not wait");
+        clearing.join().unwrap();
+        // Nothing armed, nothing to wait for.
+        assert!(ArmedProbes::default().end(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_worker_is_armed_until_its_first_picture() {
+        let Some(_guard) = hardware_test_guard() else {
+            return;
+        };
+        let armed = || ARMED_PROBES.lock().armed;
+        for draws in [true, false] {
+            assert_eq!(armed(), 0);
+            let mut worker = LinuxGlCompositor::start().unwrap();
+            assert_eq!(armed(), 1);
+            if draws {
+                worker.composite(small_request(1)).unwrap();
+                assert_eq!(armed(), 0);
+            }
+            worker.abandon();
+            soon(|| (armed() == 0).then_some(()));
+            assert!(
+                COMPOSITOR_CLEANUP
+                    .acquire(Duration::from_secs(20))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn a_practice_picture_may_take_far_longer_than_a_shown_one() {
         let practice = |asked_at| ChipWait::Practice {
             asked_at,
@@ -3163,8 +3378,8 @@ mod tests {
 
     #[test]
     fn a_worker_that_is_let_go_stops_waiting_for_its_practice_picture() {
-        // `close` is the end of a run, and may be the end of the engine: the
-        // probe sentinel goes with the worker, so the worker has to go.
+        // It may be the end of the engine: the probe sentinel goes with the
+        // worker, so the worker has to go.
         for close in [true, false] {
             let cleanup = Arc::new(CleanupTracker::default());
             let (waiting, is_waiting) = mpsc::channel();

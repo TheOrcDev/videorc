@@ -15309,10 +15309,10 @@ fn linux_layer(
             fit.height.try_into().ok()?,
         ],
         src_pixel_rect: [
-            fit.source_x as f32,
-            fit.source_y as f32,
-            fit.source_width as f32,
-            fit.source_height as f32,
+            fit.source_x,
+            fit.source_y,
+            fit.source_width,
+            fit.source_height,
         ],
         mirror_x: options.mirror_x,
         bilinear: chroma_key.is_some() || (options.linear && cpu_fit_is_scaled(&fit)),
@@ -18506,7 +18506,7 @@ fn map_source_pixel(
 /// computes each column once per frame and each row once per row instead of
 /// two divides, a floor and a clamp for every output pixel (Linux plan 0014:
 /// the 1080p CPU compositor rendered 8 fps at ~470 % on ogre).
-fn map_source_axis(
+pub(crate) fn map_source_axis(
     dest: u32,
     fit_origin: i64,
     fit_extent: u32,

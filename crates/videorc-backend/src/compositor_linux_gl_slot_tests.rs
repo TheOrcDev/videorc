@@ -42,11 +42,14 @@ struct Chip {
     now: Option<Instant>,
 }
 
+/// Where the answer to one opening goes.
+type Opener = mpsc::Sender<Result<FakeWorker, OpenFailure>>;
+
 /// The chip outlives its workers, so a test can look at it at any time.
 #[derive(Clone, Default)]
 struct Bench {
     chip: Arc<Mutex<Chip>>,
-    opening: Arc<Mutex<Vec<mpsc::Sender<Result<FakeWorker, OpenFailure>>>>>,
+    opening: Arc<Mutex<Vec<Opener>>>,
 }
 
 struct FakeWorker(Arc<Mutex<Chip>>);
@@ -658,27 +661,94 @@ fn something_on_top() -> Vec<ChromeQuad> {
 }
 
 #[test]
-fn the_end_of_a_run_never_leaves_an_unproven_chip_behind() {
-    // (practice pictures drawn, let go at once, closed and waited for)
-    for (drawn, abandoned, closed) in [(0, 0, 1), (1, 1, 0)] {
-        let mut run = Loop::new();
-        run.tick();
-        run.bench.answer_opening(Ok(()));
-        for _ in 0..=drawn {
-            run.tick();
-        }
+fn the_end_of_a_run_waits_only_for_a_worker_that_draws() {
+    let ends = |run: Loop| {
         let bench = run.bench.clone();
+        let since = Instant::now();
         drop(run);
+        assert!(since.elapsed() < ms(400), "it waited for the chip");
         let chip = bench.chip();
-        assert_eq!((chip.abandoned, chip.closed), (abandoned, closed));
-    }
-    // Opened, but the run ended before anyone looked.
+        (chip.abandoned, chip.closed)
+    };
+    assert_eq!(ends(Loop::on_the_chip()), (0, 1));
+    // Still opening, and opened but not looked at yet.
+    let mut run = Loop::new();
+    run.tick();
+    assert_eq!(ends(run), (0, 0));
     let mut run = Loop::new();
     run.tick();
     run.bench.answer_opening(Ok(()));
-    let bench = run.bench.clone();
-    drop(run);
-    assert_eq!(bench.chip().closed, 1);
+    assert_eq!(ends(run), (1, 0));
+    // Before and after its first practice picture.
+    for ticks in [1, 2] {
+        let mut run = Loop::new();
+        run.tick();
+        run.bench.answer_opening(Ok(()));
+        for _ in 0..ticks {
+            run.tick();
+        }
+        assert_eq!(ends(run), (1, 0));
+    }
+}
+
+#[test]
+fn a_chip_about_as_quick_as_the_processor_does_not_practise_for_ever() {
+    let mut run = Loop::new();
+    run.tick();
+    run.bench.answer_opening(Ok(()));
+    // Two good ones, one that is not, and so on.
+    let until = run.now + ms(60_000);
+    while run.now < until {
+        let practised = run.bench.chip().practices.len();
+        run.bench.chip().practice_takes = ms(if practised % 3 == 0 { 20 } else { 9 });
+        assert_eq!(run.tick_drawn_in(ms(4)), Drawn::Processor);
+    }
+    let practised = run.bench.chip().practices.len();
+    assert!((20..=80).contains(&practised), "{practised} in a minute");
+    assert_eq!(run.bench.opened(), 1, "it is no loss");
+}
+
+#[test]
+fn slow_practice_pictures_of_an_earlier_round_do_not_count() {
+    let mut run = Loop::new();
+    run.tick();
+    run.bench.answer_opening(Ok(()));
+    run.bench.chip().practice_takes = ms(700);
+    run.tick();
+    let spent = |run: &Loop| match &run.slot.state {
+        ChipState::Warming(warming) => warming.spent,
+        _ => panic!("the chip was given up"),
+    };
+    // With the one in flight that is 4.9 s of the 5.
+    while spent(&run) < ms(4_000) {
+        run.tick();
+    }
+    // Nothing for the chip to draw for a while, then a slow wake-up picture.
+    run.chrome = something_on_top();
+    let until = run.now + ms(3_000);
+    while run.now < until {
+        run.tick();
+    }
+    assert_eq!(spent(&run), Duration::ZERO);
+    run.chrome.clear();
+    run.tick();
+    run.bench.chip().practice_takes = ms(4);
+    let used = (0..60).any(|_| run.tick() == Drawn::Chip);
+    assert!(used, "the chip never took over");
+    assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 0));
+}
+
+#[test]
+fn a_scene_the_worker_turns_down_is_no_fallback_after_a_loss_either() {
+    let mut run = Loop::on_the_chip();
+    run.bench.chip().fails_with = Some(ChipLoss::new(ChipLimit::Wait, ms(250)));
+    assert_eq!(run.tick(), Drawn::Fallback);
+    run.pause();
+    run.bench.chip().rejects = true;
+    run.bench.answer_opening(Ok(()));
+    assert_eq!(run.tick(), Drawn::Fallback);
+    let last = (0..5).map(|_| run.tick()).last();
+    assert_eq!(last, Some(Drawn::Processor));
 }
 
 #[test]

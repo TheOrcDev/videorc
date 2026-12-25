@@ -589,6 +589,9 @@ fn main() -> Result<()> {
     // an already-safe backend can still exit if a device driver or render
     // owner ignores its cooperative shutdown signal.
     runtime.shutdown_timeout(PROCESS_RUNTIME_BLOCKING_TASK_SHUTDOWN_GRACE);
+    // Before the word reader's turn: it may end the process right there.
+    #[cfg(target_os = "linux")]
+    linux_gl_compositor::leave_no_probe_behind();
     say_point_ocr::leave_if_still_reading(&result);
     result
 }
