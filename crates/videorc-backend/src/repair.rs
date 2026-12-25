@@ -4186,7 +4186,7 @@ mod tests {
         plan_for_times(seconds, &shown_at)
     }
 
-    /// The report on pictures shown at these times, and whether it starts a repair.
+    /// The report on pictures shown at these times, and whether a repair fills them.
     fn plan_for_times(seconds: usize, shown_at: &[f64]) -> (QualityReport, bool) {
         let mut probe = probe_for_strategy();
         let video = probe.video.as_mut().unwrap();
@@ -4194,14 +4194,21 @@ mod tests {
         video.nb_frames = Some(shown_at.len() as u64);
         video.nominal_fps = Some(30.0);
         video.avg_fps = Some(shown_at.len() as f64 / seconds as f64);
+        // As long as the picture and in step with it: a skew is its own repair.
+        probe.audio[0].duration = Some(seconds as f64);
+        probe.audio[0].start_time = Some(0.0);
         let thresholds = QualityThresholds::default();
-        let expectations = QualityExpectations::default();
+        // As the app asks: with the rate the recording was started with.
+        let expectations = QualityExpectations {
+            intended_fps: Some(30.0),
+            ..QualityExpectations::default()
+        };
         let mut report = classify_quality(&probe, &thresholds, &expectations);
         explain_long_picture_holes(&mut report, &probe, &thresholds, &expectations, shown_at);
         assert_eq!(report.verdict, verdict_for(&report.issues));
         let encoder = Some(RepairVideoEncoder::Libx264);
         let plan = select_repair_plan(&report, &probe, &expectations, encoder);
-        (report, plan.is_some())
+        (report, plan.is_some_and(|plan| plan.interpolated))
     }
 
     #[test]
@@ -4216,8 +4223,8 @@ mod tests {
                     if (longest_seconds - 0.7).abs() < 1.0e-6
             ));
         }
-        // Both sides of the limit: 9 pictures are 0.3 s, 10 are more.
-        assert!(plan_for_holes(8, &[(100, 9)]).1);
+        // Both sides of the limit: 8 pictures are 0.27 s, 10 are 0.33 s.
+        assert!(plan_for_holes(8, &[(100, 8)]).1);
         assert!(!plan_for_holes(8, &[(100, 10)]).1);
         // Two long holes are no reason either.
         assert!(!plan_for_holes(12, &[(60, 15), (200, 30)]).1);
