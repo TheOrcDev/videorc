@@ -58767,8 +58767,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
     /// The scene graph for one screen source at `transform` on a 128x72
     /// canvas, run on the fixture picture in a real FFmpeg, and the samples
-    /// read back; skips with a line where FFmpeg is not on PATH (the Rust CI
-    /// job).
+    /// read back; skips with a line where there is no FFmpeg.
     fn ffmpeg_draws_the_screen_fixture(
         name: &str,
         transform: crate::protocol::SceneTransform,
@@ -58778,16 +58777,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             SOURCE_HEIGHT, SOURCE_WIDTH, sample_pixel, source_bgra,
         };
         use std::io::Write as _;
-        let ffmpeg_runs = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !ffmpeg_runs {
-            eprintln!("{name}: skipped, ffmpeg is not on PATH");
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let (width, height) = (128_u32, 72_u32);
         let mut params = base_params(true, false);
         params.output.video.width = width;
@@ -58817,7 +58809,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             },
             &params,
         );
-        let mut child = std::process::Command::new("ffmpeg")
+        let mut child = std::process::Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo"])
             .args(["-pix_fmt", "bgra", "-framerate", "30", "-video_size"])
             .arg(format!("{SOURCE_WIDTH}x{SOURCE_HEIGHT}"))
