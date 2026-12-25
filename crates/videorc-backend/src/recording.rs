@@ -53594,8 +53594,8 @@ mod tests {
         }
     }
 
-    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves (CI has none), so
-    /// it is ignored. `smoke:recording-studio` runs it with
+    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves, so it is
+    /// ignored; the Linux gates run it by name. `smoke:recording-studio` runs it with
     /// `VIDEORC_BUNDLED_FFMPEG_PATH` pinned to the bundled LGPL binary: a
     /// PATH ffmpeg with GPL `eq` is how 0.18.0 shipped a chain the bundle
     /// refused (`No such filter: 'eq'`).
@@ -60301,7 +60301,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// `true` when `ffmpeg` and `ffprobe` run and `ffmpeg` ships an H.264
-    /// encoder; otherwise the real-file test logs a skip line and returns.
+    /// encoder; otherwise the real-file test logs a skip line and returns, or
+    /// fails where FFmpeg is required.
     fn plan200_ffmpeg_available(test: &str) -> bool {
         let runs = |tool: &str| {
             std::process::Command::new(tool)
@@ -60312,7 +60313,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 .is_ok_and(|status| status.success())
         };
         if !(runs("ffmpeg") && runs("ffprobe")) {
-            eprintln!("{test}: skipped, ffmpeg/ffprobe are not on PATH");
+            crate::ffmpeg::for_tests::skip(&format!("{test}: ffmpeg/ffprobe are not on PATH"));
             return false;
         }
         crate::repair::test_h264_encode_args("ffmpeg", test).is_some()
@@ -60555,8 +60556,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// Exercises FFmpeg's actual `-n` behavior against the production argument
-    /// builder. Ignored in default CI because the Rust test job deliberately
-    /// has no FFmpeg dependency; run explicitly on recording-studio hosts.
+    /// builder. Ignored because it needs FFmpeg on PATH; the Linux gates run it
+    /// by name.
     #[tokio::test]
     #[ignore = "spawns ffmpeg and writes media; run with --ignored"]
     async fn real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output() {
