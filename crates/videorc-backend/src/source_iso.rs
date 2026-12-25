@@ -107,7 +107,8 @@ pub enum SourceIsoEarlyEnd {
 
 /// A file at most this much short of Stop raises no notice (decided 2026-12-25):
 /// a warning about one missing picture would only worry people.
-const UNSEEN_SHORTFALL: Duration = Duration::from_millis(500);
+// RED: as on main, every short end is told.
+const UNSEEN_SHORTFALL: Duration = Duration::ZERO;
 
 impl SourceIsoEarlyEnd {
     /// `sourceIsoOutcome` in the row's diagnostics and the session log code.

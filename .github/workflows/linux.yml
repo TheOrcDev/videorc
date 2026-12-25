@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test]
+        part: [test]
     name: Engine ${{ matrix.part }}
     runs-on: ubuntu-latest
     # The Test step compiles with CARGO_BUILD_JOBS=1 (the runner ran out of

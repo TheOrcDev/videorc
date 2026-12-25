@@ -2654,6 +2654,8 @@ fn end_iso_video_short_of_stop(
     ));
     if tick == IsoTerminalVideoTick::TimedOut
         && let Some(member) = member
+        // RED: as on main, only the main recording may end short.
+        && member.role == source_iso_batch::COMBINED
         && submitted > 0
         && missing <= ISO_STOP_SHORTFALL_LIMIT
         && read_encoder_bridge_terminal_failure(terminal_failure).is_none()

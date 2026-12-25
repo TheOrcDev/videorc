@@ -6527,7 +6527,8 @@ impl SeparateRest {
             .unwrap_or_else(|p| p.into_inner())
             .source_taps
             .clone()
-            .filter(|taps| taps.any_open());
+            // RED: as on main, the sound ends with the main recording.
+            .filter(|taps| taps.any_open() && std::hint::black_box(false));
         let Some(taps) = taps else {
             return Err(main_end);
         };
