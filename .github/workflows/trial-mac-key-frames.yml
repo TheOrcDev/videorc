@@ -18,14 +18,14 @@ jobs:
           - {
               name: key-frames-encoder,
               ref: 66ce89608088f4edb3e8e4e1bfef2649506810f1,
-              part: encoder,
+              part: encoder
             }
     env:
-      RUST_MIN_STACK: "8388608"
-      VIDEORC_SMOKE_HOST_LOCK: "0"
-      VIDEORC_SMOKE_MEMORY_CHECK: "0"
-      VIDEORC_SMOKE_BUILD_SLOTS: "0"
-      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: "3000000"
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
     steps:
       # The tree itself, without this workflow file: the script tests read the real workflow set.
       - uses: actions/checkout@v4
@@ -46,7 +46,7 @@ jobs:
           run_install: false
       - uses: actions/setup-node@v4
         with:
-          node-version: "24.6.0"
+          node-version: '24.6.0'
           cache: pnpm
       - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
         run: |
@@ -73,7 +73,7 @@ jobs:
         if: ${{ matrix.part == 'encoder' }}
         timeout-minutes: 150
         env:
-          CARGO_INCREMENTAL: "1"
+          CARGO_INCREMENTAL: '1'
           EVIDENCE: ${{ runner.temp }}/evidence
         run: |
           set +e -uo pipefail
