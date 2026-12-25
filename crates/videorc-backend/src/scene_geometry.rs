@@ -1,3 +1,5 @@
+use rayon::prelude::*;
+
 use crate::protocol::{
     ArrangementMode, CameraAspect, CameraCorner, CameraFit, CameraShape, CameraSize,
     CameraTransform, CameraTransformMode, EffectiveSceneBackground, LayoutPreset, LayoutSettings,
@@ -706,6 +708,7 @@ impl ChromaKeyEdges {
     /// Whether source texel (`x`, `y`) of a `width`×`height` frame survives;
     /// its centre is tested, like the shaders test the sample position.
     #[inline]
+    #[cfg(test)]
     pub fn keeps_texel(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
         if self.is_none() {
             return true;
@@ -713,6 +716,21 @@ impl ChromaKeyEdges {
         let u = (f64::from(x) + 0.5) / f64::from(width.max(1));
         let v = (f64::from(y) + 0.5) / f64::from(height.max(1));
         self.keeps_uv(u, v)
+    }
+
+    /// [`Self::keeps_texel`] for a whole picture: which columns and which
+    /// rows are kept. A texel is kept when both are.
+    pub fn kept_columns_and_rows(&self, width: u32, height: u32) -> (Vec<bool>, Vec<bool>) {
+        let [u_min, v_min, u_max, v_max] = self.kept_uv();
+        let axis = |len: u32, min: f64, max: f64| -> Vec<bool> {
+            (0..len)
+                .map(|at| {
+                    let centre = (f64::from(at) + 0.5) / f64::from(len.max(1));
+                    self.is_none() || (centre >= min && centre <= max)
+                })
+                .collect()
+        };
+        (axis(width, u_min, u_max), axis(height, v_min, v_max))
     }
 
     #[inline]
@@ -885,6 +903,7 @@ pub fn chroma_key_alpha(spec: &ChromaKeySpec, r: u8, g: u8, b: u8) -> u8 {
 /// [`chroma_key_alpha`] for a colour in 0..=255 units that may be fractional
 /// (the neighbourhood mean). This f64 form is the reference the CPU path
 /// calls and the Metal and D3D11 shaders mirror in f32.
+#[cfg(test)]
 pub fn chroma_key_alpha_rgb(spec: &ChromaKeySpec, rgb: [f64; 3]) -> u8 {
     let Some((dir_cb, dir_cr)) = spec.key_direction() else {
         return 255;
@@ -906,6 +925,80 @@ pub fn chroma_key_alpha_rgb(spec: &ChromaKeySpec, rgb: [f64; 3]) -> u8 {
     };
     let eligibility = ((saturation - floor) / ramp).clamp(0.0, 1.0);
     (255.0 - eligibility * (255.0 - angle_alpha)).round() as u8
+}
+
+/// The key ready to judge a whole picture: `chroma_key_alpha_rgb` for one
+/// spec, the same alpha for every colour.
+///
+/// Almost every pixel is well inside the key's cone or well outside its
+/// ramp. There the cosine alone decides, and the angle (`acos`, the dear part
+/// of the key) is never taken. [`Self::COSINE_MARGIN`] keeps that away from
+/// the two limits: an angle's cosine moves by less than the angle does, so a
+/// cosine past a limit by the margin means an angle past it by at least as
+/// much, far more than all rounding here (about 1e-15).
+pub struct ChromaKeyJudge {
+    /// `None` when the key colour is grey: nothing keys.
+    direction: Option<(f64, f64)>,
+    max_angle_deg: f64,
+    band_deg: f64,
+    /// At or above: inside the cone.
+    cos_inside: f64,
+    /// At or below: past the ramp.
+    cos_outside: f64,
+}
+
+impl ChromaKeyJudge {
+    const COSINE_MARGIN: f64 = 1e-9;
+
+    pub fn new(spec: &ChromaKeySpec) -> Self {
+        let end_deg = spec.max_angle_deg + spec.band_deg.max(0.0);
+        // Outside 0..=180 degrees the cosine turns back: always the angle.
+        let limit = |angle_deg: f64, margin: f64, never: f64| {
+            if (0.0..=180.0).contains(&angle_deg) {
+                angle_deg.to_radians().cos() + margin
+            } else {
+                never
+            }
+        };
+        Self {
+            direction: spec.key_direction(),
+            max_angle_deg: spec.max_angle_deg,
+            band_deg: spec.band_deg,
+            cos_inside: limit(spec.max_angle_deg, Self::COSINE_MARGIN, f64::INFINITY),
+            cos_outside: limit(end_deg, -Self::COSINE_MARGIN, f64::NEG_INFINITY),
+        }
+    }
+
+    #[inline]
+    pub fn alpha(&self, rgb: [f64; 3]) -> u8 {
+        let Some((dir_cb, dir_cr)) = self.direction else {
+            return 255;
+        };
+        let (cb, cr, luma) = key_chroma_and_luma(rgb);
+        let saturation = (cb * cb + cr * cr).sqrt();
+        let (floor, ramp) = chroma_key_saturation_floor(luma);
+        if saturation <= floor {
+            return 255;
+        }
+        let cos_theta = ((cb * dir_cb + cr * dir_cr) / saturation).clamp(-1.0, 1.0);
+        if cos_theta <= self.cos_outside {
+            return 255;
+        }
+        let angle_alpha = if cos_theta >= self.cos_inside {
+            0.0
+        } else {
+            let theta_deg = cos_theta.acos().to_degrees();
+            if theta_deg <= self.max_angle_deg {
+                0.0
+            } else if self.band_deg <= 0.0 || theta_deg >= self.max_angle_deg + self.band_deg {
+                255.0
+            } else {
+                (theta_deg - self.max_angle_deg) / self.band_deg * 255.0
+            }
+        };
+        let eligibility = ((saturation - floor) / ramp).clamp(0.0, 1.0);
+        (255.0 - eligibility * (255.0 - angle_alpha)).round() as u8
+    }
 }
 
 /// Plan 229: the key judges a pixel by its neighbourhood, not alone.
@@ -1061,68 +1154,129 @@ pub fn chroma_key_speck_cell(source_width: u32, source_height: u32, block: u32) 
 /// cells, enclosed windows, dropped cells) in three small kernels.
 pub struct ChromaKeySpecks {
     cell: usize,
-    cells_width: usize,
-    dropped: Vec<bool>,
+    /// `u64`s a row of cells takes; empty `dropped` when nothing is dropped.
+    row_words: usize,
+    /// One bit a cell.
+    dropped: Vec<u64>,
 }
+
+/// Rows of cells one task takes at least: a small picture stays on one
+/// thread.
+const SPECK_ROWS_PER_TASK: usize = 32;
 
 impl ChromaKeySpecks {
     pub fn find(
         width: usize,
         height: usize,
         cell: usize,
-        alpha_at: impl Fn(usize, usize) -> f32,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
+        const RING: usize = CHROMA_KEY_SPECK_RING;
+        const REACH: usize = RING - 1;
         let cell = cell.max(1);
         let (cells_width, cells_height) = (width.div_ceil(cell), height.div_ceil(cell));
+        let row_words = cells_width.div_ceil(64);
+        let nothing = Self {
+            cell,
+            row_words,
+            dropped: Vec::new(),
+        };
+        // No cell has a whole ring inside so small a picture.
+        if cells_width <= 2 * RING || cells_height <= 2 * RING {
+            return nothing;
+        }
         let threshold = CHROMA_KEY_SPECK_KEPT_ALPHA as f32;
-        let mut kept = vec![false; cells_width * cells_height];
-        for y in 0..height {
-            for x in 0..width {
-                if alpha_at(x, y) > threshold {
-                    kept[(y / cell) * cells_width + x / cell] = true;
+        // Kept cells, one bit each, with RING cells before and after every
+        // row. Out past the frame is kept for the ring (it may hide more of
+        // the patch): those bits stay set.
+        let padded_words = (cells_width + 2 * RING).div_ceil(64) + 1;
+        let mut kept = vec![u64::MAX; padded_words * cells_height];
+        kept.par_chunks_mut(padded_words)
+            .with_min_len(SPECK_ROWS_PER_TASK)
+            .enumerate()
+            .for_each(|(cy, row)| {
+                let rows = cy * cell..((cy + 1) * cell).min(height);
+                for cx in 0..cells_width {
+                    let columns = cx * cell..((cx + 1) * cell).min(width);
+                    let is_kept = rows
+                        .clone()
+                        .any(|y| columns.clone().any(|x| alpha_at(x, y) > threshold));
+                    if !is_kept {
+                        row[(cx + RING) / 64] &= !(1 << ((cx + RING) % 64));
+                    }
+                }
+            });
+        // Bit `cx` of the result is the cell `shift - RING` to the right of
+        // `cx`, for the word `word` of a padded row.
+        let shifted = |row: &[u64], word: usize, shift: usize| -> u64 {
+            if shift == 0 {
+                row[word]
+            } else {
+                row[word] >> shift | row[word + 1] << (64 - shift)
+            }
+        };
+        let last_word = match cells_width % 64 {
+            0 => u64::MAX,
+            used => (1 << used) - 1,
+        };
+        // Enclosed: no kept cell on the ring, never closer than RING to the
+        // frame's top or bottom (its left and right are the set bits above).
+        let mut enclosed = vec![0u64; row_words * cells_height];
+        let mut any = false;
+        for cy in RING..cells_height - RING {
+            let kept_row = |y: usize| &kept[y * padded_words..][..padded_words];
+            for word in 0..row_words {
+                let mut on_ring = 0;
+                for shift in 0..=2 * RING {
+                    on_ring |= shifted(kept_row(cy - RING), word, shift)
+                        | shifted(kept_row(cy + RING), word, shift);
+                }
+                for y in cy - REACH..=cy + REACH {
+                    on_ring |= shifted(kept_row(y), word, 0) | shifted(kept_row(y), word, 2 * RING);
+                }
+                let mask = if word + 1 == row_words {
+                    last_word
+                } else {
+                    u64::MAX
+                };
+                let clear = !on_ring & mask;
+                any |= clear != 0;
+                enclosed[cy * row_words + word] = clear;
+            }
+        }
+        if !any {
+            return nothing;
+        }
+        // Dropped: any enclosed cell within REACH, across, then down.
+        let mut across = vec![0u64; row_words * cells_height];
+        for (row, out) in enclosed
+            .chunks_exact(row_words)
+            .zip(across.chunks_exact_mut(row_words))
+        {
+            for (word, out) in out.iter_mut().enumerate() {
+                let here = row[word];
+                let before = if word > 0 { row[word - 1] } else { 0 };
+                let after = row.get(word + 1).copied().unwrap_or(0);
+                *out = here;
+                for shift in 1..=REACH {
+                    *out |= here << shift
+                        | before >> (64 - shift)
+                        | here >> shift
+                        | after << (64 - shift);
                 }
             }
         }
-        let ring = CHROMA_KEY_SPECK_RING as isize;
-        let inside = |x: isize, y: isize| -> bool {
-            x >= 0 && y >= 0 && (x as usize) < cells_width && (y as usize) < cells_height
-        };
-        // Out past the frame is kept for the ring (it may hide more of the
-        // patch) and never an enclosed window.
-        let kept_at = |x: isize, y: isize| -> bool {
-            !inside(x, y) || kept[y as usize * cells_width + x as usize]
-        };
-        let mut enclosed = vec![false; cells_width * cells_height];
-        for cy in 0..cells_height as isize {
-            for cx in 0..cells_width as isize {
-                let ring_is_clear = (-ring..=ring).all(|dy| {
-                    let step = if dy.abs() == ring {
-                        1
-                    } else {
-                        (2 * ring) as usize
-                    };
-                    (-ring..=ring)
-                        .step_by(step)
-                        .all(|dx| !kept_at(cx + dx, cy + dy))
-                });
-                enclosed[cy as usize * cells_width + cx as usize] = ring_is_clear;
-            }
-        }
-        let reach = ring - 1;
-        let mut dropped = vec![false; cells_width * cells_height];
-        for cy in 0..cells_height as isize {
-            for cx in 0..cells_width as isize {
-                dropped[cy as usize * cells_width + cx as usize] = (-reach..=reach).any(|dy| {
-                    (-reach..=reach).any(|dx| {
-                        let (x, y) = (cx + dx, cy + dy);
-                        inside(x, y) && enclosed[y as usize * cells_width + x as usize]
-                    })
-                });
+        let mut dropped = vec![0u64; row_words * cells_height];
+        for (cy, out) in dropped.chunks_exact_mut(row_words).enumerate() {
+            for y in cy.saturating_sub(REACH)..=(cy + REACH).min(cells_height - 1) {
+                for (out, row) in out.iter_mut().zip(&across[y * row_words..]) {
+                    *out |= row;
+                }
             }
         }
         Self {
             cell,
-            cells_width,
+            row_words,
             dropped,
         }
     }
@@ -1130,7 +1284,11 @@ impl ChromaKeySpecks {
     /// Whether keyed texel (`x`, `y`) is dropped.
     #[inline]
     pub fn drops(&self, x: usize, y: usize) -> bool {
-        self.dropped[(y / self.cell) * self.cells_width + x / self.cell]
+        if self.dropped.is_empty() {
+            return false;
+        }
+        let cx = x / self.cell;
+        self.dropped[(y / self.cell) * self.row_words + cx / 64] >> (cx % 64) & 1 != 0
     }
 }
 
@@ -1228,13 +1386,13 @@ impl ChromaKeySpillZone {
         width: usize,
         height: usize,
         cell: usize,
-        alpha_at: impl Fn(usize, usize) -> f32,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
         let cell = cell.max(1);
         let (cells_width, cells_height) =
             (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
         let mut means = vec![0.0f32; cells_width * cells_height];
-        for (index, mean) in means.iter_mut().enumerate() {
+        means.par_iter_mut().enumerate().for_each(|(index, mean)| {
             let (cx, cy) = (index % cells_width, index / cells_width);
             let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
             let mut sum = 0.0f32;
@@ -1245,7 +1403,7 @@ impl ChromaKeySpillZone {
             }
             let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
             *mean = if count > 0.0 { sum / count } else { 1.0 };
-        }
+        });
         let at = |x: isize, y: isize| -> f32 {
             let x = x.clamp(0, cells_width as isize - 1) as usize;
             let y = y.clamp(0, cells_height as isize - 1) as usize;
@@ -1446,7 +1604,7 @@ pub struct ChromaKeyMatte {
     ab: Vec<[f32; 2]>,
     /// The cell means `[I, p]` the fit used, `p` after the temporal
     /// average, and the cells' mean colour `[Cb, Cr]`: the next frame's
-    /// history.
+    /// history. Empty when nobody asked for one.
     means: Vec<[f32; 2]>,
     chroma: Vec<[f32; 2]>,
 }
@@ -1458,8 +1616,8 @@ impl ChromaKeyMatte {
         width: usize,
         height: usize,
         cell: usize,
-        luma_at: impl Fn(usize, usize) -> f32,
-        alpha_at: impl Fn(usize, usize) -> f32,
+        luma_at: impl Fn(usize, usize) -> f32 + Sync,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
         Self::find_after(
             width,
@@ -1469,6 +1627,7 @@ impl ChromaKeyMatte {
             |_, _| [0.0; 2],
             alpha_at,
             None,
+            false,
         )
     }
 
@@ -1477,33 +1636,115 @@ impl ChromaKeyMatte {
     /// it where the guide luma (`luma_at`) and the colour (`chroma_at`,
     /// [`chroma_key_guide_chroma_u8`]) held still
     /// ([`CHROMA_KEY_MATTE_TEMPORAL_KEEP`]). A `previous` of another size or
-    /// cell is ignored; `None` is the frame on its own.
+    /// cell is ignored; `None` is the frame on its own. `keep_history` makes
+    /// this matte good as the next one's `previous`; without either, the
+    /// colour is never read.
+    #[allow(clippy::too_many_arguments)]
     pub fn find_after(
         width: usize,
         height: usize,
         cell: usize,
-        luma_at: impl Fn(usize, usize) -> f32,
-        chroma_at: impl Fn(usize, usize) -> [f32; 2],
-        alpha_at: impl Fn(usize, usize) -> f32,
+        luma_at: impl Fn(usize, usize) -> f32 + Sync,
+        chroma_at: impl Fn(usize, usize) -> [f32; 2] + Sync,
+        alpha_at: impl Fn(usize, usize) -> f32 + Sync,
         previous: Option<&ChromaKeyMatte>,
+        keep_history: bool,
     ) -> Self {
         let cell = cell.max(1);
         let (cells_width, cells_height) =
             (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
-        let cell_count = cells_width * cells_height;
-        // Step 1: cell means of (I, p) and of the colour.
-        let mut means = vec![[0.0f32; 2]; cell_count];
-        let mut chroma = vec![[0.0f32; 2]; cell_count];
-        for (index, (out, out_chroma)) in means.iter_mut().zip(chroma.iter_mut()).enumerate() {
-            let (cx, cy) = (index % cells_width, index / cells_width);
+        // Step 1: a cell's mean of (I, p).
+        let cell_mean = |cx: usize, cy: usize| -> [f32; 2] {
             let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
             let mut sum_i = 0.0f32;
             let mut sum_p = 0.0f32;
-            let mut sum_c = [0.0f32; 2];
             for y in cy * cell..y_end {
                 for x in cx * cell..x_end {
                     sum_i += luma_at(x, y);
                     sum_p += alpha_at(x, y);
+                }
+            }
+            let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
+            if count > 0.0 {
+                [sum_i / count, sum_p / count]
+            } else {
+                [0.0; 2]
+            }
+        };
+        let (means, chroma) = if previous.is_some() || keep_history {
+            Self::history_after(
+                (width, height),
+                (cells_width, cells_height),
+                cell,
+                &cell_mean,
+                chroma_at,
+                previous,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Step 2: box-mean (I, p, I^2, I*p) over (2*R + 1)^2 cells via
+        // separable 1D box passes (mathematically identical to the Metal
+        // 2D kernel and O(1) in radius per cell).
+        let eps = CHROMA_KEY_MATTE_EPSILON as f32;
+        let raw_ab = box_mean_rows::<4, 2>(
+            cells_width,
+            cells_height,
+            |cy, row| {
+                for (cx, out) in row.iter_mut().enumerate() {
+                    let [i, p] = match means.get(cy * cells_width + cx) {
+                        Some(mean) => *mean,
+                        None => cell_mean(cx, cy),
+                    };
+                    *out = [i, p, i * i, i * p];
+                }
+            },
+            |[mean_i, mean_p, mean_ii, mean_ip]| {
+                let var_i = (mean_ii - mean_i * mean_i).max(0.0);
+                let cov_ip = mean_ip - mean_i * mean_p;
+                let a = cov_ip / (var_i + eps);
+                let b = mean_p - a * mean_i;
+                [a, b]
+            },
+        );
+        // Step 3: box-mean (a, b) over (2*R + 1)^2 cells.
+        let ab = box_mean_rows::<2, 2>(
+            cells_width,
+            cells_height,
+            |cy, row| row.copy_from_slice(&raw_ab[cy * cells_width..][..cells_width]),
+            |mean| mean,
+        );
+        Self {
+            cell,
+            cells_width,
+            cells_height,
+            ab,
+            means,
+            chroma,
+        }
+    }
+
+    /// The cell means of `(I, p)` and of the colour, `p` after the temporal
+    /// average where the picture held still since `previous` (the Metal
+    /// pass's `k_matte_temporal`).
+    fn history_after(
+        (width, height): (usize, usize),
+        (cells_width, cells_height): (usize, usize),
+        cell: usize,
+        cell_mean: &impl Fn(usize, usize) -> [f32; 2],
+        chroma_at: impl Fn(usize, usize) -> [f32; 2],
+        previous: Option<&ChromaKeyMatte>,
+    ) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
+        let cell_count = cells_width * cells_height;
+        let mut means = vec![[0.0f32; 2]; cell_count];
+        let mut chroma = vec![[0.0f32; 2]; cell_count];
+        for (index, (out, out_chroma)) in means.iter_mut().zip(chroma.iter_mut()).enumerate() {
+            let (cx, cy) = (index % cells_width, index / cells_width);
+            *out = cell_mean(cx, cy);
+            let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
+            let mut sum_c = [0.0f32; 2];
+            for y in cy * cell..y_end {
+                for x in cx * cell..x_end {
                     let [cb, cr] = chroma_at(x, y);
                     sum_c[0] += cb;
                     sum_c[1] += cr;
@@ -1511,16 +1752,14 @@ impl ChromaKeyMatte {
             }
             let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
             if count > 0.0 {
-                *out = [sum_i / count, sum_p / count];
                 *out_chroma = sum_c.map(|sum| sum / count);
             }
         }
-        // Step 1b: the temporal average where the picture held still (the
-        // Metal pass's `k_matte_temporal`).
         if let Some(history) = previous.filter(|previous| {
             previous.cell == cell
                 && previous.cells_width == cells_width
                 && previous.cells_height == cells_height
+                && previous.means.len() == cell_count
         }) {
             let current = means.clone();
             for (index, out) in means.iter_mut().enumerate() {
@@ -1540,33 +1779,7 @@ impl ChromaKeyMatte {
                 out[1] = history.means[index][1] * (1.0 - weight) + out[1] * weight;
             }
         }
-        // Step 2: box-mean (I, p, I^2, I*p) over (2*R + 1)^2 cells via
-        // separable 1D box passes (mathematically identical to the Metal
-        // 2D kernel and O(1) in radius per cell).
-        let stats: Vec<[f32; 4]> = means.iter().map(|&[i, p]| [i, p, i * i, i * p]).collect();
-        let mean_stats =
-            box_mean_cells::<4>(&stats, cells_width, cells_height, CHROMA_KEY_MATTE_RADIUS);
-        let eps = CHROMA_KEY_MATTE_EPSILON as f32;
-        let raw_ab: Vec<[f32; 2]> = mean_stats
-            .into_iter()
-            .map(|[mean_i, mean_p, mean_ii, mean_ip]| {
-                let var_i = (mean_ii - mean_i * mean_i).max(0.0);
-                let cov_ip = mean_ip - mean_i * mean_p;
-                let a = cov_ip / (var_i + eps);
-                let b = mean_p - a * mean_i;
-                [a, b]
-            })
-            .collect();
-        // Step 3: box-mean (a, b) over (2*R + 1)^2 cells.
-        let ab = box_mean_cells::<2>(&raw_ab, cells_width, cells_height, CHROMA_KEY_MATTE_RADIUS);
-        Self {
-            cell,
-            cells_width,
-            cells_height,
-            ab,
-            means,
-            chroma,
-        }
+        (means, chroma)
     }
 
     /// Refined alpha in `0..=1` at keyed texel `(x, y)` guided by its
@@ -1596,51 +1809,77 @@ impl ChromaKeyMatte {
     }
 }
 
-/// Separable `(2*radius + 1) × (2*radius + 1)` clamp-to-edge box mean over a
-/// `width × height` cell grid of `N`-channel f32 vectors.
-fn box_mean_cells<const N: usize>(
-    input: &[[f32; N]],
+/// The matte's box is `2R + 1` cells a side.
+const BOX_WINDOW: usize = 2 * CHROMA_KEY_MATTE_RADIUS + 1;
+/// Rows one task takes: the rows a band reads past its ends are averaged
+/// again, so not too few; a small picture stays on one thread.
+const BOX_BAND_ROWS: usize = 64;
+
+/// Separable `(2R + 1) × (2R + 1)` clamp-to-edge box mean over a
+/// `width × height` cell grid of `N`-channel f32 vectors, then `finish` on
+/// each mean. `read_row` writes one row of the input.
+///
+/// Only the `2R + 1` averaged rows a sum needs are held, per band of rows,
+/// never a whole picture in between. A sum always adds its cells in the same
+/// order, left to right and top to bottom, so every bit is what the plain
+/// loops over whole pictures gave (a compositor test pins it).
+fn box_mean_rows<const N: usize, const M: usize>(
     width: usize,
     height: usize,
-    radius: usize,
-) -> Vec<[f32; N]> {
-    let inv = 1.0 / (2 * radius + 1) as f32;
-    let r = radius as isize;
-    let mut horiz = vec![[0.0f32; N]; width * height];
-    for y in 0..height {
-        let row = &input[y * width..(y + 1) * width];
-        let out_row = &mut horiz[y * width..(y + 1) * width];
-        for (x, out) in out_row.iter_mut().enumerate() {
-            let mut sum = [0.0f32; N];
-            for dx in -r..=r {
-                let sx = (x as isize + dx).clamp(0, width as isize - 1) as usize;
-                for c in 0..N {
-                    sum[c] += row[sx][c];
+    read_row: impl Fn(usize, &mut [[f32; N]]) + Sync,
+    finish: impl Fn([f32; N]) -> [f32; M] + Sync,
+) -> Vec<[f32; M]> {
+    const R: usize = CHROMA_KEY_MATTE_RADIUS;
+    let mut out = vec![[0.0f32; M]; width * height];
+    out.par_chunks_mut(width * BOX_BAND_ROWS)
+        .enumerate()
+        .for_each(|(band, out_rows)| {
+            let first = band * BOX_BAND_ROWS;
+            // Row `y` averaged across sits in slot `y % BOX_WINDOW`.
+            let mut across = vec![[0.0f32; N]; width * BOX_WINDOW];
+            // One input row with its edge cells repeated R times.
+            let mut padded = vec![[0.0f32; N]; width + 2 * R];
+            let mut means = vec![[0.0f32; N]; width];
+            let mut next = first.saturating_sub(R);
+            for (offset, out_row) in out_rows.chunks_exact_mut(width).enumerate() {
+                let y = first + offset;
+                while next <= (y + R).min(height - 1) {
+                    read_row(next, &mut padded[R..R + width]);
+                    let (left, right) = (padded[R], padded[R + width - 1]);
+                    padded[..R].fill(left);
+                    padded[R + width..].fill(right);
+                    let cells = padded.as_flattened();
+                    mean_of_rows(
+                        std::array::from_fn(|dx| &cells[dx * N..]),
+                        across[(next % BOX_WINDOW) * width..][..width].as_flattened_mut(),
+                    );
+                    next += 1;
+                }
+                mean_of_rows(
+                    std::array::from_fn(|dy| {
+                        let row = (y + dy).saturating_sub(R).min(height - 1);
+                        across[(row % BOX_WINDOW) * width..][..width].as_flattened()
+                    }),
+                    means.as_flattened_mut(),
+                );
+                for (out, mean) in out_row.iter_mut().zip(&means) {
+                    *out = finish(*mean);
                 }
             }
-            for c in 0..N {
-                out[c] = sum[c] * inv;
-            }
-        }
-    }
-    let mut out = vec![[0.0f32; N]; width * height];
-    for y in 0..height {
-        for x in 0..width {
-            let mut sum = [0.0f32; N];
-            for dy in -r..=r {
-                let sy = (y as isize + dy).clamp(0, height as isize - 1) as usize;
-                let src = horiz[sy * width + x];
-                for c in 0..N {
-                    sum[c] += src[c];
-                }
-            }
-            let dst = &mut out[y * width + x];
-            for c in 0..N {
-                dst[c] = sum[c] * inv;
-            }
-        }
-    }
+        });
     out
+}
+
+/// The mean of `rows` value by value, added in their order. One loop over
+/// plain numbers, so the compiler does several at once.
+#[inline]
+fn mean_of_rows(rows: [&[f32]; BOX_WINDOW], out: &mut [f32]) {
+    let inv = 1.0 / BOX_WINDOW as f32;
+    let len = out.len();
+    let [a, b, c, d, e, f, g] = rows.map(|row| &row[..len]);
+    for (i, out) in out.iter_mut().enumerate() {
+        *out = (0.0 + a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + g[i]) * inv;
+    }
 }
 
 /// The colour treatment's despill for a kept colour (0..=255 units, maybe
