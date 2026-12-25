@@ -83,6 +83,15 @@ impl PointController {
         self.prefs
     }
 
+    /// Whether Point is on, as the button shows it: what the backend does,
+    /// or the setting while there is no backend to ask. A switch the backend
+    /// hasn't taken yet never reads as if it had.
+    fn on(&self) -> bool {
+        self.status
+            .as_ref()
+            .map_or(self.prefs.enabled, |status| status.enabled)
+    }
+
     fn marking(&self) -> bool {
         self.status.as_ref().is_some_and(|status| status.marking)
     }
@@ -101,9 +110,9 @@ impl PointController {
 
     pub fn set_prefs(&mut self, prefs: PointPrefs, cx: &mut Context<Self>) {
         // Kept here, not in a task: a later click must never be overtaken by
-        // an earlier one. The snapshot's new prefs hand them over
-        // (`install`), whatever the save answers.
-        if let Err(error) = self.studio.keep_point_prefs(prefs) {
+        // an earlier one. It asks for the hand-over too, whatever the save
+        // answers.
+        if let Err(error) = self.studio.keep_point_prefs(prefs, &self.hand_over) {
             eprintln!("[videorc-app] Point settings: {error}");
         }
         // What is kept, also when these were refused.
@@ -492,7 +501,7 @@ impl Render for PointPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::resolve(None, window, cx);
         let controller = self.controller.read(cx);
-        let enabled = controller.prefs().enabled;
+        let enabled = controller.on();
         match self.placement {
             Placement::UnderStage => {
                 let Some(line) = controller.missed_now(Instant::now()).map(Missed::line) else {
@@ -541,7 +550,10 @@ impl Render for PointPanel {
                 let toggle = self.controller.clone();
                 let item = ToggleItem::new("on", TOGGLE_LABEL)
                     .child(icon(IconName::Crosshair, 16., hsla(t.foreground)))
-                    .tooltip(tooltip_words(controller.prefs()));
+                    .tooltip(tooltip_words(PointPrefs {
+                        enabled,
+                        ..controller.prefs()
+                    }));
                 let group = ToggleGroup::new("point-toggle")
                     .accessibility_label(NAME)
                     .value(if enabled { vec!["on"] } else { Vec::new() })
@@ -589,7 +601,7 @@ pub struct PaletteState {
 }
 
 fn mirror_for_palette(controller: &PointController) {
-    let value = u8::from(controller.prefs.enabled) | (u8::from(controller.available()) << 1);
+    let value = u8::from(controller.on()) | (u8::from(controller.available()) << 1);
     PALETTE_STATE.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -628,10 +640,25 @@ enum Fresh {
     Ask,
 }
 
-/// What the backend holds now, for the control to show.
-async fn ask(studio: &AppStudio, changes: &UnboundedSender<Change>) {
+/// The backend's status, for the control to show. One that has Point on
+/// while the switch was left off (or the other way round) asks for the
+/// settings to be handed over again: an older request landed last.
+fn take_status(
+    studio: &AppStudio,
+    status: PointStatus,
+    changes: &UnboundedSender<Change>,
+    hand_over: &Notify,
+) {
+    if !studio.point_is_as_left(&status) {
+        hand_over.notify_one();
+    }
+    let _ = changes.send(Change::Status(Some(status)));
+}
+
+/// What the backend holds now ([`take_status`]).
+async fn ask(studio: &AppStudio, changes: &UnboundedSender<Change>, hand_over: &Notify) {
     if let Ok(status) = studio.point_status().await {
-        let _ = changes.send(Change::Status(Some(status)));
+        take_status(studio, status, changes, hand_over);
     }
 }
 
@@ -699,14 +726,14 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
                 biased;
                 event = events.recv() => event,
                 () = look_again.notified() => {
-                    ask(&events_studio, &event_send).await;
+                    ask(&events_studio, &event_send, &event_hand_over).await;
                     continue;
                 }
             };
             match event {
                 Ok(BackendEvent::Untyped { event, payload }) if event == CHANGED_EVENT => {
                     if let Some(status) = parse_status(&payload) {
-                        let _ = event_send.send(Change::Status(Some(status)));
+                        take_status(&events_studio, status, &event_send, &event_hand_over);
                     }
                 }
                 Ok(BackendEvent::Untyped { event, payload }) if event == NOT_FOUND_EVENT => {
@@ -719,11 +746,13 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
                 }
                 Ok(event) => match wants_fresh_status(&event) {
                     Some(Fresh::Sync) => event_hand_over.notify_one(),
-                    Some(Fresh::Ask) => ask(&events_studio, &event_send).await,
+                    Some(Fresh::Ask) => {
+                        ask(&events_studio, &event_send, &event_hand_over).await;
+                    }
                     None => {}
                 },
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    ask(&events_studio, &event_send).await;
+                    ask(&events_studio, &event_send, &event_hand_over).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -801,7 +830,14 @@ pub fn install(studio: Arc<AppStudio>, runtime: &tokio::runtime::Handle, cx: &mu
     cx.spawn(async move |cx| {
         while let Some(change) = changes.recv().await {
             if controller
-                .update(cx, |this, cx| this.changed(change, cx))
+                .update(cx, |this, cx| {
+                    // Settings seen a moment ago never undo a click since.
+                    let change = match change {
+                        Change::Prefs(_) => Change::Prefs(this.studio.point_prefs()),
+                        change => change,
+                    };
+                    this.changed(change, cx);
+                })
                 .is_err()
             {
                 break;
@@ -1006,30 +1042,39 @@ mod tests {
                 cx.run_until_parked();
                 let (shown, button) = controller.read_with(cx, |controller, _| {
                     let shown = controller.status().map(|status| status.enabled);
-                    (shown, controller.prefs().enabled)
+                    (shown, controller.on())
                 });
+                let left = studio.point_prefs().enabled;
                 let (enabled, offs) = {
                     let held = held.lock().unwrap();
                     (held.enabled, held.offs)
                 };
-                if enabled == on && shown == Some(on) && button == on {
+                if enabled == on && shown == Some(on) && left == on && button == on {
                     return offs;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "{what}: the button says {button}, the backend has {enabled}, \
-                     told to stop {offs} times"
+                    "{what}: the button says {button} and was left {left}, the backend \
+                     has {enabled}, told to stop {offs} times"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
         assert_eq!(until("Point is on", true), 0);
         cx.update(|cx| set_enabled(false, cx));
-        assert_eq!(until("Point is off", false), REFUSALS + 1);
+        assert!(until("Point is off", false) > REFUSALS);
 
-        // It has it: nothing more is sent.
-        std::thread::sleep(videorc_app_core::studio::point::HAND_OVER_RETRY * 2);
-        assert_eq!(held.lock().unwrap().offs, REFUSALS + 1);
+        // It has it: once what was on its way is through, nothing more is
+        // sent.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let offs = until("Point is still off", false);
+            std::thread::sleep(videorc_app_core::studio::point::HAND_OVER_RETRY * 2);
+            if held.lock().unwrap().offs == offs {
+                break;
+            }
+            assert!(Instant::now() < deadline, "\"off\" is sent on and on");
+        }
 
         // Quick clicks: the last one wins, never one overtaken on its way.
         for round in 0..200 {
@@ -1041,6 +1086,226 @@ mod tests {
         until("Point is off after quick clicks", false);
         std::thread::sleep(Duration::from_millis(200));
         until("Point stays off", false);
+    }
+
+    /// What a backend with Point on or off says.
+    fn told(enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "enabled": enabled,
+            "look": "circle",
+            "holdMs": 3000,
+            "reduceMotion": false,
+            "available": true,
+            "marking": false,
+            "hearing": { "on": enabled },
+        })
+    }
+
+    /// The saved settings, with Point off.
+    fn saved_off() -> serde_json::Value {
+        serde_json::json!({
+            "revision": 1,
+            "localStorageMigrated": true,
+            "entries": {
+                videorc_app_core::studio::keys::SETTINGS: r#"{"point":{"enabled":false}}"#
+            },
+        })
+    }
+
+    /// The control on `runtime`, over a backend that gives `answers` and
+    /// tells what is sent to the last one.
+    #[allow(clippy::type_complexity)]
+    fn installed(
+        runtime: &tokio::runtime::Runtime,
+        answers: impl FnMut(&str, &serde_json::Value) -> Result<serde_json::Value, serde_json::Value>
+        + Send
+        + 'static,
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Arc<AppStudio>,
+        Entity<PointController>,
+        tokio::sync::watch::Sender<videorc_app_core::BackendState>,
+        tokio::sync::broadcast::Sender<serde_json::Value>,
+    ) {
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendState, ClientConfig};
+        cx.executor().allow_parking();
+        let (tell, _) = tokio::sync::broadcast::channel(8);
+        let bootstrap = runtime.block_on(crate::test_backend::start_telling(
+            Arc::new(std::sync::Mutex::new(answers)),
+            tell.clone(),
+        ));
+        let (backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        runtime.spawn(studio.clone().drive(events));
+        cx.update(|cx| install(studio.clone(), runtime.handle(), cx));
+        let controller = cx.update(|cx| cx.global::<PointGlobal>().controller.clone());
+        (studio, controller, backend, tell)
+    }
+
+    /// Both sides run until `done`: `runtime` only while it is driven here.
+    fn run_until(
+        runtime: &tokio::runtime::Runtime,
+        cx: &mut gpui::TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut gpui::TestAppContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            runtime.block_on(async { tokio::time::sleep(Duration::from_millis(5)).await });
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "not in time: {what}");
+        }
+    }
+
+    /// Both sides run until `count` stays the same for 60 rounds.
+    fn run_until_quiet(
+        runtime: &tokio::runtime::Runtime,
+        cx: &mut gpui::TestAppContext,
+        count: impl Fn() -> usize,
+    ) {
+        let (mut last, mut same) = (0, 0);
+        run_until(runtime, cx, "nothing more is sent", |_| {
+            let now = count();
+            same = if now > 0 && now == last { same + 1 } else { 0 };
+            last = now;
+            same >= 60
+        });
+    }
+
+    /// On and then Off, both before the snapshot's follower looks, with
+    /// a hand-over reading the On in between. The follower sees Off as
+    /// before, and asked for nothing: the button said off and the backend
+    /// kept listening. Every click asks itself.
+    #[gpui::test]
+    fn an_on_sent_between_two_clicks_is_taken_back(cx: &mut gpui::TestAppContext) {
+        // Runs nothing by itself, and what it was given in the order given.
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let wrote = sent.clone();
+        let (studio, controller, _backend, _tell) = installed(
+            &runtime,
+            move |method, params| match method {
+                "ui.settings.get" => Ok(saved_off()),
+                "point.set" => {
+                    let on = params["enabled"].as_bool().unwrap();
+                    wrote.lock().unwrap().push(on);
+                    Ok(told(on))
+                }
+                // `point.get` too, so only the clicks can bring it right.
+                _ => Err(crate::test_backend::not_here()),
+            },
+            cx,
+        );
+        run_until_quiet(&runtime, cx, || sent.lock().unwrap().len());
+        assert_eq!(sent.lock().unwrap().last(), Some(&false), "settled, off");
+        sent.lock().unwrap().clear();
+
+        let hand_over = controller.read_with(cx, |controller, _| controller.hand_over.clone());
+        let on = PointPrefs {
+            enabled: true,
+            ..studio.point_prefs()
+        };
+        let off = studio.point_prefs();
+        // Three wake-ups in this order: the hand-over, the second click, the
+        // follower. The hand-over reads what is kept by then: On.
+        hand_over.notify_one();
+        let (second, asked) = (studio.clone(), hand_over.clone());
+        runtime.spawn(async move { second.keep_point_prefs(off, &asked).unwrap() });
+        studio.keep_point_prefs(on, &hand_over).unwrap();
+
+        run_until_quiet(&runtime, cx, || sent.lock().unwrap().len());
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(sent.first(), Some(&true), "the order wasn't forced");
+        assert_eq!(sent.last(), Some(&false), "the last click lost: {sent:?}");
+        assert!(!controller.read_with(cx, |controller, _| controller.on()));
+    }
+
+    /// A switch-on that got no answer lands after the switch-off that
+    /// followed it. The button says what the backend does, and Point goes
+    /// off again without another click.
+    #[gpui::test]
+    fn an_on_that_lands_late_is_taken_back(cx: &mut gpui::TestAppContext) {
+        #[derive(Default)]
+        struct Held {
+            enabled: bool,
+            refuse_off: bool,
+            ons: usize,
+            offs: usize,
+        }
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let held = Arc::new(std::sync::Mutex::new(Held::default()));
+        let backend = held.clone();
+        let refusal = |code: &str| {
+            let message = "Not in time.";
+            Err(serde_json::json!({ "code": code, "message": message }))
+        };
+        let (_studio, controller, _backend, tell) = installed(
+            &runtime,
+            move |method, params| {
+                let mut held = backend.lock().unwrap();
+                match method {
+                    "ui.settings.get" => return Ok(saved_off()),
+                    // Not done yet; it lands when the test says so.
+                    "point.set" if params["enabled"] == serde_json::json!(true) => {
+                        held.ons += 1;
+                        return refusal("request-outcome-unknown");
+                    }
+                    "point.set" => {
+                        held.offs += 1;
+                        if held.refuse_off {
+                            return refusal("command-expired-before-dispatch");
+                        }
+                        held.enabled = false;
+                    }
+                    "point.get" => {}
+                    _ => return Err(crate::test_backend::not_here()),
+                }
+                Ok(told(held.enabled))
+            },
+            cx,
+        );
+        let button = |cx: &mut gpui::TestAppContext| {
+            controller.read_with(cx, |controller, _| controller.on())
+        };
+        run_until_quiet(&runtime, cx, || held.lock().unwrap().offs);
+        cx.update(|cx| set_enabled(true, cx));
+        run_until(&runtime, cx, "the On goes out", |_| {
+            held.lock().unwrap().ons > 0
+        });
+        assert!(!button(cx), "the backend doesn't have it on");
+        cx.update(|cx| set_enabled(false, cx));
+        run_until_quiet(&runtime, cx, || held.lock().unwrap().offs);
+        assert!(!button(cx));
+
+        // The On lands, and the backend refuses to stop for now.
+        let before = {
+            let mut held = held.lock().unwrap();
+            held.enabled = true;
+            held.refuse_off = true;
+            held.offs
+        };
+        tell.send(serde_json::json!({ "event": CHANGED_EVENT, "payload": told(true) }))
+            .unwrap();
+        run_until(&runtime, cx, "the button says that Point is on", button);
+        run_until(&runtime, cx, "someone takes it back", |_| {
+            held.lock().unwrap().offs > before
+        });
+        assert!(button(cx), "it is still on");
+
+        held.lock().unwrap().refuse_off = false;
+        run_until(&runtime, cx, "Point goes off", |cx| {
+            !held.lock().unwrap().enabled && !button(cx)
+        });
     }
 
     #[test]

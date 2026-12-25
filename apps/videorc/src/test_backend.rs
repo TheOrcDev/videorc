@@ -7,7 +7,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::StudioConfig;
@@ -144,11 +144,17 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// Serves on a free loopback port of its own, on the current runtime.
 pub async fn start(answers: Answers) -> BackendBootstrap {
+    start_telling(answers, broadcast::channel(1).0).await
+}
+
+/// [`start`], and what is sent to `events` (`{ "event", "payload" }`) goes
+/// out to the client as the backend's own.
+pub async fn start_telling(answers: Answers, events: broadcast::Sender<Value>) -> BackendBootstrap {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(serve(stream, port, answers.clone()));
+            tokio::spawn(serve(stream, port, answers.clone(), events.subscribe()));
         }
     });
     BackendBootstrap {
@@ -163,7 +169,12 @@ pub async fn start(answers: Answers) -> BackendBootstrap {
     }
 }
 
-async fn serve(stream: TcpStream, port: u16, answers: Answers) {
+async fn serve(
+    stream: TcpStream,
+    port: u16,
+    answers: Answers,
+    mut events: broadcast::Receiver<Value>,
+) {
     let mut head = [0u8; 32];
     while stream.peek(&mut head).await.is_ok_and(|read| read < 21) {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -180,7 +191,20 @@ async fn serve(stream: TcpStream, port: u16, answers: Answers) {
         "payload": { "host": "127.0.0.1", "port": port, "token": TOKEN, "pid": PID }
     });
     let _ = sink.send(Message::text(ready.to_string())).await;
-    while let Some(Ok(message)) = source.next().await {
+    loop {
+        // The accept loop above holds the sender for as long as this runs.
+        let message = tokio::select! {
+            message = source.next() => message,
+            Ok(event) = events.recv() => {
+                if sink.send(Message::text(event.to_string())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(Ok(message)) = message else {
+            return;
+        };
         let Message::Text(text) = message else {
             continue;
         };
