@@ -1,0 +1,223 @@
+//! W211: the green screen on the processor does less work and draws the same
+//! bytes. Everything here is compared bit for bit with
+//! `keyed_plane_reference`, the code as it was.
+use super::keyed_plane_reference as before;
+use super::*;
+
+/// xorshift: the same noise on every machine.
+struct Noise(u32);
+
+impl Noise {
+    fn next(&mut self) -> u32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0
+    }
+
+    fn unit(&mut self) -> f32 {
+        (self.next() % 1024) as f32 / 1023.0
+    }
+}
+
+/// A person in front of a lit screen: camera noise everywhere, a shadow, a
+/// dark mark on the screen (a speck), some see-through capture pixels.
+fn camera(width: u32, height: u32, screen: [u8; 3], seed: u32) -> Vec<u8> {
+    let mut noise = Noise(seed);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = (
+                f64::from(x) / f64::from(width),
+                f64::from(y) / f64::from(height),
+            );
+            let edge = 0.3 + 0.05 * (v * 20.0).sin();
+            let person = u > edge && u < 1.0 - edge && v > 0.2;
+            let mark = (0.1..0.103).contains(&u) && (0.5..0.505).contains(&v);
+            let colour = if mark {
+                [49, 60, 171]
+            } else if person {
+                [200, 140, 90]
+            } else {
+                screen
+            };
+            let shade = if u < 0.15 { 40 } else { 100 };
+            for channel in colour {
+                let wobble = (noise.next() % 25) as i32 - 12;
+                pixels.push((i32::from(channel) * shade / 100 + wobble).clamp(0, 255) as u8);
+            }
+            pixels.push(if noise.next() % 997 == 0 { 3 } else { 255 });
+        }
+    }
+    pixels
+}
+
+fn spec(key_rgb: [u8; 3], edges: crate::scene_geometry::ChromaKeyEdges) -> ChromaKeySpec {
+    ChromaKeySpec {
+        key_rgb,
+        max_angle_deg: 24.0,
+        band_deg: 4.8,
+        spill: 0.25,
+        edges,
+    }
+}
+
+const SOME_EDGES: crate::scene_geometry::ChromaKeyEdges = crate::scene_geometry::ChromaKeyEdges {
+    left: 0.05,
+    top: 0.0,
+    right: 0.03,
+    bottom: 0.1,
+};
+
+fn bits(texels: &[[f32; 4]]) -> Vec<[u32; 4]> {
+    texels.iter().map(|t| t.map(f32::to_bits)).collect()
+}
+
+fn assert_same_plane(name: &str, now: &KeyedLevelPlane, was: &before::KeyedLevelPlane) {
+    assert_eq!((now.width, now.height), (was.width, was.height), "{name}");
+    let first = bits(&now.texels)
+        .into_iter()
+        .zip(bits(&was.texels))
+        .position(|(now, was)| now != was);
+    assert_eq!(first, None, "{name}: first texel that differs");
+}
+
+fn on_threads<T: Send>(threads: usize, run: impl FnOnce() -> T + Send) -> T {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .unwrap()
+        .install(run)
+}
+
+#[test]
+fn the_keyed_picture_is_the_same_bit_for_bit() {
+    use crate::scene_geometry::ChromaKeyEdges;
+    let look = crate::protocol::CameraLook {
+        brightness: 0.04,
+        contrast: 1.1,
+        saturation: 0.85,
+    };
+    // 1279x719 is the smallest camera shape here that gets the matte.
+    for (width, height, levels) in [
+        (1279u32, 719u32, 0..=0u32),
+        (641, 363, 1..=2),
+        (130, 67, 0..=2),
+        (5, 3, 0..=2),
+        (1, 1, 0..=2),
+    ] {
+        for (screen, key, edges) in [
+            ([35u8, 128, 52], [0u8, 255, 0], ChromaKeyEdges::NONE),
+            ([15, 25, 235], [0, 0, 255], SOME_EDGES),
+        ] {
+            let pixels = camera(width, height, screen, 0x2545_f491);
+            let spec = spec(key, edges);
+            for format in [SourcePixelFormat::Rgba, SourcePixelFormat::Bgra] {
+                if width > 1000 && matches!(format, SourcePixelFormat::Bgra) {
+                    continue;
+                }
+                let source = RgbaSource {
+                    bytes: &pixels,
+                    width,
+                    height,
+                    format,
+                };
+                for level in levels.clone() {
+                    let (was, _) =
+                        before::KeyedLevelPlane::build_after(&source, &spec, look, level, None);
+                    for threads in [1, 4] {
+                        let now = on_threads(threads, || {
+                            KeyedLevelPlane::build(&source, &spec, look, level)
+                        });
+                        let name = format!("{width}x{height} level {level}, {threads} threads");
+                        assert_same_plane(&name, &now, &was);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The matte on its own, at every cell size and with the picture before:
+/// small pictures, so the edges matter most.
+#[test]
+fn the_matte_is_the_same_bit_for_bit_with_and_without_a_picture_before() {
+    for (width, height, cell) in [
+        (1usize, 1usize, 1usize),
+        (5, 3, 1),
+        (7, 200, 1),
+        (33, 131, 1),
+        (64, 65, 2),
+        (50, 70, 3),
+    ] {
+        let mut noise = Noise(7 + width as u32);
+        let mut picture = || {
+            let count = width * height;
+            let luma: Vec<f32> = (0..count).map(|_| noise.unit()).collect();
+            let chroma: Vec<[f32; 2]> = (0..count)
+                .map(|_| [noise.unit() * 0.1, noise.unit() * 0.1])
+                .collect();
+            // Mostly screen or person, as a key gives it.
+            let alpha: Vec<f32> = (0..count)
+                .map(|_| match noise.next() % 4 {
+                    0 => noise.unit(),
+                    1 => 1.0,
+                    _ => 0.0,
+                })
+                .collect();
+            (luma, chroma, alpha)
+        };
+        let mut was_before: Option<before::ChromaKeyMatte> = None;
+        let mut now_before: Option<ChromaKeyMatte> = None;
+        for frame in 0..3 {
+            let (luma, chroma, alpha) = picture();
+            let was = before::ChromaKeyMatte::find_after(
+                width,
+                height,
+                cell,
+                |x, y| luma[y * width + x],
+                |x, y| chroma[y * width + x],
+                |x, y| alpha[y * width + x],
+                was_before.as_ref(),
+            );
+            let now = ChromaKeyMatte::find_after(
+                width,
+                height,
+                cell,
+                |x, y| luma[y * width + x],
+                |x, y| chroma[y * width + x],
+                |x, y| alpha[y * width + x],
+                now_before.as_ref(),
+                true,
+            );
+            for y in 0..height {
+                for x in 0..width {
+                    let guide = luma[y * width + x];
+                    assert_eq!(
+                        now.alpha_at(x, y, guide).to_bits(),
+                        was.alpha_at(x, y, guide).to_bits(),
+                        "{width}x{height} cell {cell} frame {frame} at {x},{y}"
+                    );
+                }
+            }
+            // On its own, the matte keeps no history and is the same too.
+            if frame == 0 {
+                let alone = ChromaKeyMatte::find(
+                    width,
+                    height,
+                    cell,
+                    |x, y| luma[y * width + x],
+                    |x, y| alpha[y * width + x],
+                );
+                for (index, &guide) in luma.iter().enumerate() {
+                    let (x, y) = (index % width, index / width);
+                    assert_eq!(
+                        alone.alpha_at(x, y, guide).to_bits(),
+                        was.alpha_at(x, y, guide).to_bits()
+                    );
+                }
+            }
+            (was_before, now_before) = (Some(was), Some(now));
+        }
+    }
+}

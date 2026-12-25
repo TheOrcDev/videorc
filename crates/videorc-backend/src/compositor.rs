@@ -17888,6 +17888,14 @@ fn blit_linear_rgba_to_yuv420p(
         });
 }
 
+#[cfg(test)]
+#[path = "compositor_keyed_plane_reference.rs"]
+#[allow(dead_code)]
+mod keyed_plane_reference;
+#[cfg(test)]
+#[path = "compositor_keyed_plane_tests.rs"]
+mod keyed_plane_tests;
+
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
 ///
@@ -17931,18 +17939,20 @@ impl KeyedLevelPlane {
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
-        Self::build_after(source, spec, look, level, None).0
+        Self::build_after(source, spec, look, level, None, false).0
     }
 
     /// [`Self::build`] for the camera's next frame after the one whose guided
     /// matte is `previous`, as the Metal key pass keys a camera's frames in
-    /// turn; also returns this frame's matte for the frame after.
+    /// turn; also returns this frame's matte, for the frame after when
+    /// `keep_history`.
     fn build_after(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
         previous: Option<&ChromaKeyMatte>,
+        keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
         let block = 1usize << level.min(31);
@@ -17950,62 +17960,79 @@ impl KeyedLevelPlane {
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
         let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
         let mut guide_luma = vec![0.0f32; level_width * level_height];
-        let mut guide_chroma = vec![[0.0f32; 2]; level_width * level_height];
+        // The matte's temporal average alone reads the colour.
+        let keep_chroma = previous.is_some() || keep_history;
+        let mut guide_chroma = if keep_chroma {
+            vec![[0.0f32; 2]; level_width * level_height]
+        } else {
+            Vec::new()
+        };
         // Pass 1: key every camera texel and average each block, premultiplied,
         // while keeping the block's unkeyed BT.601 luma and CbCr for the
         // guided matte refinement pass.
-        raw_texels
-            .par_chunks_mut(level_width.max(1))
-            .zip(guide_luma.par_chunks_mut(level_width.max(1)))
-            .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
-            .enumerate()
-            .for_each(|(level_y, ((row, luma_row), chroma_row))| {
-                let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, ((out, out_luma), out_chroma)) in row
-                    .iter_mut()
-                    .zip(luma_row.iter_mut())
-                    .zip(chroma_row.iter_mut())
-                    .enumerate()
-                {
-                    let columns = level_x * block..((level_x + 1) * block).min(width);
-                    let mut sum = [0.0f32; 4];
-                    let mut luma_sum = 0.0f32;
-                    let mut chroma_sum = [0.0f32; 2];
-                    for y in rows.clone() {
-                        for x in columns.clone() {
-                            let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
-                            luma_sum += chroma_key_guide_luma_u8(r, g, b);
+        let key_row = |level_y: usize,
+                       row: &mut [[f32; 4]],
+                       luma_row: &mut [f32],
+                       mut chroma_row: Option<&mut [[f32; 2]]>| {
+            let rows = level_y * block..((level_y + 1) * block).min(height);
+            for (level_x, (out, out_luma)) in row.iter_mut().zip(luma_row.iter_mut()).enumerate() {
+                let columns = level_x * block..((level_x + 1) * block).min(width);
+                let mut sum = [0.0f32; 4];
+                let mut luma_sum = 0.0f32;
+                let mut chroma_sum = [0.0f32; 2];
+                for y in rows.clone() {
+                    for x in columns.clone() {
+                        let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
+                        luma_sum += chroma_key_guide_luma_u8(r, g, b);
+                        if keep_chroma {
                             let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
                             chroma_sum[0] += cb;
                             chroma_sum[1] += cr;
-                            // The capture alpha threshold every CPU blit
-                            // applies, and Hide edges (plan 227 B).
-                            if a < 16
-                                || !spec.edges.keeps_texel(
-                                    x as u32,
-                                    y as u32,
-                                    source.width,
-                                    source.height,
-                                )
-                            {
-                                continue;
-                            }
-                            let alpha = f32::from(chroma_key_alpha_rgb(
-                                spec,
-                                judged.rgb(x as u32, y as u32),
-                            )) / 255.0;
-                            sum[0] += f32::from(r) * alpha;
-                            sum[1] += f32::from(g) * alpha;
-                            sum[2] += f32::from(b) * alpha;
-                            sum[3] += alpha;
                         }
+                        // The capture alpha threshold every CPU blit
+                        // applies, and Hide edges (plan 227 B).
+                        if a < 16
+                            || !spec.edges.keeps_texel(
+                                x as u32,
+                                y as u32,
+                                source.width,
+                                source.height,
+                            )
+                        {
+                            continue;
+                        }
+                        let alpha =
+                            f32::from(chroma_key_alpha_rgb(spec, judged.rgb(x as u32, y as u32)))
+                                / 255.0;
+                        sum[0] += f32::from(r) * alpha;
+                        sum[1] += f32::from(g) * alpha;
+                        sum[2] += f32::from(b) * alpha;
+                        sum[3] += alpha;
                     }
-                    let count = (rows.len() * columns.len()) as f32;
-                    *out = sum.map(|channel| channel / count.max(1.0));
-                    *out_luma = luma_sum / count.max(1.0);
-                    *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
-            });
+                let count = (rows.len() * columns.len()) as f32;
+                *out = sum.map(|channel| channel / count.max(1.0));
+                *out_luma = luma_sum / count.max(1.0);
+                if let Some(chroma_row) = chroma_row.as_deref_mut() {
+                    chroma_row[level_x] = chroma_sum.map(|channel| channel / count.max(1.0));
+                }
+            }
+        };
+        let keyed_rows = raw_texels
+            .par_chunks_mut(level_width.max(1))
+            .zip(guide_luma.par_chunks_mut(level_width.max(1)));
+        if keep_chroma {
+            keyed_rows
+                .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
+                .enumerate()
+                .for_each(|(level_y, ((row, luma_row), chroma_row))| {
+                    key_row(level_y, row, luma_row, Some(chroma_row));
+                });
+        } else {
+            keyed_rows
+                .enumerate()
+                .for_each(|(level_y, (row, luma_row))| key_row(level_y, row, luma_row, None));
+        }
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
         let specks = ChromaKeySpecks::find(
@@ -18042,6 +18069,7 @@ impl KeyedLevelPlane {
                     }
                 },
                 previous,
+                keep_history,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
