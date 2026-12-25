@@ -17,7 +17,8 @@ const MAX_TOTAL_ZOOM: f64 = 3.0;
 
 /// The box's crop, narrowed to the close-up of `shown`: the part of the crop
 /// the box has room for, which in a portrait or a square box is a slice of it.
-/// `from_the_right`: the crop's left is what viewers see on the right.
+/// `from_the_right`: the camera is mirrored, so the crop's left is what viewers
+/// see on the right.
 pub fn close_up_transform(
     transform: &SceneTransform,
     shown: VisibleArea,
