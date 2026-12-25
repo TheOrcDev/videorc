@@ -1223,10 +1223,20 @@ impl FoldPlan {
 
 /// Upper bound for CoreAudio input HAL latency compensation
 /// (`kAudioDevicePropertyLatency` + `kAudioDevicePropertySafetyOffset` +
-/// `kAudioStreamPropertyLatency`). Clamping guards against misreporting
-/// virtual audio drivers while covering real USB, built-in, and Bluetooth mics.
+/// `kAudioStreamPropertyLatency`). Every Mac session's mix writes a moment
+/// [`SYSTEM_AUDIO_PLAYOUT_DELAY`] after it passes, and a buffer stamped back
+/// past that is dropped: a driver that reports more (or reports
+/// nonsense) would record silence. The bound leaves a buffer the time to
+/// arrive that every other microphone has, with noise reduction on. A
+/// microphone that really is later is heard that much late.
+///
+/// [`SYSTEM_AUDIO_PLAYOUT_DELAY`]: crate::session_audio::SYSTEM_AUDIO_PLAYOUT_DELAY
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_millis(250);
+const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_micros(
+    (crate::session_audio::SYSTEM_AUDIO_PLAYOUT_DELAY.as_micros()
+        - crate::session_audio::PLAYOUT_DELAY.as_micros()
+        - crate::session_audio::MICROPHONE_DENOISE_PLAYOUT_HEADROOM.as_micros()) as u64,
+);
 
 /// CoreAudio input HAL latency components queried from the hardware device.
 /// Only the macOS query builds it (tests use the duration helper), so test
