@@ -214,10 +214,13 @@ jobs:
           run_clippy() {
             cargo clippy -p videorc-backend -- -D warnings
           }
-          if run_clippy; then
+          # `status=$?` after an `if … fi` is always 0. Written that way, this
+          # step ended green on a failure, and the retry below never ran.
+          status=0
+          run_clippy || status=$?
+          if [ "${status}" -eq 0 ]; then
             exit 0
           fi
-          status=$?
           if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
             exit "${status}"
           fi
@@ -242,10 +245,13 @@ jobs:
               --config 'profile.dev.debug="line-tables-only"' \
               --config 'profile.dev.package.videorc-backend.opt-level=0'
           }
-          if run_tests; then
+          # As in the Clippy step: keep the real exit code, or a red test ends
+          # this step green.
+          status=0
+          run_tests || status=$?
+          if [ "${status}" -eq 0 ]; then
             exit 0
           fi
-          status=$?
           if [ "${status}" -ne 137 ] && [ "${status}" -ne 143 ]; then
             exit "${status}"
           fi
