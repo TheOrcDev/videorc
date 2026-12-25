@@ -334,10 +334,15 @@ pub fn since_clap(at: Instant) -> Duration {
 /// How long a camera `delay` late waits with its first frame so that every clap
 /// falls a quarter of a frame before one of them. Which frame shows the hands
 /// meet is then the same in every run.
+///
+/// At 30 and 60 fps that frame's number is even, so only the last cell of the
+/// code changes in the frame after it. From 63 to 64 seven cells change, and
+/// the Sync check could take that for the hands still moving.
 pub fn before_first_clapping_frame(now: Instant, delay: Duration, every: Duration) -> Duration {
+    let two_frames = every * 2;
     let shown = since_clap(now.checked_sub(delay).unwrap_or(now)) + CLAP_EVERY - every / 4;
-    let into_frame = (shown.as_nanos() % every.as_nanos().max(1)) as u64;
-    every - Duration::from_nanos(into_frame)
+    let into_pair = (shown.as_nanos() % two_frames.as_nanos().max(1)) as u64;
+    two_frames - Duration::from_nanos(into_pair)
 }
 
 /// The gap between the hands, 0 to 1: they close fast, stop, rest, open.
@@ -622,35 +627,65 @@ mod tests {
     }
 
     /// The Sync check's own eye on the fixture's hands, as the smoke uses them.
+    /// A camera that starts at these two moments and waits for the next frame
+    /// only shows a clap in frame 63 or 95, just before most of the code changes.
     #[test]
     fn the_sync_check_finds_a_fixture_cameras_delay() {
         const LATE: Duration = Duration::from_millis(160);
         let (width, height) = (160_u32, 90_u32);
         let every = Duration::from_secs(1) / 30;
+        let now = Instant::now();
+        let clap = now + CLAP_EVERY - since_clap(now);
         for number in 1..=MAX_NUMBERED_FIXTURES {
-            let renderer = NumberedFixtureRenderer::new(number, width, height);
-            let now = Instant::now();
-            let start = now + before_first_clapping_frame(now, LATE, every);
-            let first = now + CLAP_EVERY - since_clap(now) + CLAP_EVERY;
-            let claps = [first, first + CLAP_EVERY, first + CLAP_EVERY * 2];
-            let mut motion = crate::camera_clap::Motion::default();
-            let mut frame = Vec::new();
-            for index in 0..150_u32 {
-                let arrived = start + every * index;
-                renderer.render_into(u64::from(index), &mut frame);
-                renderer.clap_into(since_clap(arrived - LATE), &mut frame);
-                let grey: Vec<u8> = frame
-                    .chunks_exact(4)
-                    .map(|pixel| {
-                        let [blue, green, red] = [pixel[0], pixel[1], pixel[2]].map(u32::from);
-                        ((red * 54 + green * 183 + blue * 19) / 256) as u8
-                    })
-                    .collect();
-                motion.see(arrived, &grey);
+            for after_clap in [50, 983] {
+                let renderer = NumberedFixtureRenderer::new(number, width, height);
+                let now = clap + Duration::from_millis(after_clap);
+                let start = now + before_first_clapping_frame(now, LATE, every);
+                let claps = [2, 3, 4].map(|nth| clap + CLAP_EVERY * nth);
+                let mut motion = crate::camera_clap::Motion::default();
+                let mut frame = Vec::new();
+                for index in 0..150_u32 {
+                    let arrived = start + every * index;
+                    renderer.render_into(u64::from(index), &mut frame);
+                    renderer.clap_into(since_clap(arrived - LATE), &mut frame);
+                    let grey: Vec<u8> = frame
+                        .chunks_exact(4)
+                        .map(|pixel| {
+                            let [blue, green, red] = [pixel[0], pixel[1], pixel[2]].map(u32::from);
+                            ((red * 54 + green * 183 + blue * 19) / 256) as u8
+                        })
+                        .collect();
+                    motion.see(arrived, &grey);
+                }
+                let found = motion.delay(&claps).unwrap();
+                // A quarter of a frame after 160 ms.
+                assert!(
+                    (167..=169).contains(&found),
+                    "camera {number}, started {after_clap} ms after a clap: {found} ms"
+                );
             }
-            let found = motion.delay(&claps).unwrap();
-            // A quarter of a frame after 160 ms.
-            assert!((167..=169).contains(&found), "camera {number}: {found} ms");
+        }
+    }
+
+    #[test]
+    fn a_fixture_shows_every_clap_in_an_even_frame() {
+        let now = Instant::now();
+        let clap = now + CLAP_EVERY - since_clap(now);
+        for fps in [30, 60] {
+            let every = Duration::from_secs(1) / fps;
+            for delay in [40, 160].map(Duration::from_millis) {
+                for after_clap in 0..1_000 {
+                    let now = clap + Duration::from_millis(after_clap);
+                    let start = now + before_first_clapping_frame(now, delay, every);
+                    let shown = (0..fps * 3)
+                        .filter(|index| since_clap(start + every * *index - delay) < every);
+                    let odd: Vec<u32> = shown.filter(|index| index % 2 == 1).collect();
+                    assert!(
+                        odd.is_empty(),
+                        "{fps} fps, started {after_clap} ms after a clap: frames {odd:?}"
+                    );
+                }
+            }
         }
     }
 
