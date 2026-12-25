@@ -3079,9 +3079,9 @@ impl Shell {
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
             });
-        // `w-52`: 208 px.
+        // `w-52`: 208 px, which `page_width` takes off the window's width.
         div()
-            .w(px(208.))
+            .w(px(videorc_kit::page::SHELL_SIDEBAR))
             .flex_none()
             .h_full()
             .flex()
