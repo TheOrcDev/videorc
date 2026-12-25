@@ -164,7 +164,7 @@ impl GpuChromaKey {
             && self.reduction_level <= CHROMA_KEY_REDUCTION_LEVEL_MAX
     }
 
-    fn key_bits(&self) -> [u32; 11] {
+    pub(crate) fn key_bits(&self) -> [u32; 11] {
         let [cb, cr] = self.key_dir.unwrap_or([0.0, 0.0]);
         [
             cb.to_bits(),
@@ -469,6 +469,8 @@ pub(crate) struct LinuxGlCompositor {
     healthy: bool,
     loss: Option<ChipLoss>,
     practice: Option<mpsc::Receiver<PracticeAnswer>>,
+    /// The clearing the worker has not got to yet.
+    clearing: Option<mpsc::Receiver<()>>,
 }
 
 impl LinuxGlCompositor {
@@ -522,7 +524,8 @@ impl LinuxGlCompositor {
                 ..ChipLoss::new(ChipLimit::Start, TEARDOWN_TIMEOUT)
             }));
         };
-        let (commands, rx) = mpsc::sync_channel(1);
+        // A clearing and the picture after it: neither may find it full.
+        let (commands, rx) = mpsc::sync_channel(2);
         let (ready, startup) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = thread::Builder::new()
@@ -554,6 +557,7 @@ impl LinuxGlCompositor {
             healthy: true,
             loss: None,
             practice: None,
+            clearing: None,
         })
     }
 
@@ -561,11 +565,11 @@ impl LinuxGlCompositor {
         self.max_texture_size
     }
 
-    fn round_trip<T>(
+    fn round_trip(
         &mut self,
         command: Command,
-        reply: mpsc::Receiver<T>,
-    ) -> Result<T, Option<Vec<u8>>> {
+        reply: mpsc::Receiver<WorkerResult>,
+    ) -> Result<WorkerResult, Option<Vec<u8>>> {
         let asked_at = Instant::now();
         let deadline = asked_at + COMMAND_TIMEOUT;
         let unsent = if self.healthy
@@ -624,10 +628,10 @@ impl LinuxGlCompositor {
             .unwrap_or_else(|| ChipLoss::error(WORKER_ENDED))
     }
 
-    /// Hand a practice picture over without waiting. False when the worker
-    /// has not got to the command before it; try again on a later tick.
+    /// Hand a practice picture over without waiting. False while the worker
+    /// has one, or has no room; try again on a later tick.
     pub(crate) fn practise(&mut self, request: GpuCompositeRequest) -> bool {
-        let Some(commands) = self.commands.as_ref() else {
+        let Some(commands) = self.commands.as_ref().filter(|_| self.practice.is_none()) else {
             return false;
         };
         let (reply, answer) = mpsc::channel();
@@ -655,27 +659,35 @@ impl LinuxGlCompositor {
         Some(answer)
     }
 
-    /// Like [`Self::invalidate_sources`], but never waits. False when the
-    /// worker has not got to the command before it; ask again.
+    /// Have the worker forget every picture it holds, before the next one it
+    /// draws. Never waits. False while it has not got to the clearing before
+    /// this one; ask again on a later tick.
     pub(crate) fn forget_sources(&mut self) -> bool {
-        self.commands.as_ref().is_none_or(|commands| {
-            !matches!(
-                commands.try_send(Command::Invalidate(mpsc::channel().0)),
-                Err(mpsc::TrySendError::Full(_))
-            )
-        })
+        if let Some(clearing) = &self.clearing
+            && matches!(clearing.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return false;
+        }
+        self.clearing = None;
+        let (reply, cleared) = mpsc::channel();
+        let Some(commands) = self.commands.as_ref() else {
+            return true;
+        };
+        match commands.try_send(Command::Invalidate(reply)) {
+            Ok(()) => {
+                self.clearing = Some(cleared);
+                true
+            }
+            Err(mpsc::TrySendError::Full(_)) => false,
+            // A worker that ended holds nothing.
+            Err(mpsc::TrySendError::Disconnected(_)) => true,
+        }
     }
 
     /// Let go without waiting for the worker. It ends after what it is doing,
     /// and its lease keeps the next one away until then.
     pub(crate) fn abandon(mut self) {
         self.healthy = false;
-    }
-
-    pub(crate) fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason> {
-        let (reply, rx) = mpsc::channel();
-        self.round_trip(Command::Invalidate(reply), rx)
-            .map_err(|_| GpuFallbackReason::ContextLost)
     }
 }
 
@@ -2854,6 +2866,7 @@ mod tests {
                 healthy: true,
                 loss: None,
                 practice: None,
+                clearing: None,
             };
             // The first call encounters the send error. The second is already unhealthy.
             for _ in 0..2 {
@@ -2890,6 +2903,7 @@ mod tests {
             healthy: true,
             loss: None,
             practice: None,
+            clearing: None,
         };
         let frame = request((1, 1), layer((1, 1), vec![0; 4]), None, 0);
         assert!(matches!(
@@ -2926,6 +2940,7 @@ mod tests {
             healthy: true,
             loss: None,
             practice: None,
+            clearing: None,
         };
         let started = Instant::now();
         drop(compositor);
@@ -3003,7 +3018,7 @@ mod tests {
         assert_eq!(commands.recv().unwrap(), ("practise", 1));
         assert!(worker.practice_answer().is_none());
         assert!(worker.forget_sources());
-        assert!(!worker.forget_sources(), "one command fits, not two");
+        assert!(!worker.forget_sources(), "one clearing at a time");
         assert!(!worker.practise(small_request(2)));
         assert!(worker.practice_answer().is_none());
         release.send(()).unwrap();
@@ -3018,6 +3033,48 @@ mod tests {
         assert!(cleanup.acquire(Duration::ZERO).is_none());
         release.send(()).unwrap();
         assert!(cleanup.acquire(Duration::from_secs(20)).is_some());
+    }
+
+    #[test]
+    fn a_picture_right_after_a_clearing_is_no_loss() {
+        let cleanup = Arc::new(CleanupTracker::default());
+        let (release, busy) = mpsc::channel::<()>();
+        let mut worker = start_fake(&cleanup, move |rx| {
+            // Not even the clearing is read before the picture is there.
+            let _ = busy.recv();
+            let mut cleared = 0;
+            while let Ok(command) = rx.recv() {
+                match command {
+                    Command::Invalidate(reply) => {
+                        cleared += 1;
+                        let _ = reply.send(());
+                    }
+                    Command::Composite(request, reply) => {
+                        let _ = reply.send(Err(WorkerFailure {
+                            reason: GpuFallbackReason::InvalidInput,
+                            recycled: vec![cleared; request.output_i420.len()],
+                            loss: None,
+                        }));
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .unwrap();
+        assert!(worker.forget_sources());
+        assert!(!worker.forget_sources());
+        let releasing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            release.send(()).unwrap();
+        });
+        let Err((GpuFallbackReason::InvalidInput, Some(bytes))) =
+            worker.composite(small_request(1))
+        else {
+            panic!("the picture found no room behind the clearing");
+        };
+        assert_eq!(bytes[0], 1, "cleared before the picture");
+        assert!(worker.healthy);
+        releasing.join().unwrap();
     }
 
     #[test]
@@ -3183,7 +3240,7 @@ mod tests {
         let fresh = composite(worker, &src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
         assert_eq!(fresh.preview_bgra.unwrap(), [51, 71, 91, 255].repeat(4));
-        worker.invalidate_sources().unwrap();
+        assert!(worker.forget_sources());
         let fresh = composite(worker, &src, 2);
         assert_eq!((fresh.cache_hits, fresh.cache_misses), (0, 1));
 

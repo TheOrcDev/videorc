@@ -16,8 +16,8 @@ use super::{
     source_frame_is_too_stale,
 };
 use crate::linux_gl_compositor::{
-    ChipLimit, ChipLoss, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason, GpuLayer,
-    LinuxGlCompositor, OpenFailure, PracticeAnswer, PracticeOutcome,
+    ChipLimit, ChipLoss, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
+    GpuLayer, LinuxGlCompositor, OpenFailure, PracticeAnswer, PracticeOutcome,
 };
 use crate::screen_privacy::ScreenPrivacyView;
 
@@ -58,8 +58,6 @@ pub(super) trait ChipWorker: Sized + Send + 'static {
         &mut self,
         request: GpuCompositeRequest,
     ) -> Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
-    /// Waits like [`Self::composite`].
-    fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason>;
     fn take_loss(&mut self) -> ChipLoss;
     /// Waits for the worker to end, half a second at most.
     fn close(self);
@@ -79,9 +77,6 @@ impl ChipWorker for LinuxGlCompositor {
         request: GpuCompositeRequest,
     ) -> Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)> {
         self.composite(request)
-    }
-    fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason> {
-        self.invalidate_sources()
     }
     fn take_loss(&mut self) -> ChipLoss {
         self.take_loss()
@@ -107,12 +102,12 @@ type Opening<W> = mpsc::Receiver<Result<W, OpenFailure>>;
 
 /// What makes one scene cost more than another: the canvas, and each layer's
 /// source, size and green screen. Not where a layer is, which moves.
-type SceneShape = ((u32, u32), Vec<(u64, u32, u32, bool)>);
+type SceneShape = ((u32, u32), Vec<(u64, u32, u32, Option<[u32; 11]>)>);
 
 fn scene_shape(canvas: (u32, u32), layers: &[GpuLayer]) -> SceneShape {
     let layer = |layer: &GpuLayer| {
         let source = &layer.source;
-        let keyed = layer.chroma_key.is_some();
+        let keyed = layer.chroma_key.as_ref().map(GpuChromaKey::key_bits);
         (source.source_key, source.width, source.height, keyed)
     };
     (canvas, layers.iter().map(layer).collect())
@@ -175,6 +170,7 @@ enum ChipState<W> {
         worker: W,
         since: Instant,
         pictures: u64,
+        owes_clear: bool,
     },
     Resting {
         until: Instant,
@@ -212,6 +208,9 @@ pub(super) struct LinuxGlCompositorSlot<W: ChipWorker = LinuxGlCompositor> {
     lost: Option<Lost>,
     /// Losses since the chip last did well for [`GOOD_FOR`].
     losses: usize,
+    /// The scene the worker turned down. Like one the chip cannot draw, it is
+    /// neither practised on nor a reason to open a worker.
+    rejected: Option<SceneShape>,
     /// Half a frame interval, from the last tick that had a scene to draw.
     good_under: Duration,
     devices: [Option<SourceKey>; 2],
@@ -263,6 +262,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             open,
             lost: None,
             losses: 0,
+            rejected: None,
             good_under: Duration::ZERO,
             devices: [None, None],
             present: [false; 2],
@@ -301,19 +301,16 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         }
         if changed || disappeared || hidden_or_shown {
             self.privacy_generation = self.privacy_generation.wrapping_add(1);
-            self.clear_worker(now);
+            self.clear_worker();
         }
         self.look(now);
     }
 
-    fn clear_worker(&mut self, now: Instant) {
+    /// The new `privacy_generation` alone has the worker clear before its next
+    /// picture. It is told as well, in case there is none, and never waited for.
+    fn clear_worker(&mut self) {
         match &mut self.state {
-            ChipState::On { worker, .. } => {
-                if worker.invalidate_sources().is_err() {
-                    let loss = worker.take_loss();
-                    self.lose(now, loss);
-                }
-            }
+            ChipState::On { owes_clear, .. } => *owes_clear = true,
             ChipState::Warming(warming) => {
                 // Three good ones again. At most the first of them was asked
                 // for before the clearing, so the worker has got to it.
@@ -358,6 +355,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     );
                 }
             },
+            ChipState::On {
+                worker, owes_clear, ..
+            } => {
+                if *owes_clear {
+                    *owes_clear = !worker.forget_sources();
+                }
+            }
             ChipState::Warming(warming) => {
                 if warming.owes_clear {
                     warming.owes_clear = !warming.worker.forget_sources();
@@ -368,8 +372,10 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     .min(PRACTICE_SLOW);
                 if let Some(answer) = warming.worker.practice_answer() {
                     warming.in_flight = None;
-                    warming.idle_since = now;
-                    warming.proven |= matches!(answer.outcome, PracticeOutcome::Drawn);
+                    if matches!(answer.outcome, PracticeOutcome::Drawn) {
+                        warming.idle_since = now;
+                        warming.proven = true;
+                    }
                     match answer.outcome {
                         PracticeOutcome::Drawn if !warming.awake => warming.awake = true,
                         PracticeOutcome::Drawn if answer.took <= limit => {
@@ -385,7 +391,9 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                             warming.outdone_in_a_row = 0;
                             warming.spent += answer.took;
                         }
-                        PracticeOutcome::Rejected => {}
+                        PracticeOutcome::Rejected => {
+                            self.rejected = Some(warming.scene.clone());
+                        }
                         PracticeOutcome::Lost(loss) => return self.lose(now, loss),
                     }
                 }
@@ -452,6 +460,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             worker: warming.worker,
             since: now,
             pictures: 0,
+            owes_clear: false,
         };
     }
 
@@ -462,6 +471,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 worker,
                 since,
                 pictures,
+                ..
             } => {
                 worker.abandon();
                 (pictures, now.saturating_duration_since(since))
@@ -582,6 +592,12 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     slot.good_under = frame_interval / 2;
     slot.look(now);
     let canvas = (inputs.width, inputs.height);
+    if !matches!(slot.state, ChipState::On { .. })
+        && slot.rejected.is_some()
+        && slot.rejected == Some(scene_shape(canvas, &layers))
+    {
+        return slot.processor();
+    }
     let privacy_generation = slot.privacy_generation;
     let (worker, pictures) = match &mut slot.state {
         ChipState::On {

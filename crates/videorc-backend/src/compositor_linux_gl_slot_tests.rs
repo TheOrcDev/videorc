@@ -35,6 +35,8 @@ struct Chip {
     clearings: Vec<&'static str>,
     pictures: Vec<u64>,
     fails_with: Option<ChipLoss>,
+    /// It turns every scene down.
+    rejects: bool,
     abandoned: usize,
     closed: usize,
     now: Option<Instant>,
@@ -82,14 +84,6 @@ impl ChipWorker for FakeWorker {
         })
     }
 
-    fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason> {
-        self.chip().clearings.push("waited");
-        match self.chip().fails_with {
-            Some(_) => Err(GpuFallbackReason::ContextLost),
-            None => Ok(()),
-        }
-    }
-
     fn take_loss(&mut self) -> ChipLoss {
         self.chip().fails_with.take().expect("a loss")
     }
@@ -112,7 +106,10 @@ impl ChipWorker for FakeWorker {
         if !chip.silent {
             let took = chip.practice_takes;
             let ready_at = chip.now.expect("the time of this tick") + took;
-            let outcome = PracticeOutcome::Drawn;
+            let outcome = match chip.rejects {
+                true => PracticeOutcome::Rejected,
+                false => PracticeOutcome::Drawn,
+            };
             chip.answer = Some((ready_at, PracticeAnswer { took, outcome }));
         }
         true
@@ -598,15 +595,54 @@ fn hide_screen_and_a_new_source_clear_a_worker_that_practises() {
 #[test]
 fn a_worker_that_draws_is_cleared_before_the_next_picture() {
     let mut run = Loop::on_the_chip();
+    assert_eq!(run.tick(), Drawn::Chip);
     run.privacy.hidden = true;
     run.privacy.span += 1;
     assert_eq!(run.tick(), Drawn::Chip);
-    assert_eq!(run.bench.chip().clearings, ["waited"]);
+    assert_eq!(run.bench.chip().clearings, ["told"]);
+    let [.., before, after] = run.bench.chip().pictures[..] else {
+        panic!("two pictures");
+    };
+    assert!(
+        after > before,
+        "the picture itself asks for the clearing too"
+    );
+
+    // With nothing for the chip on screen it is told all the same, on a later
+    // tick if it has not got to the command before.
+    run.chrome = something_on_top();
     run.privacy.hidden = false;
-    run.bench.chip().fails_with = Some(ChipLoss::new(ChipLimit::Picture, ms(500)));
-    // A clearing that fails is a loss, not a picture.
-    assert_eq!(run.tick(), Drawn::Fallback);
-    assert!(run.slot.is_resting());
+    run.bench.chip().full = true;
+    assert_eq!(run.tick(), Drawn::Processor);
+    assert_eq!(run.bench.chip().clearings.len(), 1);
+    run.bench.chip().full = false;
+    run.tick();
+    run.tick();
+    assert_eq!(run.bench.chip().clearings, ["told", "told"]);
+}
+
+#[test]
+fn a_scene_the_worker_turns_down_is_like_one_it_cannot_draw() {
+    let mut run = Loop::new();
+    run.bench.chip().rejects = true;
+    run.tick();
+    run.bench.answer_opening(Ok(()));
+    let until = run.now + ms(60_000);
+    while run.now < until {
+        assert_eq!(run.tick(), Drawn::Processor);
+    }
+    // Asked once; the worker, which never drew, is closed and stays so.
+    {
+        let chip = run.bench.chip();
+        assert_eq!((chip.practices.len(), chip.abandoned), (1, 1));
+    }
+    assert!(run.slot.is_unopened());
+    assert_eq!(run.bench.opened(), 1);
+    run.bench.chip().rejects = false;
+    run.canvas = (32, 16);
+    run.tick();
+    run.bench.answer_opening(Ok(()));
+    run.practise_until_on(Drawn::Processor);
 }
 
 fn something_on_top() -> Vec<ChromeQuad> {
