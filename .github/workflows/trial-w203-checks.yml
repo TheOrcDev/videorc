@@ -1,0 +1,116 @@
+# Trial, never merged: #3484, #3485 and #3490 on hosted machines. A release app of main (old) and of the three
+# together (new) take turns in one job, behind the relay that pushes the chat and answers for the avatar. Window
+# draws, processor time, the Chat row's words and the app's memory. No device, no account, nothing goes live.
+name: Trial W203 checks
+on:
+  push:
+    branches: [trial/w203-checks]
+permissions:
+  contents: read
+concurrency:
+  group: trial-w203-checks
+  cancel-in-progress: true
+env:
+  OLD: 621fba33f
+  VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
+  VIDEORC_SMOKE_HOST_LOCK: '0'
+  VIDEORC_SMOKE_MEMORY_CHECK: '0'
+  VIDEORC_SMOKE_BUILD_SLOTS: '0'
+  VIDEORC_SMOKE_SKIP_PREBUILD: '1'
+  CARGO_PROFILE_RELEASE_STRIP: 'false'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  RUST_MIN_STACK: '8388608'
+jobs:
+  checks:
+    name: busy chat, Chat row, avatar sheet, ${{ matrix.system }} release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: Mac, os: macos-15, exe: '', cache: rust }
+          - { system: Windows, os: windows-latest, exe: .exe, cache: gpui-windows-runner }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    # PowerShell everywhere, as the repo's Windows workflows: Git Bash puts its own tar and link first.
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: FFmpeg
+        run: |
+          if ($IsMacOS) {
+            if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { brew install --quiet ffmpeg }
+            $ffmpeg = (Get-Command ffmpeg).Source
+          } else {
+            pnpm ffmpeg:fetch:windows
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $ffmpeg = (Resolve-Path 'vendor/ffmpeg/windows-x64/bin/ffmpeg.exe').Path.Replace('\', '/')
+          }
+          & $ffmpeg -version | Select-Object -First 1
+          "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cache }}
+          save-if: false
+      - name: The engine
+        run: |
+          rustc --version
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          exit $LASTEXITCODE
+      - name: The new app, then the old one, both release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parts = 'apps/videorc', 'crates', 'patches', 'Cargo.toml', 'Cargo.lock'
+          $mark = 'apps/videorc/src/screens/studio/chat/follow_tests.rs'
+          $T = Join-Path $env:RUNNER_TEMP 'w203'
+          foreach ($side in 'new', 'old') {
+            if ($side -eq 'old') {
+              # `restore`, not `checkout`: it also takes away the files only the new side has.
+              git restore "--source=$env:OLD" --staged --worktree -- $parts
+              git diff --quiet $env:OLD -- $parts
+              if ($LASTEXITCODE -ne 0) { throw 'the old files are not all there' }
+            }
+            if ((Test-Path $mark) -ne ($side -eq 'new')) { throw "$side is not $side" }
+            cargo build --release --locked -p videorc-app --bin Videorc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $to = Join-Path $T "$side/target/release"
+            New-Item -ItemType Directory -Force -Path $to | Out-Null
+            Copy-Item 'target/release/Videorc${{ matrix.exe }}', 'target/debug/videorc-backend${{ matrix.exe }}' $to
+          }
+          $hashes = 'old', 'new' | ForEach-Object { (Get-FileHash (Join-Path $T "$_/target/release/Videorc${{ matrix.exe }}")).Hash }
+          if ($hashes[0] -eq $hashes[1]) { throw 'the same program twice' }
+      - name: Old against new, taking turns
+        timeout-minutes: 25
+        run: |
+          $T = (Join-Path $env:RUNNER_TEMP 'w203').Replace('\', '/')
+          node scripts/trial-w203/checks.mjs --out "$T/out" --old "$T/old/target/release/Videorc${{ matrix.exe }}" --new "$T/new/target/release/Videorc${{ matrix.exe }}"
+          exit $LASTEXITCODE
+      - name: Keep the numbers and the pictures
+        if: always()
+        run: |
+          $keep = Join-Path $env:RUNNER_TEMP 'keep'
+          New-Item -ItemType Directory -Force -Path $keep | Out-Null
+          $from = Join-Path $env:RUNNER_TEMP 'w203/out'
+          Get-ChildItem $from -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.png', '.json' } | Copy-Item -Destination $keep
+          Get-ChildItem $keep | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: w203-checks-${{ matrix.system }}
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: warn
+          retention-days: 7
