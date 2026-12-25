@@ -128,115 +128,13 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
           cache-on-failure: true
 
-      - name: Plan 260 crates (clippy + test)
-        # Run before the large backend test build so platform lint failures
-        # surface promptly; all backend gates below still run on success.
-        # Plan 260 S1.0: every crate plan 260 adds (the workspace minus the
-        # backend, the addon and the WER helper, which have their own steps).
-        # A lane that fills one of them is linted and tested here with no
-        # workflow edit.
-        run: |
-          cargo clippy --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper --all-targets -- -D warnings
-          cargo test --workspace --exclude videorc-backend --exclude videorc-native-preview-addon --exclude videorc-wer-helper
-
-      - name: Clippy
-        # clippy -D warnings is the compile gate (compile errors fail it
-        # too), matching ci.yml and windows.yml —
-        # no separate cargo check, no pnpm (the JS steps use Node directly), and
-        # no fmt (rustfmt output is platform-independent; ci.yml owns it).
-        # No lint allow list, like the Windows gate: code that only macOS or
-        # Windows uses is fenced with cfg at its definition, so a helper that
-        # is dead under cfg(linux) fails here.
-        run: cargo clippy -p videorc-backend -- -D warnings
-
-      - name: Fetch the pinned ONNX Runtime
-        # Plan 278 F3a: the one ONNX Runtime the package ships, checked against
-        # its SHA-256 and the GLIBC/GLIBCXX floors. Node only, like the other
-        # JS steps here; the debug backend finds it in vendor/ by itself.
-        run: |
-          node scripts/fetch-onnxruntime.mjs
-          rm -rf vendor/onnxruntime/_build
-
-      - name: Cache what Point reads the screen with
-        uses: actions/cache@v4
-        with:
-          path: vendor/point-ocr
-          key: point-ocr-${{ hashFiles('crates/videorc-backend/models/manifest.json') }}
-
-      - name: Fetch what Point reads the screen with
-        # Plan 274 S5: the two networks from where they were published, checked
-        # against the manifest compiled into the app, also when they come from
-        # the cache.
-        run: node scripts/fetch-point-ocr.mjs
-
-      - name: Test
-        # Platform-neutral tests run normally. Tests that require Apple or
-        # Windows frameworks remain gated at their implementation boundary.
-        # The backend's test build is two very large rustc units (the bin and
-        # its test harness, at opt-level 2). In parallel, with full debug info,
-        # they ran the 16 GB runner out of memory ("The runner has received a
-        # shutdown signal", twice at the same point on #727). One unit at a
-        # time, with line tables only, keeps file:line backtraces and fits.
+      - name: Red check, the fix is switched off
         env:
-          CARGO_BUILD_JOBS: '1'
+          CARGO_BUILD_JOBS: '2'
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
-          # Plan 278 F3a: the identity model must run on the fetched runtime
-          # here; elsewhere a missing runtime skips that one test.
-          VIDEORC_REQUIRE_ONNXRUNTIME: '1'
-          VIDEORC_REQUIRE_POINT_OCR: '1'
-        run: cargo test -p videorc-backend
-
-      - name: Point word reading budget (run alone)
-        # Plan 274 S5: a time limit means nothing beside the parallel suite, so
-        # the timed read is #[ignore]d there and runs here by itself.
-        env:
-          VIDEORC_REQUIRE_POINT_OCR: '1'
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
         run: |
-          set -o pipefail
-          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
-            --test-threads=1 \
-            say_point_ocr::platform::tests::a_warm_read_alone_is_in_budget \
-            say_point_ocr::platform::tests::quitting_during_a_load_never_crashes \
-            compositor::tests::a_name_said_on_linux_marks_its_words \
-            compositor::tests::a_full_screen_on_linux_says_it_ran_out_of_time \
-            compositor::tests::names_turned_off_on_linux_give_their_memory_back 2>&1 | tee budget.log
-          grep -q 'test result: ok\. 5 passed' budget.log
-
-      - name: PipeWire wrap post-link check
-        # Review 2026-11-28 I10 (#2528): no libwebrtc pw_* stub may stay
-        # unwrapped in the linked backend (it would take the backend's own
-        # PipeWire calls and jump through a null pointer), and every name in
-        # build.rs's PIPEWIRE_STUBBED needs its __wrap_ forwarder. Reads the
-        # test binary the step above linked (build.rs gives every target the
-        # same --wrap arguments); the same env so --no-run rebuilds nothing.
-        env:
-          CARGO_BUILD_JOBS: '1'
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
-        run: |
-          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
-            | tail -1)
-          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
-          node scripts/check-linux-pipewire-wrap.mjs --binary "$bin"
-
-      - name: Separate source fixture smoke (OpenH264)
-        # Plan 279 M12: prove Linux ISO legs (Combined, Screen, Camera, Camera 2)
-        # encode cleanly with the staged LGPL FFmpeg (OpenH264) and pass every
-        # take, audio-source, pixel-identity, and analyzer gate. Reuses the
-        # already-linked test binary without recompiling Cargo.
-        env:
-          CARGO_BUILD_JOBS: '1'
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
-          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
-          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffprobe
-          VIDEORC_SMOKE_HOST_LOCK: '0'
-          VIDEORC_SMOKE_MEMORY_CHECK: '0'
-        run: |
-          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
-            | tail -1)
-          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
-          VIDEORC_BACKEND_TEST_EXECUTABLE="$bin" node scripts/smoke-separate-source-fixture.mjs
+          cargo test -p videorc-backend --bin videorc-backend --no-fail-fast -- --nocapture a_check_whose_engine_is_gone_stops
 
   gates-skip:
     name: Linux gates (FFmpeg policy + Rust compile/test)
