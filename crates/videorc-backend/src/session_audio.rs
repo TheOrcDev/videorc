@@ -3955,11 +3955,54 @@ fn handle_slot_health(
     }
 }
 
+/// What a source captured before the bus knew when the recording started. The
+/// start is told a little after the moment it names, by a busy computer much
+/// later, so what arrives meanwhile can already belong to the recording.
+#[derive(Debug, Default)]
+struct EarlySound(VecDeque<AudioFrame>);
+
+/// The most buffers [`EarlySound`] holds, also from a device whose capture
+/// times are wrong and never grow old.
+const EARLY_SOUND_PACKETS: usize = 2_048;
+
+impl EarlySound {
+    /// Takes what has arrived. Older than [`MAX_FRAME_AGE`] is stale for the
+    /// bus and goes.
+    fn keep(&mut self, receiver: &mpsc::Receiver<AudioFrame>, now: Instant) {
+        self.0.extend(receiver.try_iter());
+        while self.0.len() > EARLY_SOUND_PACKETS
+            || self.0.front().is_some_and(|frame| {
+                now.saturating_duration_since(frame.captured_at) > MAX_FRAME_AGE
+            })
+        {
+            self.0.pop_front();
+        }
+    }
+
+    /// The recording started at `epoch`: what ended before it is not part of
+    /// it.
+    fn start_at(&mut self, epoch: Instant) {
+        self.0.retain(|frame| frame.captured_at > epoch);
+    }
+
+    /// The source's next buffer, these first.
+    fn next(
+        &mut self,
+        receiver: &mpsc::Receiver<AudioFrame>,
+    ) -> Result<AudioFrame, mpsc::TryRecvError> {
+        match self.0.pop_front() {
+            Some(frame) => Ok(frame),
+            None => receiver.try_recv(),
+        }
+    }
+}
+
 /// Drains every pending producer frame into the timeline. Returns `true` when
 /// the producer channel is disconnected. Called from the pacing loop and from
 /// inside a blocked FIFO write, so a bursty reader never starves ingestion.
 #[allow(clippy::too_many_arguments)]
 fn ingest_pending(
+    early: &mut EarlySound,
     receiver: &mpsc::Receiver<AudioFrame>,
     timeline: &mut AudioTimeline,
     clock: &mut Option<SourceClock>,
@@ -3972,7 +4015,7 @@ fn ingest_pending(
 ) -> bool {
     let epoch = placement.epoch;
     loop {
-        match receiver.try_recv() {
+        match early.next(receiver) {
             Ok(frame) => {
                 let now = Instant::now();
                 activity.arrival = now;
@@ -6028,6 +6071,7 @@ enum SlotExit {
 struct SourceSlot {
     role: SourceRole,
     producer: ManagedProducer,
+    early: EarlySound,
     receiver: mpsc::Receiver<AudioFrame>,
     failure: Option<ProducerFailure>,
     previous_producer_drops: u64,
@@ -6105,6 +6149,7 @@ impl SourceSlot {
         Self {
             role,
             producer,
+            early: EarlySound::default(),
             receiver,
             failure,
             previous_producer_drops,
@@ -6155,7 +6200,7 @@ impl SourceSlot {
         let mut disconnected = false;
         let mut newly_lost = false;
         loop {
-            match self.receiver.try_recv() {
+            match self.early.next(&self.receiver) {
                 Ok(frame) => match self.place(frame, epoch, now) {
                     PlaceOutcome::Placed => {
                         self.unplayable_since = None;
@@ -6944,6 +6989,7 @@ fn run_bus_owned(
         Duration::from_millis(5),
         "Session audio stopped before the reader opened",
     )?);
+    let mut early = EarlySound::default();
     let wait_started = Instant::now();
     let epoch = match video_epoch {
         Some(epoch) => loop {
@@ -6960,7 +7006,7 @@ fn run_bus_owned(
                 ));
             }
             if let Some(receiver) = receiver.as_ref() {
-                while receiver.try_recv().is_ok() {}
+                early.keep(receiver, Instant::now());
             }
             accept_system_commands(
                 system_commands,
@@ -6973,15 +7019,19 @@ fn run_bus_owned(
             );
             // A press before the epoch is monitor only (plan 189).
             accept_sound_commands(sound_commands, &mut sound_voices, 0, None, stop, draining);
-            if let Some(slot) = system.as_ref() {
-                while slot.receiver.try_recv().is_ok() {}
+            if let Some(slot) = system.as_mut() {
+                slot.early.keep(&slot.receiver, Instant::now());
             }
             thread::sleep(Duration::from_millis(2));
         },
         None => Instant::now(),
     };
+    early.start_at(epoch);
+    if let Some(slot) = system.as_mut() {
+        slot.early.start_at(epoch);
+    }
     // Fixture producers may publish only after the bus has left the loop
-    // that discards pre-epoch packets. Publishing the epoch alone does not
+    // that waits for the epoch. Publishing the epoch alone does not
     // acknowledge that transition to a concurrently scheduled producer.
     #[cfg(test)]
     {
@@ -7226,6 +7276,7 @@ fn run_bus_owned(
         let mut loss_reason = None;
         if let Some(receiver) = receiver.as_ref() {
             let disconnected = ingest_pending(
+                &mut early,
                 receiver,
                 &mut timeline,
                 &mut clock,
@@ -7867,6 +7918,7 @@ fn run_bus_owned(
             };
             if let Some(receiver) = receiver.as_ref() {
                 ingest_pending(
+                    &mut early,
                     receiver,
                     &mut timeline,
                     &mut clock,
@@ -9252,6 +9304,7 @@ mod tests {
         let stats = AudioCaptureStats::default();
         let totals = AudioCaptureStats::default();
         ingest_pending(
+            &mut EarlySound::default(),
             &receiver,
             &mut timeline,
             &mut None,
@@ -9299,6 +9352,7 @@ mod tests {
         // the timeline's, never excused as a stalled output. The room of a
         // late start (W242) does not reach that far either.
         assert!(!ingest_pending(
+            &mut EarlySound::default(),
             &receiver,
             &mut timeline,
             &mut clock,
@@ -9721,6 +9775,7 @@ mod tests {
         let mut timeline = AudioTimeline::new();
         timeline.cursor = 350 * 48;
         ingest_pending(
+            &mut EarlySound::default(),
             &receiver,
             &mut timeline,
             &mut None,
