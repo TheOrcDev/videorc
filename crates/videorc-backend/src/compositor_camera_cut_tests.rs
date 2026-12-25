@@ -5,8 +5,8 @@ use crate::camera_cut::cut_to_camera;
 use crate::camera_cut::tests::two_cameras_on_air;
 use videorc_protocol::cameras::CameraCutRefusal;
 
-const WIDTH: u32 = 320;
-const HEIGHT: u32 = 180;
+pub(super) const WIDTH: u32 = 320;
+pub(super) const HEIGHT: u32 = 180;
 
 struct Outputs {
     program: CompositorFrameStore,

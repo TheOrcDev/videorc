@@ -47,7 +47,9 @@ mod linux_gl_program_tests;
 #[path = "compositor_linux_gl_slot.rs"]
 mod linux_gl_slot;
 #[cfg(target_os = "linux")]
-use linux_gl_slot::{LinuxGlComposeOutcome, LinuxGlCompositorSlot, render_linux_program};
+use linux_gl_slot::{
+    LinuxGlComposeOutcome, LinuxGlCompositorSlot, SeenCamera, render_linux_program,
+};
 #[path = "compositor_preview_frame_lease.rs"]
 pub(crate) mod preview_frame_lease;
 use preview_frame_lease::presented_frame_store_unguarded;
@@ -13573,13 +13575,21 @@ fn publish_compositor_frame(
         },
     };
     #[cfg(target_os = "linux")]
-    live_sources.linux_gl.observe_sources(
-        Instant::now(),
-        screen_privacy,
-        [screen_key, camera_key],
-        primary_screen_frame,
-        primary_camera_frame,
-    );
+    {
+        let main = (camera_binding.main)
+            .map(|(_, capture)| SeenCamera::new(capture, primary_camera_frame));
+        let others = other_camera_frames
+            .iter()
+            .filter(|other| scene_accepts_source(snapshot.as_ref(), Some(&other.key)))
+            .map(|other| SeenCamera::new(other.identity, Some(&other.frame)));
+        live_sources.linux_gl.observe_sources(
+            Instant::now(),
+            screen_privacy,
+            screen_key,
+            primary_screen_frame,
+            main.into_iter().chain(others).collect(),
+        );
+    }
     let fingerprint = evidence_fingerprint(
         primary_camera_frame.map(|frame| (frame.sequence, frame.captured_at)),
         evidence_screen,
@@ -15321,6 +15331,23 @@ fn linux_layer(
     })
 }
 
+/// Cameras the chip draws in one scene. More are the processor's, unmeasured.
+#[cfg(target_os = "linux")]
+const MAX_GL_CAMERAS: usize = 2;
+
+/// Each camera's own place in the chip's memory: with one place for all, two
+/// cameras would push each other out on every picture. The top bit keeps it
+/// away from the fixed places (1 background, 2 takeover, 3 screen). Two ids
+/// that met in one place would only cost uploads: a picture is found by its
+/// own number, which no other picture ever has.
+#[cfg(target_os = "linux")]
+fn linux_camera_texture_key(camera_id: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut place = DefaultHasher::new();
+    camera_id.hash(&mut place);
+    place.finish() | 1 << 63
+}
+
 /// The scene as the chip draws it, or `None` for one that is the processor's.
 /// What lies on top is no reason to refuse: [`composite_on_top`] adds it to
 /// either picture.
@@ -15364,33 +15391,35 @@ fn linux_scene_layers(
         0.0
     };
     let stage = BackgroundStage::for_scene(scene, &snapshot.layout, margin);
-    // Inputs carry one screen/window capture and one camera. Two distinct
-    // devices of the same role cannot both be backed by that one frame.
+    // Inputs carry one screen/window capture, which two distinct devices
+    // cannot both be backed by. Every camera has its own frame.
     let mut screen_device = None;
-    let mut camera_device = None;
+    let mut cameras = Vec::with_capacity(MAX_GL_CAMERAS);
     for source in scene.sources.iter().filter(|source| {
         source.visible
             && (source.device_id.is_some() || source.kind == SceneSourceKind::TestPattern)
     }) {
-        let (previous, texture) = match source.kind {
-            SceneSourceKind::Screen | SceneSourceKind::Window => (
-                &mut screen_device,
-                linux_frame_texture(3, inputs.screen_frame?, false)?,
-            ),
-            SceneSourceKind::Camera => (
-                &mut camera_device,
-                linux_frame_texture(
-                    4,
-                    inputs.cameras.frame_for(source, inputs.camera_frame)?.0,
-                    true,
-                )?,
-            ),
+        let device = source.device_id.as_deref()?;
+        let texture = match source.kind {
+            SceneSourceKind::Screen | SceneSourceKind::Window => {
+                let device = (&source.kind, device);
+                if *screen_device.get_or_insert(device) != device {
+                    return None;
+                }
+                linux_frame_texture(3, inputs.screen_frame?, false)?
+            }
+            SceneSourceKind::Camera => {
+                if !cameras.contains(&device) {
+                    cameras.push(device);
+                }
+                if cameras.len() > MAX_GL_CAMERAS {
+                    return None;
+                }
+                let (frame, _) = inputs.cameras.frame_for(source, inputs.camera_frame)?;
+                linux_frame_texture(linux_camera_texture_key(device), frame, true)?
+            }
             SceneSourceKind::TestPattern => return None,
         };
-        let device = (&source.kind, source.device_id.as_deref()?);
-        if *previous.get_or_insert(device) != device {
-            return None;
-        }
         let transform = scene_source_render_transform(&source.transform, &source.kind, stage);
         let rect = scene_source_rect_pixels(&transform, inputs.width, inputs.height)?;
         layers.push(linux_layer(
@@ -23551,7 +23580,7 @@ mod tests {
             for layer in layers {
                 let pointer = match layer.source.source_key {
                     3 => screen.bytes.as_ptr(),
-                    4 => camera.bytes.as_ptr(),
+                    key if key == linux_camera_texture_key("camera-1") => camera.bytes.as_ptr(),
                     _ => panic!("unexpected capture layer"),
                 };
                 assert_eq!(pointer, layer.source.pixels.as_ref().as_ref().as_ptr());
@@ -23626,9 +23655,9 @@ mod tests {
         fn privacy_generation_tracks_camera_and_screen_even_without_pixel_demand() {
             let now = Instant::now();
             let mut slot = LinuxGlCompositorSlot::default();
-            let screen = SourceKey::screen("screen-1");
-            let camera = SourceKey::camera("camera-1");
-            let devices = [Some(&screen), Some(&camera)];
+            let key = SourceKey::screen("screen-1");
+            let screen = Some(&key);
+            let camera = |frame| vec![SeenCamera::new(1, frame)];
             let stale_at = Instant::now() - COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER;
             let still_screen = screen_frame(stale_at);
             let fresh_camera = camera_frame(sustained_camera_fixture_time());
@@ -23636,42 +23665,41 @@ mod tests {
             slot.observe_sources(
                 now,
                 SHOWN,
-                devices,
+                screen,
                 Some(&still_screen),
-                Some(&fresh_camera),
+                camera(Some(&fresh_camera)),
             );
-            let generation = slot.seen().1;
+            let generation = slot.seen().2;
             slot.observe_sources(
                 now,
                 SHOWN,
-                devices,
+                screen,
                 Some(&still_screen),
-                Some(&stale_camera),
+                camera(Some(&stale_camera)),
             );
-            assert_eq!(slot.seen().0, [true, false]);
-            assert_eq!(slot.seen().1, generation + 1);
-            slot.observe_sources(now, SHOWN, devices, Some(&still_screen), None);
-            assert_eq!(slot.seen().1, generation + 1);
-            slot.observe_sources(now, SHOWN, devices, None, None);
-            assert_eq!(slot.seen().1, generation + 2);
+            assert_eq!(slot.seen(), (true, vec![false], generation + 1));
+            slot.observe_sources(now, SHOWN, screen, Some(&still_screen), camera(None));
+            assert_eq!(slot.seen().2, generation + 1);
+            slot.observe_sources(now, SHOWN, screen, None, camera(None));
+            assert_eq!(slot.seen().2, generation + 2);
             slot.observe_sources(
                 now,
                 SHOWN,
-                [Some(&SourceKey::screen("screen-2")), Some(&camera)],
+                Some(&SourceKey::screen("screen-2")),
                 None,
-                None,
+                camera(None),
             );
-            assert_eq!(slot.seen().1, generation + 3);
+            assert_eq!(slot.seen().2, generation + 3);
             // Hide screen keeps the device and its still in place: both of its
             // edges count all the same.
             let mut privacy = SHOWN;
             for hidden in [true, false] {
                 privacy.hidden = hidden;
                 privacy.span += u64::from(hidden);
-                let before = slot.seen().1;
+                let before = slot.seen().2;
                 for _ in 0..2 {
-                    slot.observe_sources(now, privacy, devices, Some(&still_screen), None);
-                    assert_eq!(slot.seen().1, before + 1);
+                    slot.observe_sources(now, privacy, screen, Some(&still_screen), camera(None));
+                    assert_eq!(slot.seen().2, before + 1);
                 }
             }
             assert!(slot.is_unopened());
