@@ -2896,7 +2896,9 @@ mod tests {
         crate::preview_camera::apply_camera_background(state, Some(&id), &layout).await;
     }
 
-    /// Waits for the session that follows `before`.
+    /// Waits for the session that follows `before`, and for whatever started it
+    /// to be done: a reconnect ends by revoking a recovery's admission, a
+    /// moment after its camera is live.
     async fn runs_again(state: &AppState, number: usize, before: Option<u64>) {
         for _ in 0..400 {
             let camera = entry(state, number);
@@ -2906,6 +2908,9 @@ mod tests {
                 && now != before
                 && view.status.state == PreviewCameraState::Live
                 && view.active
+                && !state
+                    .lock_capture_recovery_admission_gate()
+                    .explicit_camera_mutation_is_active()
             {
                 return;
             }
