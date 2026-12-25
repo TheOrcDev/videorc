@@ -117,6 +117,8 @@ struct Script {
     /// S1.6b part 3c: `scene.layout.apply_*` waits for a permit here when
     /// set.
     apply_gate: Option<Arc<Semaphore>>,
+    /// W162: a Show or Hide waits for a permit here when set.
+    visibility_gate: Option<Arc<Semaphore>>,
     /// The next commits fail with this error; `true` lands the scene anyway
     /// (an answer lost on its way back).
     apply_failures: VecDeque<(RpcError, bool)>,
@@ -735,8 +737,17 @@ impl StudioBackend for Scripted {
         if let (true, Some(gate)) = (applying, gate) {
             gate.acquire().await.unwrap().forget();
         }
-        if matches!(method, "cameras.ready.set" | "compositor.cameraCut") {
+        if matches!(
+            method,
+            "cameras.ready.set" | "compositor.cameraCut" | "scene.source.visibility.update"
+        ) {
             self.note(method);
+        }
+        let visibility_gate = (method == "scene.source.visibility.update")
+            .then(|| self.script.lock().unwrap().visibility_gate.clone())
+            .flatten();
+        if let Some(gate) = visibility_gate {
+            gate.acquire().await.unwrap().forget();
         }
         let ready_gate = (method == "cameras.ready.set")
             .then(|| self.script.lock().unwrap().ready_gate.take())
@@ -806,6 +817,20 @@ impl StudioBackend for Scripted {
                     return Err(RpcError::not_connected(method));
                 }
                 Ok(json!({ "revision": 1, "cameras": [] }))
+            }
+            "scene.source.visibility.update" => {
+                script.scene_revision += 1;
+                let mut shown = serde_json::to_value(scene()).unwrap();
+                for source in shown["sources"].as_array_mut().unwrap() {
+                    if source["id"] == params["sourceId"] {
+                        source["visible"] = params["visible"].clone();
+                    }
+                }
+                Ok(json!({
+                    "applied": true,
+                    "sceneRevision": script.scene_revision,
+                    "scene": shown,
+                }))
             }
             "scene.get" => script
                 .scene_get
@@ -5711,6 +5736,152 @@ async fn an_idle_screen_off_ends_the_capture_and_on_starts_it_again() {
         .expect("the layout lands");
     studio.start_scene_captures().await;
     assert_eq!(backend.count("preview.screen.stop"), 1);
+}
+
+/// The screen of [`scene`].
+const SCENE_SCREEN: &str = "screen-fixture";
+
+/// A Studio whose scene shows `screen:screencapturekit:1`, beside a second one.
+async fn studio_with_a_screen(config: Value) -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec![
+            "camera:1".to_string(),
+            "screen:screencapturekit:1".to_string(),
+            "screen:screencapturekit:2".to_string(),
+        ]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(config.to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    (backend, studio)
+}
+
+/// W162: a screen hidden in its scene has no capture: Hide ends it, nothing
+/// brings it back while it is hidden, and Show starts the same screen again.
+#[tokio::test]
+async fn a_screen_its_scene_hides_has_no_capture_and_show_starts_the_same_one() {
+    let (backend, studio) = studio_with_a_screen(capture_config_with_camera()).await;
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({
+                "state": "live", "sourceId": "screen:screencapturekit:1", "sourceKind": "screen"
+            }),
+        })
+        .await;
+
+    assert!(studio.set_source_visible(SCENE_SCREEN, false).await);
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+
+    // The "live" from before the end, a launch, and a recording.
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+
+    assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("preview.screen.start"), 2);
+    let script = backend.script.lock().unwrap();
+    let shown = script.screen_starts.last().unwrap();
+    assert_eq!(
+        shown.sources.screen_id.as_deref(),
+        Some("screen:screencapturekit:1")
+    );
+    assert_eq!(shown.protected_overlay_window_ids, vec![40]);
+}
+
+/// W162: launched with the screen hidden, neither the launch nor a recording
+/// opens it; with separate files on, the Screen file still needs it, and a
+/// change of the windows to leave out still reaches its capture.
+#[tokio::test]
+async fn a_hidden_screen_stays_closed_at_launch_and_through_a_recording() {
+    for (separate_files, starts) in [(false, 0), (true, 2)] {
+        let mut config = capture_config_with_camera();
+        config["layout"] = json!({ "sourceVisibility": { "camera": true, "capture": false } });
+        config["separateSourceRecordings"] =
+            json!({ "enabled": separate_files, "keepCombined": true });
+        let (backend, studio) = studio_with_a_screen(config).await;
+        studio.start_scene_captures().await;
+        assert_eq!(backend.count("preview.screen.start"), 0);
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        studio.set_protected_overlay_window_ids(vec![40]).await;
+        assert_eq!(
+            backend.count("preview.screen.start"),
+            starts,
+            "separate files: {separate_files}"
+        );
+    }
+}
+
+/// W162: Record pressed while a Hide is on its way starts with the screen
+/// hidden, and a Show pressed once the start is sent changes nothing.
+#[tokio::test]
+async fn a_start_records_the_hide_before_it_and_refuses_the_show_after_it() {
+    let (backend, studio) = studio_with_a_screen(capture_config_with_camera()).await;
+    let hide_gate = Arc::new(Semaphore::new(0));
+    let start_gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.visibility_gate = Some(hide_gate.clone());
+        script.start_gate = Some(start_gate.clone());
+    });
+    let hiding = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, false).await }
+    });
+    until_count(&backend, "scene.source.visibility.update", 1).await;
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(studio.snapshot().session.start_pending);
+    assert_eq!(backend.count("session.start"), 0, "waits for the Hide");
+
+    hide_gate.add_permits(1);
+    assert!(hiding.await.unwrap());
+    until_count(&backend, "session.start", 1).await;
+    let mut notices = studio.notices();
+    assert!(!studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("scene.source.visibility.update"), 1);
+    assert!(notices.try_recv().is_ok(), "says that it is locked");
+
+    start_gate.add_permits(1);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    let script = backend.script.lock().unwrap();
+    let layout = serde_json::to_value(&script.started_with[0].layout).unwrap();
+    assert_eq!(layout["sourceVisibility"]["capture"], json!(false));
+}
+
+/// W162: a screen that went away while it was hidden stays hidden: Show never
+/// puts the one standing in for it on the picture.
+#[tokio::test]
+async fn show_never_starts_a_screen_that_stands_in_for_the_hidden_one() {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({ "sourceVisibility": { "camera": true, "capture": false } });
+    config["sources"]["screenId"] = json!("screen:screencapturekit:2");
+    config["sources"]["wantedScreenId"] = json!("screen:screencapturekit:9");
+    config["sources"]["wantedScreenName"] = json!("Desk display");
+    let (backend, studio) = studio_with_a_screen(config).await;
+    let mut notices = studio.notices();
+    assert!(!studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    let said: Vec<_> = std::iter::from_fn(|| notices.try_recv().ok())
+        .filter_map(|command| command.notice().cloned())
+        .map(|notice| (notice.title, notice.description))
+        .collect();
+    assert_eq!(
+        said,
+        [(
+            "Couldn't show the screen".to_string(),
+            Some("Your screen isn't connected. Reconnect it or choose another.".to_string())
+        )]
+    );
 }
 
 /// Waits for the `count`th `method` call.

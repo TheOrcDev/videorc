@@ -1137,7 +1137,7 @@ fn every_field_the_page_reads_is_one_the_backend_writes() {
         include_str!("../../../videorc-protocol/src/source_status.rs"),
     ];
     /// Read from outside the protocol, each with where it comes from.
-    const ELSEWHERE: [(&str, &str); 5] = [
+    const ELSEWHERE: [(&str, &str); 6] = [
         (
             "firstFrameContract",
             "Electron main's first-frame contract, on the surface status (Linux app window)",
@@ -1145,6 +1145,10 @@ fn every_field_the_page_reads_is_one_the_backend_writes() {
         (
             "cameraName",
             "the capture config's sources (`lib/capture.ts`)",
+        ),
+        (
+            "captureOff",
+            "the capture config's sources: Screen is Off, or its scene hides it (`sources_in_use`)",
         ),
         (
             "nativePreviewHostKind",

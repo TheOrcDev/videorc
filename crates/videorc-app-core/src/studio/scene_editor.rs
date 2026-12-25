@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 use videorc_protocol::cameras::is_other_camera_source_id;
-use videorc_protocol::{Scene, SceneSource, SceneSourceKind};
+use videorc_protocol::{DeviceKind, Scene, SceneSource, SceneSourceKind};
 
 use super::cameras::camera_ids;
 use super::capture_config;
@@ -28,9 +28,13 @@ use super::families::{PrivacySettings, save_privacy_settings};
 use super::js_value::string;
 use super::scene_switch::{ApplyOptions, PresetOptions, SwitchRefusal, TransactionOptions};
 use super::settings::{SettingWrite, keys};
+use super::source_selection::{
+    PICK_SCREEN_AGAIN, SourceKind, SourceStandIn, WINDOWS_SCREEN_GONE, source_stand_in,
+};
 use super::{Connection, Inner, Studio, StudioBackend};
 use crate::cameras::options::{box_id, camera_reset_patch, patch_for_camera, patch_for_main};
 use crate::client::RpcError;
+use crate::editor::inspector::copy::VISIBILITY_LOCK_REASON;
 use crate::editor::inspector::normalize_camera_look;
 use crate::editor::stage::{CommitOutcome, StageRect};
 use crate::log::Logger;
@@ -56,6 +60,18 @@ pub const BANNERS_SHOW_METHOD: &str = "banners.show";
 pub const BANNERS_HIDE_METHOD: &str = "banners.hide";
 pub const BANNERS_REORDER_METHOD: &str = "banners.reorder";
 pub const VISIBILITY_UPDATE_METHOD: &str = "scene.source.visibility.update";
+/// Show was pressed for a screen that is gone.
+pub const SCREEN_NOT_SHOWN: &str = "Couldn't show the screen";
+
+fn screen_gone_line(stand_in: &SourceStandIn) -> &'static str {
+    if stand_in.pick_again {
+        PICK_SCREEN_AGAIN
+    } else if stand_in.kind == DeviceKind::Window {
+        "That screen or window is gone. Choose another."
+    } else {
+        WINDOWS_SCREEN_GONE
+    }
+}
 pub const TRANSFORM_RESET_METHOD: &str = "scene.source.transform.reset";
 /// The backend's code for a draft refused while a session runs.
 pub const DRAFT_REFUSED_CODE: &str = "editor-draft-refused";
@@ -1081,7 +1097,46 @@ impl<B: StudioBackend> Studio<B> {
     /// that lands after a newer Show or Hide, a layout intent, another edit
     /// of the scene or a newer committed scene is dropped quietly; one that
     /// doesn't show the request is reported, unless it was overtaken.
+    ///
+    /// W162: hiding the screen ends its capture, and showing it starts the
+    /// same screen again. A screen that is gone stays hidden, never replaced
+    /// by the one that stands in for it. One Show or Hide of the screen at a
+    /// time, and none once a start has read what it captures.
     pub async fn set_source_visible(&self, source_id: &str, visible: bool) -> bool {
+        let is_screen = self.lock().sources.scene.as_ref().is_some_and(|scene| {
+            scene.sources.iter().any(|source| {
+                source.id == source_id
+                    && matches!(
+                        source.kind,
+                        SceneSourceKind::Screen | SceneSourceKind::Window
+                    )
+            })
+        });
+        if is_screen && visible {
+            // It may be gone, or back, since the last look.
+            self.reconcile_working_sources().await;
+            if let Some(stand_in) = self.screen_stand_in() {
+                self.post(vec![NoticeCommand::Show(
+                    ToastRequest::warning(SCREEN_NOT_SHOWN)
+                        .id("screen-not-shown")
+                        .description(screen_gone_line(&stand_in))
+                        .finish(),
+                )]);
+                return false;
+            }
+        }
+        let in_turn = if is_screen {
+            Some(self.screen_visibility_lock.lock().await)
+        } else {
+            None
+        };
+        if is_screen && self.session_holds_captures() && !self.lock().session.start_waits() {
+            self.report_scene_error(Failure::Sentence {
+                text: VISIBILITY_LOCK_REASON,
+                warning: true,
+            });
+            return false;
+        }
         let before = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -1159,11 +1214,33 @@ impl<B: StudioBackend> Studio<B> {
             let now = (self.config.clock)();
             inner.commit_editor_layout(patch, &now, &self.config.logger)
         };
+        // Before the capture: a share dialog can hold that for minutes.
+        drop(in_turn);
         self.publish();
-        if kept {
-            let _ = self.flush_settings().await;
-        }
+        let saved = async {
+            if kept {
+                let _ = self.flush_settings().await;
+            }
+        };
+        let captured = async {
+            if is_screen {
+                self.start_picked_screen_capture().await;
+            }
+        };
+        tokio::join!(saved, captured);
         true
+    }
+
+    /// The screen or window that stands in for the pick, if one does.
+    fn screen_stand_in(&self) -> Option<SourceStandIn> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        source_stand_in(
+            &inner.capture.config["sources"],
+            SourceKind::Capture,
+            &inner.sources.devices.devices,
+        )
     }
 
     /// `resetSceneSource`: the source back to its layout's box. Freeform

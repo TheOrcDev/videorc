@@ -266,11 +266,16 @@ impl Inner {
         {
             return Some(ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA));
         }
+        // W162: a screen the scene hides has no capture to wait for.
+        let sources = crate::scenes::v2::sources_in_use(
+            &self.capture.config["sources"],
+            &self.capture.config["layout"],
+        );
         clips::wait(&WaitInput {
             first_run_setup_open: self.clips.first_run_setup_open,
             media: self.clips.media.as_ref(),
             grants_apply: cfg!(target_os = "macos"),
-            sources: &self.capture.config["sources"],
+            sources: &sources,
             layout_preset: &capture.layout.layout_preset,
             arrangement: &capture.layout.arrangement_mode,
             portal_share_granted: self.clips.ring.portal_share_granted(),
@@ -712,8 +717,7 @@ impl<B: StudioBackend> Studio<B> {
                             // session whose screen preview produced no
                             // frames, and only Electron's renderer starts
                             // that preview at idle.
-                            self.prepare_session_capture(&params.sources, &params.output.video)
-                                .await;
+                            self.prepare_session_capture(&params).await;
                             self.backend
                                 .session_start_into(params, folder)
                                 .await
