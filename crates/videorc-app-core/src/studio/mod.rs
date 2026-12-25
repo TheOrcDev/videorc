@@ -1737,6 +1737,14 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The state, as it changes.
+    ///
+    /// Make the receiver before the first look at the state, and before the
+    /// task that waits on it: this one, [`Self::cloud`]'s and every other. A
+    /// receiver counts all that came before it as seen. Made inside
+    /// `cx.spawn(async move …)`, it misses what changes between the first look
+    /// and the task's first turn, and with nothing after that the screen keeps
+    /// showing what was (seen as an endless "Starting Videorc…", #3474). A task
+    /// that looks first and waits then is fine as it is.
     pub fn watch(&self) -> watch::Receiver<StudioSnapshot> {
         self.snapshot.subscribe()
     }
