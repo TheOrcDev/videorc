@@ -144,6 +144,8 @@ export const CAPTURE_DECAY_D3_SCRIPT_DEPENDENCY_PATHS = Object.freeze([
   'scripts/lib/process-group.mjs',
   'scripts/lib/smoke-env.mjs',
   'scripts/lib/smoke-fixture-devices.mjs',
+  'scripts/lib/stop-hang-recording.mjs',
+  'scripts/lib/stop-hang-trap.mjs',
   'scripts/lib/av-sync-stimulus.mjs',
   'scripts/lib/beta-release-manifest.mjs',
   'scripts/lib/camera-extension-identifiers.mjs',
