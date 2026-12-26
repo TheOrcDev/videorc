@@ -1,11 +1,15 @@
 //! Who draws the program on Linux: the graphics chip, or the processor while
 //! the chip is not to be trusted.
 //!
+//! The chip has to prove itself first: a worker draws practice pictures beside
+//! the processor, which are never published, and takes over after three good
+//! ones in a row, or two seconds of good ones once it was seen to be slow.
+//! Nothing here waits on the drawing thread unless the chip is the one drawing.
+//!
 //! A chip that answers too slowly once is left at once, as a recording cannot
-//! wait for it. It is tried again after a pause, and it has to prove itself
-//! first: a new worker draws practice pictures beside the processor, which are
-//! never published, and takes over after three good ones in a row. Nothing
-//! here waits on the drawing thread unless the chip is the one drawing.
+//! wait for it, and the processor draws until the run ends. Trying it again
+//! after a pause is written and tested here, but switched off, see
+//! [`LinuxGlCompositorSlot::comes_back`].
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -29,6 +33,14 @@ const GOOD_PRACTICES: u32 = 3;
 /// recording that starts waits for that: a green screen takes it 100 ms and
 /// more.
 const ROUND: u32 = 1 + GOOD_PRACTICES;
+/// Three quick pictures are 50 ms at most. A chip another program keeps busy
+/// has such a gap now and then, and the next picture is late again: a
+/// recording stood still for a third of a second (26 Dec 2026). So a chip that
+/// was slow has to be quick for this long, looked at this often.
+const PROOF: Duration = Duration::from_secs(2);
+const PROOF_EVERY: Duration = Duration::from_millis(200);
+/// A picture this late is seen as one that stands still.
+const STANDS_STILL: Duration = Duration::from_millis(100);
 /// The chip answers well, but the processor is quicker for this scene (one
 /// camera in 4K is only copied): how long until the next practice pictures.
 const OUTDONE_FOR: Duration = Duration::from_secs(10);
@@ -44,7 +56,7 @@ const GREEN_SCREEN: Duration = Duration::from_millis(100);
 /// Shown pictures in a row that took the chip longer than a frame lasts,
 /// before another scene is a reason to compare it with the processor again.
 const SLOW_PICTURES: u32 = 3;
-/// The pauses after one loss, a second, and so on.
+/// The pauses after one loss, a second, and so on, if the chip comes back.
 const PAUSES: [Duration; 6] = [
     Duration::from_secs(10),
     Duration::from_secs(20),
@@ -180,6 +192,9 @@ impl<W> Warming<W> {
             scene_at: None,
             awake: false,
             good: 0,
+            good_since: None,
+            good_until: None,
+            doubted: false,
             outdone_pictures: 0,
             outdone: None,
             proven: false,
@@ -192,11 +207,38 @@ impl<W> Warming<W> {
         }
     }
 
+    fn good_one(&mut self, now: Instant) {
+        self.good += 1;
+        self.good_since.get_or_insert(now);
+        self.good_until = Some(now);
+    }
+
+    fn start_over(&mut self) {
+        self.good = 0;
+        self.good_since = None;
+        self.good_until = None;
+    }
+
+    /// Whether the chip may draw what is shown. One that was slow has to show
+    /// more, unless the processor is known not to keep up with this scene
+    /// either. Time counts only up to the last good picture: nothing is known
+    /// of the chip since.
+    fn is_trusted(&self, frame: Duration) -> bool {
+        let quick_for = self
+            .good_since
+            .zip(self.good_until)
+            .map_or(Duration::ZERO, |(since, until)| until - since);
+        let processor_too_slow = !self.processor_took.assumed && self.processor_took.time > frame;
+        self.good >= GOOD_PRACTICES
+            && self.in_flight.is_none()
+            && (!self.doubted || quick_for >= PROOF || processor_too_slow)
+    }
+
     /// The end of a practice round. Nothing of a camera or screen stays in a
     /// worker that is not drawing.
     fn end_round(&mut self) {
         self.awake = false;
-        self.good = 0;
+        self.start_over();
         self.outdone_pictures = 0;
         self.spent = Duration::ZERO;
         self.owes_clear = true;
@@ -228,6 +270,11 @@ struct Warming<W> {
     /// be slow for a reason that says nothing about the scene.
     awake: bool,
     good: u32,
+    /// When the first and the last of those good ones were seen.
+    good_since: Option<Instant>,
+    good_until: Option<Instant>,
+    /// It was lost, or a practice picture would have stood still.
+    doubted: bool,
     /// Practice pictures of this round that were quick, but not good. Good
     /// ones in between do not take them back, or a chip that is now a little
     /// quicker and now a little slower would practise for ever.
@@ -261,6 +308,7 @@ enum ChipState<W> {
         slow: u32,
         owes_clear: bool,
     },
+    /// Lost. Tried again then, if it comes back at all.
     Resting {
         until: Instant,
     },
@@ -301,6 +349,10 @@ pub(super) struct LinuxGlCompositorSlot<W: ChipWorker = LinuxGlCompositor> {
     lost: Option<Lost>,
     /// Losses since the chip last did well for [`GOOD_FOR`].
     losses: usize,
+    /// Whether a lost chip is tried again after a pause. Off in the app: while
+    /// another program filled the chip in waves, a recording stood still more
+    /// often with it than without (26 Dec 2026). Only the tests turn it on.
+    comes_back: bool,
     /// The scene the worker turned down. Like one the chip cannot draw, it is
     /// neither practised on nor a reason to open a worker.
     rejected: Option<SceneShape>,
@@ -358,6 +410,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             begun: false,
             lost: None,
             losses: 0,
+            comes_back: false,
             rejected: None,
             good_under: Duration::ZERO,
             devices: [None, None],
@@ -417,8 +470,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             ChipState::On { owes_clear, .. } => *owes_clear = true,
             ChipState::Opening(opening) => opening.stale = true,
             ChipState::Warming(warming) => {
-                // Three good ones again, all asked for after the clearing.
-                warming.good = 0;
+                // Good ones again, all asked for after the clearing.
+                warming.start_over();
                 warming.stale = warming.in_flight.is_some();
                 warming.owes_clear = true;
             }
@@ -437,6 +490,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         processor_took: opening.processor_took,
                         scene: std::mem::take(&mut opening.scene),
                         since: opening.asked_at,
+                        doubted: self.lost.is_some(),
                         owes_clear: opening.stale,
                         ..Warming::new(worker, now)
                     });
@@ -471,7 +525,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     .good_under
                     .max(warming.processor_took.time)
                     .min(PRACTICE_SLOW);
-                while warming.in_flight.is_some() && warming.good < GOOD_PRACTICES {
+                let frame = self.good_under * 2;
+                while warming.in_flight.is_some() {
                     let answer = match warming.worker.practice_news() {
                         PracticeNews::Waiting => break,
                         PracticeNews::Answer(answer) => answer,
@@ -496,19 +551,21 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         PracticeOutcome::Drawn if stale => {}
                         PracticeOutcome::Drawn if !warming.awake => warming.awake = true,
                         PracticeOutcome::Drawn if answer.took <= limit => {
-                            warming.good += 1;
+                            warming.good_one(now);
                         }
                         PracticeOutcome::Drawn
                             if warming.processor_took.assumed && answer.took <= PRACTICE_SLOW =>
                         {
-                            warming.good = 0;
+                            warming.start_over();
                         }
                         PracticeOutcome::Drawn if answer.took <= PRACTICE_SLOW => {
-                            warming.good = 0;
+                            warming.start_over();
+                            warming.doubted |= answer.took > STANDS_STILL;
                             warming.outdone_pictures += 1;
                         }
                         PracticeOutcome::Drawn => {
-                            warming.good = 0;
+                            warming.start_over();
+                            warming.doubted = true;
                             warming.spent += answer.took;
                         }
                         PracticeOutcome::Rejected => {
@@ -524,7 +581,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 let spent = warming.spent + waiting;
                 if spent >= PRACTICE_LIMIT {
                     self.lose(now, ChipLoss::new(ChipLimit::Practice, spent));
-                } else if warming.good >= GOOD_PRACTICES {
+                } else if warming.is_trusted(frame) {
                     self.take_over(now);
                 } else if warming.outdone_pictures >= GOOD_PRACTICES {
                     warming.end_round();
@@ -577,6 +634,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 after_ms = now.saturating_duration_since(warming.since).as_millis() as u64,
                 practice_pictures = warming.drawn,
                 slowest_ms = warming.slowest.as_millis() as u64,
+                doubted = warming.doubted,
                 processor_ms = warming.processor_took.time.as_millis() as u64,
                 processor_assumed = warming.processor_took.assumed,
                 "Linux compositor using hardware EGL/GLES"
@@ -592,7 +650,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         };
     }
 
-    /// Leave the chip and rest. The worker is let go without waiting for it.
+    /// Leave the chip, for this run or for a pause. The worker is let go
+    /// without waiting for it.
     fn lose(&mut self, now: Instant, loss: ChipLoss) {
         let (pictures, on_for) = match std::mem::replace(&mut self.state, ChipState::Unopened) {
             ChipState::On {
@@ -630,7 +689,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             waited_ms = loss.waited.as_millis() as u64,
             pictures,
             on_for_s = on_for.as_millis() as f64 / 1000.0,
-            next_try_s = pause.as_secs(),
+            next_try_s = self.comes_back.then_some(pause.as_secs()),
             detail = loss.detail.as_deref().unwrap_or("none"),
             "Linux compositor left the graphics chip"
         );
@@ -683,7 +742,10 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     fn meanwhile(&self, now: Instant, green_screen: bool) -> LinuxGlComposeOutcome {
         let on_its_way = match &self.state {
             ChipState::Opening(opening) => !opening.stale,
-            ChipState::Warming(warming) => warming.in_flight.is_some() && !warming.stale,
+            // A doubted one takes longer than a start can wait.
+            ChipState::Warming(warming) => {
+                warming.in_flight.is_some() && !warming.stale && !warming.doubted
+            }
             _ => false,
         };
         let limit = match &self.state {
@@ -765,9 +827,16 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         {
             return;
         }
+        let proving = warming.good >= GOOD_PRACTICES;
+        if proving && now.saturating_duration_since(warming.idle_since) < PROOF_EVERY {
+            return;
+        }
         // The sources are shared with the picture the processor draws; the
         // output is the worker's own and stays there.
-        let missing = u32::from(!warming.awake) + GOOD_PRACTICES - warming.good;
+        let missing = match proving {
+            true => 1,
+            false => u32::from(!warming.awake) + GOOD_PRACTICES - warming.good,
+        };
         let processor_took = ProcessorTook::unknown(&layers);
         if let Some(request) = GpuCompositeRequest::scene(
             canvas,
@@ -815,7 +884,7 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     }
     let due = match &slot.state {
         ChipState::Unopened => true,
-        ChipState::Resting { until } => now >= *until,
+        ChipState::Resting { until } => slot.comes_back && now >= *until,
         _ => false,
     };
     if due {
