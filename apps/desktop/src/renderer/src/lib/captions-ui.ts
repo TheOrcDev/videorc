@@ -102,8 +102,29 @@ export function captionsBarRunning(input: {
 }
 
 /**
+ * Whether captions have something to listen to: a recording, a livestream or
+ * a talk-show room. Never Clips' own buffer: captions send the microphone to
+ * a service, and the Captions page promises that only for a take.
+ */
+export function captionsHaveATake(
+  recording: { state: string; replayOnly?: boolean },
+  roomOpen: boolean
+): boolean {
+  return roomOpen || (['recording', 'streaming'].includes(recording.state) && !recording.replayOnly)
+}
+
+/**
+ * A stop is wanted for as long as the backend still means to caption: a stop
+ * that failed leaves the microphone going to the service. `useCaptionsStop`
+ * spaces the asking.
+ */
+export function captionsStopWanted(shouldEnable: boolean, status: CaptionsStatus): boolean {
+  return !shouldEnable && (status.state !== 'idle' || status.desiredEnabled === true)
+}
+
+/**
  * Reconciles persisted caption consent with backend-owned desired intent.
- * Attempts are tracked by StudioProvider per toggle/capture/client scope so a
+ * Starts are tracked by StudioProvider per toggle/capture/client scope so a
  * blocked provider cannot spin, while an explicit retry edge can try once.
  */
 export function decideCaptionsRuntimeIntent(input: {
@@ -112,13 +133,11 @@ export function decideCaptionsRuntimeIntent(input: {
   captureActive: boolean
   status: CaptionsStatus
   startAttempted: boolean
-  stopAttempted: boolean
 }): 'start' | 'stop' | 'none' {
   const shouldEnable = input.persistedEnabled && !input.suppressForSession
-  const backendHasIntent = input.status.state !== 'idle' || input.status.desiredEnabled === true
 
   if (!shouldEnable) {
-    return backendHasIntent && !input.stopAttempted ? 'stop' : 'none'
+    return captionsStopWanted(shouldEnable, input.status) ? 'stop' : 'none'
   }
   if (captionsStatusIsActive(input.status)) {
     return 'none'

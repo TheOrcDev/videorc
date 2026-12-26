@@ -200,6 +200,10 @@ fn the_switch_says_what_the_ring_does() {
         "Starts once a source is ready. No screen is chosen. Choose one in Sources to use this scene."
     );
     assert_eq!(
+        switch_description(None, true, false, Some(copy::RECORDS_ONE_CAMERA)),
+        "Not running right now. Two cameras or a close-up can't be recorded with this setting. Choose 30 fps."
+    );
+    assert_eq!(
         switch_description(None, true, false, None),
         copy::NOT_RUNNING
     );
@@ -731,7 +735,7 @@ fn a_ring_start_sees_a_committed_scene_that_left_out_its_camera() {
     let screen_camera = camera_check_layout(LayoutPreset::ScreenCamera);
     // The laptop's launch: the idle commit landed before the working camera.
     let stale = camera_check_scene(&[("screen", Some("screen:dxgi:1:0"))]);
-    assert!(scene_misses_selected_camera(
+    assert!(scene_misses_selected_sources(
         Some(&stale),
         &camera_check_sources(Some(camera)),
         &screen_camera
@@ -741,7 +745,7 @@ fn a_ring_start_sees_a_committed_scene_that_left_out_its_camera() {
         ("screen", Some("screen:dxgi:1:0")),
         ("camera", Some("camera:windows-dshow:old")),
     ]);
-    assert!(scene_misses_selected_camera(
+    assert!(scene_misses_selected_sources(
         Some(&other),
         &camera_check_sources(Some(camera)),
         &screen_camera
@@ -751,7 +755,7 @@ fn a_ring_start_sees_a_committed_scene_that_left_out_its_camera() {
         ("screen", Some("screen:dxgi:1:0")),
         ("camera", Some(camera)),
     ]);
-    assert!(scene_misses_selected_camera(
+    assert!(scene_misses_selected_sources(
         Some(&with_camera),
         &camera_check_sources(None),
         &screen_camera
@@ -765,35 +769,86 @@ fn a_ring_start_keeps_a_committed_scene_that_matches_its_camera() {
         ("screen", Some("screen:dxgi:1:0")),
         ("camera", Some(camera)),
     ]);
-    assert!(!scene_misses_selected_camera(
+    assert!(!scene_misses_selected_sources(
         Some(&with_camera),
         &camera_check_sources(Some(camera)),
         &camera_check_layout(LayoutPreset::ScreenCamera)
     ));
     // Screen only never shows the camera: no layer is right.
     let screen_only = camera_check_scene(&[("screen", Some("screen:dxgi:1:0"))]);
-    assert!(!scene_misses_selected_camera(
+    assert!(!scene_misses_selected_sources(
         Some(&screen_only),
         &camera_check_sources(Some(camera)),
         &camera_check_layout(LayoutPreset::ScreenOnly)
     ));
     // No camera chosen and none in the scene; camera only with no camera
     // carries a layer with no device.
-    assert!(!scene_misses_selected_camera(
+    assert!(!scene_misses_selected_sources(
         Some(&screen_only),
         &camera_check_sources(None),
         &camera_check_layout(LayoutPreset::ScreenCamera)
     ));
     let empty_camera = camera_check_scene(&[("camera", None)]);
-    assert!(!scene_misses_selected_camera(
+    assert!(!scene_misses_selected_sources(
         Some(&empty_camera),
         &camera_check_sources(None),
         &camera_check_layout(LayoutPreset::CameraOnly)
     ));
     // No committed scene: the backend builds one from the sources.
-    assert!(!scene_misses_selected_camera(
+    assert!(!scene_misses_selected_sources(
         None,
         &camera_check_sources(Some(camera)),
         &camera_check_layout(LayoutPreset::ScreenCamera)
+    ));
+}
+
+/// Issue #3322: the scene of a backend that just restarted has no source,
+/// and with the camera off only the selected screen can tell.
+#[test]
+fn a_start_sees_a_committed_scene_that_left_out_its_screen() {
+    let screen_camera = camera_check_layout(LayoutPreset::ScreenCamera);
+    let no_camera = camera_check_sources(None);
+    let screen = ("screen", Some("screen:dxgi:1:0"));
+    let misses =
+        |layers: &[(&str, Option<&str>)], sources: &SourceSelection, layout: &LayoutSettings| {
+            scene_misses_selected_sources(Some(&camera_check_scene(layers)), sources, layout)
+        };
+    assert!(misses(&[], &no_camera, &screen_camera), "the default scene");
+    assert!(
+        misses(
+            &[("screen", Some("screen:dxgi:2:0"))],
+            &no_camera,
+            &screen_camera
+        ),
+        "another screen's layer"
+    );
+    assert!(!misses(&[screen], &no_camera, &screen_camera));
+    // A window wins over the screen, as in the backend's own scene.
+    let mut window = no_camera.clone();
+    window.window_id = Some("window:7".to_string());
+    assert!(misses(&[screen], &window, &screen_camera));
+    assert!(!misses(
+        &[("window", Some("window:7"))],
+        &window,
+        &screen_camera
+    ));
+    // Capture turned off since the commit; then its layer names no device.
+    let mut off = no_camera.clone();
+    off.screen_id = None;
+    assert!(misses(&[screen], &off, &screen_camera));
+    assert!(!misses(&[("screen", None)], &off, &screen_camera));
+    // Camera only shows no screen, whatever is selected.
+    let camera_only = camera_check_layout(LayoutPreset::CameraOnly);
+    assert!(!misses(&[("camera", None)], &no_camera, &camera_only));
+    // A selected test pattern needs its layer; nothing selected needs none.
+    assert!(!misses(&[], &off, &screen_camera));
+    off.test_pattern = true;
+    assert!(misses(&[], &off, &screen_camera));
+    assert!(!misses(&[("test-pattern", None)], &off, &screen_camera));
+    // A preview smoke's test pattern stands in for the pick.
+    assert!(!misses(
+        &[("test-pattern", None)],
+        &no_camera,
+        &screen_camera
     ));
 }

@@ -16,14 +16,79 @@ use crate::audio::{
 pub const AVFOUNDATION_VIDEO_PIXEL_FORMAT: &str = "nv12";
 pub const WINDOWS_DDAGRAB_PIXEL_FORMAT: &str = "bgra";
 
+/// Reasons a macOS `avfoundation` camera device name cannot be passed safely
+/// to FFmpeg as `-i "<name>:none"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvFoundationUnsafeCameraNameReason {
+    EmptyOrControl,
+    LeadingNumericOrWhitespace,
+    ContainsColon,
+    ReservedKeywordOrCaptureScreen,
+    VirtualCamera,
+    AmbiguousOrSharedPrefix,
+}
+
+/// A macOS `avfoundation` camera device name validated against FFmpeg 8.1.1's
+/// `libavdevice/avfoundation.m` parsing rules so `-i "<name>:none"` can never
+/// be parsed as an integer index (`sscanf("%d")`), split across `:`, match
+/// `none`/`default`, or match a `Capture screen` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeAvFoundationCameraName(String);
+
+impl SafeAvFoundationCameraName {
+    pub fn parse(raw_name: &str) -> Result<Self, AvFoundationUnsafeCameraNameReason> {
+        if raw_name.is_empty() || raw_name.bytes().any(|b| b.is_ascii_control()) {
+            return Err(AvFoundationUnsafeCameraNameReason::EmptyOrControl);
+        }
+        if raw_name.contains(':') {
+            return Err(AvFoundationUnsafeCameraNameReason::ContainsColon);
+        }
+        let first = raw_name.as_bytes()[0];
+        if first.is_ascii_whitespace()
+            || raw_name.chars().next().is_some_and(char::is_whitespace)
+            || first.is_ascii_digit()
+            || first == b'+'
+            || first == b'-'
+        {
+            return Err(AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace);
+        }
+        if crate::virtual_camera::is_videorc_camera_ffmpeg_name(raw_name) {
+            return Err(AvFoundationUnsafeCameraNameReason::VirtualCamera);
+        }
+        let lower = raw_name.to_ascii_lowercase();
+        // FFmpeg's `avfoundation.m` parses `"Capture screen %d"` with `sscanf`,
+        // which skips arbitrary whitespace and matches partial prefixes via
+        // `strncmp`, so compacting whitespace catches names like `"Captures"`,
+        // `"Capturescreen"`, and `"Capture  screen 1"` too (review #6491844086).
+        let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+        if lower.starts_with("none")
+            || lower.starts_with("default")
+            || lower.contains("capture screen")
+            || "capture screen ".starts_with(&lower)
+            || compact.starts_with("capturescreen")
+            || "capturescreen".starts_with(&compact)
+        {
+            return Err(AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen);
+        }
+        Ok(Self(raw_name.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// The primary video source a recording session captures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VideoInput {
     MacScreen {
         index: usize,
     },
+    /// macOS legacy camera input opened strictly by validated device name
+    /// (`-i "<device_name>:none"`), never by integer index, so a camera
+    /// unplugged after FFmpeg spawns can never open `Capture screen 0`.
     MacCamera {
-        index: usize,
+        device_name: SafeAvFoundationCameraName,
     },
     #[allow(dead_code)]
     WindowsScreen {
@@ -33,6 +98,10 @@ pub enum VideoInput {
     WindowsCamera {
         device_name: String,
     },
+    /// Plain solid black canvas (no screen picture, no test bars, no test tone)
+    /// when Screen (and Camera) are Off (`test_pattern: false`). Matches 1080p
+    /// compositor output with everything off.
+    BlankCanvas,
     TestPattern,
 }
 
@@ -111,6 +180,39 @@ pub fn append_avfoundation_video_input(
         args.extend(["-capture_cursor".to_string(), "1".to_string()]);
     }
     args.extend(["-i".to_string(), format!("{device_index}:none")]);
+}
+
+/// Low-latency session capture input for a macOS camera opened strictly by its
+/// validated `avfoundation` device name (`-i "<name>:none"`). Opening by name
+/// guarantees that if the camera disappears after FFmpeg spawns and before
+/// FFmpeg opens the camera input, FFmpeg fails with `"Video device not found"`
+/// instead of opening `Capture screen 0`.
+pub fn append_avfoundation_camera_input(
+    args: &mut Vec<String>,
+    device_name: &SafeAvFoundationCameraName,
+    fps: u32,
+) {
+    args.extend([
+        "-fflags".to_string(),
+        "nobuffer".to_string(),
+        "-flags".to_string(),
+        "low_delay".to_string(),
+        "-probesize".to_string(),
+        "32".to_string(),
+        "-analyzeduration".to_string(),
+        "0".to_string(),
+    ]);
+    args.extend(crate::ffmpeg_input_queue::input_thread_queue_size("16"));
+    args.extend([
+        "-f".to_string(),
+        "avfoundation".to_string(),
+        "-pixel_format".to_string(),
+        AVFOUNDATION_VIDEO_PIXEL_FORMAT.to_string(),
+        "-framerate".to_string(),
+        fps.to_string(),
+        "-i".to_string(),
+        format!("{}:none", device_name.as_str()),
+    ]);
 }
 
 pub fn append_windows_screen_video_input(
@@ -411,12 +513,133 @@ mod tests {
     }
 
     #[test]
-    fn session_video_input_args_for_camera_omit_cursor_capture() {
+    fn session_video_input_args_for_camera_open_by_validated_name_without_cursor() {
         let mut args = Vec::new();
-        append_avfoundation_video_input(&mut args, 0, 60, false);
+        let camera = SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap();
+        append_avfoundation_camera_input(&mut args, &camera, 60);
         assert!(!args.contains(&"-capture_cursor".to_string()));
-        assert_eq!(args.last().map(String::as_str), Some("0:none"));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("FaceTime HD Camera:none")
+        );
         assert_eq!(args[args.len() - 2], "-i");
+    }
+
+    #[test]
+    fn safe_avfoundation_camera_name_rejects_every_unsafe_ffmpeg_spec() {
+        for (name, expected) in [
+            ("", AvFoundationUnsafeCameraNameReason::EmptyOrControl),
+            ("Cam\0A", AvFoundationUnsafeCameraNameReason::EmptyOrControl),
+            ("Cam\nA", AvFoundationUnsafeCameraNameReason::EmptyOrControl),
+            (
+                "4K Camera",
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                "0",
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                "+1 Camera",
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                "-1 Camera",
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                " FaceTime HD",
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                "\u{00A0}FaceTime HD",
+                AvFoundationUnsafeCameraNameReason::LeadingNumericOrWhitespace,
+            ),
+            (
+                "USB 2:1 Camera",
+                AvFoundationUnsafeCameraNameReason::ContainsColon,
+            ),
+            (
+                "none",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "None Camera",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "default",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Default Webcam",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "C",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture screen",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture screen 0",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "OBS Capture screen 0",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Captures",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capturescreen",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture  screen 1",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Capture   screen 0",
+                AvFoundationUnsafeCameraNameReason::ReservedKeywordOrCaptureScreen,
+            ),
+            (
+                "Videorc Camera",
+                AvFoundationUnsafeCameraNameReason::VirtualCamera,
+            ),
+        ] {
+            assert_eq!(
+                SafeAvFoundationCameraName::parse(name),
+                Err(expected),
+                "camera name {name:?} should be rejected"
+            );
+        }
+
+        for safe in [
+            "FaceTime HD Camera",
+            "Logitech Brio",
+            "Continuity Camera",
+            "Center Stage Camera",
+            "Sony ZV-E10",
+            "Capture Card",
+            "USB Capture HDMI",
+            "Cam Link 4K",
+        ] {
+            assert_eq!(
+                SafeAvFoundationCameraName::parse(safe)
+                    .unwrap_or_else(|err| panic!("expected {safe:?} safe, got {err:?}"))
+                    .as_str(),
+                safe
+            );
+        }
     }
 
     #[test]

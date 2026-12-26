@@ -124,10 +124,12 @@ if [[ -z "${DYLIB}" ]]; then
   exit 1
 fi
 
-# Fail closed: the packaged app must not depend on Homebrew.
-if otool -L "${DYLIB}" | tail -n +2 | grep -Eq '/(opt/homebrew|usr/local)/'; then
+# Fail closed: the packaged app must not depend on Homebrew. Read first: inside
+# the `if`, a failing otool would count as "no such link".
+LINKED="$(otool -L "${DYLIB}" | tail -n +2)"
+if grep -Eq '/(opt/homebrew|usr/local)/' <<<"${LINKED}"; then
   echo "Refusing to stage libsrt linked against Homebrew or /usr/local dylibs:" >&2
-  otool -L "${DYLIB}" >&2
+  echo "${LINKED}" >&2
   exit 1
 fi
 # Fail closed on the minos class: the dylib must load on MACOS_TARGET.

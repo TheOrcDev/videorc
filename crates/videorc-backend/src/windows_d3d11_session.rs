@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use crate::windows_d3d11_device::{WindowsD3d11MediaRole, WindowsDxgiOutputSelection};
+use crate::windows_d3d11_device::WindowsD3d11MediaRole;
+use crate::windows_displays::WindowsScreenId;
 
 pub(crate) const WINDOWS_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_D3D11_MEDIA";
 pub(crate) const WINDOWS_REQUIRE_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA";
@@ -270,6 +271,7 @@ fn windows_d3d11_takeover_layer(
         transform: WindowsD3d11NormalizedTransform::full_canvas(),
         crop: WindowsD3d11Crop::none(),
         fit: WindowsD3d11SceneFit::Cover,
+        pan: [0.0; 2],
         mirror_x: false,
         mask: WindowsD3d11SceneMask::None,
         effects: WindowsD3d11LayerEffects::default(),
@@ -332,6 +334,7 @@ fn windows_d3d11_buddy_sprite_layer(
             bottom: (atlas.height - cell_y - cell_height) as f32 / atlas_height,
         },
         fit: WindowsD3d11SceneFit::Cover,
+        pan: [0.0; 2],
         mirror_x: false,
         mask: WindowsD3d11SceneMask::None,
         effects: WindowsD3d11LayerEffects {
@@ -764,11 +767,11 @@ pub(crate) fn select_windows_d3d11_session(
             "no DXGI monitor was selected",
         );
     };
-    if let Err(error) = WindowsDxgiOutputSelection::parse(&screen_id) {
+    if WindowsScreenId::parse(&screen_id).is_none() {
         return fallback_or_required(
             mode,
             "windows-d3d11-media-screen-id-invalid",
-            error.to_string(),
+            "the selected screen does not name a Windows monitor",
         );
     }
     if !request.screen_available {
@@ -1148,7 +1151,7 @@ mod runtime {
         caption_overlay_safe_inset,
     };
     use crate::frame_store::{FrameHandle, FrameStore};
-    use crate::preview_camera::{PreviewCameraFrameSource, PreviewCameraPixelFormat};
+    use crate::preview_camera::PreviewCameraFrameSource;
     use crate::protocol::{LayoutSettings, SceneSourceKind};
     use crate::recording_timeline::RecordingStartPhase;
     use crate::scene_geometry::{
@@ -1157,6 +1160,10 @@ mod runtime {
     };
     use crate::state::{
         WindowsD3d11MediaCoordinatorSlot, WindowsD3d11MediaRoleHandle, acquire_windows_d3d11_media,
+    };
+    use crate::windows_d3d11_cameras::{
+        CameraPicture, CameraUpload, OTHER_CAMERA_UPLOAD_ID_BASE, SessionCameras, main_picture,
+        picture_for,
     };
     use crate::windows_d3d11_capture::{
         WindowsD3d11CapturePlan, WindowsD3d11WgcCursorExclusionProbe,
@@ -1170,7 +1177,7 @@ mod runtime {
         build_windows_d3d11_scene_plan,
     };
     use crate::windows_d3d11_device::{
-        WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
+        DxgiAdapterLuid, WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
         WindowsD3d11CompositionConsumers, WindowsD3d11CompositionSource, WindowsD3d11Error,
         WindowsD3d11ErrorCode, WindowsD3d11MediaClient, WindowsD3d11MediaRole,
         WindowsD3d11Nv12TextureDescriptor, WindowsD3d11TextureFormat,
@@ -1206,7 +1213,8 @@ mod runtime {
 
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
     pub(super) const CAPTURE_SOURCE_ID: u64 = 1;
-    const CAMERA_SOURCE_ID: u64 = 2;
+    /// A colour, not an upload: every black box of a tick has it.
+    const BLACK_CAMERA_BOX_SOURCE_ID: u64 = 3;
     const CAPTION_PRIMARY_SOURCE_ID: u64 = 10;
     const CAPTION_AUXILIARY_SOURCE_ID: u64 = 11;
     const HIGHLIGHT_PRIMARY_SOURCE_ID: u64 = 12;
@@ -1255,6 +1263,10 @@ mod runtime {
             POINT_PRIMARY_SOURCE_ID_BASE + POINT_LAYERS_PER_LEG as u64
                 <= POINT_AUXILIARY_SOURCE_ID_BASE
         );
+        assert!(
+            POINT_AUXILIARY_SOURCE_ID_BASE + POINT_LAYERS_PER_LEG as u64
+                <= OTHER_CAMERA_UPLOAD_ID_BASE
+        );
         assert!(POINT_MARK_Z_INDEX < super::WINDOWS_D3D11_BANNER_Z_INDEX_BASE);
     };
     const _: () = assert!(super::WINDOWS_D3D11_BANNER_Z_INDEX_TOP < CAPTION_Z_INDEX);
@@ -1271,7 +1283,7 @@ mod runtime {
     pub(crate) struct WindowsLiveSources {
         session_id: String,
         compositor: crate::compositor::CompositorSlot,
-        camera: crate::preview_camera::PreviewCameraSlot,
+        cameras: crate::camera_pool::CameraPool,
         capture: crate::preview_screen::PreviewScreenSlot,
         coordinator: Arc<StdMutex<crate::live_source_switch::SourceSwitchCoordinator>>,
         generation: u64,
@@ -1314,7 +1326,7 @@ mod runtime {
             Self {
                 session_id: session_id.into(),
                 compositor: state.compositor.clone(),
-                camera: state.preview_camera.clone(),
+                cameras: state.cameras.clone(),
                 capture: state.preview_screen.clone(),
                 coordinator: state.live_source_switch.clone(),
                 generation: 0,
@@ -1354,7 +1366,22 @@ mod runtime {
         fn snapshot(&self) -> Option<WindowsLiveSnapshot> {
             // Match the publication lock order and never wait on an async lock
             // from the CFR thread. A busy transaction leaves the last route live.
-            let camera = self.camera.try_lock().ok()?;
+            // The confirmed camera may be open beside the main one (plan 279):
+            // its own entry is read, and the check below drops it if a cut
+            // lands in between.
+            let shown = self
+                .coordinator
+                .try_lock()
+                .ok()?
+                .running_snapshot(&self.session_id)
+                .ok()?
+                .confirmed
+                .camera_id;
+            let camera = self
+                .cameras
+                .entry_showing(shown.as_deref())
+                .try_lock_owned()
+                .ok()?;
             let capture = self.capture.try_lock().ok()?;
             let mut compositor = self.compositor.try_lock().ok()?;
             let coordinator = self.coordinator.try_lock().ok()?;
@@ -1434,7 +1461,11 @@ mod runtime {
             mut self,
             requested: crate::protocol::SourceSelection,
         ) -> Self {
-            let camera = self.camera.lock().await;
+            let camera = self
+                .cameras
+                .entry_showing(requested.camera_id.as_deref())
+                .lock_owned()
+                .await;
             let capture = self.capture.lock().await;
             let mut compositor = self.compositor.lock().await;
             let startup = Self::snapshot_locked(&camera, &capture, &mut compositor, requested, 0);
@@ -2088,6 +2119,9 @@ mod runtime {
                 plan.auxiliary.is_some(),
                 plan.primary.fps,
             );
+            // Once for the whole session, so every role and the capture agree.
+            let selection = WindowsDxgiOutputSelection::resolve(&plan.screen_id)
+                .map_err(|error| error.to_string())?;
             let mut attempt = 0;
             // #3113: a device that cannot allocate the deeper Record pool
             // starts at the depth #1042 shipped instead of leaving the path.
@@ -2097,7 +2131,7 @@ mod runtime {
                 let mut roles = Vec::with_capacity(plan.roles.len());
                 let mut failure = None;
                 for role in &plan.roles {
-                    match acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool) {
+                    match acquire_windows_d3d11_media(coordinator, selection, *role, pool) {
                         Ok(handle) => roles.push(handle),
                         Err(error) => {
                             failure = Some((*role, error));
@@ -2129,8 +2163,6 @@ mod runtime {
                 .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
                 .client();
             let status = client.status().map_err(|error| error.to_string())?;
-            let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
-                .map_err(|error| error.to_string())?;
             if status.generation == 0
                 || status.adapter_luid != selection.adapter_luid
                 || status.output_index != selection.output_index
@@ -2159,8 +2191,8 @@ mod runtime {
                 }
                 compositor.claim_native_source_output(&live_sources.session_id, status.generation)
             });
-            let capture_plan = WindowsD3d11CapturePlan::resolve(
-                &plan.screen_id,
+            let capture_plan = WindowsD3d11CapturePlan::for_selection(
+                selection,
                 true,
                 status.adapter_luid,
                 status.generation,
@@ -2173,6 +2205,14 @@ mod runtime {
                 // startup display. Current committed BGRA/None supplies frames.
                 authority_adapter_luid
             } else {
+                // Record pressed during a display change: the capture's first
+                // picture must be the chosen monitor's.
+                let asked_at = Instant::now();
+                if !crate::windows_displays::wait_until_still(|| {
+                    asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
+                }) {
+                    return Err("the displays keep changing".to_string());
+                }
                 let capture = client
                     .start_capture(capture_plan)
                     .map_err(|error| format!("could not start D3D11 capture: {error}"))?;
@@ -2462,20 +2502,6 @@ mod runtime {
         }
     }
 
-    fn latest_camera_frame(
-        camera: Option<&WindowsD3d11CameraInput>,
-        last_frame: &mut Option<FrameHandle<PreviewCameraPixelFormat>>,
-    ) -> Option<FrameHandle<PreviewCameraPixelFormat>> {
-        let camera = camera?;
-        if let Ok(Some((frame, _))) = camera.source.try_latest_frame_result() {
-            *last_frame = Some(frame);
-        }
-        last_frame.clone().filter(|frame| {
-            frame.captured_at.elapsed() <= Duration::from_millis(1500)
-                && frame.bytes.len() == frame.width as usize * frame.height as usize * 4
-        })
-    }
-
     /// A published capture or camera frame, shared as the bytes of its BGRA
     /// upload (plan 191). The pump used to clone each new frame into a fresh
     /// `Vec` (8.3 MB at 1080p, 3.7 MB for a 720p camera) on the thread that
@@ -2495,6 +2521,27 @@ mod runtime {
         FrameHandle<P>: Send + Sync,
     {
         WindowsD3d11UploadPixels::shared(FrameUploadBytes(frame.clone()))
+    }
+
+    fn camera_upload_source(
+        upload: &CameraUpload,
+    ) -> Result<WindowsD3d11CompositionSource, String> {
+        let (width, height) = upload.picture.dimensions;
+        Ok(WindowsD3d11CompositionSource::BgraUpload {
+            source_id: upload.picture.upload_id,
+            pixels: frame_upload_pixels(&upload.frame),
+            dimensions: WindowsD3d11OutputDimensions::new(width, height)
+                .map_err(|error| error.to_string())?,
+            row_pitch: width.checked_mul(4).ok_or_else(|| {
+                format!(
+                    "D3D11 camera frame {} has an overflowing row pitch",
+                    upload.frame.sequence
+                )
+            })?,
+            pixel_order: WindowsD3d11UploadPixelOrder::Bgra,
+            content_revision: upload.revision,
+            immutable: true,
+        })
     }
 
     /// Plan 205 S8: the captions' layers this tick. Their program is "burned
@@ -3068,8 +3115,6 @@ mod runtime {
             .max(plan.primary.fps)
             .max(1);
         let frame_interval = Duration::from_secs_f64(1.0 / f64::from(render_fps));
-        let mut last_camera_frame: Option<FrameHandle<PreviewCameraPixelFormat>> = None;
-        let mut last_camera_upload: Option<(u64, WindowsD3d11UploadPixels)> = None;
         let mut retained_capture_ticket: Option<WindowsD3d11TextureLeaseTicket> = None;
         let mut cfr = WindowsD3d11CfrSequencer::default();
         // B7: this session's longest run of ticks holding the screen frame.
@@ -3087,13 +3132,10 @@ mod runtime {
             committed_is_startup = committed.is_some();
         }
         let mut camera = camera;
-        let mut camera_identity = camera.as_ref().and_then(|input| {
-            input
-                .source
-                .source_key()
-                .cloned()
-                .map(|key| (key, input.source.generation()))
-        });
+        let mut cameras = SessionCameras::default();
+        let startup_camera = committed.as_ref().and_then(|scene| scene.camera.clone());
+        cameras
+            .set_main(startup_camera.or_else(|| camera.as_ref().map(|input| input.source.clone())));
         let mut capture_identity = None;
         let mut native_binding = None;
         let mut native_capture = !resuming;
@@ -3129,7 +3171,6 @@ mod runtime {
         let mut published_source_frame: Option<(u64, u64)> = None;
         let mut upload_revision = 0u64;
         let mut last_capture_upload: Option<(u64, WindowsD3d11UploadPixels, u64)> = None;
-        let mut camera_upload_revision = 0u64;
         let mut previous_tick_started: Option<Instant> = None;
         // Due time of the coming tick; every pace below sleeps to the next one.
         let mut next_tick_due = Instant::now();
@@ -3198,17 +3239,7 @@ mod runtime {
                 continue;
             }
             if let Some(next) = fresh_committed {
-                let next_camera = next.camera.as_ref().and_then(|source| {
-                    source
-                        .source_key()
-                        .cloned()
-                        .map(|key| (key, source.generation()))
-                });
-                if next_camera != camera_identity {
-                    camera_identity = next_camera;
-                    last_camera_frame = None;
-                    last_camera_upload = None;
-                }
+                cameras.set_main(next.camera.clone());
                 camera = next.camera.clone().map(|source| WindowsD3d11CameraInput {
                     source,
                     layout: next.edit.legs().next().expect("primary scene").1.clone(),
@@ -3401,6 +3432,15 @@ mod runtime {
                         && startup_tx.is_none() =>
                 {
                     native_capture = false;
+                    // The Preview may not have noticed yet that the displays
+                    // changed: its newest picture can be another monitor's.
+                    if crate::windows_displays::displays_are_changing()
+                        && let Some(source) = committed
+                            .as_ref()
+                            .and_then(|current| current.capture.as_ref())
+                    {
+                        source.withdraw_unproven_picture(Instant::now());
+                    }
                     // This iteration already reads the BGRA store below.
                     // Restore its full copy rate before taking that frame.
                     slowed_store_copies = None;
@@ -3518,8 +3558,18 @@ mod runtime {
                     break;
                 }
             };
-            let camera_frame = latest_camera_frame(camera.as_ref(), &mut last_camera_frame);
-            if !resuming && startup_tx.is_some() && plan.camera_required && camera_frame.is_none() {
+            let camera_uploads = cameras.uploads(
+                &live_sources.state,
+                committed
+                    .iter()
+                    .flat_map(|current| current.render_edit.scenes()),
+            );
+            let camera_pictures: Vec<_> = camera_uploads
+                .iter()
+                .map(|upload| upload.picture.clone())
+                .collect();
+            let main_camera = main_picture(&camera_pictures);
+            if !resuming && startup_tx.is_some() && plan.camera_required && main_camera.is_none() {
                 record_render_tick_overrun(&snapshot, frame_started_at, frame_interval);
                 pace_render_tick(next_tick_due);
                 continue;
@@ -3580,9 +3630,7 @@ mod runtime {
                     &committed.render_edit,
                     (plan.primary.width, plan.primary.height),
                     capture_dimensions,
-                    camera_frame
-                        .as_ref()
-                        .map(|frame| (frame.width, frame.height)),
+                    main_camera.map(|camera| camera.dimensions),
                     primary_live_background(committed).is_some()
                         || committed.backgrounds.first().is_some_and(Option::is_some),
                     committed.takeover_active || committed.blind_spots_paused,
@@ -3607,11 +3655,10 @@ mod runtime {
             };
             let scene = match build_scene_plan(
                 &plan,
+                client.adapter_luid(),
                 tick.output_sequence,
                 live_sources.generation,
-                camera_frame
-                    .as_ref()
-                    .map(|frame| (frame.width, frame.height)),
+                &camera_pictures,
                 camera.as_ref().map(|input| &input.layout),
                 &overlay_frames,
                 &sprite_frames,
@@ -3657,45 +3704,19 @@ mod runtime {
                     immutable: true,
                 });
             }
-            if let Some(frame) = camera_frame.as_ref() {
-                let pixels = match last_camera_upload.as_ref() {
-                    Some((revision, pixels)) if *revision == frame.sequence => pixels.clone(),
-                    _ => {
-                        camera_upload_revision += 1;
-                        let pixels = frame_upload_pixels(frame);
-                        last_camera_upload = Some((frame.sequence, pixels.clone()));
-                        pixels
-                    }
-                };
-                let Some(row_pitch) = frame.width.checked_mul(4) else {
-                    finish_with_error(
-                        &snapshot,
-                        &mut startup_tx,
-                        format!(
-                            "D3D11 camera frame {} has an overflowing row pitch",
-                            frame.sequence
-                        ),
-                    );
+            // FrameHandle bytes are immutable. Repeated CFR ticks at a higher
+            // render cadence reuse the generation-scoped upload until the
+            // camera's own revision advances.
+            let camera_sources = camera_uploads
+                .iter()
+                .map(camera_upload_source)
+                .collect::<Result<Vec<_>, _>>();
+            match camera_sources {
+                Ok(camera_sources) => sources.extend(camera_sources),
+                Err(error) => {
+                    finish_with_error(&snapshot, &mut startup_tx, error);
                     break;
-                };
-                sources.push(WindowsD3d11CompositionSource::BgraUpload {
-                    source_id: CAMERA_SOURCE_ID,
-                    pixels,
-                    dimensions: match WindowsD3d11OutputDimensions::new(frame.width, frame.height) {
-                        Ok(dimensions) => dimensions,
-                        Err(error) => {
-                            finish_with_error(&snapshot, &mut startup_tx, error.to_string());
-                            break;
-                        }
-                    },
-                    row_pitch,
-                    pixel_order: WindowsD3d11UploadPixelOrder::Bgra,
-                    content_revision: camera_upload_revision,
-                    // FrameHandle bytes are immutable. Repeated CFR ticks at a
-                    // higher render cadence reuse the generation-scoped upload
-                    // until the camera sequence advances.
-                    immutable: true,
-                });
+                }
             }
             if let Some(committed) = committed.as_ref() {
                 for (source_id, image) in std::iter::once((20, committed.takeover.as_ref())).chain(
@@ -3853,12 +3874,12 @@ mod runtime {
                 let source_live = committed.as_ref().map_or_else(
                     || {
                         retained_capture_ticket.is_some()
-                            && (!plan.camera_required || camera_frame.is_some())
+                            && (!plan.camera_required || main_camera.is_some())
                     },
                     |current| {
                         super::windows_scene_sources_live(
                             current.render_edit.scenes(),
-                            camera_frame.is_some(),
+                            main_camera.is_some(),
                             retained_capture_ticket.is_some() || capture_frame.is_some(),
                             current
                                 .takeover_active
@@ -3907,7 +3928,7 @@ mod runtime {
             if let Some(committed) = committed.as_ref().filter(|_| !committed_is_startup) {
                 live_sources.observe(
                     committed,
-                    camera_frame.is_some(),
+                    main_camera.is_some(),
                     retained_capture_ticket.is_some() || capture_frame.is_some(),
                     plan.auxiliary.is_none() || auxiliary_sequence.is_some(),
                 );
@@ -4125,15 +4146,17 @@ mod runtime {
     /// the user's scene, camera or overlays.
     pub(super) fn benchmark_scene_plan(
         plan: &WindowsD3d11SessionPlan,
+        adapter_luid: DxgiAdapterLuid,
         sequence: u64,
         generation: u64,
         capture_dimensions: (u32, u32),
     ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
         build_scene_plan(
             plan,
+            adapter_luid,
             sequence,
             generation,
-            None,
+            &[],
             None,
             &[],
             &[],
@@ -4146,9 +4169,10 @@ mod runtime {
     #[allow(clippy::too_many_arguments)]
     fn build_scene_plan(
         plan: &WindowsD3d11SessionPlan,
+        adapter_luid: DxgiAdapterLuid,
         sequence: u64,
         generation: u64,
-        camera_dimensions: Option<(u32, u32)>,
+        cameras: &[CameraPicture],
         camera_layout: Option<&LayoutSettings>,
         overlays: &[WindowsD3d11OverlayFrame],
         sprites: &[WindowsD3d11SpriteFrame],
@@ -4156,8 +4180,6 @@ mod runtime {
         committed: Option<&WindowsLiveSnapshot>,
         capture_dimensions: Option<(u32, u32)>,
     ) -> Result<crate::windows_d3d11_compositor::WindowsD3d11ScenePlan, String> {
-        let selection = WindowsDxgiOutputSelection::parse(&plan.screen_id)
-            .map_err(|error| error.to_string())?;
         let dimensions = WindowsD3d11OutputDimensions::new(plan.primary.width, plan.primary.height)
             .map_err(|error| error.to_string())?;
         let mut encoded_outputs = vec![WindowsD3d11EncodedOutputPlan {
@@ -4186,21 +4208,21 @@ mod runtime {
             transform: WindowsD3d11NormalizedTransform::full_canvas(),
             crop: WindowsD3d11Crop::none(),
             fit: display_fit,
+            pan: [0.0; 2],
             mirror_x: false,
             mask: WindowsD3d11SceneMask::None,
             effects: WindowsD3d11LayerEffects::default(),
             z_index: 0,
             output_targets: WindowsD3d11SceneOutputTargets::ALL,
         }];
-        if let (Some((camera_width, camera_height)), Some(layout)) =
-            (camera_dimensions, camera_layout)
-        {
+        if let (Some(camera), Some(layout)) = (main_picture(cameras), camera_layout) {
+            let (camera_width, camera_height) = camera.dimensions;
             let transform = resolved_camera_transform(layout, dimensions.width, dimensions.height);
             let crop = scene_crop_from_transform(&transform);
             let chroma_key =
                 camera_chroma_key(layout).map(|key| WindowsD3d11ChromaKey::from_spec(&key));
             layers.push(WindowsD3d11SceneLayerInput {
-                source_id: CAMERA_SOURCE_ID,
+                source_id: camera.upload_id,
                 source_kind: WindowsD3d11SceneSourceKind::CameraUpload,
                 source_dimensions: WindowsD3d11OutputDimensions::new(camera_width, camera_height)
                     .map_err(|error| error.to_string())?,
@@ -4217,6 +4239,7 @@ mod runtime {
                     bottom: crop.bottom as f32,
                 },
                 fit: windows_scene_fit(scene_source_fit(&SceneSourceKind::Camera, layout)),
+                pan: windows_cover_pan(&SceneSourceKind::Camera, layout),
                 mirror_x: layout.camera_mirror,
                 mask: windows_scene_mask(camera_mask(layout)),
                 effects: WindowsD3d11LayerEffects {
@@ -4296,6 +4319,7 @@ mod runtime {
                         } else {
                             WindowsD3d11SceneFit::Cover
                         },
+                        pan: [0.0; 2],
                         mirror_x: false,
                         mask: WindowsD3d11SceneMask::None,
                         effects: WindowsD3d11LayerEffects::default(),
@@ -4314,22 +4338,6 @@ mod runtime {
                     .enumerate()
                     .filter(|(_, source)| source.visible && source.device_id.is_some())
                 {
-                    let (id, kind, size) = match source.kind {
-                        SceneSourceKind::Camera => (
-                            CAMERA_SOURCE_ID,
-                            WindowsD3d11SceneSourceKind::CameraUpload,
-                            camera_dimensions,
-                        ),
-                        SceneSourceKind::Screen | SceneSourceKind::Window => (
-                            CAPTURE_SOURCE_ID,
-                            WindowsD3d11SceneSourceKind::Display,
-                            capture_dimensions,
-                        ),
-                        SceneSourceKind::TestPattern => continue,
-                    };
-                    let Some((width, height)) = size else {
-                        continue;
-                    };
                     let transform = crate::scene_geometry::scene_source_render_transform(
                         &source.transform,
                         &source.kind,
@@ -4341,8 +4349,52 @@ mod runtime {
                             stage_margin,
                         ),
                     );
+                    let (id, kind, size) = match source.kind {
+                        SceneSourceKind::Camera => {
+                            let Some(camera) = picture_for(cameras, source) else {
+                                let mask = camera_mask(&crate::scene_geometry::camera_box_layout(
+                                    layout, source,
+                                ));
+                                layers.push(black_camera_box(
+                                    &transform,
+                                    mask,
+                                    dimensions,
+                                    order as i32,
+                                    targets,
+                                ));
+                                continue;
+                            };
+                            (
+                                camera.upload_id,
+                                WindowsD3d11SceneSourceKind::CameraUpload,
+                                Some(camera.dimensions),
+                            )
+                        }
+                        SceneSourceKind::Screen | SceneSourceKind::Window => (
+                            CAPTURE_SOURCE_ID,
+                            WindowsD3d11SceneSourceKind::Display,
+                            capture_dimensions,
+                        ),
+                        SceneSourceKind::TestPattern => continue,
+                    };
+                    let Some((width, height)) = size else {
+                        continue;
+                    };
+                    // Plan 279 M11: here, because the close-up needs the canvas
+                    // the planner fits every layer to.
+                    let transform = crate::compositor::main_camera_close_up(
+                        source,
+                        &transform,
+                        layout,
+                        (width, height),
+                        (plan.primary.width, plan.primary.height),
+                    )
+                    .unwrap_or(transform);
                     let crop = scene_crop_from_transform(&transform);
                     let is_camera = source.kind == SceneSourceKind::Camera;
+                    // Each camera's own options (plan 279 M5).
+                    let box_layout = crate::scene_geometry::camera_box_layout(layout, source);
+                    let layout = box_layout.as_ref();
                     layers.push(WindowsD3d11SceneLayerInput {
                         source_id: id,
                         source_kind: kind,
@@ -4361,6 +4413,7 @@ mod runtime {
                             bottom: crop.bottom as f32,
                         },
                         fit: windows_scene_fit(scene_source_fit(&source.kind, layout)),
+                        pan: windows_cover_pan(&source.kind, layout),
                         mirror_x: is_camera && layout.camera_mirror,
                         mask: if is_camera {
                             windows_scene_mask(camera_mask(layout))
@@ -4428,6 +4481,7 @@ mod runtime {
                 ),
                 crop: WindowsD3d11Crop::none(),
                 fit: WindowsD3d11SceneFit::Contain,
+                pan: [0.0; 2],
                 mirror_x: false,
                 mask: WindowsD3d11SceneMask::None,
                 effects: WindowsD3d11LayerEffects {
@@ -4472,6 +4526,7 @@ mod runtime {
                 transform,
                 crop,
                 fit: WindowsD3d11SceneFit::Contain,
+                pan: [0.0; 2],
                 mirror_x: false,
                 mask: WindowsD3d11SceneMask::None,
                 effects: WindowsD3d11LayerEffects::default(),
@@ -4480,7 +4535,7 @@ mod runtime {
             });
         }
         build_windows_d3d11_scene_plan(WindowsD3d11ScenePlanRequest {
-            adapter_luid: selection.adapter_luid,
+            adapter_luid,
             generation,
             sequence,
             orientation: if dimensions.width >= dimensions.height {
@@ -4499,6 +4554,41 @@ mod runtime {
         match fit {
             SceneFit::Contain => WindowsD3d11SceneFit::Contain,
             SceneFit::Cover => WindowsD3d11SceneFit::Cover,
+        }
+    }
+
+    fn windows_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> [f32; 2] {
+        let (x, y) = crate::compositor::source_cover_pan(kind, layout);
+        [x as f32, y as f32]
+    }
+
+    /// The box of a camera without a picture (unplugged, or opening): black in
+    /// its own shape, as on every other path, so nothing under it shows.
+    fn black_camera_box(
+        transform: &crate::protocol::SceneTransform,
+        mask: SceneMask,
+        canvas: WindowsD3d11OutputDimensions,
+        z_index: i32,
+        output_targets: WindowsD3d11SceneOutputTargets,
+    ) -> WindowsD3d11SceneLayerInput {
+        WindowsD3d11SceneLayerInput {
+            source_id: BLACK_CAMERA_BOX_SOURCE_ID,
+            source_kind: WindowsD3d11SceneSourceKind::SolidColor([0, 0, 0, 255]),
+            source_dimensions: canvas,
+            transform: WindowsD3d11NormalizedTransform {
+                x: transform.x as f32,
+                y: transform.y as f32,
+                width: transform.width as f32,
+                height: transform.height as f32,
+            },
+            crop: WindowsD3d11Crop::none(),
+            fit: WindowsD3d11SceneFit::Cover,
+            pan: [0.0; 2],
+            mirror_x: false,
+            mask: windows_scene_mask(mask),
+            effects: WindowsD3d11LayerEffects::default(),
+            z_index,
+            output_targets,
         }
     }
 
@@ -4538,6 +4628,7 @@ mod runtime {
         let mut layout = crate::protocol::default_layout_settings();
         layout.camera_fit = crate::protocol::CameraFit::Fill;
         let confirmed = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -4585,12 +4676,21 @@ mod runtime {
                 .into_iter()
                 .collect(),
         };
-        let map = |current: &WindowsLiveSnapshot, camera| {
+        let map = |current: &WindowsLiveSnapshot, camera: Option<(u32, u32)>| {
+            let cameras: Vec<_> = camera
+                .map(|dimensions| CameraPicture {
+                    upload_id: crate::windows_d3d11_cameras::MAIN_CAMERA_UPLOAD_ID,
+                    camera_id: Some("camera:B".into()),
+                    dimensions,
+                })
+                .into_iter()
+                .collect();
             build_scene_plan(
                 &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 9,
                 4,
-                camera,
+                &cameras,
                 Some(&layout),
                 &[],
                 &[],
@@ -4723,6 +4823,7 @@ mod runtime {
         });
         let layout = crate::protocol::default_layout_settings();
         let confirmed = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:dxgi:00000000000003f1:2".into()),
             window_id: None,
             camera_id: None,
@@ -4783,9 +4884,10 @@ mod runtime {
         let map = |current: &WindowsLiveSnapshot| {
             build_scene_plan(
                 &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 9,
                 4,
-                None,
+                &[],
                 Some(&layout),
                 &[],
                 &[],
@@ -5159,9 +5261,10 @@ mod runtime {
         // The scene plan keeps the stack: z sorts captions, Buddy, card.
         let scene = build_scene_plan(
             &plan,
+            crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
             1,
             1,
-            None,
+            &[],
             None,
             &frames,
             &[],
@@ -5385,9 +5488,10 @@ mod runtime {
             let banners = current_banner_frames(plan, input, &set, now).unwrap();
             build_scene_plan(
                 plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
                 1,
                 1,
-                None,
+                &[],
                 None,
                 &overlays,
                 &sprites,
@@ -5504,6 +5608,118 @@ mod runtime {
         assert_eq!(overlay_ids.len(), 4);
     }
 
+    /// Plan 279 M11: both legs' camera is narrowed where the layers are built,
+    /// to the canvas they are fitted to.
+    #[cfg(test)]
+    #[test]
+    fn windows_camera_close_up_narrows_the_camera_on_each_leg() {
+        use crate::windows_d3d11_compositor::WindowsD3d11SceneOutputTarget;
+
+        let shown = |(width, height), close_up| {
+            let video = super::WindowsD3d11VideoPlan {
+                width,
+                height,
+                fps: 30,
+                bitrate_kbps: 4500,
+            };
+            let plan = WindowsD3d11SessionPlan {
+                screen_id: "screen:dxgi:00000000000003f1:2".into(),
+                source_width: 1920,
+                source_height: 1080,
+                primary: video,
+                auxiliary: Some(video),
+                camera_required: true,
+                preview_required_at_startup: false,
+                primary_role: WindowsD3d11MediaRole::Record,
+                roles: [WindowsD3d11MediaRole::Record, WindowsD3d11MediaRole::Stream]
+                    .into_iter()
+                    .collect(),
+            };
+            let edit = crate::compositor::CompositorSourceEdit::test_camera_close_up(close_up);
+            let committed = WindowsLiveSnapshot {
+                render_edit: edit.clone(),
+                edit,
+                camera: None,
+                capture: None,
+                confirmed: crate::protocol::SourceSelection {
+                    cameras: Vec::new(),
+                    screen_id: None,
+                    window_id: None,
+                    camera_id: Some("camera-1".into()),
+                    microphone_id: None,
+                    test_pattern: false,
+                },
+                source_revision: 1,
+                takeover: None,
+                takeover_active: false,
+                backgrounds: vec![None, None],
+                banners: Arc::new(crate::banners::BannerSet::default()),
+                live_background: None,
+                live_background_budget_notice: false,
+                point: None,
+                blind_spots_paused: false,
+            };
+            let scene = build_scene_plan(
+                &plan,
+                crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
+                1,
+                1,
+                &[CameraPicture {
+                    upload_id: crate::windows_d3d11_cameras::MAIN_CAMERA_UPLOAD_ID,
+                    camera_id: Some("camera-1".into()),
+                    dimensions: (1920, 1080),
+                }],
+                None,
+                &[],
+                &[],
+                &[],
+                Some(&committed),
+                None,
+            )
+            .unwrap();
+            [
+                WindowsD3d11EncodedOutputRole::Primary,
+                WindowsD3d11EncodedOutputRole::Auxiliary,
+            ]
+            .map(|role| {
+                let layer = scene
+                    .layers
+                    .iter()
+                    .find(|layer| {
+                        layer.source_id == crate::windows_d3d11_cameras::MAIN_CAMERA_UPLOAD_ID
+                            && layer.applies_to(WindowsD3d11SceneOutputTarget::Encoded(role))
+                    })
+                    .unwrap_or_else(|| panic!("no camera on {role:?}"));
+                layer.source_uv
+            })
+        };
+        // The whole camera, and its 9:16 slice: 81/256 of its width.
+        for (canvas, slice) in [((1280, 720), 1.0), ((720, 1280), 81.0 / 256.0)] {
+            for (zoom, close_up) in [
+                (1.0, None),
+                (
+                    2.0,
+                    Some(videorc_protocol::cameras::CameraCloseUp {
+                        zoom_pct: 200,
+                        offset_x: 0,
+                        offset_y: 0,
+                    }),
+                ),
+            ] {
+                let (width, height) = (slice / zoom, 1.0 / zoom);
+                let expected = [(1.0 - width) / 2.0, (1.0 - height) / 2.0, width, height];
+                for uv in shown(canvas, close_up) {
+                    assert!(
+                        uv.iter()
+                            .zip(expected)
+                            .all(|(one, other): (&f32, f32)| (one - other).abs() < 2e-3),
+                        "{canvas:?} {close_up:?}: {uv:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Plan 274 S5: Point's mark draws on the D3D11 session where the CPU
     /// and Metal paths draw it: the ring at the same canvas point on each
     /// leg (the primary with the Preview, the auxiliary alone), between the
@@ -5540,6 +5756,7 @@ mod runtime {
             camera: None,
             capture: None,
             confirmed: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-1".into()),
                 window_id: None,
                 camera_id: None,
@@ -5598,9 +5815,10 @@ mod runtime {
 
         let scene = build_scene_plan(
             &plan,
+            crate::windows_d3d11_device::DxgiAdapterLuid::from_u64(0x3f1),
             1,
             1,
-            None,
+            &[],
             None,
             &[],
             &[],
@@ -5659,6 +5877,298 @@ mod runtime {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Plan 279 M10: two and four cameras through the session's own plan and
+    /// uploads, drawn by the GPU (WARP on Windows CI) and read back: every box
+    /// shows the camera it names with that camera's own options, a cut changes
+    /// the main box alone, and one that is not running leaves its box black.
+    #[cfg(test)]
+    #[test]
+    fn every_camera_of_a_scene_is_drawn_in_its_own_box() {
+        use crate::protocol::{LayoutPreset, SceneConfigParams, SourceSelection};
+        use crate::windows_d3d11_compositor::{
+            WindowsD3d11BgraUpload, WindowsD3d11Compositor, WindowsD3d11GpuSource,
+            WindowsD3d11GpuSourceContent,
+        };
+
+        const CANVAS: (u32, u32) = (640, 360);
+        const CAMERA: (u32, u32) = (64, 36);
+        // The left half of every camera's picture; its right half is white.
+        const COLOURS: [[u8; 4]; 5] = [
+            [200, 30, 30, 255],
+            [30, 200, 30, 255],
+            [30, 30, 200, 255],
+            [200, 200, 30, 255],
+            [30, 200, 200, 255],
+        ];
+        const WHITE: [u8; 4] = [255; 4];
+        const BLACK: [u8; 4] = [0, 0, 0, 255];
+        let Some(device) = crate::windows_d3d11_device::media_device_for_test() else {
+            eprintln!("skipping: no D3D11 media device in this environment");
+            return;
+        };
+        let mut compositor = WindowsD3d11Compositor::new(&device, 1).unwrap();
+        let screen_id = format!("screen:dxgi:{}:0", device.adapter_luid());
+        let plan = WindowsD3d11SessionPlan {
+            screen_id,
+            source_width: 1920,
+            source_height: 1080,
+            primary: super::WindowsD3d11VideoPlan {
+                width: CANVAS.0,
+                height: CANVAS.1,
+                fps: 30,
+                bitrate_kbps: 4500,
+            },
+            auxiliary: None,
+            camera_required: true,
+            preview_required_at_startup: false,
+            primary_role: WindowsD3d11MediaRole::Record,
+            roles: [WindowsD3d11MediaRole::Record].into_iter().collect(),
+        };
+        let camera_id = |number: usize| format!("camera:{number}");
+        let mut store = FrameStore::<crate::preview_camera::PreviewCameraPixelFormat>::new(1);
+        let mut frame = |number: usize| {
+            let row: Vec<u8> = (0..CAMERA.0)
+                .flat_map(|x| {
+                    if x < CAMERA.0 / 2 {
+                        COLOURS[number]
+                    } else {
+                        WHITE
+                    }
+                })
+                .collect();
+            store.publish(
+                1,
+                CAMERA.0,
+                CAMERA.1,
+                crate::preview_camera::PreviewCameraPixelFormat::Bgra8,
+                Instant::now(),
+                row.repeat(CAMERA.1 as usize),
+            )
+        };
+        let frames: Vec<_> = (0..COLOURS.len()).map(&mut frame).collect();
+        // The first of `running` is the main camera. Every camera's picture has
+        // the same sequence: only the revision tells them apart.
+        let uploads = |running: &[usize]| -> Vec<CameraUpload> {
+            (std::iter::once(crate::windows_d3d11_cameras::MAIN_CAMERA_UPLOAD_ID)
+                .chain(OTHER_CAMERA_UPLOAD_ID_BASE..))
+            .zip(running)
+            .map(|(upload_id, &number)| CameraUpload {
+                picture: CameraPicture {
+                    upload_id,
+                    camera_id: Some(camera_id(number)),
+                    dimensions: CAMERA,
+                },
+                revision: number as u64 + 1,
+                frame: frames[number].clone(),
+            })
+            .collect()
+        };
+        let mut sequence = 0;
+        let mut draw = |scene: &crate::protocol::Scene,
+                        layout: &LayoutSettings,
+                        confirmed: &SourceSelection,
+                        uploads: &[CameraUpload]| {
+            sequence += 1;
+            let edit = crate::compositor::CompositorSourceEdit::test_from_scenes(
+                scene.clone(),
+                None,
+                layout.clone(),
+                confirmed.clone(),
+            );
+            let committed = WindowsLiveSnapshot {
+                render_edit: edit.clone(),
+                edit,
+                camera: None,
+                capture: None,
+                confirmed: confirmed.clone(),
+                source_revision: 1,
+                takeover: None,
+                takeover_active: false,
+                backgrounds: vec![None],
+                banners: Arc::new(crate::banners::BannerSet::default()),
+                live_background: None,
+                live_background_budget_notice: false,
+                point: None,
+                blind_spots_paused: false,
+            };
+            let pictures: Vec<_> = uploads
+                .iter()
+                .map(|upload| upload.picture.clone())
+                .collect();
+            let mut plan = build_scene_plan(
+                &plan,
+                device.adapter_luid(),
+                sequence,
+                1,
+                &pictures,
+                Some(layout),
+                &[],
+                &[],
+                &[],
+                Some(&committed),
+                None,
+            )
+            .unwrap();
+            // Read back from the Preview's BGRA picture alone.
+            plan.encoded_outputs.clear();
+            let sources: Vec<_> = uploads
+                .iter()
+                .map(|upload| camera_upload_source(upload).unwrap())
+                .collect();
+            let gpu_sources: Vec<_> = sources
+                .iter()
+                .map(|source| match source {
+                    WindowsD3d11CompositionSource::BgraUpload {
+                        source_id,
+                        pixels,
+                        dimensions,
+                        row_pitch,
+                        pixel_order,
+                        content_revision,
+                        immutable,
+                    } => WindowsD3d11GpuSource {
+                        source_id: *source_id,
+                        content: WindowsD3d11GpuSourceContent::Upload(WindowsD3d11BgraUpload {
+                            pixels: pixels.as_slice(),
+                            dimensions: *dimensions,
+                            row_pitch: *row_pitch,
+                            pixel_order: *pixel_order,
+                            content_revision: *content_revision,
+                            immutable: *immutable,
+                        }),
+                    },
+                    other => panic!("a camera is an upload: {other:?}"),
+                })
+                .collect();
+            compositor
+                .preview_pixels_for_test(&device, &plan, &gpu_sources)
+                .unwrap()
+        };
+        let at = |pixels: &[u8], (x, y): (f64, f64)| -> [u8; 4] {
+            let x = (x * f64::from(CANVAS.0)) as usize;
+            let y = (y * f64::from(CANVAS.1)) as usize;
+            let start = (y * CANVAS.0 as usize + x) * 4;
+            pixels[start..start + 4].try_into().unwrap()
+        };
+        let assert_colour = |pixels: &[u8], place, expected: [u8; 4], what: &str| {
+            let actual = at(pixels, place);
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| actual.abs_diff(expected) <= 2),
+                "{what}: {actual:?} at {place:?}, expected {expected:?}"
+            );
+        };
+        let scene_of = |layout: &LayoutSettings, sources: &SourceSelection| {
+            crate::scene::scene_from_capture_config(SceneConfigParams {
+                transition_ms: None,
+                sources: sources.clone(),
+                layout: layout.clone(),
+                video: None,
+                background: None,
+                protected_overlay_window_ids: Vec::new(),
+            })
+        };
+        let sources = |cameras: &[usize]| SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: Some(camera_id(cameras[0])),
+            cameras: cameras[1..].iter().copied().map(camera_id).collect(),
+            microphone_id: None,
+            test_pattern: false,
+        };
+
+        // Dual split: each box is half as wide as its camera's picture, so
+        // its middle is the seam between the camera's two halves.
+        let mut layout = crate::protocol::default_layout_settings();
+        layout.layout_preset = LayoutPreset::DualSplit;
+        // The second camera's own option; the main one keeps the layout's.
+        layout.camera_options.insert(
+            camera_id(1),
+            videorc_protocol::cameras::CameraOptions {
+                mirror: true,
+                ..Default::default()
+            },
+        );
+        let two = sources(&[0, 1]);
+        let split = scene_of(&layout, &two);
+        let pixels = draw(&split, &layout, &two, &uploads(&[0, 1]));
+        assert_colour(&pixels, (0.1, 0.5), COLOURS[0], "main, left half");
+        assert_colour(&pixels, (0.4, 0.5), WHITE, "main, right half");
+        assert_colour(&pixels, (0.6, 0.5), WHITE, "second, mirrored");
+        assert_colour(&pixels, (0.9, 0.5), COLOURS[1], "second, mirrored");
+
+        // Position at the right end: Fill keeps each camera's right half, and
+        // the second one is turned after the cut, not before it.
+        let mut positioned = layout.clone();
+        positioned.camera_offset_x = 100;
+        positioned
+            .camera_options
+            .get_mut(&camera_id(1))
+            .unwrap()
+            .offset_x = 100;
+        let right = scene_of(&positioned, &two);
+        let pixels = draw(&right, &positioned, &two, &uploads(&[0, 1]));
+        for x in [0.1, 0.4, 0.6, 0.9] {
+            assert_colour(&pixels, (x, 0.5), WHITE, "the right half of each");
+        }
+
+        // A cut: the main box alone changes, on the very next picture.
+        let cut_sources = sources(&[4, 1]);
+        let cut = scene_of(&layout, &cut_sources);
+        let pixels = draw(&cut, &layout, &cut_sources, &uploads(&[4, 1]));
+        assert_colour(&pixels, (0.1, 0.5), COLOURS[4], "main after the cut");
+        assert_colour(&pixels, (0.9, 0.5), COLOURS[1], "second after the cut");
+
+        // Over another picture too: Picture in picture's box lies on the main
+        // camera, which must not show through it.
+        let mut pip_layout = layout.clone();
+        pip_layout.layout_preset = LayoutPreset::CameraPip;
+        let pip = scene_of(&pip_layout, &two);
+        let inset = &pip.sources[1].transform;
+        let middle = (inset.x + inset.width / 2.0, inset.y + inset.height / 2.0);
+        let pixels = draw(&pip, &pip_layout, &two, &uploads(&[0]));
+        assert_colour(&pixels, middle, BLACK, "a stopped camera's inset");
+        assert_colour(&pixels, (0.1, 0.1), COLOURS[0], "the main camera around it");
+
+        // The second camera stopped: its box is black, never the main camera.
+        let pixels = draw(&split, &layout, &two, &uploads(&[0]));
+        assert_colour(&pixels, (0.1, 0.5), COLOURS[0], "main beside a stopped one");
+        assert_colour(&pixels, (0.6, 0.5), BLACK, "a stopped camera's box");
+        assert_colour(&pixels, (0.9, 0.5), BLACK, "a stopped camera's box");
+
+        // Four cameras, a quarter of the canvas each.
+        let four = sources(&[0, 1, 2, 3]);
+        let mut quarters = scene_of(&layout, &two);
+        quarters.sources.clear();
+        for (index, number) in [0, 1, 2, 3].into_iter().enumerate() {
+            let id = camera_id(number);
+            let mut source = split.sources[0].clone();
+            if index > 0 {
+                source.id = videorc_protocol::cameras::other_camera_source_id(&id);
+            }
+            source.device_id = Some(id);
+            source.transform.x = (index % 2) as f64 * 0.5;
+            source.transform.y = (index / 2) as f64 * 0.5;
+            source.transform.width = 0.5;
+            source.transform.height = 0.5;
+            quarters.sources.push(source);
+        }
+        let pixels = draw(&quarters, &layout, &four, &uploads(&[0, 1, 2, 3]));
+        for (number, left, right) in [
+            (0, COLOURS[0], WHITE),
+            (1, WHITE, COLOURS[1]),
+            (2, COLOURS[2], WHITE),
+            (3, COLOURS[3], WHITE),
+        ] {
+            let (x, y) = ((number % 2) as f64 * 0.5, (number / 2) as f64 * 0.5);
+            let what = format!("camera {number} of four");
+            assert_colour(&pixels, (x + 0.1, y + 0.25), left, &what);
+            assert_colour(&pixels, (x + 0.4, y + 0.25), right, &what);
+        }
     }
 
     /// Plan 232 S11: an HTML banner draws on the D3D11 session as an image
@@ -5850,6 +6360,7 @@ mod runtime {
         )
         .await;
         let confirmed = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: None,
             window_id: None,
@@ -5870,6 +6381,7 @@ mod runtime {
             kind: SourceKind::Camera,
             device_id: Some("camera:A".into()),
             protected_overlay_window_ids: vec![],
+            camera: Some(Default::default()),
         };
         state
             .live_source_switch
@@ -5956,6 +6468,52 @@ mod runtime {
         crate::preview_camera::stop_preview_camera(&state).await;
     }
 
+    /// Plan 279 M3: a cut on the D3D11 media path. The scene plan's camera and
+    /// both scenes change together, and no camera restarts.
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_cut_changes_the_camera_the_d3d11_session_draws() {
+        let (state, first, second) = crate::camera_cut::tests::two_cameras_on_air().await;
+        state.live_source_switch.lock().unwrap().start(
+            "session".into(),
+            crate::protocol::SourceSelection {
+                cameras: Vec::new(),
+                camera_id: Some(first.clone()),
+                screen_id: None,
+                window_id: None,
+                microphone_id: None,
+                test_pattern: false,
+            },
+        );
+        let sources = WindowsLiveSources::new(&state, "session");
+        let shown = || async {
+            // The session tries again next tick when a lock is taken.
+            for _ in 0..200 {
+                if let Some(snapshot) = sources.snapshot() {
+                    let camera = snapshot
+                        .camera
+                        .as_ref()
+                        .and_then(|camera| camera.source_key())
+                        .map(|key| key.id.clone());
+                    let scenes = snapshot
+                        .edit
+                        .scenes()
+                        .map(crate::compositor::scene_camera_id)
+                        .collect::<Vec<_>>();
+                    return (camera, scenes);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("the session never read its sources");
+        };
+        assert_eq!(shown().await, (Some(first.clone()), vec![Some(first); 2]));
+        crate::camera_cut::cut_to_camera(&state, &second)
+            .await
+            .unwrap();
+        assert_eq!(shown().await, (Some(second.clone()), vec![Some(second); 2]));
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
     /// #1067: the coordinator lists a session only after its muxer runs, so
     /// the pump's first ticks have no committed snapshot. The startup scene
     /// carries the scene the session committed (its background) and the
@@ -6009,6 +6567,7 @@ mod runtime {
         )
         .await;
         let requested = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             camera_id: Some("camera:A".into()),
             screen_id: None,
             window_id: None,
@@ -7286,6 +7845,10 @@ mod tests {
             .sources
             .push(source(SceneSourceKind::TestPattern, false));
         scene.sources.push(source(SceneSourceKind::Window, false));
+        assert!(windows_d3d11_unmapped_scene_features(&scene).is_empty());
+
+        // Any number of cameras is drawn (plan 279 M10).
+        scene.sources.push(source(SceneSourceKind::Camera, true));
         assert!(windows_d3d11_unmapped_scene_features(&scene).is_empty());
 
         // A visible layer the plan cannot draw is named, never dropped.

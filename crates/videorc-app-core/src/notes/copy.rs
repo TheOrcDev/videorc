@@ -69,6 +69,9 @@ pub const BACK_LINE: &str = "Back a line";
 pub const SLOWER: &str = "Slower";
 pub const FASTER: &str = "Faster";
 pub const PACE: &str = "Pace";
+/// The field between Slower and Faster.
+pub const PACE_FIELD: &str = "Words a minute";
+pub const PACE_UNIT: &str = "wpm";
 pub const MOTION: &str = "How the text moves";
 pub const MOTION_SMOOTH: &str = "Smooth";
 pub const MOTION_LINES: &str = "Line by line";

@@ -28,20 +28,23 @@
 //! delete flow) is [`super::scene_switch`] (part 3b).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 use videorc_protocol::{Device, DeviceKind, DeviceStatus};
 
 use super::capture_config::{coerce_video_to_orientation, simulcast_armed};
+use super::preview_scene::LayoutCommit;
 use super::scene_switch::{LayoutTarget, ReloadMark, SwitchCore};
 use super::settings::{SettingWrite, StudioSettings, encode, keys};
 use super::{Inner, Studio, StudioBackend};
 use crate::notices::{NoticeCommand, ToastRequest};
+use crate::scenes::cameras::{CameraChoice, SceneCamera, remember_scene_camera};
 use crate::scenes::library::{Refused, ScenesState, StoredScenes, load_scenes};
 use crate::scenes::migration::StoredForMigration;
 use crate::scenes::model::{
-    SavedScene, hydrate_working_scene, load_json, merge_visual_sources, same_scene_audio,
-    same_scene_visual, scene_audio, without_scene_app,
+    Origin, SavedScene, WorkingScene, hydrate_working_scene, load_json, merge_visual_sources,
+    same_scene_audio, same_scene_visual, scene_audio, without_scene_app,
 };
 use crate::scenes::store::hydrate_scenes;
 use crate::scenes::switch_progress::{
@@ -100,6 +103,10 @@ pub struct ScenesView {
     pub pending_scene_id: Option<String>,
     /// A transaction is on its way (`visualTransactionPending`).
     pub transaction_pending: bool,
+    /// The newest layout transaction's commit, for the followers of the
+    /// Studio's scene ([`super::preview_scene::SceneFollow`]). `None` for a
+    /// scene read back from the backend after a failed switch.
+    pub layout_commit: Option<Arc<LayoutCommit>>,
     /// The working background as the last commit drew it (`workingBackground`).
     pub working_background: Option<Value>,
     /// The look on stream now as a saved scene would keep it (`workingVisual`),
@@ -159,6 +166,9 @@ pub(super) struct ScenesCore {
     pub(super) state: Option<ScenesState>,
     /// `activeSavedSceneId`.
     pub(super) on_stream: Option<String>,
+    /// The second camera of each scene that saved none, by scene
+    /// ([`Inner::save_second_cameras`]).
+    pub(super) seconds: std::collections::BTreeMap<String, String>,
     /// The app memory, as last stored.
     pub(super) apps: RememberedSceneApps,
     /// What each app scene's resolver said, until the device list changes.
@@ -283,7 +293,7 @@ impl Inner {
             }
         }
         let mut state = loaded.state;
-        self.overlay_working_scene();
+        self.overlay_working_scene(&state.library);
         // The migration, stored once, quietly (`useScenes`' first effect).
         if let Some(library) = state.pending_write()
             && self.stage_quietly(&[library_write(&library)])
@@ -313,14 +323,35 @@ impl Inner {
         }
         self.scenes.apps = RememberedSceneApps(Vec::new());
         self.scenes.state = Some(state);
+        self.load_second_cameras();
         self.set_scene_on_stream(&on_stream);
     }
 
     /// The working setup over the capture config (`use-studio.tsx` ~3420):
     /// its sources (never its app), its layout, the canvas turned to its
     /// orientation. Not a write: the stored config stays what it syncs on.
-    fn overlay_working_scene(&mut self) {
-        let working = hydrate_working_scene(read(self, keys::WORKING_SCENE).as_ref());
+    ///
+    /// When the scene it belongs to can't be read (it names a background or a
+    /// screen from another version), the Studio starts with the whole look of
+    /// the scene the library falls to. With the unread scene's look on that
+    /// one, its next edit would save the wrong layout and background into it.
+    fn overlay_working_scene(&mut self, library: &SceneLibrary) {
+        let stored = read(self, keys::WORKING_SCENE).filter(|stored| !stored.is_null());
+        let working = hydrate_working_scene(stored.as_ref()).filter(|working| {
+            !working.scene_id.as_deref().is_some_and(|id| {
+                library.kept.is_unread(id) && !library.scenes.iter().any(|scene| scene.id == id)
+            })
+        });
+        let working = working.or_else(|| {
+            stored?;
+            let scene = library.on_stream();
+            let sources = &self.capture.config["sources"];
+            Some(WorkingScene {
+                origin: Origin::Saved,
+                scene_id: Some(scene.id.clone()),
+                visual: saved_scene_view(scene, self.scene_orientation(), sources).visual,
+            })
+        });
         // Part 3b: the working app, background and origin come back with it.
         self.scenes.switch.launch(working.as_ref());
         let Some(working) = working else {
@@ -427,19 +458,73 @@ impl Inner {
     }
 
     /// `sceneLibrary.scenes`: each stored scene in the studio's orientation,
-    /// with the one camera (D9).
+    /// with the camera it goes on with.
     pub(super) fn listed_scenes(&self) -> Vec<SavedScene> {
         let Some(state) = &self.scenes.state else {
             return Vec::new();
         };
         let orientation = self.scene_orientation();
-        let camera = &self.capture.config["sources"];
+        let ready = self.cameras_to_choose(self.main_camera_id());
+        let choice = self.camera_choice(&ready);
         state
             .library
             .scenes
             .iter()
-            .map(|scene| saved_scene_view(scene, orientation, camera))
+            .map(|scene| {
+                let camera = choice.sources_for(scene, &state.library);
+                saved_scene_view(scene, orientation, &camera)
+            })
             .collect()
+    }
+
+    fn camera_choice<'a>(&'a self, ready: &'a [String]) -> CameraChoice<'a> {
+        CameraChoice {
+            ready,
+            devices: &self.sources.devices.devices,
+            sources: &self.capture.config["sources"],
+        }
+    }
+
+    /// Plan 279: the Studio's sources with the camera `scene` remembers.
+    pub(super) fn sources_with_scene_camera(&self, scene: &Scene) -> Value {
+        let sources = &self.capture.config["sources"];
+        let Some(state) = &self.scenes.state else {
+            return sources.clone();
+        };
+        let ready = self.cameras_to_choose(self.main_camera_id());
+        self.camera_choice(&ready)
+            .sources_for(scene, &state.library)
+    }
+
+    /// Plan 279: a scene remembers a camera the streamer cut to or picked,
+    /// while there is something to cut between. True when it was written.
+    pub(super) fn remember_scene_camera(
+        &mut self,
+        id: &str,
+        previous: Option<&SceneCamera>,
+        picked: &SceneCamera,
+        now: &str,
+    ) -> bool {
+        let ready = self.cameras_to_choose(Some(&picked.id));
+        // The scene's second camera is its main one now. The one before it takes
+        // the other box, so that no camera nobody picked does.
+        let cameras = self
+            .stored_scene(id)
+            .map_or(Vec::new(), |scene| scene.cameras);
+        let second = self.scenes.seconds.get(id);
+        let second = cameras.get(1).map(|camera| &camera.id).or(second);
+        if second == Some(&picked.id)
+            && let Some(before) = cameras.first().or(previous)
+        {
+            self.scenes
+                .seconds
+                .insert(id.to_string(), before.id.clone());
+            self.save_second_cameras();
+        }
+        let library = self.scenes.state.as_ref().and_then(|state| {
+            remember_scene_camera(&state.library, id, previous, picked, &ready, now)
+        });
+        library.is_some_and(|library| self.write_library(library, false))
     }
 
     /// A stored scene, as it is now (`stored(id)`).
@@ -460,6 +545,7 @@ impl Inner {
         let Some(state) = &self.scenes.state else {
             return ScenesView {
                 working_visual,
+                layout_commit: self.scenes.switch.layout_commit(),
                 reload_mark: self.reload_mark(),
                 ..ScenesView::default()
             };
@@ -493,6 +579,7 @@ impl Inner {
             pending_layout: self.scenes.switch.pending_layout.clone(),
             pending_scene_id: self.scenes.switch.pending_id.clone(),
             transaction_pending: self.scenes.switch.transaction_pending,
+            layout_commit: self.scenes.switch.layout_commit(),
             working_background: self.scenes.switch.working_background.clone(),
             working_visual,
             switch_progress: self.scenes.switch.progress.clone(),

@@ -47,7 +47,9 @@ use super::source_selection::{
     source_selection_change_events,
 };
 use super::{Connection, Inner, SettingWrite, Studio, StudioBackend, capture_config, keys};
+use crate::cameras::ids::name_selection;
 use crate::notices::{NoticeAction, NoticeCommand, NoticeLifetime, ToastRequest};
+use crate::scenes::cameras::SceneCamera;
 use crate::scenes::model::{SceneMicrophone, visual_sources, without_scene_app};
 use crate::scenes::v2::shows_from_sources;
 use crate::scenes::window::{AppWindowFailure, SceneAppState};
@@ -175,26 +177,42 @@ impl<B: StudioBackend> Studio<B> {
         kind: SourceKind,
         device_id: Option<&str>,
     ) -> Result<(), String> {
-        let picked = {
+        let (scene, previous, picked) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
             let current = working_sources(inner);
+            let scene = inner.scene_shown();
+            let previous = SceneCamera::of_sources(&current);
             let devices = &inner.sources.devices.devices;
-            match kind {
+            let picked = match kind {
                 SourceKind::Capture => {
                     build_capture_sources(&current, &capture_picker_devices(devices), device_id)
                 }
                 SourceKind::Camera => {
-                    build_camera_sources(&current, &camera_picker_devices(devices), device_id)
+                    let id = device_id.map(|id| inner.camera_id_in_use(id));
+                    let mut picked = build_camera_sources(
+                        &current,
+                        &camera_picker_devices(devices),
+                        id.as_deref(),
+                    );
+                    name_selection(&mut picked, devices);
+                    picked
                 }
                 SourceKind::Microphone => build_microphone_sources(
                     &current,
                     &microphone_picker_devices(devices),
                     device_id,
                 ),
-            }
+            };
+            (scene, previous, picked)
         };
-        self.switch_source_device_live(kind, picked).await
+        let camera = SceneCamera::of_sources(&picked)
+            .filter(|_| kind == SourceKind::Camera && device_id.is_some());
+        self.switch_source_device_live(kind, picked).await?;
+        if let Some(camera) = camera {
+            self.camera_was_picked(camera, scene, previous).await;
+        }
+        Ok(())
     }
 
     /// A remote's screen (`sceneApply` with `screenId`): the capture
@@ -227,12 +245,15 @@ impl<B: StudioBackend> Studio<B> {
     ) -> Result<(), String> {
         if let Some(blocked) = self.source_switch_reason(kind) {
             // A refusal is "can't now", never an error (plan 174 S2.4).
-            self.post(vec![NoticeCommand::Show(
-                ToastRequest::warning(blocked.clone())
-                    .id(BLOCKED_TOAST_ID)
-                    .description(live_sources::copy::TRY_AGAIN)
-                    .finish(),
-            )]);
+            let notice = ToastRequest::warning(blocked.clone()).id(BLOCKED_TOAST_ID);
+            // A fixed picture already says what to do.
+            let fixed = self.lock().fixed_picture_source_reason(kind).is_some();
+            let notice = if fixed {
+                notice
+            } else {
+                notice.description(live_sources::copy::TRY_AGAIN)
+            };
+            self.post(vec![NoticeCommand::Show(notice.finish())]);
             return Err(blocked);
         }
         if kind == SourceKind::Capture {
@@ -251,7 +272,12 @@ impl<B: StudioBackend> Studio<B> {
         // The Off, None and stand-in wishes are the app's: recorded before the
         // backend confirms only the device (plan 080 S4, plan 213 E1).
         let wish_fields: &[&str] = match kind {
-            SourceKind::Camera => &["cameraOff", "wantedCameraId", "wantedCameraName"],
+            SourceKind::Camera => &[
+                "cameraOff",
+                "cameraCloseUp",
+                "wantedCameraId",
+                "wantedCameraName",
+            ],
             SourceKind::Capture => &[
                 "captureOff",
                 "wantedScreenId",
@@ -324,6 +350,7 @@ impl<B: StudioBackend> Studio<B> {
             self.start_picked_screen_capture().await;
         } else if kind == SourceKind::Camera {
             self.sync_picked_camera_capture().await;
+            self.follow_camera_off().await;
         }
         // Part 5e (`switchSourceDeviceLive`): the scene editor holds the idle
         // reload, so a screen or camera pick made while it is open loads the
@@ -344,6 +371,8 @@ impl<B: StudioBackend> Studio<B> {
     pub async fn start_scene_captures(&self) {
         self.sync_picked_camera_capture().await;
         self.start_picked_screen_capture().await;
+        // Plan 279: the cameras beside it that stay ready.
+        let _ = self.send_ready_cameras().await;
     }
 
     /// Electron's `ensureNativePreviewCamera` after an idle Camera pick.
@@ -351,21 +380,23 @@ impl<B: StudioBackend> Studio<B> {
     /// screen-only leaves retirement to the layout transaction's grace.
     async fn sync_picked_camera_capture(&self) {
         let _one_at_a_time = self.camera_pick_lock.lock().await;
-        if self.session_owns_transport() {
+        if self.session_holds_captures() {
             return;
         }
         let previous = self.telemetry.borrow().preview_camera.clone();
-        let (pid, method, params) = {
-            let inner = self.lock();
+        let (pid, generation, method, params) = {
+            let mut inner = self.lock();
             let Connection::Connected { pid } = inner.connection else {
                 return;
             };
-            let config = &inner.capture.config;
-            match config["sources"]["cameraId"]
+            let generation = inner.bootstrap_generation;
+            let camera_off = inner.capture.config["sources"]["cameraOff"] == Value::Bool(true);
+            let camera_id = inner.capture.config["sources"]["cameraId"]
                 .as_str()
-                .filter(|id| !id.is_empty())
-            {
-                None => (pid, "preview.camera.stop", json!({})),
+                .filter(|id| !id.is_empty() && !camera_off)
+                .map(str::to_string);
+            match camera_id {
+                None => (pid, generation, "preview.camera.stop", json!({})),
                 Some(camera_id) => {
                     let available = inner.sources.devices.devices.iter().any(|device| {
                         device.id == camera_id
@@ -375,19 +406,33 @@ impl<B: StudioBackend> Studio<B> {
                     let disconnected = previous.as_ref().is_some_and(|status| {
                         status["state"] == "disconnected" && status["cameraId"] == camera_id
                     });
-                    if config["layout"]["layoutPreset"] == "screen-only"
-                        || !available
+                    if !super::preview_scene::layout_preset_needs_camera(
+                        &inner.capture.view.config.layout.layout_preset,
+                    ) || !available
                         || disconnected
                     {
                         return;
                     }
+                    // Apply the camera's saved look and background (blur,
+                    // image, video, cutout, chroma key) before the first
+                    // frame is ever captured.
+                    let view = inner.settings_view();
+                    let layout = super::camera_background::camera_output_layout(
+                        &view.capture_doc["layout"],
+                        Some(&camera_id),
+                        view.capture_doc["sources"]["cameraName"].as_str(),
+                        view.capture.camera_in_close_up,
+                        &view.studio,
+                        &inner.sources.devices.devices,
+                    );
                     (
                         pid,
+                        generation,
                         "preview.camera.start",
                         json!({
-                            "sources": config["sources"],
-                            "layout": config["layout"],
-                            "video": config["video"],
+                            "sources": view.capture_doc["sources"],
+                            "layout": layout,
+                            "video": view.capture_doc["video"],
                         }),
                     )
                 }
@@ -402,10 +447,11 @@ impl<B: StudioBackend> Studio<B> {
                 // replace that newer status with this request's answer.
                 self.telemetry.send_modify(|telemetry| {
                     if telemetry.preview_camera == previous {
-                        telemetry.apply(
+                        telemetry.apply_for_generation(
                             super::health::PREVIEW_CAMERA_STATUS_EVENT,
                             status,
                             Instant::now(),
+                            generation,
                         );
                     }
                 });
@@ -580,8 +626,11 @@ impl<B: StudioBackend> Studio<B> {
     async fn send_source_switch(&self, request: SwitchRequest, epoch: u64) -> bool {
         // `closeVisualMicrophoneStreams` has nothing to close: app-core opens
         // no meter stream of its own (it reads the backend's levels).
-        let generation = self.lock().live_sources.begin_send();
-        let params = serde_json::to_value(&request).unwrap_or(Value::Null);
+        let (generation, params) = {
+            let mut inner = self.lock();
+            let params = inner.source_switch_params(&request);
+            (inner.live_sources.begin_send(), params)
+        };
         let dropped = SendDropped {
             studio: self,
             epoch,
@@ -866,6 +915,7 @@ impl<B: StudioBackend> Studio<B> {
             )
         };
         self.note_session_sources_confirmed(selected).await;
+        self.follow_camera_off().await;
     }
 
     fn toast_switch_failure(&self, failure: &SwitchFailure) {
@@ -1058,6 +1108,41 @@ impl<B: StudioBackend> Studio<B> {
     /// returns. A resolver that fails changes nothing, and a newer device
     /// list drops the answer (its own reconcile runs).
     pub(super) async fn reconcile_working_sources(&self) {
+        // Before a camera is looked for in another port.
+        self.name_saved_backgrounds().await;
+        self.reconcile_picked_sources().await;
+        let start_in_flight = self.start_in_flight();
+        self.follow_camera_ids(|inner| !start_in_flight && reconcile_allowed(inner))
+            .await;
+    }
+
+    /// [`super::camera_background::name_camera_backgrounds`], while nothing
+    /// runs: a name can give an identical camera without a choice the same
+    /// effect.
+    async fn name_saved_backgrounds(&self) {
+        let start_in_flight = self.start_in_flight();
+        let named = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            if start_in_flight || !reconcile_allowed(inner) {
+                return;
+            }
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            super::camera_background::name_camera_backgrounds(
+                super::settings::StudioSettings::load(inner.settings.get(keys::SETTINGS))
+                    .get("cameraBackgrounds"),
+                &inner.sources.devices.devices,
+                |id| inner.saved_camera_name(id),
+            )
+        };
+        if let Some(named) = named {
+            let _ = self
+                .update_studio_settings(|settings| settings.set("cameraBackgrounds", named))
+                .await;
+        }
+    }
+
+    async fn reconcile_picked_sources(&self) {
         let disconnected_camera_id = self
             .telemetry
             .borrow()
@@ -1173,9 +1258,43 @@ impl<B: StudioBackend> Studio<B> {
                 event.next_name.as_deref().unwrap_or("none"),
             ));
         }
-        if let Err(error) = self
-            .update_capture_config(|config| config["sources"] = next)
-            .await
+        let staged = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let mut writes = Vec::with_capacity(2);
+            let mut studio =
+                super::settings::StudioSettings::load(inner.settings.get(keys::SETTINGS));
+            if studio.move_camera_settings_on_reconcile(&before, &next, &devices) {
+                writes.push(super::SettingWrite::Put {
+                    key: keys::SETTINGS.to_string(),
+                    value: studio.stored(),
+                });
+            }
+            let mut next_config = inner.capture.config.clone();
+            next_config["sources"] = next;
+            let stored = capture_config::stored_capture_config(&next_config);
+            writes.push(super::SettingWrite::Put {
+                key: keys::CAPTURE_CONFIG.to_string(),
+                value: stored.clone(),
+            });
+            match inner.stage_writes(&writes, &self.config.logger) {
+                Ok(()) => {
+                    inner.capture.set(next_config, Some(stored));
+                    self.stage_live_audio_and_kick(inner);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        let result = match staged {
+            Ok(()) => {
+                self.publish();
+                self.flush_settings().await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result
             && !super::settings_write_kept(&error)
         {
             self.config.logger.warn(format!(
@@ -1232,6 +1351,9 @@ pub(super) fn source_switch_reason_of(
     }
     if start_in_flight || inner.session.start_pending() {
         return Some(live_sources::copy::SESSION_STARTING.into());
+    }
+    if let Some(reason) = inner.fixed_picture_source_reason(kind) {
+        return Some(reason.into());
     }
     inner.live_sources.reason(kind)
 }

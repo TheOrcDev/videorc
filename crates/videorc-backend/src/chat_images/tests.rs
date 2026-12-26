@@ -128,6 +128,13 @@ async fn fake_cdn_answer(path: &str) -> Response {
         | "/www.videorc.com/api/account/avatar/user/photo.png"
         | "/videorc.com/not-the-route/photo.png"
         | "/static-cdn.jtvnw.net/to-neon" => redirect(NEON_AVATAR_URL),
+        // The same route on videorc.app: one it serves, one it never answers.
+        "/www.videorc.app/api/account/avatar/on-app/photo.png" => redirect(NEON_AVATAR_URL),
+        "/www.videorc.app/api/account/avatar/silent/photo.png" => {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            StatusCode::NOT_FOUND.into_response()
+        }
+        "/videorc.com/api/account/avatar/silent/photo.png" => redirect(NEON_AVATAR_URL),
         "/br-smoke.storage.c-12.us-east-1.aws.neon.tech/avatars/account-avatars/user/photo.png" => {
             png_bytes().into_response()
         }
@@ -1211,4 +1218,41 @@ async fn failed_fetch_clears_inflight_slot_so_retry_succeeds() {
     assert_eq!(second, cache_file_name(EMOTE_URL));
     assert_eq!(std::fs::read(dir.join(&second)).unwrap(), png_bytes());
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn an_account_picture_comes_from_videorc_app_with_videorc_com_as_the_backup() {
+    let cdn = FakeCdn::start().await;
+    let avatar = ChatImageKind::Avatar;
+    let route = |host: &str, user: &str| format!("{host}/api/account/avatar/{user}/photo.png");
+    // videorc.app answers: videorc.com is never asked. The second is one
+    // .app does not have, the third one it stays silent on.
+    for (user, asked_on_com) in [("on-app", 0), ("user", 1), ("silent", 1)] {
+        assert_eq!(
+            fetch(&cdn, avatar, &route("https://videorc.com", user)).await,
+            Ok(ImageFormat::Png),
+            "{user}"
+        );
+        assert_eq!(cdn.hits(&route("/www.videorc.app", user)), 1, "{user}");
+        assert_eq!(
+            cdn.hits(&route("/videorc.com", user)),
+            asked_on_com,
+            "{user}"
+        );
+    }
+
+    // Only an account picture is asked there.
+    let on_app = |kind, raw: &str| account_avatar_on_app(kind, &Url::parse(raw).unwrap());
+    let asked = on_app(avatar, "https://www.videorc.com/api/account/avatar/u/f.jpg").unwrap();
+    assert_eq!(
+        (asked.0.as_str(), asked.1.as_str()),
+        (
+            "https://www.videorc.app/api/account/avatar/u/f.jpg",
+            "www.videorc.app"
+        )
+    );
+    for other in [EMOTE_URL, "https://videorc.com/not-the-route/photo.png"] {
+        assert_eq!(on_app(avatar, other), None, "{other}");
+    }
+    assert_eq!(on_app(ChatImageKind::Gif, ACCOUNT_AVATAR_URL), None);
 }

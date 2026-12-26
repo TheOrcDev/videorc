@@ -299,19 +299,19 @@ impl DestinationsPanel {
             })
             .detach();
         }
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
+        let mut platforms_rx = studio.platforms();
+        let mut telemetry_rx = studio.telemetry();
+        let mut go_live_rx = studio.go_live();
+        let mut cloud_rx = studio.cloud();
+        let mut details_rx = studio.details();
+        let mut chat_rx = studio.chat_commands();
+        let mut scheduled_rx = studio.scheduled();
+        let mut watchdog_rx = studio.watchdog_settings();
+        let mut stream_report_rx = studio.stream_report();
         let setup = Self::build_setup(&studio, &PageMemory::default(), entitlements.as_ref());
-        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut platforms_rx = studio_watch.platforms();
-            let mut telemetry_rx = studio_watch.telemetry();
-            let mut go_live_rx = studio_watch.go_live();
-            let mut cloud_rx = studio_watch.cloud();
-            let mut details_rx = studio_watch.details();
-            let mut chat_rx = studio_watch.chat_commands();
-            let mut scheduled_rx = studio_watch.scheduled();
-            let mut watchdog_rx = studio_watch.watchdog_settings();
-            let mut stream_report_rx = studio_watch.stream_report();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
@@ -1956,7 +1956,12 @@ impl Render for DestinationsPanel {
                             Button::new("view-premium")
                                 .label(page_copy::VIEW_PREMIUM)
                                 .variant(ButtonVariant::Outline)
-                                .on_click(|_, _, cx| cx.open_url("https://videorc.com/account")),
+                                .on_click(|_, _, cx| {
+                                    crate::app::accounts::open_videorc_page(
+                                        "https://videorc.com/account",
+                                        cx,
+                                    )
+                                }),
                         );
                     }
                     notices = notices.child(alert);
@@ -2400,5 +2405,31 @@ mod tests {
                 "missing rendered button: {label}"
             );
         }
+    }
+
+    /// The connection lands while the page shows, before its task's first
+    /// turn, and nothing changes after that.
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let mut panel = DestinationsPanel::new(
+                studio.clone(),
+                runtime.handle().clone(),
+                backend.subscribe(),
+                std::env::temp_dir().join("videorc-destinations-listen"),
+                cx,
+            );
+            panel.active = true;
+            assert!(!panel.connected);
+            test_backend::land(&studio, test_backend::ready());
+            panel
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.connected));
     }
 }

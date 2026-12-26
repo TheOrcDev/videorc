@@ -175,6 +175,23 @@ pub struct Moved {
     pub redraw: bool,
     /// The last line is on the reading line.
     pub at_end: bool,
+    /// How far the drawn text moved up, in device pixels, when it only
+    /// glided. 0 after a jump.
+    pixels: i64,
+}
+
+/// Paints the text.
+pub type PaintText<'a> = &'a mut dyn FnMut(&mut Window);
+
+/// How a window moves text it has painted by whole device pixels without
+/// drawing itself again. GPUI has no way to, so an app whose GPUI does gives
+/// it here ([`PrompterState::slides_with`]); without it every step draws.
+#[derive(Clone, Copy)]
+pub struct Sliding {
+    /// Runs the painting, which reaches this far past both ends of the view.
+    pub paint: fn(Pixels, &mut Window, PaintText),
+    /// Moves what was painted, down being positive. False: draw instead.
+    pub by: fn(i32, &mut Window) -> bool,
 }
 
 pub struct PrompterState {
@@ -193,6 +210,8 @@ pub struct PrompterState {
     view_top: f32,
     view_height: f32,
     draws: u64,
+    paints: u64,
+    sliding: Option<Sliding>,
 }
 
 impl PrompterState {
@@ -213,7 +232,27 @@ impl PrompterState {
             view_top: 0.0,
             view_height: 0.0,
             draws: 0,
+            paints: 0,
+            sliding: None,
         }
+    }
+
+    /// Lets a glide move the text already painted ([`Sliding`]).
+    pub fn slides_with(mut self, sliding: Sliding) -> Self {
+        self.sliding = Some(sliding);
+        self
+    }
+
+    /// Shows a glide without drawing the window again. False: draw it.
+    pub fn slide(&mut self, moved: &Moved, window: &mut Window) -> bool {
+        let (Some(sliding), Ok(up)) = (self.sliding, i32::try_from(moved.pixels)) else {
+            return false;
+        };
+        let slid = up != 0 && (sliding.by)(-up, window);
+        if slid {
+            self.draws += 1;
+        }
+        slid
     }
 
     /// Draws in this appearance instead of the window's (the gallery).
@@ -257,9 +296,14 @@ impl PrompterState {
         cx.notify();
     }
 
-    /// How often the text was drawn, for the checks that count redraws.
+    /// How often the picture of the text changed, for the checks that count it.
     pub fn draws(&self) -> u64 {
         self.draws
+    }
+
+    /// How many of [`Self::draws`] painted the text, rather than moved it.
+    pub fn paints(&self) -> u64 {
+        self.paints
     }
 
     /// The view's top in the window, for the pointer.
@@ -308,6 +352,8 @@ impl PrompterState {
             return Moved::default();
         };
         let before = self.drawn_at();
+        // The paragraphs passed, in device pixels.
+        let mut passed = 0;
         let (last, end) = self.end(window);
         self.y += f64::from(dy);
         while self.y < 0.0 {
@@ -317,6 +363,7 @@ impl PrompterState {
             }
             self.block -= 1;
             self.y += self.height(self.block, window);
+            passed -= i64::from(self.rows(self.block, window)) * layout.line_pixels;
         }
         while self.block < last {
             let height = self.height(self.block, window);
@@ -324,6 +371,7 @@ impl PrompterState {
                 break;
             }
             self.y -= height;
+            passed += i64::from(self.rows(self.block, window)) * layout.line_pixels;
             self.block += 1;
         }
         // The last row's top at the reading line, on a whole pixel.
@@ -333,9 +381,11 @@ impl PrompterState {
             self.block = last;
             self.y = end;
         }
+        let after = self.drawn_at();
         Moved {
-            redraw: self.drawn_at() != before,
+            redraw: after != before,
             at_end,
+            pixels: passed + after.1 - before.1,
         }
     }
 
@@ -452,6 +502,7 @@ impl PrompterState {
         Moved {
             redraw: self.drawn_at() != before,
             at_end,
+            pixels: 0,
         }
     }
 
@@ -659,7 +710,9 @@ impl PrompterState {
         // In whole device pixels, so no paragraph lands beside its row.
         let (_, moved) = self.drawn_at();
         let top = (self.line_top(&layout) * layout.scale).round() as i64 - moved;
-        let bottom = (self.view_height * layout.scale).ceil() as i64;
+        // A line more at both ends for a glide to bring in.
+        let past = self.sliding.map_or(0, |_| layout.line_pixels);
+        let bottom = (self.view_height * layout.scale).ceil() as i64 + past;
         let mut lines = Vec::new();
         let mut place = |state: &mut Self, index: usize, y: i64, window: &mut Window| {
             if state.blocks[index].is_blank() {
@@ -677,7 +730,7 @@ impl PrompterState {
             index += 1;
         }
         let (mut index, mut y) = (self.block, top);
-        while index > 0 && y > 0 {
+        while index > 0 && y > -past {
             index -= 1;
             y -= i64::from(self.rows(index, window)) * layout.line_pixels;
             place(self, index, y, window);
@@ -698,6 +751,7 @@ impl Render for PrompterState {
         let mark = hsla(t.muted_foreground);
         let read = read_veil(t.foreground, t.muted_foreground, t.glass_solid);
         let state = cx.entity();
+        let sliding = self.sliding;
         // The two reading marks, one in each gutter, at the row to read.
         let line = self.text_size * LEADING;
         let marks = [false, true].map(|mirrored| {
@@ -728,11 +782,20 @@ impl Render for PrompterState {
                     }
                 },
                 move |bounds, (lines, layout, line_top), window, cx| {
-                    state.update(cx, |state, _| state.draws += 1);
+                    state.update(cx, |state, _| {
+                        state.draws += 1;
+                        state.paints += 1;
+                    });
                     let line = layout.line_height;
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        for (text, origin) in &lines {
-                            text.paint(*origin, px(layout.width), px(line), window, cx);
+                        let mut text = |window: &mut Window| {
+                            for (text, origin) in &lines {
+                                text.paint(*origin, px(layout.width), px(line), window, cx);
+                            }
+                        };
+                        match sliding {
+                            Some(sliding) => (sliding.paint)(px(line), window, &mut text),
+                            None => text(window),
                         }
                         // What was read fades to the muted ink, over half a row, so a
                         // row dims as it passes and no letter needs another colour.
@@ -972,6 +1035,82 @@ mod tests {
         assert_eq!(after - before, 10);
         window.run_until_parked();
         assert_eq!(page.read_with(window, |page, _| page.draws()), after);
+    }
+
+    #[gpui::test]
+    fn a_glide_moves_painted_text_and_draws_when_that_runs_out(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        thread_local! {
+            /// How far the text went since it was painted, and may go.
+            static WENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+        }
+        let sliding = Sliding {
+            paint: |past, window, text| {
+                let reach = f32::from(past) * window.scale_factor();
+                WENT.set((0, reach as i32));
+                text(window);
+            },
+            by: |by, _| {
+                let (went, reach) = WENT.get();
+                let slides = (went + by).abs() <= reach;
+                if slides {
+                    WENT.set((went + by, reach));
+                }
+                slides
+            },
+        };
+        let (_, page, window) = mount(cx, TEXT);
+        act(&page, window, |page, _, cx| {
+            page.sliding = Some(sliding);
+            cx.notify();
+        });
+        let line = act(&page, window, |page, _, _| page.layout.unwrap().line_pixels);
+        let step = act(&page, window, |page, _, _| page.step().unwrap());
+        let count = |window: &mut VisualTestContext| {
+            page.read_with(window, |page, _| (page.draws(), page.paints()))
+        };
+        let (draws, paints) = count(window);
+        // Down over three paragraphs, and back up.
+        let steps = line * 6;
+        for by in (0..steps).map(|_| step).chain((0..steps).map(|_| -step)) {
+            let before = act(&page, window, |page, window, _| page.remaining(window));
+            let went = WENT.get().0;
+            let slid = act(&page, window, |page, window, cx| {
+                let moved = page.advance(by, window);
+                assert!(moved.redraw);
+                let slid = page.slide(&moved, window);
+                if !slid {
+                    cx.notify();
+                }
+                slid
+            });
+            let after = act(&page, window, |page, window, _| page.remaining(window));
+            if slid {
+                let scale = 1.0 / step;
+                let up = ((before - after) * scale).round() as i32;
+                assert_eq!(
+                    went - WENT.get().0,
+                    up,
+                    "the picture went as far as the place"
+                );
+            } else {
+                assert_eq!(WENT.get().0, 0, "painted anew where it is");
+            }
+        }
+        let (drawn, painted) = count(window);
+        assert_eq!(drawn - draws, 2 * steps as u64, "each step is one picture");
+        // It slides one line at a time: down six, then back up through the
+        // same ones.
+        assert!(
+            (10..=13).contains(&(painted - paints)),
+            "{}",
+            painted - paints
+        );
+        // A jump is never a slide.
+        act(&page, window, |page, window, _| {
+            let moved = page.step_rows(1, window);
+            assert!(moved.redraw && !page.slide(&moved, window));
+        });
     }
 
     #[gpui::test]

@@ -18,7 +18,7 @@ use serde_json::json;
 use videorc_app_core::accounts::{connect_scopes, needs_consent};
 use videorc_app_core::assets;
 use videorc_app_core::desktop::permissions::{
-    MediaAccessStatus, PermissionPlatform, SystemPermissionPane,
+    MediaAccessSnapshot, MediaAccessStatus, PermissionPlatform, SystemPermissionPane,
 };
 use videorc_app_core::desktop::system_access::{
     SystemAccessAction, SystemAccessContext, SystemAccessInput, SystemAccessRowId,
@@ -48,6 +48,7 @@ use videorc_app_core::scenes::v2::LAYOUT_PRESET_LABELS;
 use videorc_app_core::studio::audio_mixer::{
     MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, copy::MICROPHONE_LEVEL, format_db,
 };
+use videorc_app_core::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS;
 use videorc_app_core::studio::performance_check as perf;
 use videorc_app_core::studio::settings::SettingWrite;
 use videorc_app_core::studio::source_selection::SourceKind;
@@ -76,7 +77,7 @@ use videorc_kit::tokens::{Shadow, Theme, radius, size, text};
 use videorc_kit::tooltip::tooltip;
 
 use crate::app::permissions::Permissions;
-use crate::screens::studio::audio::meter::segmented_meter;
+use crate::screens::studio::audio::meter::{DrawnMeter, segmented_meter};
 
 pub type AppStudio = Studio<BackendClient>;
 
@@ -276,6 +277,10 @@ pub struct FirstRunScreen {
     samples: Vec<fr::sound::Sample>,
     mic_meter: MeterBallistics,
     mic_view: MeterView,
+    mic_drawn: DrawnMeter,
+    /// As last drawn: a level alone doesn't draw the window, but one of these
+    /// does ([`Self::hear`]).
+    quiet: Option<QuietFacts>,
     mic_gain: Entity<SliderState>,
     settling: bool,
     /// The Liquid Chrome poster turned around for light, made once off the
@@ -370,21 +375,29 @@ impl FirstRunScreen {
         logger: Logger,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
-        let levels = studio.mic_levels();
+        // Made here, before `try_auto_show` reads the settings: made by the
+        // task, they count everything up to its first turn as seen. Settings
+        // that loaded in between were never looked at, and the start stood
+        // still until something else changed.
+        let mut studio_rx = studio.watch();
+        let mut levels_rx = studio.mic_levels();
+        let mut platforms_rx = studio.platforms();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut levels_rx = levels;
-            let mut platforms_rx = studio_watch.platforms();
             loop {
-                tokio::select! {
-                    changed = studio_rx.changed() => if changed.is_err() { break },
-                    changed = levels_rx.changed() => if changed.is_err() { break },
-                    changed = platforms_rx.changed() => if changed.is_err() { break },
-                }
+                // `audio.levels` comes about 20 times a second, and each
+                // would draw the window.
+                let level = tokio::select! {
+                    changed = studio_rx.changed() => { if changed.is_err() { break } false }
+                    changed = levels_rx.changed() => { if changed.is_err() { break } true }
+                    changed = platforms_rx.changed() => { if changed.is_err() { break } false }
+                };
                 let _ = this.update(cx, |screen, cx| {
                     screen.turn_on_signed_in(cx);
-                    screen.on_tick(cx);
+                    if level && screen.open {
+                        screen.hear(cx);
+                    } else {
+                        screen.on_tick(cx);
+                    }
                 });
             }
         })
@@ -431,6 +444,8 @@ impl FirstRunScreen {
             samples: Vec::new(),
             mic_meter: MeterBallistics::default(),
             mic_view: MeterView::default(),
+            mic_drawn: DrawnMeter::default(),
+            quiet: None,
             mic_gain,
             settling: false,
             inverted_poster: None,
@@ -1221,6 +1236,28 @@ impl FirstRunScreen {
         cx.notify();
     }
 
+    /// A new level, or the next step of a falling meter: it moves in the
+    /// window's picture, and the window is drawn when something else changed.
+    fn hear(&mut self, cx: &mut Context<Self>) {
+        let before = self.mic_view;
+        self.sample_mic(cx);
+        let meter = self.mic_view == before || self.mic_drawn.show(self.mic_view, cx);
+        if !meter || self.quiet != Some(self.quiet_facts()) {
+            cx.notify();
+        }
+    }
+
+    fn quiet_facts(&self) -> QuietFacts {
+        let reading = fr::sound::reading(&self.samples, now_ms());
+        QuietFacts {
+            media: self.permissions.snapshot(),
+            rows_ready: self.step != Step::Permissions || self.rows_ready(),
+            reduced_motion: backdrop::system_reduces_motion(),
+            verdict: reading.verdict,
+            level_ready: reading.speech_peak_db.is_some(),
+        }
+    }
+
     fn sample_mic(&mut self, cx: &mut Context<Self>) {
         let levels = self.studio.mic_levels().borrow().clone();
         let now = Instant::now();
@@ -1250,12 +1287,11 @@ impl FirstRunScreen {
                         screen.settling = false;
                         return false;
                     }
-                    screen.sample_mic(cx);
+                    screen.hear(cx);
                     let done = screen.mic_meter.settled();
                     if done {
                         screen.settling = false;
                     }
-                    cx.notify();
                     !done
                 });
                 if !cont.unwrap_or(false) {
@@ -1325,8 +1361,7 @@ impl FirstRunScreen {
         let vertical = self.orientation == Orientation::Vertical;
         let (camera_gap, screen_gap) = look_gaps(self, &snapshot);
         let locked = fr::replay_locked(&snapshot.session.status);
-        LAYOUT_PRESET_LABELS
-            .iter()
+        one_camera_layouts()
             .filter(|(layout, _)| layout.starts_with("vertical-") == vertical)
             .map(|(layout, label)| {
                 let reason = if needs_camera(layout) && camera_gap.is_some() {
@@ -1479,6 +1514,13 @@ fn grant_missing(status: &MediaAccessStatus) -> bool {
             | MediaAccessStatus::Denied
             | MediaAccessStatus::Restricted
     )
+}
+
+/// The layouts first-run setup offers: it sets up one camera.
+fn one_camera_layouts() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    LAYOUT_PRESET_LABELS
+        .iter()
+        .filter(|(layout, _)| !TWO_CAMERA_LAYOUT_PRESETS.contains(layout))
 }
 
 /// `shapeApplies`: only the picture-in-picture layouts draw the camera's
@@ -1668,11 +1710,25 @@ fn platform_glyph(id: &str) -> PlatformGlyph {
     PlatformGlyph::new(platform).id(SharedString::from(format!("first-run-glyph-{id}")))
 }
 
+/// What the steps show that changes with time or outside the app, and that
+/// nothing tells the screen about.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct QuietFacts {
+    media: MediaAccessSnapshot,
+    rows_ready: bool,
+    reduced_motion: bool,
+    /// The line under the Sound step's meter, and its "Set level for me".
+    verdict: fr::sound::Verdict,
+    level_ready: bool,
+}
+
 impl Render for FirstRunScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mic_drawn.forget();
         if !self.open {
             return div().id("first-run-closed");
         }
+        self.quiet = Some(self.quiet_facts());
         let appearance = theme::current(window, cx);
         let t = appearance.theme();
         let viewport = window.viewport_size();
@@ -2110,7 +2166,13 @@ fn permissions_body(
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(segmented_meter(MICROPHONE_LEVEL, screen.mic_view, false, t))
+                    .child(segmented_meter(
+                        &screen.mic_drawn,
+                        MICROPHONE_LEVEL,
+                        screen.mic_view,
+                        false,
+                        t,
+                    ))
                     .child(meta_line(
                         "Say something. The bar moves when Videorc hears you.",
                         t,
@@ -2535,7 +2597,7 @@ fn look_body(
     let card_w = (LOOK_WIDTH - 8. * f32::from(columns - 1)) / f32::from(columns);
     let inner = card_w - 18.;
     let mut layouts = div().grid().grid_cols(columns).gap(px(8.));
-    for (index, (layout, label)) in LAYOUT_PRESET_LABELS.iter().enumerate() {
+    for (index, (layout, label)) in one_camera_layouts().enumerate() {
         if layout.starts_with("vertical-") != vertical {
             continue;
         }
@@ -2805,7 +2867,13 @@ fn sound_body(
                     .child(format_db(gain)),
             );
         microphone = microphone
-            .child(segmented_meter(MICROPHONE_LEVEL, screen.mic_view, false, t))
+            .child(segmented_meter(
+                &screen.mic_drawn,
+                MICROPHONE_LEVEL,
+                screen.mic_view,
+                false,
+                t,
+            ))
             .child(gain_row)
             .child(
                 div()
@@ -3249,5 +3317,145 @@ mod tests {
             shell_surface_for(false, true, false),
             ShellSurface::Workspace
         );
+    }
+
+    /// Seen on Windows, one start in five: "Starting Videorc…" for good. The
+    /// settings loaded before the screen's task had its first turn, and with
+    /// the microphone off nothing changed after them.
+    #[gpui::test]
+    fn the_start_goes_on_with_settings_that_loaded_before_it_listened(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use serde_json::{Value, json};
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendClient, BackendState, ClientConfig, Logger, Studio};
+
+        use super::{FirstRunScreen, Permissions, fr};
+        use crate::test_backend;
+
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let done = json!({
+            "version": 2, "status": "done", "updatedAt": "2026-12-25T00:00:00.000Z",
+        });
+        let bootstrap = runtime.block_on(test_backend::start(Arc::new(Mutex::new(
+            move |method: &str, _: &Value| match method {
+                "ui.settings.get" => Ok(json!({
+                    "revision": 1,
+                    "localStorageMigrated": true,
+                    "entries": { fr::FIRST_RUN_KEY: done.to_string() },
+                })),
+                _ => Err(test_backend::not_here()),
+            },
+        ))));
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let screen = cx.new(|cx| {
+            FirstRunScreen::new(
+                studio.clone(),
+                Permissions::for_tests(runtime.handle()),
+                runtime.handle().clone(),
+                Logger::new(None, false),
+                cx,
+            )
+        });
+        let surface = |cx: &TestAppContext| screen.read_with(cx, |it, _| it.shell_surface());
+        assert_eq!(surface(cx), ShellSurface::Placeholder);
+
+        // The screen's task has had no turn yet: this test gives the first.
+        runtime.spawn(studio.clone().drive(events));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !studio.snapshot().settings.hydrated {
+            assert!(Instant::now() < deadline, "the settings never loaded");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // And from here on nothing changes any more.
+        drop(entered);
+        runtime.shutdown_timeout(Duration::from_secs(5));
+        cx.run_until_parked();
+        assert_eq!(surface(cx), ShellSurface::Workspace);
+    }
+}
+
+#[cfg(test)]
+mod hear_tests {
+    use gpui::TestAppContext;
+    use videorc_app_core::studio::StudioConfig;
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio};
+
+    use super::*;
+    use crate::screens::studio::audio::meter::testing::{draws, shown};
+
+    /// W199: a level alone draws nothing, but the Sound step's line and its
+    /// button follow how long somebody spoke, also while the meter stands
+    /// still.
+    #[gpui::test]
+    fn the_verdict_shows_while_the_meter_stands_still(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let screen = cx.new(|cx| {
+            let mut screen = FirstRunScreen::new(
+                studio,
+                Permissions::for_tests(runtime.handle()),
+                runtime.handle().clone(),
+                Logger::silent(),
+                cx,
+            );
+            screen.open_first_run(Step::Sound, None, cx);
+            screen
+        });
+        let (counted, window) = shown(screen.clone(), cx);
+
+        let before = draws(&counted, window);
+        screen.update(window, |screen, cx| screen.hear(cx));
+        window.run_until_parked();
+        assert_eq!(draws(&counted, window), before, "nothing changed");
+
+        // Four seconds of speech, a reading every 50 ms.
+        let meter = screen.update(window, |screen, cx| {
+            let now = now_ms();
+            screen.samples = (0..80)
+                .map(|step| fr::sound::Sample {
+                    at: now - 4_000 + step * 50,
+                    peak_db: -14.,
+                })
+                .collect();
+            let meter = screen.mic_view;
+            screen.hear(cx);
+            assert_eq!(screen.mic_view, meter, "the meter stands still");
+            meter
+        });
+        window.run_until_parked();
+        assert_eq!(draws(&counted, window), before + 1);
+        screen.read_with(window, |screen, _| {
+            let quiet = screen.quiet.unwrap();
+            assert_eq!(quiet.verdict, fr::sound::Verdict::Good);
+            assert!(quiet.level_ready);
+        });
+
+        screen.update(window, |screen, cx| screen.hear(cx));
+        window.run_until_parked();
+        assert_eq!(draws(&counted, window), before + 1, "it shows already");
+        assert_eq!(screen.read_with(window, |screen, _| screen.mic_view), meter);
     }
 }

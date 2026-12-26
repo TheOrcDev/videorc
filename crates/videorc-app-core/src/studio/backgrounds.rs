@@ -24,6 +24,14 @@ use crate::scenes::background::snapshot_background;
 use crate::settings_page::obs_import::{BackgroundLibrary, ManagedBackground};
 use crate::studio::js_value::number_value;
 
+/// What [`Inner::stage_library_change`] leaves to send.
+struct LibraryChange {
+    /// The selected camera's layout when its own Background changed.
+    live: Option<Value>,
+    /// Some camera's Background changed: the ready cameras hear of it.
+    cameras: bool,
+}
+
 impl Inner {
     /// Returns the reconciled background registry cached for the current
     /// `UiSettingsCache` generation.
@@ -60,31 +68,45 @@ impl Inner {
     /// keep showing a picture gone from Images and every picker. One
     /// `stage_writes` journals both keys together, so a failed flush retries
     /// them together and a quit can't land one without the other. Returns
-    /// the selected camera's layout when its own Background changed, for
-    /// the commit that carries it to the live stage; none otherwise.
+    /// what has to go out for it.
     fn stage_library_change(
         &mut self,
         before: &BackgroundAssetRegistry,
         after: &BackgroundAssetRegistry,
         logger: &crate::log::Logger,
-    ) -> Result<Option<Value>, RpcError> {
+    ) -> Result<LibraryChange, RpcError> {
         let mut writes = vec![SettingWrite::json(
             keys::BACKGROUND_ASSETS,
             &after.to_json(),
         )];
         let mut live = None;
+        let mut changed = false;
         let gone = pictures_leaving_library(before, after);
         if !gone.is_empty() {
             self.capture.sync(self.settings.get(keys::CAPTURE_CONFIG));
             let mut settings = StudioSettings::load(self.settings.get(keys::SETTINGS));
             let cameras = settings.get("cameraBackgrounds").cloned();
             if let Some(next) = backgrounds_without_pictures(cameras.as_ref(), &gone) {
+                changed = true;
                 let selected = string(self.capture.config["sources"].get("cameraId"))
                     .filter(|id| !id.is_empty())
                     .map(str::to_string);
-                let selected_changed = selected.as_deref().is_some_and(|camera| {
-                    cameras.as_ref().and_then(|all| all.get(camera)) != next.get(camera)
-                });
+                let selected_name = string(self.capture.config["sources"].get("cameraName"))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
+                let before_selected = super::camera_background::read_camera_background(
+                    selected.as_deref(),
+                    selected_name.as_deref(),
+                    &self.sources.devices.devices,
+                    cameras.as_ref(),
+                );
+                let after_selected = super::camera_background::read_camera_background(
+                    selected.as_deref(),
+                    selected_name.as_deref(),
+                    &self.sources.devices.devices,
+                    Some(&next),
+                );
+                let selected_changed = before_selected != after_selected;
                 settings.set("cameraBackgrounds", next);
                 writes.push(SettingWrite::Put {
                     key: keys::SETTINGS.to_string(),
@@ -94,13 +116,19 @@ impl Inner {
                     live = Some(super::camera_background::camera_output_layout(
                         &self.capture.config["layout"],
                         selected.as_deref(),
+                        selected_name.as_deref(),
+                        crate::cameras::close_up::is_chosen(&self.capture.config["sources"]),
                         &settings,
+                        &self.sources.devices.devices,
                     ));
                 }
             }
         }
         self.stage_writes(&writes, logger)?;
-        Ok(live)
+        Ok(LibraryChange {
+            live,
+            cameras: changed,
+        })
     }
 }
 
@@ -176,7 +204,7 @@ impl<B: StudioBackend> Studio<B> {
         self: &Arc<Self>,
         slot_id: &str,
     ) -> Result<BackgroundAssetRegistry, RpcError> {
-        let (next, live, clear_scene) = {
+        let (next, change, clear_scene) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let removed_asset_id = current.slot(slot_id).and_then(|slot| slot.asset_id.clone());
@@ -191,10 +219,10 @@ impl<B: StudioBackend> Studio<B> {
             let clear_scene = current.active_slot_id.as_deref() == Some(slot_id)
                 || (removed_asset_id.is_some() && removed_asset_id == scene_asset_id);
             let next = remove_slot_asset(&current, slot_id);
-            let live = guard.stage_library_change(&current, &next, &self.config.logger)?;
-            (next, live, clear_scene)
+            let change = guard.stage_library_change(&current, &next, &self.config.logger)?;
+            (next, change, clear_scene)
         };
-        self.land_library_change(live).await?;
+        self.land_library_change(change).await?;
         if clear_scene {
             let _ = self.apply_working_background(None).await;
         }
@@ -207,10 +235,10 @@ impl<B: StudioBackend> Studio<B> {
     /// toast, Images' confirmation said so first). The commit goes even when
     /// the flush failed, since the cache already reads Off and the journal
     /// keeps both keys for the retry; the flush's error is still returned.
-    async fn land_library_change(self: &Arc<Self>, live: Option<Value>) -> Result<(), RpcError> {
+    async fn land_library_change(self: &Arc<Self>, change: LibraryChange) -> Result<(), RpcError> {
         self.publish();
         let flushed = self.flush_settings().await;
-        if let Some(layout) = live {
+        if let Some(layout) = change.live {
             let _ = self
                 .request_layout_transaction(
                     layout,
@@ -220,6 +248,9 @@ impl<B: StudioBackend> Studio<B> {
                     },
                 )
                 .await;
+        }
+        if change.cameras {
+            let _ = self.send_ready_cameras().await;
         }
         flushed
     }
@@ -244,7 +275,7 @@ impl<B: StudioBackend> Studio<B> {
         slot_id: &str,
         asset: BackgroundAsset,
     ) -> Result<BackgroundAssetRegistry, RpcError> {
-        let (next, live, reapply) = {
+        let (next, change, reapply) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let was_active = current.active_slot_id.as_deref() == Some(slot_id);
@@ -252,10 +283,10 @@ impl<B: StudioBackend> Studio<B> {
             let reapply = was_active
                 .then(|| saved_background_for_slot(&next, slot_id))
                 .flatten();
-            let live = guard.stage_library_change(&current, &next, &self.config.logger)?;
-            (next, live, reapply)
+            let change = guard.stage_library_change(&current, &next, &self.config.logger)?;
+            (next, change, reapply)
         };
-        self.land_library_change(live).await?;
+        self.land_library_change(change).await?;
         if let Some(saved) = reapply {
             let _ = self.apply_working_background(Some(&saved)).await;
         }
@@ -270,17 +301,17 @@ impl<B: StudioBackend> Studio<B> {
         picture: &ManagedBackground,
         now: &str,
     ) -> Result<bool, RpcError> {
-        let (next, live) = {
+        let (next, change) = {
             let mut guard = self.lock();
             let current = guard.background_registry();
             let mut next = current.clone();
             if !BackgroundLibrary::import_and_apply(&mut next, slot_id, picture, now) {
                 return Ok(false);
             }
-            let live = guard.stage_library_change(&current, &next, &self.config.logger)?;
-            (next, live)
+            let change = guard.stage_library_change(&current, &next, &self.config.logger)?;
+            (next, change)
         };
-        self.land_library_change(live).await?;
+        self.land_library_change(change).await?;
         if let Some(saved) = saved_background_for_slot(&next, slot_id) {
             let _ = self.apply_working_background(Some(&saved)).await;
         }
@@ -980,5 +1011,66 @@ mod tests {
         studio.flush_settings().await.unwrap();
         assert_eq!(stored_slot_asset(&backend, "bg-06"), None);
         assert_eq!(stored_camera_backgrounds(&backend)["cam-a"]["mode"], "off");
+    }
+
+    /// Plan 279 M1 + Plan 264 C2: when the selected camera shows a picture
+    /// through its twin or alternate id, removing that picture from the
+    /// library still detects the change via `read_camera_background` and
+    /// commits the updated layout to the live stage.
+    #[tokio::test]
+    async fn removing_a_picture_inherited_through_a_twin_commits_to_the_live_stage() {
+        const LEG: &str = "camera:windows-dshow:5553422043616d657261";
+        const T1: &str = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+        const T2: &str = "camera:windows-dshow:5553422043616d657261~2222222222222222";
+        let cam = |id: &str, name: &str, alt: Option<&str>| videorc_protocol::Device {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: videorc_protocol::DeviceKind::Camera,
+            status: videorc_protocol::DeviceStatus::Available,
+            alternate_id: alt.map(str::to_string),
+            app: None,
+            window_title: None,
+            display_uuid: None,
+            builtin: None,
+            only_known_display: None,
+            detail: None,
+            width: None,
+            height: None,
+        };
+        let devices = vec![
+            cam(T1, "USB Camera (1)", Some(LEG)),
+            cam(T2, "USB Camera (2)", None),
+        ];
+        // Picture saved on T1 only; T2 is selected and shows it via the twin rule.
+        let saved = super::super::camera_background::save_camera_background(
+            None,
+            &devices,
+            T1,
+            None,
+            &camera_pick("builtin-bg-06"),
+        )
+        .unwrap();
+        let backend = Arc::new(StoreBackend::with_entries(store_with(
+            saved,
+            Some(json!({
+                "layout": { "layoutPreset": "camera-only" },
+                "sources": { "cameraId": T2 }
+            })),
+        )));
+        let studio = hydrated_studio(backend.clone()).await;
+        {
+            let mut guard = studio.lock();
+            guard.sources.set_devices(DeviceList {
+                devices,
+                warnings: Vec::new(),
+            });
+        }
+        studio.publish();
+
+        studio.remove_background_slot("bg-06").await.unwrap();
+        assert!(
+            !backend.scene_requests.lock().unwrap().is_empty(),
+            "removing a picture shown by T2 through T1 must commit to the live stage"
+        );
     }
 }

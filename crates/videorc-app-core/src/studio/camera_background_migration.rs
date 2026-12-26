@@ -5,9 +5,11 @@
 //! scenes keep their key fields, so a rollback loses nothing.
 
 use serde_json::{Map, Value, json};
+use videorc_protocol::Device;
 
 use super::camera_background::{
-    default_camera_background, normalize_camera_backgrounds, normalize_hide_edges, normalize_key,
+    ResolvedCameraBackground, default_camera_background, normalize_camera_backgrounds,
+    normalize_hide_edges, normalize_key, read_camera_background, save_camera_background,
 };
 use super::js_value::{canonical_eq, finite_number, string};
 use super::settings::{CAMERA_BACKGROUND_MIGRATION_VERSION, StudioSettings};
@@ -68,6 +70,8 @@ pub struct MigrationInput<'a> {
     pub camera_backgrounds: Option<&'a Value>,
     pub version: Option<f64>,
     pub camera_id: Option<&'a str>,
+    pub camera_name: Option<&'a str>,
+    pub devices: &'a [Device],
     pub scenes: &'a [MigrationScene<'a>],
     pub on_stream_id: Option<&'a str>,
     /// `settle` (default [`MIGRATION_SETTLES`]).
@@ -89,12 +93,12 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
     if migrated(input.version) {
         return None;
     }
-    let backgrounds = normalize_camera_backgrounds(input.camera_backgrounds)
-        .and_then(|all| all.as_object().cloned())
-        .unwrap_or_default();
-    let result = |next: Map<String, Value>| -> Option<Migration> {
+    let backgrounds = normalize_camera_backgrounds(input.camera_backgrounds);
+    let result = |next: Option<Value>| -> Option<Migration> {
+        let camera_backgrounds =
+            next.filter(|value| value.as_object().is_some_and(|map| !map.is_empty()));
         let migration = Migration {
-            camera_backgrounds: (!next.is_empty()).then_some(Value::Object(next)),
+            camera_backgrounds,
             version: if input.settle {
                 Some(CAMERA_BACKGROUND_MIGRATION_VERSION)
             } else {
@@ -118,25 +122,43 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
         .or_else(|| input.scenes.iter().find_map(keyed_layout));
     let Some(keyed) = keyed else {
         if let Some(camera) = input.camera_id
-            && let Some(current) = backgrounds.get(camera)
+            && let ResolvedCameraBackground::Effect(current) = read_camera_background(
+                Some(camera),
+                input.camera_name,
+                input.devices,
+                backgrounds.as_ref(),
+            )
             && matches!(string(current.get("mode")), Some("green" | "blue"))
         {
-            let mut off = current.clone();
+            let mut off = current;
             off["mode"] = json!("off");
-            let mut next = backgrounds.clone();
-            next.insert(camera.to_string(), off);
+            let next = save_camera_background(
+                backgrounds.as_ref(),
+                input.devices,
+                camera,
+                input.camera_name,
+                &off,
+            );
             return result(next);
         }
         return result(backgrounds);
     };
     let camera = input.camera_id?;
-    let current = backgrounds
-        .get(camera)
-        .cloned()
-        .unwrap_or_else(default_camera_background);
-    if !matches!(string(current.get("mode")), Some("off" | "green" | "blue")) {
-        return result(backgrounds);
-    }
+    let current = match read_camera_background(
+        Some(camera),
+        input.camera_name,
+        input.devices,
+        backgrounds.as_ref(),
+    ) {
+        ResolvedCameraBackground::Effect(current) => {
+            if !matches!(string(current.get("mode")), Some("green" | "blue")) {
+                return result(backgrounds);
+            }
+            current
+        }
+        ResolvedCameraBackground::CoveredOff(current) => current,
+        ResolvedCameraBackground::NothingSaved => default_camera_background(),
+    };
     let mut key = Map::new();
     for (field, from) in [
         ("similarityPct", "cameraChromaKeySimilarityPct"),
@@ -155,8 +177,13 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
     if let Some(key) = normalize_key(Some(&Value::Object(key))) {
         next_background.insert("key".into(), key);
     }
-    let mut next = backgrounds.clone();
-    next.insert(camera.to_string(), Value::Object(next_background));
+    let next = save_camera_background(
+        backgrounds.as_ref(),
+        input.devices,
+        camera,
+        input.camera_name,
+        &Value::Object(next_background),
+    );
     result(next)
 }
 
@@ -165,6 +192,8 @@ pub fn migrate_camera_backgrounds(input: &MigrationInput) -> Option<Migration> {
 pub fn migrated_settings(
     settings: &StudioSettings,
     camera_id: Option<&str>,
+    camera_name: Option<&str>,
+    devices: &[Device],
     scenes: &[MigrationScene],
     on_stream_id: Option<&str>,
 ) -> Option<StudioSettings> {
@@ -172,6 +201,8 @@ pub fn migrated_settings(
         camera_backgrounds: settings.get("cameraBackgrounds"),
         version: finite_number(settings.get("cameraBackgroundMigration")),
         camera_id,
+        camera_name,
+        devices,
         scenes,
         on_stream_id,
         settle: MIGRATION_SETTLES,

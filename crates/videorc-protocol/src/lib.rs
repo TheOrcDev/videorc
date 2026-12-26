@@ -13,6 +13,8 @@
 
 pub mod backend_proof;
 pub mod buddy_pet;
+pub mod camera_timing;
+pub mod cameras;
 pub mod captions;
 pub mod cloud_recording_run;
 pub mod cloud_source_iso;
@@ -30,6 +32,7 @@ pub mod source_registry;
 pub mod source_status;
 pub mod streaming;
 pub mod ui_settings;
+pub mod web_hosts;
 
 use std::collections::BTreeMap;
 
@@ -63,6 +66,11 @@ pub struct AccountCompleteSignInParams {
 #[serde(rename_all = "camelCase")]
 pub struct AccountAuthIntent {
     pub intent_generation: u64,
+    /// The host the sign-in page opens on (W105), one of
+    /// [`web_hosts::WEB_ORIGINS`]. Absent in a development backend, which
+    /// has its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_origin: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -326,6 +334,13 @@ pub struct Device {
     /// reconnect; macOS can hand the same display a new id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_uuid: Option<String>,
+    /// Plan 279 M1: a camera's other stable id (`~<instance-hash>` or
+    /// `/dev/v4l/by-path` when listed under its legacy id alone, or the legacy
+    /// id it previously owned in this run when a twin plugged in), so saved
+    /// scenes and active picks follow the same physical camera across twin
+    /// plug/unplug without guessing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_id: Option<String>,
     pub id: String,
     pub name: String,
     pub kind: DeviceKind,
@@ -342,6 +357,12 @@ pub struct Device {
     /// device and from older backends; never parsed out of `detail`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<bool>,
+    /// Windows displays only, and only `true`: this computer has one monitor
+    /// and never had another, so a screen ID saved before 0.39.14 (a graphics
+    /// adapter and an output's position) can only mean this one. The app then
+    /// rewrites that ID to `id`; without it, it asks for the screen again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_known_display: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Deserialize)]
@@ -552,7 +573,12 @@ pub enum AudioTrackSource {
 pub struct SourceSelection {
     pub screen_id: Option<String>,
     pub window_id: Option<String>,
+    /// The main camera.
     pub camera_id: Option<String>,
+    /// Plan 279 M5: the scene's other cameras, in order; see
+    /// [`cameras::MAX_OTHER_CAMERAS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cameras: Vec<String>,
     pub microphone_id: Option<String>,
     #[serde(default)]
     pub test_pattern: bool,
@@ -685,6 +711,11 @@ pub struct LayoutSettings {
     /// look. Nothing renders from it until the camera effect stage (S3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_background: Option<CameraBackground>,
+    /// Plan 279 M11: the main camera box shows a closer framing of its camera.
+    /// A cut sets it with the camera; a scene that has none shows the camera
+    /// as the Lens frames it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_close_up: Option<cameras::CameraCloseUp>,
     #[serde(default = "default_layout_preset")]
     pub layout_preset: LayoutPreset,
     #[serde(default = "default_camera_transform_mode")]
@@ -782,6 +813,10 @@ pub struct LayoutSettings {
     /// Legacy layouts show both roles. Hidden roles still keep selected IDs.
     #[serde(default)]
     pub source_visibility: SourceVisibility,
+    /// Plan 279 M5: the scene's other cameras' own options, by camera id. The
+    /// main camera's box reads the fields above, never this map.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub camera_options: std::collections::BTreeMap<String, cameras::CameraOptions>,
 }
 
 /// How the scene's source boxes are arranged on the canvas.
@@ -927,6 +962,14 @@ pub enum LayoutPreset {
     VerticalScreenCamera,
     VerticalScreenOnly,
     VerticalCameraOnly,
+    /// Plan 279 M5: two cameras side by side, the main one left. No screen.
+    DualSplit,
+    /// The main camera full, the other one in the camera box the layout's
+    /// corner, size, shape and margin describe. No screen.
+    CameraPip,
+    /// [`Self::DualSplit`] stacked, the main camera on top.
+    VerticalDualSplit,
+    VerticalCameraPip,
 }
 
 impl LayoutPreset {
@@ -942,6 +985,20 @@ impl LayoutPreset {
                 | LayoutPreset::VerticalScreenCamera
                 | LayoutPreset::VerticalScreenOnly
                 | LayoutPreset::VerticalCameraOnly
+                | LayoutPreset::VerticalDualSplit
+                | LayoutPreset::VerticalCameraPip
+        )
+    }
+
+    /// Two cameras and never a screen (plan 279 M5). With no second camera
+    /// that runs, the main one fills the canvas.
+    pub fn shows_two_cameras(&self) -> bool {
+        matches!(
+            self,
+            LayoutPreset::DualSplit
+                | LayoutPreset::CameraPip
+                | LayoutPreset::VerticalDualSplit
+                | LayoutPreset::VerticalCameraPip
         )
     }
 }
@@ -1658,6 +1715,50 @@ pub struct ScreenFramesProbeResult {
     pub luma: Vec<u8>,
 }
 
+/// `test.cameraFrames.probe` (debug builds with the smoke switch only, plan
+/// 278 F1's camera side): read one open camera for `durationMs` (default
+/// 2000, at most 5000) at up to `hz`, as a vision worker does, and answer
+/// counts and sizes only. Never a picture.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CameraFramesProbeParams {
+    pub hz: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Which open camera; the main one without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CameraFramesProbeResult {
+    /// The camera was open when the read began. Everything else is zero
+    /// without it.
+    pub open: bool,
+    /// The capture stopped or was replaced before the time was over.
+    pub ended: bool,
+    pub elapsed_ms: u64,
+    /// The frames the outputs draw.
+    pub frames: u64,
+    pub fps: f64,
+    /// Frames the camera published in between that the reader never took.
+    pub skipped: u64,
+    pub raw: u64,
+    pub processed: u64,
+    pub cover: u64,
+    /// The newest frame's size and whether it had no CPU bytes (macOS).
+    pub width: u32,
+    pub height: u32,
+    pub zero_copy: bool,
+    /// Frames whose pixels couldn't be read.
+    pub unreadable: u64,
+    /// The small grey copies from before the background effect.
+    pub grey_frames: u64,
+    pub grey_width: u32,
+    pub grey_height: u32,
+}
+
 /// `test.mlRuntime.probe` (debug builds with the smoke switch only, plan 278
 /// F3a): load the bundled ONNX Runtime and run the committed identity model.
 /// `version` and the identity's `input`/`output` when it ran; otherwise
@@ -1791,6 +1892,7 @@ pub fn default_layout_settings() -> LayoutSettings {
         camera_aspect: default_camera_aspect(),
         camera_look: Default::default(),
         camera_background: None,
+        camera_close_up: None,
         camera_chroma_key_enabled: false,
         camera_chroma_key_color: default_camera_chroma_key_color(),
         camera_chroma_key_similarity_pct: default_camera_chroma_key_similarity_pct(),
@@ -1811,6 +1913,7 @@ pub fn default_layout_settings() -> LayoutSettings {
         arrangement_mode: ArrangementMode::Preset,
         source_transform_overrides: std::collections::BTreeMap::new(),
         source_visibility: Default::default(),
+        camera_options: std::collections::BTreeMap::new(),
     }
 }
 
@@ -5810,6 +5913,10 @@ pub struct SessionListItem {
     /// `combined`, `screen` or `camera` (plan 157); absent on ordinary rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recording_role: Option<String>,
+    /// The camera's name on a `camera` row, when the take has more than one
+    /// (plan 279 M7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
     /// A take that ended early (a crash, a killed backend, a power loss, or a
     /// recording that failed mid-take): `recovered` once its MKV was finalized
     /// to an MP4, `failed` when that did not work. Absent on every other row.
@@ -5820,6 +5927,20 @@ pub struct SessionListItem {
     /// still; the Library shows it with a waveform, not a poster.
     #[serde(default, skip_serializing_if = "is_false")]
     pub voice_only: bool,
+    /// W135: a take's Screen or Camera file that ended before Stop because
+    /// the computer couldn't keep up. `duration_ms` is where it ended. Absent
+    /// on every other row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_early: Option<SeparateFileEndedEarly>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SeparateFileEndedEarly {
+    /// The take's Combined recording ran to its Stop and is saved. False
+    /// while it still records or saves, when it was interrupted or failed,
+    /// and when it is no longer in the Library.
+    pub main_recording_complete: bool,
 }
 
 /// Progress of a background recording finalization job.
@@ -8908,5 +9029,90 @@ mod ring_light_capture_fixture {
         let device: Device = serde_json::from_value(screen.clone()).unwrap();
         assert_eq!(device.builtin, None);
         assert_eq!(serde_json::to_value(&device).unwrap(), screen);
+    }
+}
+
+#[cfg(test)]
+mod session_list_fixture {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../../protocol-fixtures/session-list.json");
+
+    /// The Electron app refuses the whole Library when a row carries a field
+    /// it doesn't know (W137, `voiceOnly`). This row names every field on
+    /// purpose, with no `..`: a new one doesn't compile until it is here, and
+    /// then the shared file, which the Electron contract test reads, needs it.
+    #[test]
+    fn session_list_row_with_every_field_matches_the_shared_file() {
+        let text = |value: &str| Some(value.to_string());
+        let row = SessionListItem {
+            id: "session-every-field".to_string(),
+            title: "Every field".to_string(),
+            started_at: "2026-12-24T09:00:00Z".to_string(),
+            ended_at: text("2026-12-24T09:01:00Z"),
+            status: "completed".to_string(),
+            mode: "record".to_string(),
+            output_path: text("recordings/every-field.mkv"),
+            mp4_path: text("recordings/every-field.mp4"),
+            stream_preset: text("youtube-1080p30"),
+            container: text("mkv"),
+            duration_ms: Some(60_000),
+            file_size_bytes: Some(1_048_576),
+            scene_label: text("Voice only"),
+            quality_status: Some(GateStatus::NotHundredPercent {
+                path: "recordings/every-field.mp4".to_string(),
+                reasons: vec!["A reason".to_string()],
+                needs_attention: true,
+                sampled: true,
+            }),
+            health_event_count: 1,
+            session_log_count: 2,
+            ai_artifact_count: 3,
+            ready_ai_artifact_kinds: vec![
+                AiArtifactKind::AudioExtract,
+                AiArtifactKind::Transcript,
+                AiArtifactKind::TitleDescription,
+                AiArtifactKind::Summary,
+                AiArtifactKind::Chapters,
+                AiArtifactKind::Highlights,
+                AiArtifactKind::SocialPosts,
+                AiArtifactKind::SmartZoom,
+                AiArtifactKind::NoiseCleanup,
+                AiArtifactKind::SilenceRemoval,
+                AiArtifactKind::HealthAssistant,
+            ],
+            comment_count: 4,
+            derived_from_session_id: text("session-source"),
+            source_title: text("Source"),
+            processing_kind: text("noise-cleanup"),
+            clean_cut_of_session_id: text("session-source"),
+            clean_cut_mode: text("condensed"),
+            finalization_state: Some(RecordingFinalizationState::Finalizing),
+            finalization_progress_percent: Some(42),
+            finalization_error: text("An error"),
+            take_id: text("session-take"),
+            recording_role: text("combined"),
+            source_label: text("Desk camera"),
+            interruption_recovery: text("recovered"),
+            voice_only: true,
+            ended_early: Some(SeparateFileEndedEarly {
+                main_recording_complete: true,
+            }),
+        };
+        let shared: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&row).unwrap(), shared["everyField"]);
+        // An empty field is left out of the JSON, so one added here as `None`
+        // would pass above. `Debug` names them all.
+        let debug = format!("{row:#?}");
+        let fields = debug
+            .lines()
+            .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+            .filter(|line| line.contains(": "))
+            .count();
+        assert_eq!(
+            shared["everyField"].as_object().unwrap().len(),
+            fields,
+            "give the new field a value here and in the shared file"
+        );
     }
 }

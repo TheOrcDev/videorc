@@ -295,7 +295,7 @@ impl SidekickPane {
             .settings
             .families
             .cohost_sensitivity;
-        cx.spawn(async move |this, cx| {
+        self.follows.push(cx.spawn(async move |this, cx| {
             while studio_rx.changed().await.is_ok() {
                 let next = studio_rx
                     .borrow_and_update()
@@ -314,8 +314,7 @@ impl SidekickPane {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
         let studio = self.studio.clone();
         let job = self.runtime.spawn(async move {
             let backend = studio.backend().clone();

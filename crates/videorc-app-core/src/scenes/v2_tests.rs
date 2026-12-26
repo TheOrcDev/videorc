@@ -248,7 +248,8 @@ fn every_fixture_keeps_what_is_on_stream_and_reads_back() {
             HydratedScenes {
                 library: Some(library.clone()),
                 read_only: false,
-                error: None
+                error: None,
+                kept: Default::default(),
             },
             "{name}"
         );
@@ -644,6 +645,7 @@ fn an_unknown_version_is_read_only() {
             library: None,
             read_only: true,
             error: Some(SCENES_UNKNOWN_VERSION_ERROR),
+            kept: Default::default(),
         }
     );
 }
@@ -1003,6 +1005,8 @@ fn default_scenes_wait_for_the_main_display_and_take_it_once() {
         on_stream_id: "default-screen-camera".into(),
         pending_shortcuts: None,
         vertical_layouts_repaired: false,
+        camera: None,
+        kept: Default::default(),
     };
     let first = MainDisplay {
         id: "screen:1".into(),
@@ -1332,6 +1336,8 @@ fn good_library() -> SceneLibrary {
         on_stream_id: "default-screen-only".into(),
         pending_shortcuts: None,
         vertical_layouts_repaired: false,
+        camera: None,
+        kept: Default::default(),
     }
 }
 
@@ -1438,9 +1444,130 @@ fn only_the_malformed_entries_are_rejected_and_it_says_so() {
     let mut raw = good.to_json();
     raw["scenes"] = Value::Array(entries);
     let result = hydrate_scenes(Some(&raw));
-    assert_eq!(result.library, Some(good));
+    let library = result.library.unwrap();
+    assert_eq!(library.scenes, good.scenes);
+    assert_eq!(library.on_stream_id, good.on_stream_id);
     assert!(!result.read_only);
     assert_eq!(result.error, Some(SCENES_INVALID_ERROR));
+    // Written back: every scene that has an id, but not the ones that are no
+    // scene of any version, nor a second one under a listed id.
+    let stored = raw["scenes"].as_array().unwrap();
+    let kept: Vec<Value> = stored[3..stored.len() - 1].to_vec();
+    assert_eq!(library.to_json()["scenes"], Value::Array(kept));
+}
+
+/// A scene as another version of Videorc could save it: its background, its
+/// screen and its fields are not this build's.
+fn scene_of_another_version(id: &str) -> Value {
+    with(
+        first_scene(),
+        json!({
+            "id": id,
+            "name": id,
+            "background": {
+                "assetId": "live-not-known-here-calm",
+                "dimPercent": 35,
+                "live": {"id": "not-known-here", "look": "calm", "motion": "normal", "tint": 0.4}
+            },
+            "notKnownHere": {"deep": [1, {"kept": true}]}
+        }),
+    )
+}
+
+/// The entry with `id` in a stored library, and its place.
+fn stored_at<'a>(library: &'a Value, id: &str) -> Option<(usize, &'a Value)> {
+    library["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .find(|(_, scene)| scene["id"] == id)
+}
+
+#[test]
+fn a_scene_that_does_not_read_is_written_back_in_its_place() {
+    let odd_background = scene_of_another_version("odd-background");
+    let odd_screen = with(
+        first_scene(),
+        json!({"id": "odd-screen", "name": "Odd screen", "shows": {"kind": "hologram", "size": 3}}),
+    );
+    let mut raw = good_library().to_json();
+    let scenes = raw["scenes"].as_array_mut().unwrap();
+    scenes.insert(1, odd_background.clone());
+    scenes.push(odd_screen.clone());
+    let last = scenes.len() - 1;
+
+    // Three saves, each of a library read from the one before.
+    let mut stored = raw;
+    for name in ["Once", "Twice", "Three times"] {
+        let result = hydrate_scenes(Some(&stored));
+        assert_eq!(result.error, Some(SCENES_INVALID_ERROR));
+        let mut library = result.library.unwrap();
+        assert_eq!(library.scenes.len(), good_library().scenes.len());
+        library.scenes[0].name = name.into();
+        stored = library.to_json();
+        assert_eq!(stored["scenes"][0]["name"], name);
+        assert_eq!(
+            stored_at(&stored, "odd-background"),
+            Some((1, &odd_background))
+        );
+        assert_eq!(stored_at(&stored, "odd-screen"), Some((last, &odd_screen)));
+    }
+
+    // A shorter list than its place still has it.
+    let mut library = hydrate_scenes(Some(&stored)).library.unwrap();
+    library.scenes.truncate(1);
+    let written = library.to_json();
+    assert_eq!(written["scenes"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        stored_at(&written, "odd-screen").map(|(_, scene)| scene),
+        Some(&odd_screen)
+    );
+}
+
+#[test]
+fn a_listed_scene_keeps_the_fields_this_build_reads_past() {
+    let mut raw = good_library().to_json();
+    raw["notKnownHere"] = json!({"library": true});
+    let scene = &mut raw["scenes"][1];
+    scene["notKnownHere"] = json!([1, 2]);
+    scene["cloud"] = json!({"version": "newer", "guests": 3});
+    scene["layouts"]["horizontal"]["notKnownHere"] = json!("wide");
+    scene["layouts"]["vertical"]["notKnownHere"] = json!("tall");
+    let before = scene.clone();
+
+    let result = hydrate_scenes(Some(&raw));
+    assert_eq!(result.error, None);
+    let mut library = result.library.unwrap();
+    assert_eq!(library.scenes, good_library().scenes);
+
+    // Another scene is saved: this one is as it was stored.
+    library.scenes[0].name = "Renamed".into();
+    let written = library.to_json();
+    assert_eq!(written["scenes"][1], before);
+    assert_eq!(written["notKnownHere"], json!({"library": true}));
+
+    // This one is edited: the edit is written, the rest is as stored.
+    library.scenes[1].name = "Mine".into();
+    library.scenes[1].horizontal["cameraCorner"] = json!("top-left");
+    let written = library.to_json();
+    let mut expected = before;
+    expected["name"] = json!("Mine");
+    expected["layouts"]["horizontal"]["cameraCorner"] = json!("top-left");
+    assert_eq!(written["scenes"][1], expected);
+
+    // A scene that is deleted is gone, with everything kept of it.
+    let id = library.scenes.remove(1).id;
+    assert_eq!(stored_at(&library.to_json(), &id), None);
+}
+
+#[test]
+fn a_library_this_build_reads_in_full_is_written_as_before() {
+    let good = good_library();
+    let stored = good.to_json();
+    let library = hydrate_scenes(Some(&stored)).library.unwrap();
+    assert_eq!(library, good);
+    assert_eq!(library.to_json().to_string(), stored.to_string());
 }
 
 #[test]
@@ -1470,7 +1597,8 @@ fn no_usable_scene_is_no_library_still_writable() {
         HydratedScenes {
             library: None,
             read_only: false,
-            error: Some(SCENES_INVALID_ERROR)
+            error: Some(SCENES_INVALID_ERROR),
+            kept: Default::default(),
         }
     );
 }
@@ -1912,4 +2040,31 @@ fn what_a_scene_shows_is_said_in_words() {
         ),
         "Display 1"
     );
+}
+
+/// W162: a screen hidden in a layout that has one reads as Off to whatever
+/// waits for its capture. A layout with no screen keeps its choice (D18).
+#[test]
+fn a_hidden_screen_is_not_in_use() {
+    let sources = json!({ "screenId": "screen:1", "cameraId": "camera:1" });
+    let layout = |preset: &str, arrangement: &str, capture: bool| {
+        json!({
+            "layoutPreset": preset, "arrangementMode": arrangement,
+            "sourceVisibility": { "camera": true, "capture": capture }
+        })
+    };
+    for (layout, hidden) in [
+        (layout("screen-camera", "preset", false), true),
+        (layout("camera-only", "freeform", false), true),
+        (layout("screen-camera", "preset", true), false),
+        (layout("camera-only", "preset", false), false),
+        (json!({ "layoutPreset": "screen-only" }), false),
+    ] {
+        assert_eq!(layout_hides_screen(&layout), hidden, "{layout}");
+        let mut expected = sources.clone();
+        if hidden {
+            expected["captureOff"] = json!(true);
+        }
+        assert_eq!(sources_in_use(&sources, &layout), expected, "{layout}");
+    }
 }

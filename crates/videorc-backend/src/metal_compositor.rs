@@ -900,6 +900,10 @@ pub(crate) fn gpu_chroma_key_reduction_level(
     (ratio.log2().floor() as u32).min(5)
 }
 
+/// Three cameras besides the one drawn: the pool's four.
+const MAX_PARKED_KEYED_CAMERAS: usize = 3;
+const PARKED_KEY_HISTORY_MAX_AGE: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// The level a keyed quad is keyed at: its crop in texels against its box in
 /// output pixels (the same measure as `gpu_draw_is_scaled`).
 fn keyed_camera_level(source: &GpuSource<'_>, out_width: usize, out_height: usize) -> u32 {
@@ -1617,9 +1621,10 @@ pub struct MetalSceneCompositor {
     source_retention_capacity: MetalSourceRetentionCapacity,
     #[cfg(test)]
     force_next_pixel_buffer_import_failure: bool,
-    /// The camera the keyed slots' matte history belongs to
-    /// ([`Self::note_camera_identity`]).
-    keyed_camera_identity: Option<u64>,
+    /// Keyed cameras another camera took the layer from (plan 279 M2b), each
+    /// with the time it was last drawn. A cut back to one, or two keyed
+    /// cameras in one scene, finds its own matte history again.
+    parked_keyed_cameras: Vec<(std::time::Instant, KeyedCameraTexture)>,
     #[cfg(test)]
     force_next_render_encoder_failure: bool,
 }
@@ -2191,7 +2196,7 @@ impl MetalSceneCompositor {
             source_retention_capacity,
             #[cfg(test)]
             force_next_pixel_buffer_import_failure: false,
-            keyed_camera_identity: None,
+            parked_keyed_cameras: Vec::new(),
             #[cfg(test)]
             force_next_render_encoder_failure: false,
         })
@@ -2250,6 +2255,7 @@ impl MetalSceneCompositor {
         // A parked leg resumes after a gap: its keyed cameras' matte history
         // is not the frame before the next.
         self.keyed_cameras.clear();
+        self.parked_keyed_cameras.clear();
         let mut released = 0;
         for slot in &mut self.source_textures {
             if slot
@@ -2268,6 +2274,27 @@ impl MetalSceneCompositor {
             }
         }
         released
+    }
+
+    /// A source that draws from elsewhere (the live background's texture, a
+    /// banner's own slot) leaves its position's slot unused: without this, a
+    /// capture frame drawn there before stays held for as long as the
+    /// compositor runs, a buffer of the capture's own small pool.
+    ///
+    /// Before anything is encoded: the last compose has completed, and this
+    /// one doesn't read these slots.
+    fn release_unused_source_slots(&mut self, sources: &[GpuSource<'_>]) {
+        for (slot, source) in self.source_textures.iter_mut().zip(sources) {
+            if source.texture.is_none() && keyed_slot_id(source).is_none() {
+                continue;
+            }
+            if let Some(cached) = slot.take()
+                && !matches!(cached.backing, CachedSourceBacking::ByteUpload)
+                && let Some(cache) = self.source_texture_cache.as_mut()
+            {
+                cache.flush_policy.flush_requested = true;
+            }
+        }
     }
 
     /// Composite `sources` over `background` into an offscreen BGRA8 target and read back.
@@ -2333,6 +2360,7 @@ impl MetalSceneCompositor {
                 .count(),
         );
         self.source_textures.truncate(sources.len());
+        self.release_unused_source_slots(sources);
         self.keyed_cameras.truncate(sources.len());
         let mut source_texture_ms = 0.0;
         let mut source_import_stats = MetalSourceImportStats::default();
@@ -2790,6 +2818,7 @@ impl MetalSceneCompositor {
         let usage = MTLTextureUsage::RenderTarget
             | MTLTextureUsage::ShaderRead
             | MTLTextureUsage::ShaderWrite;
+        self.swap_in_keyed_camera(index, source);
         let make_speck_cells = || {
             make_texture_with_format(
                 &self.device,
@@ -3321,6 +3350,50 @@ impl MetalSceneCompositor {
             .count()
     }
 
+    /// Capture frames this compositor keeps from their captures' pools.
+    #[cfg(test)]
+    pub(crate) fn test_capture_imports(&self) -> usize {
+        self.cached_source_cvmetal_texture_count()
+    }
+
+    /// Draw one picture from a buffer as a capture hands it over (zero-copy),
+    /// which the compositor then keeps. False where it can't be imported.
+    #[cfg(test)]
+    pub(crate) fn test_draw_capture_buffer(&mut self) -> bool {
+        const SIDE: usize = 16;
+        let Some(pixel_buffer) = make_iosurface_bgra_pixel_buffer(SIDE, SIDE) else {
+            return false;
+        };
+        let bytes = vec![0; SIDE * SIDE * 4];
+        let source = GpuSource {
+            kind: GpuSourceKind::Screen,
+            bgra: &bytes,
+            content_key: Some(GpuSourceContentKey {
+                namespace: 4,
+                revision: u64::MAX,
+                variant: 0,
+            }),
+            iosurface: None,
+            pixel_buffer: Some(&pixel_buffer),
+            texture: None,
+            width: SIDE,
+            height: SIDE,
+            dest: [0.0, 0.0, 1.0, 1.0],
+            crop: [0.0; 4],
+            mirror: false,
+            mask: SourceMask::None,
+            blend: false,
+            chroma_key: None,
+            camera_look: None,
+            corners: None,
+            sampler: GpuSourceSampler::Scene,
+            opacity: 1.0,
+        };
+        self.compose_target_with_timings(SIDE, SIDE, [0.0, 0.0, 0.0, 1.0], &[source])
+            .is_some()
+            && self.test_capture_imports() == 1
+    }
+
     #[cfg(test)]
     fn retention_snapshot(&self) -> MetalRetentionSnapshot {
         self.retention_counters.snapshot()
@@ -3368,15 +3441,42 @@ impl MetalSceneCompositor {
             .map(|slot| slot.keyed_with_history)
     }
 
-    /// The camera the scene's camera source is (its capture generation:
-    /// a new one on every start, switch, reconnect or recovery). A change
-    /// drops the keyed cameras, so a matte never averages one camera's
-    /// frames with another's.
-    pub fn note_camera_identity(&mut self, identity: Option<u64>) {
-        if self.keyed_camera_identity != identity {
-            self.keyed_camera_identity = identity;
-            self.keyed_cameras.clear();
+    /// The content key's variant names one capture of one camera (a new one on
+    /// every start, reconnect or recovery), so a matte never averages one
+    /// camera's frames with another's. When another camera takes a layer, the
+    /// one before it is parked with its history, and the new one gets its own
+    /// back if it was parked. A history older than
+    /// [`PARKED_KEY_HISTORY_MAX_AGE`] is a picture of the past: the textures
+    /// are reused, the average starts afresh.
+    fn swap_in_keyed_camera(&mut self, index: usize, source: &GpuSource<'_>) {
+        let Some(camera) = source.content_key.map(|key| key.variant) else {
+            return;
+        };
+        let holds = |slot: &KeyedCameraTexture| {
+            slot.content_key
+                .is_some_and(|content| content.variant == camera)
+        };
+        if self.keyed_cameras[index].as_ref().is_some_and(holds) {
+            return;
         }
+        let now = std::time::Instant::now();
+        let parked = self
+            .parked_keyed_cameras
+            .iter()
+            .position(|(_, slot)| holds(slot))
+            .map(|at| self.parked_keyed_cameras.remove(at));
+        if let Some(previous) = self.keyed_cameras[index].take() {
+            if self.parked_keyed_cameras.len() >= MAX_PARKED_KEYED_CAMERAS {
+                self.parked_keyed_cameras.remove(0);
+            }
+            self.parked_keyed_cameras.push((now, previous));
+        }
+        self.keyed_cameras[index] = parked.map(|(parked_at, mut slot)| {
+            if now.duration_since(parked_at) > PARKED_KEY_HISTORY_MAX_AGE {
+                slot.content_key = None;
+            }
+            slot
+        });
     }
 }
 
@@ -4955,7 +5055,7 @@ mod tests {
     /// W282: a keyed camera's matte averages with its history only while the
     /// slot keys the same camera's next frame under the same key, look,
     /// level and size. Every other change starts it afresh: a new camera
-    /// capture (`note_camera_identity`), another camera variant, the key
+    /// capture or another camera (the content key's variant), the key
     /// turned off or a placeholder at its layer, the camera moving to another
     /// layer (a scene background turned on or off), a parked leg
     /// (`release_capture_imports`), and a compose whose command buffer never
@@ -5017,39 +5117,26 @@ mod tests {
             "the next frame averages"
         );
 
-        compositor.note_camera_identity(Some(7));
-        assert_eq!(
-            history(&compositor, 0),
-            None,
-            "a camera capture drops the slot"
-        );
-        compose(&mut compositor, SIDE, &[frame(0)]);
-        assert_eq!(
-            history(&compositor, 0),
-            Some(false),
-            "a new capture starts afresh"
-        );
-        compose(&mut compositor, SIDE, &[frame(0)]);
-        compositor.note_camera_identity(Some(7));
-        compose(&mut compositor, SIDE, &[frame(0)]);
-        assert_eq!(
-            history(&compositor, 0),
-            Some(true),
-            "the same capture keeps it"
-        );
-        compositor.note_camera_identity(Some(8));
-        compose(&mut compositor, SIDE, &[frame(0)]);
-        assert_eq!(
-            history(&compositor, 0),
-            Some(false),
-            "a reconnect starts afresh"
-        );
-
         compose(&mut compositor, SIDE, &[frame(1)]);
         assert_eq!(
             history(&compositor, 0),
             Some(false),
-            "another camera variant"
+            "another capture or camera starts afresh"
+        );
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        assert_eq!(history(&compositor, 0), Some(true), "and then averages");
+        compose(&mut compositor, SIDE, &[frame(0)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(true),
+            "a cut back finds the first camera's own history"
+        );
+        compositor.parked_keyed_cameras[0].0 -= PARKED_KEY_HISTORY_MAX_AGE * 2;
+        compose(&mut compositor, SIDE, &[frame(1)]);
+        assert_eq!(
+            history(&compositor, 0),
+            Some(false),
+            "a history from too long ago is not averaged"
         );
 
         let mut placeholder = frame(1);
@@ -6109,6 +6196,86 @@ mod tests {
         assert_eq!(held.source_import_stats.screen_capture_texture_reuses, 0);
         assert_eq!(held.source_import_stats.import_failures, 0);
         assert_eq!(compositor.cached_source_cvmetal_texture_count(), 1);
+    }
+
+    /// A position whose capture frame gives way to a texture of its own (the
+    /// live background) or a banner's slot keeps nothing of the capture, and
+    /// the capture drawn in another position is imported there.
+    #[test]
+    fn a_position_that_draws_from_elsewhere_lets_go_of_its_capture_frame() {
+        let mut compositor = MetalSceneCompositor::new()
+            .expect("focused CVMetal cache tests require a Metal compositor");
+        let side = 16usize;
+        let pixel_buffer = make_iosurface_bgra_pixel_buffer(side, side)
+            .expect("focused CVMetal cache tests require local IOSurface allocation");
+        let bytes = vec![0u8; side * side * 4];
+        let key = |namespace| GpuSourceContentKey {
+            namespace,
+            revision: 1,
+            variant: 0,
+        };
+        let screen = GpuSource {
+            kind: GpuSourceKind::Screen,
+            bgra: &bytes,
+            content_key: Some(key(5)),
+            iosurface: None,
+            pixel_buffer: Some(&pixel_buffer),
+            texture: None,
+            width: side,
+            height: side,
+            dest: [0.0, 0.0, 1.0, 1.0],
+            crop: [0.0; 4],
+            mirror: false,
+            mask: SourceMask::None,
+            blend: false,
+            chroma_key: None,
+            camera_look: None,
+            corners: None,
+            sampler: GpuSourceSampler::Scene,
+            opacity: 1.0,
+        };
+        let live = {
+            let mut other = MetalSceneCompositor::new().expect("a second Metal compositor");
+            assert!(other.test_draw_capture_buffer());
+            other
+                .latest_target()
+                .expect("a drawn texture")
+                .texture
+                .clone()
+        };
+        let background = GpuSource {
+            kind: GpuSourceKind::Image,
+            content_key: None,
+            pixel_buffer: None,
+            texture: Some(&live),
+            ..screen
+        };
+        let banner = GpuSource {
+            kind: GpuSourceKind::Image,
+            content_key: Some(key(KEYED_TEXTURE_NAMESPACES[1])),
+            pixel_buffer: None,
+            ..screen
+        };
+        let mut held = |sources: &[GpuSource<'_>]| {
+            compositor
+                .compose_target_with_timings(side, side, [0.0, 0.0, 0.0, 1.0], sources)
+                .expect("a compose");
+            (
+                compositor.test_capture_imports(),
+                compositor.texture_cache_imports_since_flush(),
+            )
+        };
+
+        assert_eq!(held(&[screen]), (1, Some(1)));
+        assert_eq!(held(&[background]), (0, Some(0)), "a live background");
+        assert_eq!(held(&[screen]).0, 1);
+        assert_eq!(held(&[banner]), (0, Some(0)), "a banner");
+        assert_eq!(held(&[screen]).0, 1);
+        assert_eq!(
+            held(&[background, screen]).0,
+            1,
+            "only the position the screen is drawn in now"
+        );
     }
 
     /// A parked leg lets go of the capture frame it drew last and keeps

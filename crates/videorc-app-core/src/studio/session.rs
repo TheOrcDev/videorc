@@ -702,6 +702,11 @@ impl SessionState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&mut self, status: RecordingStatus) {
+        self.status = status;
+    }
+
     pub fn status(&self) -> &RecordingStatus {
         &self.status
     }

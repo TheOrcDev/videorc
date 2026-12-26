@@ -76,6 +76,8 @@ impl DestinationsPanel {
                 .into_any_element(),
         };
 
+        // The switch and its text name the site Open below opens now.
+        let history_label = crate::app::accounts::videorc_words(HISTORY_LABEL, cx);
         section = section.child(
             SettingsGroup::new()
                 .row(
@@ -84,11 +86,14 @@ impl DestinationsPanel {
                         .child(email_child),
                 )
                 .row(
-                    SettingsRow::new("stream-report-history", HISTORY_LABEL)
-                        .description_balanced(view.history_description)
+                    SettingsRow::new("stream-report-history", history_label.clone())
+                        .description_balanced(crate::app::accounts::videorc_words(
+                            view.history_description,
+                            cx,
+                        ))
                         .child(
                             Switch::new("stream-report-history")
-                                .accessibility_label(HISTORY_LABEL)
+                                .accessibility_label(history_label)
                                 .checked(view.history_checked)
                                 .disabled(!view.history_enabled)
                                 .on_change({
@@ -108,7 +113,9 @@ impl DestinationsPanel {
                             Button::new("stream-report-open")
                                 .label(OPEN)
                                 .variant(ButtonVariant::Outline)
-                                .on_click(|_, _, cx| cx.open_url(LIVE_URL)),
+                                .on_click(|_, _, cx| {
+                                    crate::app::accounts::open_videorc_page(LIVE_URL, cx)
+                                }),
                         ),
                 )
                 .row(

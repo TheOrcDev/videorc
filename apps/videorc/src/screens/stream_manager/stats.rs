@@ -9,6 +9,7 @@ use gpui::{
     Anchor, AnyElement, App, Context, DragMoveEvent, FontWeight, IntoElement, Role, SharedString,
     Window, div, prelude::*, px,
 };
+use videorc_app_core::buddy::community::currency_symbol;
 use videorc_app_core::chat::view::platform_label;
 use videorc_app_core::livestream::watchdog::{
     WatchdogAlert, WatchdogAlertFix, top_watchdog_alert as rank_top_watchdog_alert,
@@ -19,7 +20,7 @@ use videorc_app_core::stream_manager::copy::{
     HISTORY_CHIP, ON_AIR_CHIP, RECORDING_CHIP, STATS_REGION,
 };
 use videorc_app_core::stream_manager::dashboard::{
-    LiveDashboard, PlatformAudience, SessionChatTotals, SessionState,
+    LiveDashboard, PlatformAudience, SessionChatTotals, SessionState, TipTotal,
 };
 use videorc_app_core::stream_manager::format::{group_thousands, parse_time, plural};
 use videorc_app_core::studio::families::{
@@ -152,9 +153,8 @@ impl Default for StatsView {
 
 impl StatsView {
     /// Map the core's [`LiveDashboard`] at `now_ms` (for the ON AIR clock).
-    /// `follows` is what Activity lists this stream
-    /// ([`videorc_app_core::stream_manager::activity::follows_this_stream`]),
-    /// so the followers' "+N" is the follow rows the streamer can read; the
+    /// `follows` is this stream's new followers, the followers' "+N"
+    /// ([`videorc_app_core::stream_manager::activity::follows_this_stream`]). The
     /// board's audience should already carry the live follows
     /// (`with_live_follows`). `chat_per_minute` is the chat's last minute
     /// ([`videorc_app_core::stream_manager::activity::chat_per_minute`]).
@@ -515,39 +515,65 @@ fn subs_value(board: &LiveDashboard) -> Reading {
     }
 }
 
+/// The currencies the Tips cell names; the rest are on hover, so a stream
+/// tipped from many countries never pushes the other stats out of the bar.
+const TIP_CURRENCIES_IN_CELL: usize = 2;
+
+/// One total per currency, the largest number first. Amounts in different
+/// currencies are never added up, and nothing is converted.
 fn tips_value(board: &LiveDashboard) -> Reading {
-    match &board.chat_totals {
-        Some(SessionChatTotals::Available { tips, .. }) if !tips.is_empty() => {
-            let mut details = Vec::new();
-            let mut micros: u64 = 0;
-            for tip in tips {
-                micros += tip.amount_micros;
-                details.push((
-                    tip.currency.clone(),
-                    format_currency_micros(tip.amount_micros),
-                ));
-            }
-            Reading {
-                value: format_currency_micros(micros),
-                // "$15.50 tips" (audit U2).
-                unit: Some("tips".into()),
-                details,
+    let tips = match &board.chat_totals {
+        Some(SessionChatTotals::Available { tips, .. }) if !tips.is_empty() => tips,
+        _ => {
+            return Reading {
+                value: NO_VALUE.into(),
                 ..Reading::default()
-            }
+            };
         }
-        _ => Reading {
-            value: NO_VALUE.into(),
-            ..Reading::default()
-        },
+    };
+    let mut tips: Vec<&TipTotal> = tips.iter().collect();
+    tips.sort_by_key(|tip| std::cmp::Reverse(tip.amount_micros));
+    let details: Vec<(String, String)> = tips
+        .iter()
+        .map(|tip| {
+            (
+                tip.currency.clone(),
+                format_currency_micros(&tip.currency, tip.amount_micros),
+            )
+        })
+        .collect();
+    let value = details
+        .iter()
+        .take(TIP_CURRENCIES_IN_CELL)
+        .map(|(_, amount)| amount.as_str())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    // "$15.50 tips" (audit U2).
+    let unit = match details.len().saturating_sub(TIP_CURRENCIES_IN_CELL) {
+        0 => "tips".to_string(),
+        more => format!(
+            "tips · {}",
+            plural(more as i64, "more currency", "more currencies")
+        ),
+    };
+    Reading {
+        value,
+        unit: Some(unit),
+        details,
+        ..Reading::default()
     }
 }
 
-fn format_currency_micros(micros: u64) -> String {
-    let amount = micros as f64 / 1_000_000.0;
-    if micros.is_multiple_of(1_000_000) {
-        format!("${}", group_thousands(amount as i64))
+/// "$1,234", "€4.99", "20 SEK": whole amounts without cents.
+fn format_currency_micros(currency: &str, micros: u64) -> String {
+    let amount = if micros.is_multiple_of(1_000_000) {
+        group_thousands((micros / 1_000_000) as i64)
     } else {
-        format!("${amount:.2}")
+        format!("{:.2}", micros as f64 / 1_000_000.0)
+    };
+    match currency_symbol(currency) {
+        Some(symbol) => format!("{symbol}{amount}"),
+        None => format!("{amount} {currency}"),
     }
 }
 
@@ -732,7 +758,8 @@ fn alert_fix_button(
 /// The alert card's first fix ("Switch scene"): the chip glass, which is
 /// the dark glass on the dark popover, not the chrome primary's silver slab
 /// (owner fix list 2026-12-17, item 8: a light button on a dark card).
-/// The rest stay outline. The Studio's alert cards wear the same.
+/// The rest stay outline. The Studio's alert cards, its cloud Resume card
+/// and the bell's list wear the same.
 pub(crate) const PRIMARY_FIX_VARIANT: ButtonVariant = ButtonVariant::Secondary;
 
 /// Compact watchdog alert chip beside ON AIR with hover card (P946).
@@ -1272,7 +1299,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use videorc_app_core::stream_manager::dashboard::{
-        AudienceSnapshot, PlatformAudience, TipTotal, ViewerPlatformCount, ViewerSample,
+        AudienceSnapshot, PlatformAudience, ViewerPlatformCount, ViewerSample,
     };
 
     /// Owner fix list 2026-12-17, item 8: "Switch scene" on the dark alert
@@ -1673,6 +1700,66 @@ mod tests {
         );
         assert_eq!(supporters_unit(&["youtube".into()], 1), "member");
         assert_eq!(supporters_unit(&["twitch".into()], 2), "subs");
+    }
+
+    /// Tips in different currencies were added into one dollar figure.
+    #[test]
+    fn tips_keep_one_total_per_currency_largest_first() {
+        let tipped = |tips: &[(&str, u64)]| {
+            let mut board = board_with(vec![]);
+            board.chat_totals = Some(SessionChatTotals::Available {
+                session_id: "s".into(),
+                revision: 1,
+                message_count: 10,
+                chatters: 4,
+                follows: 0,
+                supporters: 3,
+                bits: 0,
+                raids: 0,
+                platforms: vec!["youtube".into()],
+                tips: tips
+                    .iter()
+                    .map(|(currency, amount_micros)| TipTotal {
+                        currency: (*currency).into(),
+                        amount_micros: *amount_micros,
+                    })
+                    .collect(),
+            });
+            let view = StatsView::from_dashboard(&board, &StreamFollows::default(), 0, 0);
+            cell(&view, "tips").clone()
+        };
+
+        let two = tipped(&[("EUR", 4_990_000), ("USD", 15_500_000)]);
+        assert_eq!(two.value, "$15.50 · €4.99");
+        assert_eq!(two.unit.as_deref(), Some("tips"));
+        assert_eq!(
+            two.details,
+            vec![
+                ("USD".into(), "$15.50".into()),
+                ("EUR".into(), "€4.99".into()),
+            ]
+        );
+
+        // One currency that isn't the dollar was shown with a dollar sign.
+        assert_eq!(tipped(&[("EUR", 1_234_000_000)]).value, "€1,234");
+        assert_eq!(tipped(&[("SEK", 20_000_000)]).value, "20 SEK");
+
+        // The bar names two; every currency is on hover.
+        let many = tipped(&[
+            ("USD", 5_000_000),
+            ("JPY", 1_500_000_000),
+            ("GBP", 2_000_000),
+            ("EUR", 10_000_000),
+        ]);
+        assert_eq!(many.value, "¥1,500 · €10");
+        assert_eq!(many.unit.as_deref(), Some("tips · 2 more currencies"));
+        assert_eq!(many.details.len(), 4);
+        assert_eq!(
+            tipped(&[("USD", 3), ("EUR", 2), ("GBP", 1)])
+                .unit
+                .as_deref(),
+            Some("tips · 1 more currency")
+        );
     }
 
     /// Item 4: an hour of samples is bucketed into a fixed row of even bars,

@@ -633,9 +633,17 @@ control appears, it is a mirror that edits the same state or a summary that
 links home.
 
 - **Devices**: Sources is the home of every camera, microphone and system
-  audio source, with its gain and level: the camera there is the camera of
-  every scene (plan 231 D9; a scene decides only whether, where and in what
-  shape it shows). The screen belongs to the scene (D2): Sources → Screen is
+  audio source, with its gain and level: with one ready camera, the camera
+  there is the camera of every scene (plan 231 D9; a scene decides only
+  whether, where and in what shape it shows). With two or more (plan 279,
+  owner 2026-12-23) each scene remembers its own camera, Sources → Camera
+  gains the Ready cameras list (a switch and a reason line per camera; it
+  shows once a second camera is connected), the
+  Studio gains the Cameras strip under the Preview (small live pictures, a
+  bright frame and "On stream" on the one viewers see) with the scene's own
+  layout, Dual split and Picture in picture under them, and the Scene page
+  gains Two cameras and, in Freeform, Add camera. With one camera none of
+  that shows. The screen belongs to the scene (D2): Sources → Screen is
   a mirror that changes the screen of the scene on stream and says so
   ("Shown by “Figma”, the scene on stream. Each scene keeps its own
   screen.", with Open Scenes). The Studio inspector mirrors the few devices
@@ -735,8 +743,8 @@ links home.
   General → Chat, off by default; ⌘K mirrors it), the Studio inspector
   shows a Chat section under Session while on air (plan 204): a small
   avatar, the name, the words and the platform mark per row, a click that
-  shows the message on stream through the same highlight, and nothing
-  else.
+  shows the message on stream through the same highlight, and on a link the
+  Stream Manager's right-click menu and its address on hover. Nothing else.
 - **Health**: no sidebar row. The status bar state, "Open Health" on a
   degraded alert or an error toast, Settings → About and ⌘K open it. The
   support bundle's one home is Health (`SupportBundleButton`).
@@ -1249,7 +1257,8 @@ is one entry there, and the rules are code: `lib/notifications/policy.ts`
   (`ErrorIcon` urgent, `WarningIcon`, `InfoIcon` news, `SuccessIcon` done or
   resolved, `Spinner` in progress), the title (14 px / 500, one line), the
   time, the detail (12 px, two lines at most), then at most two `xs`
-  buttons (the first `default`, the second `ghost`) and Clear (ghost
+  buttons (in GPUI the first `secondary`, as on the alert
+  cards, the second `outline`) and Clear (ghost
   `icon-xs`, on hover and focus). Nothing but the icon is tinted.
 - **One entry per subject.** The key names the subject (`microphone`,
   `stream-target:<id>`), not the message. A second report updates the entry

@@ -394,6 +394,26 @@ pub enum FeedCommand {
     Stop,
 }
 
+/// A frame of the CPU ring. Weak: the ring's reader decides how long the ring
+/// stays mapped.
+#[derive(Clone)]
+pub(crate) struct CpuRingFrame {
+    pub(crate) ring: std::sync::Weak<videorc_preview_ring::RingReader>,
+    pub(crate) frame_id: u64,
+}
+
+impl CpuRingFrame {
+    fn held_sequence(&self) -> Option<u64> {
+        self.ring.upgrade()?.held_sequence(self.frame_id)
+    }
+}
+
+impl std::fmt::Debug for CpuRingFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ring frame {}", self.frame_id)
+    }
+}
+
 /// What the contracts' watchdog and the UI read each tick.
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
@@ -439,6 +459,9 @@ pub struct Telemetry {
     pub cpu_ring_generation: u64,
     /// The producer's sequence of the frame presented last.
     pub cpu_last_source_sequence: Option<u64>,
+    /// The ring's id of that frame, and the ring: it says how many later
+    /// pictures were left out because they look the same.
+    pub(crate) cpu_ring_frame: Option<CpuRingFrame>,
     /// Source evidence for the last shown D3D11 read-back frame.
     pub cpu_source_live: Option<bool>,
     /// The most recent frame ID known by the surface before our next CPU report.
@@ -989,8 +1012,15 @@ impl Telemetry {
             if self.cpu_source_live.is_some() {
                 return None;
             }
+            // A picture the ring's writer left out is on screen already: it
+            // looks like this one.
+            let held = self
+                .cpu_ring_frame
+                .as_ref()
+                .and_then(CpuRingFrame::held_sequence);
             return self
                 .cpu_last_source_sequence
+                .map(|sequence| sequence.max(held.unwrap_or(0)))
                 .map(|sequence| self.frames_rendered.saturating_sub(sequence));
         }
         Some(self.frames_rendered.saturating_sub(self.presented_frame_id))
@@ -2261,8 +2291,8 @@ struct ScenePolicy {
     held: bool,
     /// The change's 250 ms run out at.
     due: Option<tokio::time::Instant>,
-    /// S3.1e: the Studio's transaction commit last adopted (each is
-    /// adopted once).
+    /// S3.1e: the Studio's transaction commit last held against a scene
+    /// (each is adopted at most once).
     adopted: Option<u64>,
     /// #1639: the commits the engine refused in a row because a session
     /// still held its slot (`scene-reload-superseded`): each is tried again
@@ -2285,7 +2315,9 @@ impl ScenePolicy {
 
     /// The wait ran out with `request` the Studio's scene: what to commit.
     /// S3.1e: a scene the Studio's own transaction committed (`adopted`) is
-    /// taken as committed, never sent again.
+    /// taken as committed, never sent again. Any other scene goes out: the
+    /// backend shows the transaction's now, so the scene this feed sent last
+    /// is no reason to skip it (W128).
     fn due(
         &mut self,
         request: Option<SceneConfigParams>,
@@ -2295,9 +2327,14 @@ impl ScenePolicy {
         let request = request?;
         if let Some((commit, params)) = adopted
             && self.adopted != Some(*commit)
-            && *params == request
         {
             self.adopted = Some(*commit);
+            if *params != request {
+                // What this feed sent last is off the backend, so a refused
+                // try goes out again too.
+                self.committed = None;
+                return Some(request);
+            }
             self.committed(request);
             return None;
         }
@@ -2648,7 +2685,11 @@ async fn session_body(
     carried.stats.target_fps = config.target_fps;
     let mut scene_rx = config.scene.rx.clone();
     let mut scene_open = true;
-    let mut policy = ScenePolicy::default();
+    // A commit from before this connection says nothing about its scene.
+    let mut policy = ScenePolicy {
+        adopted: config.scene.adopted_now().map(|(commit, _)| commit),
+        ..ScenePolicy::default()
+    };
 
     // S3.1b: the Studio's scene first (its settings load on this same
     // engine connection, so it may take a moment to be there); the surface
@@ -4260,6 +4301,45 @@ mod tests {
         assert_eq!(back, params);
     }
 
+    /// Plan 272: on a still screen the ring's writer leaves out the pictures
+    /// that look like the one before. The app is not behind by those, or
+    /// Health would call it busy (from 3 frames); it is by a picture that
+    /// waits to be shown.
+    #[test]
+    fn pictures_left_out_because_nothing_changed_are_no_lag() {
+        let mut writer = videorc_preview_ring::RingWriter::create(961, 2, 2, 3).expect("ring");
+        let reader = videorc_preview_ring::RingReader::open(writer.handle()).unwrap();
+        let ring = Arc::new(reader);
+        let mut t = Telemetry {
+            cpu_route: true,
+            ..Telemetry::default()
+        };
+        let mut show = |t: &mut Telemetry, sequence| {
+            let frame_id = writer.begin().unwrap().publish(sequence, 0);
+            t.note_cpu_frame(sequence, None, None, true);
+            t.cpu_ring_frame = Some(CpuRingFrame {
+                ring: Arc::downgrade(&ring),
+                frame_id,
+            });
+        };
+        let lag = |t: &Telemetry| t.present_params().compositor_frame_lag;
+        show(&mut t, 100);
+        t.frames_rendered = 127;
+        assert_eq!(lag(&t), Some(27), "nobody said these look the same");
+        writer.note_held(127);
+        assert_eq!(lag(&t), Some(0));
+        t.frames_rendered = 132;
+        assert_eq!(lag(&t), Some(5), "the writer itself is behind");
+
+        // A changed picture is there and the app has not shown it.
+        writer.begin().unwrap().publish(133, 0);
+        writer.note_held(140);
+        t.frames_rendered = 140;
+        assert_eq!(lag(&t), Some(40));
+        drop(ring);
+        assert_eq!(lag(&t), Some(40), "the ring is gone");
+    }
+
     #[test]
     fn cpu_reports_advance_across_producer_handoffs_and_keep_exact_source_evidence() {
         let mut t = Telemetry {
@@ -4847,9 +4927,28 @@ mod tests {
         );
         policy.committed(only.clone());
         assert_eq!(
-            policy.due(Some(camera.clone()), Some(&(2, only))),
-            Some(camera)
+            policy.due(Some(camera.clone()), Some(&(2, only.clone()))),
+            Some(camera.clone())
         );
+        // W128: a transaction put the camera on and an Off brings back the
+        // scene this feed sent last: the backend shows the camera, so it goes.
+        policy.committed(only.clone());
+        policy.changed(Some(&only));
+        assert_eq!(
+            policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+            Some(only.clone())
+        );
+        // The backend refuses it for now: every try sends it again, until it
+        // lands.
+        for _ in 0..2 {
+            policy.superseded();
+            assert_eq!(
+                policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+                Some(only.clone())
+            );
+        }
+        policy.committed(only.clone());
+        assert_eq!(policy.due(Some(only), Some(&(3, camera))), None);
     }
 
     /// S3.1b: a scene the backend commits on its own is the app's when it is

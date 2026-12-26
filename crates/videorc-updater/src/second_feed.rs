@@ -20,33 +20,38 @@
 use crate::mirror::FeedRoute;
 
 /// The GPUI app's feed: `/api/updates/` with the app's own folder.
-pub const GPUI_UPDATE_FEED_URL: &str = "https://www.videorc.com/api/updates/gpui/";
+pub const GPUI_UPDATE_FEED_URL: &str = "https://www.videorc.app/api/updates/gpui/";
 /// Its mirror route, under the mirror as today's feed is.
-pub const GPUI_MIRROR_UPDATE_FEED_URL: &str = "https://www.videorc.com/api/updates/mirror/gpui/";
+pub const GPUI_MIRROR_UPDATE_FEED_URL: &str = "https://www.videorc.app/api/updates/mirror/gpui/";
+/// The same feed on videorc.com, asked only when videorc.app cannot be
+/// reached (W105). Installs up to 0.39.13 know only this host.
+pub const GPUI_SECOND_HOST_UPDATE_FEED_URL: &str = "https://www.videorc.com/api/updates/gpui/";
 /// A feed on this computer, for a rehearsal: `http://127.0.0.1:<port>/…`.
 pub const UPDATE_FEED_URL_ENV: &str = "VIDEORC_UPDATE_FEED_URL";
 
-/// The two routes a check may take.
+/// The routes a check may take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedBases {
     primary: String,
     mirror: String,
+    second_host: String,
     local: bool,
 }
 
 impl FeedBases {
-    /// The GPUI app's feed on videorc.com.
+    /// The GPUI app's feed on videorc.app.
     pub fn gpui() -> Self {
         Self {
             primary: GPUI_UPDATE_FEED_URL.to_string(),
             mirror: GPUI_MIRROR_UPDATE_FEED_URL.to_string(),
+            second_host: GPUI_SECOND_HOST_UPDATE_FEED_URL.to_string(),
             local: false,
         }
     }
 
     /// A feed on this computer. `None` for anything but an `http` or
     /// `https` address on a loopback host, with no user name in it. A local
-    /// feed has no mirror: both routes are the same address.
+    /// feed has no mirror: every route is the same address.
     pub fn local(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         let rest = raw
@@ -77,7 +82,8 @@ impl FeedBases {
         };
         Some(Self {
             primary: base.clone(),
-            mirror: base,
+            mirror: base.clone(),
+            second_host: base,
             local: true,
         })
     }
@@ -87,6 +93,7 @@ impl FeedBases {
         match route {
             FeedRoute::Primary => &self.primary,
             FeedRoute::Mirror => &self.mirror,
+            FeedRoute::SecondHost => &self.second_host,
         }
     }
 
@@ -131,6 +138,17 @@ mod tests {
                 .starts_with(MIRROR_UPDATE_FEED_URL)
         );
         assert!(!bases.is_local());
+    }
+
+    #[test]
+    fn the_second_host_serves_the_same_feed_by_the_same_path() {
+        let bases = FeedBases::gpui();
+        assert_eq!(
+            bases.base(FeedRoute::SecondHost),
+            bases
+                .base(FeedRoute::Primary)
+                .replace("https://www.videorc.app/", "https://www.videorc.com/")
+        );
     }
 
     #[test]

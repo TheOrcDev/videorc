@@ -30,9 +30,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, Entity, ObjectFit, Pixels, RenderImage,
+    App, AppContext, AsyncApp, Bounds, Context, Corners, Entity, ObjectFit, Pixels, RenderImage,
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    canvas, div, img, prelude::*, px, size,
+    canvas, div, prelude::*, px, size,
 };
 use tokio::sync::mpsc::UnboundedReceiver;
 use videorc_app_core::{Level, Logger};
@@ -738,6 +738,8 @@ pub(crate) struct PreviewImage {
     /// The slot's corner radius (the player's slot is rounded; the
     /// Preview's square), so the ground never squares a rounded slot.
     radius: f32,
+    #[cfg(test)]
+    painted: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl PreviewImage {
@@ -752,6 +754,8 @@ impl PreviewImage {
         Self {
             image: None,
             radius,
+            #[cfg(test)]
+            painted: std::rc::Rc::new(std::cell::Cell::new(None)),
         }
     }
 
@@ -760,6 +764,8 @@ impl PreviewImage {
         if let Some(before) = std::mem::replace(&mut self.image, next) {
             release_render_image(before, cx);
         }
+        #[cfg(test)]
+        self.painted.set(None);
         cx.notify();
     }
 
@@ -770,19 +776,61 @@ impl PreviewImage {
     }
 }
 
+/// The contain-fit bounds for `image` inside `slot`, or `None` when either
+/// side is empty.
+fn contain_image_bounds(slot: Bounds<Pixels>, image: &RenderImage) -> Option<Bounds<Pixels>> {
+    if image.frame_count() == 0 || slot.size.width <= px(0.0) || slot.size.height <= px(0.0) {
+        return None;
+    }
+    let image_size = image.size(0);
+    if image_size.width.0 <= 0 || image_size.height.0 <= 0 {
+        return None;
+    }
+    Some(ObjectFit::Contain.get_bounds(slot, image_size))
+}
+
 impl Render for PreviewImage {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let layer = div().absolute().top_0().left_0().size_full();
         match &self.image {
-            Some(image) => layer
-                .rounded(px(self.radius))
-                .bg(hsla(DARK.video_ground))
-                .child(
-                    img(image.clone())
+            Some(image) => {
+                let image = image.clone();
+                let radius = px(self.radius);
+                #[cfg(test)]
+                let painted = self.painted.clone();
+                // Paint directly onto a `size_full` canvas instead of `img()`:
+                // `gpui::Img::request_layout` sets `style.aspect_ratio` from
+                // the frame, and Taffy's `compute_leaf_layout` then expands
+                // height to `max(slot_h, slot_w / frame_aspect)` (e.g.
+                // 728x409.5 inside the player's 728x300 slot), cropping the
+                // bottom under `overflow_hidden` (#3322).
+                layer.rounded(radius).bg(hsla(DARK.video_ground)).child(
+                    div()
+                        .debug_selector(|| "preview-image-frame".into())
                         .size_full()
-                        .rounded(px(self.radius))
-                        .object_fit(ObjectFit::Contain),
-                ),
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let Some(fitted) = contain_image_bounds(bounds, &image) else {
+                                        return;
+                                    };
+                                    #[cfg(test)]
+                                    painted.set(Some(fitted));
+                                    let _ = window.paint_image(
+                                        bounds,
+                                        fitted,
+                                        Corners::all(radius),
+                                        image.clone(),
+                                        0,
+                                        false,
+                                    );
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+            }
             None => layer,
         }
     }
@@ -1049,5 +1097,135 @@ mod tests {
         };
         assert!(render_image(frame(4 * 2 * 4)).is_some());
         assert!(render_image(frame(4 * 2 * 4 - 1)).is_none());
+    }
+
+    /// Replicates the player's slot (`session_player/native.rs`: `w_full()`
+    /// inside a fixed-width host, `h(slot_height)`, `overflow_hidden()`) and
+    /// Studio's matching-aspect slot.
+    struct SlotHost {
+        width: f32,
+        height: f32,
+        image: Entity<PreviewImage>,
+    }
+
+    impl Render for SlotHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(self.width)).child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(self.height))
+                    .overflow_hidden()
+                    .child(self.image.clone()),
+            )
+        }
+    }
+
+    fn sized_frame(width: u32, height: u32) -> Arc<RenderImage> {
+        render_image(ImageFrame {
+            frame_id: 1,
+            width,
+            height,
+            pixels: vec![0x80; (width * height * 4) as usize],
+        })
+        .unwrap()
+    }
+
+    /// Issue #3322: in a slot whose aspect differs from the frame (such as
+    /// the in-app player's 728x300 slot), `PreviewImage` must lay out inside
+    /// the slot so `ObjectFit::Contain` shows the whole frame centered with
+    /// side or top/bottom bars, never overflowing the slot height to crop the
+    /// bottom. Matching-aspect Studio slots must remain unchanged.
+    #[gpui::test]
+    fn preview_image_contains_all_aspect_ratios_within_wide_and_narrow_slots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let slots = [
+            ("wide-player", 728.0_f32, 300.0_f32, 6.0_f32),
+            ("narrow-slot", 300.0_f32, 500.0_f32, 6.0_f32),
+            ("studio-16x9", 640.0_f32, 360.0_f32, 0.0_f32),
+            ("studio-9x16", 360.0_f32, 640.0_f32, 0.0_f32),
+        ];
+        let frames = [
+            ("16:9", 160_u32, 90_u32),
+            ("9:16", 90_u32, 160_u32),
+            ("4:3", 160_u32, 120_u32),
+            ("21:9", 252_u32, 108_u32),
+            ("32:9", 320_u32, 90_u32),
+        ];
+
+        for (slot_name, slot_w, slot_h, radius) in slots {
+            let (host, window) = cx.add_window_view(|_, cx| SlotHost {
+                width: slot_w,
+                height: slot_h,
+                image: cx.new(|cx| PreviewImage::new(radius, cx)),
+            });
+            window.update(|window, _| window.resize(size(px(800.0), px(700.0))));
+            let layer = window.update(|_, cx| host.read(cx).image.clone());
+
+            for (frame_name, fw, fh) in frames {
+                let pic = sized_frame(fw, fh);
+                window.update(|_, cx| {
+                    layer.update(cx, |layer, cx| layer.show(Some(pic.clone()), cx))
+                });
+                window.run_until_parked();
+
+                let elem = window
+                    .debug_bounds("preview-image-frame")
+                    .unwrap_or_else(|| {
+                        panic!("{slot_name} / {frame_name}: preview-image-frame not laid out")
+                    });
+                let elem_w = f32::from(elem.size.width);
+                let elem_h = f32::from(elem.size.height);
+                assert!(
+                    (elem_w - slot_w).abs() <= 0.5 && (elem_h - slot_h).abs() <= 0.5,
+                    "{slot_name} ({slot_w}x{slot_h}) / {frame_name} ({fw}x{fh}): \
+                     element laid out to {elem_w:.2}x{elem_h:.2}, overflowing slot"
+                );
+
+                let painted = window
+                    .update(|_, cx| layer.read(cx).painted.get())
+                    .unwrap_or_else(|| {
+                        panic!("{slot_name} / {frame_name}: paint_image did not run")
+                    });
+                assert_eq!(
+                    painted,
+                    ObjectFit::Contain.get_bounds(elem, pic.size(0)),
+                    "{slot_name} / {frame_name}: painted bounds diverged from contain fit"
+                );
+                let px_x = f32::from(painted.origin.x - elem.origin.x);
+                let px_y = f32::from(painted.origin.y - elem.origin.y);
+                let px_w = f32::from(painted.size.width);
+                let px_h = f32::from(painted.size.height);
+
+                let frame_aspect = fw as f32 / fh as f32;
+                let slot_aspect = slot_w / slot_h;
+                let (exp_w, exp_h) = if slot_aspect > frame_aspect {
+                    (slot_h * frame_aspect, slot_h)
+                } else {
+                    (slot_w, slot_w / frame_aspect)
+                };
+                let exp_x = (slot_w - exp_w) / 2.0;
+                let exp_y = (slot_h - exp_h) / 2.0;
+
+                assert!(
+                    (px_x - exp_x).abs() <= 0.5
+                        && (px_y - exp_y).abs() <= 0.5
+                        && (px_w - exp_w).abs() <= 0.5
+                        && (px_h - exp_h).abs() <= 0.5,
+                    "{slot_name} / {frame_name}: painted ({px_x:.2}, {px_y:.2}, {px_w:.2}x{px_h:.2}), \
+                     expected ({exp_x:.2}, {exp_y:.2}, {exp_w:.2}x{exp_h:.2})"
+                );
+                assert!(
+                    px_x >= -0.5
+                        && px_y >= -0.5
+                        && px_x + px_w <= slot_w + 0.5
+                        && px_y + px_h <= slot_h + 0.5,
+                    "{slot_name} / {frame_name}: painted rect escapes slot bounds"
+                );
+            }
+            window.update(|_, cx| layer.update(cx, |layer, cx| layer.show(None, cx)));
+            window.run_until_parked();
+        }
     }
 }

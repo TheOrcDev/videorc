@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
 import { load } from 'js-yaml'
 test('D3 real Actions upload exports controller flag, quiescence and read-only state identity', async () => {
   const workflow = load(
@@ -68,7 +71,7 @@ test('Windows Plan 260 gates run in sentinel dispatches without billing each PR'
     'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
   ])
   assert.ok(!gates.jobs.rust.steps.some((step) => step.name === stepName))
-  assert.equal(gates.jobs.rust['timeout-minutes'], 100)
+  assert.equal(gates.jobs.rust['timeout-minutes'], 85)
 })
 
 test('Windows GPUI compile dispatch uploads downloadable debug app, backend and MCP binaries (B3)', async () => {
@@ -116,3 +119,49 @@ test('Windows GPUI compile dispatch uploads downloadable debug app, backend and 
   assert.equal(uploadStep.with['if-no-files-found'], 'error')
   assert.equal(uploadStep.with['retention-days'], 3)
 })
+
+test(
+  'a red Clippy or engine test stops the Linux release, and a killed one gets one retry',
+  { skip: process.platform === 'win32' && 'the steps are bash scripts of a Linux job' },
+  async () => {
+    const release = load(
+      await readFile(
+        new URL('../../.github/workflows/release-linux-alpha.yml', import.meta.url),
+        'utf8'
+      )
+    )
+    const { steps } = release.jobs.candidate
+    const directory = await mkdtemp(join(tmpdir(), 'videorc-release-gate-'))
+    try {
+      // A cargo that ends with the next exit code of its list on each call.
+      const codes = join(directory, 'codes')
+      await writeFile(
+        join(directory, 'cargo'),
+        '#!/usr/bin/env bash\ncode=$(head -n 1 "$CODES")\nsed 1d "$CODES" > "$CODES.next"\nmv "$CODES.next" "$CODES"\nexit "$code"\n',
+        { mode: 0o755 }
+      )
+      for (const name of ['Run Linux clippy gate', 'Run Linux unit gate']) {
+        const { run } = steps.find((step) => step.name === name)
+        for (const [exits, expected, unused] of [
+          [[0, 9], 0, '9'],
+          [[101, 0], 101, '0'],
+          [[137, 0], 0, ''],
+          [[143, 101], 101, '']
+        ]) {
+          await writeFile(codes, exits.map((code) => `${code}\n`).join(''))
+          const { status } = spawnSync('bash', ['-c', run], {
+            env: {
+              ...process.env,
+              CODES: codes,
+              PATH: `${directory}${delimiter}${process.env.PATH}`
+            }
+          })
+          assert.equal(status, expected, `${name}: cargo exits ${exits}`)
+          assert.equal((await readFile(codes, 'utf8')).trim(), unused, `${name}: retries`)
+        }
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  }
+)

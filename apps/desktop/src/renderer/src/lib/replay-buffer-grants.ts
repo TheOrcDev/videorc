@@ -5,8 +5,8 @@ import {
   layoutPresetNeedsScreen,
   type CaptureConfig
 } from '@/lib/capture'
-import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from '@/lib/source-status'
 import { isSrtCameraId } from '@/lib/srt-camera-id'
+import { SCREEN_SHARE_DIALOG_PENDING_MESSAGE } from '@/lib/state-labels'
 
 /**
  * Clips arm at launch (plan 199), and a buffer-only session opens the same

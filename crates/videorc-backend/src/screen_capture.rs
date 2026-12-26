@@ -10,7 +10,6 @@ use crate::protocol::{AppWindowUnavailableReason, ResolveAppWindowParams, Resolv
 
 const SCREEN_CAPTUREKIT_PREFIX: &str = "screen:screencapturekit:";
 const WINDOW_CAPTUREKIT_PREFIX: &str = "window:screencapturekit:";
-const WINDOWS_DXGI_SCREEN_PREFIX: &str = "screen:dxgi:";
 const WINDOWS_GDIGRAB_DESKTOP_ID: &str = "screen:gdigrab:desktop";
 #[cfg(target_os = "macos")]
 const SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
@@ -101,12 +100,6 @@ pub(crate) fn window_presence_name(owner: Option<&str>, title: Option<&str>) -> 
 #[cfg(target_os = "macos")]
 pub(crate) fn window_presence(window_id: u32) -> WindowPresence {
     macos::window_presence(window_id)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WindowsDxgiSourceId {
-    pub adapter_luid: u64,
-    pub output_index: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,24 +418,25 @@ pub fn parse_screencapturekit_display_id(id: &str) -> Option<u32> {
     id.strip_prefix(SCREEN_CAPTUREKIT_PREFIX)?.parse().ok()
 }
 
+/// How often a display refreshes, 0 when it doesn't say. `None` for an id that
+/// names no connected display.
+#[cfg(target_os = "macos")]
+pub fn display_refresh_hz(screen_id: &str) -> Option<f64> {
+    macos::display_refresh_hz(parse_screencapturekit_display_id(screen_id)?)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn display_refresh_hz(_screen_id: &str) -> Option<f64> {
+    None
+}
+
 pub fn parse_screencapturekit_window_id(id: &str) -> Option<u32> {
     id.strip_prefix(WINDOW_CAPTUREKIT_PREFIX)?.parse().ok()
 }
 
-pub fn parse_windows_dxgi_output_index(id: &str) -> Option<u32> {
-    parse_windows_dxgi_source_id(id).map(|source| source.output_index)
-}
-
-pub fn parse_windows_dxgi_source_id(id: &str) -> Option<WindowsDxgiSourceId> {
-    let value = id.strip_prefix(WINDOWS_DXGI_SCREEN_PREFIX)?;
-    let (adapter_luid, output_index) = value.rsplit_once(':')?;
-    if adapter_luid.len() != 16 {
-        return None;
-    }
-    Some(WindowsDxgiSourceId {
-        adapter_luid: u64::from_str_radix(adapter_luid, 16).ok()?,
-        output_index: output_index.parse().ok()?,
-    })
+/// A display the Windows backend captures by its monitor.
+pub fn is_windows_monitor_screen_id(id: &str) -> bool {
+    crate::windows_displays::WindowsScreenId::parse(id).is_some()
 }
 
 pub fn is_windows_gdigrab_desktop_screen_id(id: &str) -> bool {
@@ -514,6 +508,7 @@ pub(crate) fn graphics_adapter_driver_identity() -> String {
 /// monitor entry and one window entry whose availability reflects the
 /// session environment (Plan 0006).
 #[cfg(target_os = "linux")]
+#[allow(dead_code)] // Linux production calls `list_native_capture_sources_checked`.
 pub fn list_native_capture_sources() -> NativeCaptureSources {
     let environment =
         crate::linux_portal_capture::portal_environment_available(&|key| std::env::var(key).ok());
@@ -564,11 +559,6 @@ pub fn list_native_capture_sources() -> NativeCaptureSources {
 }
 
 #[cfg(any(test, target_os = "windows"))]
-fn windows_dxgi_screen_device_id(adapter_luid: u64, output_index: u32) -> String {
-    format!("{WINDOWS_DXGI_SCREEN_PREFIX}{adapter_luid:016x}:{output_index}")
-}
-
-#[cfg(any(test, target_os = "windows"))]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct WindowsAdapterDriverIdentity {
     adapter_luid: u64,
@@ -612,7 +602,9 @@ fn windows_gdigrab_desktop_device() -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: WINDOWS_GDIGRAB_DESKTOP_ID.to_string(),
         name: "Desktop".to_string(),
         kind: DeviceKind::Screen,
@@ -737,30 +729,36 @@ mod windows_native {
     use windows::Win32::Foundation::{LUID, RECT};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_OUTPUT_DESC,
-        IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
+        IDXGIDevice, IDXGIFactory1,
     };
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
     use windows::core::{Interface, PCWSTR};
 
     pub fn list_native_capture_sources() -> NativeCaptureSources {
-        match list_dxgi_displays() {
-            Ok(mut devices) => {
-                let mut warnings = Vec::new();
+        let desktop_only = |warning: &str| NativeCaptureSources {
+            devices: vec![windows_gdigrab_desktop_device()],
+            warnings: vec![format!("{warning}; offering gdigrab desktop fallback.")],
+        };
+        match crate::windows_displays::snapshot() {
+            Ok(snapshot) if snapshot.displays.is_empty() => {
+                desktop_only("DXGI did not report any attached outputs")
+            }
+            Ok(snapshot) => {
+                let (devices, unidentified) = windows_display_devices(&snapshot);
                 if devices.is_empty() {
-                    warnings.push(
-                        "DXGI did not report any attached outputs; offering gdigrab desktop fallback."
-                            .to_string(),
-                    );
-                    devices.push(windows_gdigrab_desktop_device());
+                    return desktop_only("Windows did not name any attached monitor");
                 }
+                let warnings = (unidentified > 0)
+                    .then(|| {
+                        format!(
+                            "{unidentified} attached display(s) have no monitor identity and are not offered."
+                        )
+                    })
+                    .into_iter()
+                    .collect();
                 NativeCaptureSources { devices, warnings }
             }
-            Err(error) => NativeCaptureSources {
-                devices: vec![windows_gdigrab_desktop_device()],
-                warnings: vec![format!(
-                    "DXGI display discovery failed; offering gdigrab desktop fallback: {error}"
-                )],
-            },
+            Err(error) => desktop_only(&format!("DXGI display discovery failed: {error}")),
         }
     }
 
@@ -799,66 +797,6 @@ mod windows_native {
 
     fn windows_error_code(error: windows::core::Error) -> String {
         format!("hresult-{:08x}", error.code().0 as u32)
-    }
-
-    fn list_dxgi_displays() -> windows::core::Result<Vec<Device>> {
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
-        let mut devices = Vec::new();
-        let mut adapter_index = 0;
-
-        loop {
-            let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
-                Ok(adapter) => adapter,
-                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(error) => return Err(error),
-            };
-
-            append_adapter_outputs(&mut devices, &adapter)?;
-            adapter_index += 1;
-        }
-
-        Ok(devices)
-    }
-
-    fn append_adapter_outputs(
-        devices: &mut Vec<Device>,
-        adapter: &IDXGIAdapter1,
-    ) -> windows::core::Result<()> {
-        let adapter_desc = unsafe { adapter.GetDesc1()? };
-        let adapter_luid = adapter_luid_u64(adapter_desc.AdapterLuid);
-        let adapter_name = utf16_z(&adapter_desc.Description);
-        let mut output_index = 0;
-
-        loop {
-            let output = match unsafe { adapter.EnumOutputs(output_index) } {
-                Ok(output) => output,
-                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(error) => return Err(error),
-            };
-            let output_desc = unsafe { output.GetDesc()? };
-            let output_name = utf16_z(&output_desc.DeviceName)
-                .unwrap_or_else(|| format!("DXGI output {output_index}"));
-            let (width, height) = dxgi_output_native_dimensions(&output_desc);
-            devices.push(Device {
-                app: None,
-                window_title: None,
-                display_uuid: None,
-                builtin: None,
-                id: windows_dxgi_screen_device_id(adapter_luid, output_index),
-                name: format!("Display {}", devices.len() + 1),
-                kind: DeviceKind::Screen,
-                status: DeviceStatus::Available,
-                detail: Some(windows_dxgi_display_detail(
-                    adapter_name.as_deref(),
-                    &output_name,
-                )),
-                width,
-                height,
-            });
-            output_index += 1;
-        }
-
-        Ok(())
     }
 
     pub(super) fn dxgi_output_native_dimensions(
@@ -903,18 +841,53 @@ mod windows_native {
     }
 }
 
+/// The attached Windows displays as devices, and how many had no identity to
+/// list them under.
 #[cfg(any(test, target_os = "windows"))]
-fn windows_dxgi_display_detail(adapter_name: Option<&str>, output_name: &str) -> String {
-    match adapter_name {
-        Some(adapter_name) if !adapter_name.is_empty() => {
-            format!("Windows DXGI output {output_name} on {adapter_name}.")
-        }
-        _ => format!("Windows DXGI output {output_name}."),
-    }
+fn windows_display_devices(
+    snapshot: &crate::windows_displays::DisplaySnapshot,
+) -> (Vec<Device>, usize) {
+    let only_known = snapshot.only_known_display().is_some();
+    let devices: Vec<Device> = snapshot
+        .displays
+        .iter()
+        .zip(snapshot.picker_names())
+        .filter_map(|(display, name)| {
+            let key = snapshot.key_of(display)?;
+            Some(Device {
+                app: None,
+                window_title: None,
+                display_uuid: None,
+                alternate_id: None,
+                builtin: None,
+                only_known_display: only_known.then_some(true),
+                id: key.screen_id(),
+                name,
+                kind: DeviceKind::Screen,
+                status: DeviceStatus::Available,
+                detail: Some(windows_dxgi_display_detail(display)),
+                width: display.width,
+                height: display.height,
+            })
+        })
+        .collect();
+    let unidentified = snapshot.displays.len() - devices.len();
+    (devices, unidentified)
 }
 
 #[cfg(any(test, target_os = "windows"))]
-fn utf16_z(value: &[u16]) -> Option<String> {
+fn windows_dxgi_display_detail(display: &crate::windows_displays::AttachedDisplay) -> String {
+    format!(
+        "Windows DXGI output {} on {} (adapter {:016x}, output {}).",
+        display.gdi_name,
+        display.adapter_name.as_deref().unwrap_or("an unnamed GPU"),
+        display.adapter_luid,
+        display.output_index
+    )
+}
+
+#[cfg(any(test, target_os = "windows"))]
+pub(crate) fn utf16_z(value: &[u16]) -> Option<String> {
     let len = value
         .iter()
         .position(|unit| *unit == 0)
@@ -938,7 +911,7 @@ pub(crate) mod macos {
     use objc2_core_foundation::{CFRetained, CFUUID};
     use objc2_core_graphics::{
         CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMirrorsDisplay,
-        CGDisplayMode, CGError, CGGetOnlineDisplayList, CGMainDisplayID,
+        CGDisplayMode, CGError, CGGetActiveDisplayList, CGGetOnlineDisplayList, CGMainDisplayID,
         CGPreflightScreenCaptureAccess,
     };
     use objc2_foundation::{NSError, NSNumber, NSString, ns_string};
@@ -1015,6 +988,34 @@ pub(crate) mod macos {
             return Vec::new();
         }
         ids.into_iter().take(count as usize).collect()
+    }
+
+    /// Active CoreGraphics displays in the exact order FFmpeg's `avfoundation`
+    /// demuxer (`CGGetActiveDisplayList`) numbers `Capture screen 0..N-1`.
+    ///
+    /// Distinct from [`online_display_ids`] (`CGGetOnlineDisplayList`) and
+    /// `SCShareableContent.displays`: mirrored secondary displays are not
+    /// active, and `SCShareableContent` does not promise the same ordering.
+    /// Returns `None` if CoreGraphics fails or the count shifts mid-query.
+    pub(crate) fn active_display_ids() -> Option<Vec<CGDirectDisplayID>> {
+        let mut expected = 0_u32;
+        // SAFETY: null buffer with max_displays=0 queries the active count.
+        let counted = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut expected) };
+        if counted != CGError::Success {
+            return None;
+        }
+        if expected == 0 {
+            return Some(Vec::new());
+        }
+        let mut ids = vec![0_u32; expected as usize];
+        let mut actual = 0_u32;
+        // SAFETY: `ids` holds `expected` elements for `CGGetActiveDisplayList`.
+        let listed = unsafe { CGGetActiveDisplayList(expected, ids.as_mut_ptr(), &mut actual) };
+        if listed != CGError::Success || actual != expected {
+            return None;
+        }
+        ids.truncate(actual as usize);
+        Some(ids)
     }
 
     /// Every display macOS has online (plan 213 F3), mirrored ones included.
@@ -1159,6 +1160,76 @@ pub(crate) mod macos {
         Ok(select_app_window(params, running, &windows))
     }
 
+    /// What the window server says about `windows` now, and only those.
+    fn describe_windows(windows: &[u32]) -> Option<CFRetained<objc2_core_foundation::CFArray>> {
+        use objc2_core_foundation::CFArray;
+        use objc2_core_graphics::CGWindowListCreateDescriptionFromArray;
+
+        // The array holds the window numbers themselves, not objects: no
+        // callbacks (`CGWindowListCreateDescriptionFromArray`).
+        let mut numbers: Vec<*const std::ffi::c_void> =
+            windows.iter().map(|id| *id as usize as *const _).collect();
+        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
+        // CFArray copies and, without callbacks, never dereferences.
+        let asked = unsafe {
+            CFArray::new(
+                None,
+                numbers.as_mut_ptr(),
+                numbers.len() as isize,
+                std::ptr::null(),
+            )
+        }?;
+        // SAFETY: an array of CGWindowIDs, as the call asks for.
+        unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }
+    }
+
+    /// A described window's place, in screen points.
+    fn described_place(
+        window: &objc2_foundation::NSDictionary<NSString, objc2::runtime::AnyObject>,
+    ) -> Option<crate::protected_windows::Rect> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+
+        let bounds = window
+            .objectForKey(ns_string!("kCGWindowBounds"))
+            .and_then(|value| value.downcast::<NSDictionary>().ok())?;
+        let side = |name: &NSString| -> Option<f64> {
+            // SAFETY: a CGRect's dictionary: four strings to numbers.
+            let bounds = unsafe {
+                &*(objc2::rc::Retained::as_ptr(&bounds) as *const NSDictionary<NSString, AnyObject>)
+            };
+            bounds
+                .objectForKey(name)?
+                .downcast::<NSNumber>()
+                .ok()
+                .map(|value| value.doubleValue())
+        };
+        Some((
+            side(ns_string!("X"))?,
+            side(ns_string!("Y"))?,
+            side(ns_string!("Width"))?,
+            side(ns_string!("Height"))?,
+        ))
+    }
+
+    /// Where a window is at this moment, or `None` when it is gone.
+    pub(crate) fn window_place(window_id: u32) -> Option<crate::protected_windows::Rect> {
+        use objc2::runtime::AnyObject;
+        use objc2_foundation::NSDictionary;
+
+        let list = describe_windows(&[window_id])?;
+        if list.count() == 0 {
+            return None;
+        }
+        // SAFETY: the index is within the array.
+        let described = unsafe { list.value_at_index(0) };
+        if described.is_null() {
+            return None;
+        }
+        // SAFETY: as in `window_presence`: toll-free bridged dictionaries.
+        described_place(unsafe { &*(described as *const NSDictionary<NSString, AnyObject>) })
+    }
+
     /// One `CGWindowListCopyWindowInfo(kCGWindowListOptionAll)` pass. The
     /// on-screen-only and including-window options both drop a minimized or
     /// hidden window (probed 2026-11-06), so the whole list is scanned for
@@ -1168,8 +1239,7 @@ pub(crate) mod macos {
     /// as yes: the caller holds a frame rather than show one.
     pub(crate) fn windows_on_displays(windows: &[u32], displays: &[u32]) -> bool {
         use objc2::runtime::AnyObject;
-        use objc2_core_foundation::CFArray;
-        use objc2_core_graphics::{CGDisplayBounds, CGWindowListCreateDescriptionFromArray};
+        use objc2_core_graphics::CGDisplayBounds;
         use objc2_foundation::NSDictionary;
 
         use crate::protected_windows::{Rect, rects_overlap};
@@ -1177,24 +1247,7 @@ pub(crate) mod macos {
         if displays.is_empty() {
             return true;
         }
-        // The array holds the window numbers themselves, not objects: no
-        // callbacks (`CGWindowListCreateDescriptionFromArray`).
-        let mut numbers: Vec<*const std::ffi::c_void> =
-            windows.iter().map(|id| *id as usize as *const _).collect();
-        // SAFETY: `numbers` holds `numbers.len()` pointer-sized values, which
-        // CFArray copies and, without callbacks, never dereferences.
-        let Some(asked) = (unsafe {
-            CFArray::new(
-                None,
-                numbers.as_mut_ptr(),
-                numbers.len() as isize,
-                std::ptr::null(),
-            )
-        }) else {
-            return true;
-        };
-        // SAFETY: an array of CGWindowIDs, as the call asks for.
-        let Some(list) = (unsafe { CGWindowListCreateDescriptionFromArray(Some(&asked)) }) else {
+        let Some(list) = describe_windows(windows) else {
             return true;
         };
         let displays: Vec<Rect> = displays
@@ -1225,29 +1278,7 @@ pub(crate) mod macos {
             if !on_screen {
                 continue;
             }
-            let bounds = window
-                .objectForKey(ns_string!("kCGWindowBounds"))
-                .and_then(|value| value.downcast::<NSDictionary>().ok());
-            let side = |name: &NSString| -> Option<f64> {
-                // SAFETY: a CGRect's dictionary: four strings to numbers.
-                let bounds = unsafe {
-                    &*(objc2::rc::Retained::as_ptr(bounds.as_ref()?)
-                        as *const NSDictionary<NSString, AnyObject>)
-                };
-                bounds
-                    .objectForKey(name)?
-                    .downcast::<NSNumber>()
-                    .ok()
-                    .map(|value| value.doubleValue())
-            };
-            let place = (|| {
-                Some((
-                    side(ns_string!("X"))?,
-                    side(ns_string!("Y"))?,
-                    side(ns_string!("Width"))?,
-                    side(ns_string!("Height"))?,
-                ))
-            })();
+            let place = described_place(window);
             let Some(place) = place else {
                 return true;
             };
@@ -1703,7 +1734,9 @@ pub(crate) mod macos {
                         app: None,
                         window_title: None,
                         display_uuid: None,
+                        alternate_id: None,
                         builtin: None,
+                        only_known_display: None,
                         id: "screen:screencapturekit-permission".to_string(),
                         name: "Primary Display".to_string(),
                         kind: DeviceKind::Screen,
@@ -1716,7 +1749,9 @@ pub(crate) mod macos {
                         app: None,
                         window_title: None,
                         display_uuid: None,
+                        alternate_id: None,
                         builtin: None,
+                        only_known_display: None,
                         id: "window:screencapturekit-permission".to_string(),
                         name: "Window Capture".to_string(),
                         kind: DeviceKind::Window,
@@ -1743,7 +1778,9 @@ pub(crate) mod macos {
                             app: None,
                             window_title: None,
                             display_uuid: None,
+                            alternate_id: None,
                             builtin: None,
+                            only_known_display: None,
                             id: "screen:screencapturekit-unavailable".to_string(),
                             name: "Primary Display".to_string(),
                             kind: DeviceKind::Screen,
@@ -1758,7 +1795,9 @@ pub(crate) mod macos {
                             app: None,
                             window_title: None,
                             display_uuid: None,
+                            alternate_id: None,
                             builtin: None,
+                            only_known_display: None,
                             id: "window:screencapturekit-unavailable".to_string(),
                             name: "Window Capture".to_string(),
                             kind: DeviceKind::Window,
@@ -1818,7 +1857,9 @@ pub(crate) mod macos {
                 app: None,
                 window_title: None,
                 display_uuid: display_uuid(display_id),
+                alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: format!("{SCREEN_CAPTUREKIT_PREFIX}{display_id}"),
                 name: super::display_device_name(
                     index + 1,
@@ -1860,7 +1901,9 @@ pub(crate) mod macos {
                 app: window_application(&window),
                 window_title: window_title(&window),
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: format!("{WINDOW_CAPTUREKIT_PREFIX}{window_id}"),
                 name,
                 kind: DeviceKind::Window,
@@ -1879,7 +1922,9 @@ pub(crate) mod macos {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: "screen:screencapturekit-missing".to_string(),
                 name: "Primary Display".to_string(),
                 kind: DeviceKind::Screen,
@@ -1901,7 +1946,9 @@ pub(crate) mod macos {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: "window:screencapturekit-missing".to_string(),
                 name: "Window Capture".to_string(),
                 kind: DeviceKind::Window,
@@ -1950,6 +1997,11 @@ pub(crate) mod macos {
             (Some(width), Some(height)) => (width, height),
             _ => (fallback_width, fallback_height),
         }
+    }
+
+    pub(super) fn display_refresh_hz(display_id: CGDirectDisplayID) -> Option<f64> {
+        let mode = CGDisplayCopyDisplayMode(display_id)?;
+        Some(CGDisplayMode::refresh_rate(Some(&mode)))
     }
 
     fn display_dimension_detail(
@@ -2348,7 +2400,9 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: "screen:test".into(),
             name: "Screen".into(),
             kind: DeviceKind::Screen,
@@ -2505,27 +2559,15 @@ mod tests {
     }
 
     #[test]
-    fn parses_windows_screen_source_ids() {
-        assert_eq!(
-            parse_windows_dxgi_source_id("screen:dxgi:00000000000003f1:2"),
-            Some(WindowsDxgiSourceId {
-                adapter_luid: 0x3f1,
-                output_index: 2,
-            })
-        );
-        assert_eq!(
-            parse_windows_dxgi_output_index("screen:dxgi:00000000000003f1:2"),
-            Some(2)
-        );
-        assert_eq!(parse_windows_dxgi_output_index("screen:dxgi::2"), None);
-        assert_eq!(
-            parse_windows_dxgi_output_index("screen:dxgi:not-a-luid-value:2"),
-            None
-        );
-        assert_eq!(
-            parse_windows_dxgi_output_index("screen:screencapturekit:2"),
-            None
-        );
+    fn windows_screen_ids_are_monitors_or_old_positions() {
+        assert!(is_windows_monitor_screen_id(
+            "screen:dxgi:monitor:00112233445566778899aabbccddeeff"
+        ));
+        assert!(is_windows_monitor_screen_id(
+            "screen:dxgi:00000000000003f1:2"
+        ));
+        assert!(!is_windows_monitor_screen_id("screen:dxgi::2"));
+        assert!(!is_windows_monitor_screen_id("screen:screencapturekit:2"));
         assert!(is_windows_gdigrab_desktop_screen_id(
             "screen:gdigrab:desktop"
         ));
@@ -2535,11 +2577,44 @@ mod tests {
     }
 
     #[test]
-    fn formats_windows_dxgi_screen_device_ids() {
-        assert_eq!(
-            windows_dxgi_screen_device_id(0x0000_0000_0000_03f1, 2),
-            "screen:dxgi:00000000000003f1:2"
-        );
+    fn windows_displays_are_listed_by_monitor_and_keep_their_id_when_moved() {
+        use crate::windows_displays::{AttachedDisplay, DisplaySnapshot, WindowsMonitorKey};
+        let display = |path: &str, output_index: u32| AttachedDisplay {
+            key: Some(WindowsMonitorKey::new(path, None)),
+            adapter_index: 0,
+            adapter_luid: 0x3f1,
+            output_index,
+            gdi_name: format!(r"\\.\DISPLAY{}", output_index + 1),
+            monitor: 1,
+            place: Some((0, 0)),
+            friendly_name: Some("Acme 27".to_string()),
+            adapter_name: Some("GPU".to_string()),
+            width: Some(1920),
+            height: Some(1080),
+        };
+        let list = |displays, remembered| {
+            windows_display_devices(&DisplaySnapshot {
+                displays,
+                remembered_monitors: Some(remembered),
+            })
+        };
+        let (both, _) = list(vec![display("left", 0), display("right", 1)], 2);
+        assert_eq!(both[0].name, "Acme 27 (1)");
+        assert_eq!(both[0].only_known_display, None);
+        // The first monitor is gone: the other keeps its ID, not its number.
+        let (rest, _) = list(vec![display("right", 0)], 2);
+        assert_eq!(rest[0].id, both[1].id);
+        assert_ne!(rest[0].id, both[0].id);
+        assert_eq!(rest[0].only_known_display, None);
+
+        let (only, _) = list(vec![display("right", 0)], 1);
+        assert_eq!(only[0].only_known_display, Some(true));
+        assert_eq!(only[0].width, Some(1920));
+
+        let mut unnamed = display("left", 0);
+        unnamed.key = None;
+        let (listed, unidentified) = list(vec![unnamed, display("right", 1)], 1);
+        assert_eq!((listed.len(), unidentified), (1, 1));
     }
 
     #[test]
@@ -2556,13 +2631,29 @@ mod tests {
 
     #[test]
     fn describes_windows_dxgi_display_detail() {
+        let mut display = crate::windows_displays::AttachedDisplay {
+            key: None,
+            adapter_index: 0,
+            adapter_luid: 0x3f1,
+            output_index: 1,
+            gdi_name: r"\\.\DISPLAY2".to_string(),
+            monitor: 1,
+            place: Some((0, 0)),
+            friendly_name: None,
+            adapter_name: Some("NVIDIA RTX".to_string()),
+            width: None,
+            height: None,
+        };
+        // The Windows smokes read the place from this line
+        // (`scripts/lib/windows-screen-id.mjs`).
         assert_eq!(
-            windows_dxgi_display_detail(Some("NVIDIA RTX"), r"\\.\DISPLAY1"),
-            r"Windows DXGI output \\.\DISPLAY1 on NVIDIA RTX."
+            windows_dxgi_display_detail(&display),
+            r"Windows DXGI output \\.\DISPLAY2 on NVIDIA RTX (adapter 00000000000003f1, output 1)."
         );
+        display.adapter_name = None;
         assert_eq!(
-            windows_dxgi_display_detail(None, r"\\.\DISPLAY1"),
-            r"Windows DXGI output \\.\DISPLAY1."
+            windows_dxgi_display_detail(&display),
+            r"Windows DXGI output \\.\DISPLAY2 on an unnamed GPU (adapter 00000000000003f1, output 1)."
         );
     }
 

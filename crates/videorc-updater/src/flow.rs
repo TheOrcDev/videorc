@@ -10,8 +10,9 @@ use std::io::Read;
 use semver::Version;
 
 use crate::feed::{FeedFile, UpdateInfo, parse_update_info, verify_download};
-use crate::mirror::{FeedRoute, UpdateFailure, should_retry_update_on_mirror};
+use crate::mirror::{FeedRoute, UpdateFailure, retry_route};
 use crate::status::{UnsupportedReason, UpdateStatus, UpdaterEvent, update_status_from_event};
+use crate::system_version::{macos_name, running_kernel};
 use crate::windows_pilot::{
     PublicFeedOutcome, WindowsPilotUpdateGrant, WindowsPilotUpdaterConfig,
     account_pilot_updater_config, is_windows_pilot_update_grant, should_probe_account_pilot_feed,
@@ -72,6 +73,9 @@ pub const PILOT_ACCESS_ENDED: &str = "Windows pilot update access ended. Check f
 /// them in front of the owner with the update row.
 pub fn failure_message(failure: UpdateFailure) -> String {
     match failure {
+        UpdateFailure::Unreachable => {
+            "Neither videorc.com nor videorc.app could be reached.".to_string()
+        }
         UpdateFailure::Transport => "Videorc couldn't reach the update server.".to_string(),
         UpdateFailure::Status(status) => {
             format!("The update server answered with an error ({status}).")
@@ -90,6 +94,21 @@ pub fn failure_message(failure: UpdateFailure) -> String {
             "There isn't enough room, or permission, to save the update.".to_string()
         }
         UpdateFailure::Other => "The update didn't finish.".to_string(),
+    }
+}
+
+/// Which of two failures says why: a second host that was reached answered,
+/// so its answer does (a feed turned off, a wrong file). The mirror's failure
+/// adds nothing to the first.
+fn telling_failure(
+    first: UpdateFailure,
+    second_route: FeedRoute,
+    second: UpdateFailure,
+) -> UpdateFailure {
+    if second_route == FeedRoute::SecondHost {
+        second
+    } else {
+        first
     }
 }
 
@@ -116,6 +135,8 @@ pub struct UpdateFlow<T: Transport> {
     current: Version,
     platform: UpdatePlatform,
     feed_file: &'static str,
+    /// The kernel version of the macOS this runs on.
+    kernel: Option<Version>,
     /// Operator mode: every check is pinned to the pilot feed, with the
     /// operator's bearer, and never leaves it.
     operator_pilot: Option<WindowsPilotUpdaterConfig>,
@@ -137,6 +158,7 @@ impl<T: Transport> UpdateFlow<T> {
             current,
             platform,
             feed_file,
+            kernel: running_kernel(),
             operator_pilot,
             status: UpdateStatus::Idle,
             found: None,
@@ -273,24 +295,30 @@ impl<T: Transport> UpdateFlow<T> {
         }
     }
 
-    /// Says "available" or "nothing newer" for a feed's answer. True when
-    /// the release is newer than this build.
+    /// Says "available", "needs a newer macOS" or "nothing newer" for a
+    /// feed's answer. True when the release is newer than this build and
+    /// starts on this system.
     fn offer(
         &mut self,
         on: FoundOn,
         info: UpdateInfo,
         on_status: &mut dyn FnMut(&UpdateStatus),
     ) -> bool {
-        if info.is_newer_than(&self.current) {
+        self.found = None;
+        if !info.is_newer_than(&self.current) {
+            let current_version = self.current.to_string();
+            self.set(UpdaterEvent::NotAvailable { current_version }, on_status);
+            false
+        } else if let Some(minimum) = info.needs_newer_than(self.kernel.as_ref()) {
+            let needs = macos_name(minimum);
+            let version = info.version.to_string();
+            self.set(UpdaterEvent::NeedsNewerSystem { version, needs }, on_status);
+            false
+        } else {
             let version = info.version.to_string();
             self.found = Some((on, info));
             self.set(UpdaterEvent::Available { version }, on_status);
             true
-        } else {
-            self.found = None;
-            let current_version = self.current.to_string();
-            self.set(UpdaterEvent::NotAvailable { current_version }, on_status);
-            false
         }
     }
 
@@ -303,16 +331,30 @@ impl<T: Transport> UpdateFlow<T> {
     ) {
         match self.download_from(FeedSource::Public(route), info, admit, on_status) {
             Ok(()) => {}
-            Err(failure) if should_retry_update_on_mirror(failure, false, route) => {
-                let mirror = FeedSource::Public(FeedRoute::Mirror);
-                let on_mirror = self
-                    .read_feed(mirror)
-                    .and_then(|info| self.download_from(mirror, &info, admit, on_status));
-                if on_mirror.is_err() {
-                    self.fail(failure, on_status);
+            Err(failure) => {
+                let Some(second) = retry_route(failure, false, route) else {
+                    return self.fail(failure, on_status);
+                };
+                let source = FeedSource::Public(second);
+                let info = match self.read_feed(source) {
+                    // Just after a publish the two may differ for a minute:
+                    // an older build is never downloaded over this one, nor
+                    // the next one when this system cannot start it.
+                    Ok(info)
+                        if !info.is_newer_than(&self.current)
+                            || info.needs_newer_than(self.kernel.as_ref()).is_some() =>
+                    {
+                        return self.fail(failure, on_status);
+                    }
+                    Ok(info) => info,
+                    Err(again) => {
+                        return self.fail(telling_failure(failure, second, again), on_status);
+                    }
+                };
+                if let Err(again) = self.download_from(source, &info, admit, on_status) {
+                    self.fail(telling_failure(failure, second, again), on_status);
                 }
             }
-            Err(failure) => self.fail(failure, on_status),
         }
     }
 
@@ -361,13 +403,13 @@ impl<T: Transport> UpdateFlow<T> {
     fn read_public_feed_with_fallback(&mut self) -> Result<(FeedRoute, UpdateInfo), UpdateFailure> {
         match self.read_feed(FeedSource::Public(FeedRoute::Primary)) {
             Ok(info) => Ok((FeedRoute::Primary, info)),
-            Err(failure) if should_retry_update_on_mirror(failure, false, FeedRoute::Primary) => {
-                match self.read_feed(FeedSource::Public(FeedRoute::Mirror)) {
-                    Ok(info) => Ok((FeedRoute::Mirror, info)),
-                    Err(_) => Err(failure),
+            Err(failure) => {
+                let route = retry_route(failure, false, FeedRoute::Primary).ok_or(failure)?;
+                match self.read_feed(FeedSource::Public(route)) {
+                    Ok(info) => Ok((route, info)),
+                    Err(again) => Err(telling_failure(failure, route, again)),
                 }
             }
-            Err(failure) => Err(failure),
         }
     }
 
@@ -389,6 +431,7 @@ impl<T: Transport> UpdateFlow<T> {
             (UpdateFailure::MissingFeed, UpdatePlatform::MacOs) => UpdaterEvent::Unsupported {
                 reason: Some(UnsupportedReason::FeedUnavailable),
             },
+            (UpdateFailure::Unreachable, _) => UpdaterEvent::Unreachable,
             _ => UpdaterEvent::Error {
                 message: failure_message(failure),
             },
@@ -431,9 +474,11 @@ mod tests {
     struct Scripted {
         primary_feed: Option<Result<String, UpdateFailure>>,
         mirror_feed: Option<Result<String, UpdateFailure>>,
+        second_feed: Option<Result<String, UpdateFailure>>,
         pilot_feed: Option<Result<String, UpdateFailure>>,
         primary_download: Option<Result<Vec<u8>, UpdateFailure>>,
         mirror_download: Option<Result<Vec<u8>, UpdateFailure>>,
+        second_download: Option<Result<Vec<u8>, UpdateFailure>>,
         pilot_download: Option<Result<Vec<u8>, UpdateFailure>>,
         progress: Vec<f64>,
         asked: Vec<String>,
@@ -449,6 +494,7 @@ mod tests {
             let feed = match source {
                 FeedSource::Public(FeedRoute::Primary) => "Primary",
                 FeedSource::Public(FeedRoute::Mirror) => "Mirror",
+                FeedSource::Public(FeedRoute::SecondHost) => "SecondHost",
                 FeedSource::Pilot(config) => {
                     self.bearers.push(config.authorization.clone());
                     "Pilot"
@@ -470,6 +516,7 @@ mod tests {
             let answer = match source {
                 FeedSource::Public(FeedRoute::Primary) => self.primary_feed.clone(),
                 FeedSource::Public(FeedRoute::Mirror) => self.mirror_feed.clone(),
+                FeedSource::Public(FeedRoute::SecondHost) => self.second_feed.clone(),
                 FeedSource::Pilot(_) => self.pilot_feed.clone(),
             };
             answer.unwrap_or(Err(UpdateFailure::Other))
@@ -488,6 +535,7 @@ mod tests {
             let answer = match source {
                 FeedSource::Public(FeedRoute::Primary) => self.primary_download.clone(),
                 FeedSource::Public(FeedRoute::Mirror) => self.mirror_download.clone(),
+                FeedSource::Public(FeedRoute::SecondHost) => self.second_download.clone(),
                 FeedSource::Pilot(_) => self.pilot_download.clone(),
             };
             answer.unwrap_or(Err(UpdateFailure::Other)).map(Cursor::new)
@@ -506,6 +554,63 @@ mod tests {
             MACOS_FEED_FILE,
             None,
         )
+    }
+
+    #[test]
+    fn an_update_this_macos_cannot_open_is_named_and_never_downloaded() {
+        let next = format!("{}minimumSystemVersion: 22.0.0\n", feed("0.26.0"));
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Ok(next)),
+            primary_download: Some(Ok(PACKAGE.to_vec())),
+            ..Scripted::default()
+        });
+        flow.kernel = Some(Version::parse("21.6.0").unwrap());
+        assert_eq!(
+            flow.check(&mut |_| {}),
+            &UpdateStatus::NeedsNewerSystem {
+                version: "0.26.0".to_string(),
+                needs: "macOS 13".to_string(),
+            }
+        );
+        flow.download(&mut || None, &mut |_| Ok(()), &mut |_| {});
+        assert_eq!(flow.transport().asked, vec!["feed Primary latest-mac.yml"]);
+
+        // The Mac is updated: the same feed is an update again.
+        flow.kernel = Some(Version::parse("22.0.0").unwrap());
+        assert!(matches!(
+            flow.check(&mut |_| {}),
+            UpdateStatus::Available { .. }
+        ));
+    }
+
+    #[test]
+    fn a_second_route_that_moved_on_to_a_release_this_macos_cannot_open_is_not_taken() {
+        for (first, second, on_mirror) in [
+            (UpdateFailure::Transport, "Mirror", true),
+            (UpdateFailure::Unreachable, "SecondHost", false),
+        ] {
+            let next = || {
+                let feed = feed("0.27.0");
+                Some(Ok(format!("{feed}minimumSystemVersion: 22.0.0\n")))
+            };
+            let mut flow = flow(Scripted {
+                primary_feed: Some(Ok(feed("0.26.0"))),
+                primary_download: Some(Err(first)),
+                mirror_feed: on_mirror.then(next).flatten(),
+                mirror_download: Some(Ok(PACKAGE.to_vec())),
+                second_feed: (!on_mirror).then(next).flatten(),
+                second_download: Some(Ok(PACKAGE.to_vec())),
+                ..Scripted::default()
+            });
+            flow.kernel = Some(Version::parse("21.6.0").unwrap());
+            flow.check(&mut |_| {});
+            flow.download(&mut || None, &mut |_| Ok(()), &mut |_| {});
+            assert!(!matches!(flow.status(), UpdateStatus::Downloaded { .. }));
+            let asked = &flow.transport().asked;
+            assert!(asked.contains(&format!("feed {second} latest-mac.yml")));
+            let downloads = asked.iter().filter(|asked| asked.starts_with("download"));
+            assert_eq!(downloads.count(), 1, "{asked:?}");
+        }
     }
 
     /// A signed-in Windows install, not in operator mode.
@@ -605,6 +710,143 @@ mod tests {
             Some("0.26.0")
         );
         assert_eq!(flow.transport().asked, vec!["feed Primary latest-mac.yml"]);
+    }
+
+    #[test]
+    fn updates_from_the_second_host_when_the_first_cannot_be_reached() {
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Err(UpdateFailure::Unreachable)),
+            second_feed: Some(Ok(feed("0.26.0"))),
+            second_download: Some(Ok(PACKAGE.to_vec())),
+            ..Scripted::default()
+        });
+        assert_eq!(
+            check(&mut flow),
+            vec![UpdateStatus::Checking, available("0.26.0")]
+        );
+        assert_eq!(
+            download(&mut flow).last(),
+            Some(&UpdateStatus::Downloaded {
+                version: "0.26.0".to_string()
+            })
+        );
+        assert_eq!(
+            flow.transport().asked,
+            vec![
+                "feed Primary latest-mac.yml",
+                "feed SecondHost latest-mac.yml",
+                "download SecondHost Videorc-0.26.0-mac-arm64.zip",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_from_the_second_host_is_still_checked() {
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Err(UpdateFailure::Unreachable)),
+            second_feed: Some(Ok(feed("0.26.0"))),
+            second_download: Some(Ok(b"not what was published".to_vec())),
+            ..Scripted::default()
+        });
+        check(&mut flow);
+        assert_eq!(
+            download(&mut flow).last(),
+            Some(&error(UpdateFailure::Integrity))
+        );
+        assert_eq!(flow.transport().discarded.len(), 1);
+    }
+
+    #[test]
+    fn says_so_when_neither_host_can_be_reached() {
+        let mut flow = flow(Scripted {
+            primary_feed: Some(Err(UpdateFailure::Unreachable)),
+            second_feed: Some(Err(UpdateFailure::Unreachable)),
+            ..Scripted::default()
+        });
+        assert_eq!(
+            check(&mut flow),
+            vec![UpdateStatus::Checking, UpdateStatus::Unreachable]
+        );
+    }
+
+    #[test]
+    fn a_download_that_moves_to_the_second_host_says_what_that_host_answered() {
+        for (answer, status) in [
+            (
+                Err(UpdateFailure::Status(503)),
+                error(UpdateFailure::Status(503)),
+            ),
+            (
+                Ok(b"not what was published".to_vec()),
+                error(UpdateFailure::Integrity),
+            ),
+            (Err(UpdateFailure::Unreachable), UpdateStatus::Unreachable),
+        ] {
+            let mut flow = flow(Scripted {
+                primary_feed: Some(Ok(feed("0.26.0"))),
+                primary_download: Some(Err(UpdateFailure::Unreachable)),
+                second_feed: Some(Ok(feed("0.26.0"))),
+                second_download: Some(answer),
+                ..Scripted::default()
+            });
+            check(&mut flow);
+            assert_eq!(download(&mut flow).last(), Some(&status));
+        }
+    }
+
+    #[test]
+    fn a_retry_never_downloads_a_release_that_is_not_newer() {
+        for older in ["0.25.2", "0.25.1"] {
+            for (first, on_second) in [
+                (UpdateFailure::Unreachable, true),
+                (UpdateFailure::Transport, false),
+            ] {
+                let old = || Some(Ok(feed(older)));
+                let mut flow = flow(Scripted {
+                    primary_feed: Some(Ok(feed("0.26.0"))),
+                    primary_download: Some(Err(first)),
+                    second_feed: on_second.then(old).flatten(),
+                    mirror_feed: (!on_second).then(old).flatten(),
+                    ..Scripted::default()
+                });
+                check(&mut flow);
+                download(&mut flow);
+                assert_eq!(
+                    flow.transport()
+                        .asked
+                        .iter()
+                        .filter(|asked| asked.starts_with("download"))
+                        .count(),
+                    1,
+                    "{older} {first:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_first_host_that_answers_badly_never_moves_to_the_second() {
+        for failure in [
+            UpdateFailure::Transport,
+            UpdateFailure::Status(401),
+            UpdateFailure::Status(503),
+            UpdateFailure::MissingFeed,
+            UpdateFailure::Feed,
+        ] {
+            let mut flow = flow(Scripted {
+                primary_feed: Some(Err(failure)),
+                second_feed: Some(Ok(feed("0.26.0"))),
+                ..Scripted::default()
+            });
+            check(&mut flow);
+            assert!(
+                flow.transport()
+                    .asked
+                    .iter()
+                    .all(|asked| !asked.contains("SecondHost")),
+                "{failure:?}"
+            );
+        }
     }
 
     #[test]

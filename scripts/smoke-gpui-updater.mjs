@@ -137,6 +137,7 @@ async function generateUpdate(releaseVersion) {
 <key>CFBundleExecutable</key><string>${executable}</string>
 <key>CFBundleIdentifier</key><string>${bundleId}</string>
 <key>CFBundleShortVersionString</key><string>${releaseVersion}</string>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>CFBundleVersion</key><string>${releaseVersion}</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>

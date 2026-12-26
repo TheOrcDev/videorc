@@ -272,8 +272,9 @@ pub(crate) fn consent_dialog<T: 'static>(
         .try_global::<app_accounts::Shared>()
         .map(|shared| shared.web.clone())
         .unwrap_or_else(WebLinks::production);
-    let privacy = format!("{}/privacy", links.origin);
-    let terms = format!("{}/terms", links.origin);
+    let page = |path: &str| app_accounts::videorc_page(&format!("{}{path}", links.origin), cx);
+    let privacy = page("/privacy");
+    let terms = page("/terms");
     let ConsentHandlers {
         agree,
         cancel,

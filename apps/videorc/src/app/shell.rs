@@ -746,7 +746,9 @@ impl Shell {
                 NoticeNavigate::Action(NoticeAction::Copy { text }) => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))
                 }
-                NoticeNavigate::Action(NoticeAction::OpenUrl { url }) => cx.open_url(url),
+                NoticeNavigate::Action(NoticeAction::OpenUrl { url }) => {
+                    super::accounts::open_videorc_page(url, cx)
+                }
                 NoticeNavigate::Action(NoticeAction::SignIn) => super::accounts::sign_in(cx),
                 // Clean cut's doors (`openCleanCut` with no Library origin):
                 // the page first, which drops any Library ask, then Clean
@@ -1415,6 +1417,11 @@ impl Shell {
             "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
             "firstRunOpen": self.first_run.read(cx).is_open(),
             "shellRenders": SHELL_RENDERS.load(std::sync::atomic::Ordering::Relaxed),
+            // Listeners on the backend's events: a window that was opened and
+            // closed leaves the number as it was.
+            "backendSubscribers": cx
+                .try_global::<super::accounts::Shared>()
+                .map(|shared| shared.studio.backend().subscriber_count()),
             "pageFrameMs": PAGE_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
             "pageFrames": PAGE_FRAMES.load(std::sync::atomic::Ordering::Relaxed),
         })
@@ -1799,7 +1806,12 @@ impl Shell {
                             percent: percent as u8,
                         },
                         "downloaded" => UpdateStatus::Downloaded { version },
+                        "needs-newer-system" => UpdateStatus::NeedsNewerSystem {
+                            version,
+                            needs: "macOS 13".to_string(),
+                        },
                         "error" => UpdateStatus::Error { message },
+                        "unreachable" => UpdateStatus::Unreachable,
                         // `reason`: why (the Windows feed's account page, or
                         // Linux's version check), else a build that doesn't
                         // update itself.
@@ -3067,9 +3079,9 @@ impl Shell {
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
             });
-        // `w-52`: 208 px.
+        // `w-52`: 208 px, which `page_width` takes off the window's width.
         div()
-            .w(px(208.))
+            .w(px(videorc_kit::page::SHELL_SIDEBAR))
             .flex_none()
             .h_full()
             .flex()

@@ -39,6 +39,12 @@ const WRITER: &str = "studio:test";
 
 #[derive(Default)]
 struct Script {
+    /// Every `cameras.ready.set` (plan 279).
+    ready_lists: Vec<Value>,
+    /// This many of them fail first.
+    ready_refusals: usize,
+    /// The next one waits for this.
+    ready_gate: Option<Arc<Semaphore>>,
     /// B11: `health.ping`'s next answers; empty answers `health_ok()`.
     health_answers: VecDeque<BackendHealth>,
     /// B11: `health.ping` waits for a permit here when set.
@@ -72,6 +78,10 @@ struct Script {
     started_into: Vec<Option<String>>,
     /// S2.6c: every `preview.screen.start`, in order.
     screen_starts: Vec<PreviewScreenStartParams>,
+    /// A screen start answers only once this is notified.
+    screen_start_waits: Option<Arc<tokio::sync::Notify>>,
+    /// A screen stop answers only once this is notified.
+    screen_stop_waits: Option<Arc<tokio::sync::Notify>>,
     screen_start_fails: bool,
     /// Every `screen.protectedWindows.set`, and whether it fails.
     protected_windows: Vec<Value>,
@@ -80,6 +90,14 @@ struct Script {
     protected_windows_failures: usize,
     /// Idle Camera picks start the picked camera, or stop it for Off.
     camera_requests: Vec<(String, Value)>,
+    /// Scripted replies for `preview.camera.start`, in order (none left: the
+    /// default live reply).
+    camera_start_answers: VecDeque<Result<Value, RpcError>>,
+    /// How long the engine takes to answer `preview.camera.start`.
+    camera_start_hold: Option<std::time::Duration>,
+    /// When set, `session.start` refuses with the real backend's no-camera-frame
+    /// message unless this flag is true when `session.start` arrives.
+    require_camera_frame_for_start: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// S3.5c: the livestream RPCs' answers by method (one each, in order;
     /// a method with none left is not connected), and every call made.
     livestream: BTreeMap<String, VecDeque<Result<Value, RpcError>>>,
@@ -87,6 +105,9 @@ struct Script {
     /// S1.6b: the device ids `devices.list` answers (the default: a camera
     /// and a display).
     device_ids: Option<Vec<String>>,
+    /// Plan 279: this camera (its listed id) still runs under its old id, and
+    /// the backend's answers name it by that one.
+    runs_under: Option<(String, String)>,
     /// The bootstrap's `preview.camera.status` answer, when scripted.
     preview_camera_status: Option<Value>,
     /// S1.6b part 3b: every scene commit (`scene.layout.apply_*`), with its
@@ -96,6 +117,8 @@ struct Script {
     /// S1.6b part 3c: `scene.layout.apply_*` waits for a permit here when
     /// set.
     apply_gate: Option<Arc<Semaphore>>,
+    /// W162: a Show or Hide waits for a permit here when set.
+    visibility_gate: Option<Arc<Semaphore>>,
     /// The next commits fail with this error; `true` lands the scene anyway
     /// (an answer lost on its way back).
     apply_failures: VecDeque<(RpcError, bool)>,
@@ -115,6 +138,9 @@ struct Script {
     /// Clips request made.
     replay_status: Option<Value>,
     clips_calls: Vec<(String, Value)>,
+    /// What each `clip.mark` saves from: the layout the running ring started
+    /// with, as a ring with a fixed picture keeps it.
+    clips_show: Vec<Value>,
     /// S1.6b part 5e: the ScreenCaptureKit windows `devices.list` lists
     /// after the other devices (id, name); `sources.resolve_app_window`'s
     /// answer (none: not connected) and every request it got; and
@@ -125,6 +151,9 @@ struct Script {
     resolver_calls: Vec<Value>,
     scene_load: Option<Value>,
     scene_loads: Vec<Value>,
+    /// Issue #3322: the bootstrap's `scene.get` answers a new backend's
+    /// default scene, which has no source.
+    scene_never_committed: bool,
     /// Plan 255: how `srtInput.get` answers, in order (none left: not
     /// connected).
     srt_answers: VecDeque<Result<Value, RpcError>>,
@@ -222,16 +251,27 @@ impl StudioBackend for Scripted {
         params: Value,
     ) -> Result<Value, RpcError> {
         self.note(method);
+        if method == "preview.camera.start" {
+            let hold = self.script.lock().unwrap().camera_start_hold;
+            if let Some(hold) = hold {
+                tokio::time::sleep(hold).await;
+            }
+        }
         let mut script = self.script.lock().unwrap();
         match method {
             "preview.camera.start" | "preview.camera.stop" => {
-                let status = json!({
+                let default_status = json!({
                     "state": if method.ends_with("start") { "live" } else { "idle" },
                     "cameraId": params["sources"]["cameraId"],
                     "updatedAt": "2026-11-26T00:00:00Z",
                 });
                 script.camera_requests.push((method.to_string(), params));
-                Ok(status)
+                if method == "preview.camera.start"
+                    && let Some(answer) = script.camera_start_answers.pop_front()
+                {
+                    return answer;
+                }
+                Ok(default_status)
             }
             "srtInput.get" => script
                 .srt_answers
@@ -271,6 +311,15 @@ impl StudioBackend for Scripted {
         };
         list.devices
             .extend(windows.iter().map(|(id, name)| window_device(id, name)));
+        if let Some((listed, old)) = &self.script.lock().unwrap().runs_under {
+            for device in list
+                .devices
+                .iter_mut()
+                .filter(|device| device.id == *listed)
+            {
+                device.alternate_id = Some(old.clone());
+            }
+        }
         Ok(list)
     }
 
@@ -291,7 +340,24 @@ impl StudioBackend for Scripted {
 
     async fn scene(&self) -> Result<Scene, RpcError> {
         self.note("scene.get");
-        Ok(scene())
+        let script = self.script.lock().unwrap();
+        let empty = script.scene_never_committed;
+        if let Some((_, old)) = &script.runs_under {
+            let mut shown = scene();
+            shown
+                .sources
+                .push(serde_json::from_value(second_camera(old)).unwrap());
+            return Ok(shown);
+        }
+        Ok(if empty {
+            Scene {
+                sources: Vec::new(),
+                background: None,
+                ..scene()
+            }
+        } else {
+            scene()
+        })
     }
 
     async fn settings_get(
@@ -375,6 +441,15 @@ impl StudioBackend for Scripted {
         }
         let mut script = self.script.lock().unwrap();
         script.started_with.push(params);
+        if let Some(has_frame) = script.require_camera_frame_for_start.as_ref()
+            && !has_frame.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(RpcError::new(
+                "session.start",
+                "session-start-failed",
+                "Cannot start: the camera preview source(s) produced no frames, so the recording would not match the preview. Re-select the source (or restart the app) and try again.",
+            ));
+        }
         script
             .start_answers
             .pop_front()
@@ -579,7 +654,7 @@ impl StudioBackend for Scripted {
         // what every other test expects.
         let answer = self.script.lock().unwrap().performance_get.clone();
         match (method, answer) {
-            ("performance.check.get", Some(state)) => {
+            ("performance.check.get" | "performance.check.run", Some(state)) => {
                 self.note(method);
                 Ok(state)
             }
@@ -662,6 +737,24 @@ impl StudioBackend for Scripted {
         if let (true, Some(gate)) = (applying, gate) {
             gate.acquire().await.unwrap().forget();
         }
+        if matches!(
+            method,
+            "cameras.ready.set" | "compositor.cameraCut" | "scene.source.visibility.update"
+        ) {
+            self.note(method);
+        }
+        let visibility_gate = (method == "scene.source.visibility.update")
+            .then(|| self.script.lock().unwrap().visibility_gate.clone())
+            .flatten();
+        if let Some(gate) = visibility_gate {
+            gate.acquire().await.unwrap().forget();
+        }
+        let ready_gate = (method == "cameras.ready.set")
+            .then(|| self.script.lock().unwrap().ready_gate.take())
+            .flatten();
+        if let Some(gate) = ready_gate {
+            gate.acquire().await.unwrap().forget();
+        }
         let mut script = self.script.lock().unwrap();
         match method {
             "scene.layout.apply_live" if leg => {
@@ -691,11 +784,52 @@ impl StudioBackend for Scripted {
                 if let Some(background) = params.get("background").filter(|bg| bg.is_object()) {
                     committed["background"] = background.clone();
                 }
+                let mut layout = params["layout"].clone();
+                if let Some((listed, old)) = &script.runs_under {
+                    let answer = layout.to_string().replace(listed.as_str(), old);
+                    layout = serde_json::from_str(&answer).unwrap();
+                    let sources = committed["sources"].as_array_mut().unwrap();
+                    sources.push(second_camera(old));
+                }
                 Ok(json!({
                     "intentId": params["intentId"],
                     "sceneRevision": script.scene_revision,
                     "scene": committed,
-                    "compositorStatus": {"sceneLayout": params["layout"]},
+                    "compositorStatus": {"sceneLayout": layout},
+                }))
+            }
+            "compositor.cameraCut" => {
+                script.scene_revision += 1;
+                let camera = match &script.runs_under {
+                    Some((listed, old)) if params["cameraId"] == listed.as_str() => json!(old),
+                    _ => params["cameraId"].clone(),
+                };
+                Ok(json!({
+                    "cameraId": camera,
+                    "changed": true,
+                    "sceneRevision": script.scene_revision,
+                }))
+            }
+            "cameras.ready.set" => {
+                script.ready_lists.push(params);
+                if script.ready_refusals > 0 {
+                    script.ready_refusals -= 1;
+                    return Err(RpcError::not_connected(method));
+                }
+                Ok(json!({ "revision": 1, "cameras": [] }))
+            }
+            "scene.source.visibility.update" => {
+                script.scene_revision += 1;
+                let mut shown = serde_json::to_value(scene()).unwrap();
+                for source in shown["sources"].as_array_mut().unwrap() {
+                    if source["id"] == params["sourceId"] {
+                        source["visible"] = params["visible"].clone();
+                    }
+                }
+                Ok(json!({
+                    "applied": true,
+                    "sceneRevision": script.scene_revision,
+                    "scene": shown,
                 }))
             }
             "scene.get" => script
@@ -757,6 +891,13 @@ impl StudioBackend for Scripted {
     async fn clips_request(&self, method: &'static str, params: Value) -> Result<Value, RpcError> {
         let mut script = self.script.lock().unwrap();
         script.clips_calls.push((method.to_string(), params));
+        if method == "clip.mark" {
+            let shows = script
+                .started_with
+                .last()
+                .map_or(Value::Null, |started| json!(started.layout));
+            script.clips_show.push(shows);
+        }
         match method {
             "replay.status" => script
                 .replay_status
@@ -771,6 +912,10 @@ impl StudioBackend for Scripted {
         params: PreviewScreenStartParams,
     ) -> Result<PreviewScreenStatus, RpcError> {
         self.note("preview.screen.start");
+        let waits = self.script.lock().unwrap().screen_start_waits.clone();
+        if let Some(waits) = waits {
+            waits.notified().await;
+        }
         let mut script = self.script.lock().unwrap();
         if script.screen_start_fails {
             return Err(RpcError::new(
@@ -782,6 +927,15 @@ impl StudioBackend for Scripted {
         let reused = !script.screen_starts.is_empty();
         script.screen_starts.push(params);
         Ok(screen_status(reused))
+    }
+
+    async fn preview_screen_stop(&self) -> Result<PreviewScreenStatus, RpcError> {
+        self.note("preview.screen.stop");
+        let waits = self.script.lock().unwrap().screen_stop_waits.clone();
+        if let Some(waits) = waits {
+            waits.notified().await;
+        }
+        Ok(screen_status(false))
     }
 }
 
@@ -883,7 +1037,9 @@ fn devices(ids: &[&str]) -> DeviceList {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
+                only_known_display: None,
                 id: id.to_string(),
                 name: id.to_string(),
                 // S3.1c: a display the reconcile keeps (a ScreenCaptureKit
@@ -911,7 +1067,9 @@ fn window_device(id: &str, name: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: name.to_string(),
         kind: DeviceKind::Window,
@@ -2938,6 +3096,15 @@ async fn refresh_asks_a_portal_share_again_only_when_it_ended_without_a_share() 
     let last = studio.snapshot().capture_exclusion.last.expect("an answer");
     assert_eq!(last.reason, "screen-pick");
 
+    // In a recording too: no pick can bring a lost share back there.
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let count = backend.count("preview.screen.start");
+    studio
+        .handle_event(portal_screen_status("permission-needed"))
+        .await;
+    studio.refresh_sources().await.unwrap();
+    assert_eq!(backend.count("preview.screen.start"), count + 1);
+
     // Live or still waiting on its dialog: Refresh reads the devices only.
     for state in ["live", "starting"] {
         studio.handle_event(portal_screen_status(state)).await;
@@ -3658,6 +3825,115 @@ async fn a_library_from_a_newer_videorc_is_never_written() {
     );
 }
 
+/// A saved scene with a background this version doesn't know is not listed,
+/// and is still there, unchanged, after other scenes are saved.
+#[tokio::test]
+async fn a_scene_with_an_unknown_background_survives_saving_other_scenes() {
+    let (backend, first) = scenes_studio(capture_config_with_camera()).await;
+    drop(first);
+    let mut library = stored_json(&backend, keys::SCENES).unwrap();
+    let scene = &mut library["scenes"][1];
+    let id = scene["id"].as_str().unwrap().to_string();
+    scene["name"] = json!("From another version");
+    scene["background"] = json!({
+        "assetId": "live-not-known-here-calm",
+        "live": {"id": "not-known-here", "look": "calm", "motion": "calm"}
+    });
+    let unknown = scene.clone();
+    backend.with(|script| {
+        script
+            .settings
+            .insert(keys::SCENES.to_string(), Value::String(library.to_string()));
+    });
+
+    // Twice: what the first launch wrote is what the second one reads.
+    for name in ["Talk", "Talk again"] {
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        let view = studio.snapshot().scenes;
+        assert!(!view.read_only);
+        assert!(view.error.is_some(), "the list says a scene is missing");
+        assert!(!scene_ids(&view).contains(&id));
+        let other = view.scenes[0].id.clone();
+        assert!(studio.rename_scene(&other, name).await);
+        assert!(apply(&studio, "default-camera-only").await);
+        let stored = stored_json(&backend, keys::SCENES).unwrap();
+        assert_eq!(stored["scenes"][0]["name"], name);
+        assert_eq!(stored["scenes"][1], unknown);
+    }
+}
+
+/// The scene on stream has a background this version doesn't know: the
+/// Studio starts on another scene with that scene's own look, so an edit
+/// never saves the unread scene's layout into it.
+#[tokio::test]
+async fn an_unread_scene_on_stream_leaves_the_next_scenes_look_alone() {
+    // The working setup doesn't read either (a background), or it does (it
+    // holds no screen kind) and still belongs to a scene that is not listed.
+    for unread in [
+        json!({"background": {"assetId": "live-not-known-here-calm"}}),
+        json!({"shows": {"kind": "hologram"}}),
+    ] {
+        starts_with_the_look_of_the_scene_it_falls_to(&unread).await;
+    }
+}
+
+async fn starts_with_the_look_of_the_scene_it_falls_to(unread: &Value) {
+    let (backend, first) = scenes_studio(capture_config_with_camera()).await;
+    assert!(apply(&first, "default-screen-only").await);
+    drop(first);
+    let mut library = stored_json(&backend, keys::SCENES).unwrap();
+    let mut look = Value::Null;
+    for scene in library["scenes"].as_array_mut().unwrap() {
+        match scene["id"].as_str().unwrap() {
+            "default-screen-only" => {
+                for (key, value) in unread.as_object().unwrap() {
+                    scene[key] = value.clone();
+                }
+            }
+            "default-screen-camera" => {
+                scene["background"] = json!({"assetId": "builtin-bg-02"});
+                scene["layouts"]["horizontal"]["cameraCorner"] = json!("top-left");
+                scene["shows"] = json!({
+                    "kind": "app", "bundleId": "com.figma.Desktop", "name": "Figma", "follows": false
+                });
+                look = scene["layouts"]["horizontal"].clone();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(library["scenes"][0]["id"], "default-screen-camera");
+    let mut working = stored_json(&backend, keys::WORKING_SCENE).unwrap();
+    if let Some(background) = unread.get("background") {
+        working["visual"]["background"] = background.clone();
+    }
+    backend.with(|script| {
+        for (key, value) in [(keys::SCENES, &library), (keys::WORKING_SCENE, &working)] {
+            script
+                .settings
+                .insert(key.to_string(), Value::String(value.to_string()));
+        }
+    });
+
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let snapshot = studio.snapshot();
+    assert_eq!(
+        snapshot.scenes.on_stream_id.as_deref(),
+        Some("default-screen-camera")
+    );
+    let layout = &snapshot.settings.capture_doc["layout"];
+    assert_eq!(layout["layoutPreset"], look["layoutPreset"]);
+    assert_eq!(layout["cameraCorner"], "top-left");
+    assert_eq!(
+        snapshot.scenes.working_background.as_ref().unwrap()["assetId"],
+        "builtin-bg-02"
+    );
+    // Its app too: the Studio asks for that app's window.
+    let asked = backend.script.lock().unwrap().resolver_calls.clone();
+    assert_eq!(asked[0]["bundleId"], "com.figma.Desktop");
+}
+
 #[tokio::test]
 async fn the_main_display_is_named_when_the_device_list_first_has_one() {
     let backend = Scripted::new();
@@ -3777,7 +4053,9 @@ async fn the_library_edits_write_the_whole_library_and_a_taken_name_is_said() {
 
 use videorc_app_core::scenes::v2::SceneShows;
 use videorc_app_core::scenes::view::no_screen_layout_reason;
-use videorc_app_core::studio::scene_switch::ApplyOptions;
+use videorc_app_core::studio::preview_scene::{FollowStep, SceneFollow, preview_scene_request};
+use videorc_app_core::studio::scene_switch::{ApplyOptions, TransactionOptions};
+use videorc_app_core::studio::source_selection::SourceKind;
 
 /// A camera and the display chosen, as the Sources page saves them.
 fn capture_config_with_camera() -> Value {
@@ -3820,6 +4098,740 @@ async fn settled(studio: &Studio<Scripted>) {
     panic!("the switch never settled");
 }
 
+/// Plan 279: a Studio with the `kept` ready cameras, the first one in use.
+async fn cameras_studio(kept: &[&str]) -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(
+            [
+                "screen:screencapturekit:1",
+                "camera:1",
+                "camera:2",
+                "camera:3",
+            ]
+            .map(str::to_string)
+            .to_vec(),
+        );
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+        script.settings.insert(
+            keys::SETTINGS.to_string(),
+            Value::String(
+                json!({ "readyCameras": kept.iter().map(|id| json!({ "id": id })).collect::<Value>() })
+                    .to_string(),
+            ),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert!(studio.snapshot().scenes.loaded);
+    (backend, studio)
+}
+
+/// A second camera's box, as the backend names it.
+fn second_camera(id: &str) -> Value {
+    let place = json!({"x": 0.1, "y": 0.1, "width": 0.3, "height": 0.3});
+    json!({
+        "id": format!("source:camera:{id}"), "name": "Camera", "kind": "camera",
+        "deviceId": id, "visible": true, "transform": place, "defaultTransform": place,
+    })
+}
+
+/// The box and the camera of the last source in the scene the Studio holds.
+fn last_box(studio: &Studio<Scripted>) -> (String, Option<String>) {
+    let scene = studio.snapshot().sources.scene.unwrap();
+    let source = scene.sources.last().unwrap();
+    (source.id.clone(), source.device_id.clone())
+}
+
+fn camera_in_use(studio: &Studio<Scripted>) -> Value {
+    studio.snapshot().settings.capture_doc["sources"]["cameraId"].clone()
+}
+
+/// The owner's answer (Q490): cut to the overhead camera in one scene, go to
+/// another scene and back, and each shows its own.
+#[tokio::test]
+async fn each_scene_goes_on_with_the_camera_it_remembers() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(
+        stored_scene(&backend, "default-camera-only").unwrap()["cameras"],
+        json!([{ "id": "camera:2", "name": "camera:2" }])
+    );
+
+    // A scene that never had a camera keeps the one from before the cut.
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(camera_in_use(&studio), "camera:1");
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["sources"]["cameraId"], "camera:1");
+    assert!(
+        stored_scene(&backend, "default-screen-camera")
+            .unwrap()
+            .get("cameras")
+            .is_none(),
+        "going on stream writes no camera"
+    );
+
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["sources"]["cameraId"], "camera:2");
+}
+
+/// The camera and the scene a new start of the app on `backend`'s store has.
+async fn started_again(backend: &Arc<Scripted>) -> (Value, Option<String>) {
+    let studio = new_studio(backend);
+    studio.handle_event(ready()).await;
+    let on_stream = studio.snapshot().scenes.on_stream_id.clone();
+    (camera_in_use(&studio), on_stream)
+}
+
+/// Seen on Windows: the app came back with the camera from before the last
+/// cuts. Nothing here reloads the scene after a cut, as in the app while the
+/// scene editor is open.
+#[tokio::test]
+async fn the_app_starts_with_the_camera_of_the_last_cut() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.set_scene_edit_mode(true);
+    studio.cut_to_camera("camera:3", false).await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    let (camera, scene) = started_again(&backend).await;
+    assert_eq!(camera, "camera:2");
+    assert_eq!(scene.as_deref(), Some("default-camera-only"));
+}
+
+/// The app that ends in the middle of a recording never had a Stop.
+#[tokio::test]
+async fn a_cut_in_a_recording_without_a_stop_is_there_at_the_next_start() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(started_again(&backend).await.0, "camera:2");
+}
+
+/// The ready list as the backend last got it.
+fn last_ready_list(backend: &Scripted) -> Vec<Value> {
+    let script = backend.script.lock().unwrap();
+    let list = script.ready_lists.last().expect("a ready list was sent");
+    let cameras = list["cameras"].as_array().unwrap().iter();
+    cameras.map(|camera| camera["cameraId"].clone()).collect()
+}
+
+/// Seen on Windows with two cameras: a cut to one, another scene and back, and
+/// the other one showed. The first switch in Sources names the switched camera
+/// alone, so the list was that one, and nothing to choose once it was in use.
+async fn a_scene_comes_back_with_its_cut(recording: bool) {
+    let (backend, studio) = cameras_studio(&[]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.switch_ready_camera("camera:2", true).await;
+    assert_eq!(last_ready_list(&backend), ["camera:1", "camera:2"]);
+    if recording {
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    }
+    assert!(apply(&studio, "default-screen-camera").await);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.cut_to_camera("camera:1", false).await.unwrap();
+    // With the scene editor open too, which holds the Preview's reload.
+    for editing in [false, true] {
+        studio.set_scene_edit_mode(editing);
+        assert!(apply(&studio, "default-screen-camera").await);
+        assert_eq!(camera_in_use(&studio), "camera:2");
+        assert!(apply(&studio, "default-camera-only").await);
+        assert_eq!(camera_in_use(&studio), "camera:1");
+    }
+}
+
+#[tokio::test]
+async fn a_scene_comes_back_with_its_cut_while_idle() {
+    a_scene_comes_back_with_its_cut(false).await;
+}
+
+#[tokio::test]
+async fn a_scene_comes_back_with_its_cut_in_a_recording() {
+    a_scene_comes_back_with_its_cut(true).await;
+}
+
+/// The same list at a start: the ready cameras were off after a cut to the one
+/// that was switched on.
+#[tokio::test]
+async fn the_ready_cameras_stay_on_after_a_cut_and_a_restart() {
+    let (backend, studio) = cameras_studio(&[]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.switch_ready_camera("camera:2", true).await;
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    backend.with(|script| script.ready_lists.clear());
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.start_scene_captures().await;
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(last_ready_list(&backend), ["camera:1", "camera:2"]);
+}
+
+/// The camera in use brings no other one back that was switched off.
+#[tokio::test]
+async fn a_camera_switched_off_leaves_the_ready_list() {
+    let (backend, studio) = cameras_studio(&[]).await;
+    let saved = || saved_ready_list(&backend);
+    studio.switch_ready_camera("camera:2", true).await;
+    assert_eq!(saved(), ["camera:1", "camera:2"]);
+    studio.switch_ready_camera("camera:2", false).await;
+    assert!(saved().is_empty());
+    assert!(last_ready_list(&backend).is_empty());
+}
+
+/// The saved ready list.
+fn saved_ready_list(backend: &Scripted) -> Vec<Value> {
+    let settings = stored_json(backend, keys::SETTINGS).unwrap();
+    let cameras = settings["readyCameras"].as_array().unwrap().iter();
+    cameras.map(|camera| camera["id"].clone()).collect()
+}
+
+/// Two quick presses of the Ready cameras switches: the second one comes
+/// before the backend's answer to the first, and brings back nothing the first
+/// one changed.
+#[tokio::test]
+async fn quick_switches_of_the_ready_cameras_all_count() {
+    let on = ["camera:1", "camera:2", "camera:3"];
+    let list = |ids: &[&str]| ids.iter().map(|id| json!(id)).collect::<Vec<_>>();
+    for (ready, presses, after) in [
+        // Both off: the first one stayed on.
+        (&on[..], [(2, false), (3, false)], &[][..]),
+        (&on, [(3, false), (2, false)], &[]),
+        // Both on: the first one stayed off.
+        (&[], [(2, true), (3, true)], &on),
+        (&on[..2], [(2, false), (3, true)], &["camera:1", "camera:3"]),
+        (&on[..2], [(3, true), (2, false)], &["camera:1", "camera:3"]),
+        // The same one, there and back.
+        (
+            &on,
+            [(2, false), (2, true)],
+            &["camera:1", "camera:3", "camera:2"],
+        ),
+        (&on, [(2, true), (2, false)], &["camera:1", "camera:3"]),
+    ] {
+        let at = format!("{ready:?} {presses:?}");
+        let (backend, studio) = cameras_studio(ready).await;
+        let press =
+            |(camera, on): (u8, bool)| studio.switch_ready_camera(&format!("camera:{camera}"), on);
+        let (first, second) = (press(presses[0]), press(presses[1]));
+        // Whichever of them is sent first.
+        second.await;
+        first.await;
+        assert_eq!(last_ready_list(&backend), list(after), "{at}");
+        assert_eq!(saved_ready_list(&backend), list(after), "{at}");
+    }
+}
+
+/// What the switches lock is locked for a quick press, too.
+#[tokio::test]
+async fn a_quick_switch_never_goes_past_the_limit_or_takes_the_main_camera() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    let fourth = studio.switch_ready_camera("camera:4", true);
+    let fifth = studio.switch_ready_camera("camera:5", true);
+    let main = studio.switch_ready_camera("camera:1", false);
+    tokio::join!(fourth, fifth, main);
+    let four = ["camera:1", "camera:2", "camera:3", "camera:4"];
+    assert_eq!(last_ready_list(&backend), four);
+    assert_eq!(saved_ready_list(&backend), four);
+}
+
+async fn pick_camera(studio: &Arc<Studio<Scripted>>, id: &str) {
+    let picked = studio.select_source_device(SourceKind::Camera, Some(id));
+    picked.await.unwrap();
+}
+
+/// With two cameras and one switched off, a pick changes the camera and turns
+/// no second one on.
+#[tokio::test]
+async fn a_camera_switched_off_stays_off_after_a_pick() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio
+        .set_ready_cameras(&["camera:1".to_string()])
+        .await
+        .unwrap();
+    for camera in ["camera:2", "camera:1", "camera:2"] {
+        pick_camera(&studio, camera).await;
+        assert_eq!(camera_in_use(&studio), camera);
+        assert!(last_ready_list(&backend).is_empty(), "{camera}");
+        assert!(saved_ready_list(&backend).is_empty(), "{camera}");
+    }
+}
+
+/// The same with the list an older version saved: the main camera alone.
+#[tokio::test]
+async fn a_saved_list_of_the_main_camera_alone_turns_nothing_on() {
+    let (backend, _) = cameras_studio(&["camera:1"]).await;
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio.start_scene_captures().await;
+    pick_camera(&studio, "camera:2").await;
+    assert!(saved_ready_list(&backend).is_empty());
+    let script = backend.script.lock().unwrap();
+    let sent = script.ready_lists.iter();
+    assert!(sent.clone().all(|list| list["cameras"] == json!([])));
+}
+
+/// A cut while another scene is going on: until that one is on, the app would
+/// start with the scene from before it, whole, and no scene is changed.
+#[tokio::test]
+async fn a_cut_while_a_scene_is_going_on_saves_no_mix_of_two_scenes() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    let looks = || {
+        ["default-camera-only", "default-screen-camera"].map(|id| {
+            let scene = stored_scene(&backend, id).unwrap();
+            (scene["layouts"].clone(), scene["shows"].clone())
+        })
+    };
+    let saved = || {
+        let saved = stored_json(&backend, keys::WORKING_SCENE).unwrap();
+        (
+            saved["sceneId"].clone(),
+            saved["visual"]["layout"]["layoutPreset"].clone(),
+            saved["visual"]["sources"]["cameraId"].clone(),
+        )
+    };
+    let before = looks();
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let switching = {
+        let studio = studio.clone();
+        tokio::spawn(async move { apply(&studio, "default-screen-camera").await })
+    };
+    eventually("the switch is sent", || {
+        studio.snapshot().scenes.transaction_pending
+    })
+    .await;
+    // The backend took the scene and then the cut.
+    let taken = backend.script.lock().unwrap().scene_revision;
+    backend.with(|script| script.scene_revision = taken + 30);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(
+        saved(),
+        (
+            json!("default-camera-only"),
+            json!("camera-only"),
+            json!("camera:2")
+        )
+    );
+    assert_eq!(looks(), before);
+    backend.with(|script| script.scene_revision = taken);
+    gate.add_permits(1);
+    assert!(switching.await.unwrap());
+    assert_eq!(
+        saved(),
+        (
+            json!("default-screen-camera"),
+            json!("screen-camera"),
+            json!("camera:2")
+        )
+    );
+    assert_eq!(looks(), before);
+}
+
+/// Plan 231 D9 stands with one camera: a pick changes it in every scene.
+#[tokio::test]
+async fn with_one_ready_camera_every_scene_shares_it() {
+    let (backend, studio) = cameras_studio(&[]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:2"))
+        .await
+        .unwrap();
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    let library = stored_json(&backend, keys::SCENES).unwrap();
+    assert!(library.get("camera").is_none());
+    for scene in library["scenes"].as_array().unwrap() {
+        assert!(scene.get("cameras").is_none());
+    }
+    assert!(backend.script.lock().unwrap().ready_lists.is_empty());
+}
+
+/// A camera picked in Sources beside ready ones is the scene's too, and it
+/// becomes ready, or the next cut away would close it.
+#[tokio::test]
+async fn a_picked_camera_is_remembered_and_joins_the_ready_ones() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:3"))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
+        "camera:3"
+    );
+    let sent = backend.script.lock().unwrap().ready_lists.pop().unwrap();
+    let ids: Vec<&Value> = sent["cameras"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|camera| &camera["cameraId"])
+        .collect();
+    assert_eq!(ids, ["camera:3", "camera:1", "camera:2"]);
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(camera_in_use(&studio), "camera:1");
+}
+
+/// A cut that lands while a scene waits for its proof is on every output:
+/// the older commit must not put its own camera back in the controls.
+#[tokio::test]
+async fn a_commit_from_before_a_cut_keeps_the_cuts_camera() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let switching = {
+        let studio = studio.clone();
+        tokio::spawn(async move { apply(&studio, "default-camera-only").await })
+    };
+    eventually("the switch is sent", || {
+        studio.snapshot().scenes.transaction_pending
+    })
+    .await;
+    // The backend took the scene first (revision 1), then the cut.
+    backend.with(|script| script.scene_revision = 40);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    backend.with(|script| script.scene_revision = 10);
+    gate.add_permits(1);
+    assert!(switching.await.unwrap());
+    assert_eq!(camera_in_use(&studio), "camera:2");
+}
+
+/// The other way round: the backend cut first and then took the scene, which
+/// names its own camera, so that one is on every output. The cut is not a pick
+/// made in the controls meanwhile.
+#[tokio::test]
+async fn a_commit_from_after_a_cut_has_the_scenes_camera() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let switching = {
+        let studio = studio.clone();
+        tokio::spawn(async move { apply(&studio, "default-camera-only").await })
+    };
+    eventually("the switch is sent", || {
+        studio.snapshot().scenes.transaction_pending
+    })
+    .await;
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    backend.with(|script| script.scene_revision = 40);
+    gate.add_permits(1);
+    assert!(switching.await.unwrap());
+    assert_eq!(camera_in_use(&studio), "camera:1");
+}
+
+/// A restarted backend counts its scenes from the start again: a cut there is
+/// not older than the last scene of the one before.
+#[tokio::test]
+async fn a_cut_after_the_backend_restarted_is_kept() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    backend.with(|script| script.scene_revision = 40);
+    assert!(apply(&studio, "default-camera-only").await);
+    backend.with(|script| script.scene_revision = 1);
+    let BackendEvent::Ready(mut connection) = ready() else {
+        unreachable!()
+    };
+    connection.pid += 1;
+    studio.handle_event(BackendEvent::Ready(connection)).await;
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(
+        stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
+        "camera:2"
+    );
+    // And a scene there is not older than a cut of the one before.
+    backend.with(|script| script.scene_revision = 80);
+    studio.cut_to_camera("camera:1", false).await.unwrap();
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    backend.with(|script| script.scene_revision = 1);
+    let BackendEvent::Ready(mut connection) = ready() else {
+        unreachable!()
+    };
+    connection.pid += 2;
+    studio.handle_event(BackendEvent::Ready(connection)).await;
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(camera_in_use(&studio), "camera:1");
+}
+
+/// The settings name a cut's camera already when the scene that is going on
+/// has another: that scene still remembers the cut.
+#[tokio::test]
+async fn a_cut_in_a_scene_that_is_going_on_is_that_scenes() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    let cameras = |id: &str| stored_scene(&backend, id).unwrap()["cameras"][0]["id"].clone();
+    assert_eq!(cameras("default-camera-only"), "camera:2");
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let switching = {
+        let studio = studio.clone();
+        tokio::spawn(async move { apply(&studio, "default-screen-camera").await })
+    };
+    eventually("the switch is sent", || {
+        studio.snapshot().scenes.transaction_pending
+    })
+    .await;
+    // The backend took the scene, with camera 1, and then the cut.
+    let taken = backend.script.lock().unwrap().scene_revision;
+    backend.with(|script| script.scene_revision = taken + 30);
+    studio.cut_to_camera("camera:2", false).await.unwrap();
+    backend.with(|script| script.scene_revision = taken);
+    gate.add_permits(1);
+    assert!(switching.await.unwrap());
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    eventually("the scene remembers it", || {
+        cameras("default-screen-camera") == "camera:2"
+    })
+    .await;
+}
+
+/// A switch in Ready cameras: tried again like the list at a start, and said
+/// when it can't.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_the_ready_cameras_never_fails_without_a_word() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let mut notices = studio.notices();
+    let lists = || backend.script.lock().unwrap().ready_lists.len();
+    let before = lists();
+    backend.with(|script| script.ready_refusals = 1);
+    studio.switch_ready_camera("camera:3", true).await;
+    assert_eq!(lists(), before + 2);
+    assert!(said(&mut notices).is_empty());
+    // Off too: the camera would stay open.
+    backend.with(|script| script.ready_refusals = 9);
+    studio.switch_ready_camera("camera:3", false).await;
+    assert_eq!(lists(), before + 5);
+    let titles: Vec<String> = said(&mut notices)
+        .into_iter()
+        .map(|(title, _)| title)
+        .collect();
+    assert_eq!(titles, ["Couldn't change the ready cameras"]);
+}
+
+/// A picture that is deleted leaves a camera that is only ready too, not just
+/// the main one.
+#[tokio::test]
+async fn a_deleted_picture_leaves_the_ready_cameras() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let picture = json!({ "mode": "image", "assetId": "builtin-bg-06" });
+    assert!(studio.apply_background_of(Some("camera:2"), &picture).await);
+    let said = || {
+        let script = backend.script.lock().unwrap();
+        script.ready_lists.last().unwrap()["cameras"][1]["background"]["mode"].clone()
+    };
+    assert_eq!(said(), "image");
+    studio.remove_background_slot("bg-06").await.unwrap();
+    assert_eq!(said(), "off");
+}
+
+/// A second camera's background is in the ready list alone. A list that fails
+/// goes out again; when it can't, the streamer is told and nothing says it
+/// worked.
+#[tokio::test(start_paused = true)]
+async fn a_second_cameras_blur_never_fails_without_a_word() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let mut notices = studio.notices();
+    let blur = json!({ "mode": "blur", "blurPct": 60 });
+    let lists = || backend.script.lock().unwrap().ready_lists.len();
+    let before = lists();
+    backend.with(|script| script.ready_refusals = 1);
+    assert!(studio.apply_background_of(Some("camera:2"), &blur).await);
+    assert_eq!(lists(), before + 2);
+    assert!(said(&mut notices).is_empty());
+
+    backend.with(|script| script.ready_refusals = 9);
+    assert!(!studio.apply_background_of(Some("camera:2"), &blur).await);
+    assert_eq!(lists(), before + 5);
+    let words = |notices: &mut _| -> Vec<String> {
+        said(notices).into_iter().map(|(title, _)| title).collect()
+    };
+    assert_eq!(
+        words(&mut notices),
+        ["Couldn't change camera:2's background"]
+    );
+    // The main camera's is in the layout too, so it did change.
+    assert!(studio.apply_camera_background(&blur).await);
+    assert!(words(&mut notices).is_empty());
+}
+
+/// The main camera's blur is in the layout, so it never waits for a ready list
+/// the backend doesn't answer. A second camera's is told as soon as one try has
+/// taken that long.
+#[tokio::test(start_paused = true)]
+async fn the_main_cameras_blur_never_waits_for_the_ready_list() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let blur = json!({ "mode": "blur", "blurPct": 60 });
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.ready_gate = Some(gate.clone()));
+    let commits = layout_commits(&backend).len();
+    let picking = {
+        let (studio, blur) = (studio.clone(), blur.clone());
+        tokio::spawn(async move { studio.apply_camera_background(&blur).await })
+    };
+    eventually("the list is on its way", || {
+        backend.script.lock().unwrap().ready_gate.is_none()
+    })
+    .await;
+    let sent = layout_commits(&backend);
+    assert_eq!(sent.len(), commits + 1, "the layout went first");
+    assert_eq!(
+        sent[commits].1["layout"]["cameraBackground"]["mode"],
+        "blur"
+    );
+    gate.add_permits(1);
+    assert!(picking.await.unwrap());
+
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.ready_gate = Some(gate.clone());
+        script.ready_refusals = 9;
+    });
+    let lists = backend.count("cameras.ready.set");
+    let picking = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.apply_background_of(Some("camera:2"), &blur).await })
+    };
+    eventually("the list is on its way", || {
+        backend.script.lock().unwrap().ready_gate.is_none()
+    })
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    gate.add_permits(1);
+    assert!(!picking.await.unwrap());
+    assert_eq!(
+        backend.count("cameras.ready.set"),
+        lists + 1,
+        "no more tries"
+    );
+}
+
+/// A blur saved before names were: it gets one while its camera is there, so it
+/// is found again when the camera has a new id in another port.
+#[tokio::test]
+async fn an_old_blur_follows_its_camera_to_another_port() {
+    let blur = json!({ "mode": "blur", "blurPct": 60, "edges": "balanced" });
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+        script.settings.insert(
+            keys::SETTINGS.to_string(),
+            Value::String(
+                json!({
+                    "cameraBackgrounds": { "camera:1": blur }, "cameraBackgroundMigration": 1
+                })
+                .to_string(),
+            ),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let saved = studio.snapshot().settings.studio;
+    let saved = saved.get("cameraBackgrounds").unwrap().clone();
+    let camera = studio.snapshot().sources.devices.devices[0].clone();
+    assert_eq!(saved["camera:1"]["cameraName"], json!(camera.name));
+
+    let moved = videorc_protocol::Device {
+        id: "camera:9".to_string(),
+        ..camera
+    };
+    use videorc_app_core::studio::camera_background::{
+        ResolvedCameraBackground, read_camera_background,
+    };
+    assert_eq!(
+        read_camera_background(Some("camera:9"), None, &[moved], Some(&saved)),
+        ResolvedCameraBackground::Effect(blur)
+    );
+}
+
+/// Camera Off closes the ready cameras too: the backend hears it with the whole
+/// list, so they are still chosen, and hears again when the camera is back on.
+#[tokio::test]
+async fn camera_off_goes_out_with_the_ready_list() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let sent = || {
+        let mut script = backend.script.lock().unwrap();
+        std::mem::take(&mut script.ready_lists)
+    };
+    sent();
+    for (camera, off) in [(None, json!(true)), (Some("camera:1"), Value::Null)] {
+        studio
+            .select_source_device(SourceKind::Camera, camera)
+            .await
+            .unwrap();
+        let lists = sent();
+        assert_eq!(lists.len(), 1, "{camera:?}");
+        assert_eq!(lists[0]["cameraOff"], off);
+        let ids: Vec<_> = lists[0]["cameras"].as_array().unwrap().iter().collect();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1]["cameraId"], "camera:2");
+    }
+    // Another pick tells nobody anything new about Off.
+    studio
+        .select_source_device(SourceKind::Camera, Some("camera:2"))
+        .await
+        .unwrap();
+    assert!(sent().iter().all(|list| list["cameraOff"].is_null()));
+}
+
+/// Two changes at once: the older list never arrives after the newer one.
+#[tokio::test]
+async fn ready_lists_arrive_in_the_order_they_were_made() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let before = backend.count("cameras.ready.set");
+    backend.with(|script| script.ready_gate = Some(gate.clone()));
+    let pick = |mode: &'static str| {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            studio
+                .apply_background_of(Some("camera:2"), &json!({ "mode": mode, "blurPct": 60 }))
+                .await
+        })
+    };
+    let first = pick("off");
+    eventually("the first list is on its way", || {
+        backend.count("cameras.ready.set") > before
+    })
+    .await;
+    let second = pick("blur");
+    eventually("the blur is saved", || {
+        studio
+            .snapshot()
+            .settings
+            .studio
+            .get("cameraBackgrounds")
+            .is_some_and(|all| all["camera:2"]["mode"] == "blur")
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(backend.count("cameras.ready.set"), before + 1);
+    gate.add_permits(1);
+    first.await.unwrap();
+    second.await.unwrap();
+    let script = backend.script.lock().unwrap();
+    let modes: Vec<&Value> = script
+        .ready_lists
+        .iter()
+        .map(|list| &list["cameras"][1]["background"]["mode"])
+        .collect();
+    assert_eq!(modes[modes.len() - 2..], ["off", "blur"]);
+}
+
 /// A stored scene, as the store holds it.
 fn stored_scene(backend: &Scripted, id: &str) -> Option<Value> {
     stored_json(backend, keys::SCENES)?["scenes"]
@@ -3848,6 +4860,142 @@ async fn apply(studio: &Arc<Studio<Scripted>>, id: &str) -> bool {
         .ok;
     settled(studio).await;
     ok
+}
+
+/// A look change (it lights no "Switching…", so the pickers stay open) is on
+/// its way with the sources it was sent with; `kind` is switched to `device`
+/// before it settles. The settings' sources once it has.
+async fn sources_after_a_pick_during_a_look_change(
+    kind: SourceKind,
+    device: Option<&str>,
+) -> Value {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| script.apply_gate = Some(gate.clone()));
+    let layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    let look = {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            let options = TransactionOptions {
+                quiet: true,
+                camera_look_only: true,
+                ..TransactionOptions::default()
+            };
+            studio.request_layout_transaction(layout, options).await
+        })
+    };
+    for _ in 0..400 {
+        if studio.snapshot().scenes.transaction_pending {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(studio.snapshot().scenes.transaction_pending);
+    studio.select_source_device(kind, device).await.unwrap();
+    gate.add_permits(10);
+    assert!(look.await.unwrap());
+    settled(&studio).await;
+    studio.snapshot().settings.capture_doc["sources"].clone()
+}
+
+#[tokio::test]
+async fn an_off_made_while_a_look_change_settles_stays_off() {
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Camera, None).await;
+    assert!(sources["cameraId"].is_null(), "{sources}");
+    assert_eq!(sources["cameraOff"], json!(true));
+    assert_eq!(sources["screenId"], "screen:screencapturekit:1");
+
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Capture, None).await;
+    assert!(sources["screenId"].is_null(), "{sources}");
+    assert_eq!(sources["captureOff"], json!(true));
+    assert_eq!(sources["cameraId"], "camera:1");
+
+    let sources = sources_after_a_pick_during_a_look_change(SourceKind::Microphone, None).await;
+    assert_eq!(sources["microphoneOff"], json!(true), "{sources}");
+}
+
+/// The preview takes a transaction's scene as committed only when the
+/// settings ask for exactly what was committed; a difference would commit
+/// every layout change twice.
+#[tokio::test]
+async fn the_settings_scene_after_a_layout_change_is_the_one_committed() {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({"layoutPreset": "screen-camera", "cameraShape": "circle"});
+    let (_, studio) = scenes_studio(config).await;
+    let committed = |seen: u64| {
+        let commit = studio.snapshot().scenes.layout_commit.expect("a commit");
+        assert!(commit.revision > seen);
+        assert_eq!(
+            preview_scene_request(&studio.snapshot(), false),
+            Some(commit.scene.clone())
+        );
+        commit
+    };
+    let mut seen = 0;
+    for id in ["default-screen-only", "default-screen-camera"] {
+        assert!(apply(&studio, id).await);
+        seen = committed(seen).revision;
+    }
+    // The same layout again, another one, and the vertical canvas.
+    for preset in ["screen-camera", "side-by-side", "vertical-split"] {
+        assert!(studio.apply_layout_preset(preset).await);
+        settled(&studio).await;
+        seen = committed(seen).revision;
+    }
+    let background = json!({"mode": "blur", "blurPct": 70, "edges": "balanced"});
+    assert!(studio.apply_camera_background(&background).await);
+    settled(&studio).await;
+    assert!(committed(seen).scene.layout.camera_background.is_some());
+}
+
+/// A follower that looks only before and after a layout change still sees
+/// the settled scene and its commit together, so it isn't committed twice.
+#[tokio::test]
+async fn a_layout_change_seen_only_once_settled_is_adopted() {
+    let (_, studio) = scenes_studio(capture_config_with_camera()).await;
+    let before = studio.snapshot();
+    let mut follow = SceneFollow::new(&before, preview_scene_request(&before, false));
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    let after = studio.snapshot();
+    let request = preview_scene_request(&after, false);
+    let step = follow.next(&after, false, request.as_ref());
+    assert!(matches!(step, FollowStep::Adopt(_)), "{step:?}");
+    assert_eq!(
+        follow.next(&after, false, request.as_ref()),
+        FollowStep::Nothing
+    );
+}
+
+/// A switch that fails reads the scene back; one that still shows a source
+/// switched off a moment before never switches it back on.
+#[tokio::test]
+async fn a_failed_switch_never_undoes_an_off() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    assert!(studio.apply_layout_preset("screen-camera").await);
+    settled(&studio).await;
+    let shown = landed_scene(&layout_commits(&backend)[0].1);
+    assert_eq!(shown["sources"].as_array().unwrap().len(), 2, "{shown}");
+    for kind in [SourceKind::Camera, SourceKind::Capture] {
+        studio.select_source_device(kind, None).await.unwrap();
+    }
+    backend.with(|script| {
+        script.scene_get = Some(shown);
+        script.apply_failures.push_back((
+            RpcError::new("scene.layout.apply_preview", "request-outcome-unknown", ""),
+            false,
+        ));
+    });
+    let layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    assert!(
+        !studio
+            .request_layout_transaction(layout, TransactionOptions::default())
+            .await
+    );
+    settled(&studio).await;
+    let sources = studio.snapshot().settings.capture_doc["sources"].clone();
+    assert!(sources["cameraId"].is_null(), "{sources}");
+    assert!(sources["screenId"].is_null(), "{sources}");
 }
 
 #[tokio::test]
@@ -3925,6 +5073,326 @@ async fn a_switch_while_recording_goes_live_and_never_crosses_orientation() {
         studio.snapshot().settings.capture_doc["layout"]["layoutPreset"],
         "screen-only"
     );
+}
+
+/// The notice for a recording that keeps the picture it started with.
+fn fixed_picture_notice() -> (String, Option<String>) {
+    (
+        "Changing the scene isn't available on this recording. Stop and record again.".to_string(),
+        Some("scene-change-unavailable".to_string()),
+    )
+}
+
+/// A recording on FFmpeg's own whole-display graph (4K at 60 fps on a Mac):
+/// its file keeps the picture it started with.
+fn fixed_picture_recording(session_id: &str) -> RecordingStatus {
+    RecordingStatus {
+        accepts_live_scene_edits: Some(false),
+        ..status(RecordingState::Recording, Some(session_id))
+    }
+}
+
+/// While the file keeps the whole screen, nothing may look as if the picture
+/// changed: every way to another scene, layout, background or source is
+/// refused with the same short notice, nothing is sent or written, and the
+/// scene on stream stays the one in the file.
+#[tokio::test]
+async fn nothing_changes_the_scene_while_the_recordings_picture_is_fixed() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    // Something to undo once the recording runs.
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    assert!(studio.layout_undo_available());
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    let before = studio.snapshot();
+    let commits = layout_commits(&backend).len();
+    let written = backend.script.lock().unwrap().settings_sent.len();
+
+    // A click or a key, held down too: the notice keeps one id, so it never
+    // stacks. The other apply answers why (a deck, the phone, an agent).
+    for _ in 0..3 {
+        assert!(!studio.apply_saved_scene_by_id("default-screen-only").await);
+        assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+    }
+    let answer = studio
+        .apply_saved_scene("default-camera-only", None, ApplyOptions::default())
+        .await;
+    assert!(!answer.ok && !answer.superseded);
+    assert_eq!(answer.message, Some(fixed_picture_notice().0));
+    // A layout card, the orientation, the camera's shape and undo.
+    assert!(!studio.apply_layout_preset("camera-only").await);
+    assert!(!studio.switch_orientation(true).await);
+    assert!(
+        !studio
+            .apply_layout_patch(
+                json!({ "cameraShape": "circle" })
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            )
+            .await
+    );
+    assert!(!studio.undo_layout().await);
+    assert!(
+        studio.layout_undo_available(),
+        "undo waits for the next take"
+    );
+    // The camera's look and background, which are stored before a commit.
+    assert!(
+        !studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    assert!(
+        !studio
+            .apply_camera_look(None, json!({ "brightness": 0.2 }))
+            .await
+    );
+    // The scene's background.
+    assert!(studio.apply_working_background(None).await.is_err());
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 8]);
+
+    // A deck and the phone get the words, as they do for Hide screen.
+    for intent in [
+        json!({ "kind": "sceneApply", "sceneId": "default-screen-only" }),
+        json!({ "kind": "sceneApply", "layoutPreset": "camera-only" }),
+    ] {
+        assert_eq!(
+            press(&backend, &studio, intent).await,
+            refused_ack(&fixed_picture_notice().0)
+        );
+    }
+    let _ = said(&mut notices);
+
+    // Screen Off, another screen, the camera: the pickers say it themselves.
+    let screen = "Changing the screen isn't available on this recording. Stop and record again.";
+    let camera = "Changing the camera isn't available on this recording. Stop and record again.";
+    for (kind, device, words) in [
+        (SourceKind::Capture, None, screen),
+        (
+            SourceKind::Capture,
+            Some("window:screencapturekit:7"),
+            screen,
+        ),
+        (SourceKind::Camera, None, camera),
+    ] {
+        assert_eq!(studio.source_switch_reason(kind).as_deref(), Some(words));
+        assert_eq!(
+            studio.select_source_device(kind, device).await,
+            Err(words.to_string())
+        );
+        assert_eq!(
+            said(&mut notices),
+            [(words.to_string(), Some("source-switch-blocked".to_string()))]
+        );
+    }
+
+    // Nothing was asked of the backend, stored or shown.
+    assert_eq!(layout_commits(&backend).len(), commits);
+    assert_eq!(
+        backend.script.lock().unwrap().settings_sent.len(),
+        written,
+        "a refused change writes nothing"
+    );
+    let after = studio.snapshot();
+    assert_eq!(after.scenes.on_stream_id, before.scenes.on_stream_id);
+    assert_eq!(after.settings.capture_doc, before.settings.capture_doc);
+    assert!(!after.scenes.transaction_pending);
+
+    // Once it stopped, the same click lands.
+    assert!(studio.stop().await);
+    assert!(apply(&studio, "default-screen-only").await);
+}
+
+/// [`capture_config_with_camera`] at 4K and 60 fps, where a Mac's Clips ring
+/// records the display through FFmpeg itself.
+fn capture_config_4k60() -> Value {
+    let mut config = capture_config_with_camera();
+    config["video"] = json!({ "width": 3840, "height": 2160, "fps": 60, "bitrateKbps": 60000 });
+    config
+}
+
+/// Such a ring keeps the picture it started with, so Camera only ends it and
+/// starts another one. A clip saved then comes from the new ring, which never
+/// had the screen.
+#[tokio::test]
+async fn a_clip_saved_after_camera_only_comes_from_a_ring_without_the_screen() {
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    studio.set_clips_own_capture(true);
+    let ring = || {
+        Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })
+    };
+    backend.with(|script| {
+        script.start_answers = [ring(), ring()].into();
+        script.stop_answers = [Ok(status(RecordingState::Idle, None))].into();
+    });
+    studio.clips_due().await;
+    let save = async || {
+        studio.mark_clip(None).await;
+        let script = backend.script.lock().unwrap();
+        script.clips_show.last().expect("a clip")["layoutPreset"].clone()
+    };
+    assert_eq!(save().await, "screen-camera");
+
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    for _ in 0..40 {
+        if backend.count("session.start") > 1 {
+            break;
+        }
+        studio.clips_due().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(save().await, "camera-only");
+    assert_eq!(backend.count("session.stop"), 1, "the old ring ended");
+    assert_eq!(backend.count("session.start"), 2, "one new ring");
+}
+
+/// With only Clips running the streamer is idle. The backend says the same
+/// about the ring's picture (4K at 60 fps on a Mac), but nothing is refused:
+/// the Preview follows, and the ring starts again with the new picture.
+#[tokio::test]
+async fn a_clips_ring_with_a_fixed_picture_refuses_nothing() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    let (backend, studio, _) = clips_studio(capture_config_4k60()).await;
+    backend.with(|script| {
+        script.start_answers = [Ok(RecordingStatus {
+            accepts_live_scene_edits: Some(false),
+            ..ring_session()
+        })]
+        .into();
+    });
+    studio.clips_due().await;
+    let status = studio.snapshot().session.status;
+    assert!(status.replay_only && status.accepts_live_scene_edits == Some(false));
+    let mut notices = studio.notices();
+
+    assert!(apply(&studio, "default-screen-only").await);
+    assert!(studio.apply_layout_preset("camera-only").await);
+    settled(&studio).await;
+    assert!(studio.undo_layout().await);
+    settled(&studio).await;
+    assert!(
+        studio
+            .apply_camera_background(&json!({ "mode": "blur", "blurPct": 80 }))
+            .await
+    );
+    settled(&studio).await;
+    assert!(studio.apply_working_background(None).await.is_ok());
+    settled(&studio).await;
+    for kind in [SourceKind::Capture, SourceKind::Camera] {
+        assert!(
+            studio
+                .source_switch_reason(kind)
+                .is_none_or(|reason| !reason.contains("on this recording")),
+            "{kind:?}"
+        );
+    }
+    assert!(!said(&mut notices).contains(&fixed_picture_notice()));
+}
+
+/// Follow the app in front asks at every app change. It tells the streamer
+/// once per recording that the picture can't follow.
+#[tokio::test]
+async fn follow_says_once_that_a_fixed_picture_cannot_follow() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    for _ in 0..3 {
+        let answer = studio
+            .apply_saved_scene(
+                "default-screen-only",
+                None,
+                ApplyOptions {
+                    origin_follow: true,
+                    ..ApplyOptions::default()
+                },
+            )
+            .await;
+        assert!(!answer.ok);
+    }
+    assert_eq!(said(&mut notices), [fixed_picture_notice()]);
+    assert!(layout_commits(&backend).is_empty());
+}
+
+/// A scene asked for while the recording starts waits for the start's
+/// answer. When that says the picture is fixed, the scene is refused too.
+#[tokio::test]
+async fn a_switch_during_the_start_is_refused_once_the_picture_is_fixed() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.start_gate = Some(gate.clone());
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")));
+    });
+    let mut notices = studio.notices();
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    while backend.count("session.start") == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let switching = tokio::spawn({
+        let studio = studio.clone();
+        async move {
+            studio
+                .apply_saved_scene("default-camera-only", None, ApplyOptions::default())
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.add_permits(1);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    let answer = switching.await.unwrap();
+    assert!(!answer.ok);
+    assert_eq!(answer.message, Some(fixed_picture_notice().0));
+    assert!(said(&mut notices).contains(&fixed_picture_notice()));
+    assert!(layout_commits(&backend).is_empty());
+}
+
+/// The backend refuses too, for a change the Studio let through: the same
+/// notice, never "Couldn't switch the scene. Try again."
+#[tokio::test]
+async fn the_backends_own_refusal_reads_the_same() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    backend.with(|script| {
+        for _ in 0..2 {
+            script.apply_failures.push_back((
+                RpcError::new(
+                    "scene.layout.apply_live",
+                    "scene-change-refused",
+                    fixed_picture_notice().0,
+                ),
+                false,
+            ));
+        }
+    });
+    let on_stream = studio.snapshot().scenes.on_stream_id;
+    assert!(!apply(&studio, "default-screen-only").await);
+    let said = said(&mut notices);
+    assert!(!said.is_empty());
+    assert!(said.iter().all(|notice| *notice == fixed_picture_notice()));
+    assert_eq!(studio.snapshot().scenes.on_stream_id, on_stream);
 }
 
 /// The preview feed's idle reload confirms with the mark of the snapshot it
@@ -4218,7 +5686,6 @@ async fn a_screen_pick_changes_the_screen_of_the_scene_on_stream() {
 /// leaves the scene on stream: it is that scene's screen, and the capture's.
 #[tokio::test]
 async fn an_idle_screen_pick_is_the_screen_of_the_scene_on_stream() {
-    use videorc_app_core::studio::source_selection::SourceKind;
     let backend = Scripted::new();
     backend.with(|script| {
         script.device_ids = Some(vec![
@@ -4272,7 +5739,6 @@ async fn an_idle_screen_pick_is_the_screen_of_the_scene_on_stream() {
 /// list); Off starts none.
 #[tokio::test]
 async fn an_idle_screen_pick_moves_the_screen_capture_to_the_pick() {
-    use videorc_app_core::studio::source_selection::SourceKind;
     const WINDOW: &str = "window:screencapturekit:7";
     let backend = Scripted::new();
     backend.with(|script| {
@@ -4332,11 +5798,412 @@ async fn an_idle_screen_pick_moves_the_screen_capture_to_the_pick() {
     assert_eq!(backend.count("preview.screen.start"), 2);
 }
 
+/// Screen Off ends the capture itself, not only its place in the scene: it
+/// used to run on until Videorc was restarted. On starts it again. A scene
+/// that shows no screen keeps it (plan 231 D18).
+#[tokio::test]
+async fn an_idle_screen_off_ends_the_capture_and_on_starts_it_again() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("the pick lands");
+    let started = backend.count("preview.screen.start");
+    assert_eq!(backend.count("preview.screen.stop"), 0);
+
+    studio
+        .select_source_device(SourceKind::Capture, None)
+        .await
+        .expect("Off lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(backend.count("preview.screen.start"), started);
+
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("On lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(backend.count("preview.screen.start"), started + 1);
+
+    // Camera only keeps the running capture for the switch back.
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("camera-only");
+        })
+        .await
+        .expect("the layout lands");
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+}
+
+/// The screen of [`scene`].
+const SCENE_SCREEN: &str = "screen-fixture";
+
+/// A Studio whose scene shows `screen:screencapturekit:1`, beside a second one.
+async fn studio_with_a_screen(config: Value) -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec![
+            "camera:1".to_string(),
+            "screen:screencapturekit:1".to_string(),
+            "screen:screencapturekit:2".to_string(),
+        ]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(config.to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    (backend, studio)
+}
+
+/// W162: a screen hidden in its scene has no capture: Hide ends it, nothing
+/// brings it back while it is hidden, and Show starts the same screen again.
+#[tokio::test]
+async fn a_screen_its_scene_hides_has_no_capture_and_show_starts_the_same_one() {
+    let (backend, studio) = studio_with_a_screen(capture_config_with_camera()).await;
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({
+                "state": "live", "sourceId": "screen:screencapturekit:1", "sourceKind": "screen"
+            }),
+        })
+        .await;
+
+    assert!(studio.set_source_visible(SCENE_SCREEN, false).await);
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+
+    // The "live" from before the end, a launch, and a recording.
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    studio.start_scene_captures().await;
+    assert_eq!(backend.count("preview.screen.start"), 1);
+
+    assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("preview.screen.start"), 2);
+    let script = backend.script.lock().unwrap();
+    let shown = script.screen_starts.last().unwrap();
+    assert_eq!(
+        shown.sources.screen_id.as_deref(),
+        Some("screen:screencapturekit:1")
+    );
+    assert_eq!(shown.protected_overlay_window_ids, vec![40]);
+}
+
+/// W162: launched with the screen hidden, neither the launch nor a recording
+/// opens it; with separate files on, the Screen file still needs it, and a
+/// change of the windows to leave out still reaches its capture.
+#[tokio::test]
+async fn a_hidden_screen_stays_closed_at_launch_and_through_a_recording() {
+    for (separate_files, starts) in [(false, 0), (true, 2)] {
+        let mut config = capture_config_with_camera();
+        config["layout"] = json!({ "sourceVisibility": { "camera": true, "capture": false } });
+        config["separateSourceRecordings"] =
+            json!({ "enabled": separate_files, "keepCombined": true });
+        let (backend, studio) = studio_with_a_screen(config).await;
+        studio.start_scene_captures().await;
+        assert_eq!(backend.count("preview.screen.start"), 0);
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        studio.set_protected_overlay_window_ids(vec![40]).await;
+        assert_eq!(
+            backend.count("preview.screen.start"),
+            starts,
+            "separate files: {separate_files}"
+        );
+    }
+}
+
+/// W162: Record pressed while a Hide is on its way starts with the screen
+/// hidden, and a Show pressed once the start is sent changes nothing.
+#[tokio::test]
+async fn a_start_records_the_hide_before_it_and_refuses_the_show_after_it() {
+    let (backend, studio) = studio_with_a_screen(capture_config_with_camera()).await;
+    let hide_gate = Arc::new(Semaphore::new(0));
+    let start_gate = Arc::new(Semaphore::new(0));
+    backend.with(|script| {
+        script.visibility_gate = Some(hide_gate.clone());
+        script.start_gate = Some(start_gate.clone());
+    });
+    let hiding = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, false).await }
+    });
+    until_count(&backend, "scene.source.visibility.update", 1).await;
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(studio.snapshot().session.start_pending);
+    assert_eq!(backend.count("session.start"), 0, "waits for the Hide");
+
+    hide_gate.add_permits(1);
+    assert!(hiding.await.unwrap());
+    until_count(&backend, "session.start", 1).await;
+    let mut notices = studio.notices();
+    assert!(!studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("scene.source.visibility.update"), 1);
+    assert!(notices.try_recv().is_ok(), "says that it is locked");
+
+    start_gate.add_permits(1);
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    let script = backend.script.lock().unwrap();
+    let layout = serde_json::to_value(&script.started_with[0].layout).unwrap();
+    assert_eq!(layout["sourceVisibility"]["capture"], json!(false));
+}
+
+/// W162: a screen that went away while it was hidden stays hidden: Show never
+/// puts the one standing in for it on the picture.
+#[tokio::test]
+async fn show_never_starts_a_screen_that_stands_in_for_the_hidden_one() {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({ "sourceVisibility": { "camera": true, "capture": false } });
+    config["sources"]["screenId"] = json!("screen:screencapturekit:2");
+    config["sources"]["wantedScreenId"] = json!("screen:screencapturekit:9");
+    config["sources"]["wantedScreenName"] = json!("Desk display");
+    let (backend, studio) = studio_with_a_screen(config).await;
+    let mut notices = studio.notices();
+    assert!(!studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    let said: Vec<_> = std::iter::from_fn(|| notices.try_recv().ok())
+        .filter_map(|command| command.notice().cloned())
+        .map(|notice| (notice.title, notice.description))
+        .collect();
+    assert_eq!(
+        said,
+        [(
+            "Couldn't show the screen".to_string(),
+            Some("Your screen isn't connected. Reconnect it or choose another.".to_string())
+        )]
+    );
+}
+
+/// Waits for the `count`th `method` call.
+async fn until_count(backend: &Scripted, method: &str, count: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend.count(method) < count {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{method} was not called {count} time(s)"));
+}
+
+/// The backend's word that the capture ended comes a moment after Off. A
+/// window hidden in that moment (Notes, the Blind spots outline) must not
+/// restart the capture from the old "live" status. Camera only still takes it.
+#[tokio::test]
+async fn a_window_hidden_right_after_screen_off_restarts_no_capture() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("the pick lands");
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.screen.status".to_string(),
+            payload: json!({"state": "live", "sourceKind": "screen", "sourceId": SCREEN}),
+        })
+        .await;
+    // Camera only keeps its capture, and that one takes the list.
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("camera-only");
+        })
+        .await
+        .expect("the layout lands");
+    let starts = backend.count("preview.screen.start");
+    studio.set_protected_overlay_window_ids(vec![40]).await;
+    assert_eq!(backend.count("preview.screen.start"), starts + 1);
+
+    // Off, and no word from the backend yet.
+    studio
+        .select_source_device(SourceKind::Capture, None)
+        .await
+        .expect("Off lands");
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    studio.set_protected_overlay_window_ids(vec![40, 41]).await;
+    assert_eq!(backend.count("preview.screen.start"), starts + 1);
+
+    // On again: the start carries the newest list.
+    studio
+        .select_source_device(SourceKind::Capture, Some(SCREEN))
+        .await
+        .expect("On lands");
+    studio
+        .update_capture_config(|config| {
+            config["layout"]["layoutPreset"] = json!("screen-camera");
+        })
+        .await
+        .expect("the layout lands");
+    studio.start_scene_captures().await;
+    let script = backend.script.lock().unwrap();
+    let last = script.screen_starts.last().expect("a start");
+    assert_eq!(last.protected_overlay_window_ids, vec![40, 41]);
+}
+
+/// Off, then On at once, while the first start still hangs: On's start waits
+/// until Off's stop is answered, so the late stop never ends the capture On
+/// (or a Record right after it) just started.
+#[tokio::test]
+async fn a_late_stop_never_ends_the_capture_on_started() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    let (start, stop) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.screen_start_waits = Some(start.clone());
+        script.screen_stop_waits = Some(stop.clone());
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let pick = |device: Option<&'static str>| {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            studio
+                .select_source_device(SourceKind::Capture, device)
+                .await
+        })
+    };
+    let first = pick(Some(SCREEN));
+    until_count(&backend, "preview.screen.start", 1).await;
+    let off = pick(None);
+    until_count(&backend, "preview.screen.stop", 1).await;
+    let on = pick(Some(SCREEN));
+    backend.with(|script| script.screen_start_waits = None);
+    start.notify_one();
+    first.await.unwrap().expect("the first pick lands");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        backend.count("preview.screen.start"),
+        1,
+        "On waits for the stop"
+    );
+    backend.with(|script| script.screen_stop_waits = None);
+    stop.notify_one();
+    off.await.unwrap().expect("Off lands");
+    on.await.unwrap().expect("On lands");
+    let last = backend
+        .calls()
+        .into_iter()
+        .rfind(|call| call.starts_with("preview.screen."));
+    assert_eq!(last.as_deref(), Some("preview.screen.start"));
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+}
+
+/// A recording owns its captures: an idle pick or refresh that ran late, or
+/// waited behind another start, neither starts nor ends one then.
+#[tokio::test]
+async fn a_running_recording_keeps_its_screen_capture_to_itself() {
+    const SCREEN: &str = "screen:screencapturekit:1";
+    for off in [false, true] {
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+            let mut config = capture_config_with_camera();
+            config["sources"]["screenId"] = json!(SCREEN);
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(config.to_string()),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        if off {
+            studio
+                .update_capture_config(|config| {
+                    config["sources"]["captureOff"] = json!(true);
+                    config["sources"]["screenId"] = Value::Null;
+                })
+                .await
+                .expect("Off lands");
+        }
+        let starts = backend.count("preview.screen.start");
+        studio.start_scene_captures().await;
+        assert_eq!(backend.count("preview.screen.start"), starts, "off: {off}");
+        assert_eq!(backend.count("preview.screen.stop"), 0, "off: {off}");
+    }
+}
+
+/// Off while the capture is still starting (a share dialog can keep it there
+/// for as long as nobody answers) does not wait for that start.
+#[tokio::test]
+async fn screen_off_does_not_wait_for_a_start_that_hangs() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    const SCREEN: &str = "screen:screencapturekit:1";
+    let backend = Scripted::new();
+    let release = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| {
+        script.device_ids = Some(vec!["camera:1".to_string(), SCREEN.to_string()]);
+        script.screen_start_waits = Some(release.clone());
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture_config_with_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let picking = {
+        let studio = studio.clone();
+        tokio::spawn(async move {
+            studio
+                .select_source_device(SourceKind::Capture, Some(SCREEN))
+                .await
+        })
+    };
+    until_count(&backend, "preview.screen.start", 1).await;
+    let turning_off = {
+        let studio = studio.clone();
+        tokio::spawn(async move { studio.select_source_device(SourceKind::Capture, None).await })
+    };
+    until_count(&backend, "preview.screen.stop", 1).await;
+    release.notify_one();
+    picking.await.unwrap().expect("the pick lands");
+    turning_off.await.unwrap().expect("Off lands");
+    // Whatever the start left behind is off too.
+    assert!(backend.count("preview.screen.stop") >= 1);
+    assert_eq!(backend.count("preview.screen.start"), 1);
+}
+
 /// The idle reload only commits the scene. The camera's capture must follow
 /// the pick too, just as Electron's ensureNativePreviewCamera does.
 #[tokio::test]
 async fn an_idle_camera_pick_moves_the_camera_capture_to_the_pick() {
-    use videorc_app_core::studio::source_selection::SourceKind;
     let backend = Scripted::new();
     backend.with(|script| {
         script.device_ids = Some(vec![
@@ -4398,7 +6265,6 @@ async fn an_idle_camera_pick_moves_the_camera_capture_to_the_pick() {
 
 #[tokio::test]
 async fn an_idle_camera_pick_respects_screen_only_and_unavailable_cameras() {
-    use videorc_app_core::studio::source_selection::SourceKind;
     let mut config = capture_config_with_camera();
     config["layout"] = json!({"layoutPreset": "screen-only"});
     let (backend, studio) = scenes_studio(config).await;
@@ -5340,6 +7206,96 @@ async fn the_ring_reloads_a_committed_scene_that_left_out_its_camera() {
     );
 }
 
+/// A Studio with a screen, the camera off and a working background, whose
+/// backend was ended and came back: the bootstrap read the new backend's
+/// default scene (no source), and the event of the scene the Preview
+/// committed since is still queued behind the bootstrap's later reads.
+async fn restarted_studio_with_a_stale_scene() -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let mut config = capture_config_with_camera();
+    config["sources"] = json!({
+        "cameraOff": true,
+        "screenId": "screen:screencapturekit:1", "screenName": "screen:screencapturekit:1"
+    });
+    let (backend, studio, _) = clips_studio(config).await;
+    let background = json!({
+        "assetId": "live-silk-satin",
+        "managedAssetPath": "videorc-asset://background/live-silk-satin.webp",
+        "fit": "fill",
+        "scale": 100,
+        "offsetX": 0,
+        "offsetY": 0,
+        "blurPx": 0,
+        "dimPercent": 0,
+        "saturationPercent": 100,
+        "vignettePercent": 0,
+        "visibilityPercent": 20
+    });
+    let mut committed = serde_json::to_value(scene()).unwrap();
+    committed["sources"][0]["deviceId"] = json!("screen:screencapturekit:1");
+    committed["background"] = background.clone();
+    assert!(studio.set_working_background(Some(&background)).await);
+    settled(&studio).await;
+
+    studio
+        .handle_event(BackendEvent::ConnectionClosed {
+            reason: "the backend ended".to_string(),
+        })
+        .await;
+    backend.with(|script| {
+        script.scene_never_committed = true;
+        script.scene_load = Some(json!({"sceneRevision": 99, "scene": committed}));
+        script.scene_loads.clear();
+        script.started_with.clear();
+    });
+    studio.handle_event(ready()).await;
+    assert!(
+        studio
+            .snapshot()
+            .sources
+            .scene
+            .is_some_and(|scene| scene.sources.is_empty()),
+        "the Studio holds the new backend's default scene"
+    );
+    (backend, studio)
+}
+
+fn assert_starts_with_the_screen(started: &StartSessionParams) {
+    let sent = started.scene.as_ref().expect("the start carries the scene");
+    assert!(
+        sent.sources
+            .iter()
+            .any(|source| source.device_id.as_deref() == Some("screen:screencapturekit:1")),
+        "the start's scene holds the selected screen: {:?}",
+        sent.sources
+    );
+    assert!(sent.background.is_some(), "and the working background");
+}
+
+/// Issue #3322 (0.39.12 on a Windows PC): after a backend restart the Clips
+/// ring started with the new backend's default scene, so the Preview and the
+/// ring's minute showed the background without the screen until a scene
+/// switch or a Record.
+#[tokio::test]
+async fn after_a_backend_restart_the_ring_starts_with_the_screen() {
+    let (backend, studio) = restarted_studio_with_a_stale_scene().await;
+    studio.clips_due().await;
+    let script = backend.script.lock().unwrap();
+    assert_eq!(script.started_with.len(), 1, "the ring starts");
+    assert!(script.started_with[0].replay.is_some());
+    assert_starts_with_the_screen(&script.started_with[0]);
+}
+
+/// The same stale copy with Record pressed before the queued scene event.
+#[tokio::test]
+async fn after_a_backend_restart_a_record_starts_with_the_screen() {
+    let (backend, studio) = restarted_studio_with_a_stale_scene().await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let script = backend.script.lock().unwrap();
+    assert_eq!(script.started_with.len(), 1);
+    assert!(script.started_with[0].output.record_enabled);
+    assert_starts_with_the_screen(&script.started_with[0]);
+}
+
 /// L6's preview-check-invisible on c54b5bb6d: with no screen preview
 /// started at idle, the backend refused the ring three times ("the screen
 /// preview source(s) produced no frames") and the ring gave up. The ring's
@@ -5691,7 +7647,12 @@ async fn a_background_pick_is_the_cameras_and_every_commit_carries_it() {
     assert!(studio.apply_camera_background(&blur).await);
     settled(&studio).await;
     let settings = stored_json(&backend, keys::SETTINGS).unwrap();
-    assert_eq!(settings["cameraBackgrounds"]["camera:1"], blur);
+    assert_eq!(
+        videorc_app_core::studio::camera_background::normalize_camera_background(
+            settings["cameraBackgrounds"].get("camera:1")
+        ),
+        Some(blur.clone())
+    );
     assert_eq!(settings["cameraBackgroundMigration"], 1);
     let commits = layout_commits(&backend);
     let (_, params) = commits.last().expect("the pick commits");
@@ -5716,6 +7677,117 @@ async fn a_background_pick_is_the_cameras_and_every_commit_carries_it() {
             .get("cameraBackground")
             .is_none()
     );
+}
+
+/// The backend keeps the effect of a camera whose id changed until it hears
+/// Off, so there Off is said out loud, in every commit.
+#[tokio::test]
+async fn a_camera_with_two_ids_says_off_out_loud() {
+    let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+    let mut list = devices(&["camera:1", "screen:screencapturekit:1"]);
+    list.devices[0].alternate_id = Some("camera:0".to_string());
+    studio
+        .handle_event(BackendEvent::DevicesChanged(Box::new(list)))
+        .await;
+    settled(&studio).await;
+
+    let off = json!({"mode": "off", "blurPct": 70, "edges": "balanced"});
+    assert!(studio.apply_camera_background(&off).await);
+    settled(&studio).await;
+    let sent = |backend: &Scripted| {
+        layout_commits(backend).last().unwrap().1["layout"]["cameraBackground"].clone()
+    };
+    assert_eq!(sent(&backend), off);
+    assert!(apply(&studio, "default-screen-only").await);
+    assert_eq!(sent(&backend), off);
+    let stored = stored_json(&backend, keys::CAPTURE_CONFIG).unwrap();
+    assert!(stored["layout"].get("cameraBackground").is_none());
+}
+
+/// Off saved while nothing went to the backend: the next Preview reload and
+/// the next start say it, for a camera with two ids only.
+#[tokio::test]
+async fn a_start_says_an_off_no_change_has_told() {
+    let off = json!({"mode": "off", "blurPct": 70, "edges": "balanced"});
+    for other_id in [None, Some("camera:0".to_string())] {
+        let (backend, studio) = scenes_studio(capture_config_with_camera()).await;
+        let mut list = devices(&["camera:1", "screen:screencapturekit:1"]);
+        list.devices[0].alternate_id = other_id.clone();
+        studio
+            .handle_event(BackendEvent::DevicesChanged(Box::new(list)))
+            .await;
+        settled(&studio).await;
+        studio
+            .update_studio_settings(|settings| {
+                let mut saved = off.clone();
+                saved["coversIds"] = json!(["camera:1", "camera:0"]);
+                settings.set("cameraBackgrounds", json!({ "camera:1": saved }));
+            })
+            .await
+            .unwrap();
+        let said = |layout: &videorc_protocol::LayoutSettings| {
+            let layout = serde_json::to_value(layout).unwrap();
+            layout["cameraBackground"]["mode"] == "off"
+        };
+        let reload = videorc_app_core::studio::preview_scene::preview_scene_request(
+            &studio.snapshot(),
+            false,
+        )
+        .expect("an idle Preview reloads");
+        assert_eq!(said(&reload.layout), other_id.is_some(), "the reload");
+        studio.start_recording().await;
+        let started = backend.script.lock().unwrap().started_with.clone();
+        let start = started.last().expect("a start");
+        assert_eq!(said(&start.layout), other_id.is_some(), "the start");
+    }
+}
+
+/// The streamer's camera has a blur, and an identical one is plugged in: the
+/// camera is listed under another id, which has an old Off. Every way out of
+/// the app goes on with the blur, in both directions.
+#[tokio::test]
+async fn a_twin_plugged_in_never_uncovers_the_main_camera() {
+    let blur = json!({"mode": "blur", "blurPct": 60, "edges": "balanced"});
+    let old_off = json!({"mode": "off", "blurPct": 70, "edges": "balanced"});
+    let legacy = "camera:windows-dshow:5553422043616d657261";
+    let twin = "camera:windows-dshow:5553422043616d657261~1111111111111111";
+    for (saved, now) in [(legacy, twin), (twin, legacy)] {
+        let (backend, studio) = scenes_studio(json!({
+            "recordEnabled": true,
+            "layout": {"layoutPreset": "camera-only"},
+            "sources": {"cameraId": saved, "cameraName": saved},
+        }))
+        .await;
+        studio
+            .handle_event(BackendEvent::DevicesChanged(Box::new(devices(&[saved]))))
+            .await;
+        settled(&studio).await;
+        studio
+            .update_studio_settings(|settings| {
+                settings.set("cameraBackgrounds", json!({ saved: blur, now: old_off }));
+            })
+            .await
+            .unwrap();
+        let mut list = devices(&[now, "camera:another"]);
+        list.devices[0].alternate_id = Some(saved.to_string());
+        studio
+            .handle_event(BackendEvent::DevicesChanged(Box::new(list)))
+            .await;
+        settled(&studio).await;
+
+        let snapshot = studio.snapshot();
+        assert_eq!(snapshot.settings.capture_doc["sources"]["cameraId"], now);
+        let blurred = |layout: &videorc_protocol::LayoutSettings| {
+            serde_json::to_value(layout).unwrap()["cameraBackground"]["mode"] == "blur"
+        };
+        let reload =
+            videorc_app_core::studio::preview_scene::preview_scene_request(&snapshot, false)
+                .expect("an idle Preview reloads");
+        assert!(blurred(&reload.layout), "the reload, {saved}");
+        studio.start_recording().await;
+        let started = backend.script.lock().unwrap().started_with.clone();
+        assert!(blurred(&started.last().expect("a start").layout), "{saved}");
+    }
 }
 
 #[tokio::test]
@@ -6197,7 +8269,6 @@ fn loads(backend: &Scripted) -> Vec<Value> {
 /// the pick; with the editor closed the preview feed's idle reload does.
 #[tokio::test]
 async fn an_idle_pick_in_the_scene_editor_loads_the_scene() {
-    use videorc_app_core::studio::source_selection::SourceKind;
     let backend = Scripted::new();
     backend.with(|script| {
         script.device_ids = Some(vec![
@@ -9517,7 +11588,6 @@ async fn a_screen_only_or_camera_off_scene_starts_no_camera_at_launch() {
 
 #[tokio::test]
 async fn a_camera_pick_after_launch_is_not_started_again_by_the_launch() {
-    use videorc_app_core::studio::source_selection::SourceKind;
     let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
     backend.with(|script| {
         script.device_ids = Some(vec![
@@ -10355,4 +12425,1817 @@ async fn a_room_start_asks_the_rooms_reasons_again_before_it_sends() {
         "This show is already live."
     );
     assert!(!studio.cloud_now().room_start_pending);
+}
+
+const NO_CAMERA_FRAMES_REFUSAL: &str = "Cannot start: the camera preview source(s) produced no frames, so the recording would not match the preview. Re-select the source (or restart the app) and try again.";
+
+/// Issue #3418: pressing Record while the startup performance check holds the
+/// scene (so launch captures never started the camera) starts the cold, slow
+/// camera and waits for its first frame before `session.start`.
+#[tokio::test(start_paused = true)]
+async fn record_during_performance_check_starts_cold_slow_camera_and_waits_for_first_frame() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (backend, studio, workspace) = launch_studio(screen_and_camera()).await;
+    let camera_has_frame = Arc::new(AtomicBool::new(false));
+    backend.with(|script| {
+        script.performance_get = Some(json!({
+            "running": true,
+            "stale": false,
+            "result": null
+        }));
+        script.require_camera_frame_for_start = Some(camera_has_frame.clone());
+        // Windows replies at admission (`starting`, 0 frames) while DirectShow
+        // opens the cold camera in the background.
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "starting",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "updatedAt": "2026-12-24T02:15:11Z",
+        })));
+    });
+    studio.handle_event(ready()).await;
+    // Simulate a running performance check holding launch captures back.
+    studio
+        .run_performance_check(videorc_protocol::PerformanceCheckRunParams {
+            ceiling_width: 1920,
+            ceiling_height: 1080,
+            ceiling_fps: 30,
+            separate_source_recordings: false,
+        })
+        .await
+        .expect("performance check starts");
+    workspace.send(true).unwrap();
+    assert!(studio.snapshot().performance.hold);
+    tokio::time::advance(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        backend.count("preview.camera.start"),
+        0,
+        "launch captures stay quiet while the performance check holds the scene"
+    );
+
+    // Cold webcam takes 3.8 s after `preview.camera.start` to deliver frame 1.
+    let driver_backend = backend.clone();
+    let driver_studio = studio.clone();
+    let frame_flag = camera_has_frame.clone();
+    let camera_task = tokio::spawn(async move {
+        while driver_backend.count("preview.camera.start") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(3800)).await;
+        frame_flag.store(true, Ordering::Release);
+        driver_studio
+            .handle_event(BackendEvent::Untyped {
+                event: "preview.camera.status".to_string(),
+                payload: json!({
+                    "state": "live",
+                    "cameraId": "camera:1",
+                    "framesCaptured": 1,
+                    "sequence": 1,
+                    "updatedAt": "2026-12-24T02:15:15Z",
+                }),
+            })
+            .await;
+    });
+
+    let started = tokio::time::Instant::now();
+    let outcome = studio.start_recording().await;
+    let waited = started.elapsed();
+    camera_task.abort();
+
+    assert_eq!(outcome, StartOutcome::Started);
+    assert_eq!(backend.count("preview.camera.start"), 1);
+    assert!(
+        waited >= std::time::Duration::from_millis(3800),
+        "must wait for the slow camera's first frame, waited {waited:?}"
+    );
+    let calls = backend.calls();
+    let cam_pos = calls
+        .iter()
+        .position(|call| call == "preview.camera.start")
+        .expect("camera started");
+    let start_pos = calls
+        .iter()
+        .position(|call| call == "session.start")
+        .expect("session started");
+    assert!(
+        cam_pos < start_pos,
+        "camera must start before session.start"
+    );
+}
+
+/// macOS AVFoundation returns `live` from `preview.camera.start` with
+/// `framesCaptured: 0` before the first sample buffer arrives. A cold 3.5 s
+/// camera must still be waited for before `session.start`.
+#[tokio::test(start_paused = true)]
+async fn record_waits_when_live_camera_has_not_delivered_its_first_frame_yet() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let backend = Scripted::new();
+    let camera_has_frame = Arc::new(AtomicBool::new(false));
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.require_camera_frame_for_start = Some(camera_has_frame.clone());
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "live",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "updatedAt": "2026-12-24T02:15:11Z",
+        })));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    let driver_backend = backend.clone();
+    let driver_studio = studio.clone();
+    let frame_flag = camera_has_frame.clone();
+    let camera_task = tokio::spawn(async move {
+        while driver_backend.count("preview.camera.start") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        frame_flag.store(true, Ordering::Release);
+        driver_studio
+            .handle_event(BackendEvent::Untyped {
+                event: "preview.camera.status".to_string(),
+                payload: json!({
+                    "state": "live",
+                    "cameraId": "camera:1",
+                    "framesCaptured": 1,
+                    "sequence": 1,
+                    "updatedAt": "2026-12-24T02:15:15Z",
+                }),
+            })
+            .await;
+    });
+
+    let outcome = studio.start_recording().await;
+    camera_task.abort();
+
+    assert_eq!(outcome, StartOutcome::Started);
+    assert_eq!(backend.count("preview.camera.start"), 1);
+}
+
+/// Record pressed right after launch when the camera is already `starting`
+/// waits for its first frame without sending a duplicate `preview.camera.start`.
+#[tokio::test(start_paused = true)]
+async fn record_waits_for_already_starting_camera_without_duplicate_start() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let backend = Scripted::new();
+    let camera_has_frame = Arc::new(AtomicBool::new(false));
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.require_camera_frame_for_start = Some(camera_has_frame.clone());
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.camera.status".to_string(),
+            payload: json!({
+                "state": "starting",
+                "cameraId": "camera:1",
+                "framesCaptured": 0,
+                "updatedAt": "2026-12-24T02:15:10Z",
+            }),
+        })
+        .await;
+
+    let driver_studio = studio.clone();
+    let frame_flag = camera_has_frame.clone();
+    let camera_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+        frame_flag.store(true, Ordering::Release);
+        driver_studio
+            .handle_event(BackendEvent::Untyped {
+                event: "preview.camera.status".to_string(),
+                payload: json!({
+                    "state": "live",
+                    "cameraId": "camera:1",
+                    "framesCaptured": 1,
+                    "sequence": 1,
+                    "updatedAt": "2026-12-24T02:15:13Z",
+                }),
+            })
+            .await;
+    });
+
+    let outcome = studio.start_recording().await;
+    camera_task.abort();
+
+    assert_eq!(outcome, StartOutcome::Started);
+    assert_eq!(
+        backend.count("preview.camera.start"),
+        0,
+        "already-starting camera must not trigger a duplicate start"
+    );
+}
+
+/// Warm Record when the camera is already live with frames sends no extra
+/// `preview.camera.start`.
+#[tokio::test]
+async fn record_with_warm_live_camera_sends_no_extra_camera_start() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.camera.status".to_string(),
+            payload: json!({
+                "state": "live",
+                "cameraId": "camera:1",
+                "framesCaptured": 42,
+                "sequence": 42,
+                "updatedAt": "2026-12-24T02:15:10Z",
+            }),
+        })
+        .await;
+
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert_eq!(backend.count("preview.camera.start"), 0);
+}
+
+/// A camera that really fails (immediately, asynchronously, or by never
+/// producing a frame) still gives today's clear refusal without hanging.
+#[tokio::test(start_paused = true)]
+async fn record_with_failing_camera_still_gives_todays_refusal_without_waiting_out_timeout() {
+    use std::sync::atomic::AtomicBool;
+    // Case A: immediate failed reply exits wait immediately.
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.require_camera_frame_for_start = Some(Arc::new(AtomicBool::new(false)));
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "failed",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "message": "Camera is in use by another app.",
+            "updatedAt": "2026-12-24T02:15:11Z",
+        })));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let t0 = tokio::time::Instant::now();
+    let outcome = studio.start_recording().await;
+    assert_eq!(
+        outcome,
+        StartOutcome::Refused {
+            message: NO_CAMERA_FRAMES_REFUSAL.to_string()
+        }
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "immediate failure must not wait out the cold-camera budget: {:?}",
+        t0.elapsed()
+    );
+
+    // Case B: `starting` followed by async `failed` exits as soon as failed lands.
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.require_camera_frame_for_start = Some(Arc::new(AtomicBool::new(false)));
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "starting",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "updatedAt": "2026-12-24T02:15:11Z",
+        })));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let driver_backend = backend.clone();
+    let driver_studio = studio.clone();
+    let fail_task = tokio::spawn(async move {
+        while driver_backend.count("preview.camera.start") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        driver_studio
+            .handle_event(BackendEvent::Untyped {
+                event: "preview.camera.status".to_string(),
+                payload: json!({
+                    "state": "failed",
+                    "cameraId": "camera:1",
+                    "framesCaptured": 0,
+                    "message": "Device open failed.",
+                    "updatedAt": "2026-12-24T02:15:12Z",
+                }),
+            })
+            .await;
+    });
+    let t0 = tokio::time::Instant::now();
+    let outcome = studio.start_recording().await;
+    fail_task.abort();
+    assert_eq!(
+        outcome,
+        StartOutcome::Refused {
+            message: NO_CAMERA_FRAMES_REFUSAL.to_string()
+        }
+    );
+    assert!(
+        t0.elapsed() >= std::time::Duration::from_millis(400)
+            && t0.elapsed() < std::time::Duration::from_secs(2),
+        "async failure must stop waiting right when failed lands: {:?}",
+        t0.elapsed()
+    );
+
+    // Case C: camera stays `starting` forever -> bounded timeout, then refusal.
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.require_camera_frame_for_start = Some(Arc::new(AtomicBool::new(false)));
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "starting",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "updatedAt": "2026-12-24T02:15:11Z",
+        })));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let outcome = studio.start_recording().await;
+    assert_eq!(
+        outcome,
+        StartOutcome::Refused {
+            message: NO_CAMERA_FRAMES_REFUSAL.to_string()
+        }
+    );
+}
+
+/// Privacy rule: a camera that is Off, or a layout that draws no camera
+/// (`screen-only`, `vertical-screen-only`), is never started on Record.
+#[tokio::test]
+async fn record_never_starts_a_camera_that_is_off_or_not_in_the_scene() {
+    let cases = [
+        ("camera-off", {
+            let mut config = screen_and_camera();
+            config["sources"] = json!({
+                "cameraOff": true,
+                "cameraName": "",
+                "screenId": "screen:screencapturekit:1",
+                "screenName": "screen:screencapturekit:1",
+            });
+            config
+        }),
+        ("screen-only", {
+            let mut config = screen_and_camera();
+            config["layout"] = json!({"layoutPreset": "screen-only"});
+            config
+        }),
+        ("vertical-screen-only", {
+            let mut config = screen_and_camera();
+            config["layout"] = json!({"layoutPreset": "vertical-screen-only"});
+            config
+        }),
+    ];
+    for (label, config) in cases {
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(config.to_string()),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert_eq!(
+            studio.start_recording().await,
+            StartOutcome::Started,
+            "{label}"
+        );
+        assert_eq!(
+            backend.count("preview.camera.start"),
+            0,
+            "{label}: camera must never be started"
+        );
+    }
+}
+
+/// Privacy rule: a saved camera blur or background image is sent on
+/// `preview.camera.start`'s layout BEFORE the camera's first frame goes
+/// anywhere (both on cold Record and on launch / pick).
+#[tokio::test]
+async fn cold_camera_start_carries_saved_blur_or_background_before_first_frame() {
+    let backgrounds = [
+        (
+            "blur",
+            json!({"mode": "blur", "blurPct": 80, "edges": "balanced"}),
+        ),
+        (
+            "image",
+            json!({"mode": "image", "blurPct": 70, "edges": "balanced", "assetId": "bg-1"}),
+        ),
+    ];
+    for (label, saved) in backgrounds {
+        // Path 1: cold Record before launch captures ran.
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(screen_and_camera().to_string()),
+            );
+            script.settings.insert(
+                keys::SETTINGS.to_string(),
+                Value::String(
+                    json!({
+                        "cameraBackgrounds": { "camera:1": saved },
+                        "cameraBackgroundMigration": 1
+                    })
+                    .to_string(),
+                ),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+        {
+            let script = backend.script.lock().unwrap();
+            let (method, params) = script
+                .camera_requests
+                .first()
+                .expect("cold Record starts camera");
+            assert_eq!(method, "preview.camera.start", "{label}");
+            assert_eq!(
+                params["layout"]["cameraBackground"], saved,
+                "{label}: cold Record must apply saved background before first frame"
+            );
+        }
+
+        // Path 2: launch `start_scene_captures`.
+        let backend = Scripted::new();
+        backend.with(|script| {
+            script.settings.insert(
+                keys::CAPTURE_CONFIG.to_string(),
+                Value::String(screen_and_camera().to_string()),
+            );
+            script.settings.insert(
+                keys::SETTINGS.to_string(),
+                Value::String(
+                    json!({
+                        "cameraBackgrounds": { "camera:1": saved },
+                        "cameraBackgroundMigration": 1
+                    })
+                    .to_string(),
+                ),
+            );
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        studio.start_scene_captures().await;
+        {
+            let script = backend.script.lock().unwrap();
+            let (method, params) = script
+                .camera_requests
+                .first()
+                .expect("launch starts camera");
+            assert_eq!(method, "preview.camera.start", "{label}");
+            assert_eq!(
+                params["layout"]["cameraBackground"], saved,
+                "{label}: launch camera start must apply saved background before first frame"
+            );
+        }
+    }
+}
+
+/// Pressing Stop while waiting for a slow cold camera cancels before
+/// `session.start` is sent.
+#[tokio::test(start_paused = true)]
+async fn stop_while_waiting_for_cold_camera_cancels_before_session_start() {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "starting",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "updatedAt": "2026-12-24T02:15:11Z",
+        })));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    let starter = studio.clone();
+    let start_task = tokio::spawn(async move { starter.start_recording().await });
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while backend.count("preview.camera.start") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Record must start the cold camera");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    studio.stop().await;
+
+    assert_eq!(start_task.await.unwrap(), StartOutcome::Cancelled);
+    assert_eq!(backend.count("session.start"), 0);
+}
+
+/// After a backend restart, stale live camera telemetry from the previous
+/// connection is not trusted: Record starts the camera on the new backend.
+#[tokio::test(start_paused = true)]
+async fn record_after_backend_restart_starts_camera_instead_of_trusting_stale_live_status() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let backend = Scripted::new();
+    let camera_has_frame = Arc::new(AtomicBool::new(false));
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.require_camera_frame_for_start = Some(camera_has_frame.clone());
+        script.camera_start_answers.push_back(Ok(json!({
+            "state": "starting",
+            "cameraId": "camera:1",
+            "framesCaptured": 0,
+            "updatedAt": "2026-12-24T02:15:20Z",
+        })));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    // Connection 1 had a warm live camera.
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.camera.status".to_string(),
+            payload: json!({
+                "state": "live",
+                "cameraId": "camera:1",
+                "framesCaptured": 500,
+                "sequence": 500,
+                "updatedAt": "2026-12-24T02:15:10Z",
+            }),
+        })
+        .await;
+
+    // Backend restarts (connection 2).
+    studio
+        .handle_event(BackendEvent::ConnectionClosed {
+            reason: "restarted".to_string(),
+        })
+        .await;
+    studio.handle_event(ready()).await;
+
+    let driver_backend = backend.clone();
+    let driver_studio = studio.clone();
+    let frame_flag = camera_has_frame.clone();
+    let camera_task = tokio::spawn(async move {
+        while driver_backend.count("preview.camera.start") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        frame_flag.store(true, Ordering::Release);
+        driver_studio
+            .handle_event(BackendEvent::Untyped {
+                event: "preview.camera.status".to_string(),
+                payload: json!({
+                    "state": "live",
+                    "cameraId": "camera:1",
+                    "framesCaptured": 1,
+                    "sequence": 1,
+                    "updatedAt": "2026-12-24T02:15:21Z",
+                }),
+            })
+            .await;
+    });
+
+    let outcome = studio.start_recording().await;
+    camera_task.abort();
+
+    assert_eq!(outcome, StartOutcome::Started);
+    assert_eq!(backend.count("preview.camera.start"), 1);
+}
+
+fn cold_camera_status(state: &str, frames: u64) -> Value {
+    json!({"state": state, "cameraId": "camera:1", "framesCaptured": frames, "updatedAt": "2026-12-24T02:15:11Z"})
+}
+/// Record pressed on a cold camera, one second into the wait.
+/// `held`: the engine answers the camera start only after this long (macOS, Linux).
+async fn record_behind_a_cold_camera(
+    held: Option<std::time::Duration>,
+) -> (
+    Arc<Scripted>,
+    Arc<Studio<Scripted>>,
+    tokio::task::JoinHandle<StartOutcome>,
+) {
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(screen_and_camera().to_string()),
+        );
+        script.camera_start_hold = held;
+        script.camera_start_answers.push_back(Ok(if held.is_some() {
+            cold_camera_status("live", 1)
+        } else {
+            cold_camera_status("starting", 0)
+        }));
+    });
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let starter = studio.clone();
+    let start = tokio::spawn(async move { starter.start_recording().await });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(backend.count("preview.camera.start"), 1);
+    assert_eq!(backend.count("session.start"), 0, "still waiting");
+    (backend, studio, start)
+}
+async fn first_camera_frame(studio: &Arc<Studio<Scripted>>) {
+    studio
+        .handle_event(BackendEvent::Untyped {
+            event: "preview.camera.status".to_string(),
+            payload: cold_camera_status("live", 1),
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn blur_picked_during_the_wait_is_in_the_start() {
+    let (backend, studio, start) = record_behind_a_cold_camera(None).await;
+    let picker = studio.clone();
+    let pick = tokio::spawn(async move {
+        picker
+            .apply_camera_background(&json!({"mode": "blur", "blurPct": 80, "edges": "balanced"}))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    first_camera_frame(&studio).await;
+    assert_eq!(start.await.unwrap(), StartOutcome::Started);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), pick).await;
+    let script = backend.script.lock().unwrap();
+    assert!(
+        script.started_with[0].layout.camera_background.is_some(),
+        "session.start must carry the blur picked during the wait"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mute_during_the_wait_is_in_the_start() {
+    let (backend, studio, start) = record_behind_a_cold_camera(None).await;
+    assert!(
+        studio
+            .set_microphone_muted(videorc_app_core::studio::MicrophoneMode::Mute)
+            .await
+    );
+    first_camera_frame(&studio).await;
+    assert_eq!(start.await.unwrap(), StartOutcome::Started);
+    let script = backend.script.lock().unwrap();
+    assert!(
+        script.started_with[0].audio.microphone_muted,
+        "the recording must start muted"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_while_the_engine_opens_the_camera_ends_the_start_soon() {
+    let (backend, studio, start) =
+        record_behind_a_cold_camera(Some(std::time::Duration::from_secs(7))).await;
+    let pressed = tokio::time::Instant::now();
+    studio.stop().await;
+    assert_eq!(start.await.unwrap(), StartOutcome::Cancelled);
+    assert_eq!(backend.count("session.start"), 0);
+    assert!(
+        pressed.elapsed() < std::time::Duration::from_secs(1),
+        "Stop took {:?}",
+        pressed.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn go_live_with_cold_camera_starts_camera_and_waits_for_first_frame() {
+    let camera_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut capture = capture_config_with_twitch();
+    capture["sources"] = screen_and_camera()["sources"].clone();
+    capture["layout"] = screen_and_camera()["layout"].clone();
+
+    let backend = Scripted::new();
+    backend.with(|script| {
+        script.settings.insert(
+            keys::CAPTURE_CONFIG.to_string(),
+            Value::String(capture.to_string()),
+        );
+        script.require_camera_frame_for_start = Some(camera_ready.clone());
+        script
+            .camera_start_answers
+            .push_back(Ok(cold_camera_status("starting", 0)));
+        script.start_answers.push_back(Ok(live("live-cold-cam")));
+    });
+
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+
+    let starter = studio.clone();
+    let start = tokio::spawn(async move { starter.start_livestream(None).await });
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        backend.count("preview.camera.start"),
+        1,
+        "Go Live must start the cold camera before building/sending session.start"
+    );
+    assert_eq!(
+        backend.count("session.start"),
+        0,
+        "still waiting for frame 1"
+    );
+
+    camera_ready.store(true, std::sync::atomic::Ordering::SeqCst);
+    first_camera_frame(&studio).await;
+
+    assert_eq!(start.await.unwrap(), StartOutcome::Started);
+    assert_eq!(backend.count("session.start"), 1);
+}
+
+fn sent_cameras(backend: &Scripted) -> Value {
+    let (_, sent) = layout_commits(backend).pop().unwrap();
+    sent["sources"]["cameras"].clone()
+}
+
+fn scene_names(backend: &Scripted, id: &str) -> Vec<String> {
+    stored_scene(backend, id).unwrap()["cameras"]
+        .as_array()
+        .map(|cameras| {
+            cameras
+                .iter()
+                .map(|camera| camera["id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Plan 279 M5: Dual split and Picture in picture show the scene's second
+/// camera, a cut moves only the main one, and a scene with one camera names
+/// no other.
+#[tokio::test]
+async fn a_two_camera_scene_keeps_its_second_camera_through_a_cut() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(sent_cameras(&backend), Value::Null);
+
+    assert!(studio.show_two_cameras("camera-pip").await);
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["layoutPreset"], "camera-pip");
+    assert_eq!(sent["sources"]["cameraId"], "camera:1");
+    assert_eq!(sent["sources"]["cameras"], json!(["camera:2"]));
+    assert_eq!(
+        scene_names(&backend, "default-camera-only"),
+        ["camera:1", "camera:2"]
+    );
+
+    studio.cut_to_camera("camera:3", false).await.unwrap();
+    assert!(studio.apply_layout_preset("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(camera_in_use(&studio), "camera:3");
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+
+    assert!(studio.choose_second_camera("camera:1").await);
+    settled(&studio).await;
+    assert_eq!(sent_cameras(&backend), json!(["camera:1"]));
+
+    // Another scene has one camera; back again, both are there.
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(sent_cameras(&backend), Value::Null);
+    assert!(apply(&studio, "default-camera-only").await);
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["sources"]["cameraId"], "camera:3");
+    assert_eq!(sent["sources"]["cameras"], json!(["camera:1"]));
+
+    // A recording starts with both.
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let start = backend.script.lock().unwrap().started_with.pop().unwrap();
+    assert_eq!(start.sources.cameras, ["camera:1"]);
+}
+
+/// Dual split and Picture in picture in the Studio (W168): what the Scene page
+/// does, with the scene's own layout beside them as the way back, and no camera
+/// opened for it.
+#[tokio::test]
+async fn the_studio_shows_two_cameras_and_goes_back() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let ready_lists = backend.count("cameras.ready.set");
+    let shown = || {
+        let view = studio.studio_layouts();
+        assert!(view.two_cameras.iter().all(|layout| !layout.disabled));
+        let on = view.on.map(|on| view.two_cameras[on].id);
+        (view.own, on)
+    };
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(shown(), ("Screen + camera", None));
+    assert!(!studio.leave_two_cameras().await, "nothing to leave");
+
+    // One after the other, and the way back stays the layout before both.
+    for preset in ["dual-split", "camera-pip"] {
+        assert!(studio.show_two_cameras(preset).await);
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+        assert_eq!(shown(), ("Screen + camera", Some(preset)));
+    }
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["layoutPreset"], "screen-camera");
+    assert_eq!(sent["sources"].get("cameras"), None);
+    assert_eq!(shown(), ("Screen + camera", None));
+
+    // During a recording too, from another layout.
+    assert!(studio.apply_layout_preset("side-by-side").await);
+    settled(&studio).await;
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", Some("dual-split")));
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", None));
+    assert!(studio.stop().await);
+    let saved = Box::new(status(RecordingState::Idle, Some("s1")));
+    studio
+        .handle_event(BackendEvent::RecordingStatus(saved))
+        .await;
+
+    // The vertical twins, with a way back of their own.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert!(studio.switch_orientation(true).await);
+    settled(&studio).await;
+    let own = shown().0;
+    assert!(studio.show_two_cameras("vertical-dual-split").await);
+    settled(&studio).await;
+    assert_eq!(shown(), (own, Some("vertical-dual-split")));
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(shown(), (own, None));
+    assert!(studio.switch_orientation(false).await);
+    settled(&studio).await;
+    assert_eq!(shown(), ("Side by side", Some("dual-split")));
+    assert_eq!(backend.count("cameras.ready.set"), ready_lists);
+}
+
+/// The way back when the layout before isn't known, or isn't a preset.
+#[tokio::test]
+async fn the_way_back_from_two_cameras_is_never_missing() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    let own = || studio.studio_layouts().own;
+    let sent_layout = || layout_commits(&backend).pop().unwrap().1["layout"].clone();
+
+    // A Freeform canvas comes back as it was.
+    assert!(apply(&studio, "default-screen-camera").await);
+    let place = json!({"x": 0.6, "y": 0.6, "width": 0.4, "height": 0.4});
+    let mut layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    layout["arrangementMode"] = json!("freeform");
+    layout["sourceTransformOverrides"] = json!({ "source:camera": place });
+    assert!(
+        studio
+            .apply_layout_patch(layout.as_object().unwrap().clone())
+            .await
+    );
+    settled(&studio).await;
+    assert_eq!(own(), "Freeform");
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(sent_layout()["arrangementMode"], "preset");
+    assert_eq!(own(), "Freeform");
+    // What a camera is given beside the other one stays there.
+    let options = json!({ "cameraOptions": { "camera:2": { "zoom": 150 } } });
+    assert!(
+        studio
+            .apply_layout_patch(options.as_object().unwrap().clone())
+            .await
+    );
+    settled(&studio).await;
+    assert!(sent_layout()["cameraOptions"]["camera:2"].is_object());
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(sent_layout()["arrangementMode"], "freeform");
+    assert_eq!(
+        sent_layout()["sourceTransformOverrides"]["source:camera"]["x"],
+        0.6
+    );
+    assert!(
+        sent_layout()["cameraOptions"].get("camera:2").is_none(),
+        "{}",
+        sent_layout()
+    );
+    assert_eq!(studio.studio_layouts().on, None);
+
+    // Another scene has a way back of its own; a scene without a screen isn't
+    // sent to a layout that asks for one.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(own(), "Camera only");
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(own(), "Camera only");
+
+    assert!(apply(&studio, "default-screen-camera").await);
+    assert_eq!(own(), "Freeform");
+
+    // After a start of the app nothing is known: the plain layout then.
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert!(apply(&studio, "default-screen-camera").await);
+    let view = studio.studio_layouts();
+    assert_eq!((view.own, view.on), ("Screen + camera", Some(0)));
+    assert!(studio.leave_two_cameras().await);
+    settled(&studio).await;
+    assert_eq!(sent_layout()["layoutPreset"], "screen-camera");
+}
+
+fn cameras_status(running: &[&str]) -> videorc_protocol::cameras::CamerasStatus {
+    let cameras = ["camera:1", "camera:2", "camera:3"].map(|id| {
+        let state = if running.contains(&id) {
+            "running"
+        } else {
+            "paused"
+        };
+        json!({
+            "cameraId": id, "state": state, "main": id == "camera:1", "ready": true,
+            "onStream": id == "camera:1"
+        })
+    });
+    serde_json::from_value(json!({ "revision": 1, "cameras": cameras })).unwrap()
+}
+
+/// The backend leaves a camera without a picture out, so the scene goes again
+/// once that camera runs, and only then.
+#[tokio::test]
+async fn a_second_camera_that_begins_to_run_gets_its_box() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    let sent = layout_commits(&backend).len();
+    let main = cameras_status(&["camera:1"]);
+    let another = cameras_status(&["camera:1", "camera:3"]);
+    studio.cameras_changed(Some(&main), &another).await;
+    studio.cameras_changed(Some(&another), &another).await;
+    assert_eq!(layout_commits(&backend).len(), sent, "not this scene's");
+
+    let both = cameras_status(&["camera:1", "camera:2"]);
+    studio.cameras_changed(Some(&main), &both).await;
+    studio.cameras_changed(Some(&both), &both).await;
+    assert_eq!(layout_commits(&backend).len(), sent + 1);
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+
+    // Off the ready list it is off air, and nobody takes its box. Ready again,
+    // it is back.
+    let ready = |ids: &[&str]| -> Vec<String> { ids.iter().map(|id| id.to_string()).collect() };
+    for off in [&["camera:1", "camera:3"][..], &["camera:1"]] {
+        let sent = layout_commits(&backend).len();
+        studio.set_ready_cameras(&ready(off)).await.unwrap();
+        studio.cameras_changed(Some(&both), &both).await;
+        studio.cameras_changed(Some(&both), &both).await;
+        assert_eq!(layout_commits(&backend).len(), sent + 1);
+        assert_eq!(sent_cameras(&backend), Value::Null);
+        assert!(change_mirror(&studio, true).await);
+        assert_eq!(sent_cameras(&backend), Value::Null);
+
+        let all = ready(&["camera:1", "camera:2", "camera:3"]);
+        studio.set_ready_cameras(&all).await.unwrap();
+        studio.cameras_changed(Some(&both), &both).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+    }
+
+    // A press puts another one there while the scene's own is off the list.
+    let off = ready(&["camera:1", "camera:3"]);
+    studio.set_ready_cameras(&off).await.unwrap();
+    studio.cameras_changed(Some(&both), &both).await;
+    settled(&studio).await;
+    let config = studio.snapshot().settings.capture_doc.clone();
+    let choices = videorc_app_core::studio::cameras::second_camera_choices(&config, &off);
+    assert_eq!(choices, Some((ready(&["camera:3"]), String::new())));
+    assert!(studio.show_two_cameras("camera-pip").await);
+    settled(&studio).await;
+    assert_eq!(sent_cameras(&backend), json!(["camera:3"]));
+}
+
+/// A change of the layout by hand, which sends the scene again.
+async fn change_mirror(studio: &Arc<Studio<Scripted>>, on: bool) -> bool {
+    let patch = json!({ "cameraMirror": on }).as_object().unwrap().clone();
+    let ok = studio.apply_layout_patch(patch).await;
+    settled(studio).await;
+    ok
+}
+
+/// [`cameras_studio`], in which a camera stands in for a main one that is away,
+/// as in the app: the first of the device list.
+async fn cameras_studio_with_stand_ins(kept: &[&str]) -> (Arc<Scripted>, Arc<Studio<Scripted>>) {
+    let (backend, _) = cameras_studio(kept).await;
+    let config = StudioConfig {
+        logger: Logger::silent(),
+        writer_id: WRITER.to_string(),
+        withhold_device_defaults: false,
+        ..StudioConfig::default()
+    };
+    let studio = Arc::new(Studio::new(backend.clone(), config));
+    studio.handle_event(ready()).await;
+    (backend, studio)
+}
+
+/// The cameras `ids` are plugged in, and no other.
+async fn plug_in(backend: &Scripted, studio: &Studio<Scripted>, ids: &[&str]) {
+    let list = std::iter::once(&"screen:screencapturekit:1").chain(ids);
+    let list: Vec<String> = list.map(|id| id.to_string()).collect();
+    backend.with(|script| script.device_ids = Some(list));
+    studio.refresh_sources().await.unwrap();
+}
+
+/// The owner's rule for 0.40.0: a camera nobody picked never goes on air. An
+/// unplugged second camera leaves its box empty, also while others are ready,
+/// after another scene and after a new start. Only the pick in the Studio is
+/// saved with the scene; nothing else writes a camera into it.
+#[tokio::test]
+async fn an_unplugged_second_camera_keeps_its_box() {
+    let all = ["camera:1", "camera:2", "camera:3", "camera:4"];
+    for (preset, count, in_studio) in [
+        ("dual-split", 3, true),
+        ("camera-pip", 4, true),
+        ("dual-split", 4, false),
+        ("camera-pip", 3, false),
+    ] {
+        let at = format!("{preset} {count} {in_studio}");
+        let ready = &all[..count];
+        let (backend, studio) = cameras_studio(ready).await;
+        plug_in(&backend, &studio, ready).await;
+        assert!(apply(&studio, "default-camera-only").await, "{at}");
+        assert!(if in_studio {
+            studio.show_two_cameras(preset).await
+        } else {
+            studio.apply_layout_preset(preset).await
+        });
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+        let known = scene_names(&backend, "default-camera-only");
+        let saved = [&["camera:1", "camera:2"][..], &[]][usize::from(!in_studio)];
+        assert_eq!(known, saved, "{at}");
+        assert_eq!(studio.start_recording().await, StartOutcome::Started);
+
+        // Unplugged while it records: nothing is sent, and what is sent for
+        // another reason still names only the camera that is away.
+        let sent = layout_commits(&backend).len();
+        let with = cameras_status(&["camera:1", "camera:2", "camera:3"]);
+        let without = cameras_status(&["camera:1", "camera:3"]);
+        let away: Vec<&str> = ready
+            .iter()
+            .copied()
+            .filter(|id| *id != "camera:2")
+            .collect();
+        plug_in(&backend, &studio, &away).await;
+        studio.cameras_changed(Some(&with), &without).await;
+        studio.cameras_changed(Some(&without), &without).await;
+        assert_eq!(layout_commits(&backend).len(), sent, "{at}");
+        assert!(change_mirror(&studio, true).await, "{at}");
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+
+        // Another scene, and this one again.
+        assert!(apply(&studio, "default-screen-camera").await, "{at}");
+        assert_eq!(sent_cameras(&backend), Value::Null, "{at}");
+        assert!(apply(&studio, "default-camera-only").await, "{at}");
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+
+        // It is back.
+        let sent = layout_commits(&backend).len();
+        plug_in(&backend, &studio, ready).await;
+        studio.cameras_changed(Some(&without), &with).await;
+        assert_eq!(layout_commits(&backend).len(), sent + 1, "{at}");
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+
+        // Away again, and the app starts anew: still nobody else's box.
+        stop_to_idle(&studio).await;
+        plug_in(&backend, &studio, &away).await;
+        let studio = new_studio(&backend);
+        studio.handle_event(crate::ready()).await;
+        studio.cameras_changed(None, &without).await;
+        assert!(change_mirror(&studio, false).await, "{at}");
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+
+        // Only the user puts another one there, also while the box is empty.
+        assert!(studio.choose_second_camera("camera:3").await, "{at}");
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:3"]), "{at}");
+    }
+}
+
+/// The app starts anew on another scene, with the second camera of this one
+/// away. The scene never saved a camera, and its box is still nobody else's.
+/// Also after its two cameras changed places.
+#[tokio::test]
+async fn a_scene_knows_its_second_camera_after_a_new_start() {
+    let all = ["camera:1", "camera:2", "camera:3"];
+    for swapped in [false, true] {
+        let (backend, studio) = cameras_studio(&["camera:1", "camera:3", "camera:2"]).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert!(studio.apply_layout_preset("dual-split").await);
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:3"]));
+        if swapped {
+            studio
+                .select_source_device(SourceKind::Camera, Some("camera:3"))
+                .await
+                .unwrap();
+            assert!(change_mirror(&studio, true).await);
+            assert_eq!(sent_cameras(&backend), json!(["camera:1"]));
+        }
+        let saved = scene_names(&backend, "default-camera-only");
+        assert!(saved.len() < 2, "nobody picked a second one: {saved:?}");
+        assert!(apply(&studio, "default-screen-camera").await);
+        settled(&studio).await;
+
+        let (away, there) = if swapped {
+            ("camera:1", ["camera:2", "camera:3"])
+        } else {
+            ("camera:3", ["camera:1", "camera:2"])
+        };
+        backend.with(|script| {
+            let list = std::iter::once("screen:screencapturekit:1").chain(there);
+            script.device_ids = Some(list.map(str::to_string).collect());
+        });
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert_eq!(sent_cameras(&backend), json!([away]), "swapped: {swapped}");
+
+        // The user's own pick ends it, for the next start too.
+        let other = "camera:2";
+        assert!(studio.choose_second_camera(other).await);
+        settled(&studio).await;
+        plug_in(&backend, &studio, &all).await;
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert!(change_mirror(&studio, false).await);
+        assert_eq!(sent_cameras(&backend), json!([other]), "swapped: {swapped}");
+    }
+}
+
+/// The scene's second camera picked as the main one: the camera viewers saw
+/// before takes the other box, not one that was only ready.
+#[tokio::test]
+async fn the_second_camera_as_the_main_one_swaps_the_two() {
+    for (in_studio, chosen) in [(true, true), (true, false), (false, false)] {
+        let (backend, studio) = cameras_studio(&["camera:3", "camera:2", "camera:1"]).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert!(if in_studio {
+            studio.show_two_cameras("dual-split").await
+        } else {
+            studio.apply_layout_preset("dual-split").await
+        });
+        settled(&studio).await;
+        if chosen {
+            assert!(studio.choose_second_camera("camera:2").await);
+            settled(&studio).await;
+        }
+        let second = sent_cameras(&backend)[0].as_str().unwrap().to_string();
+        studio
+            .select_source_device(SourceKind::Camera, Some(&second))
+            .await
+            .unwrap();
+        let status = cameras_status(&["camera:1", "camera:2", "camera:3"]);
+        studio.cameras_changed(Some(&status), &status).await;
+        assert!(change_mirror(&studio, true).await);
+        assert_eq!(camera_in_use(&studio), json!(second));
+        assert_eq!(sent_cameras(&backend), json!(["camera:1"]));
+        assert_eq!(scene_names(&backend, "default-camera-only"), [second]);
+    }
+}
+
+/// A scene whose own camera is away, with another one in its place: by a press
+/// of the scene, or by the stand-in while nothing records. A two-camera layout
+/// picked now starts with a camera that is there, and the scene keeps its own.
+#[tokio::test]
+async fn a_two_camera_layout_keeps_the_scenes_missing_main_camera() {
+    let all = ["camera:1", "camera:2", "camera:3"];
+    for (idle_stand_in, in_studio) in [(false, false), (false, true), (true, false), (true, true)] {
+        let at = format!("{idle_stand_in} {in_studio}");
+        // Camera 1 is the camera of the other scenes, camera 3 this scene's.
+        let (backend, studio) = cameras_studio_with_stand_ins(&all).await;
+        assert!(apply(&studio, "default-camera-only").await, "{at}");
+        studio.cut_to_camera("camera:3", false).await.unwrap();
+        assert_eq!(scene_names(&backend, "default-camera-only"), ["camera:3"]);
+        if !idle_stand_in {
+            assert!(apply(&studio, "default-screen-camera").await, "{at}");
+            assert_eq!(camera_in_use(&studio), "camera:1", "{at}");
+        }
+        plug_in(&backend, &studio, &["camera:1", "camera:2"]).await;
+        if !idle_stand_in {
+            assert!(apply(&studio, "default-camera-only").await, "{at}");
+        }
+        assert_eq!(camera_in_use(&studio), "camera:1", "{at}");
+
+        assert!(if in_studio {
+            studio.show_two_cameras("dual-split").await
+        } else {
+            studio.apply_layout_preset("dual-split").await
+        });
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+        let names = scene_names(&backend, "default-camera-only");
+        let saved = &["camera:3", "camera:2"][..if in_studio { 2 } else { 1 }];
+        assert_eq!(names, saved, "{at}");
+
+        plug_in(&backend, &studio, &all).await;
+        assert!(apply(&studio, "default-screen-camera").await, "{at}");
+        assert!(apply(&studio, "default-camera-only").await, "{at}");
+        assert_eq!(camera_in_use(&studio), "camera:3", "{at}");
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]), "{at}");
+    }
+}
+
+/// A scene that saved no camera, whose second one becomes the main one with
+/// nobody to change places with: after Camera Off, and after a cut in another
+/// scene. The third camera stays off air.
+#[tokio::test]
+async fn a_second_camera_that_becomes_the_main_one_alone_brings_no_third_one() {
+    let all = ["camera:1", "camera:2", "camera:3"];
+    for after_off in [true, false] {
+        let (backend, studio) = cameras_studio(&all).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert!(studio.apply_layout_preset("dual-split").await);
+        settled(&studio).await;
+        assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+        if after_off {
+            for camera in [None, Some("camera:2")] {
+                studio
+                    .select_source_device(SourceKind::Camera, camera)
+                    .await
+                    .unwrap();
+                settled(&studio).await;
+            }
+        } else {
+            assert!(apply(&studio, "default-screen-camera").await);
+            studio.cut_to_camera("camera:2", false).await.unwrap();
+            plug_in(&backend, &studio, &["camera:2", "camera:3"]).await;
+            assert!(apply(&studio, "default-camera-only").await);
+        }
+        let status = cameras_status(&["camera:2", "camera:3"]);
+        studio.cameras_changed(Some(&status), &status).await;
+        settled(&studio).await;
+        assert!(change_mirror(&studio, true).await);
+        assert_eq!(camera_in_use(&studio), "camera:2", "{after_off}");
+        for (_, sent) in layout_commits(&backend) {
+            let shown = &sent["sources"]["cameras"];
+            assert_ne!(*shown, json!(["camera:3"]), "{after_off}");
+        }
+
+        // By a press it goes on.
+        assert!(studio.show_two_cameras("camera-pip").await);
+        settled(&studio).await;
+        assert_ne!(sent_cameras(&backend), Value::Null, "{after_off}");
+    }
+}
+
+/// The second camera has the place of the scene's main one, and another layout
+/// is pressed: the saved scene doesn't change.
+#[tokio::test]
+async fn a_layout_pressed_during_a_stand_in_leaves_the_saved_cameras() {
+    let (backend, studio) =
+        cameras_studio_with_stand_ins(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("camera-pip").await);
+    settled(&studio).await;
+    plug_in(&backend, &studio, &["camera:2", "camera:3"]).await;
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(sent_cameras(&backend), json!(["camera:1"]));
+    assert_eq!(
+        scene_names(&backend, "default-camera-only"),
+        ["camera:1", "camera:2"]
+    );
+}
+
+/// Another second camera was chosen since: the one the scene started with is
+/// forgotten, also while the chosen one stands in for the main camera.
+#[tokio::test]
+async fn a_chosen_second_camera_ends_the_one_from_the_start() {
+    let (backend, studio) =
+        cameras_studio_with_stand_ins(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.apply_layout_preset("dual-split").await);
+    settled(&studio).await;
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+    assert!(studio.choose_second_camera("camera:3").await);
+    settled(&studio).await;
+
+    // Camera 3 stands in: the device list has it first.
+    plug_in(&backend, &studio, &["camera:3", "camera:2"]).await;
+    assert_eq!(camera_in_use(&studio), "camera:3");
+    let status = cameras_status(&["camera:2", "camera:3"]);
+    studio.cameras_changed(Some(&status), &status).await;
+    settled(&studio).await;
+    assert!(change_mirror(&studio, true).await);
+    assert_eq!(sent_cameras(&backend), json!(["camera:1"]));
+}
+
+/// The swap when only the 9:16 stream shows two: its second camera picked, or
+/// cut to, as the main one.
+#[tokio::test]
+async fn the_vertical_streams_second_camera_as_the_main_one_swaps_the_two() {
+    for cut in [true, false] {
+        let (backend, studio) = cameras_studio(&["camera:3", "camera:1", "camera:2"]).await;
+        let config = capture_config_with_vertical_destination(true).to_string();
+        backend.with(|script| {
+            script
+                .settings
+                .insert(keys::CAPTURE_CONFIG.to_string(), Value::String(config));
+        });
+        drop(studio);
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert!(studio.show_two_cameras("dual-split").await);
+        settled(&studio).await;
+        assert!(studio.choose_second_camera("camera:2").await);
+        settled(&studio).await;
+        assert!(studio.apply_layout_preset("camera-only").await);
+        settled(&studio).await;
+        let split = json!({ "layoutPreset": "vertical-dual-split" });
+        let split = split.as_object().unwrap().clone();
+        assert!(studio.edit_vertical_stream_layout(split).await);
+
+        if cut {
+            studio.cut_to_camera("camera:2", false).await.unwrap();
+        } else {
+            studio
+                .select_source_device(SourceKind::Camera, Some("camera:2"))
+                .await
+                .unwrap();
+        }
+        studio.flush_settings().await.unwrap();
+        assert_eq!(scene_names(&backend, "default-camera-only"), ["camera:2"]);
+        assert_eq!(studio.start_livestream(None).await, StartOutcome::Started);
+        let start = backend.script.lock().unwrap().started_with.pop().unwrap();
+        assert_eq!(start.sources.camera_id.as_deref(), Some("camera:2"));
+        assert_eq!(start.sources.cameras, ["camera:1"]);
+    }
+}
+
+/// While nothing records or is live, another camera stands in for a main one
+/// that is away. When that is the scene's second camera, its own box waits.
+#[tokio::test]
+async fn a_stand_in_for_the_main_camera_brings_no_third_one() {
+    let (backend, studio) =
+        cameras_studio_with_stand_ins(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    let sent = layout_commits(&backend).len();
+
+    plug_in(&backend, &studio, &["camera:2", "camera:3"]).await;
+    let status = cameras_status(&["camera:2", "camera:3"]);
+    studio.cameras_changed(Some(&status), &status).await;
+    settled(&studio).await;
+    assert!(change_mirror(&studio, true).await);
+    assert_eq!(camera_in_use(&studio), "camera:2", "the stand-in, as today");
+    for (_, sent) in layout_commits(&backend).split_off(sent) {
+        assert_eq!(sent["sources"]["cameras"], json!(["camera:1"]));
+    }
+
+    let all = ["camera:1", "camera:2", "camera:3"];
+    plug_in(&backend, &studio, &all).await;
+    let status = cameras_status(&all);
+    studio.cameras_changed(Some(&status), &status).await;
+    settled(&studio).await;
+    assert!(change_mirror(&studio, false).await);
+    assert_eq!(camera_in_use(&studio), "camera:1");
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+}
+
+/// The 9:16 stream of a scene that remembers no second camera: unplugged or
+/// off the ready list, its box is nobody else's.
+#[tokio::test]
+async fn the_vertical_stream_keeps_its_second_camera_too() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    let config = capture_config_with_vertical_destination(true).to_string();
+    backend.with(|script| {
+        script
+            .settings
+            .insert(keys::CAPTURE_CONFIG.to_string(), Value::String(config));
+    });
+    drop(studio);
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    let edit = async |patch: Value| {
+        let patch = patch.as_object().unwrap().clone();
+        assert!(studio.edit_vertical_stream_layout(patch).await);
+        let before = leg_sends(&backend).len();
+        studio.drain_vertical_leg().await;
+        let mut sends = leg_sends(&backend);
+        assert_eq!(sends.len(), before + 1, "the edit goes live");
+        sends.pop().unwrap()["sources"]["cameras"].clone()
+    };
+    assert_eq!(studio.start_livestream(None).await, StartOutcome::Started);
+    let shown = edit(json!({ "layoutPreset": "vertical-dual-split" })).await;
+    assert_eq!(shown, json!(["camera:2"]));
+
+    let with = cameras_status(&["camera:1", "camera:2", "camera:3"]);
+    let without = cameras_status(&["camera:1", "camera:3"]);
+    plug_in(&backend, &studio, &["camera:1", "camera:3"]).await;
+    studio.cameras_changed(Some(&with), &without).await;
+    let shown = edit(json!({ "cameraZoom": 120 })).await;
+    assert_eq!(shown, json!(["camera:2"]), "unplugged");
+
+    studio
+        .set_ready_cameras(&["camera:1".to_string(), "camera:3".to_string()])
+        .await
+        .unwrap();
+    // It goes off air at once, without another change of the scene.
+    studio.cameras_changed(Some(&without), &without).await;
+    studio.drain_vertical_leg().await;
+    let last = leg_sends(&backend).pop().unwrap();
+    assert_eq!(
+        last["sources"]["cameras"],
+        Value::Null,
+        "off the ready list"
+    );
+    let sent = layout_commits(&backend).len();
+    studio.cameras_changed(Some(&without), &without).await;
+    assert_eq!(layout_commits(&backend).len(), sent, "once");
+    let shown = edit(json!({ "cameraZoom": 140 })).await;
+    assert_eq!(shown, Value::Null, "and nobody takes its box");
+    assert_eq!(sent_cameras(&backend), Value::Null, "the program has one");
+}
+
+/// A session says which sources it has; that is news, not a wish. Its other
+/// cameras are the scene's: one the app didn't send (another client's, or its
+/// own from a moment ago) stays on stream and is never answered with a scene.
+#[tokio::test]
+async fn the_cameras_a_session_confirms_send_no_scene() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    let both = cameras_status(&["camera:1", "camera:2"]);
+    let confirm = async |cameras: Value| {
+        let snapshot = serde_json::from_value(json!({
+            "sessionId": "rec-1", "sourceRevision": 1,
+            "confirmed": { "cameraId": "camera:1", "cameras": cameras, "testPattern": false },
+        }))
+        .unwrap();
+        let current = studio.snapshot().settings.capture_doc["sources"].clone();
+        let confirmed = videorc_app_core::studio::live_sources::confirmed_source_selection(
+            &current,
+            &snapshot,
+            &[],
+        );
+        studio.note_session_sources_confirmed(confirmed).await;
+        studio.cameras_changed(Some(&both), &both).await;
+        settled(&studio).await;
+    };
+
+    // One camera in the app's scene, two in the session's.
+    assert!(apply(&studio, "default-camera-only").await);
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let sent = layout_commits(&backend).len();
+    confirm(json!(["camera:2"])).await;
+    assert_eq!(layout_commits(&backend).len(), sent);
+
+    // Two in the app's scene, and the session still names the one before.
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    let sent = layout_commits(&backend).len();
+    confirm(json!(["camera:3"])).await;
+    assert_eq!(layout_commits(&backend).len(), sent);
+    assert_eq!(sent_cameras(&backend), json!(["camera:2"]));
+}
+
+/// Plan 279 with a recording whose picture is fixed: no cut and no second
+/// camera, with the same notice, and nothing written. A change of the cameras
+/// nobody asked for says nothing and goes out when the recording has ended.
+#[tokio::test]
+async fn the_cameras_stay_while_the_recordings_picture_is_fixed() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    let commits = layout_commits(&backend).len();
+    let written = backend.script.lock().unwrap().settings_sent.len();
+    let cuts = backend.count("compositor.cameraCut");
+
+    let both = cameras_status(&["camera:1", "camera:2"]);
+    let all = videorc_app_core::cameras::entries(&both, &[]);
+    studio.press_camera_cut(&all[1], false, &all).await;
+    assert!(!studio.show_two_cameras("camera-pip").await);
+    assert!(!studio.leave_two_cameras().await);
+    assert!(!studio.choose_second_camera("camera:3").await);
+    assert!(!studio.add_camera_to_canvas("camera:3").await);
+    assert!(!studio.remove_camera_from_canvas("camera:2").await);
+    assert!(
+        !studio
+            .apply_background_of(Some("camera:2"), &json!({ "mode": "blur" }))
+            .await
+    );
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 7]);
+    assert_eq!(backend.count("compositor.cameraCut"), cuts);
+    assert_eq!(
+        backend.script.lock().unwrap().settings_sent.len(),
+        written,
+        "a refused change writes nothing"
+    );
+
+    let main = cameras_status(&["camera:1"]);
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let (studio, main, both) = (studio.clone(), main.clone(), both.clone());
+            tokio::spawn(async move { studio.cameras_changed(Some(&main), &both).await })
+        })
+        .collect();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(layout_commits(&backend).len(), commits);
+    assert!(said(&mut notices).is_empty(), "nobody asked");
+    assert!(studio.stop().await);
+    for change in waiting {
+        tokio::time::timeout(std::time::Duration::from_secs(5), change)
+            .await
+            .expect("it goes on when the recording has ended")
+            .unwrap();
+    }
+    assert_eq!(layout_commits(&backend).len(), commits + 1, "once");
+}
+
+/// The other two ways to more than one whole camera: a saved scene that has
+/// them, and a cut to the close-up.
+#[tokio::test]
+async fn a_scene_with_two_cameras_and_a_close_up_wait_for_the_next_recording() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("dual-split").await);
+    settled(&studio).await;
+    assert!(apply(&studio, "default-screen-only").await);
+    settled(&studio).await;
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let mut notices = studio.notices();
+    let commits = layout_commits(&backend).len();
+    let before = studio.snapshot().scenes.on_stream_id;
+
+    assert!(!studio.apply_saved_scene_by_id("default-camera-only").await);
+    let all = videorc_app_core::cameras::entries(&cameras_status(&["camera:1", "camera:2"]), &[]);
+    studio.press_camera_cut(&all[0], true, &all).await;
+    assert_eq!(said(&mut notices), vec![fixed_picture_notice(); 2]);
+    assert_eq!(layout_commits(&backend).len(), commits);
+    assert_eq!(backend.count("compositor.cameraCut"), 0);
+    assert_eq!(studio.snapshot().scenes.on_stream_id, before);
+}
+
+/// With one camera nothing goes out after such a recording either.
+#[tokio::test]
+async fn one_camera_sends_nothing_after_a_fixed_picture() {
+    let (backend, studio) = cameras_studio(&[]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    backend.with(|script| {
+        script
+            .start_answers
+            .push_back(Ok(fixed_picture_recording("rec-1")))
+    });
+    assert_eq!(studio.start_recording().await, StartOutcome::Started);
+    let commits = layout_commits(&backend).len();
+    let waiting = {
+        let (studio, main) = (studio.clone(), cameras_status(&["camera:1"]));
+        tokio::spawn(async move { studio.cameras_changed(None, &main).await })
+    };
+    assert!(studio.stop().await);
+    tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("it ends")
+        .unwrap();
+    assert_eq!(layout_commits(&backend).len(), commits);
+}
+
+/// A twin was plugged in: the camera is listed under a new id and still runs
+/// under its old one, by which the backend's answers name it. The app keeps
+/// its own, or the camera would leave the canvas with the next scene.
+#[tokio::test]
+async fn a_camera_that_runs_under_its_old_id_stays_in_the_scene() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    backend.with(|script| script.runs_under = Some(("camera:2".into(), "camera:old".into())));
+    // The box keeps the backend's id, for the edits sent to it. Already the
+    // first scene of a launch goes by the app's id beside it.
+    let renamed = (
+        "source:camera:camera:old".to_string(),
+        Some("camera:2".to_string()),
+    );
+    let launched = new_studio(&backend);
+    launched.handle_event(ready()).await;
+    assert_eq!(last_box(&launched), renamed);
+    studio.refresh_sources().await.unwrap();
+    assert!(apply(&studio, "default-camera-only").await);
+    let mut layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    layout["arrangementMode"] = json!("freeform");
+    layout["sourceTransformOverrides"] =
+        json!({"source:camera": {"x": 0.6, "y": 0.6, "width": 0.4, "height": 0.4}});
+    let patch = layout.as_object().unwrap().clone();
+    assert!(studio.apply_layout_patch(patch).await);
+    settled(&studio).await;
+    assert!(studio.add_camera_to_canvas("camera:2").await);
+    settled(&studio).await;
+
+    let boxes = |layout: &Value| -> Vec<String> {
+        let boxes = layout["sourceTransformOverrides"].as_object().unwrap();
+        boxes.keys().cloned().collect()
+    };
+    let snapshot = studio.snapshot();
+    let layout = &snapshot.settings.capture_doc["layout"];
+    let own = ["source:camera", "source:camera:camera:2"];
+    assert_eq!(boxes(layout), own);
+    assert!(layout["cameraOptions"].get("camera:2").is_some());
+    assert!(layout["cameraOptions"].get("camera:old").is_none());
+    assert!(!studio.add_camera_to_canvas("camera:2").await, "once");
+    assert_eq!(last_box(&studio), renamed);
+
+    // The next change of the scene still has it, once.
+    let patch = json!({ "cameraMirror": true });
+    let patch = patch.as_object().unwrap().clone();
+    assert!(studio.apply_layout_patch(patch).await);
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["sources"]["cameras"], json!(["camera:2"]));
+    assert_eq!(boxes(&sent["layout"]), own);
+
+    // A status from before the backend had the new ready list.
+    let status = json!({ "revision": 1, "cameras": [{
+        "cameraId": "camera:old", "state": "running", "main": false,
+        "ready": true, "onStream": true,
+    }]});
+    let status = studio.status_with_own_ids(serde_json::from_value(status).unwrap());
+    assert_eq!(status.cameras[0].camera_id, "camera:2");
+
+    // A cut to it is a cut to the camera the app knows, by either id.
+    studio.cut_to_camera("camera:old", false).await.unwrap();
+    assert_eq!(camera_in_use(&studio), "camera:2");
+    assert_eq!(
+        stored_scene(&backend, "default-camera-only").unwrap()["cameras"][0]["id"],
+        "camera:2"
+    );
+}
+
+/// Plan 279 M6: Add camera puts a ready camera in a free corner of a Freeform
+/// canvas; taking it off leaves the rest.
+#[tokio::test]
+async fn a_freeform_canvas_takes_more_cameras() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2", "camera:3"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(
+        !studio.add_camera_to_canvas("camera:2").await,
+        "only in Freeform"
+    );
+    let mut layout = studio.snapshot().settings.capture_doc["layout"].clone();
+    layout["arrangementMode"] = json!("freeform");
+    layout["sourceTransformOverrides"] =
+        json!({"source:camera": {"x": 0.6, "y": 0.6, "width": 0.4, "height": 0.4}});
+    assert!(
+        studio
+            .apply_layout_patch(layout.as_object().unwrap().clone())
+            .await
+    );
+    settled(&studio).await;
+    assert_eq!(sent_cameras(&backend), Value::Null);
+
+    assert!(studio.add_camera_to_canvas("camera:3").await);
+    settled(&studio).await;
+    assert!(!studio.add_camera_to_canvas("camera:3").await, "once");
+    assert!(
+        !studio.add_camera_to_canvas("camera:1").await,
+        "the main one"
+    );
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["sources"]["cameras"], json!(["camera:3"]));
+    let boxes = &sent["layout"]["sourceTransformOverrides"];
+    assert_eq!(boxes["source:camera"]["x"], 0.6);
+    assert!(boxes["source:camera:camera:3"]["width"].as_f64().unwrap() > 0.0);
+    assert!(sent["layout"]["cameraOptions"]["camera:3"]["shape"].is_string());
+    let kept = stored_scene(&backend, "default-camera-only").unwrap();
+    assert!(
+        kept["layouts"]
+            .to_string()
+            .contains("source:camera:camera:3"),
+        "the scene remembers it: {kept}"
+    );
+
+    assert!(studio.remove_camera_from_canvas("camera:3").await);
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert!(sent["sources"].get("cameras").is_none());
+    assert_eq!(
+        sent["layout"]["sourceTransformOverrides"]
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Plan 279 M5: a change on the Scene page reaches only the selected camera,
+/// and a background reaches the camera itself first.
+#[tokio::test]
+async fn each_camera_of_a_scene_has_its_own_settings() {
+    let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    assert!(studio.show_two_cameras("camera-pip").await);
+    settled(&studio).await;
+    let second = Some("camera:2");
+    let patch = |value: Value| value.as_object().unwrap().clone();
+
+    let circle = patch(json!({"cameraShape": "circle", "cameraZoom": 130}));
+    assert!(studio.apply_camera_patch(second, circle).await);
+    let fit = patch(json!({"cameraFit": "fit"}));
+    assert!(studio.apply_camera_patch(None, fit).await);
+    assert!(
+        studio
+            .apply_camera_look(second, json!({"contrast": 1.25}))
+            .await
+    );
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["cameraZoom"], 100);
+    assert_eq!(sent["layout"]["cameraFit"], "fit");
+    assert!(sent["layout"].get("cameraLook").is_none());
+    let own = &sent["layout"]["cameraOptions"]["camera:2"];
+    assert_eq!(
+        (&own["shape"], &own["zoom"], &own["fit"]),
+        (&json!("circle"), &json!(130), &json!("fill"))
+    );
+    assert_eq!(own["look"]["contrast"], 1.25);
+
+    let blur = json!({"mode": "blur", "blurPct": 70});
+    assert!(studio.apply_background_of(second, &blur).await);
+    settled(&studio).await;
+    let ready = backend.script.lock().unwrap().ready_lists.pop().unwrap();
+    assert!(ready["cameras"][0].get("background").is_none());
+    assert_eq!(ready["cameras"][1]["background"]["mode"], "blur");
+
+    let zoom = patch(json!({"cameraZoom": 140}));
+    assert!(studio.apply_camera_patch(None, zoom).await);
+    assert!(studio.reset_camera(second).await);
+    settled(&studio).await;
+    let (_, sent) = layout_commits(&backend).pop().unwrap();
+    assert_eq!(sent["layout"]["cameraZoom"], 140, "the main camera's stays");
+    assert_eq!(
+        sent["layout"]["cameraOptions"]["camera:2"]["shape"],
+        "rectangle"
+    );
+}
+
+/// A layout changed while a second camera's list is tried again stays.
+#[tokio::test(start_paused = true)]
+async fn a_second_cameras_blur_never_undoes_a_newer_layout() {
+    for refusals in [1usize, 9] {
+        let (backend, studio) = cameras_studio(&["camera:1", "camera:2"]).await;
+        assert!(apply(&studio, "default-camera-only").await);
+        assert!(studio.show_two_cameras("camera-pip").await);
+        settled(&studio).await;
+        backend.with(|script| script.ready_refusals = refusals);
+        let pick = {
+            let studio = studio.clone();
+            tokio::spawn(async move {
+                studio
+                    .apply_background_of(Some("camera:2"), &json!({"mode": "blur", "blurPct": 60}))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let zoom = json!({"cameraZoom": 140});
+        assert!(
+            studio
+                .apply_camera_patch(None, zoom.as_object().unwrap().clone())
+                .await
+        );
+        settled(&studio).await;
+        assert_eq!(pick.await.unwrap(), refusals == 1);
+        settled(&studio).await;
+        let (_, sent) = layout_commits(&backend).pop().unwrap();
+        assert_eq!(sent["layout"]["cameraZoom"], 140);
+        assert_eq!(
+            studio.snapshot().settings.capture_doc["layout"]["cameraZoom"],
+            140
+        );
+    }
 }

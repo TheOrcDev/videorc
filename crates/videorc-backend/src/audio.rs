@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 #[cfg(all(test, unix))]
 use std::fs::File;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 #[cfg(any(test, debug_assertions))]
 use std::thread;
 use std::time::{Duration, Instant};
@@ -162,21 +163,110 @@ impl Default for AudioProcessingSettings {
 /// Lock-free controls read by the session bus at each output boundary.
 /// Gain and mute share one atomic word so the bus cannot observe a mixed pair
 /// from two renderer updates. Device producers enqueue raw normalized PCM.
+///
+/// The word says what holds when a chunk is written. A mute also belongs to the
+/// time it was on: the bus writes what was captured up to seconds ago, so it
+/// silences each buffer by its capture time ([`Self::silence_muted`]).
 #[derive(Debug, Clone)]
 pub struct AudioProcessingSettingsHandle {
     packed: Arc<AtomicU64>,
+    mutes: Arc<Mutex<MuteTimes>>,
+}
+
+/// How long a mute goes on after it was switched off. A capture time can be late
+/// (Pulse stamps by 20 ms, DirectShow's by 10 ms), and what was captured under
+/// the mute must not pass for sound from after it.
+const MUTE_RELEASE: Duration = Duration::from_millis(40);
+/// How long a past mute is remembered: longer than any buffer waits for the bus
+/// or in it.
+const MUTE_MEMORY: Duration = Duration::from_secs(60);
+
+/// When the microphone was muted.
+#[derive(Debug, Default)]
+struct MuteTimes {
+    /// Past mutes, oldest first, each with its [`MUTE_RELEASE`].
+    past: VecDeque<(Option<Instant>, Instant)>,
+    /// The mute that is on, from its start. `Some(None)`: on from the beginning.
+    on: Option<Option<Instant>>,
+}
+
+impl MuteTimes {
+    fn set(&mut self, muted: bool, now: Instant) {
+        if muted && self.on.is_none() {
+            // Within the last one's release it goes on from there, so that quick
+            // mutes in a row stay one.
+            let last = self.past.pop_back_if(|(_, to)| *to >= now);
+            self.on = Some(last.map_or(Some(now), |(from, _)| from));
+        } else if !muted && let Some(from) = self.on.take() {
+            self.past.push_back((from, now + MUTE_RELEASE));
+        }
+        let old = |(_, to): &(_, Instant)| now.saturating_duration_since(*to) > MUTE_MEMORY;
+        while self.past.front().is_some_and(old) {
+            self.past.pop_front();
+        }
+    }
+
+    /// The parts of `from..to` that were muted.
+    fn within(&self, from: Instant, to: Instant) -> impl Iterator<Item = (Instant, Instant)> {
+        let past = self.past.iter().map(|(start, end)| (*start, *end));
+        let on = self.on.iter().map(move |start| (*start, to));
+        past.chain(on)
+            .map(move |(start, end)| (start.map_or(from, |start| start.max(from)), end.min(to)))
+            .filter(|(start, end)| start < end)
+    }
 }
 
 impl AudioProcessingSettingsHandle {
     pub fn new(settings: AudioProcessingSettings) -> Self {
+        let on = settings.muted.then_some(None);
         Self {
             packed: Arc::new(AtomicU64::new(pack_audio_processing_settings(settings))),
+            mutes: Arc::new(Mutex::new(MuteTimes {
+                on,
+                ..MuteTimes::default()
+            })),
         }
     }
 
     pub fn update(&self, settings: AudioProcessingSettings) {
+        // The times first and both under the lock: whoever reads "not muted"
+        // finds the mute that just ended.
+        let mut mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
+        mutes.set(settings.muted, Instant::now());
         self.packed
             .store(pack_audio_processing_settings(settings), Ordering::Release);
+    }
+
+    /// Silences what `frame` captured while the microphone was muted, whatever
+    /// holds now.
+    pub(crate) fn silence_muted(&self, frame: &mut AudioFrame) {
+        let end = frame.captured_at;
+        let start = end.checked_sub(frame.duration()).unwrap_or(end);
+        let frames = frame.frame_count();
+        let channels = usize::from(frame.channels);
+        let position = |at: Instant| {
+            at.saturating_duration_since(start).as_secs_f64() * f64::from(frame.sample_rate)
+        };
+        let mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
+        for (from, to) in mutes.within(start, end) {
+            // A sample that is partly muted is muted. Nothing of the buffer's end
+            // may stay for a rounded duration.
+            let first = position(from).floor() as usize;
+            let last = if to == end {
+                frames
+            } else {
+                (position(to).ceil() as usize).min(frames)
+            };
+            if first < last {
+                frame.samples[first * channels..last * channels].fill(0.0);
+            }
+        }
+    }
+
+    /// Whether the microphone was muted at any time in `from..to`.
+    pub(crate) fn muted_within(&self, from: Instant, to: Instant) -> bool {
+        let mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
+        mutes.within(from, to).next().is_some()
     }
 
     pub(crate) fn load(&self) -> AudioProcessingSettings {
@@ -396,6 +486,10 @@ pub struct AudioCaptureStats {
     // Plan 200 A3: the device-side sample rate read when the input opened
     // (f64 bits; 0 = not read). Never reset: it describes the device.
     device_sample_rate_bits: AtomicU64,
+    // How old the first sample of a buffer is when the capture hands it over,
+    // by its own stamp, in microseconds: the delay the driver reports and the
+    // buffer's length. 0 = not known. Never reset: it describes the device.
+    hand_over_age_micros: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -419,6 +513,27 @@ impl AudioCaptureStats {
     pub(crate) fn record_device_sample_rate(&self, rate: f64) {
         self.device_sample_rate_bits
             .store(rate.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The most a buffer's first sample was old when it was handed over.
+    /// Zero where the capture doesn't know it.
+    pub(crate) fn hand_over_age(&self) -> Duration {
+        Duration::from_micros(self.hand_over_age_micros.load(Ordering::Relaxed))
+    }
+
+    /// Lock-free, for the realtime callback. `age` is what the driver reports
+    /// plus the buffer, never one late buffer: a busy computer must not count.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn record_hand_over_age(&self, age: Duration) {
+        self.hand_over_age_micros
+            .fetch_max(age.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// The age a Pulse microphone's buffers steadily have, measured. It may go
+    /// down again: a busy computer can look like a slow microphone at first.
+    pub(crate) fn settle_hand_over_age(&self, age: Duration) {
+        self.hand_over_age_micros
+            .store(age.as_micros() as u64, Ordering::Relaxed);
     }
 
     pub fn dropped_frames(&self) -> u64 {
@@ -1224,7 +1339,9 @@ impl FoldPlan {
 /// Upper bound for CoreAudio input HAL latency compensation
 /// (`kAudioDevicePropertyLatency` + `kAudioDevicePropertySafetyOffset` +
 /// `kAudioStreamPropertyLatency`). Clamping guards against misreporting
-/// virtual audio drivers while covering real USB, built-in, and Bluetooth mics.
+/// virtual audio drivers while covering real USB, built-in, and Bluetooth
+/// mics. A microphone whose sound is then too old for the session's mix is
+/// placed later there, by what is missing (`MicrophoneRoom`).
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 const MAX_COREAUDIO_INPUT_HAL_LATENCY: Duration = Duration::from_millis(250);
 
@@ -1237,11 +1354,14 @@ struct CoreAudioInputHalLatency {
     device_latency_frames: u32,
     safety_offset_frames: u32,
     stream_latency_frames: u32,
+    /// What the driver reports, for the log.
+    reported: Duration,
+    /// What a buffer is stamped back by: `reported`, within the bound.
     total: Duration,
 }
 
 /// Converts CoreAudio input HAL latency components (in frames at the device's
-/// nominal `sample_rate_hz`) into a safely clamped [`Duration`].
+/// nominal `sample_rate_hz`) into the [`Duration`] the driver reports.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 fn coreaudio_input_hal_latency_duration(
     device_latency_frames: u32,
@@ -1258,17 +1378,13 @@ fn coreaudio_input_hal_latency_duration(
     if total_frames == 0 {
         return Duration::ZERO;
     }
-    let seconds = total_frames as f64 / sample_rate_hz;
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return Duration::ZERO;
-    }
-    Duration::from_secs_f64(seconds).min(MAX_COREAUDIO_INPUT_HAL_LATENCY)
+    Duration::try_from_secs_f64(total_frames as f64 / sample_rate_hz).unwrap_or(Duration::ZERO)
 }
 
 /// Backs out input HAL hardware latency from a callback arrival instant while
 /// clamping safely so subtraction never underflows or exceeds the cap.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
+pub(crate) fn compensate_capture_instant(callback_at: Instant, hal_latency: Duration) -> Instant {
     let clamped = hal_latency.min(MAX_COREAUDIO_INPUT_HAL_LATENCY);
     callback_at.checked_sub(clamped).unwrap_or(callback_at)
 }
@@ -1393,6 +1509,14 @@ fn start_caption_contract_test_audio_source(
     start_contract_test_audio_source(settings, CAPTION_CONTRACT_TEST_DEVICE_ID, false)
 }
 
+/// Plan 279 M8: the synthetic microphone at `at` while the fixture cameras
+/// clap: a click at each clap, silence between.
+#[cfg(debug_assertions)]
+fn fixture_click(at: Instant) -> f32 {
+    let since = crate::camera_fixture::since_clap(at).as_secs_f32();
+    0.6 * (-since / 0.006).exp() * (since * 3_000.0 * std::f32::consts::TAU).cos()
+}
+
 #[cfg(debug_assertions)]
 // Rust 1.99 renames fetch_update to try_update; release builds still use 1.98.
 #[allow(deprecated)]
@@ -1469,7 +1593,18 @@ fn start_contract_test_audio_source(
                 0
             };
             let mut input = Vec::with_capacity(samples_per_channel * SOURCE_CHANNELS);
+            let clicks = !inject_tone && crate::camera_fixture::fixtures_clap();
             for sample_index in 0..samples_per_channel {
+                if clicks {
+                    // `captured_at` is the packet's end.
+                    let before_end = (samples_per_channel - sample_index) as f64;
+                    let before_end =
+                        Duration::from_secs_f64(before_end / f64::from(NATIVE_AUDIO_SAMPLE_RATE));
+                    let at = timing.captured_at.checked_sub(before_end);
+                    let sample = fixture_click(at.unwrap_or(timing.captured_at));
+                    input.extend_from_slice(&[sample, sample]);
+                    continue;
+                }
                 let absolute = frame_cursor as usize + sample_index;
                 let frequency = if device_id == CAPTION_CONTRACT_TEST_DEVICE_ID {
                     440.0
@@ -1691,7 +1826,9 @@ fn unavailable_microphone(id: &str, name: &str, detail: &str) -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
+        only_known_display: None,
         id: id.to_string(),
         name: name.to_string(),
         kind: DeviceKind::Microphone,
@@ -1796,7 +1933,9 @@ fn start_platform_audio_source(
         device_latency_frames = hal_latency.device_latency_frames,
         safety_offset_frames = hal_latency.safety_offset_frames,
         stream_latency_frames = hal_latency.stream_latency_frames,
+        reported_latency_ms = hal_latency.reported.as_millis() as u64,
         hal_latency_ms = hal_latency.total.as_millis() as u64,
+        cut_to_bound = hal_latency.reported > hal_latency.total,
         "CoreAudio input HAL latency queried"
     );
     let callback_hal_latency = hal_latency.total;
@@ -1824,6 +1963,7 @@ fn start_platform_audio_source(
             let frame_count = frame.samples.len() / usize::from(NATIVE_AUDIO_CHANNELS);
             frame_cursor = frame_cursor.saturating_add(frame_count as u64);
             callback_stats.record_captured_frames(frame_count as u64);
+            callback_stats.record_hand_over_age(callback_hal_latency + frame.duration());
             // Plan 092: the standby meter's window. One pass, no allocation.
             let (peak, sum_squares) = frame
                 .samples
@@ -1987,7 +2127,7 @@ fn coreaudio_first_input_stream_latency_frames(device_id: u32) -> u32 {
 
 /// Queries `kAudioDevicePropertyLatency`, `kAudioDevicePropertySafetyOffset`,
 /// and the first input stream's `kAudioStreamPropertyLatency` for a CoreAudio
-/// input device, converting the sum to a safely clamped [`Duration`].
+/// input device: the sum as reported, and clamped for stamping.
 #[cfg(target_os = "macos")]
 fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudioInputHalLatency {
     use objc2_core_audio::{
@@ -2008,7 +2148,7 @@ fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudio
     )
     .unwrap_or(0);
     let stream_latency_frames = coreaudio_first_input_stream_latency_frames(device_id);
-    let total = coreaudio_input_hal_latency_duration(
+    let reported = coreaudio_input_hal_latency_duration(
         device_latency_frames,
         safety_offset_frames,
         stream_latency_frames,
@@ -2018,7 +2158,8 @@ fn coreaudio_input_hal_latency(device_id: u32, sample_rate_hz: f64) -> CoreAudio
         device_latency_frames,
         safety_offset_frames,
         stream_latency_frames,
-        total,
+        reported,
+        total: reported.min(MAX_COREAUDIO_INPUT_HAL_LATENCY),
     }
 }
 
@@ -2111,7 +2252,9 @@ mod windows_native {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: windows_dshow_microphone_device_id(&capture_name),
             name: friendly_name.clone(),
             kind: DeviceKind::Microphone,
@@ -2247,7 +2390,9 @@ fn list_platform_microphones() -> Result<Vec<Device>> {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: format!("microphone:coreaudio:{device_id}"),
             name: identity.name,
             kind: DeviceKind::Microphone,
@@ -2916,6 +3061,93 @@ mod tests {
         assert!(stats.captured_frames() >= 960);
     }
 
+    /// 10 ms of sound that ends at `end`.
+    fn sound_until(end: Instant) -> AudioFrame {
+        AudioFrame {
+            timestamp_micros: 0,
+            captured_at: end,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.5; 960],
+        }
+    }
+
+    fn mute_handle(on: Option<Option<Instant>>, past: &[(Instant, Instant)]) -> MuteTimes {
+        let past = past.iter().map(|(from, to)| (Some(*from), *to)).collect();
+        MuteTimes { past, on }
+    }
+
+    fn silent_frames(times: MuteTimes, end: Instant) -> std::ops::Range<usize> {
+        let handle = AudioProcessingSettingsHandle::new(AudioProcessingSettings::default());
+        *handle.mutes.lock().unwrap() = times;
+        let mut frame = sound_until(end);
+        handle.silence_muted(&mut frame);
+        let silent = |frame: &[f32]| frame == [0.0, 0.0];
+        assert!(
+            frame
+                .samples
+                .chunks_exact(2)
+                .all(|frame| silent(frame) || frame == [0.5, 0.5])
+        );
+        let frames: Vec<bool> = frame.samples.chunks_exact(2).map(silent).collect();
+        let first = frames.iter().position(|silent| *silent).unwrap_or(0);
+        let count = frames.iter().filter(|silent| **silent).count();
+        assert!(frames[first..first + count].iter().all(|silent| *silent));
+        first..first + count
+    }
+
+    #[test]
+    fn a_buffer_is_silent_where_it_was_captured_muted() {
+        let end = Instant::now() + Duration::from_secs(1);
+        let ago = |micros| end - Duration::from_micros(micros);
+        // Never muted: nothing changes.
+        assert_eq!(silent_frames(mute_handle(None, &[]), end), 0..0);
+        // On from the beginning, from its middle, and from after its end.
+        assert_eq!(silent_frames(mute_handle(Some(None), &[]), end), 0..480);
+        let on = |at| mute_handle(Some(Some(at)), &[]);
+        assert_eq!(silent_frames(on(ago(5_000)), end), 240..480);
+        assert_eq!(silent_frames(on(end), end), 0..0);
+        // Over: before it, in it, around it. A sample partly muted is muted.
+        let past = |from, to| mute_handle(None, &[(ago(from), ago(to))]);
+        assert_eq!(silent_frames(past(20_000, 10_000), end), 0..0);
+        assert_eq!(silent_frames(past(7_500, 2_500), end), 120..360);
+        assert_eq!(silent_frames(past(7_490, 2_510), end), 120..360);
+        assert_eq!(silent_frames(past(50_000, 0), end), 0..480);
+        // Two that follow each other.
+        let two = [(ago(9_000), ago(5_000)), (ago(5_000), ago(1_000))];
+        assert_eq!(silent_frames(mute_handle(None, &two), end), 48..432);
+    }
+
+    #[test]
+    fn a_mute_is_remembered_with_its_release_until_no_buffer_can_wait_for_it() {
+        let start = Instant::now() + Duration::from_secs(1);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut times = MuteTimes::default();
+        times.set(true, at(0));
+        // Another control changes: the mute goes on from where it began.
+        times.set(true, at(100));
+        let whole: Vec<_> = times.within(at(0), at(200)).collect();
+        assert_eq!(whole, [(at(0), at(200))]);
+        times.set(false, at(300));
+        times.set(false, at(310));
+        let over: Vec<_> = times.within(at(0), at(1_000)).collect();
+        assert_eq!(over, [(at(0), at(300) + MUTE_RELEASE)]);
+        // One in the release goes on, a later one is its own.
+        times.set(true, at(320));
+        times.set(false, at(330));
+        times.set(true, at(400));
+        times.set(false, at(410));
+        let both: Vec<_> = times.within(at(0), at(1_000)).collect();
+        let released = |ms| at(ms) + MUTE_RELEASE;
+        assert_eq!(both, [(at(0), released(330)), (at(400), released(410))]);
+        times.set(false, at(500) + MUTE_MEMORY);
+        assert_eq!(times.past.len(), 0);
+        let handle = AudioProcessingSettingsHandle::new(AudioProcessingSettings::default());
+        *handle.mutes.lock().unwrap() = mute_handle(Some(Some(at(50))), &[]);
+        assert!(!handle.muted_within(at(0), at(50)));
+        assert!(handle.muted_within(at(0), at(51)));
+    }
+
     #[test]
     fn live_audio_processing_updates_reach_fifo_and_caption_bus_without_restarting_capture() {
         let settings = AudioProcessingSettingsHandle::new(AudioProcessingSettings::default());
@@ -3367,7 +3599,7 @@ mod tests {
     }
 
     #[test]
-    fn coreaudio_input_hal_latency_converts_frames_and_clamps() {
+    fn coreaudio_input_hal_latency_converts_frames() {
         assert_eq!(
             coreaudio_input_hal_latency_duration(0, 0, 0, 48_000.0),
             Duration::ZERO
@@ -3382,13 +3614,18 @@ mod tests {
             coreaudio_input_hal_latency_duration(300, 100, 41, 44_100.0),
             Duration::from_millis(10)
         );
-        // Misreporting virtual driver clamps cleanly without u32/u64 overflow.
+        // The log gets what a driver reports, past the bound too, and
+        // nonsense converts without overflow.
         assert_eq!(
-            coreaudio_input_hal_latency_duration(u32::MAX, u32::MAX, u32::MAX, 48_000.0),
-            MAX_COREAUDIO_INPUT_HAL_LATENCY
+            coreaudio_input_hal_latency_duration(14_400, 0, 0, 48_000.0),
+            Duration::from_millis(300)
+        );
+        assert!(
+            coreaudio_input_hal_latency_duration(u32::MAX, u32::MAX, u32::MAX, 48_000.0)
+                > MAX_COREAUDIO_INPUT_HAL_LATENCY
         );
         // Invalid sample rates fail safe to zero.
-        for bad_rate in [0.0, -48_000.0, f64::NAN, f64::INFINITY] {
+        for bad_rate in [0.0, -48_000.0, f64::NAN, f64::INFINITY, 1e-300] {
             assert_eq!(
                 coreaudio_input_hal_latency_duration(240, 48, 48, bad_rate),
                 Duration::ZERO
@@ -3400,11 +3637,12 @@ mod tests {
     fn compensate_capture_instant_backs_out_hal_latency_and_clamps() {
         let base = Instant::now();
         let callback_at = base + Duration::from_secs(1);
-        let compensated = compensate_capture_instant(callback_at, Duration::from_millis(12));
-        assert_eq!(
-            callback_at.duration_since(compensated),
-            Duration::from_millis(12)
-        );
+        // A microphone that reports less than the bound is stamped back by
+        // exactly what it reports.
+        for reported in (0..=250).map(Duration::from_millis) {
+            let compensated = compensate_capture_instant(callback_at, reported);
+            assert_eq!(callback_at.duration_since(compensated), reported);
+        }
         let clamped = compensate_capture_instant(callback_at, Duration::from_secs(5));
         assert_eq!(
             callback_at.duration_since(clamped),

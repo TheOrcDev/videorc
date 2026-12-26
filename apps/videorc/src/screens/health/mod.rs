@@ -183,9 +183,10 @@ impl HealthScreen {
                     if current.diagnostics_revision() != checked_stats {
                         checked_stats = current.diagnostics_revision();
                         let now = Instant::now();
+                        let capture_sources = sources_in_use(&snapshot.settings.capture_doc);
                         let checks = h::page_checks(
                             &current,
-                            Fields::of(snapshot.settings.capture_doc.get("sources")),
+                            Fields::of(Some(&capture_sources)),
                             cfg!(target_os = "macos"),
                             h::current_platform(),
                             now,
@@ -660,10 +661,11 @@ fn page_view(
 ) -> h::HealthPageView {
     let snapshot = studio.snapshot();
     let telemetry = studio.telemetry_now();
+    let capture_sources = sources_in_use(&snapshot.settings.capture_doc);
     h::health_page(&PageInputs {
         telemetry: &telemetry,
         summary: &snapshot.health,
-        capture_sources: Fields::of(snapshot.settings.capture_doc.get("sources")),
+        capture_sources: Fields::of(Some(&capture_sources)),
         native_preview_surface_enabled: cfg!(target_os = "macos"),
         platform: h::current_platform(),
         // B11: a packaged build never shows the development hint.
@@ -684,6 +686,11 @@ fn page_view(
         linux_desktop,
         now: Instant::now(),
     })
+}
+
+/// The capture config's sources, a screen its scene hides as Off.
+fn sources_in_use(capture: &Value) -> Value {
+    videorc_app_core::scenes::v2::sources_in_use(&capture["sources"], &capture["layout"])
 }
 
 /// A session's health events in (created_at, id) order, each once, the

@@ -382,8 +382,8 @@ try {
   const entry = (item, title) => entries(item).find((e) => e.title === title) ?? null
   const statusLine = (item) => item?.entries?.[0] ?? null
   const primary = (item) => entries(item).find((e) => PRIMARY_COMMANDS.has(e.command)) ?? null
-  // `template` is AppKit's own image: the idle ring takes the menu bar's
-  // colour; a lit picture is the red one, never a template.
+  // `template` is AppKit's own image (null without one): the idle logo takes
+  // the menu bar's colour; with its red dot or waves it is never a template.
   const reads = (item, { icon, title, enabled = true }) =>
     item?.present === true &&
     item.icon === icon &&
@@ -426,11 +426,6 @@ try {
   )
   assert.equal(item.visible, true, 'the menu bar item must be visible')
   assert.equal(item.autosaveName, 'videorc.menu-bar-item', 'the ⌘-drag position autosave name')
-  assert.equal(
-    item.symbol,
-    true,
-    'the idle picture must be the SF Symbol (macOS 12+); false means the words fallback ran'
-  )
   // Every row, in order, runs its own command through our target and selector
   // (a nil target would read null here); no microphone is picked, Clips is off
   // and nothing is recorded yet, so their rows are left out.

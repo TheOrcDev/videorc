@@ -18,6 +18,7 @@ use super::agent::AgentIntentOutcome;
 use super::capture_config;
 use super::scene_editor::{freeform_entry_overrides, layout_orientation, source_override};
 use super::{Studio, StudioBackend};
+use crate::cameras::options::box_id;
 use crate::editor::inspector::{
     banner_fit_overlay, banner_snap_rect, camera_shape_patch, copy as inspector_copy,
     overlay_default_size, overlay_place_origin, scene_camera_controls, with_overlay_rect,
@@ -1266,12 +1267,14 @@ impl<B: StudioBackend> Studio<B> {
                         Value::Object(overrides.clone()),
                     );
                     if !self.apply_layout_patch(entry_patch).await {
-                        return AgentIntentOutcome::refused(copy::FAILED);
+                        return AgentIntentOutcome::refused(
+                            self.scene_change_failure(copy::FAILED),
+                        );
                     }
                     let mut map = BTreeMap::new();
-                    for (sid, val) in &overrides {
-                        if let Some(r) = parse_rect(Some(val)) {
-                            map.insert(sid.clone(), r);
+                    for source in current.scene.iter().flat_map(|scene| &scene.sources) {
+                        if let Some(r) = parse_rect(overrides.get(&box_id(source))) {
+                            map.insert(source.id.clone(), r);
                         }
                     }
                     current = current.with_source_rects(&map);
@@ -1374,7 +1377,9 @@ impl<B: StudioBackend> Studio<B> {
                         return AgentIntentOutcome::refused(copy::SHAPE_NOT_HERE);
                     }
                     if !self.apply_layout_patch(camera_shape_patch(shape)).await {
-                        return AgentIntentOutcome::refused(copy::FAILED);
+                        return AgentIntentOutcome::refused(
+                            self.scene_change_failure(copy::FAILED),
+                        );
                     }
                     result["shape"] = json!(shape);
                     let word = if shape == "rounded" {

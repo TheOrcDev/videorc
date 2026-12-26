@@ -1776,6 +1776,7 @@ mod tests {
             container: Some("mp4".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -2762,16 +2763,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_ffmpeg_engine_rejects_ambiguous_audio_and_publishes_a_valid_derivative() {
-        let ffmpeg = default_ffmpeg_path();
-        let mut version = Command::new(&ffmpeg);
-        version
-            .arg("-version")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if !output_owned_std(&mut version).is_ok_and(|output| output.status.success()) {
-            eprintln!("Skipping real Noise Cleanup engine test: ffmpeg is unavailable");
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let base = std::env::temp_dir().join(format!(
             "videorc-cleanup-real-engine-{}",
             uuid::Uuid::new_v4()
@@ -3121,6 +3115,7 @@ mod tests {
             container: Some("mp4".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:1".to_string()),
                 window_id: None,
                 camera_id: None,

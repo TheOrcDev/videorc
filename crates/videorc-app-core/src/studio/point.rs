@@ -8,8 +8,10 @@
 //! app shows what the backend holds, never what it asked for.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+use tokio::sync::Notify;
 use videorc_protocol::{ModelRow, ModelStatus};
 pub use videorc_protocol::{PointHearing, PointLook, PointStatus};
 
@@ -21,6 +23,8 @@ pub const MARK_METHOD: &str = "point.mark";
 pub const GET_METHOD: &str = "point.get";
 pub const SET_METHOD: &str = "point.set";
 pub const CLEAR_METHOD: &str = "point.clear";
+/// How long after a failed hand-over the next one goes out.
+pub const HAND_OVER_RETRY: Duration = Duration::from_secs(1);
 /// The backend's event for every change.
 pub const CHANGED_EVENT: &str = "point.changed";
 /// A spoken name with no single clear match (plan 274 S4); its payload is
@@ -333,12 +337,26 @@ const NAMES_WORK: &str = " Naming things works.";
 /// Saying it is Premium while it goes through Sidekick's listening (D5).
 pub const PREMIUM_LINE: &str = "Saying \u{201c}look at this\u{201d} is part of Videorc Premium. The Point here key works without it.";
 pub const VIEW_PREMIUM: &str = "View Premium";
-pub const LISTENING_LINE: &str = "Listening while you record or go live.";
+/// The fast stream, which counts as live captions do. With captions on too it
+/// is the same stream, counted once.
+pub const LISTENING_LINE: &str = "Listening. This uses your captions minutes.";
+pub const STARTING_LINE: &str = "Getting ready to listen\u{2026}";
+/// The fast stream isn't there right now: Point listens in pieces.
+pub const MARKS_LATER_LINE: &str = "Listening. Marks come a few seconds later for now.";
+pub const MINUTES_USED_LINE: &str =
+    "Listening. This month's captions minutes are used up, so marks come a few seconds later.";
 
 /// What saying it can do now, in words; `None` while it just works quietly.
 pub fn hearing_line(hearing: &PointHearing) -> Option<String> {
     if hearing.on {
-        return Some(LISTENING_LINE.to_string());
+        let line = match hearing.reason_code.as_deref() {
+            None => LISTENING_LINE,
+            Some("starting") => STARTING_LINE,
+            Some("captions-minutes-used") => MINUTES_USED_LINE,
+            // A later backend's reason still never reads as plain listening.
+            Some(_) => MARKS_LATER_LINE,
+        };
+        return Some(line.to_string());
     }
     let line = match hearing.reason_code.as_deref() {
         None => return None,
@@ -351,6 +369,16 @@ pub fn hearing_line(hearing: &PointHearing) -> Option<String> {
         }
         Some("no-capture") => "Point listens once you record or go live.",
         Some("no-microphone") => "Choose a microphone so Point can hear you.",
+        Some("talk-show") => "Point can't hear you during a talk show.",
+        Some("listen-monthly-quota-exhausted") => {
+            "Point can't hear you for now: this month's listening minutes are used up. The Point here key still works."
+        }
+        Some("service-unavailable") => {
+            "Point can't hear you right now: Videorc AI is unavailable. The Point here key still works."
+        }
+        Some(code) if code.starts_with("audio-path") => {
+            "Point can't hear your microphone. Choose it again in Sources."
+        }
         Some(_) => {
             return Some(hearing.message.clone().unwrap_or_else(|| {
                 "Saying it isn't available right now. The Point here key still works.".to_string()
@@ -493,20 +521,67 @@ impl<B: StudioBackend> Studio<B> {
         self.send_point(SET_METHOD, params).await
     }
 
-    /// The popover and the toggle: keep `prefs` and hand them over.
-    pub async fn set_point_prefs(&self, prefs: PointPrefs) -> Result<PointStatus, RpcError> {
-        self.update_studio_settings(|settings| prefs.write(settings))
-            .await?;
-        self.sync_point().await
+    /// The popover and the toggle: keep `prefs` now, before the next click
+    /// can, and ask for them to be handed over ([`Self::hand_over_point`]
+    /// waits on `hand_over`). Every click asks itself: whoever follows the
+    /// snapshot may never see an On that an Off took back, while the
+    /// hand-over read it and sent it. The caller saves them
+    /// ([`Self::flush_settings`]), and a save that is slow or fails never
+    /// keeps the backend listening.
+    pub fn keep_point_prefs(&self, prefs: PointPrefs, hand_over: &Notify) -> Result<(), RpcError> {
+        let kept = self.keep_studio_settings(|settings| prefs.write(settings));
+        // After it is kept, so whoever this wakes reads it.
+        hand_over.notify_one();
+        kept
     }
 
-    /// The Studio's toggle and ⌘K's rows.
-    pub async fn set_point_enabled(&self, enabled: bool) -> Result<PointStatus, RpcError> {
-        let prefs = PointPrefs {
-            enabled,
-            ..self.point_prefs()
-        };
-        self.set_point_prefs(prefs).await
+    /// Whether the backend has Point on or off as the switch was left. An
+    /// older request can land after a newer one; then the settings are
+    /// handed over again. Before the settings are in there is nothing to
+    /// hold it to.
+    pub fn point_is_as_left(&self, status: &PointStatus) -> bool {
+        let snapshots = self.watch();
+        let snapshot = snapshots.borrow();
+        let settings = &snapshot.settings;
+        !settings.hydrated || status.enabled == PointPrefs::from_studio(&settings.studio).enabled
+    }
+
+    /// [`Self::sync_point`] until the backend has the settings. One failed
+    /// "off" used to be the last one: the button read off while the
+    /// microphone went on to the service, in the next recording too.
+    /// `changed` cuts the wait short; each try reads the newest settings.
+    /// Without a backend it only waits for `changed`: a connection is one.
+    /// A backend that answers with Point the other way round doesn't have
+    /// them either.
+    pub async fn hand_over_point(&self, changed: &Notify) -> PointStatus {
+        let mut said = false;
+        loop {
+            if !self.is_connected() {
+                changed.notified().await;
+                continue;
+            }
+            let asked = self.point_prefs().enabled;
+            match self.sync_point().await {
+                Ok(status) if self.point_is_as_left(&status) => return status,
+                // Clicked since: the newest settings go out at once.
+                Ok(_) if self.point_prefs().enabled != asked => continue,
+                // It took them and does something else. Its own word on that
+                // is a `changed` too, so the pause here never gives way.
+                Ok(_) => {
+                    tokio::time::sleep(HAND_OVER_RETRY).await;
+                    continue;
+                }
+                Err(_) if !self.is_connected() => continue,
+                Err(error) if !said => {
+                    said = true;
+                    self.config.logger.warn(format!(
+                        "Point: the backend didn't take its settings, trying again until it does: {error}"
+                    ));
+                }
+                Err(_) => {}
+            }
+            let _ = tokio::time::timeout(HAND_OVER_RETRY, changed.notified()).await;
+        }
     }
 
     /// The Point here key: a mark at the pointer now. Free (D5): it needs
@@ -653,6 +728,39 @@ mod tests {
         assert_eq!(labels, ["2 s", "3 s", "5 s"]);
     }
 
+    /// W97: Point said "Listening" while nothing it heard could mark. Now
+    /// each way of listening has its own words, and off never reads as on.
+    #[test]
+    fn listening_says_which_way_and_never_more_than_is_true() {
+        let line = |hearing: Value| status_lines(Some(&ready(hearing)), false).join(" ");
+        assert_eq!(line(json!({ "on": true })), LISTENING_LINE);
+        assert!(LISTENING_LINE.contains("captions minutes"));
+        assert_eq!(
+            line(json!({ "on": true, "reasonCode": "starting" })),
+            STARTING_LINE
+        );
+        for code in ["marks-later", "something-new"] {
+            assert_eq!(
+                line(json!({ "on": true, "reasonCode": code })),
+                MARKS_LATER_LINE
+            );
+        }
+        let used = line(json!({ "on": true, "reasonCode": "captions-minutes-used" }));
+        assert!(used.contains("used up") && used.contains("later"));
+        for code in [
+            "no-capture",
+            "talk-show",
+            "listen-monthly-quota-exhausted",
+            "service-unavailable",
+            "audio-path-disconnected",
+        ] {
+            let off =
+                line(json!({ "on": false, "reasonCode": code, "message": "Sidekick can't." }));
+            assert!(!off.starts_with("Listening"), "{code}: {off}");
+            assert!(!off.contains("Sidekick"), "{code}: {off}");
+        }
+    }
+
     #[test]
     fn the_honest_lines() {
         // Premium: the Premium sentence, and the key still works.
@@ -749,6 +857,9 @@ mod tests {
             PREMIUM_LINE.to_string(),
             WAYLAND_LINE.to_string(),
             LISTENING_LINE.to_string(),
+            STARTING_LINE.to_string(),
+            MARKS_LATER_LINE.to_string(),
+            MINUTES_USED_LINE.to_string(),
             NAMES_LATER_LINE.to_string(),
             not_found_line("Save"),
             OUT_OF_TIME_LINE.to_string(),
@@ -765,6 +876,10 @@ mod tests {
             "signed-out",
             "no-capture",
             "no-microphone",
+            "talk-show",
+            "listen-monthly-quota-exhausted",
+            "service-unavailable",
+            "audio-path-stalled",
             "other",
         ] {
             every.extend(hearing_line(&PointHearing {

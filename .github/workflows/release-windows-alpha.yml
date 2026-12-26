@@ -170,10 +170,10 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: >
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
           --no-self-update
 
-          rustup default stable
+          rustup default 1.100.1
       - name: Cache Windows debug gate artifacts
         uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
         with:
@@ -296,9 +296,9 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: >
-          rustup toolchain install stable --profile minimal --no-self-update
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
 
-          rustup default stable
+          rustup default 1.100.1
       - name: Cache trusted release dependencies
         uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97
         with:

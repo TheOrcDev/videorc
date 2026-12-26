@@ -4,7 +4,10 @@ import test from 'node:test'
 
 import {
   STRIP_BITS,
+  busyCheckReason,
   decodeSyntheticStrip,
+  describeFirstFrame,
+  ignoreKnownStrip,
   meanRectsRgb24,
   syntheticStripRects
 } from './synthetic-frame-strip.mjs'
@@ -107,6 +110,77 @@ test('rejects the wrong number of cells and non-colours', () => {
   const cells = Array.from({ length: STRIP_BITS }, () => [255, 255, 255])
   cells[3] = { r: Number.NaN, g: 0, b: 0 }
   assert.equal(decodeSyntheticStrip(cells).synthetic, false)
+})
+
+/** A 4:3 desktop in a 16:9 picture: black sides, a light menu bar on top. */
+function fourByThreeDesktop(width, height) {
+  const rgb = new Uint8Array(width * height * 3)
+  const bar = (width - (height * 4) / 3) / 2
+  for (let y = 0; y < height; y++) {
+    for (let x = bar; x < width - bar; x++) {
+      rgb.fill(y < height * 0.03 ? 214 : 90, (y * width + x) * 3, (y * width + x) * 3 + 3)
+    }
+  }
+  return rgb
+}
+const readStrip = (rgb, width, height) =>
+  decodeSyntheticStrip(meanRectsRgb24(rgb, width, height, syntheticStripRects()))
+
+test('a 4:3 desktop reads 16380, and only that number is ignored once it is known', () => {
+  const desktop = readStrip(fourByThreeDesktop(640, 360), 640, 360)
+  assert.deepEqual(desktop, { synthetic: true, sequence: 16380 })
+  assert.equal(ignoreKnownStrip(desktop, 16380).synthetic, false)
+  assert.match(ignoreKnownStrip(desktop, 16380).reason, /16380 before the check/)
+  // Not seen before the check: still a strip.
+  assert.equal(ignoreKnownStrip(desktop, null).synthetic, true)
+  assert.equal(ignoreKnownStrip(desktop, 16379).synthetic, true)
+})
+
+test('a real strip on the 4:3 desktop is still found', () => {
+  for (const sequence of [1, 2, 300, 16379, 16381]) {
+    const frame = fourByThreeDesktop(640, 360)
+    frame.set(noiseFrameWithStrip(640, 360, sequence).subarray(0, 640 * 12 * 3))
+    assert.deepEqual(ignoreKnownStrip(readStrip(frame, 640, 360), 16380), {
+      synthetic: true,
+      sequence
+    })
+  }
+})
+
+test('a read without a strip verdict stays as it is', () => {
+  assert.equal(ignoreKnownStrip(undefined, 16380), undefined)
+  const none = { synthetic: false, reason: 'all cells black' }
+  assert.equal(ignoreKnownStrip(none, null), none)
+})
+
+test('the first recorded frame always names its banners', () => {
+  const strip = { synthetic: true, sequence: 16380 }
+  assert.match(describeFirstFrame({ strip, mismatch: [] }), /sequence 16380.*all banners are/)
+  assert.match(
+    describeFirstFrame({ strip, mismatch: ['cyan=[1,2,3]'] }),
+    /sequence 16380.*not the program's: cyan=\[1,2,3\]/
+  )
+  assert.match(
+    describeFirstFrame({ strip: ignoreKnownStrip(strip, 16380), mismatch: [] }),
+    /no synthetic strip.*all banners are/
+  )
+})
+
+test('a check the busy computer ended before rung 2 is not checked, with the load', () => {
+  const busy = {
+    lastRunNotRecorded: 'host-busy',
+    rungTwoStarted: false,
+    logMessages: [
+      'Something else',
+      'Performance check stopped: host_load=14.0/3 swap_used_mb=512; no verdict recorded',
+      'Performance check did not finish: the computer was busy; no verdict recorded'
+    ]
+  }
+  assert.equal(busyCheckReason(busy), 'computer too busy, not checked: a load of 14.0 on 3 cores')
+  assert.match(busyCheckReason({ ...busy, logMessages: [] }), /too busy, not checked/)
+  // Rung 2 ran, or the check ended for another reason: judged as usual.
+  assert.equal(busyCheckReason({ ...busy, rungTwoStarted: true }), null)
+  assert.equal(busyCheckReason({ ...busy, lastRunNotRecorded: undefined }), null)
 })
 
 test('meanRectsRgb24 reads the middle fifth of a rect, like the backend oracle', () => {

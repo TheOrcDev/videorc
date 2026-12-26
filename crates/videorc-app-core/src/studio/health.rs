@@ -70,6 +70,9 @@ pub struct HealthTelemetry {
     /// Counts `diagnostics.stats` arrivals, so a reader can judge the checks
     /// once per new stats (#2786) instead of on every telemetry change.
     diagnostics_revision: u64,
+    /// Backend connection generation that produced `preview_camera`, so a
+    /// restarted backend never looks warm from the old process's status.
+    preview_camera_generation: Option<u64>,
 }
 
 impl HealthTelemetry {
@@ -105,6 +108,29 @@ impl HealthTelemetry {
             _ => return false,
         }
         true
+    }
+
+    /// Applies a telemetry event tagged with the backend connection generation
+    /// that produced it.
+    pub(super) fn apply_for_generation(
+        &mut self,
+        event: &str,
+        payload: Value,
+        now: Instant,
+        generation: u64,
+    ) -> bool {
+        let applied = self.apply(event, payload, now);
+        if applied && event == PREVIEW_CAMERA_STATUS_EVENT {
+            self.preview_camera_generation = Some(generation);
+        }
+        applied
+    }
+
+    /// The camera preview status only when it came from `generation`.
+    pub(super) fn preview_camera_on(&self, generation: u64) -> Option<&Value> {
+        self.preview_camera
+            .as_ref()
+            .filter(|_| self.preview_camera_generation == Some(generation))
     }
 
     /// #1271: the live camera held under its rate, once the watch says so.

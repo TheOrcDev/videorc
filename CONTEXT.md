@@ -130,16 +130,21 @@ D2, D4). One scene is always on stream ("On stream: Figma"). Every Screen
 picker changes that scene's screen, and every edit on the Scene page saves
 into it. Studio's **Scenes** section is the home of scenes (D8): its cards,
 the scene on stream's Screen, Layout and Framing, and Add scene…; the Scene
-page lists the same scenes as rows above the canvas. The camera device is
-one for every scene; a scene only decides whether the camera shows, where
-and in what shape (D9).
+page lists the same scenes as rows above the canvas. With one ready camera
+the camera device is one for every scene, and a scene only decides whether the
+camera shows, where and in what shape (D9). With two or more, each scene
+remembers its camera (plan 279, owner 2026-12-23): a cut saves into the scene
+on stream, and a scene that never had a cut shows the camera picked in
+Sources.
 _Avoid_: saved scene, unsaved scene, layout (for the thing you switch to),
 preset, view
 
 **Layout**:
 A choice inside a scene: where the screen and the camera sit. 16:9 has
 Screen + camera, Screen only, Camera only and Side by side; 9:16 has Camera
-top, Camera bottom, Split, Screen + camera, Screen only and Camera only. A
+top, Camera bottom, Split, Screen + camera, Screen only and Camera only. With
+two or more ready cameras both shapes add **Two cameras**: Dual split (one
+half each) and Picture in picture (one in a corner of the other). A
 scene keeps one of each, and choosing one saves into the scene on stream.
 Nobody switches to a layout, only to a scene.
 _Avoid_: scene (for the arrangement), composition, Layouts (as things to
@@ -353,6 +358,55 @@ _Avoid_: mic
 The camera, spelled out.
 _Avoid_: cam, webcam
 
+**Ready camera**:
+A camera Videorc keeps open so the streamer can cut to it at once, up to four
+(plan 279). Sources → Camera → Ready cameras is its home; the list shows with
+one camera in use, for its **Close-up**, and always from the second camera on.
+Its light stays on even while viewers don't see it. With one ready camera and
+no close-up nothing else about several cameras shows anywhere.
+_Avoid_: standby camera, hot camera, camera pool (in copy), input
+
+**Close-up**:
+A closer framing of a camera, cut to like a camera of its own (plan 279 M11):
+its own card on the Cameras strip, named "Face camera, close". Each camera has
+at most one, made in Ready cameras. It opens no second camera, and the camera's
+own file stays whole.
+_Avoid_: crop angle (in copy), B-cam, second angle, zoom (that is the Lens)
+
+**Camera sync**:
+Lining up ready cameras that reach Videorc at different times (plan 279 M8):
+the faster ones are held back to the slowest, by 250 ms at most, and the
+microphone with them. Its home is Sources, under Ready cameras, with two or
+more ready cameras.
+_Avoid_: camera delay, latency (in copy), genlock, camera offset
+
+**Sync check**:
+The check that measures how late each ready camera is, from three claps
+("Check sync…", in ⌘K "Check camera sync…"). It records and sends nothing.
+_Avoid_: calibration, clap test, sync test
+
+**Fine-tune**:
+The streamer's own correction of one camera's sync, by hand, up to 250 ms
+later or earlier.
+_Avoid_: trim (in copy), offset
+
+**Main camera**:
+The camera a scene shows, or the large one of Picture in picture and the first
+half of Dual split: the one a cut changes. An internal word; copy says the
+camera's name.
+_Avoid_: primary camera, camera 1 (in copy, except where a key names a place)
+
+**Second camera**:
+The other camera of a Two cameras layout. A cut never changes it. The Scene
+page picks it when three or more cameras are ready.
+_Avoid_: secondary camera, inset camera, B-cam
+
+**Cut**:
+Putting another ready camera on stream in the main camera's place, in one
+frame on every output: a click on the **Cameras** strip under the Preview, or a
+cut key. The camera's place and shape stay the scene's.
+_Avoid_: switch camera, take, transition (a cut has none)
+
 **Videorc Camera**:
 The camera other apps see: Videorc's program, as the Preview shows it, offered
 as a camera that Meet, Zoom, Teams, Discord or FaceTime can choose. No sound.
@@ -360,6 +414,13 @@ Output → Camera for other apps is its one home (a switch, off by default);
 ⌘K and agents mirror it, and Health removes it on macOS. Windows adds
 " Windows Virtual Camera" to the name on its own. Plan 214.
 _Avoid_: virtual cam, vcam, webcam, virtual camera (in copy)
+
+**Frame reader**:
+Code's way to look at a camera beside the outputs, for finding a face, a hand
+or a clap: the newest frame at the reader's own rate, or a small grey copy from
+before the background effect. It answers numbers, never a picture that leaves
+Videorc. An internal word; copy never says it. Plan 278.
+_Avoid_: camera tap (in docs), frame grabber, vision feed
 
 **SRT Camera**:
 A camera made from an SRT stream another app or device sends to this

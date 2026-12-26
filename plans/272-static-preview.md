@@ -33,9 +33,9 @@ Measured on main `8f7c5e5a6` plus this change, on the Core Ultra 7 270K Plus PC 
 
 The last three rows are the controls: nothing is held there, and their ranges overlap. No watchdog recovery and no "Slow frames" warning in any of the six runs. Before the rebase, a 60 s window wrote 60 ring frames (accepted: 55 to 62).
 
-What it does not do: a scene with a live screen costs what it did. The app picks the first display itself on Windows, so that is what most idle Previews show, and a display that shows the Preview keeps moving. Plan 270's next step, cached views around the Preview, is the one that helps there.
+What it did not do (see the follow-up below): a scene with a live screen costs what it did. The app picks the first display itself on Windows, so that is what most idle Previews show, and a display that shows the Preview keeps moving. Plan 270's next step, cached views around the Preview, is the one that helps there.
 
-Found on the way: the presenter reports a held picture's 1 s gaps, and Health read them as "Slow frames", on and off about every second. While a picture is held, and for the 10 s its gaps stay in the presenter's window, Health keeps the compositor's own rate and frame times (`HELD_PRESENT_RATE_SETTLE`, `preview_surface.rs`, outside the three files above). macOS sends the same reports, so it gets the same rule for a scene with no live source. With one it must not: macOS holds single ticks between a live source's frames, and the first version hid a real presenter stall there (0 of 3 runs reported it, against 3 of 3 on main; found in the #3312 review on an Apple Silicon Mac). A still live source on macOS can therefore still read as "Slow frames", as on main.
+Found on the way: the presenter reports a held picture's 1 s gaps, and Health read them as "Slow frames", on and off about every second. The first version of this plan kept the compositor's own rate and frame times in Health for 10 s after a held picture. On macOS that hid a real presenter stall (0 of 3 runs reported it, against 3 of 3 on main; found in the #3312 review on an Apple Silicon Mac), so it is gone. Since #3321 and #3381 each picture carries the total time a picture was held on purpose, and the presenter takes the part since the last picture it showed off its own gap: a held picture is no slow frame, and a stall still is.
 
 ### Checks
 
@@ -52,6 +52,48 @@ Also run before the rebase: `smoke:gpui-studio` passes. The GPUI preview lifecyc
 `smoke:virtual-camera` skips from a staged package folder: Videorc Camera is not available on Windows yet. So a camera viewer's veto is covered by the unit tests only.
 
 Not run: anything on macOS, the app itself on Linux, and `smoke:smart-scenes` beyond its Windows Hide screen step.
+
+## Follow-up: a live screen that does not change · 2026-12-23
+
+Windows now holds with a live source in the scene too. The key already carried each source's frame, so a camera or a moving screen composes every frame it sends, as before.
+
+Holding alone is not enough on the display that shows the Preview: each picture the Preview presents is a change of that display, so its capture and the Preview kept each other going (24% of a core with the rule alone, one run). The Windows capture now compares each picture it reads back with the stored one, and stores no picture that is pixel for pixel the same.
+
+Measured on the Core Ultra 7 270K Plus PC on main `0f90cadc3` plus this change. Release build, the same binary with `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` and without, in the order compose, hold, hold, compose, 25 s windows, plain still windows behind the app. CPU is app and backend together, one core = 100%, both runs:
+
+| Live screen in the Preview   | Always compose | Hold       | Redraws/s, compose to hold |
+| ---------------------------- | -------------- | ---------- | -------------------------- |
+| The app's own display, still | 26.3, 32.0     | 9.5, 3.9   | 30 to 1                    |
+| Second display, still        | 22.5, 26.8     | 3.3, 4.7   | 30 to 1                    |
+| Second display, moving block | 40.5, 31.9     | 31.0, 29.2 | 30 to 25                   |
+
+The moving display is the control: it composes once per picture the display sends (24 to 27 a second there), not once per tick.
+
+**Still or hung?** Windows Graphics Capture sends nothing while a display is still, and nothing when it hangs. Health ages a picture from its capture, so on main a still second display read 1,124 ms and could show as "App busy" or "Lagging". The capture's silence now counts as "still the right picture" for 5 s after a frame. Then a second capture opens for one frame (about 32 ms, 1 to 2 ms of CPU) and its picture is compared with the stored one. The same picture vouches for another 5 s. A different one is what the capture missed: it is published through the Hide screen gate, and the capture stays unproven, so a hung one still reads as late. Nothing in a running capture could be asked instead: recreating its pool, or setting its cursor or interval, brought no frame. Where Windows cannot turn its yellow capture border off there is no check, and a still display ages as before.
+
+Hide screen decides first: a picture with the same pixels is never taken as confirmed while hidden, for the still, or before the first frame after a Show.
+
+Not covered: the FFmpeg fallback capture (it sends every frame, changed or not) and Linux.
+
+## Follow-up: a still picture while Clips, a recording or a stream runs · 2026-12-23
+
+The compositor holds nothing while something else needs every frame, and the Clips ring, on by default, is one of those. So with Clips on a still picture still reached the app 30 times a second, and GPUI rebuilt the window for each (the last two rows of the first table).
+
+The CPU ring's writer now leaves out a picture that is pixel for pixel the last one it wrote (`preview_cpu_unchanged.rs`). It compares the source bytes before converting them: the CPU compositor's I420, or a D3D11 session's read-back. The recording, the stream and the Clips ring take their frames before this point, so they are untouched. A picture is still written when the ring, the scene revision or the sources' liveness changed, when its scene is not known, and at least every 900 ms, which keeps the presenting watch fed. The time held goes to the compositor's `HeldTotal`, less what the compositor counted itself, so Health takes it off the presenter's gap. Windows only; a playback's ring never holds. `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns it off.
+
+Backend alone (no app), same PC and release build, Clips on, an empty 1080p30 scene on the CPU compositor, 12 s windows in the order off, on, on, off. One core = 100%, both runs:
+
+|                              | Off        | On       |
+| ---------------------------- | ---------- | -------- |
+| Backend                      | 11.2, 10.2 | 9.3, 8.5 |
+| Of it, the ring's own thread | 3.1, 2.6   | 1.1, 1.1 |
+| Pictures written /s          | 30         | 1.1      |
+
+What is left of the thread is mostly the comparison, about 1% of a core for 1080p. A moving picture pays at most that, and less the earlier in the frame it differs.
+
+A picture left out is no lag. The writer notes in the ring's header the newest frame its latest picture still stands for, and the app measures `previewCompositorFrameLag` from there. Without it the CPU compositor's route read up to 27 on a still screen, and Health says "App busy" from 3.
+
+The two holds never add up. When the compositor goes quiet right after a picture the writer left out, the writer writes that one at its own 900 ms, dated by the time the compositor has held it on purpose; without that the app could wait 1.85 s.
 
 ## Proposed acceptance and rollback
 

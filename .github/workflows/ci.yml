@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
@@ -99,6 +99,20 @@ jobs:
         with:
           node-version: '24.6.0'
           cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Mac update feed script tests
+        # The tests that make the update zip and its feed need macOS (ditto,
+        # plutil, lipo). The Node logic tests run on Linux and Windows, where
+        # these are skipped, so without this step they ran only on somebody's
+        # own Mac. A skipped test here fails the step: it would prove nothing.
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          pnpm --silent test:mac-update-feed | tee "$RUNNER_TEMP/mac-update-feed.tap"
+          grep -qx '# skipped 0' "$RUNNER_TEMP/mac-update-feed.tap"
 
       - name: Install cargo-audit
         # Fetch the prebuilt binary from GitHub releases instead of building it
@@ -158,15 +172,13 @@ jobs:
         run: brew install srt
 
       - name: Test
-        # ffmpeg-spawning tests are #[ignore]d, so the default run needs no
-        # ffmpeg binary and no capture devices.
+        # Needs no capture devices. This runner has no FFmpeg: the tests that
+        # need one and are not #[ignore]d print a SKIP line and count as passed
+        # here. The Linux and Windows gates run them with the pinned FFmpeg.
         timeout-minutes: 15
         env:
           VIDEORC_REQUIRE_LIBSRT: '1'
         run: cargo test -p videorc-backend
-
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
 
       - name: Videorc Camera extension build and Swift tests
         # Plan 214: without this the Swift extension first compiles inside a
@@ -191,7 +203,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: CI-only fast backend build profile
         # The same profile as the rust job, so the cache it saved matches.
@@ -359,7 +371,25 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Restore pinned Linux FFmpeg
+        # The copy linux.yml stores on main; without it the next step downloads.
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/ffmpeg/_build
+            vendor/ffmpeg/linux-x64
+          key: linux-ffmpeg-${{ hashFiles('vendor/ffmpeg/linux-pin.json') }}
+
+      - name: Fetch and verify pinned Linux FFmpeg
+        run: node scripts/fetch-ffmpeg-linux.mjs
+
       - name: Node logic tests
+        # The runner has no FFmpeg, so the tests that read real media were
+        # skipped here. Required: without one they fail.
+        env:
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffprobe
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: pnpm test:scripts
 
       - name: Source reconciliation smoke

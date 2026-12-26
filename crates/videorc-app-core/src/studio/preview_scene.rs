@@ -21,6 +21,8 @@ use videorc_protocol::{
 
 use super::settings::{CaptureConfig, StudioSettings};
 use super::{Connection, StudioSnapshot};
+use crate::cameras::ids::say_off_at_start;
+use crate::cameras::options::with_camera_looks;
 
 /// The renderer's 250 ms between a change and the reload it runs.
 pub const SCENE_RELOAD_DELAY: Duration = Duration::from_millis(250);
@@ -72,7 +74,7 @@ pub fn layout_preset_needs_camera(preset: &LayoutPreset) -> bool {
             | LayoutPreset::VerticalSplit
             | LayoutPreset::VerticalScreenCamera
             | LayoutPreset::VerticalCameraOnly
-    )
+    ) || preset.shows_two_cameras()
 }
 
 /// `layoutPresetNeedsScreen`.
@@ -98,6 +100,7 @@ pub fn smoke_preview_compositor_sources(
     preset: &LayoutPreset,
 ) -> SourceSelection {
     SourceSelection {
+        cameras: Vec::new(),
         screen_id: None,
         window_id: None,
         camera_id: layout_preset_needs_camera(preset).then(|| SMOKE_PREVIEW_CAMERA_ID.to_string()),
@@ -131,13 +134,27 @@ pub fn camera_look_layout(
 /// and the Preview's idle reload both send this.
 pub fn camera_output_layout(
     layout: &LayoutSettings,
-    camera_id: Option<&str>,
+    sources: &SourceSelection,
+    camera_name: Option<&str>,
+    in_close_up: bool,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
 ) -> LayoutSettings {
+    let camera_id = sources.camera_id.as_deref();
     let looked = camera_look_layout(layout, camera_id, studio);
     serde_json::to_value(&looked)
         .ok()
-        .map(|layout| super::camera_background::camera_output_layout(&layout, camera_id, studio))
+        .map(|layout| {
+            super::camera_background::camera_output_layout(
+                &layout,
+                camera_id,
+                camera_name,
+                in_close_up,
+                studio,
+                devices,
+            )
+        })
+        .map(|layout| with_camera_looks(&layout, &sources.cameras, studio, devices))
         .and_then(|layout| serde_json::from_value(layout).ok())
         .unwrap_or(looked)
 }
@@ -153,13 +170,17 @@ pub fn camera_output_layout(
 pub fn studio_scene_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
     smoke_preview: bool,
     protected: &[u32],
 ) -> SceneConfigParams {
     let layout = camera_output_layout(
         &capture.layout,
-        capture.sources.camera_id.as_deref(),
+        &capture.sources,
+        capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
+        devices,
     );
     let sources = if smoke_preview {
         smoke_preview_compositor_sources(&capture.sources, &layout.layout_preset)
@@ -205,8 +226,15 @@ pub fn preview_scene_request(
         let mut params = studio_scene_params(
             &snapshot.settings.capture,
             &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
             smoke_preview,
             &snapshot.capture_exclusion.wanted,
+        );
+        say_off_at_start(
+            &mut params.layout,
+            &snapshot.settings.capture.sources,
+            &snapshot.sources.devices.devices,
+            &snapshot.settings.studio,
         );
         params.background = snapshot
             .scenes
@@ -295,6 +323,138 @@ pub fn preview_scene_reload(
     })
 }
 
+/// A layout transaction's scene as the backend committed it, in the words
+/// [`preview_scene_request`] uses once the Studio's settings have taken it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutCommit {
+    pub revision: u64,
+    pub scene: SceneConfigParams,
+}
+
+impl LayoutCommit {
+    /// The preview smoke mode requests its own sources for the same scene.
+    fn for_preview(mut self, smoke_preview: bool) -> Self {
+        if smoke_preview {
+            self.scene.sources = smoke_preview_compositor_sources(
+                &self.scene.sources,
+                &self.scene.layout.layout_preset,
+            );
+        }
+        self
+    }
+}
+
+/// What a new look at the Studio's scene asks for ([`SceneFollow::next`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FollowStep {
+    /// Nothing changed, or a transaction is still settling.
+    Nothing,
+    /// A session, a start or a stop holds the scene now.
+    Hold,
+    /// The scene is the one this transaction committed: the backend shows
+    /// it already, so it is not committed again.
+    Adopt(LayoutCommit),
+    /// The scene goes to the backend. `over`: the transaction commit the
+    /// backend shows in its place, so a scene equal to the one sent before
+    /// that commit still goes out.
+    Send { over: Option<LayoutCommit> },
+}
+
+/// Which scenes a follower of the Studio sends. A layout transaction commits
+/// its scene itself, and the settings take it a moment later: that one scene
+/// is adopted. Adopted means equal to what the transaction committed, never
+/// "the next change": taking any change within 3 s as the transaction's
+/// swallowed a Camera Off, a Screen Off or another device picked after a
+/// layout change that changed nothing (W128), and the source stayed in the
+/// Preview and Videorc Camera. Whatever is not the transaction's scene is
+/// sent, at the latest when the transaction ends.
+#[derive(Debug, Default)]
+pub struct SceneFollow {
+    sent: Option<SceneConfigParams>,
+    seen: u64,
+    /// The newest transaction's commit, until a scene is held against it.
+    open: Option<LayoutCommit>,
+}
+
+impl SceneFollow {
+    /// Starts at `snapshot`, with its scene `sent` already on its way.
+    pub fn new(snapshot: &StudioSnapshot, sent: Option<SceneConfigParams>) -> Self {
+        let commit = snapshot.scenes.layout_commit.as_ref();
+        Self::after(commit.map_or(0, |commit| commit.revision), sent)
+    }
+
+    fn after(seen: u64, sent: Option<SceneConfigParams>) -> Self {
+        Self {
+            sent,
+            seen,
+            open: None,
+        }
+    }
+
+    /// The scene sent last didn't land: it goes out again.
+    pub fn forget(&mut self) {
+        self.sent = None;
+    }
+
+    /// What to do about `request`, the scene made from `snapshot`. The
+    /// transaction's commit, whether it is still pending and the scene come
+    /// from that one snapshot: a commit read apart from it can miss the
+    /// transaction whose settings it already carries, and a scene change
+    /// would be committed twice (its glide cut short).
+    pub fn next(
+        &mut self,
+        snapshot: &StudioSnapshot,
+        smoke_preview: bool,
+        request: Option<&SceneConfigParams>,
+    ) -> FollowStep {
+        let scenes = &snapshot.scenes;
+        let commit = scenes
+            .layout_commit
+            .as_ref()
+            .filter(|commit| commit.revision > self.seen)
+            .map(|commit| (**commit).clone().for_preview(smoke_preview));
+        self.step(commit, request, scenes.transaction_pending)
+    }
+
+    /// `commit`: a transaction commit this follower has not seen.
+    fn step(
+        &mut self,
+        commit: Option<LayoutCommit>,
+        request: Option<&SceneConfigParams>,
+        pending: bool,
+    ) -> FollowStep {
+        if let Some(commit) = commit {
+            self.seen = commit.revision;
+            self.open = Some(commit);
+        }
+        let Some(now) = request else {
+            if !pending {
+                self.open = None;
+            }
+            return match self.sent.take() {
+                Some(_) => FollowStep::Hold,
+                None => FollowStep::Nothing,
+            };
+        };
+        let unchanged = self.sent.as_ref() == Some(now);
+        match self.open.take() {
+            Some(commit) if commit.scene == *now => {
+                self.sent = Some(now.clone());
+                FollowStep::Adopt(commit)
+            }
+            Some(commit) if unchanged && pending => {
+                self.open = Some(commit);
+                FollowStep::Nothing
+            }
+            None if unchanged => FollowStep::Nothing,
+            over => {
+                self.sent = Some(now.clone());
+                FollowStep::Send { over }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -304,6 +464,7 @@ mod tests {
         PreviewReload {
             request: SceneConfigParams {
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: None,
                     window_id: Some(window.to_string()),
                     camera_id: None,
@@ -409,6 +570,7 @@ mod tests {
     #[test]
     fn a_preview_smoke_shows_the_test_pattern_and_the_synthetic_camera() {
         let picks = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:1".into()),
             window_id: Some("window:2".into()),
             camera_id: Some("camera:real".into()),
@@ -467,7 +629,7 @@ mod tests {
             })
             .to_string(),
         )));
-        let params = studio_scene_params(&capture, &studio, false, &[]);
+        let params = studio_scene_params(&capture, &studio, &[], false, &[]);
         assert!(params.layout.camera_background.is_some());
         assert!(params.layout.camera_chroma_key_enabled);
         assert_eq!(params.layout.camera_chroma_key_color, "#0000FF");
@@ -564,7 +726,7 @@ mod tests {
         let mut capture = CaptureConfig::default();
         capture.sources.camera_id = Some("camera:1".into());
         capture.sources.test_pattern = true;
-        let request = studio_scene_params(&capture, &StudioSettings::default(), false, &[]);
+        let request = studio_scene_params(&capture, &StudioSettings::default(), &[], false, &[]);
         let reload = PreviewReload {
             request: request.clone(),
             layout: doc["layout"].clone(),
@@ -598,5 +760,128 @@ mod tests {
         let mut moved = request;
         moved.layout.layout_preset = LayoutPreset::CameraOnly;
         assert_eq!(reload.confirms(&moved), None);
+    }
+
+    fn picks(screen: Option<&str>, camera: Option<&str>) -> SceneConfigParams {
+        let mut scene = reload("window:none").request;
+        scene.sources.window_id = None;
+        scene.sources.screen_id = screen.map(str::to_string);
+        scene.sources.camera_id = camera.map(str::to_string);
+        scene
+    }
+
+    fn both() -> SceneConfigParams {
+        picks(Some("screen:1"), Some("camera:1"))
+    }
+
+    fn commit(revision: u64, scene: &SceneConfigParams) -> Option<LayoutCommit> {
+        Some(LayoutCommit {
+            revision,
+            scene: scene.clone(),
+        })
+    }
+
+    fn sent(step: &FollowStep) -> bool {
+        matches!(step, FollowStep::Send { .. })
+    }
+
+    #[test]
+    fn a_new_scene_is_sent_once_and_again_after_a_session() {
+        let mut follow = SceneFollow::after(0, None);
+        assert_eq!(follow.step(None, None, false), FollowStep::Nothing);
+        assert!(sent(&follow.step(None, Some(&both()), false)));
+        assert_eq!(follow.step(None, Some(&both()), false), FollowStep::Nothing);
+        assert_eq!(follow.step(None, None, false), FollowStep::Hold);
+        assert!(sent(&follow.step(None, Some(&both()), false)));
+        follow.forget();
+        assert!(sent(&follow.step(None, Some(&both()), false)));
+    }
+
+    #[test]
+    fn a_layout_transactions_own_scene_is_adopted_not_sent() {
+        let mut follow = SceneFollow::after(0, Some(both()));
+        let mut after = both();
+        after.layout.layout_preset = LayoutPreset::CameraOnly;
+        // Committed, not in the settings yet.
+        assert_eq!(
+            follow.step(commit(1, &after), Some(&both()), true),
+            FollowStep::Nothing
+        );
+        assert_eq!(
+            follow.step(None, Some(&after), true),
+            FollowStep::Adopt(commit(1, &after).unwrap())
+        );
+        // Once: back and forth again is sent.
+        assert!(sent(&follow.step(None, Some(&both()), false)));
+        assert!(sent(&follow.step(None, Some(&after), false)));
+    }
+
+    /// W128: these stayed in the Preview and Videorc Camera.
+    #[test]
+    fn an_off_or_a_device_change_after_a_layout_change_is_sent() {
+        let changes = [
+            ("Camera Off", picks(Some("screen:1"), None)),
+            ("Screen Off", picks(None, Some("camera:1"))),
+            ("another camera", picks(Some("screen:1"), Some("camera:2"))),
+            ("another screen", picks(Some("screen:2"), Some("camera:1"))),
+        ];
+        for (what, after) in changes {
+            // The layout change changed nothing; it settled or not.
+            for pending in [true, false] {
+                let mut follow = SceneFollow::after(0, Some(both()));
+                follow.step(commit(1, &both()), Some(&both()), true);
+                assert!(
+                    sent(&follow.step(None, Some(&after), pending)),
+                    "{what}, pending {pending}"
+                );
+            }
+            // Seen in one look with the commit.
+            let mut follow = SceneFollow::after(0, Some(both()));
+            assert!(
+                sent(&follow.step(commit(1, &both()), Some(&after), true)),
+                "{what} with the commit"
+            );
+            // The layout change is still settling.
+            let mut moved = both();
+            moved.layout.layout_preset = LayoutPreset::CameraOnly;
+            let mut follow = SceneFollow::after(0, Some(both()));
+            follow.step(commit(1, &moved), Some(&both()), true);
+            assert!(
+                sent(&follow.step(None, Some(&after), true)),
+                "{what} before the settle"
+            );
+        }
+    }
+
+    /// The transaction switched the camera on; an Off before the follower
+    /// looked again leaves the scene it sent last, which the backend no
+    /// longer shows.
+    #[test]
+    fn an_off_back_to_the_scene_sent_last_is_sent() {
+        let off = picks(Some("screen:1"), None);
+        let mut follow = SceneFollow::after(0, Some(off.clone()));
+        assert_eq!(
+            follow.step(commit(1, &both()), Some(&off), true),
+            FollowStep::Nothing
+        );
+        assert_eq!(
+            follow.step(None, Some(&off), false),
+            FollowStep::Send {
+                over: commit(1, &both())
+            }
+        );
+        assert_eq!(follow.step(None, Some(&off), false), FollowStep::Nothing);
+    }
+
+    #[test]
+    fn a_commit_made_during_a_session_does_not_outlive_it() {
+        let mut follow = SceneFollow::after(0, Some(both()));
+        assert_eq!(follow.step(None, None, false), FollowStep::Hold);
+        follow.step(commit(1, &both()), None, true);
+        follow.step(None, None, false);
+        assert_eq!(
+            follow.step(None, Some(&both()), false),
+            FollowStep::Send { over: None }
+        );
     }
 }

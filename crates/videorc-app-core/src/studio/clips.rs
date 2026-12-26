@@ -23,9 +23,10 @@
 use std::time::Duration;
 
 use serde_json::Value;
+use videorc_protocol::cameras::is_other_camera_source_id;
 use videorc_protocol::{
     ArrangementMode, LayoutPreset, LayoutSettings, RecordingState, ReplayBufferState, ReplayParams,
-    SRT_CAMERA_ID, Scene, SceneSourceKind, SourceSelection, StartSessionParams,
+    SRT_CAMERA_ID, Scene, SceneSource, SceneSourceKind, SourceSelection, StartSessionParams,
 };
 
 use super::preview_scene::layout_preset_needs_screen;
@@ -80,6 +81,11 @@ pub mod copy {
         "Waiting for you to choose a screen in the share dialog.";
     pub const WAITS_FOR_CAMERA_PREVIEW: &str = "Waiting for the camera preview.";
     pub const WAITS_FOR_SCREEN_PREVIEW: &str = "Waiting for the screen preview.";
+    /// Above 1440p at more than 30 fps on a Mac the ring, like a recording,
+    /// has one whole camera. The backend's words for a refused Record
+    /// (`SEVERAL_CAMERAS_UNAVAILABLE_LEGACY`).
+    pub const RECORDS_ONE_CAMERA: &str =
+        "Two cameras or a close-up can't be recorded with this setting. Choose 30 fps.";
     /// The bell's detail when the ring stops asking a camera that sends nothing.
     pub const CAMERA_SENDS_NO_PICTURE: &str =
         "The camera is on but sends no picture. Clips start by themselves once it does.";
@@ -248,7 +254,7 @@ pub struct ReconcileInput {
     pub stop_pending: bool,
     /// The ring's own start has not answered, or something holds the ring:
     /// a scene change awaiting its proof (#1640), a scene reload, an
-    /// orientation change's stop, a performance check.
+    /// orientation change's stop, a performance check, a Sync check.
     pub start_in_flight: bool,
     pub failed_starts: u32,
     /// The backend refused the last start as `replay-sources-not-ready`.
@@ -413,6 +419,10 @@ pub fn switch_description(
         return copy::RUNNING.to_string();
     }
     match wait {
+        // No source to wait for: the scene or the setting has to change.
+        Some(copy::RECORDS_ONE_CAMERA) => {
+            format!("Not running right now. {}", copy::RECORDS_ONE_CAMERA)
+        }
         Some(wait) => format!("Starts once a source is ready. {wait}"),
         None => copy::NOT_RUNNING.to_string(),
     }
@@ -597,6 +607,7 @@ pub fn waits_for_preview(
         && !flag(sources, "captureOff")
         && !flag(sources, "testPattern")
         && *layout_preset != LayoutPreset::CameraOnly
+        && !layout_preset.shows_two_cameras()
         && preview_has_no_frame_yet(preview_screen, "sourceId", screen)
     {
         return Some(copy::WAITS_FOR_SCREEN_PREVIEW);
@@ -763,17 +774,26 @@ pub fn after_sources_not_ready(
 
 // --- The buffer-only start ------------------------------------------------
 
-/// Whether the committed scene a start would send disagrees with the camera
-/// the same start selects: the selected camera has no layer in a layout that
-/// shows one, or a camera layer names another camera. The scene is the
-/// Studio's copy of the last idle commit; at launch on a slow machine that
-/// commit can land before the working camera does, and a ring started with
-/// it ran without the camera until the next scene commit, which never comes
-/// while only the ring runs (laptop report 2026-12-10: "camera layers:
-/// none" with the camera selected and live). The backend's own scene for a
-/// layout adds the camera layer exactly when this expects one
-/// (`build_scene_from_capture_config`).
-pub fn scene_misses_selected_camera(
+/// Whether the committed scene a start would send disagrees with the screen
+/// or the camera the same start selects: the selected one has no layer in a
+/// layout that shows it, or a layer names another device. The scene is the
+/// Studio's copy of the last idle commit, and the copy can be behind:
+///
+/// - At launch on a slow machine that commit can land before the working
+///   camera does, and a ring started with it ran without the camera until the
+///   next scene commit, which never comes while only the ring runs (laptop
+///   report 2026-12-10: "camera layers: none" with the camera selected and
+///   live).
+/// - After a backend restart the bootstrap reads the new backend's default
+///   scene, which has no source; the event of the scene the Preview commits
+///   next waits behind the bootstrap's later reads, and a start in between
+///   sent the empty scene (issue #3322: only the background in the Preview).
+///
+/// The backend's own scene for a layout adds each layer exactly when this
+/// expects one (`build_scene_from_capture_config`). A selected test pattern
+/// needs a layer too, and its layer stands for any screen: a preview smoke
+/// commits it in place of the pick.
+pub fn scene_misses_selected_sources(
     scene: Option<&Scene>,
     sources: &SourceSelection,
     layout: &LayoutSettings,
@@ -781,22 +801,38 @@ pub fn scene_misses_selected_camera(
     let Some(scene) = scene else {
         return false;
     };
-    let mut cameras = scene
-        .sources
-        .iter()
-        .filter(|source| source.kind == SceneSourceKind::Camera);
-    let layout_shows_camera = layout.arrangement_mode == ArrangementMode::Freeform
+    let freeform = layout.arrangement_mode == ArrangementMode::Freeform;
+    let shows_camera = freeform
         || !matches!(
             layout.layout_preset,
             LayoutPreset::ScreenOnly | LayoutPreset::VerticalScreenOnly
         );
-    let selected = sources.camera_id.as_deref();
-    let missing = layout_shows_camera
-        && selected.is_some()
-        && !cameras
-            .clone()
-            .any(|source| source.device_id.as_deref() == selected);
-    missing || cameras.any(|source| source.device_id.as_deref() != selected)
+    let shows_screen = freeform || layout_preset_needs_screen(&layout.layout_preset);
+    // The window wins over the screen, as the backend's `base_source` has it.
+    let screen = sources
+        .window_id
+        .as_deref()
+        .or(sources.screen_id.as_deref());
+    let (cameras, screens): (Vec<_>, Vec<_>) = scene
+        .sources
+        .iter()
+        // Another camera of the scene (plan 279 M5) is left out while it isn't
+        // running, which is no reason to wait.
+        .filter(|source| !is_other_camera_source_id(&source.id))
+        .partition(|source| source.kind == SceneSourceKind::Camera);
+    let stale = |layers: &[&SceneSource], selected: Option<&str>, expected: bool| {
+        (expected && layers.is_empty())
+            || layers.iter().any(|layer| {
+                layer.kind != SceneSourceKind::TestPattern && layer.device_id.as_deref() != selected
+            })
+    };
+    let camera = sources.camera_id.as_deref();
+    stale(&cameras, camera, shows_camera && camera.is_some())
+        || stale(
+            &screens,
+            screen,
+            shows_screen && (screen.is_some() || sources.test_pattern),
+        )
 }
 
 /// `startBufferOnlySession`'s request: the Record session's params with no

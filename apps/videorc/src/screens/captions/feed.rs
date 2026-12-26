@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
-use gpui::{App, AppContext, Context, Entity, Global};
+use gpui::{App, AppContext, Context, Entity, Global, Task};
 use serde_json::Value;
 use videorc_app_core::account::entitlements::{EntitlementGate, cloud_ai_upload_gate};
-use videorc_app_core::captions::{self as c, Lines, RuntimeIntent, Status, methods};
+use videorc_app_core::captions::{self as c, Lines, RuntimeIntent, Status, StopRequests, methods};
 use videorc_app_core::client::RpcError;
 use videorc_app_core::livestream::captions_preflight;
 use videorc_app_core::protocol::{EntitlementsSnapshot, RecordingState};
@@ -78,7 +78,11 @@ pub struct CaptionsFeed {
     entitlements_generation: Option<u64>,
     scope: Option<Scope>,
     start_attempted: bool,
-    stop_attempted: bool,
+    /// `captions.stop`, repeated until the backend says captions are off.
+    stop: StopRequests,
+    stop_overdue: bool,
+    /// Steps [`StopRequests`] again; dropped with the need for it.
+    stop_timer: Option<Task<()>>,
     pending: u32,
     was_capturing: bool,
     style_sent: Option<Value>,
@@ -136,7 +140,9 @@ impl CaptionsFeed {
             entitlements_generation: None,
             scope: None,
             start_attempted: false,
-            stop_attempted: false,
+            stop: StopRequests::default(),
+            stop_overdue: false,
+            stop_timer: None,
             pending: 0,
             was_capturing: false,
             style_sent: None,
@@ -161,6 +167,11 @@ impl CaptionsFeed {
     /// `captionsCommandPending`: the switch and Retry wait for it.
     pub fn pending(&self) -> bool {
         self.pending > 0
+    }
+
+    /// Captions should be off, and the stop is taking too long.
+    pub fn stop_overdue(&self) -> bool {
+        self.stop_overdue
     }
 
     /// `cloudAiUploadGate`.
@@ -197,13 +208,15 @@ impl CaptionsFeed {
     }
 
     /// `captionsCaptureActive`: a recording or livestream runs, or a room
-    /// is open.
+    /// is open. Never Clips' own buffer: captions send the microphone to a
+    /// service, and the page promises that only for a take.
     pub fn capture_active(&self, snapshot: &StudioSnapshot) -> bool {
         self.room_open()
-            || matches!(
-                snapshot.session.status.state,
-                RecordingState::Recording | RecordingState::Streaming
-            )
+            || (!snapshot.session.status.replay_only
+                && matches!(
+                    snapshot.session.status.state,
+                    RecordingState::Recording | RecordingState::Streaming
+                ))
     }
 
     fn on_event(&mut self, event: BackendEvent, cx: &mut Context<Self>) {
@@ -253,7 +266,7 @@ impl CaptionsFeed {
             capture["sources"]["microphoneName"],
             capture["layout"]["layoutPreset"],
             snapshot.captions_status,
-            snapshot.session.phase.is_active(),
+            snapshot.session.owns_transport(),
             snapshot.session.is_session_active(),
             connected,
             room_open,
@@ -310,36 +323,52 @@ impl CaptionsFeed {
         if self.scope.as_ref() != Some(&scope) {
             self.scope = Some(scope);
             self.start_attempted = false;
-            self.stop_attempted = false;
         }
-        if !connected || self.pending() {
-            return;
-        }
-        match c::runtime_intent(
+        let intent = c::runtime_intent(
             enabled,
             suppressed,
             capturing,
             &status,
             self.start_attempted,
-            self.stop_attempted,
-        ) {
+        );
+        let can_ask = connected && !self.pending();
+        // Out of touch, what the backend does isn't known: the next
+        // connection starts over and asks at once.
+        let stop = self.stop.step(
+            connected && intent == RuntimeIntent::Stop,
+            can_ask,
+            cx.background_executor().now(),
+        );
+        if self.stop_overdue != stop.overdue {
+            self.stop_overdue = stop.overdue;
+            cx.notify();
+        }
+        self.stop_timer = stop.again_in.map(|wait| {
+            let timer = cx.background_executor().timer(wait);
+            cx.spawn(async move |entity, cx| {
+                timer.await;
+                let _ = entity.update(cx, |this, cx| this.drive(cx));
+            })
+        });
+        if !can_ask {
+            return;
+        }
+        match intent {
             RuntimeIntent::Start => {
                 self.start_attempted = true;
-                self.stop_attempted = false;
                 self.start(language, cx);
             }
             RuntimeIntent::Stop => {
                 self.start_attempted = false;
-                self.stop_attempted = true;
-                self.command(methods::STOP, Value::Null, cx);
+                if stop.ask {
+                    self.command(methods::STOP, Value::Null, cx);
+                }
             }
             RuntimeIntent::None => {}
         }
         // The backend draws the captioned copy's cues after capture stops,
-        // so every look the session had is mirrored there. The Clips ring
-        // counts: captions follow the capture (`captionsCaptureActive`), not
-        // the page locks' `is_session_active`.
-        let session_active = snapshot.session.phase.is_active();
+        // so every look the session had is mirrored there.
+        let session_active = snapshot.session.owns_transport();
         if session_active && enabled && !suppressed {
             let style = c::style_params(captions);
             if self.style_sent.as_ref() != Some(&style) {
@@ -394,6 +423,13 @@ impl CaptionsFeed {
             let result = job.await;
             let _ = entity.update(cx, |this, cx| {
                 this.pending = this.pending.saturating_sub(1);
+                // The answer is the status too, should its event be lost.
+                if method == methods::STOP
+                    && let Ok(Ok(answer)) = &result
+                    && answer["state"].is_string()
+                {
+                    this.studio.apply_captions_status(answer.clone());
+                }
                 if method == methods::START {
                     this.start_error = match result {
                         Ok(Ok(answer)) => {
@@ -491,5 +527,98 @@ mod tests {
         );
         assert!(offline.contains("reconnecting"), "{offline}");
         assert!(!offline.contains("not-connected"), "{offline}");
+    }
+
+    /// Captions are off and the backend refuses to stop: the app asks again
+    /// until it does, and says so meanwhile. The refused stop used to be the
+    /// last one: the page read Off while the microphone went on to the
+    /// service.
+    #[gpui::test]
+    fn a_refused_stop_is_repeated_until_captions_are_off(cx: &mut gpui::TestAppContext) {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use serde_json::{Value, json};
+        use videorc_app_core::studio::StudioConfig;
+        use videorc_app_core::{BackendState, ClientConfig};
+
+        use crate::test_backend;
+
+        const REFUSALS: usize = 3;
+        cx.executor().allow_parking();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // It captions and refuses the first stops, then stops. Its
+        // `captions.status` event is lost: the answer must do.
+        let stops = Arc::new(AtomicUsize::new(0));
+        let counted = stops.clone();
+        let mut status = json!({ "state": "live", "desiredEnabled": true });
+        let bootstrap = runtime.block_on(test_backend::start(Arc::new(Mutex::new(
+            move |method: &str, _: &Value| match method {
+                "captions.stop" if counted.fetch_add(1, Ordering::SeqCst) < REFUSALS => {
+                    Err(json!({ "code": "backend-busy", "message": "Not now." }))
+                }
+                "captions.stop" => {
+                    status = json!({ "state": "idle", "desiredEnabled": false });
+                    Ok(status.clone())
+                }
+                "captions.status.get" => Ok(status.clone()),
+                _ => Err(test_backend::not_here()),
+            },
+        ))));
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, events) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        runtime.spawn(studio.clone().drive(events));
+        let handle = runtime.handle().clone();
+        let feed = cx.new(|cx| CaptionsFeed::new(studio, handle, cx));
+
+        // The socket answers in real time; the feed's second is the test's.
+        let until = |what: &str, done: &mut dyn FnMut(&CaptionsFeed) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.run_until_parked();
+                if feed.read_with(cx, |feed, _| done(feed)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: {} asked, {:?}",
+                    stops.load(Ordering::SeqCst),
+                    feed.read_with(cx, |feed, _| (feed.status(), feed.pending()))
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let asked = |count: usize| {
+            let stops = stops.clone();
+            move |feed: &CaptionsFeed| stops.load(Ordering::SeqCst) == count && !feed.pending()
+        };
+        until("the first stop", &mut asked(1));
+        for refused in 1..=REFUSALS {
+            cx.executor().advance_clock(c::STOP_RETRY);
+            until("the stop is asked again", &mut asked(refused + 1));
+            if refused < REFUSALS {
+                until("the page says so", &mut |feed| feed.stop_overdue());
+            }
+        }
+        until("captions are off", &mut |feed| {
+            feed.status().state == "idle" && !feed.stop_overdue()
+        });
+
+        // Off: nothing more is asked.
+        cx.executor().advance_clock(c::STOP_RETRY * 5);
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(50));
+        cx.run_until_parked();
+        assert_eq!(stops.load(Ordering::SeqCst), REFUSALS + 1);
     }
 }

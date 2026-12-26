@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "kind": "videorc-linux-beta-owner-waiver",
+  "status": "OWNER_WAIVED",
+  "app": "gpui",
+  "releaseId": "0.39.14-beta.1",
+  "sourceCommit": "e2f062f1105acf127c03c5f7e9103311760c4b65",
+  "candidateIdentity": "linux:gpui:0.39.14-beta.1:e2f062f1105acf127c03c5f7e9103311760c4b65:sha256:4f8bbf4a2e9c5855b44f2afea8677b6e72a03d512aa56fcfc93fc5968232d9f8",
+  "candidateStoragePrefix": "candidates/linux-alpha/0.39.14-beta.1/e2f062f1105acf127c03c5f7e9103311760c4b65/gpui",
+  "artifact": {
+    "filename": "Videorc-0.39.14-linux-x64.AppImage",
+    "sha256": "4f8bbf4a2e9c5855b44f2afea8677b6e72a03d512aa56fcfc93fc5968232d9f8",
+    "sizeBytes": 198617592
+  },
+  "decidedAt": "2026-12-23T17:38:44.000Z",
+  "decidedBy": "release-owner",
+  "basis": "owner-declared-stable",
+  "statement": "Linux 0.39.14 is a Beta on the release owner's waiver. No physical acceptance pass ran on the Tier 1 boxes. The owner judged the Linux app stable from Alpha use.",
+  "physicalAcceptance": {
+    "performed": false
+  }
+}

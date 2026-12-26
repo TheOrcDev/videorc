@@ -199,6 +199,16 @@ export const UPDATE_EXIT_CODES = Object.freeze({
 })
 
 /**
+ * What a kept version leaves for the app under `INSTALL_REG_KEY` (W118): the
+ * app has quit when the installer ends, so it cannot see the exit code. The
+ * app reads both at its next launch, says what happened and removes them
+ * (`failed_update` in `crates/videorc-updater/src/windows_install.rs`, same
+ * names); an update that installs removes them too.
+ */
+export const UPDATE_FAILURE_CODE_VALUE = 'UpdateFailureCode'
+export const UPDATE_FAILURE_VERSION_VALUE = 'UpdateFailureVersion'
+
+/**
  * Top-level entries of a staging folder the update swap would not carry: the
  * swap moves only `UPDATE_SWAP_ITEMS`, so anything else staged would be
  * dropped with the work folder. The packager refuses such a folder.
@@ -837,6 +847,11 @@ export function renderNsisScript({
           '; streamer clicked Restart & install, that version opens again, and the',
           '; exit code says what happened (UPDATE_EXIT_CODES).',
           '!macro VideorcKeepInstalledVersion CODE MESSAGE',
+          '  ; For the app, before it opens again: it says this at its next launch.',
+          '  ${If} $IsUpdatedRun == "1"',
+          `    WriteRegStr HKCU "${'${INSTALL_REG_KEY}'}" "${UPDATE_FAILURE_VERSION_VALUE}" "${'${APP_VERSION}'}"`,
+          `    WriteRegDWORD HKCU "${'${INSTALL_REG_KEY}'}" "${UPDATE_FAILURE_CODE_VALUE}" "${'${CODE}'}"`,
+          '  ${EndIf}',
           '  ${If} ${Silent}',
           '    ${If} $LaunchAfterInstall == "1"',
           '      ${If} ${FileExists} "$INSTDIR\\${APP_EXECUTABLE}"',
@@ -1032,6 +1047,9 @@ export function renderNsisScript({
           '  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2',
           '  IntFmt $0 "0x%08X" $0',
           '  WriteRegStr HKCU "${INSTALL_REG_KEY}" "InstallLocation" "$INSTDIR"',
+          '  ; Installed: what an earlier try left for the app is over.',
+          `  DeleteRegValue HKCU "${'${INSTALL_REG_KEY}'}" "${UPDATE_FAILURE_CODE_VALUE}"`,
+          `  DeleteRegValue HKCU "${'${INSTALL_REG_KEY}'}" "${UPDATE_FAILURE_VERSION_VALUE}"`,
           '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayName" "${PRODUCT_NAME}"',
           '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayVersion" "${APP_VERSION}"',
           '  WriteRegStr HKCU "${UNINSTALL_REG_KEY}" "DisplayIcon" "$INSTDIR\\${APP_EXECUTABLE},0"',
@@ -1107,4 +1125,29 @@ export function renderNsisScript({
         ]),
     ''
   ].join('\n')
+}
+
+/**
+ * Renames a folder, and waits a moment when Windows refuses because something
+ * (a virus scanner, a program that just ran in it) still holds a file inside.
+ * A refusal that stays is thrown as it is.
+ */
+export function renameWhenFree(
+  from,
+  to,
+  {
+    rename = fs.renameSync,
+    pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+    tries = 40,
+    everyMs = 250
+  } = {}
+) {
+  for (let left = tries - 1; ; left -= 1) {
+    try {
+      return rename(from, to)
+    } catch (error) {
+      if (left <= 0 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code)) throw error
+      pause(everyMs)
+    }
+  }
 }

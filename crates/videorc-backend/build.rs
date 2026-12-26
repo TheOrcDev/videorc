@@ -21,8 +21,81 @@ const PIPEWIRE_STUBBED: [&str; 17] = [
     "pw_stream_update_params",
 ];
 
+/// The name Windows shows for this program and who made it. The backend is
+/// the one that listens for Phone remote, so the firewall asks about
+/// `videorc-backend.exe`: without a VERSIONINFO it had no name to show and
+/// said "Publisher: Unknown", though the file is signed (W118).
+const WINDOWS_PRODUCT_NAME: &str = "Videorc";
+const WINDOWS_COMPANY_NAME: &str = "TheOrcDev";
+
+/// Compiles the VERSIONINFO into `videorc-backend.exe`, with the release's
+/// version, as `apps/videorc/build.rs` does for `Videorc.exe`. No icon.
+fn embed_windows_version_info() {
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("cargo sets {name}"));
+    let package =
+        std::path::Path::new(&env("CARGO_MANIFEST_DIR")).join("../../apps/desktop/package.json");
+    println!("cargo:rerun-if-changed={}", package.display());
+    println!("cargo:rerun-if-changed=build.rs");
+    let version = std::fs::read_to_string(&package)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| json["version"].as_str().map(str::to_string))
+        .unwrap_or_else(|| panic!("{} has no version", package.display()));
+    let numbers: Vec<&str> = version
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .collect();
+    assert!(
+        numbers.len() == 3 && numbers.iter().all(|part| part.parse::<u16>().is_ok()),
+        "{} has no x.y.z version: {version}",
+        package.display()
+    );
+    let numbers = format!("{},0", numbers.join(","));
+    let script = std::path::Path::new(&env("OUT_DIR")).join("videorc-backend.rc");
+    let text = format!(
+        r#"1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEFLAGSMASK 0x3F
+FILEFLAGS 0x0
+FILEOS 0x40004
+FILETYPE 0x1
+FILESUBTYPE 0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "{WINDOWS_COMPANY_NAME}"
+            VALUE "FileDescription", "{WINDOWS_PRODUCT_NAME}"
+            VALUE "FileVersion", "{version}"
+            VALUE "InternalName", "videorc-backend"
+            VALUE "LegalCopyright", "Copyright (C) {WINDOWS_COMPANY_NAME}"
+            VALUE "OriginalFilename", "videorc-backend.exe"
+            VALUE "ProductName", "{WINDOWS_PRODUCT_NAME}"
+            VALUE "ProductVersion", "{version}"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+"#
+    );
+    std::fs::write(&script, text).unwrap_or_else(|error| panic!("{}: {error}", script.display()));
+    embed_resource::compile_for(&script, ["videorc-backend"], embed_resource::NONE)
+        .manifest_required()
+        .unwrap_or_else(|error| panic!("the backend's VERSIONINFO: {error}"));
+}
+
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "windows" {
+        embed_windows_version_info();
+    }
     // Plan 260 S1.8 (D9): `backend_room` marks the platforms where the backend
     // holds the talk show's room itself (the LiveKit dependency in Cargo.toml
     // is on the same list). Elsewhere `cloud.room.owner` answers
@@ -49,6 +122,7 @@ fn main() {
     // it the first PeerConnectionFactory throws an NSException on macOS.
     if target_os == "macos" {
         println!("cargo:rustc-link-arg=-ObjC");
+        println!("cargo:rustc-link-lib=framework=IOKit");
     }
     // Linux: libwebrtc's PipeWire stubs would take the backend's own PipeWire
     // calls (the Sounds monitor, the portal stream) and jump through null

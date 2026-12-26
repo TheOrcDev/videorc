@@ -494,6 +494,7 @@ mod tests {
         let plain = SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -513,6 +514,7 @@ mod tests {
         let params = SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -703,6 +705,7 @@ mod tests {
     #[test]
     fn layout_settings_round_trips_explicit_preset() {
         let layout = LayoutSettings {
+            camera_options: Default::default(),
             layout_preset: LayoutPreset::SideBySide,
             camera_transform_mode: CameraTransformMode::Custom,
             camera_transform: Some(CameraTransform {
@@ -732,6 +735,7 @@ mod tests {
             source_visibility: Default::default(),
             camera_look: Default::default(),
             camera_background: None,
+            camera_close_up: None,
             camera_chroma_key_enabled: false,
             camera_chroma_key_color: "#00FF00".to_string(),
             camera_chroma_key_similarity_pct: 40,

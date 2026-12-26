@@ -22,6 +22,7 @@ import {
   OWN_BINARIES,
   PRODUCT_NAME,
   PROTECTED_INSTALL_ROOTS,
+  PUBLISHER,
   TOAST_DISPLAY_NAME,
   TOAST_ICON,
   UNINSTALLER_DIR,
@@ -38,8 +39,11 @@ import {
   isWindowsPe,
   isWindowsVersion,
   UPDATE_EXIT_CODES,
+  UPDATE_FAILURE_CODE_VALUE,
+  UPDATE_FAILURE_VERSION_VALUE,
   UPDATE_SWAP_ITEMS,
   UPDATE_WORK_DIR,
+  renameWhenFree,
   renderNsisScript,
   unswappedStagedEntries,
   windowsInstallerFilename,
@@ -352,6 +356,40 @@ test('WC-4.3: a failed update reopens the installed version on Restart & install
     restored: 4,
     restoreIncomplete: 5
   })
+  // W118: the app has quit, so the code and the version wait in the registry,
+  // written before that version opens again, only for an update.
+  const forTheApp = macro.indexOf(
+    `WriteRegDWORD HKCU "\${INSTALL_REG_KEY}" "${UPDATE_FAILURE_CODE_VALUE}" "\${CODE}"`
+  )
+  assert.ok(forTheApp > macro.indexOf('${If} $IsUpdatedRun == "1"'))
+  assert.ok(
+    macro.includes(
+      `WriteRegStr HKCU "\${INSTALL_REG_KEY}" "${UPDATE_FAILURE_VERSION_VALUE}" "\${APP_VERSION}"`
+    )
+  )
+  assert.ok(forTheApp < macro.indexOf('Exec '))
+  // An update that installs takes both back before the new version opens.
+  const installed = nsi.slice(nsi.indexOf('"DisplayVersion"') - 600)
+  for (const value of [UPDATE_FAILURE_CODE_VALUE, UPDATE_FAILURE_VERSION_VALUE]) {
+    const gone = installed.indexOf(`DeleteRegValue HKCU "\${INSTALL_REG_KEY}" "${value}"`)
+    assert.ok(gone >= 0 && gone < installed.indexOf('Exec '), value)
+  }
+  assert.deepEqual(checkNsisScriptTokens(nsi), [])
+  // The app reads the same key, names and codes.
+  const reader = fs.readFileSync(
+    path.join(root, 'crates/videorc-updater/src/windows_install.rs'),
+    'utf8'
+  )
+  for (const text of [
+    `r"${INSTALL_REG_KEY}"`,
+    `"${UPDATE_FAILURE_CODE_VALUE}"`,
+    `"${UPDATE_FAILURE_VERSION_VALUE}"`,
+    `${UPDATE_EXIT_CODES.stagingFailed} => KeptBecause::NotCopied`,
+    `${UPDATE_EXIT_CODES.restored} => KeptBecause::NotReplaced`,
+    `${UPDATE_EXIT_CODES.restoreIncomplete} => KeptBecause::NotPutBack`
+  ]) {
+    assert.ok(reader.includes(text), text)
+  }
   // The generator compiles no install section, so none of the swap code.
   const generator = renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
   assert.equal(generator.includes('VideorcSwapIn'), false)
@@ -602,6 +640,17 @@ test('B6: the installer and Settings -> Apps say Videorc, as macOS and Linux do;
   assert.ok(buildRs.includes('../desktop/build-resources/icon.ico'))
 })
 
+test('W118: the program the firewall asks about names Videorc and its publisher', () => {
+  // The backend listens for Phone remote, so Windows shows its own version
+  // details, not Videorc.exe's and not the signature's.
+  const buildRs = fs.readFileSync(path.join(root, 'crates/videorc-backend/build.rs'), 'utf8')
+  assert.ok(buildRs.includes(`const WINDOWS_PRODUCT_NAME: &str = "${PRODUCT_NAME}";`))
+  assert.ok(buildRs.includes(`const WINDOWS_COMPANY_NAME: &str = "${PUBLISHER}";`))
+  assert.ok(buildRs.includes('VALUE "CompanyName", "{WINDOWS_COMPANY_NAME}"'))
+  assert.ok(buildRs.includes('VALUE "FileDescription", "{WINDOWS_PRODUCT_NAME}"'))
+  assert.ok(buildRs.includes('compile_for(&script, ["videorc-backend"]'))
+})
+
 test('W199: the uninstaller generator writes the uninstaller and quits, with no payload', () => {
   const nsi = renderMode({ mode: 'generate', outFile: UNINSTALLER_OUT })
   assert.deepEqual(checkNsisScriptTokens(nsi), [])
@@ -822,7 +871,7 @@ test('W199: the two-pass paths and the binaries the PE check holds to the static
   assert.ok(packageScript.includes('checkStagedPeFiles('))
   assert.ok(
     packageScript.indexOf('checkStagedPeFiles(') <
-      packageScript.indexOf('fs.renameSync(partial, stageDir)'),
+      packageScript.indexOf('renameWhenFree(partial, stageDir)'),
     'the check runs before the staging folder is published'
   )
   const main = fs.readFileSync(path.join(root, 'apps/videorc/src/main.rs'), 'utf8')
@@ -858,4 +907,26 @@ test('NSIS uses solid LZMA with a 32 MiB dictionary (plan 280)', () => {
   const dictIdx = nsi.indexOf('SetCompressorDictSize 32')
   assert.ok(compIdx > 0, 'missing SetCompressor /SOLID lzma')
   assert.ok(dictIdx > compIdx, 'SetCompressorDictSize 32 must follow SetCompressor /SOLID lzma')
+})
+
+test('the staged folder waits for a file Windows still holds, but not for ever', () => {
+  const refused = (code) => Object.assign(new Error(code), { code })
+  const run = (answers, tries) => {
+    const seen = { renames: 0, pauses: 0 }
+    const rename = (from, to) => {
+      assert.deepEqual([from, to], ['from', 'to'])
+      const answer = answers[Math.min(seen.renames, answers.length - 1)]
+      seen.renames += 1
+      if (answer) throw refused(answer)
+    }
+    try {
+      renameWhenFree('from', 'to', { rename, pause: () => (seen.pauses += 1), tries })
+    } catch (error) {
+      seen.error = error.code
+    }
+    return seen
+  }
+  assert.deepEqual(run(['EPERM', 'EBUSY', 'EACCES', null]), { renames: 4, pauses: 3 })
+  assert.deepEqual(run(['EPERM'], 3), { renames: 3, pauses: 2, error: 'EPERM' })
+  assert.deepEqual(run(['ENOENT']), { renames: 1, pauses: 0, error: 'ENOENT' })
 })

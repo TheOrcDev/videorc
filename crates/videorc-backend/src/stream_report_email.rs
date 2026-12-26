@@ -171,6 +171,8 @@ struct TrackedSession {
     /// The platforms the report row was last armed with; `None` until the
     /// session went live and was armed.
     armed: Option<Vec<StreamPlatform>>,
+    /// A failed arm was logged: the next event tries again without a word.
+    arm_failure_logged: bool,
 }
 
 /// A live session to arm a report row for (or to update its platforms).
@@ -229,6 +231,16 @@ impl LiveTracker {
         }
     }
 
+    /// Arming `live` failed. True the first time in a session: it is tried
+    /// again on every event, chat included, so a database that keeps failing
+    /// would log a line for each one.
+    fn first_arm_failure(&mut self, live: &LiveToArm) -> bool {
+        self.active
+            .as_mut()
+            .filter(|session| session.session_id == live.session_id)
+            .is_some_and(|session| !std::mem::replace(&mut session.arm_failure_logged, true))
+    }
+
     pub(crate) fn observe(&mut self, event: &ServerEvent, now: DateTime<Utc>) -> Option<EndedLive> {
         match event.event.as_str() {
             "recording.status" => {
@@ -280,6 +292,7 @@ impl LiveTracker {
                     started_at,
                     platforms: Vec::new(),
                     armed: None,
+                    arm_failure_logged: false,
                 };
                 if let Some(snapshot) = self
                     .early_targets
@@ -523,6 +536,24 @@ pub(crate) fn arm(
         ],
     )?;
     Ok(changed == 1)
+}
+
+/// [`arm`]s the tracker's live session. Returns the error to log: a session's
+/// first, and none for the tries after it.
+fn arm_tracked(
+    database: &Database,
+    tracker: &mut LiveTracker,
+    live: &LiveToArm,
+    account_email: &str,
+    now: DateTime<Utc>,
+) -> Option<anyhow::Error> {
+    match arm(database, live, account_email, now) {
+        Ok(_) => {
+            tracker.armed(live);
+            None
+        }
+        Err(error) => tracker.first_arm_failure(live).then_some(error),
+    }
 }
 
 /// The end of a live session not worth a report (too short, signed out, a
@@ -1455,11 +1486,10 @@ async fn run_observer(state: AppState, mut events: broadcast::Receiver<ServerEve
         // Armed at go-live, so the report survives an end never seen here.
         if let Some(live) = tracker.to_arm()
             && let Some(email) = signed_in_email(&state).await
+            && let Some(error) =
+                arm_tracked(&state.database, &mut tracker, &live, &email, Utc::now())
         {
-            match arm(&state.database, &live, &email, Utc::now()) {
-                Ok(_) => tracker.armed(&live),
-                Err(error) => tracing::warn!("Stream report: could not arm the report: {error:#}"),
-            }
+            tracing::warn!("Stream report: could not arm the report: {error:#}");
         }
         let Some(ended) = ended else {
             continue;
@@ -3094,6 +3124,43 @@ mod tests {
             saved_platforms(&state.database, "live-late"),
             vec![StreamPlatform::Youtube]
         );
+    }
+
+    /// The arm is tried on every event, chat included: a database that keeps
+    /// failing is logged once per session, and still tried.
+    #[test]
+    fn an_arm_that_keeps_failing_is_logged_once_per_session() {
+        let database = Database::open_in_memory_for_tests();
+        let mut tracker = LiveTracker::default();
+        let logged_over_events = |tracker: &mut LiveTracker, events: usize| {
+            (0..events)
+                .filter_map(|second| {
+                    let live = tracker.to_arm()?;
+                    arm_tracked(
+                        &database,
+                        tracker,
+                        &live,
+                        "ada@example.com",
+                        at(second as i64),
+                    )
+                })
+                .count()
+        };
+        // No session row yet, so every write fails.
+        tracker.observe(&status("streaming", "s1", json!({})), at(0));
+        assert_eq!(logged_over_events(&mut tracker, 50), 1);
+        // Its platforms growing is the same session.
+        tracker.observe(&targets("s1", &[StreamPlatform::Kick]), at(60));
+        assert_eq!(logged_over_events(&mut tracker, 50), 0);
+        assert!(tracker.to_arm().is_some(), "still tried");
+        // The next session says so again.
+        tracker.observe(&status("streaming", "s2", json!({})), at(120));
+        assert_eq!(logged_over_events(&mut tracker, 50), 1);
+        // Once the write works, the session is armed.
+        start_session_row(&database, "s2", "stream", "2026-11-14T18:00:00Z");
+        assert_eq!(logged_over_events(&mut tracker, 1), 0);
+        assert_eq!(tracker.to_arm(), None);
+        assert_eq!(row_status(&database, "s2").unwrap().0, STATUS_LIVE);
     }
 
     /// A session whose start time can't be read is never a report, and its

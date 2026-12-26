@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::status::{UnsupportedReason, UpdateStatus};
 
-pub const LINUX_UPDATE_NOTICE_URL: &str = "https://www.videorc.com/api/changelog";
+pub const LINUX_UPDATE_NOTICE_URL: &str = "https://www.videorc.app/api/changelog";
 /// Dev-only override, for checking against a local endpoint. Packaged builds
 /// refuse it (see [`linux_update_notice_source`]).
 pub const LINUX_UPDATE_NOTICE_URL_ENV: &str = "VIDEORC_LINUX_UPDATE_NOTICE_URL";
@@ -166,7 +166,7 @@ pub fn linux_update_notice_url(base_url: &str, running_version: &str) -> String 
 }
 
 /// Where the check goes, or `None` when it must not run. Packaged Linux
-/// builds always ask videorc.com; a dev run checks only when pointed at a
+/// builds always ask videorc.app; a dev run checks only when pointed at a
 /// local endpoint, so a dev run never calls production. `override_url` is
 /// the value of [`LINUX_UPDATE_NOTICE_URL_ENV`], when it is set.
 pub fn linux_update_notice_source(override_url: Option<&str>, is_packaged: bool) -> Option<String> {
@@ -374,7 +374,7 @@ mod tests {
     fn asks_only_for_the_running_line_on_keeping_its_own_entries() {
         assert_eq!(
             linux_update_notice_url(LINUX_UPDATE_NOTICE_URL, "0.14.0"),
-            "https://www.videorc.com/api/changelog?since=0.14.0-alpha.0"
+            "https://www.videorc.app/api/changelog?since=0.14.0-alpha.0"
         );
         assert_eq!(
             linux_update_notice_url("http://127.0.0.1:4100/api/changelog", "0.14.0-alpha.3"),
@@ -397,7 +397,7 @@ mod tests {
     // linuxUpdateNoticeSource
 
     #[test]
-    fn always_asks_videorc_com_from_a_packaged_build_whatever_the_environment_says() {
+    fn always_asks_videorc_app_from_a_packaged_build_whatever_the_environment_says() {
         assert_eq!(
             linux_update_notice_source(Some("http://evil.test/"), true).as_deref(),
             Some(LINUX_UPDATE_NOTICE_URL)

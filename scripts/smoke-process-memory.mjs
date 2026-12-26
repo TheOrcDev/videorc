@@ -32,6 +32,7 @@ import {
 } from './lib/process-memory-gate.mjs'
 import {
   collectPerformanceSamplesOnSchedule,
+  measureWithoutHostStall,
   performanceSamplingEvidenceFailures,
   performanceSamplingInvariants
 } from './lib/performance-sampling-schedule.mjs'
@@ -42,6 +43,9 @@ const timeoutMs = numberFromEnv('VIDEORC_SMOKE_TIMEOUT_MS', 120000)
 const warmupMs = numberFromEnv('VIDEORC_PROCESS_MEMORY_WARMUP_MS', 2000)
 const sampleMs = numberFromEnv('VIDEORC_PROCESS_MEMORY_SAMPLE_MS', 5000)
 const intervalMs = numberFromEnv('VIDEORC_PROCESS_MEMORY_INTERVAL_MS', 1000)
+// The short CI sentinel may measure again after the hosted Mac itself paused;
+// long runs measure once.
+const sampleAttempts = numberFromEnv('VIDEORC_PROCESS_MEMORY_SAMPLE_ATTEMPTS', 1)
 const samplingInvariants = performanceSamplingInvariants(sampleMs, intervalMs)
 // The app's own process: Electron's main, or the one GPUI process, which
 // counts as owned (process-census OWNED_APP_ROLES).
@@ -95,6 +99,7 @@ const ledgerPaths = ownedProcessLedgerPaths({
 let launched
 let summary = null
 let samplingEvidence = null
+const discardedMeasurements = []
 let resourceCheckpoints = null
 let budgetFailures = []
 let runError = null
@@ -134,7 +139,18 @@ try {
     first: await collectProcessResourceDetails(firstResourceCensus),
     last: null
   }
-  const scheduledSamples = await collectSamples()
+  const scheduledSamples = await measureWithoutHostStall({
+    measure: collectSamples,
+    stallFailures: ({ evidence }) =>
+      performanceSamplingEvidenceFailures(evidence, sampleMs, intervalMs),
+    attempts: sampleAttempts,
+    onDiscard: ({ attempt, failures }) => {
+      discardedMeasurements.push({ attempt, failures })
+      console.log(
+        `Measurement ${attempt}/${sampleAttempts} discarded, measuring again: ${failures.join('; ')}`
+      )
+    }
+  })
   const samples = scheduledSamples.samples
   samplingEvidence = scheduledSamples.evidence
   const lastResourceCensus = await collectProcessCensus({
@@ -240,6 +256,7 @@ const report = createPerformanceReport({
   metrics: {
     memory: summary,
     sampling: samplingEvidence,
+    discardedMeasurements,
     resourceCheckpoints,
     thresholds,
     budgetFailures,

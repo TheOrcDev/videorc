@@ -141,6 +141,25 @@ fn native_handles(window: &dyn NativeHost) -> Result<NativeHandles, String> {
     Ok(handles)
 }
 
+/// Fits `rect` to the ring frame's aspect ratio (centred inside the slot so
+/// the UI's video ground forms the bars), leaving an already-matching slot
+/// (within 1 logical point on both sides, e.g. an integer-rounded 16:9 Studio
+/// slot) unchanged.
+fn contain_for_frame(rect: LayerRect, frame_size: Option<(u32, u32)>) -> LayerRect {
+    let Some((width, height)) = frame_size else {
+        return rect;
+    };
+    if width == 0 || height == 0 || !rect.is_non_empty() {
+        return rect;
+    }
+    let fitted = rect.contain(f64::from(width) / f64::from(height));
+    if (fitted.width - rect.width).abs() < 1.0 && (fitted.height - rect.height).abs() < 1.0 {
+        rect
+    } else {
+        fitted
+    }
+}
+
 /// The slot's rect in the host window, logical points, and the window's
 /// scale (X11 places in device pixels).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -893,6 +912,8 @@ mod wayland {
         replay_latest: bool,
         /// The chrome's own buffers, likewise.
         chrome_released: Vec<bool>,
+        /// The newest first-picture callback the compositor answered.
+        first_shown: Option<u64>,
         /// The last occlusion probe the compositor answered ([`Occlusion`]).
         probe_answered: Option<u64>,
     }
@@ -984,6 +1005,71 @@ mod wayland {
             if let wl_callback::Event::Done { .. } = event {
                 state.probe_answered = Some(state.probe_answered.unwrap_or_default().max(probe.0));
             }
+        }
+    }
+
+    /// The first picture after a map is on screen, with its position.
+    struct FirstShown(u64);
+
+    impl Dispatch<WlCallback, FirstShown> for State {
+        fn event(
+            state: &mut Self,
+            _: &WlCallback,
+            event: wl_callback::Event,
+            shown: &FirstShown,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_callback::Event::Done { .. } = event {
+                state.first_shown = Some(state.first_shown.unwrap_or_default().max(shown.0));
+            }
+        }
+    }
+
+    /// Keeps the subsurface synchronised for its first picture after each map
+    /// so the first buffer and viewport destination commit atomically with the
+    /// parent window's `set_position`, then switches back to desync once the
+    /// compositor reports the picture shown. Sequence numbers ignore stale
+    /// callbacks from before an unmap.
+    struct FirstPictureSync {
+        armed: bool,
+        seq: u64,
+        pending: Option<u64>,
+    }
+
+    impl Default for FirstPictureSync {
+        fn default() -> Self {
+            Self {
+                armed: true,
+                seq: 0,
+                pending: None,
+            }
+        }
+    }
+
+    impl FirstPictureSync {
+        fn begin_first_picture(&mut self) -> Option<u64> {
+            if !self.armed {
+                return None;
+            }
+            self.armed = false;
+            self.seq += 1;
+            self.pending = Some(self.seq);
+            Some(self.seq)
+        }
+
+        fn on_shown(&mut self, seq: u64) -> bool {
+            if self.pending == Some(seq) {
+                self.pending = None;
+                true
+            } else {
+                false
+            }
+        }
+
+        fn reset(&mut self) {
+            self.armed = true;
+            self.pending = None;
         }
     }
 
@@ -1161,6 +1247,7 @@ mod wayland {
         occlusion: Occlusion,
         parent_redraw: Option<tokio::sync::mpsc::Sender<()>>,
         parent_redraw_pending: bool,
+        first_sync: FirstPictureSync,
         wake_on_release: Option<ReleaseWake>,
     }
 
@@ -1228,13 +1315,24 @@ mod wayland {
                 occlusion: Occlusion::default(),
                 parent_redraw: None,
                 parent_redraw_pending: false,
+                first_sync: FirstPictureSync::default(),
                 wake_on_release: None,
             })
         }
 
-        /// Takes the probes the compositor answered and judges the one in
-        /// flight ([`Occlusion`]).
+        /// Takes the callbacks the compositor answered: returns the subsurface
+        /// to desync once its first mapped picture is on screen, and judges
+        /// the occlusion probe in flight ([`Occlusion`]).
         fn watch_occlusion(&mut self) {
+            if let Some(seq) = self.state.first_shown.take()
+                && self.first_sync.on_shown(seq)
+            {
+                self.subsurface.set_desync();
+                // Apply any frame or occlusion probe cached while synchronized;
+                // a no-op when no cached state is waiting.
+                self.child.commit();
+                let _ = self.queue.flush();
+            }
             if let Some(seq) = self.state.probe_answered.take() {
                 self.occlusion.answered(seq);
             }
@@ -1257,6 +1355,7 @@ mod wayland {
                 let _ = redraw.try_send(());
             }
             if (self.mapping.can_present() && self.state.replay_latest)
+                || self.state.first_shown.is_some()
                 || self.state.probe_answered.is_some()
             {
                 return Ok(());
@@ -1321,6 +1420,7 @@ mod wayland {
                 self.state.slots = slots;
                 self.pool = Some(pool);
                 self.ring_ready = true;
+                self.sync_position_for_ring();
                 return Ok(());
             }
             let pool_len = i32::try_from(info.total_bytes).map_err(|_| {
@@ -1349,7 +1449,30 @@ mod wayland {
             self.state.slots.pins = Some(pins);
             self.pool = Some(pool);
             self.ring_ready = true;
+            self.sync_position_for_ring();
             Ok(())
+        }
+
+        /// After a ring attaches (possibly with a new aspect ratio), update
+        /// the subsurface position right away and ask the parent window to
+        /// commit it; `FirstPictureSync` holds the first buffer commit in
+        /// synchronised mode until that parent commit lands so the new shape
+        /// appears at its own offset.
+        fn sync_position_for_ring(&mut self) {
+            let Some(placement) = self.placement else {
+                return;
+            };
+            if !placement.rect.is_non_empty() {
+                return;
+            }
+            if self.mapping.can_present() {
+                self.apply_visible_placement(placement, false);
+            } else {
+                let rect = super::contain_for_frame(placement.rect, self.frame_size());
+                self.subsurface
+                    .set_position(rect.x.round() as i32, rect.y.round() as i32);
+                self.parent_redraw_pending = true;
+            }
         }
 
         fn clear_ring(&mut self, retain_picture: bool) {
@@ -1369,6 +1492,11 @@ mod wayland {
 
         fn unmap_child(&mut self) {
             self.applied_placement = None;
+            // Leave synchronized mode before committing so the unmap applies
+            // immediately instead of being cached until a parent commit.
+            self.subsurface.set_desync();
+            self.first_sync.reset();
+            self.state.first_shown = None;
             self.child.attach(None, 0, 0);
             self.viewport.set_destination(-1, -1);
             self.child.commit();
@@ -1376,9 +1504,18 @@ mod wayland {
             self.occlusion.reset();
         }
 
+        fn frame_size(&self) -> Option<(u32, u32)> {
+            self.pool
+                .as_ref()
+                .map(|pool| (pool.info.width, pool.info.height))
+        }
+
         fn apply_visible_placement(&mut self, placement: Placement, force: bool) -> bool {
-            let Some(applied) = placement.wayland_rect_to_apply(self.applied_placement, force)
-            else {
+            let fitted = Placement {
+                rect: super::contain_for_frame(placement.rect, self.frame_size()),
+                ..placement
+            };
+            let Some(applied) = fitted.wayland_rect_to_apply(self.applied_placement, force) else {
                 return false;
             };
             self.applied_placement = Some(applied);
@@ -1423,7 +1560,7 @@ mod wayland {
                     } else if placement.rect.is_non_empty() {
                         // Store the updated subsurface position while hidden without
                         // committing a positive viewport destination on an unmapped surface.
-                        let rect = placement.rect;
+                        let rect = super::contain_for_frame(placement.rect, self.frame_size());
                         self.subsurface
                             .set_position(rect.x.round() as i32, rect.y.round() as i32);
                         self.parent_redraw_pending = true;
@@ -1456,6 +1593,11 @@ mod wayland {
             }
             self.child
                 .damage_buffer(0, 0, info.width as i32, info.height as i32);
+            if let Some(seq) = self.first_sync.begin_first_picture() {
+                self.subsurface.set_sync();
+                self.child.frame(&self.queue.handle(), FirstShown(seq));
+                self.parent_redraw_pending = true;
+            }
             self.child.commit();
             true
         }
@@ -1831,6 +1973,23 @@ mod wayland {
             self.child.destroy();
             let _ = self.queue.flush();
         }
+    }
+
+    #[test]
+    fn first_picture_sync_arms_once_per_map_and_ignores_stale_callbacks() {
+        let mut sync = FirstPictureSync::default();
+        let first = sync.begin_first_picture().expect("first map arms sync");
+        assert_eq!(sync.begin_first_picture(), None, "second frame stays quiet");
+        // Unmap before the first callback lands, then map again.
+        sync.reset();
+        let second = sync.begin_first_picture().expect("remap re-arms sync");
+        assert_ne!(first, second);
+        assert!(
+            !sync.on_shown(first),
+            "stale callback from before unmap must not desync the new map"
+        );
+        assert!(sync.on_shown(second), "matching callback desyncs");
+        assert!(!sync.on_shown(second), "duplicate callback is a no-op");
     }
 
     #[test]
@@ -2258,11 +2417,48 @@ mod x11 {
                 pixmap,
                 picture,
             });
-            self.apply_transform()?;
+            if let Some(placement) = self.placement
+                && placement.rect.is_non_empty()
+            {
+                self.configure_geometry(placement)?;
+            } else {
+                self.apply_transform()?;
+            }
             self.conn
                 .flush()
                 .map_err(|error| format!("flush: {error}"))?;
             Ok(())
+        }
+
+        fn frame_size(&self) -> Option<(u32, u32)> {
+            self.segment
+                .as_ref()
+                .map(|segment| (segment.info.width, segment.info.height))
+        }
+
+        fn configure_geometry(&mut self, placement: Placement) -> Result<(), String> {
+            let scale = placement.scale.max(1.0);
+            let rect = super::contain_for_frame(placement.rect, self.frame_size());
+            let (x, y) = (
+                (rect.x * scale).round() as i32,
+                (rect.y * scale).round() as i32,
+            );
+            let (w, h) = (
+                (rect.width * scale).round().max(1.0) as u32,
+                (rect.height * scale).round().max(1.0) as u32,
+            );
+            self.conn
+                .configure_window(
+                    self.child,
+                    &xproto::ConfigureWindowAux::new()
+                        .x(x)
+                        .y(y)
+                        .width(w)
+                        .height(h),
+                )
+                .map_err(|error| format!("configure_window: {error}"))?;
+            self.child_size = (w, h);
+            self.apply_transform()
         }
 
         /// The pixmap's picture scaled onto the child: the transform maps
@@ -2308,28 +2504,7 @@ mod x11 {
                 }
                 return Ok(());
             }
-            let scale = placement.scale.max(1.0);
-            let rect = placement.rect;
-            let (x, y) = (
-                (rect.x * scale).round() as i32,
-                (rect.y * scale).round() as i32,
-            );
-            let (w, h) = (
-                (rect.width * scale).round().max(1.0) as u32,
-                (rect.height * scale).round().max(1.0) as u32,
-            );
-            self.conn
-                .configure_window(
-                    self.child,
-                    &xproto::ConfigureWindowAux::new()
-                        .x(x)
-                        .y(y)
-                        .width(w)
-                        .height(h),
-                )
-                .map_err(|error| format!("configure_window: {error}"))?;
-            self.child_size = (w, h);
-            self.apply_transform()?;
+            self.configure_geometry(placement)?;
             if action == SurfaceMappingAction::Map {
                 self.conn
                     .map_window(self.child)
@@ -2667,8 +2842,52 @@ mod occlusion_tests {
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{Backing, Command, Doorbell, LayerRect, Placement, Presenter, PresenterClient};
+    use super::{
+        Backing, Command, Doorbell, LayerRect, Placement, Presenter, PresenterClient,
+        contain_for_frame,
+    };
     use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn contain_for_frame_fits_all_aspects_and_keeps_matching_studio_slots() {
+        let wide = LayerRect::new(24.0, 80.0, 728.0, 300.0);
+        let narrow = LayerRect::new(10.0, 20.0, 300.0, 500.0);
+
+        // Wide player slot: 16:9, 9:16, 4:3, 21:9 pillarbox; 32:9 letterboxes.
+        let fit_16_9 = contain_for_frame(wide, Some((1920, 1080)));
+        assert!(fit_16_9.approx_eq(&LayerRect::new(24.0 + 97.333, 80.0, 533.333, 300.0), 0.1));
+        let fit_9_16 = contain_for_frame(wide, Some((1080, 1920)));
+        assert!(fit_9_16.approx_eq(&LayerRect::new(24.0 + 279.625, 80.0, 168.75, 300.0), 0.1));
+        let fit_4_3 = contain_for_frame(wide, Some((1440, 1080)));
+        assert!(fit_4_3.approx_eq(&LayerRect::new(24.0 + 164.0, 80.0, 400.0, 300.0), 0.1));
+        let fit_21_9 = contain_for_frame(wide, Some((2520, 1080)));
+        assert!(fit_21_9.approx_eq(&LayerRect::new(24.0 + 14.0, 80.0, 700.0, 300.0), 0.1));
+        let fit_32_9 = contain_for_frame(wide, Some((3840, 1080)));
+        assert!(fit_32_9.approx_eq(&LayerRect::new(24.0, 80.0 + 47.625, 728.0, 204.75), 0.1));
+
+        // Narrow slot: 9:16 pillarboxes; 16:9, 4:3, ultra-wide letterbox.
+        let narrow_16_9 = contain_for_frame(narrow, Some((1920, 1080)));
+        assert!(narrow_16_9.approx_eq(&LayerRect::new(10.0, 20.0 + 165.625, 300.0, 168.75), 0.1));
+        let narrow_9_16 = contain_for_frame(narrow, Some((1080, 1920)));
+        assert!(narrow_9_16.approx_eq(&LayerRect::new(10.0 + 9.375, 20.0, 281.25, 500.0), 0.1));
+        let narrow_4_3 = contain_for_frame(narrow, Some((1440, 1080)));
+        assert!(narrow_4_3.approx_eq(&LayerRect::new(10.0, 20.0 + 137.5, 300.0, 225.0), 0.1));
+        let narrow_32_9 = contain_for_frame(narrow, Some((3840, 1080)));
+        assert!(narrow_32_9.approx_eq(&LayerRect::new(10.0, 20.0 + 207.8125, 300.0, 84.375), 0.1));
+
+        // Matching Studio slots (including integer-rounded 623x350) stay exact.
+        let studio_exact = LayerRect::new(0.0, 0.0, 640.0, 360.0);
+        assert_eq!(
+            contain_for_frame(studio_exact, Some((1920, 1080))),
+            studio_exact
+        );
+        let studio_rounded = LayerRect::new(0.0, 0.0, 623.0, 350.0);
+        assert_eq!(
+            contain_for_frame(studio_rounded, Some((1920, 1080))),
+            studio_rounded
+        );
+        assert_eq!(contain_for_frame(wide, None), wide);
+    }
 
     #[test]
     fn present_kick_reapplies_the_wayland_rect_that_normal_placement_deduplicates() {
