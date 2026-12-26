@@ -1,4 +1,4 @@
-# Trial, never merged: still pictures in the first two seconds of recordings, main (new) and 0.40.1 (old) by turns, on three
+# Trial, never merged: why Clips sometimes stays off after Stop: the app's and the engine's full logs of main (new), on three
 # hosted Macs. The apps are the ones built in run 51934774620. Native app and test sources only.
 name: Trial Mac native repeat
 on:
@@ -85,9 +85,9 @@ jobs:
           const mac = Number(process.env.MAC)
           const takes = { new: [], old: [] }
           const rows = []
-          for (let i = 0; Date.now() - began < 40 * 60_000; i += 1) {
+          for (let i = 0; Date.now() - began < 18 * 60_000; i += 1) {
             // Who goes first changes every time, so a tired machine hurts both alike.
-            for (const tree of (i + mac) % 2 ? ['old', 'new'] : ['new', 'old']) {
+            for (const tree of mac ? ['new'] : []) {
               const dir = `${process.env.RUNNER_TEMP}/evidence/${String(i + 1).padStart(2, '0')}-${tree}`
               mkdirSync(dir, { recursive: true })
               console.log(`\n##[group]${tree} ${i + 1}`)
@@ -98,7 +98,7 @@ jobs:
                   cwd: `${process.env.GITHUB_WORKSPACE}/${tree}`,
                   stdio: 'inherit',
                   detached: true,
-                  env: { ...process.env, VIDEORC_GPUI_APP_BINARY: `${process.env.GITHUB_WORKSPACE}/${tree}/target/debug/Videorc`, VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }
+                  env: { ...process.env, VIDEORC_RECORD_LATENCY_DEBUG: '1', VIDEORC_SMOKE_TIMEOUT_MS: '30000', VIDEORC_GPUI_APP_BINARY: `${process.env.GITHUB_WORKSPACE}/${tree}/target/debug/Videorc`, VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }
                 })
                 const late = setTimeout(() => { console.log('OVER 6 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 6 * 60_000)
                 child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
@@ -122,7 +122,7 @@ jobs:
             console.log(`TOTAL ${tree} takes ${takes[tree].length} by longest run ${JSON.stringify(count)}`)
           }
           // Green only means: measured enough. The numbers above are the answer.
-          process.exit(Math.min(takes.new.length, takes.old.length) < 40 ? 1 : 0)
+          process.exit(takes.new.length < 40 ? 1 : 0)
           JS
           node "$RUNNER_TEMP/turns.mjs"
       - uses: actions/upload-artifact@v4
