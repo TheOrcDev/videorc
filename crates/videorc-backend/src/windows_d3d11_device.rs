@@ -1791,6 +1791,9 @@ pub(crate) struct WindowsD3d11DeviceStatus {
     pub(crate) last_signaled_fence: u64,
     pub(crate) completed_fence: u64,
     pub(crate) device_loss_code: Option<i32>,
+    /// An encoder that died, by role. It answers nothing any more, while the
+    /// chip may still draw.
+    pub(crate) failed_encoder: Option<String>,
     pub(crate) capture_authority: Option<WindowsD3d11CaptureAuthorityKind>,
     pub(crate) compositor_ready: bool,
     pub(crate) pump: WindowsD3d11MediaPumpMetrics,
@@ -1925,29 +1928,6 @@ fn preview_read_back_target(private: bool, ring_wanted: bool) -> PreviewReadBack
     }
 }
 
-/// #3117 review: whether a media thread published to the process-wide CPU
-/// preview ring. Only one that did clears the ring when it retires. The
-/// check's rung marks its read-back private only once its encoder and
-/// display capture have started, so a rung whose startup failed retired a
-/// generation that was not yet private and cleared the ring the Studio's
-/// Preview reads.
-#[cfg(any(target_os = "windows", test))]
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-struct PreviewRingUse {
-    published: bool,
-}
-
-#[cfg(any(target_os = "windows", test))]
-impl PreviewRingUse {
-    fn note_published(&mut self) {
-        self.published = true;
-    }
-
-    const fn clears_at_retirement(self) -> bool {
-        self.published
-    }
-}
-
 #[cfg(target_os = "windows")]
 mod runtime {
     use super::*;
@@ -1971,8 +1951,8 @@ mod runtime {
         WindowsD3d11EncoderSubmissionMetadata,
     };
     use crate::windows_d3d11_preview::{
-        WindowsD3d11Presenter, WindowsD3d11PresenterStatus, WindowsD3d11PreviewFrameMetadata,
-        WindowsD3d11PreviewPlacement,
+        WindowsD3d11Presenter, WindowsD3d11PresenterStatus, WindowsD3d11PresenterWindow,
+        WindowsD3d11PreviewFrameMetadata, WindowsD3d11PreviewPlacement,
     };
     use crate::windows_d3d11_preview_handover::{
         HandoverRetireReason, WindowsD3d11PreviewHandover, WindowsD3d11PreviewHandoverGrant,
@@ -2023,12 +2003,17 @@ mod runtime {
     };
     use windows::core::Interface;
 
+    use crate::preview_cpu_readback::ReadbackSource;
+    use crate::windows_d3d11_restart::{Provoked, join_within, provoked};
+
     const MEDIA_COMMAND_QUEUE_CAPACITY: usize = 64;
     const MEDIA_RELEASE_QUEUE_CAPACITY: usize = 64;
     const MEDIA_BATCH_LIMIT: usize = 32;
     const MESSAGE_BATCH_LIMIT: usize = 32;
     const MEDIA_WAIT_TIMEOUT_MS: u32 = 16;
     const MEDIA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Ending takes milliseconds on a chip that answers.
+    const MEDIA_THREAD_END_LIMIT: Duration = Duration::from_secs(2);
     const MAX_CAPTURE_WAIT_MS: u32 = 100;
     const MAX_ENCODER_WAIT_MS: u32 = 10_000;
     const MAX_COMPOSITION_SOURCES: usize = 64;
@@ -2784,6 +2769,12 @@ mod runtime {
             self.status_of(&state)
         }
 
+        /// Why this encoder died, if it did. A full queue is no failure.
+        fn failure(&self) -> Option<String> {
+            let error = self.lock_state().error.clone()?;
+            Some(format!("the {:?} encoder stopped: {error}", self.role))
+        }
+
         /// Hands the writer everything collected since it last asked.
         fn take_progress_locked(
             &self,
@@ -2860,6 +2851,23 @@ mod runtime {
             assert!(worker.poll().is_err());
             assert_eq!(worker.take_accepted_inputs(), 1);
             assert_eq!(worker.take_accepted_inputs(), 0, "taken once");
+        }
+
+        #[test]
+        fn a_dead_encoder_says_so_and_a_busy_one_does_not() {
+            let worker = worker();
+            worker.lock_state().capacity_refusals = 5;
+            assert_eq!(worker.failure(), None);
+            worker_fail(
+                &worker,
+                WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::EncoderUnavailable,
+                    "ProcessOutput failed",
+                ),
+            );
+            let failure = worker.failure().expect("a dead encoder");
+            assert!(failure.contains("Record encoder"), "{failure}");
+            assert!(failure.contains("ProcessOutput failed"), "{failure}");
         }
 
         /// #3116 review: Media Foundation takes an input after the writer's
@@ -2947,7 +2955,7 @@ mod runtime {
                             let _ = startup_sender.send(Err(WindowsD3d11Error::new(
                                 WindowsD3d11ErrorCode::EncoderUnavailable,
                                 format!(
-                                    "creating the {role:?} D3D11 Media Foundation encoder failed: {error}"
+                                    "creating the {role:?} D3D11 Media Foundation encoder failed: {error:#}"
                                 ),
                             )));
                             return;
@@ -3028,7 +3036,21 @@ mod runtime {
         shared: &WindowsD3d11EncoderWorkerShared,
         commands: Receiver<WindowsD3d11EncoderWorkerCommand>,
     ) {
+        let started_at = Instant::now();
         while !shared.stop.load(AtomicOrdering::Acquire) {
+            let failure = match shared.role {
+                WindowsD3d11MediaRole::Stream => Provoked::StreamEncoder,
+                _ => Provoked::RecordEncoder,
+            };
+            if provoked(failure, started_at.elapsed()) {
+                worker_fail(
+                    shared,
+                    WindowsD3d11Error::new(
+                        WindowsD3d11ErrorCode::EncoderUnavailable,
+                        "a test asked for this failure",
+                    ),
+                );
+            }
             match commands.try_recv() {
                 Ok(WindowsD3d11EncoderWorkerCommand::Submit(submission)) => {
                     worker_submit(generation, &mut runtime, shared, submission);
@@ -3427,9 +3449,10 @@ mod runtime {
         /// staging of its own and counts the frames; nothing reaches the
         /// CPU preview ring.
         private_preview_read_back: Arc<WindowsD3d11PrivatePreviewReadBack>,
-        /// #3117 review: whether this generation published to the CPU
-        /// preview ring, so its retirement clears only a ring it fed.
-        preview_ring_use: PreviewRingUse,
+        /// This generation's right to publish to the CPU preview ring.
+        ring_source: ReadbackSource,
+        /// Whoever ends this thread can take the presenter off the screen.
+        presenter_window: WindowsD3d11PresenterWindow,
         /// Plan 260 D17/R2: the Preview read back for the CPU preview ring
         /// while one wants it (`preview_cpu_readback.rs`).
         cpu_readback: Option<crate::windows_d3d11_cpu_readback::WindowsD3d11CpuReadback>,
@@ -3464,7 +3487,8 @@ mod runtime {
                 preview_handover_tokens: 0,
                 preview_handover_active: Arc::new(AtomicBool::new(false)),
                 private_preview_read_back: Arc::default(),
-                preview_ring_use: PreviewRingUse::default(),
+                ring_source: ReadbackSource::default(),
+                presenter_window: WindowsD3d11PresenterWindow::default(),
                 cpu_readback: None,
                 cpu_readback_failed: false,
                 retired_encoder_counters: WindowsD3d11MediaRuntimeCounters::default(),
@@ -4611,6 +4635,8 @@ mod runtime {
     pub(crate) struct WindowsD3d11MediaThread {
         client: WindowsD3d11MediaClient,
         shutdown_requested: Arc<AtomicBool>,
+        ring_source: ReadbackSource,
+        presenter_window: WindowsD3d11PresenterWindow,
         join: Option<JoinHandle<()>>,
     }
 
@@ -4643,6 +4669,10 @@ mod runtime {
             let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
             let cancel_startup = Arc::new(AtomicBool::new(false));
             let thread_cancel = cancel_startup.clone();
+            let ring_source = ReadbackSource::default();
+            let thread_ring_source = ring_source.clone();
+            let presenter_window = WindowsD3d11PresenterWindow::default();
+            let thread_presenter_window = presenter_window.clone();
             let preview_slot: Arc<Mutex<Option<WindowsD3d11QueuedPreviewFrame>>> =
                 Arc::new(Mutex::new(None));
             let thread_preview_slot = Arc::clone(&preview_slot);
@@ -4670,6 +4700,8 @@ mod runtime {
                         thread_encoders,
                         startup_sender,
                         thread_cancel,
+                        thread_ring_source,
+                        thread_presenter_window,
                     );
                 })
                 .map_err(|error| {
@@ -4703,6 +4735,8 @@ mod runtime {
                     encoders,
                 },
                 shutdown_requested: cancel_startup,
+                ring_source,
+                presenter_window,
                 join: Some(join),
             })
         }
@@ -4717,14 +4751,22 @@ mod runtime {
 
         fn shutdown_inner(&mut self) -> Result<(), WindowsD3d11Error> {
             self.shutdown_requested.store(true, AtomicOrdering::Release);
+            crate::preview_cpu_readback::readback().end(&self.ring_source);
             let signal_result = self.client.wake();
+            // The caller holds the coordinator, so the next Record waits as
+            // long as this does. A thread left behind owns its own device,
+            // encoders and pictures, and does nothing more than end once its
+            // driver call comes back. Its Preview goes now.
             if let Some(join) = self.join.take() {
-                join.join().map_err(|_| {
-                    WindowsD3d11Error::new(
-                        WindowsD3d11ErrorCode::DeviceLost,
-                        "D3D11 media thread panicked during shutdown",
-                    )
-                })?;
+                match join_within(join, MEDIA_THREAD_END_LIMIT) {
+                    Some(ended) => ended.map_err(|_| {
+                        WindowsD3d11Error::new(
+                            WindowsD3d11ErrorCode::DeviceLost,
+                            "D3D11 media thread panicked during shutdown",
+                        )
+                    })?,
+                    None => self.presenter_window.leave_behind(),
+                }
             }
             signal_result
         }
@@ -4755,6 +4797,8 @@ mod runtime {
         encoder_registry: WindowsD3d11EncoderRegistry,
         startup_sender: SyncSender<Result<MediaThreadStartup, WindowsD3d11Error>>,
         cancel_startup: Arc<AtomicBool>,
+        ring_source: ReadbackSource,
+        presenter_window: WindowsD3d11PresenterWindow,
     ) {
         let setup = (|| {
             let apartment = ComApartment::initialize()?;
@@ -4768,6 +4812,8 @@ mod runtime {
             media_runtime.wake_event = Some(event.clone());
             media_runtime.preview_handover_active = Arc::clone(&preview_handover_active);
             media_runtime.private_preview_read_back = Arc::clone(&private_preview_read_back);
+            media_runtime.ring_source = ring_source;
+            media_runtime.presenter_window = presenter_window;
             Ok::<_, WindowsD3d11Error>((apartment, event, device, texture_pool, media_runtime))
         })();
         let Ok((apartment, event, mut device, mut texture_pool, mut media_runtime)) = setup else {
@@ -4813,6 +4859,12 @@ mod runtime {
                 &mut media_runtime,
             );
             breakdown.capture_poll_micros = micros_since(iteration_started_at);
+            // Any step may have hung in the driver past this thread's end,
+            // and the Preview belongs to its successor then.
+            let ended = || cancel_startup.load(AtomicOrdering::Acquire);
+            if ended() {
+                break;
+            }
             let message_count = drain_window_messages(&mut shutdown, &mut message_lag_samples);
             metrics.max_message_batch = metrics
                 .max_message_batch
@@ -4834,7 +4886,7 @@ mod runtime {
                     Err(mpsc::TryRecvError::Disconnected) => break,
                 }
             }
-            while media_count < MEDIA_BATCH_LIMIT && !shutdown {
+            while media_count < MEDIA_BATCH_LIMIT && !shutdown && !ended() {
                 match command_receiver.try_recv() {
                     Ok(queued) => {
                         let command_lag_micros = queued
@@ -4879,7 +4931,7 @@ mod runtime {
                     }
                 }
             }
-            if media_count < MEDIA_BATCH_LIMIT && !shutdown {
+            if media_count < MEDIA_BATCH_LIMIT && !shutdown && !ended() {
                 let preview_frame = match preview_slot.lock() {
                     Ok(mut slot) => slot.take(),
                     Err(_) => {
@@ -4959,6 +5011,18 @@ mod runtime {
                 let _ = unsafe { SetEvent(event.0) };
             }
         }
+        // The Preview goes first: an encoder that hangs keeps this thread at
+        // its join below for good.
+        media_runtime.presenter = None;
+        if let Some(mut handover) = media_runtime.preview_handover.take() {
+            handover.retire_on_drop(HandoverRetireReason::MediaEnded);
+        }
+        media_runtime
+            .preview_handover_active
+            .store(false, AtomicOrdering::Release);
+        // This generation's last read-back frame is not the program any more:
+        // the CPU preview ring goes back to the compositor's frames.
+        crate::preview_cpu_readback::readback().end(&media_runtime.ring_source);
         // Clients still holding this generation now see its encoders as
         // gone; dropping the handles then stops and joins every worker, so
         // each transform and its tickets are gone before the pool and device.
@@ -4967,18 +5031,6 @@ mod runtime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        if let Some(handover) = media_runtime.preview_handover.as_mut() {
-            handover.retire_on_drop(HandoverRetireReason::MediaEnded);
-        }
-        media_runtime
-            .preview_handover_active
-            .store(false, AtomicOrdering::Release);
-        // This generation's last read-back frame is not the program any more:
-        // the CPU preview ring goes back to the compositor's frames. A
-        // generation that never published there leaves it alone (#3117).
-        if media_runtime.preview_ring_use.clears_at_retirement() {
-            crate::preview_cpu_readback::readback().clear();
-        }
         drop(media_runtime);
         drop(texture_pool);
         drop(device);
@@ -5190,8 +5242,7 @@ mod runtime {
                     .fetch_add(1, AtomicOrdering::AcqRel);
             }
             Ok(Some(read_back)) => {
-                media_runtime.preview_ring_use.note_published();
-                readback.publish(read_back);
+                readback.publish(&media_runtime.ring_source, read_back);
             }
             Ok(None) => {}
             Err(error) => {
@@ -5354,6 +5405,10 @@ mod runtime {
                             last_signaled_fence: texture_pool.state.last_signaled_fence(),
                             completed_fence: texture_pool.state.completed_fence(),
                             device_loss_code: device.device_loss_code,
+                            failed_encoder: media_runtime
+                                .encoders
+                                .values()
+                                .find_map(|worker| worker.shared.failure()),
                             capture_authority: media_runtime.contract.capture,
                             compositor_ready: media_runtime.compositor.is_ok(),
                             pump: metrics,
@@ -5589,11 +5644,14 @@ mod runtime {
             if let Some(presenter) = media_runtime.presenter.as_mut() {
                 presenter.configure(device, placement)
             } else {
-                WindowsD3d11Presenter::create(device, generation, placement).map(|presenter| {
-                    let status = presenter.status();
-                    media_runtime.presenter = Some(presenter);
-                    status
-                })
+                let window = media_runtime.presenter_window.clone();
+                WindowsD3d11Presenter::create(device, generation, placement, window).map(
+                    |presenter| {
+                        let status = presenter.status();
+                        media_runtime.presenter = Some(presenter);
+                        status
+                    },
+                )
             }
         })();
         match response {
@@ -7216,21 +7274,6 @@ mod tests {
             preview_read_back_target(true, false),
             PreviewReadBackTarget::Private
         );
-    }
-
-    /// #3117 review: the check's rung acquires its own media thread, then
-    /// its display capture fails to start, so its generation retires before
-    /// it was marked private. It never published to the CPU preview ring,
-    /// so it must not clear the frames the Studio's Preview reads there. A
-    /// generation that fed the ring clears it as before.
-    #[test]
-    fn a_generation_clears_the_preview_ring_only_if_it_fed_it() {
-        use super::PreviewRingUse;
-        let failed_rung_startup = PreviewRingUse::default();
-        assert!(!failed_rung_startup.clears_at_retirement());
-        let mut studio = PreviewRingUse::default();
-        studio.note_published();
-        assert!(studio.clears_at_retirement());
     }
 
     #[test]

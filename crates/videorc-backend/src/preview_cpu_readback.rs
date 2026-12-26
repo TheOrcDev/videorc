@@ -26,7 +26,7 @@
 //! Process-wide: the media thread has no `AppState`, and there is one
 //! Preview ring per process.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -61,10 +61,18 @@ pub(crate) struct ReadbackFrame {
 /// Wakes the ring's writer (it holds the only strong reference).
 pub(crate) type ReadbackWaker = Weak<dyn Fn() + Send + Sync>;
 
+/// One media generation's right to publish. It ends under the frame's lock, so
+/// a generation that hung and comes back after its successor started, or after
+/// Hide screen, can neither publish a frame nor clear a newer one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReadbackSource {
+    ended: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub(crate) struct CpuPreviewReadback {
     demand: AtomicUsize,
-    latest: Mutex<Option<Arc<ReadbackFrame>>>,
+    latest: Mutex<Option<(ReadbackSource, Arc<ReadbackFrame>)>>,
     waker: Mutex<Option<ReadbackWaker>>,
     published: AtomicU64,
 }
@@ -120,13 +128,19 @@ impl CpuPreviewReadback {
     }
 
     /// The media thread's frame (`id` is assigned here). Dropped when no
-    /// ring wants it.
-    pub(crate) fn publish(&self, mut frame: ReadbackFrame) {
+    /// ring wants it, or when `source` has ended.
+    pub(crate) fn publish(&self, source: &ReadbackSource, mut frame: ReadbackFrame) {
         if !self.wanted() {
             return;
         }
-        frame.id = self.published.fetch_add(1, Ordering::AcqRel) + 1;
-        *lock(&self.latest) = Some(Arc::new(frame));
+        {
+            let mut latest = lock(&self.latest);
+            if source.ended.load(Ordering::Acquire) {
+                return;
+            }
+            frame.id = self.published.fetch_add(1, Ordering::AcqRel) + 1;
+            *latest = Some((source.clone(), Arc::new(frame)));
+        }
         let waker = lock(&self.waker).as_ref().and_then(Weak::upgrade);
         if let Some(wake) = waker {
             wake();
@@ -135,14 +149,23 @@ impl CpuPreviewReadback {
 
     /// The newest frame when it is newer than `after` (an id) and fresh.
     pub(crate) fn newer_than(&self, after: Option<u64>) -> Option<Arc<ReadbackFrame>> {
-        let latest = lock(&self.latest).clone()?;
+        let (_, latest) = lock(&self.latest).clone()?;
         (Some(latest.id) != after && latest.captured_at.elapsed() < READBACK_FRESH)
             .then_some(latest)
     }
 
-    /// A media generation ended: its last frame is not the program.
-    pub(crate) fn clear(&self) {
-        *lock(&self.latest) = None;
+    /// A media generation ended: its last frame is not the program, and it
+    /// publishes no other. A frame of another generation stays: the check's
+    /// rung ends without having fed the Studio's Preview (#3117).
+    pub(crate) fn end(&self, source: &ReadbackSource) {
+        let mut latest = lock(&self.latest);
+        source.ended.store(true, Ordering::Release);
+        if latest
+            .as_ref()
+            .is_some_and(|(from, _)| Arc::ptr_eq(&from.ended, &source.ended))
+        {
+            *latest = None;
+        }
     }
 }
 
@@ -235,7 +258,8 @@ mod tests {
     #[test]
     fn frames_are_kept_only_while_a_ring_wants_them() {
         let readback = Arc::new(CpuPreviewReadback::default());
-        readback.publish(frame(4, 2, |_, _| [1, 2, 3, 255]));
+        let source = ReadbackSource::default();
+        readback.publish(&source, frame(4, 2, |_, _| [1, 2, 3, 255]));
         assert!(!readback.wanted());
         assert!(readback.newer_than(None).is_none(), "nobody asked");
 
@@ -246,14 +270,14 @@ mod tests {
         });
         let demand = readback.hold(Arc::downgrade(&wake));
         assert!(readback.wanted());
-        readback.publish(frame(4, 2, |_, _| [1, 2, 3, 255]));
+        readback.publish(&source, frame(4, 2, |_, _| [1, 2, 3, 255]));
         assert_eq!(woken.load(Ordering::Relaxed), 1, "the writer is woken");
         let first = readback.newer_than(None).expect("the frame");
         assert!(
             readback.newer_than(Some(first.id)).is_none(),
             "the same frame twice"
         );
-        readback.publish(frame(4, 2, |_, _| [1, 2, 3, 255]));
+        readback.publish(&source, frame(4, 2, |_, _| [1, 2, 3, 255]));
         let second = readback.newer_than(Some(first.id)).expect("a newer frame");
         assert!(second.id > first.id);
 
@@ -265,16 +289,35 @@ mod tests {
     #[test]
     fn a_stale_frame_is_not_the_program() {
         let readback = Arc::new(CpuPreviewReadback::default());
+        let source = ReadbackSource::default();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let _demand = readback.hold(Arc::downgrade(&wake));
         let mut old = frame(2, 2, |_, _| [0; 4]);
         old.captured_at = Instant::now() - READBACK_FRESH - Duration::from_millis(10);
-        readback.publish(old);
+        readback.publish(&source, old);
         assert!(readback.newer_than(None).is_none());
-        readback.publish(frame(2, 2, |_, _| [0; 4]));
+        readback.publish(&source, frame(2, 2, |_, _| [0; 4]));
         assert!(readback.newer_than(None).is_some());
-        readback.clear();
+        readback.end(&source);
         assert!(readback.newer_than(None).is_none(), "a generation ended");
+    }
+
+    #[test]
+    fn a_generation_that_ended_neither_publishes_nor_clears_its_successors_frame() {
+        let readback = Arc::new(CpuPreviewReadback::default());
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let _demand = readback.hold(Arc::downgrade(&wake));
+        let (hung, successor) = (ReadbackSource::default(), ReadbackSource::default());
+        readback.publish(&hung, frame(2, 2, |_, _| [1; 4]));
+        readback.end(&hung);
+        // Its driver call comes back with the picture from before a Hide.
+        readback.publish(&hung, frame(2, 2, |_, _| [1; 4]));
+        assert!(readback.newer_than(None).is_none());
+        readback.publish(&successor, frame(2, 2, |_, _| [2; 4]));
+        readback.publish(&hung, frame(2, 2, |_, _| [1; 4]));
+        readback.end(&hung);
+        let shown = readback.newer_than(None).expect("the successor's frame");
+        assert_eq!(shown.bgra[0], 2);
     }
 
     #[test]
