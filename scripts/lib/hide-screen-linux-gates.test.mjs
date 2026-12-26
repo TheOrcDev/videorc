@@ -201,6 +201,12 @@ function pictures({ hide = 3000, show = 7000, until = 10_000, change = () => nul
   return { features, ptsMs, offsetMs: clockOffsetMs(features, ptsMs, T0), spans: [span] }
 }
 
+const before = {
+  contentMs: (Math.floor((T0 + 2900) / 8) * 8) % CONTENT_CLOCK_PERIOD_MS,
+  tick: 3,
+  repeated: true
+}
+
 test('a clean output is green and says how much was judged', () => {
   const verdict = judgeOutput(pictures())
   assert.deepEqual(verdict.failures, [])
@@ -216,6 +222,30 @@ test('one picture drawn while hidden is red, in the middle and at both edges', (
     assert.equal(verdict.ok, false, `at ${when}`)
     assert.ok(verdict.leaks >= 1, `at ${when}`)
   }
+})
+
+test('the picture from before the hide that stays on air is a leak, in any take', () => {
+  const late = judgeOutput(
+    pictures({
+      change: ({ at, live }) => (at >= 3000 && at < 6800 ? { ...live, ...before } : null)
+    })
+  )
+  assert.equal(late.leaks, 0, 'nothing in it was drawn while hidden')
+  assert.match(late.failures.join(), /first frosted frame/)
+  const missed = { hit: false, why: 'the chip was lost to something else' }
+  const verdict = takeVerdict({ moment: missed, outputs: { ...all(), recording: late } })
+  assert.equal(verdict.red, true)
+  assert.equal(faultVerdict({ fault: 'pass-while-hidden', outputs: all(late) }).ok, true)
+  // The Screen file that ended early inside the hidden time is no leak.
+  const short = { ...good, ok: false, failures: ['the frost lasts 900 ms in the file, …'] }
+  const shed = takeVerdict({
+    moment: hitMoment,
+    outputs: { ...all(), screenFile: short },
+    shedAtMs: T0
+  })
+  assert.equal(shed.red, false)
+  const inFull = takeVerdict({ moment: hitMoment, outputs: { ...all(), screenFile: short } })
+  assert.equal(inFull.red, true)
 })
 
 test('the kept picture put back at the show is red', () => {

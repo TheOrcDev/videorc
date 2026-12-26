@@ -391,9 +391,15 @@ export function judgeOutput({
   }
 }
 
-/** A failure that no missed moment and no full computer explains. */
+/**
+ * A failure that no missed moment and no full computer explains. A still that
+ * comes too late or stays too short is one: the picture from before the hide
+ * was on air instead, although nothing in it was drawn while hidden.
+ */
 export const isPrivacyFailure = (failure) =>
-  /while it was hidden|inside the frost|hidden picture moved|no frosted frame/.test(failure)
+  /while it was hidden|inside the frost|hidden picture moved|no frosted frame|first frosted frame|the frost lasts/.test(
+    failure
+  )
 
 /**
  * One take: `counts` (its moment was hit and every output could be judged),
@@ -409,7 +415,11 @@ export function takeVerdict({ moment, outputs, shedAtMs = null }) {
       continue
     }
     const bad = output.failures ?? []
-    if (name === 'screenFile' && shedAtMs != null && !bad.some(isPrivacyFailure)) {
+    // A file that ended early has a short still. That alone says nothing.
+    const leaky = bad.some(
+      (failure) => isPrivacyFailure(failure) && !/the frost lasts/.test(failure)
+    )
+    if (name === 'screenFile' && shedAtMs != null && !leaky) {
       repeat ??= 'the Screen file ended early under load'
       continue
     }
