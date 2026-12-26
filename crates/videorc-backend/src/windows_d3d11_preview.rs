@@ -604,12 +604,13 @@ mod runtime {
         WindowsD3d11Device, WindowsD3d11Error, WindowsD3d11ErrorCode,
     };
     use std::mem::size_of;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, Mutex, OnceLock};
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
     };
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     };
@@ -652,11 +653,84 @@ mod runtime {
         height: u32,
     }
 
+    /// The window of a media thread's presenter, for the one who ends that
+    /// thread. Only the thread that made a window can destroy it, and one that
+    /// hangs in the driver does not: its last picture, perhaps from before a
+    /// Hide screen, would stay on screen.
+    #[derive(Debug, Clone, Default)]
+    pub(crate) struct WindowsD3d11PresenterWindow(Arc<Mutex<PresenterWindowState>>);
+
+    #[derive(Debug, Default)]
+    struct PresenterWindowState {
+        /// An `HWND`'s value, which may cross threads.
+        open: Option<isize>,
+        left_behind: bool,
+    }
+
+    impl WindowsD3d11PresenterWindow {
+        fn lock(&self) -> std::sync::MutexGuard<'_, PresenterWindowState> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn opened(&self, hwnd: HWND) {
+            let mut state = self.lock();
+            state.open = Some(hwnd.0 as isize);
+            let left_behind = state.left_behind;
+            drop(state);
+            if left_behind {
+                cloak(hwnd);
+            }
+        }
+
+        fn closed(&self) {
+            self.lock().open = None;
+        }
+
+        /// The thread hangs: takes its window off the screen, and any it may
+        /// still open. From a thread of its own, so that a window whose owner
+        /// does not answer cannot hold up the caller too.
+        pub(crate) fn leave_behind(&self) {
+            let mut state = self.lock();
+            state.left_behind = true;
+            let Some(open) = state.open else {
+                return;
+            };
+            drop(state);
+            let _ = std::thread::Builder::new()
+                .name("videorc-d3d11-cloak".to_string())
+                .spawn(move || cloak(HWND(open as *mut _)));
+        }
+    }
+
+    /// Keeps a window off the screen, whatever its own thread does with it.
+    fn cloak(hwnd: HWND) {
+        let on = windows::core::BOOL::from(true);
+        // SAFETY: `on` lives through the call and its size is given. A window
+        // that is gone by now is an error, not a fault.
+        let cloaked = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&on).cast(),
+                std::mem::size_of_val(&on) as u32,
+            )
+        };
+        match cloaked {
+            Ok(()) => tracing::warn!("A Preview window that was left behind is hidden"),
+            Err(error) => {
+                tracing::warn!(%error, "A Preview window that was left behind stays on screen");
+            }
+        }
+    }
+
     pub(crate) struct WindowsD3d11Presenter {
         media_generation: u64,
         adapter_luid: DxgiAdapterLuid,
         placement: WindowsD3d11PreviewPlacement,
         hwnd: HWND,
+        window: WindowsD3d11PresenterWindow,
         contract: WindowsD3d11PreviewContract,
         resources: Option<DirectCompositionResources>,
     }
@@ -666,6 +740,7 @@ mod runtime {
             device: &WindowsD3d11Device,
             media_generation: u64,
             placement: WindowsD3d11PreviewPlacement,
+            window: WindowsD3d11PresenterWindow,
         ) -> Result<Self, WindowsD3d11Error> {
             validate_placement_authority(device, media_generation, placement)?;
             register_presenter_class()?;
@@ -709,18 +784,18 @@ mod runtime {
                     error,
                 )
             })?;
+            window.opened(hwnd);
+            // From here on its drop destroys the window.
             let mut presenter = Self {
                 media_generation,
                 adapter_luid: device.adapter_luid(),
                 placement,
                 hwnd,
+                window,
                 contract: WindowsD3d11PreviewContract::new(media_generation, device.adapter_luid()),
                 resources: None,
             };
-            if let Err(error) = presenter.apply_window_contract() {
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return Err(error);
-            }
+            presenter.apply_window_contract()?;
             Ok(presenter)
         }
 
@@ -1104,6 +1179,7 @@ mod runtime {
     impl Drop for WindowsD3d11Presenter {
         fn drop(&mut self) {
             self.resources = None;
+            self.window.closed();
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
     }
@@ -1413,6 +1489,83 @@ mod runtime {
             assert_eq!(activate.0, MA_NOACTIVATE as isize);
         }
 
+        /// The window's thread sleeps and serves no messages, as in a driver
+        /// call that hangs. Needs a desktop session with the window manager.
+        #[test]
+        fn windows_d3d11_preview_window_of_a_hung_thread_leaves_the_screen() {
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
+            use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+
+            let cloaked = |hwnd: isize| {
+                let mut cloaked = 0_u32;
+                // SAFETY: `cloaked` lives through the call; its size is given.
+                unsafe {
+                    DwmGetWindowAttribute(
+                        HWND(hwnd as *mut _),
+                        DWMWA_CLOAKED,
+                        std::ptr::from_mut(&mut cloaked).cast(),
+                        std::mem::size_of_val(&cloaked) as u32,
+                    )
+                }
+                .map(|()| cloaked != 0)
+            };
+            let window = WindowsD3d11PresenterWindow::default();
+            let owners = window.clone();
+            let (made, is_made) = mpsc::channel();
+            let (wake, asleep) = mpsc::channel::<()>();
+            let owner = std::thread::spawn(move || {
+                let open = || {
+                    // SAFETY: a plain window of a class Windows has, destroyed
+                    // by this thread below.
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            presenter_extended_style(),
+                            w!("STATIC"),
+                            w!("Videorc test"),
+                            WS_POPUP,
+                            0,
+                            0,
+                            16,
+                            16,
+                            None,
+                            None,
+                            None,
+                            None,
+                        )
+                    }
+                    .expect("a window");
+                    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+                    owners.opened(hwnd);
+                    made.send(hwnd.0 as isize).unwrap();
+                    hwnd
+                };
+                let first = open();
+                let _ = asleep.recv();
+                // Awake again, it opens another one.
+                let second = open();
+                let _ = asleep.recv();
+                for hwnd in [first, second] {
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                }
+            });
+            let first = is_made.recv().unwrap();
+            assert_eq!(cloaked(first), Ok(false));
+
+            let asked_at = Instant::now();
+            window.leave_behind();
+            assert!(asked_at.elapsed() < Duration::from_secs(1));
+            while cloaked(first) != Ok(true) {
+                assert!(asked_at.elapsed() < Duration::from_secs(10), "still shown");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            wake.send(()).unwrap();
+            let second = is_made.recv().unwrap();
+            assert_eq!(cloaked(second), Ok(true), "a window opened too late");
+            drop(wake);
+            owner.join().unwrap();
+        }
+
         #[test]
         fn windows_d3d11_preview_swapchain_is_flip_model_bgra_and_double_buffered() {
             let descriptor = presenter_swap_chain_descriptor(1920, 1080);
@@ -1427,7 +1580,9 @@ mod runtime {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) use runtime::{WindowsD3d11Presenter, WindowsD3d11PresenterStatus};
+pub(crate) use runtime::{
+    WindowsD3d11Presenter, WindowsD3d11PresenterStatus, WindowsD3d11PresenterWindow,
+};
 
 #[cfg(test)]
 mod tests {
