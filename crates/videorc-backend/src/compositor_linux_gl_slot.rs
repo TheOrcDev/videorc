@@ -10,6 +10,9 @@
 //! is left at once, as a recording cannot wait for it, and the processor draws
 //! until the run ends. Trying it again after a pause is written and tested
 //! here, but switched off, see [`LinuxGlCompositorSlot::comes_back`].
+//!
+//! A chip that is ready only inside a recording stays out of it, unless the
+//! processor cannot do without it: see [`Moment`].
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -79,6 +82,15 @@ const PAUSES: [Duration; 6] = [
 const IDLE_FOR: Duration = Duration::from_secs(1);
 /// This long without a loss, and the next pause is the first one again.
 const GOOD_FOR: Duration = Duration::from_secs(300);
+
+/// How long a run that feeds an encoder may bring the chip in for a plain
+/// scene. A free, warm chip needs 33 ms in 1080p, a cold one or 4K more. Beside
+/// a program that keeps it busy it was ready after 0.5 to 12.5 s, inside the
+/// recording, and lost again every time (7 of 12 takes, 26 Dec 2026).
+const FIRST_MOMENT: Duration = Duration::from_millis(200);
+/// Pictures in a row the processor needed longer for than a frame lasts,
+/// before the chip is asked all the same.
+const SLOW_PROCESSOR: u32 = 3;
 
 /// The worker as the slot uses it; tests put a fake in its place.
 pub(super) trait ChipWorker: Sized + Send + 'static {
@@ -351,6 +363,48 @@ impl Patience {
     }
 }
 
+/// When a run that feeds an encoder still lets the chip take over: for
+/// [`FIRST_MOMENT`] from the tick that first asked it or first drew for the
+/// encoder, whichever came first. So a session that takes over a Preview keeps
+/// the chip if it draws there, and goes without if it was asked long ago and is
+/// still not ready. A Preview that never drew says nothing about the chip.
+#[derive(Default)]
+struct Moment {
+    feeds_an_encoder: bool,
+    since: Option<Instant>,
+    /// Neither asked nor feeding an encoder since then. After [`IDLE_FOR`] of
+    /// such ticks the next one begins anew. A run that stands still has no
+    /// ticks at all, and begins nothing.
+    rests_since: Option<Instant>,
+    /// The log has the end of it.
+    told: bool,
+}
+
+impl Moment {
+    /// Every tick, drawn or not.
+    fn tick(&mut self, now: Instant, feeds_an_encoder: bool) {
+        self.feeds_an_encoder = feeds_an_encoder;
+        if feeds_an_encoder {
+            self.draws(now);
+        } else if now.saturating_duration_since(*self.rests_since.get_or_insert(now)) >= IDLE_FOR {
+            *self = Self::default();
+        }
+    }
+
+    /// This tick asks the chip, or draws for an encoder.
+    fn draws(&mut self, now: Instant) {
+        self.since.get_or_insert(now);
+        self.rests_since = None;
+    }
+
+    fn is_over(&self, now: Instant) -> bool {
+        self.feeds_an_encoder
+            && self
+                .since
+                .is_some_and(|since| now.saturating_duration_since(since) >= FIRST_MOMENT)
+    }
+}
+
 /// The processor is quicker for this scene. No loss: the chip is well.
 struct Outdone {
     until: Instant,
@@ -466,6 +520,18 @@ pub(super) struct LinuxGlCompositorSlot<W: ChipWorker = LinuxGlCompositor> {
     rejected: Option<SceneShape>,
     /// Half a frame interval, from the last tick that had a scene to draw.
     good_under: Duration,
+    moment: Moment,
+    /// The chip may not take over the scene of the last such tick: neither
+    /// opened nor practised on, or a worker would be opened and closed for ever.
+    too_late: bool,
+    /// The last tick with a scene the chip could draw, and that scene.
+    asked_at: Option<Instant>,
+    scene: SceneShape,
+    /// How many pictures of it in a row were slow on the processor. Enough of
+    /// them, or a chip in use that is only compared, and the moment does not
+    /// matter until the chip is in or was found to be no better.
+    slow_processor: u32,
+    needs_the_chip: bool,
     devices: [Option<SourceKey>; 2],
     present: [bool; 2],
     privacy: (bool, u64),
@@ -523,6 +589,12 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             comes_back: false,
             rejected: None,
             good_under: Duration::ZERO,
+            moment: Moment::default(),
+            too_late: false,
+            asked_at: None,
+            scene: SceneShape::default(),
+            slow_processor: 0,
+            needs_the_chip: false,
             devices: [None, None],
             present: [false; 2],
             privacy: (false, 0),
@@ -544,6 +616,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     pub(super) fn observe_sources(
         &mut self,
         now: Instant,
+        feeds_an_encoder: bool,
         privacy: ScreenPrivacyView,
         devices: [Option<&SourceKey>; 2],
         screen: Option<&FrameHandle<PreviewScreenPixelFormat>>,
@@ -577,7 +650,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         {
             self.state = ChipState::Unopened;
         }
-        self.look(now);
+        self.moment.tick(now, feeds_an_encoder);
+        self.look(now, false);
     }
 
     /// The new `privacy_generation` alone has the worker clear before its next
@@ -596,8 +670,32 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         }
     }
 
-    /// Take what other threads have ready. Never waits.
-    fn look(&mut self, now: Instant) {
+    /// Whether the chip may still take over `scene`, the one of this tick.
+    fn observe_scene(&mut self, now: Instant, scene: SceneShape, green_screen: bool) {
+        self.moment.draws(now);
+        self.asked_at = Some(now);
+        if self.scene != scene {
+            self.scene = scene;
+            self.forget_the_need();
+        }
+        self.too_late = self.moment.is_over(now) && !green_screen && !self.needs_the_chip;
+        if self.too_late && !self.moment.told && !matches!(self.state, ChipState::On { .. }) {
+            self.moment.told = true;
+            tracing::info!(
+                chip = self.state.name(),
+                "Linux compositor: the graphics chip was not ready in time; the processor draws"
+            );
+        }
+    }
+
+    fn forget_the_need(&mut self) {
+        self.slow_processor = 0;
+        self.needs_the_chip = false;
+    }
+
+    /// Take what other threads have ready. Never waits. The chip takes over
+    /// only in a tick that `draws`: before, its scene is not known.
+    fn look(&mut self, now: Instant, draws: bool) {
         match &mut self.state {
             ChipState::Opening(opening) => match opening.opened.try_recv() {
                 Ok(Ok(worker)) => {
@@ -613,7 +711,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         ..Warming::new(worker, now)
                     });
                     // Its round may be through already.
-                    self.look(now);
+                    self.look(now, draws);
                 }
                 Ok(Err(OpenFailure::Final(reason))) => {
                     tracing::info!(?reason, "Linux compositor using multicore CPU fallback");
@@ -699,8 +797,10 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 let spent = warming.spent + waiting;
                 if spent >= PRACTICE_LIMIT {
                     self.lose(now, ChipLoss::new(ChipLimit::Practice, spent));
-                } else if warming.is_trusted(frame) {
-                    self.take_over(now);
+                } else if warming.is_trusted(frame) && !self.too_late {
+                    if draws {
+                        self.take_over(now);
+                    }
                 } else if warming.outdone_pictures >= GOOD_PRACTICES {
                     warming.end_round();
                     warming.outdone = Some(Outdone {
@@ -708,6 +808,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         scene: warming.scene.clone(),
                         processor_in_time: warming.processor_took.time <= self.good_under,
                     });
+                    self.forget_the_need();
                     if let Some(lost) = self.lost.take() {
                         tracing::info!(
                             "Linux compositor: the graphics chip answers again after {:.1} s; \
@@ -735,6 +836,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         {
             warming.worker.abandon();
         }
+        self.forget_the_need();
     }
 
     fn take_over(&mut self, now: Instant) {
@@ -742,6 +844,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         else {
             return;
         };
+        self.forget_the_need();
         match self.lost.take() {
             Some(lost) => tracing::info!(
                 "Linux compositor is back on the graphics chip after {:.1} s (try {})",
@@ -832,6 +935,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     /// only. It is what a practice picture of that tick is measured against.
     pub(super) fn processor_drew(&mut self, now: Instant, took: Duration) {
         self.begun = true;
+        if self.asked_at == Some(now) {
+            self.slow_processor = match took > self.good_under * 2 {
+                true => self.slow_processor + 1,
+                false => 0,
+            };
+            self.needs_the_chip |= self.slow_processor >= SLOW_PROCESSOR;
+        }
         let warming = match &mut self.state {
             ChipState::Opening(opening) => {
                 if opening.asked_at == now || opening.processor_took.assumed {
@@ -913,6 +1023,9 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 owes_clear,
                 ..Warming::new(worker, now)
             });
+            // It was in use: this is no late switch.
+            self.needs_the_chip = true;
+            self.too_late = false;
         }
     }
 
@@ -948,7 +1061,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             return;
         };
         warming.scene_at = Some(now);
-        if warming.in_flight.is_some() || warming.owes_clear {
+        if self.too_late || warming.in_flight.is_some() || warming.owes_clear {
             return;
         }
         let scene = scene_shape(canvas, &layers);
@@ -1011,8 +1124,10 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         return LinuxGlComposeOutcome::UseCpu;
     };
     slot.good_under = frame_interval / 2;
-    slot.look(now);
     let canvas = (inputs.width, inputs.height);
+    let green_screen = has_green_screen(&layers);
+    slot.observe_scene(now, scene_shape(canvas, &layers), green_screen);
+    slot.look(now, true);
     if !matches!(slot.state, ChipState::On { .. })
         && slot.rejected.is_some()
         && slot.rejected == Some(scene_shape(canvas, &layers))
@@ -1024,11 +1139,10 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         ChipState::Resting { until } => slot.comes_back && now >= *until,
         _ => false,
     };
-    if due {
+    if due && !slot.too_late {
         slot.begin_opening(now, canvas, layers.clone());
     }
     slot.compare_again(now, canvas, &layers);
-    let green_screen = has_green_screen(&layers);
     let privacy_generation = slot.privacy_generation;
     let (worker, pictures, slow, scene, patience) = match &mut slot.state {
         ChipState::On {

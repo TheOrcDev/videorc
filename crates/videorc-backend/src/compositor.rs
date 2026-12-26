@@ -13569,6 +13569,7 @@ fn publish_compositor_frame(
     #[cfg(target_os = "linux")]
     live_sources.linux_gl.observe_sources(
         Instant::now(),
+        frame_consumer.feeds_an_encoder(),
         screen_privacy,
         [screen_key, camera_key],
         primary_screen_frame,
@@ -24185,6 +24186,7 @@ mod tests {
             let stale_camera = camera_frame(stale_at);
             slot.observe_sources(
                 now,
+                false,
                 SHOWN,
                 devices,
                 Some(&still_screen),
@@ -24193,6 +24195,7 @@ mod tests {
             let generation = slot.seen().1;
             slot.observe_sources(
                 now,
+                false,
                 SHOWN,
                 devices,
                 Some(&still_screen),
@@ -24200,12 +24203,13 @@ mod tests {
             );
             assert_eq!(slot.seen().0, [true, false]);
             assert_eq!(slot.seen().1, generation + 1);
-            slot.observe_sources(now, SHOWN, devices, Some(&still_screen), None);
+            slot.observe_sources(now, false, SHOWN, devices, Some(&still_screen), None);
             assert_eq!(slot.seen().1, generation + 1);
-            slot.observe_sources(now, SHOWN, devices, None, None);
+            slot.observe_sources(now, false, SHOWN, devices, None, None);
             assert_eq!(slot.seen().1, generation + 2);
             slot.observe_sources(
                 now,
+                false,
                 SHOWN,
                 [Some(&SourceKey::screen("screen-2")), Some(&camera)],
                 None,
@@ -24220,7 +24224,7 @@ mod tests {
                 privacy.span += u64::from(hidden);
                 let before = slot.seen().1;
                 for _ in 0..2 {
-                    slot.observe_sources(now, privacy, devices, Some(&still_screen), None);
+                    slot.observe_sources(now, false, privacy, devices, Some(&still_screen), None);
                     assert_eq!(slot.seen().1, before + 1);
                 }
             }

@@ -212,6 +212,8 @@ struct Loop {
     /// Something the chip cannot draw is on top.
     chrome: Vec<ChromeQuad>,
     canvas: (u32, u32),
+    /// A recording or stream takes the pictures.
+    records: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -259,6 +261,7 @@ impl Loop {
             camera: None,
             chrome: Vec::new(),
             canvas: CANVAS,
+            records: false,
         }
     }
 
@@ -300,17 +303,23 @@ impl Loop {
         self.tick_drawn_in(ms(1))
     }
 
-    /// One tick for which the processor would need `processor`.
-    fn tick_drawn_in(&mut self, processor: Duration) -> Drawn {
+    /// A tick of a run nobody takes pictures of.
+    fn tick_without_a_picture(&mut self) {
         self.now += FRAME;
         self.bench.chip().now = Some(self.now);
         self.slot.observe_sources(
             self.now,
+            self.records,
             self.privacy,
             [Some(&self.screen_key), None],
             Some(&self.screen),
             None,
         );
+    }
+
+    /// One tick for which the processor would need `processor`.
+    fn tick_drawn_in(&mut self, processor: Duration) -> Drawn {
+        self.tick_without_a_picture();
         let mut bytes = vec![UNTOUCHED; raw_yuv420p_len(self.canvas.0, self.canvas.1)];
         let len = bytes.len();
         let inputs = CompositorRenderInputs {
@@ -1059,6 +1068,223 @@ fn a_scene_the_worker_turns_down_is_like_one_it_cannot_draw() {
     run.canvas = (32, 16);
     run.tick();
     run.opens_and_takes_over();
+}
+
+/// Tick for `long`, all of it on the processor, which is quick.
+#[track_caller]
+fn stays_on_the_processor(run: &mut Loop, long: Duration) {
+    let until = run.now + long;
+    while run.now < until {
+        assert_eq!(run.tick(), Drawn::Processor);
+    }
+}
+
+#[test]
+fn a_chip_that_is_ready_late_stays_out_of_a_recording() {
+    for records in [false, true] {
+        let mut run = Loop::new();
+        run.records = records;
+        stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+        run.bench.answer_opening(Ok(()));
+        if !records {
+            assert_eq!(run.tick(), Drawn::Chip);
+            continue;
+        }
+        stays_on_the_processor(&mut run, ms(60_000));
+        // One round, and then it is left alone. It keeps no picture.
+        assert_eq!(run.bench.chip().practices.len(), PRACTICES);
+        assert_eq!(run.bench.chip().clearings, ["told"]);
+        assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 0));
+        // Without the recording it is any Preview again.
+        run.records = false;
+        let used = (0..10).any(|_| run.tick() == Drawn::Chip);
+        assert!(used, "the chip never took over");
+    }
+}
+
+#[test]
+fn a_chip_that_is_ready_in_time_draws_the_whole_recording() {
+    let mut run = Loop::new();
+    run.records = true;
+    run.tick();
+    run.opens_and_takes_over();
+    let until = run.now + ms(10_000);
+    while run.now < until {
+        assert_eq!(run.tick(), Drawn::Chip);
+    }
+    // Another scene is no reason to leave it.
+    run.canvas = (32, 16);
+    assert_eq!(run.tick(), Drawn::Chip);
+    // Nor is one that comes after a scene the chip cannot draw.
+    run.chrome = something_on_top();
+    stays_on_the_processor(&mut run, ms(3_000));
+    run.chrome.clear();
+    assert_eq!(run.tick(), Drawn::Chip);
+}
+
+/// A chip that was slow in use is compared with the processor for another
+/// scene, and that may end with the chip: it was in use before.
+#[test]
+fn a_chip_in_use_may_return_from_a_comparison_in_a_recording() {
+    let mut run = Loop::new();
+    run.records = true;
+    run.tick();
+    run.opens_and_takes_over();
+    run.bench.chip().picture_takes = ms(60);
+    let until = run.now + FIRST_MOMENT * 2;
+    while run.now < until {
+        assert_eq!(run.tick(), Drawn::Chip);
+    }
+    run.canvas = (32, 16);
+    assert_eq!(run.tick(), Drawn::Processor);
+    let used = (0..10).any(|_| run.tick() == Drawn::Chip);
+    assert!(used, "the chip never came back");
+}
+
+/// When the first moment of a recording is, by what the run did before.
+#[test]
+fn the_first_moment_begins_with_the_first_question_or_the_first_picture() {
+    // A Preview that draws asked long ago, and the chip is not ready.
+    let mut run = Loop::new();
+    stays_on_the_processor(&mut run, ms(3_000));
+    run.records = true;
+    run.bench.answer_opening(Ok(()));
+    stays_on_the_processor(&mut run, ms(3_000));
+
+    // The same with a chip in use: it stays.
+    let mut run = Loop::on_the_chip();
+    let until = run.now + ms(3_000);
+    while run.now < until {
+        run.records = run.now > until - ms(1_500);
+        assert_eq!(run.tick(), Drawn::Chip);
+    }
+
+    // The Preview of the Electron app draws nothing and never asked.
+    let mut run = Loop::new();
+    for recording in 1..=2 {
+        run.records = false;
+        for _ in 0..90 {
+            run.tick_without_a_picture();
+        }
+        run.records = true;
+        assert_eq!(run.tick(), Drawn::Processor);
+        // The first recording had a late chip. The second has its own moment.
+        if recording == 1 {
+            stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+            run.bench.answer_opening(Ok(()));
+            stays_on_the_processor(&mut run, ms(3_000));
+        } else {
+            let used = (0..5).any(|_| run.tick() == Drawn::Chip);
+            assert!(used, "the chip never took over");
+        }
+    }
+
+    // A banner that goes after ten seconds opens no new one.
+    let mut run = Loop::new();
+    run.records = true;
+    run.chrome = something_on_top();
+    stays_on_the_processor(&mut run, ms(10_000));
+    run.chrome.clear();
+    stays_on_the_processor(&mut run, ms(3_000));
+    assert_eq!(run.bench.opened(), 0);
+
+    // Nor does a recording whose ticks stood still.
+    let mut run = Loop::new();
+    run.records = true;
+    stays_on_the_processor(&mut run, ms(1_000));
+    run.now += ms(5_000);
+    run.bench.answer_opening(Ok(()));
+    stays_on_the_processor(&mut run, ms(3_000));
+}
+
+#[test]
+fn after_the_first_moment_no_worker_is_opened_for_a_plain_scene() {
+    let mut run = Loop::new();
+    run.records = true;
+    run.bench.chip().silent = true;
+    run.tick();
+    run.bench.answer_opening(Ok(()));
+    // It never answers: a loss, as ever, and no second try.
+    run.slot.comes_back = false;
+    let until = run.now + ms(60_000);
+    while run.now < until {
+        assert_ne!(run.tick(), Drawn::Chip);
+    }
+    assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 1));
+
+    // One that was not opened in time, and one that had to be closed again.
+    let mut run = Loop::new();
+    run.records = true;
+    run.bench.chip().rejects = true;
+    run.tick();
+    run.bench.answer_opening(Ok(()));
+    stays_on_the_processor(&mut run, ms(3_000));
+    assert!(run.slot.is_unopened());
+    run.bench.chip().rejects = false;
+    run.canvas = (32, 16);
+    stays_on_the_processor(&mut run, ms(60_000));
+    assert_eq!(run.bench.opened(), 1);
+}
+
+#[test]
+fn a_green_screen_brings_the_chip_into_a_recording_at_any_time() {
+    let mut run = green_screen();
+    run.records = true;
+    run.scene.layout.camera_chroma_key_enabled = false;
+    stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+    run.bench.answer_opening(Ok(()));
+    stays_on_the_processor(&mut run, ms(3_000));
+    run.scene.layout.camera_chroma_key_enabled = true;
+    let used = (0..10).any(|_| run.tick_drawn_in(ms(110)) == Drawn::Chip);
+    assert!(used, "the chip never took over");
+    // Once in use it stays when the green screen goes.
+    run.scene.layout.camera_chroma_key_enabled = false;
+    for _ in 0..90 {
+        assert_eq!(run.tick(), Drawn::Chip);
+    }
+}
+
+#[test]
+fn a_processor_that_does_not_keep_up_brings_the_chip_into_a_recording() {
+    let slow = FRAME + ms(5);
+    let mut run = Loop::new();
+    run.records = true;
+    stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+    run.bench.answer_opening(Ok(()));
+    stays_on_the_processor(&mut run, ms(3_000));
+    let practised = run.bench.chip().practices.len();
+    // Two slow pictures are anybody's fault, and so are many apart.
+    for _ in 0..20 {
+        for took in [slow, slow, FRAME - ms(3)] {
+            assert_eq!(run.tick_drawn_in(took), Drawn::Processor);
+        }
+    }
+    // Two of one scene and one of the next are not three either.
+    for canvas in [(16, 8), (32, 16)] {
+        run.canvas = canvas;
+        assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+        assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+    }
+    assert_eq!(run.bench.chip().practices.len(), practised);
+    let ticks = (0..10).take_while(|_| run.tick_drawn_in(slow) == Drawn::Processor);
+    assert!(ticks.count() < 5, "the chip never took over");
+
+    // With no worker open yet, one is opened.
+    let mut run = Loop::new();
+    run.records = true;
+    run.chrome = something_on_top();
+    // Pictures of a scene the chip cannot draw say nothing.
+    for _ in 0..30 {
+        assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+    }
+    run.chrome.clear();
+    for _ in 0..3 {
+        assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+        assert_eq!(run.bench.opened(), 0);
+    }
+    assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+    run.bench.answer_opening(Ok(()));
+    assert_eq!(run.tick_drawn_in(slow), Drawn::Chip);
 }
 
 fn something_on_top() -> Vec<ChromeQuad> {
