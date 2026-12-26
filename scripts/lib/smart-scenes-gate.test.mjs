@@ -10,6 +10,8 @@ import {
   SHARP_HIDDEN_MAX,
   SHARP_LIVE_MIN,
   SMART_SCENES_BUDGET,
+  anchorFile,
+  contentClockIn,
   followBudgetMs,
   followGate,
   frostFeaturesFromRawFrames,
@@ -21,17 +23,20 @@ import {
   decodeRedrawTick,
   frostRunVerdict,
   hiddenContentVerdict,
+  hidePaceVerdict,
   hideSpanVerdict,
   newScenesGate,
   passwordManagerGate,
   outOfSightGate,
   outOfSightRefusalCopyOk,
+  picturePace,
   relaunchGate,
   sharpFraction,
   shedBeforeHideSkip,
   showProofLines,
   smartScenesVerdict,
   switchGate,
+  switchPaces,
   windowFillsPictureVerdict,
   windowRefusalVerdict
 } from './smart-scenes-gate.mjs'
@@ -942,18 +947,209 @@ describe('smartScenesVerdict', () => {
       'hide: screenFile missing',
       'passwordManager: not run'
     ])
-    assert.deepEqual(verdict.notJudged, [])
   })
 
-  it('names an output nobody judged next to a pass', () => {
+  it('fails an output nobody judged, with the reason', () => {
     const verdict = smartScenesVerdict({
       hide: {
-        ok: true,
+        ok: false,
         failures: [],
-        outputs: { screenFile: { ok: true, skipped: true, reason: 'shed', failures: [] } }
+        outputs: {
+          recording: { ok: true, failures: [] },
+          screenFile: { ok: false, skipped: true, reason: 'shed', failures: [] }
+        }
       }
     })
-    assert.equal(verdict.ok, true)
-    assert.deepEqual(verdict.notJudged, ['hide/screenFile: shed'])
+    assert.equal(verdict.ok, false)
+    assert.deepEqual(verdict.failures, ['hide/screenFile: not judged: shed'])
+  })
+})
+
+/** What a file's frames say, without pixels: 30 fps, a new picture at each of `drawn`. */
+function filmed({ drawn, flashes = [], offsetMs, frames, clock = 'contentMs' }) {
+  const features = []
+  const ptsMs = []
+  for (let index = 0; index < frames; index += 1) {
+    const pts = index * (1000 / 30)
+    const wall = pts + offsetMs
+    const white = flashes.some((at) => wall >= at && wall < at + 200)
+    const picture = drawn.findLast((at) => at <= wall)
+    const reading =
+      white || picture == null
+        ? null
+        : (Math.floor(picture / CONTENT_CLOCK.stepMs) * CONTENT_CLOCK.stepMs) %
+          CONTENT_CLOCK_PERIOD_MS
+    features.push({ index, centre: white ? 'white' : 'red', contentMs: null, [clock]: reading })
+    ptsMs.push(pts)
+  }
+  return { features, ptsMs }
+}
+const every = (stepMs, fromMs, toMs) =>
+  Array.from({ length: Math.ceil((toMs - fromMs) / stepMs) }, (_, index) => fromMs + index * stepMs)
+
+describe('anchorFile', () => {
+  const offsetMs = 1_798_257_559_101
+  const flashes = [
+    { label: 'start', drawnAtMs: offsetMs + 1533 },
+    { label: 'end', drawnAtMs: offsetMs + 13_505 }
+  ]
+  const [start, end] = flashes.map((flash) => flash.drawnAtMs)
+  const file = (seen, more = {}) =>
+    filmed({
+      drawn: every(140, offsetMs - 200, offsetMs + 14_400),
+      flashes: seen,
+      offsetMs,
+      frames: 431,
+      ...more
+    })
+  const near = (got, by) => {
+    assert.equal(got.anchor?.by, by)
+    assert.ok(
+      Math.abs(got.anchor.offsetMs - offsetMs) < 150,
+      `${got.anchor.offsetMs - offsetMs} ms off`
+    )
+  }
+
+  it('takes the first flash and measures the drift to the second', () => {
+    const got = anchorFile({ ...file([start, end]), flashes })
+    near(got, 'start')
+    assert.ok(Math.abs(got.driftMs) < 40)
+  })
+
+  it('knows a lone first flash from a lone second one (12 s off on 2026-12-26)', () => {
+    near(anchorFile({ ...file([start]), flashes }), 'start')
+    near(anchorFile({ ...file([end]), flashes }), 'end')
+  })
+
+  it('places a file by the clock when both flashes fell between two pictures', () => {
+    near(anchorFile({ ...file([]), flashes }), 'clock')
+  })
+
+  it('goes by the white runs alone where the clock is cropped away', () => {
+    const cropped = { clock: 'cropped' }
+    near(anchorFile({ ...file([start, end], cropped), flashes }), 'start')
+    near(anchorFile({ ...file([start], cropped), flashes }), 'start')
+    near(anchorFile({ ...file([end], cropped), flashes }), 'end')
+    assert.equal(anchorFile({ ...file([], cropped), flashes }).anchor, null)
+  })
+
+  it('does not trust a clock most pictures disagree with', () => {
+    const { features, ptsMs } = file([start, end])
+    for (const feature of features)
+      if (feature.contentMs != null)
+        feature.contentMs = ((feature.index * 7919) % 16_384) * CONTENT_CLOCK.stepMs
+    near(anchorFile({ features, ptsMs, flashes }), 'start')
+  })
+
+  it('places nothing without a flash time', () => {
+    assert.deepEqual(anchorFile({ ...file([start]), flashes: [] }), { anchor: null, driftMs: null })
+  })
+})
+
+describe('picturePace', () => {
+  const offsetMs = 1_798_257_559_104
+  const pace = (drawn, clock) =>
+    picturePace({
+      ...filmed({ drawn, offsetMs, frames: 100, clock }),
+      fromPts: 0,
+      toPts: 3000
+    })
+
+  it('counts new pictures, not frames, also of a window that fills part of the picture', () => {
+    for (const clock of ['contentMs', 'insetMs']) {
+      const got = pace(every(200, offsetMs - 100, offsetMs + 3000), clock)
+      assert.ok(got.perSecond >= 4.5 && got.perSecond <= 5.1, `${got.perSecond} a second`)
+      assert.ok(got.longestGapMs <= 240, `${got.longestGapMs} ms`)
+    }
+  })
+
+  it('counts a picture that stands still to the end as a gap', () => {
+    const got = pace([offsetMs - 100, offsetMs + 500])
+    assert.equal(got.pictures, 1)
+    assert.ok(got.longestGapMs >= 2450)
+    assert.ok(got.nextPictureMs >= 500 && got.nextPictureMs < 540)
+  })
+
+  it('says so when no clock is readable', () => {
+    assert.equal(pace([]).perSecond, null)
+  })
+
+  it('reads the clock of a shrunk window where the window is', () => {
+    const [width, height] = [320, 180]
+    const place = { x: 0.15, y: 0.15, width: 0.7, height: 0.7 }
+    const strip = contentClockIn(place)
+    const cells = [true, false, ...Array(CONTENT_CLOCK.dataBits - 1).fill(false), true, true]
+    const frame = Buffer.alloc(width * height * 3)
+    for (let y = 0; y < height; y += 1)
+      for (let x = 0; x < width; x += 1) {
+        const [u, v] = [(x + 0.5) / width, (y + 0.5) / height]
+        const inside = u >= 0.15 && u < 0.85 && v >= 0.15 && v < 0.85
+        let color = inside ? [26, 51, 230] : [0, 0, 0]
+        if (u >= strip.x0 && u < strip.x1 && v >= strip.y0 && v < strip.y1) {
+          const cell = Math.floor(((u - strip.x0) / (strip.x1 - strip.x0)) * strip.cells)
+          color = cells[cell] ? WHITE : [0, 0, 0]
+        }
+        frame.set(color, (y * width + x) * 3)
+      }
+    const [feature] = frostFeaturesFromRawFrames(frame, { width, height, insetWindow: place })
+    assert.equal(feature.contentMs, null)
+    assert.equal(feature.insetMs, CONTENT_CLOCK.stepMs)
+    assert.equal('insetMs' in frostFeaturesFromRawFrames(frame, { width, height })[0], false)
+  })
+})
+
+describe('switchPaces', () => {
+  it('times the pictures from the cut, and names a switch that never came', () => {
+    const offsetMs = 1_798_257_559_104
+    const { features, ptsMs } = filmed({
+      drawn: every(100, offsetMs, offsetMs + 3000),
+      offsetMs,
+      frames: 90
+    })
+    for (const feature of features) if (ptsMs[feature.index] >= 1200) feature.centre = 'blue'
+    const [seen, missing] = switchPaces({
+      features,
+      ptsMs,
+      offsetMs,
+      switches: [
+        { label: 'beta', color: 'blue', atMs: offsetMs + 1000, untilMs: offsetMs + 2800 },
+        { label: 'alpha', color: 'red', atMs: offsetMs + 2000, untilMs: offsetMs + 2800 }
+      ]
+    })
+    assert.equal(seen.cutAfterMs, 200)
+    assert.ok(seen.perSecond >= 8.5 && seen.perSecond <= 10.1, `${seen.perSecond} a second`)
+    assert.ok(seen.nextPictureMs <= 134 && seen.longestGapMs <= 134)
+    assert.deepEqual(missing, { label: 'alpha', cutAfterMs: null })
+  })
+})
+
+describe('hidePaceVerdict', () => {
+  const offsetMs = 1_798_257_559_104
+  /** Hidden from 3 s to 7 s: no picture in between. */
+  const verdict = (stepMs) => {
+    const { features, ptsMs } = filmed({
+      drawn: [
+        ...every(stepMs, offsetMs - 100, offsetMs + 3000),
+        ...every(stepMs, offsetMs + 7000, offsetMs + 10_000)
+      ],
+      offsetMs,
+      frames: 300
+    })
+    return hidePaceVerdict({ features, ptsMs, frost: { firstIndex: 90, lastIndex: 209 } })
+  }
+
+  it('takes the pace a hosted Mac reaches with the window in sight', () => {
+    assert.deepEqual(verdict(150).failures, [])
+  })
+
+  it('refuses to judge a covered window, on both sides of the span', () => {
+    const { failures } = verdict(1000)
+    assert.equal(failures.length, 2)
+    assert.match(failures[0], /new pictures a second before Hide \(3 needed\): .* covered/)
+    assert.match(failures[1], /after Show/)
+  })
+
+  it('leaves a file without frost to the frost verdict', () => {
+    assert.deepEqual(hidePaceVerdict({ features: [], ptsMs: [], frost: null }).failures, [])
   })
 })

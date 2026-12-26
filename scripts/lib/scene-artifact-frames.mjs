@@ -5,7 +5,7 @@ import { frostFeaturesFromRawFrames } from './smart-scenes-gate.mjs'
 /** Decode exactly one sample per encoded frame, including variable-rate takes. */
 export function decodeSceneFrames(
   file,
-  { ffmpegPath = 'ffmpeg', ffprobePath = 'ffprobe', width = 320, height = 180 } = {}
+  { ffmpegPath = 'ffmpeg', ffprobePath = 'ffprobe', width = 320, height = 180, insetWindow } = {}
 ) {
   const probe = JSON.parse(
     execFileSync(
@@ -50,7 +50,7 @@ export function decodeSceneFrames(
     ],
     { maxBuffer: 2 * 1024 * 1024 * 1024 }
   )
-  const features = frostFeaturesFromRawFrames(raw, { width, height })
+  const features = frostFeaturesFromRawFrames(raw, { width, height, insetWindow })
   assert.equal(
     features.length,
     ptsMs.length,
