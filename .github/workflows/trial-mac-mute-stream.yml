@@ -1,0 +1,79 @@
+# Trial, never merged: the mute fix with a real stream to a local receiver, a recording and captions. It runs the old
+# Electron app on the same engine: in the native app the captions switch is outside the small window of this Mac.
+name: Trial Mac mute stream
+on:
+  push:
+    branches: [trial/mac-mute-stream]
+permissions:
+  contents: read
+jobs:
+  mute:
+    runs-on: macos-15
+    timeout-minutes: 200
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: 65e1a57a537a4509d10dda0c58d317348a668eb7, path: new }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.0.9, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.6.0' }
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          for t in new; do mkdir -p $t/vendor/ffmpeg; cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" $t/vendor/ffmpeg/current; done
+          chmod +x */vendor/ffmpeg/current/bin/ffmpeg */vendor/ffmpeg/current/bin/ffprobe
+          new/vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/new/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/new/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+        working-directory: new
+      - name: Backend and Preview helper
+        working-directory: new
+        timeout-minutes: 110
+        run: |
+          set -euo pipefail
+          cargo build --locked -p videorc-backend
+          pnpm build:native-preview-addon
+      - name: Captions, stream and recording while muted
+        working-directory: new
+        timeout-minutes: 45
+        run: |
+          code=0
+          for i in 1 2 3; do
+            mkdir -p "$RUNNER_TEMP/evidence/$i"
+            if VIDEORC_SMOKE_OUTPUT_DIR="$RUNNER_TEMP/evidence/$i" pnpm smoke:captions-live; then echo "STEP PASS captions-live $i"; else echo "STEP FAIL captions-live $i"; code=1; fi
+          done
+          if VIDEORC_SMOKE_OUTPUT_DIR="$RUNNER_TEMP/evidence/rnnoise" pnpm smoke:rnnoise; then echo "STEP PASS rnnoise"; else echo "STEP FAIL rnnoise"; code=1; fi
+          exit $code
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-mute-stream
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.md
+            ${{ runner.temp }}/evidence/**/*.log
+          if-no-files-found: warn
+          retention-days: 14
