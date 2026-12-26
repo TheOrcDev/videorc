@@ -30,6 +30,10 @@ pub(crate) const DEVICE_PIN_ENV: &str = "VIDEORC_LINUX_VAAPI_DEVICE";
 pub(crate) const QUARANTINE_DIRECTORY_NAME: &str = "linux-vaapi";
 const PROBE_IN_PROGRESS_FILE: &str = "probe-in-progress.json";
 const QUARANTINED_FILE: &str = "quarantined.json";
+/// How many probes left their file behind since the computer started. A file
+/// of its own: a probe that ends in an error removes its sentinel, and a
+/// driver that fails one time and crashes the next must not start over.
+const TRIES_FILE: &str = "tries.json";
 
 /// Frames the real-args probe encodes: one keyframe interval at 30 fps is
 /// enough to exercise rate control without stalling startup.
@@ -197,6 +201,58 @@ struct ProbeSentinel {
     process_start_ticks: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe_id: Option<u64>,
+    /// The start of the computer it belongs to ([`ComputerStart::id`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<String>,
+    /// 1, or 2 for the new try after one that was left behind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tries: Option<u32>,
+}
+
+/// This start of the computer. A probe left behind by an earlier one may have
+/// frozen it; one left behind by this one did not, only its engine ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ComputerStart {
+    id: String,
+    at_unix_secs: u64,
+}
+
+impl ComputerStart {
+    /// `None` where Linux does not say: a probe left behind is then never
+    /// tried again.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn current() -> Option<Self> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        Self::read(&id, &stat)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn read(boot_id: &str, stat: &str) -> Option<Self> {
+        let id = boot_id.trim();
+        let at_unix_secs = stat
+            .lines()
+            .find_map(|line| line.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        (!id.is_empty()).then(|| Self {
+            id: id.to_string(),
+            at_unix_secs,
+        })
+    }
+
+    /// Whether a probe that does not name its start began in this one.
+    fn covers(&self, probe_started_at_unix_secs: u64) -> bool {
+        (self.at_unix_secs.saturating_add(1)..=unix_now()).contains(&probe_started_at_unix_secs)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Tries {
+    boot_id: String,
+    left_behind: u32,
 }
 
 static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(1);
@@ -248,6 +304,7 @@ impl ProbeSentinel {
             probe_started_at_unix_secs: self.started_at_unix_secs,
             quarantined_at_unix_secs: unix_now(),
             timed_out_after_secs: timeout.map(|after| after.as_secs()),
+            boot_id: self.boot_id.clone(),
         }
     }
 }
@@ -270,6 +327,10 @@ pub(crate) struct QuarantineEntry {
     /// after the process died mid-probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) timed_out_after_secs: Option<u64>,
+    /// The start of the computer the probe belongs to. Absent in entries
+    /// written before a probe could get a new try.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) boot_id: Option<String>,
 }
 
 impl QuarantineEntry {
@@ -363,6 +424,34 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// [`write_atomic`], and on the disk when it returns: a computer that freezes
+/// a moment later still has it.
+fn write_to_disk(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+    let result = std::fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| crate::atomic_file::replace_file(&temp, path))
+        .and_then(|()| sync_directory_of(path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(directory) = path.parent() {
+        std::fs::File::open(directory)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -386,6 +475,9 @@ pub(crate) struct ProbeQuarantine {
     /// started with an empty list and, with no pin, would probe the node the
     /// machine had already quarantined.
     machine_directory: Option<PathBuf>,
+    /// Set where a probe this start of the computer left behind gets one new
+    /// try ([`Self::with_a_new_try`]).
+    computer_start: Option<ComputerStart>,
 }
 
 impl ProbeQuarantine {
@@ -393,7 +485,16 @@ impl ProbeQuarantine {
         Self {
             directory,
             machine_directory: None,
+            computer_start: None,
         }
+    }
+
+    /// A probe left behind since the computer started gets one new try before
+    /// its node is quarantined. Only for a probe that runs with time limits
+    /// on a thread of its own: it can end the engine, never hold it up.
+    pub(crate) fn with_a_new_try(mut self, start: Option<ComputerStart>) -> Self {
+        self.computer_start = start;
+        self
     }
 
     /// The quarantine the backend uses: this profile's list, plus the
@@ -404,6 +505,7 @@ impl ProbeQuarantine {
         Self {
             directory,
             machine_directory,
+            computer_start: None,
         }
     }
 
@@ -505,12 +607,104 @@ impl ProbeQuarantine {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             result => result?,
         };
-        let Some(entry) = self.read_abandoned_probe()? else {
+        if let Some(start) = &self.computer_start {
+            self.release_entries_of(start)?;
+        }
+        let Some(pending) = self.read_sentinel()?.filter(|probe| !probe.is_active()) else {
             return Ok(None);
         };
+        if let Some(start) = &self.computer_start
+            && self.earns_a_new_try(&pending, start)
+        {
+            // In this order: the new try is counted before it can begin.
+            self.note_one_left_behind(start)?;
+            std::fs::remove_file(self.sentinel_path())?;
+            return Ok(None);
+        }
+        let entry = pending.quarantine_entry(None);
         self.add_quarantined(entry.clone())?;
         std::fs::remove_file(self.sentinel_path())?;
         Ok(Some(entry))
+    }
+
+    fn earns_a_new_try(&self, left: &ProbeSentinel, start: &ComputerStart) -> bool {
+        left.tries.unwrap_or(1) < 2
+            && self.left_behind_since(start) == 0
+            && match &left.boot_id {
+                Some(boot_id) => *boot_id == start.id,
+                None => start.covers(left.started_at_unix_secs),
+            }
+    }
+
+    /// Entries of a version that knew no new try, from this start of the
+    /// computer: they get the one a probe left behind gets now.
+    fn release_entries_of(&self, start: &ComputerStart) -> std::io::Result<()> {
+        let mut entries = read_quarantined(&self.quarantined_path());
+        let listed = entries.len();
+        entries.retain(|entry| {
+            entry.boot_id.is_some()
+                || entry.timed_out_after_secs.is_some()
+                || !start.covers(entry.probe_started_at_unix_secs)
+        });
+        if entries.len() == listed || self.left_behind_since(start) > 0 {
+            return Ok(());
+        }
+        self.note_one_left_behind(start)?;
+        self.write_quarantined(&entries)
+    }
+
+    /// The user asks for the chip again: every entry of this list goes, and
+    /// the next probe is the one new try. Returns what went, for
+    /// [`Self::put_back`].
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn release_all(&self) -> std::io::Result<Vec<QuarantineEntry>> {
+        let _guard = match self.lock_directory() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            result => result?,
+        };
+        let entries = read_quarantined(&self.quarantined_path());
+        if entries.is_empty() {
+            return Ok(entries);
+        }
+        if let Some(start) = &self.computer_start {
+            self.note_one_left_behind(start)?;
+        }
+        self.write_quarantined(&[])?;
+        Ok(entries)
+    }
+
+    /// The new try the user asked for went wrong: locked out as before.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn put_back(&self, entries: Vec<QuarantineEntry>) -> std::io::Result<()> {
+        let _guard = self.lock_directory()?;
+        for entry in entries {
+            self.add_quarantined(entry)?;
+        }
+        Ok(())
+    }
+
+    /// A list that is there and cannot be read counts as used up.
+    fn left_behind_since(&self, start: &ComputerStart) -> u32 {
+        match std::fs::read(self.directory.join(TRIES_FILE)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(_) => 1,
+            Ok(raw) => match serde_json::from_slice::<Tries>(&raw) {
+                Ok(tries) if tries.boot_id == start.id => tries.left_behind,
+                Ok(_) => 0,
+                Err(_) => 1,
+            },
+        }
+    }
+
+    fn note_one_left_behind(&self, start: &ComputerStart) -> std::io::Result<()> {
+        let tries = Tries {
+            boot_id: start.id.clone(),
+            left_behind: 1,
+        };
+        write_to_disk(
+            &self.directory.join(TRIES_FILE),
+            &serde_json::to_vec_pretty(&tries)?,
+        )
     }
 
     fn add_quarantined(&self, entry: QuarantineEntry) -> std::io::Result<()> {
@@ -535,7 +729,11 @@ impl ProbeQuarantine {
     fn write_quarantined(&self, entries: &[QuarantineEntry]) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.directory)?;
         let json = serde_json::to_vec_pretty(entries)?;
-        write_atomic(&self.quarantined_path(), &json)
+        // A list with a new try is on disk before the file of the probe goes.
+        match &self.computer_start {
+            Some(_) => write_to_disk(&self.quarantined_path(), &json),
+            None => write_atomic(&self.quarantined_path(), &json),
+        }
     }
 
     /// Arm the sentinel for one node. If this fails the caller must not probe:
@@ -570,9 +768,17 @@ impl ProbeQuarantine {
             device: candidate.device.clone(),
             ffmpeg_path: ffmpeg_path.to_string(),
             started_at_unix_secs: unix_now(),
+            boot_id: self.computer_start.as_ref().map(|start| start.id.clone()),
+            tries: self
+                .computer_start
+                .as_ref()
+                .map(|start| self.left_behind_since(start) + 1),
         };
         let json = serde_json::to_vec_pretty(&sentinel)?;
-        write_atomic(&self.sentinel_path(), &json)?;
+        match self.computer_start {
+            Some(_) => write_to_disk(&self.sentinel_path(), &json)?,
+            None => write_atomic(&self.sentinel_path(), &json)?,
+        }
         active_probes().insert(probe_id);
         Ok(ArmedProbe {
             quarantine: self,
@@ -587,7 +793,15 @@ impl ProbeQuarantine {
                 && pending.process_start_ticks == owner.process_start_ticks
                 && pending.probe_id == owner.probe_id
         }) {
-            std::fs::remove_file(self.sentinel_path())?;
+            let path = self.sentinel_path();
+            std::fs::remove_file(&path)?;
+            if self.computer_start.is_some() {
+                // It was put on the disk, so its end has to get there too: a
+                // power cut must not bring it back. Nobody waits for that.
+                let _ = std::thread::Builder::new()
+                    .name("probe-cleared".into())
+                    .spawn(move || sync_directory_of(&path));
+            }
         }
         Ok(())
     }
@@ -968,6 +1182,176 @@ mod tests {
         std::fs::remove_dir_all(directory).ok();
     }
 
+    /// The engine starts and finds what the last one left behind.
+    fn next_start(directory: &Path, start: &ComputerStart) -> (ProbeQuarantine, bool) {
+        let quarantine =
+            ProbeQuarantine::new(directory.to_path_buf()).with_a_new_try(Some(start.clone()));
+        let locked_out = quarantine.adopt_stale_sentinel().unwrap().is_some()
+            || !quarantine.quarantined().is_empty();
+        (quarantine, locked_out)
+    }
+
+    /// Begin a probe, and end the engine before it is over.
+    fn killed_during_a_probe(quarantine: &ProbeQuarantine) -> ProbeSentinel {
+        let node = candidate("renderD128", Some("amdgpu"));
+        let probe = quarantine.begin_probe(&node, "gles").unwrap();
+        let left = std::fs::read(quarantine.sentinel_path()).unwrap();
+        drop(probe);
+        std::fs::write(quarantine.sentinel_path(), &left).unwrap();
+        serde_json::from_slice(&left).unwrap()
+    }
+
+    fn computer_start(id: &str, at_unix_secs: u64) -> ComputerStart {
+        ComputerStart {
+            id: id.into(),
+            at_unix_secs,
+        }
+    }
+
+    #[test]
+    fn an_engine_that_ends_during_a_probe_gets_one_new_try_and_no_more() {
+        let directory = fixture_directory("new-try");
+        let today = computer_start("today", unix_now() - 3_600);
+
+        let (first, locked_out) = next_start(&directory, &today);
+        assert!(!locked_out);
+        let left = killed_during_a_probe(&first);
+        assert_eq!(
+            (left.boot_id.as_deref(), left.tries),
+            (Some("today"), Some(1))
+        );
+
+        let (second, locked_out) = next_start(&directory, &today);
+        assert!(!locked_out, "the computer did not freeze: one new try");
+        let left = killed_during_a_probe(&second);
+        assert_eq!(left.tries, Some(2));
+
+        for _ in 0..3 {
+            let (_, locked_out) = next_start(&directory, &today);
+            assert!(locked_out, "a driver that ends the engine makes no loop");
+        }
+        // Not after the computer starts again either.
+        let tomorrow = computer_start("tomorrow", unix_now() - 60);
+        assert!(next_start(&directory, &tomorrow).1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_new_try_that_fails_without_ending_the_engine_is_still_the_only_one() {
+        let directory = fixture_directory("new-try-error");
+        let today = computer_start("today", unix_now() - 3_600);
+        killed_during_a_probe(&next_start(&directory, &today).0);
+
+        // The driver says no this time, and ends the engine the next.
+        let (again, locked_out) = next_start(&directory, &today);
+        assert!(!locked_out);
+        let node = candidate("renderD128", Some("amdgpu"));
+        drop(again.begin_probe(&node, "gles").unwrap());
+        assert!(!again.sentinel_path().exists());
+        killed_during_a_probe(&again);
+        assert!(next_start(&directory, &today).1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_probe_from_before_the_computer_started_locks_the_chip_out() {
+        let directory = fixture_directory("other-start");
+        let yesterday = computer_start("yesterday", unix_now() - 90_000);
+        killed_during_a_probe(&next_start(&directory, &yesterday).0);
+        let today = computer_start("today", unix_now() - 60);
+        assert!(next_start(&directory, &today).1, "it may have frozen");
+        assert!(next_start(&directory, &today).1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_file_without_a_note_counts_by_the_time_it_was_written() {
+        let now = unix_now();
+        let today = computer_start("today", now - 3_600);
+        for (written_at, stays_locked) in [
+            (now - 7_200, true),
+            (now - 3_600, true),
+            (now - 60, false),
+            // A clock that was wrong proves nothing.
+            (now + 7_200, true),
+        ] {
+            // The probe's own file, and the list 0.40 made of one.
+            for (name, text) in [
+                (
+                    PROBE_IN_PROGRESS_FILE,
+                    format!(
+                        r#"{{"node":"renderD128","ffmpegPath":"gles","startedAtUnixSecs":{written_at}}}"#
+                    ),
+                ),
+                (
+                    QUARANTINED_FILE,
+                    format!(
+                        r#"[{{"node":"renderD128","ffmpegPath":"gles","probeStartedAtUnixSecs":{written_at},"quarantinedAtUnixSecs":{written_at}}}]"#
+                    ),
+                ),
+            ] {
+                let directory = fixture_directory("no-note");
+                std::fs::write(directory.join(name), text).unwrap();
+                let (quarantine, locked_out) = next_start(&directory, &today);
+                assert_eq!(locked_out, stays_locked, "{name} at {written_at}");
+                if !locked_out {
+                    assert_eq!(killed_during_a_probe(&quarantine).tries, Some(2));
+                    assert!(next_start(&directory, &today).1);
+                }
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn asking_for_the_chip_again_gives_one_try() {
+        let directory = fixture_directory("asked");
+        let today = computer_start("today", unix_now() - 60);
+        let none = next_start(&directory, &today).0.release_all().unwrap();
+        assert!(none.is_empty());
+        std::fs::write(
+            directory.join(PROBE_IN_PROGRESS_FILE),
+            r#"{"node":"renderD128","ffmpegPath":"gles","startedAtUnixSecs":1}"#,
+        )
+        .unwrap();
+        let (quarantine, locked_out) = next_start(&directory, &today);
+        assert!(locked_out);
+        // A try that fails while the engine lives: as if nobody had asked.
+        let released = quarantine.release_all().unwrap();
+        assert_eq!(released.len(), 1);
+        assert!(!next_start(&directory, &today).1);
+        quarantine.put_back(released).unwrap();
+        let (quarantine, locked_out) = next_start(&directory, &today);
+        assert!(locked_out);
+        // One that takes the engine with it.
+        assert_eq!(quarantine.release_all().unwrap().len(), 1);
+        let (quarantine, locked_out) = next_start(&directory, &today);
+        assert!(!locked_out);
+        killed_during_a_probe(&quarantine);
+        assert!(next_start(&directory, &today).1);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn other_probes_keep_their_rule_and_their_file() {
+        let directory = fixture_directory("no-new-try");
+        let quarantine = ProbeQuarantine::new(directory.clone());
+        let left = killed_during_a_probe(&quarantine);
+        assert_eq!((left.boot_id, left.tries), (None, None));
+        assert!(quarantine.adopt_stale_sentinel().unwrap().is_some());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_computer_start_is_read_from_linux() {
+        let read = ComputerStart::read("2f61-ab\n", "cpu 1 2\nbtime 1797492243\nprocesses 7\n");
+        assert_eq!(read, Some(computer_start("2f61-ab", 1_797_492_243)));
+        assert_eq!(ComputerStart::read("\n", "btime 5\n"), None);
+        assert_eq!(ComputerStart::read("a", "cpu 1\n"), None);
+        #[cfg(target_os = "linux")]
+        assert!(ComputerStart::current().is_some());
+    }
+
     #[test]
     fn pending_machine_probe_is_read_only_and_only_abandoned_probes_count() {
         let directory = fixture_directory("machine-pending");
@@ -1067,6 +1451,8 @@ mod tests {
             pid: Some(pid),
             process_start_ticks: ticks,
             probe_id: Some(1),
+            boot_id: None,
+            tries: None,
         };
         let matching = sentinel.is_active();
         sentinel.process_start_ticks = ticks.map(|value| value.wrapping_add(1));
@@ -1173,6 +1559,7 @@ mod tests {
             probe_started_at_unix_secs: 1,
             quarantined_at_unix_secs: 2,
             timed_out_after_secs: None,
+            boot_id: None,
         }];
 
         let (to_probe, reports) = plan_probe_order(
@@ -1349,6 +1736,7 @@ mod tests {
             probe_started_at_unix_secs: 1,
             quarantined_at_unix_secs: 2,
             timed_out_after_secs: None,
+            boot_id: None,
         };
 
         let (to_probe, reports) = plan_probe_order(
@@ -1388,6 +1776,7 @@ mod tests {
             probe_started_at_unix_secs: 1,
             quarantined_at_unix_secs: 2,
             timed_out_after_secs: None,
+            boot_id: None,
         };
         let legacy = QuarantineEntry {
             device: None,
@@ -1429,6 +1818,7 @@ mod tests {
         let quarantine = ProbeQuarantine {
             directory: profile.clone(),
             machine_directory: Some(machine.clone()),
+            computer_start: None,
         };
         let intel = gpu("renderD128", "i915", "0000:00:02.0");
         let amd = gpu("renderD129", "amdgpu", "0000:01:00.0");
@@ -1515,6 +1905,7 @@ mod tests {
         let quarantine = ProbeQuarantine {
             directory: profile.clone(),
             machine_directory: Some(machine.clone()),
+            computer_start: None,
         };
         let third = gpu("renderD131", "amdgpu", "0000:07:00.0");
         let intel = gpu("renderD128", "i915", "0000:00:02.0");

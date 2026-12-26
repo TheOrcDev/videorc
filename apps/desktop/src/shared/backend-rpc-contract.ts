@@ -581,6 +581,7 @@ export interface BackendRpcMethodMap {
   // --- Discord go-live announcement (plan 187) ---
   // --- Linux desktop setup (plan 257 S18) ---
   'diagnostics.linuxDesktop': BackendRpcDefinition<undefined, LinuxDesktopCheck>
+  'graphicsCard.tryAgain': BackendRpcDefinition<undefined, { works: boolean }>
   'discord.announce.get': BackendRpcDefinition<undefined, DiscordAnnounceSnapshot>
   'discord.announce.update': BackendRpcDefinition<
     DiscordAnnounceUpdateParams,
@@ -1872,7 +1873,8 @@ const linuxDesktopCheckSchema = objectSchema(
       ),
       { maxLength: 8 }
     ),
-    currentDesktop: optionalSchema(stringSchema({ maxLength: 256 }))
+    currentDesktop: optionalSchema(stringSchema({ maxLength: 256 })),
+    graphicsCardLockedOut: optionalSchema(booleanSchema)
   },
   { allowUnknown: false }
 ) as RuntimeSchema<LinuxDesktopCheck>
@@ -8261,6 +8263,10 @@ const runtimeContracts = {
     result: streamReportSendResultSchema
   },
   'diagnostics.linuxDesktop': { params: undefinedSchema, result: linuxDesktopCheckSchema },
+  'graphicsCard.tryAgain': {
+    params: undefinedSchema,
+    result: objectSchema({ works: booleanSchema }, { allowUnknown: false })
+  },
   'discord.announce.get': { params: undefinedSchema, result: discordAnnounceSnapshotSchema },
   'discord.announce.update': {
     params: discordAnnounceUpdateParamsSchema,
