@@ -2192,6 +2192,7 @@ mod tests {
         let store = Arc::new(StdMutex::new(FrameStore::new(2)));
         publish_i420(&store, 1, 1920, 1080);
         let readback = Arc::new(CpuPreviewReadback::default());
+        let source = crate::preview_cpu_readback::ReadbackSource::default();
         let service = PreviewCpuRingService::default();
         service.set_target_size(640, 360);
         let shared = Arc::new(Shared {
@@ -2225,17 +2226,20 @@ mod tests {
         let stride = 1920 * 4;
         bgra[stride..stride + 4].copy_from_slice(&[200, 200, 200, 255]);
         bgra[stride + 4..stride + 8].copy_from_slice(&[0, 0, 0, 255]);
-        readback.publish(ReadbackFrame {
-            id: 0,
-            sequence: 2,
-            width: 1920,
-            height: 1080,
-            bgra,
-            at_ring_size: false,
-            scene_revision: Some(9),
-            source_live: true,
-            captured_at: Instant::now(),
-        });
+        readback.publish(
+            &source,
+            ReadbackFrame {
+                id: 0,
+                sequence: 2,
+                width: 1920,
+                height: 1080,
+                bgra,
+                at_ring_size: false,
+                scene_revision: Some(9),
+                source_live: true,
+                captured_at: Instant::now(),
+            },
+        );
         writer.tick(started + Duration::from_millis(16));
         let rb_ring = shared.ring.lock().unwrap().clone().unwrap();
         assert_eq!((rb_ring.width, rb_ring.height), (960, 540));
@@ -2511,6 +2515,7 @@ mod tests {
         let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
         let service = Arc::new(PreviewCpuRingService::default());
         let readback = Arc::new(CpuPreviewReadback::default());
+        let source = crate::preview_cpu_readback::ReadbackSource::default();
         let picker_store = store.clone();
         let (_, _owner) = service
             .open_with(
@@ -2580,17 +2585,20 @@ mod tests {
 
         // A D3D11 session's frames, read back: the same rule.
         let read_back = |sequence: u64, source_live: bool| {
-            readback.publish(ReadbackFrame {
-                id: 0,
-                sequence,
-                width: 8,
-                height: 4,
-                bgra: vec![200; 8 * 4 * 4],
-                at_ring_size: false,
-                scene_revision: Some(5001),
-                source_live,
-                captured_at: Instant::now(),
-            });
+            readback.publish(
+                &source,
+                ReadbackFrame {
+                    id: 0,
+                    sequence,
+                    width: 8,
+                    height: 4,
+                    bgra: vec![200; 8 * 4 * 4],
+                    at_ring_size: false,
+                    scene_revision: Some(5001),
+                    source_live,
+                    captured_at: Instant::now(),
+                },
+            );
         };
         read_back(40, false);
         wait_until("a read-back picture", &|status| status.frames_written == 4);
@@ -2699,6 +2707,7 @@ mod tests {
             vec![128; i420_len(width, height)],
         );
         let readback = Arc::new(CpuPreviewReadback::default());
+        let source = crate::preview_cpu_readback::ReadbackSource::default();
         let service = Arc::new(PreviewCpuRingService::default());
         let picker_store = store.clone();
         let (_, owner) = service
@@ -2734,17 +2743,20 @@ mod tests {
         for _ in 0..1282 * 4 {
             bgra.extend_from_slice(&[200, 100, 0, 255]);
         }
-        readback.publish(ReadbackFrame {
-            id: 0,
-            sequence: 40,
-            width: 1282,
-            height: 4,
-            bgra,
-            at_ring_size: false,
-            scene_revision: Some(77),
-            source_live: false,
-            captured_at: Instant::now(),
-        });
+        readback.publish(
+            &source,
+            ReadbackFrame {
+                id: 0,
+                sequence: 40,
+                width: 1282,
+                height: 4,
+                bgra,
+                at_ring_size: false,
+                scene_revision: Some(77),
+                source_live: false,
+                captured_at: Instant::now(),
+            },
+        );
         let ring = wait_ring(641);
         assert_eq!(ring.height, 2);
         let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
@@ -2774,17 +2786,20 @@ mod tests {
         for _ in 0..1300 * 2 {
             halved.extend_from_slice(&[10, 20, 30, 255]);
         }
-        readback.publish(ReadbackFrame {
-            id: 0,
-            sequence: 41,
-            width: 1300,
-            height: 2,
-            bgra: halved,
-            at_ring_size: true,
-            scene_revision: Some(78),
-            source_live: true,
-            captured_at: Instant::now(),
-        });
+        readback.publish(
+            &source,
+            ReadbackFrame {
+                id: 0,
+                sequence: 41,
+                width: 1300,
+                height: 2,
+                bgra: halved,
+                at_ring_size: true,
+                scene_revision: Some(78),
+                source_live: true,
+                captured_at: Instant::now(),
+            },
+        );
         let ring = wait_ring(1300);
         assert_eq!(ring.height, 2);
         let reader = videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
@@ -2831,7 +2846,7 @@ mod tests {
 
         // The session ends: once the read-back is stale the compositor's
         // newest frame is written again.
-        readback.clear();
+        readback.end(&source);
         service.notify_frame();
         wait_ring(8);
         drop(owner);
