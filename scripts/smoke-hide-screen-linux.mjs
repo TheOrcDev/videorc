@@ -359,6 +359,9 @@ async function oneTake(name, run, of) {
           await at(left.atMs + RETURN_WAIT_MS + 500, async () => {})
       }
     }
+    // After a slow practice picture the chip has to be quick for two seconds
+    // first, and only its own line then says how long that picture was held.
+    if (name.startsWith('practice')) await chip('on', 10_000)
     await sleep(2500)
 
     const accepted = await rpc('replay.save', { seconds: 60 })
