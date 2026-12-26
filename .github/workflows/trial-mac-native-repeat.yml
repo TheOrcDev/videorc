@@ -1,61 +1,38 @@
-# Trial, never merged: start and stop times, and closing the Preview, of main (new) and 0.40.1 (old) by turns on one hosted
-# Mac. Each version is built once on a Mac of its own. Native app and test sources only.
+# Trial, never merged: still pictures in the first two seconds of recordings, main (new) and 0.40.1 (old) by turns, on three
+# hosted Macs. The apps are the ones built in run 51934774620. Native app and test sources only.
 name: Trial Mac native repeat
 on:
   push:
     branches: [trial/main-mac-native-repeat]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - { tree: new, ref: 4bfefd437301e6f0c319bbaf62234658e3e59e71 }
-          - { tree: old, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0 }
-    runs-on: macos-15
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: '${{ matrix.ref }}', path: '${{ matrix.tree }}' }
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: The app with its engine, as the smokes build it
-        working-directory: ${{ matrix.tree }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.cargo"
-          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
-          cargo build --locked -p videorc-backend -p videorc-app
-          # Everything the program may look for beside itself, links followed.
-          tar -cLf - --exclude 'target/debug/deps' --exclude 'target/debug/incremental' --exclude 'target/debug/.fingerprint' \
-            --exclude '*.rlib' --exclude '*.rmeta' --exclude '*.o' --exclude '*.a' target/debug | gzip -1 > "$RUNNER_TEMP/${{ matrix.tree }}.tgz"
-          ls -la "$RUNNER_TEMP/${{ matrix.tree }}.tgz" target/debug | head -30
-      - uses: actions/upload-artifact@v4
-        with:
-          {
-            name: 'app-${{ matrix.tree }}',
-            path: '${{ runner.temp }}/${{ matrix.tree }}.tgz',
-            compression-level: 0,
-            retention-days: 14
-          }
   repeat:
-    needs: build
+    strategy:
+      fail-fast: false
+      matrix: { mac: [1, 2, 3] }
     runs-on: macos-15
-    timeout-minutes: 100
+    timeout-minutes: 70
     env:
       VIDEORC_APP: gpui
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
       VIDEORC_SMOKE_BUILD_SLOTS: '0'
-      VIDEORC_PREVIEW_LIFECYCLE_CYCLES: '40'
-      VIDEORC_PREVIEW_AWAY_MS: '3000'
     steps:
       - uses: actions/checkout@v4
         with: { ref: 4bfefd437301e6f0c319bbaf62234658e3e59e71, path: new }
       - uses: actions/checkout@v4
         with: { ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, path: old }
       - uses: actions/download-artifact@v4
-        with: { path: '${{ runner.temp }}/apps', merge-multiple: true }
+        with:
+          {
+            path: '${{ runner.temp }}/apps',
+            merge-multiple: true,
+            pattern: 'app-*',
+            run-id: 51934774620,
+            github-token: '${{ github.token }}'
+          }
       - uses: pnpm/action-setup@v4
         with: { version: 11.0.9, run_install: false }
       - uses: actions/setup-node@v4
@@ -79,67 +56,79 @@ jobs:
             echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/new/vendor/ffmpeg/current/bin/ffmpeg"
             echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/new/vendor/ffmpeg/current/bin/ffprobe"
           } >> "$GITHUB_ENV"
-      - name: Both apps in place; a picture after closing is counted, not a stop (trial only)
+      - name: Both apps in place; still pictures and quality findings are counted, not a stop (trial only)
         run: |
           set -euo pipefail
           for t in new old; do
             tar -xzf "$RUNNER_TEMP/apps/$t.tgz" -C $t
             test -x $t/target/debug/Videorc && test -x $t/target/debug/videorc-backend
             ( cd $t && pnpm install --frozen-lockfile >/dev/null )
-            python3 - $t/scripts/gpui-preview-lifecycle-probe.mjs <<'PY'
+            python3 - $t/scripts/smoke-record-latency-app.mjs <<'PY'
           import re, sys
           p = sys.argv[1]; s = open(p).read()
-          n = len(re.findall(r"if \(shownWhileClosed > 0\) \{\s+throw new Error\(", s)); assert n == 1, n
-          s = re.sub(r"(if \(shownWhileClosed > 0\) \{\s+)throw new Error\(", r"\1console.log('CLOSED-PICTURE', ", s)
+          for name in ('startupReport', 'qualityReport'):
+              s, n = re.subn(r"(if \(!%s\.verdict\.pass\) \{\s+)fail\(" % name, r"\1console.log('COUNTED', ", s); assert n == 1, n
           open(p, 'w').write(s)
           PY
-            node --check $t/scripts/gpui-preview-lifecycle-probe.mjs
+            node --check $t/scripts/smoke-record-latency-app.mjs
           done
       - name: By turns
-        timeout-minutes: 70
+        env: { MAC: '${{ matrix.mac }}' }
+        timeout-minutes: 50
         run: |
           mkdir -p "$RUNNER_TEMP/evidence"
           cat > "$RUNNER_TEMP/turns.mjs" <<'JS'
           import { spawn } from 'node:child_process'
-          import { mkdirSync } from 'node:fs'
+          import { mkdirSync, readFileSync, readdirSync } from 'node:fs'
           import { loadavg } from 'node:os'
-          const plan = [
-            ...Array(4).fill(['smoke:record-latency:gate']),
-            ...Array(4).fill(['probe:preview-lifecycle'])
-          ]
+          const began = Date.now()
+          const mac = Number(process.env.MAC)
+          const takes = { new: [], old: [] }
           const rows = []
-          for (const [i, args] of plan.entries()) {
+          for (let i = 0; Date.now() - began < 40 * 60_000; i += 1) {
             // Who goes first changes every time, so a tired machine hurts both alike.
-            for (const tree of i % 2 ? ['old', 'new'] : ['new', 'old']) {
-              const dir = `${process.env.RUNNER_TEMP}/evidence/${String(i + 1).padStart(2, '0')}-${args[0].split(':')[1]}-${tree}`
+            for (const tree of (i + mac) % 2 ? ['old', 'new'] : ['new', 'old']) {
+              const dir = `${process.env.RUNNER_TEMP}/evidence/${String(i + 1).padStart(2, '0')}-${tree}`
               mkdirSync(dir, { recursive: true })
-              console.log(`\n##[group]${tree} ${args[0]} ${i + 1}`)
+              console.log(`\n##[group]${tree} ${i + 1}`)
               const at = Date.now()
               const load = loadavg()[0].toFixed(1)
               const code = await new Promise((done) => {
-                const child = spawn('pnpm', args, {
+                const child = spawn('node', ['scripts/smoke-record-latency-app.mjs', '--cycles', '8'], {
                   cwd: `${process.env.GITHUB_WORKSPACE}/${tree}`,
                   stdio: 'inherit',
                   detached: true,
                   env: { ...process.env, VIDEORC_GPUI_APP_BINARY: `${process.env.GITHUB_WORKSPACE}/${tree}/target/debug/Videorc`, VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }
                 })
-                const late = setTimeout(() => { console.log('OVER 12 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 12 * 60_000)
+                const late = setTimeout(() => { console.log('OVER 6 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 6 * 60_000)
                 child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
                 child.on('close', (c, s) => { clearTimeout(late); done(c ?? s) })
               })
               console.log('##[endgroup]')
-              rows.push(`${code === 0 ? 'PASS' : `FAIL(${code})`} ${tree} ${args[0]} ${i + 1} ${Math.round((Date.now() - at) / 1000)}s load ${load}`)
+              let runs = []
+              try {
+                runs = readdirSync(`${dir}/reports`).filter((f) => f.endsWith('.startup.json')).sort()
+                  .map((f) => JSON.parse(readFileSync(`${dir}/reports/${f}`, 'utf8')).metrics.maxRepeatedFrameRun)
+              } catch {}
+              takes[tree].push(...runs)
+              rows.push(`${tree} ${i + 1} exit ${code} ${Math.round((Date.now() - at) / 1000)}s load ${load} longest still run per take: ${runs.join(' ')}`)
               console.log(`STEP ${rows.at(-1)}`)
             }
           }
           console.log(`\n=== RESULT\n${rows.join('\n')}`)
-          process.exit(rows.some((r) => r.startsWith('FAIL')) ? 1 : 0)
+          for (const tree of ['new', 'old']) {
+            const count = {}
+            for (const n of takes[tree]) count[n] = (count[n] ?? 0) + 1
+            console.log(`TOTAL ${tree} takes ${takes[tree].length} by longest run ${JSON.stringify(count)}`)
+          }
+          // Green only means: measured enough. The numbers above are the answer.
+          process.exit(Math.min(takes.new.length, takes.old.length) < 40 ? 1 : 0)
           JS
           node "$RUNNER_TEMP/turns.mjs"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mac-native-repeat2
+          name: 'mac-still-pictures-${{ matrix.mac }}'
           path: |
             ${{ runner.temp }}/evidence/**/*.json
             ${{ runner.temp }}/evidence/**/*.md
