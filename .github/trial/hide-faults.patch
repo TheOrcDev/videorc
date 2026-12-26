@@ -1,3 +1,23 @@
+diff --git i/crates/videorc-backend/src/compositor.rs w/crates/videorc-backend/src/compositor.rs
+index 50d58f193..ade43c272 100644
+--- i/crates/videorc-backend/src/compositor.rs
++++ w/crates/videorc-backend/src/compositor.rs
+@@ -2476,6 +2476,15 @@ impl CompositorLiveSources {
+     /// The program is covered on that tick, whatever `screen.hide` has got to
+     /// and whatever lock a start holds.
+     fn observe_privacy(&mut self, view: crate::screen_privacy::ScreenPrivacyView) {
++        // Trial fault a: the compositor's own guard is open too.
++        if view.hidden && crate::screen_privacy::trial_fault() == b'a' {
++            if self.privacy_covered_span != Some(view.span) {
++                self.privacy_covered_span = Some(view.span);
++                tracing::warn!("[trial] the compositor draws live pictures while hidden");
++            }
++            self.screen_hidden = false;
++            return;
++        }
+         self.screen_hidden = view.hidden;
+         if !view.hidden || self.privacy_covered_span == Some(view.span) {
+             return;
 diff --git i/crates/videorc-backend/src/preview_screen.rs w/crates/videorc-backend/src/preview_screen.rs
 index f8c7d0dc5..86350df50 100644
 --- i/crates/videorc-backend/src/preview_screen.rs
@@ -34,14 +54,15 @@ index f8c7d0dc5..86350df50 100644
          #[cfg(target_os = "windows")]
          let texture = guard.held_live_d3d11.is_some();
 diff --git i/crates/videorc-backend/src/screen_privacy.rs w/crates/videorc-backend/src/screen_privacy.rs
-index f264bc6c9..c3145e85b 100644
+index f264bc6c9..6dd36c7c7 100644
 --- i/crates/videorc-backend/src/screen_privacy.rs
 +++ w/crates/videorc-backend/src/screen_privacy.rs
-@@ -425,11 +425,18 @@ pub fn admit_screen_frame_at(
+@@ -425,11 +425,19 @@ pub fn admit_screen_frame_at(
      time: ScreenFrameTime,
  ) -> ScreenFrameAdmission {
      if view.hidden {
 +        if trial_fault() == b'a' {
++            tracing::warn!("[trial] a live picture went into the store while hidden");
 +            return ScreenFrameAdmission::Publish;
 +        }
          return frost_or_hold(view, cursor);
@@ -56,12 +77,12 @@ index f264bc6c9..c3145e85b 100644
      match time {
          ScreenFrameTime::Captured(captured_at) if captured_at <= shown_at => {
              ScreenFrameAdmission::Hold
-@@ -449,6 +456,21 @@ pub fn admit_screen_frame_at(
+@@ -449,6 +457,21 @@ pub fn admit_screen_frame_at(
      }
  }
  
 +/// TRIAL ONLY, never merged: the fault this run puts in on purpose. `a`: live
-+/// pictures go out while hidden. `b`: a picture from the hidden span goes out
++/// pictures go out while hidden, past the capture's gate and the compositor's. `b`: a picture from the hidden span goes out
 +/// at the Show.
 +pub fn trial_fault() -> u8 {
 +    static FAULT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();

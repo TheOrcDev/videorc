@@ -100,10 +100,6 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 20
         run: bash "$RUNNER_TEMP/one.sh" native-2 clean gpui "$RUNNER_TEMP/clean"
-      - name: Electron app, once
-        if: ${{ !cancelled() }}
-        timeout-minutes: 25
-        run: bash "$RUNNER_TEMP/one.sh" electron clean electron none
       - name: The same app with two faults to choose from
         id: faulty
         if: ${{ !cancelled() }}

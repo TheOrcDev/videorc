@@ -13,7 +13,9 @@ const outputs = summary.steps?.hide?.outputs ?? {}
 const problems = []
 for (const name of ['recording', 'stream', 'screenFile', 'clip']) {
   const output = outputs[name]
-  const leak = (output?.failures ?? []).some((line) => /show the screen while it was hidden/.test(line))
+  const leak = (output?.failures ?? []).some((line) =>
+    /show the screen while it was hidden/.test(line)
+  )
   const pace = output?.pace
   console.log(
     `    ${name}: ${output ? (output.skipped || output.shed ? 'NOT JUDGED' : output.ok ? 'ok' : 'red') : 'missing'}` +
@@ -32,6 +34,13 @@ if (want === 'clean' && code !== '0') problems.push(`the smoke ended with ${code
 if (want !== 'clean') {
   if (code === '0') problems.push('the smoke passed with a fault in it')
   if (!log.includes(`[trial] Hide screen fault: ${want}`)) problems.push('the fault was not armed')
+  if (want === 'a') {
+    const count = (text) => log.split(text).length - 1
+    const stored = count('a live picture went into the store while hidden')
+    const drawn = count('the compositor draws live pictures while hidden')
+    console.log(`    fault a: ${stored} live pictures into the store, ${drawn} hides drawn live`)
+    if (!stored || !drawn) problems.push('the fault never fired')
+  }
   if (want === 'b' && !log.includes('a picture from the hidden span went out: true'))
     problems.push('the fault never fired')
 }
