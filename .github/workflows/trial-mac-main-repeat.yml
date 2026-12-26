@@ -1,0 +1,96 @@
+# Trial, never merged: two steps of smoke:recording-studio that ended differently on main and 0.40.1, by turns on one Mac.
+name: Trial Mac main repeat
+on:
+  push:
+    branches: [trial/main-mac-repeat]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: ${{ matrix.what }}-${{ matrix.n }}
+    runs-on: macos-15
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        what: [audio, scenes]
+        n: [1, 2]
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: d2720355dfee2a9dfbaf4741b7ad1fbb66361836, path: new }
+      - uses: actions/checkout@v4
+        with: { ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, path: old }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          cd new
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          mkdir -p ../old/vendor/ffmpeg && cp -R vendor/ffmpeg/current ../old/vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - name: Both builds
+        timeout-minutes: 110
+        run: |
+          set -euo pipefail
+          for d in old new; do (cd $d; pnpm install --frozen-lockfile; cargo build -p videorc-backend --bin videorc-backend; pnpm build:native-preview-addon); done
+      - name: By turns, eight times each
+        timeout-minutes: 80
+        env:
+          WHAT: ${{ matrix.what }}
+          EVIDENCE: ${{ runner.temp }}/evidence
+        run: |
+          mkdir -p "$EVIDENCE"
+          for i in 1 2 3 4 5 6 7 8; do
+            order="old new"; [ $((i % 2)) = 0 ] && order="new old"
+            for d in $order; do
+              out="$EVIDENCE/$WHAT-$i-$d"; mkdir -p "$out"; log="$out/log.txt"
+              export VIDEORC_BUNDLED_FFMPEG_PATH="$PWD/$d/vendor/ffmpeg/current/bin/ffmpeg" VIDEORC_BUNDLED_FFPROBE_PATH="$PWD/$d/vendor/ffmpeg/current/bin/ffprobe"
+              export VIDEORC_SMOKE_OUTPUT_DIR="$out" VIDEORC_SMOKE_STATE_DIR="$out"
+              if [ "$WHAT" = audio ]; then set -- node scripts/smoke-system-audio-app.mjs --cases on,stream; else set -- node scripts/smoke-preview-interaction-stress-app.mjs; fi
+              c=0; (cd $d && "$@") > "$log" 2>&1 || c=$?
+              echo "ROUND $i $d exit $c load $(sysctl -n vm.loadavg)"
+              grep -E '^system-audio: +(PASS|FAIL|- )|^- |^Error' "$log" | cut -c1-240 | sed 's/^/    /' || true
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: repeat-${{ matrix.what }}-${{ matrix.n }}
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/log.txt
+          if-no-files-found: warn
+          retention-days: 14
