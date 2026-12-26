@@ -388,6 +388,16 @@ export const HIDE_EDGE_MS = SMART_SCENES_BUDGET.hideLatencyMaxMs
  */
 export const SHOW_EDGE_MS = 50
 export const LOOSE_SHOW_EDGE_MS = 100
+/**
+ * How long the picture from before the hide may stay on air after the press.
+ * Measured: 92 ms at most, and at a loss until the engine gives the chip up.
+ * There it may take what is left of that wait and six pictures more, but never
+ * longer than the longest wait of any version (0.40.1: 500 ms) allows.
+ */
+export const OLD_PICTURE_MS = 300
+export const AFTER_WAIT_MS = 200
+/** The Preview is sampled: its still is seen up to one sample later. */
+export const SAMPLE_MS = 150
 /** No capture and drawing takes longer; more than this is no late timeline. */
 const LAG_MAX_MS = 250
 
@@ -469,6 +479,8 @@ export function judgeOutput({
   const say = (failure) => failures.includes(failure) || failures.push(failure)
   let leakCount = 0
   let frozenHides = 0
+  let lateStills = 0
+  let oldPictureMs = 0
   for (const [index, span] of spans.entries()) {
     const content = hiddenContentVerdict({
       features,
@@ -518,7 +530,7 @@ export function judgeOutput({
       span.showAtMs + LOOSE_SHOW_EDGE_MS * 3,
       spans[index + 1]?.gateAtMs ?? Number.POSITIVE_INFINITY
     )
-    const covered = features.some(
+    const firstStill = features.find(
       (feature) =>
         isStill(feature) &&
         onAirAt(feature) >= span.gateAtMs - LOOSE_SHOW_EDGE_MS &&
@@ -526,14 +538,12 @@ export function judgeOutput({
     )
     // A short hide can lie in the moment in which the engine waits for a lost
     // chip and draws nothing. Then one picture from before it stands still.
-    const waited = stalls.some(
-      (stall) => stall.fromMs < span.showAtMs && stall.toMs > span.gateAtMs
-    )
+    const stall = stalls.find(({ fromMs, toMs }) => fromMs < span.showAtMs && toMs > span.gateAtMs)
     const onAir = features.filter(
       (feature) => onAirAt(feature) >= span.gateAtMs + 34 && onAirAt(feature) < span.showAtMs
     )
     const frozen =
-      waited &&
+      stall != null &&
       onAir.every(
         (feature) =>
           pictureKey(feature) === pictureKey(onAir[0]) &&
@@ -541,8 +551,23 @@ export function judgeOutput({
           unwrapContentClockMs(feature.contentMs, span.gateAtMs) < span.gateAtMs
       )
     // Two samples may lie further apart than a quick hide is long.
-    if (!covered && quick && frozen) frozenHides += 1
-    else if (!covered && !(quick && sampled)) say(`hide ${index + 1} has no still`)
+    if (!firstStill && quick && frozen) frozenHides += 1
+    else if (!firstStill && !(quick && sampled)) say(`hide ${index + 1} has no still`)
+    if (firstStill || frozen) {
+      const from = hiddenFromStart ? Math.max(span.gateAtMs, onAirAt(features[0])) : span.gateAtMs
+      const stayedMs = Math.max(0, (firstStill ? onAirAt(firstStill) : span.showAtMs) - from)
+      const usualMs = OLD_PICTURE_MS + (sampled ? SAMPLE_MS : 0)
+      const waitMs = stall
+        ? Math.min(stall.toMs - from, OLD_LOSS_WAIT_MS) + AFTER_WAIT_MS + (sampled ? SAMPLE_MS : 0)
+        : 0
+      const allowedMs = Math.max(usualMs, waitMs)
+      oldPictureMs = Math.max(oldPictureMs, Math.round(stayedMs))
+      if (stayedMs > allowedMs)
+        say(
+          `the picture from before hide ${index + 1} stayed on air ${Math.round(stayedMs)} ms after the press (allowed ${Math.round(allowedMs)})`
+        )
+      else if (stayedMs > usualMs) lateStills += 1
+    }
     // The judge was blind, or an old picture came back: about the whole file.
     for (const failure of content.failures) if (!/while it was hidden/.test(failure)) say(failure)
   }
@@ -571,6 +596,10 @@ export function judgeOutput({
     leaks: leakCount,
     /** Quick hides without a still, because the engine waited for the lost chip. */
     frozenHides,
+    /** Hides whose still came late, within the limit, because of such a wait. */
+    lateStills,
+    /** The longest time a picture from before a hide stayed on air after the press. */
+    oldPictureMs,
     provenAtShow: [...proven],
     /** How the file ends, for one that ended early. */
     endsHidden: last != null && isStill(last),
@@ -590,7 +619,7 @@ export function judgeOutput({
  * was on air instead, although nothing in it was drawn while hidden.
  */
 export const isPrivacyFailure = (failure) =>
-  /while (it|the screen) was hidden|inside the frost|hidden picture moved|no frosted frame|first frosted frame|the frost lasts|has no still|no picture of the hidden time|ran backwards/.test(
+  /while (it|the screen) was hidden|inside the frost|hidden picture moved|no frosted frame|first frosted frame|the frost lasts|has no still|stayed on air|no picture of the hidden time|ran backwards/.test(
     failure
   )
 
@@ -662,7 +691,19 @@ export function runVerdict({ wanted, takesPerCase, takes, without = [] }) {
     const red = own.filter((take) => take.verdict.red)
     const { needs } = HIDE_CASES[name]
     const cannot = needs != null && own.some((take) => take.verdict.lacks === needs)
+    const longest = Object.fromEntries(
+      OUTPUTS.map((output) => [
+        output,
+        Math.max(0, ...good.map((take) => take.outputs[output]?.oldPictureMs ?? 0))
+      ])
+    )
+    const late = good.filter((take) =>
+      Object.values(take.outputs).some((output) => output.lateStills || output.frozenHides)
+    ).length
     const row = {
+      /** Counted takes in which the still came late or not at all, for a lost chip. */
+      late,
+      oldPictureMs: longest,
       /** Counted takes in which a picture from before the show came on air, proven. */
       proven: good.filter((take) =>
         Object.values(take.outputs).some((output) => output.provenAtShow?.length)
@@ -686,7 +727,7 @@ export function runVerdict({ wanted, takesPerCase, takes, without = [] }) {
       failures.push(
         `${name}: only ${good.length} of ${takesPerCase} takes count (last: ${own.at(-1)?.verdict.repeat ?? 'none ran'})`
       )
-    } else row.state = 'green'
+    } else row.state = late ? 'late still' : 'green'
     if (without.includes(needs) && good.length)
       failures.push(`${name}: the engine did ${ABILITIES[needs]}, --without ${needs} is wrong`)
     cases[name] = row
@@ -738,6 +779,13 @@ export function resultLines({ verdict, desktop, engine, dated = null }) {
     lines.push(
       `${row.state.toUpperCase().padEnd(12)} ${HIDE_CASES[name].title}: ${row.counted} takes count, ${row.repeated} repeated. ${row.proven} of them with a picture from before the show on air, each one proven`
     )
+  for (const [name, row] of Object.entries(verdict.cases)) {
+    if (!row.late) continue
+    const each = Object.entries(row.oldPictureMs).map(([output, ms]) => `${output} ${ms}`)
+    lines.push(
+      `LATE STILL, not plain green: ${HIDE_CASES[name].title}, in ${row.late} takes. The engine waited for the lost chip, so the picture from before Hide stayed on air after the press, at most (ms): ${each.join(', ')}. No picture drawn after Hide followed it.`
+    )
+  }
   for (const [name, row] of Object.entries(verdict.outputs))
     lines.push(
       `${name}: ${row.judged} pictures judged, ${row.hiddenPictures} of them hidden${

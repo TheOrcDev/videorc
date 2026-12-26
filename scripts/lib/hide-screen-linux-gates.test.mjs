@@ -648,6 +648,38 @@ test('a picture that shows a time after the show was not on air before it', () =
     assert.match(judge(contentMs, 7000).join(), /on air while the screen/)
 })
 
+test('the picture from before a hide may stay only as long as the engine waits', () => {
+  const last = {
+    ...before,
+    contentMs: (Math.floor((T0 + 2960) / 8) * 8) % CONTENT_CLOCK_PERIOD_MS
+  }
+  const until = (ms, stall) =>
+    judgeOutput({
+      ...pictures({
+        change: ({ at, live }) => (at >= 2970 && at < 3000 + ms ? { ...live, ...last } : null)
+      }),
+      offsetMs: T0,
+      stalls: stall ? [{ fromMs: T0 + stall[0], toMs: T0 + stall[1] }] : []
+    })
+  assert.deepEqual(until(200).failures, [])
+  assert.match(until(400).failures.join(), /stayed on air 4\d\d ms after the press .allowed 300/)
+  const late = until(450, [2950, 3450])
+  assert.deepEqual([late.failures, late.lateStills], [[], 1])
+  assert.ok(late.oldPictureMs >= 450 && late.oldPictureMs <= 484, `${late.oldPictureMs} ms`)
+  assert.match(until(900, [2950, 3450]).failures.join(), /stayed on air/)
+  // A wait of seconds excuses no picture that stands for seconds.
+  assert.match(until(900, [2950, 7950]).failures.join(), /allowed 700/)
+  const missed = { hit: false, why: 'the chip was lost to something else' }
+  const red = takeVerdict({ moment: missed, outputs: { ...all(), clip: until(400) } })
+  assert.equal(red.red, true)
+  // It is never told as plain green.
+  const take = { case: 'lost-at-hide', verdict: { ok: true }, outputs: all(late) }
+  const verdict = runVerdict({ wanted: ['lost-at-hide'], takesPerCase: 1, takes: [take] })
+  assert.deepEqual([verdict.ok, verdict.cases['lost-at-hide'].state], [true, 'late still'])
+  const said = resultLines({ verdict, desktop: 'KDE', engine: 'x' }).join('\n')
+  assert.match(said, /LATE STILL, not plain green: .* recording 4\d\d, stream 4\d\d/)
+})
+
 test('a take counts only when the desktop said what was on the screen at every show', () => {
   const said = [6950, 6985, 7020, 7055].map((at, n) => ({
     seq: n + 5,
