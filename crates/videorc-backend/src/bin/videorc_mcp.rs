@@ -58,6 +58,14 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 const REFUSED_WAIT: Duration = Duration::from_secs(5);
 /// `tools/list` from the app answers fast or falls back to the catalog.
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// Requests whose headers + body exceed this threshold send
+/// `Expect: 100-continue` so an early `401`/`503` from the backend's auth
+/// guard never collides with unread body bytes in Hyper's 8 KiB read buffer
+/// (which causes Windows loopback `WSAECONNRESET 10054`).
+const EXPECT_CONTINUE_THRESHOLD: usize = 4 * 1024;
+const EXPECT_CONTINUE_WAIT: Duration = Duration::from_millis(500);
 const MACOS_BUNDLE_ID: &str = "dev.theorcdev.videorc";
 
 const TURN_ON_AGENTS: &str = "Turn on Agents in Videorc → Settings → Remote.";
@@ -406,8 +414,195 @@ fn open_videorc() -> Result<(), String> {
         .map_err(|error| format!("Couldn't open Videorc: {error}"))
 }
 
+// ---------------------------------------------------------------------------
+// Loopback HTTP/1.1 client on hyper (no TLS / reqwest / h2 overhead)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct LoopbackResponse {
+    status: u16,
+    content_type: String,
+    body: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PostError {
+    Connect,
+    Timeout,
+    /// The server sent 2xx response headers (so the action may already have
+    /// run) and the connection broke before the full body arrived. Mapped to
+    /// `NO_ANSWER` rather than "Couldn't reach Videorc" so an agent does not
+    /// repeat a side-effecting call.
+    TruncatedBody,
+    Other(String),
+}
+
+/// Request body with an exact `Content-Length` that optionally waits for an
+/// HTTP `100 Continue` signal (or `EXPECT_CONTINUE_WAIT`) before releasing its
+/// bytes. If the server answers `401`/`503` immediately after reading headers,
+/// hyper completes `send_request` and drops this body without ever writing the
+/// payload to the TCP socket.
+struct DeferredBody {
+    body: Option<hyper::body::Bytes>,
+    wait: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
+}
+
+impl hyper::body::Body for DeferredBody {
+    type Data = hyper::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(wait) = self.wait.as_mut() {
+            match wait.as_mut().poll(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(()) => self.wait = None,
+            }
+        }
+        std::task::Poll::Ready(self.body.take().map(|b| Ok(hyper::body::Frame::data(b))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_none()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.body.as_ref().map_or(0, |b| b.len() as u64))
+    }
+}
+
+async fn post_loopback(
+    port: u16,
+    token: &str,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<LoopbackResponse, PostError> {
+    post_loopback_with_max_body(port, token, body, timeout, MAX_HTTP_BODY_BYTES).await
+}
+
+async fn post_loopback_with_max_body(
+    port: u16,
+    token: &str,
+    body: &[u8],
+    timeout: Duration,
+    max_body_bytes: usize,
+) -> Result<LoopbackResponse, PostError> {
+    use http_body_util::{BodyExt, Limited};
+
+    let other = |error: &dyn std::fmt::Display| {
+        PostError::Other(format!("Couldn't reach Videorc: {error}"))
+    };
+    let estimated_head_bytes = 220 + token.len();
+    let use_expect_continue = !body.is_empty()
+        && estimated_head_bytes.saturating_add(body.len()) > EXPECT_CONTINUE_THRESHOLD;
+
+    let mut builder = hyper::Request::post("/mcp")
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", BACKEND_PROTOCOL_VERSION)
+        .header("authorization", format!("Bearer {token}"))
+        .header("connection", "close");
+
+    let (deferred_body, continue_tx) = if use_expect_continue {
+        builder = builder.header("expect", "100-continue");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let wait = Box::pin(async move {
+            let _ = tokio::time::timeout(EXPECT_CONTINUE_WAIT, rx).await;
+        });
+        (
+            DeferredBody {
+                body: Some(hyper::body::Bytes::copy_from_slice(body)),
+                wait: Some(wait),
+            },
+            Some(Arc::new(std::sync::Mutex::new(Some(tx)))),
+        )
+    } else {
+        (
+            DeferredBody {
+                body: (!body.is_empty()).then(|| hyper::body::Bytes::copy_from_slice(body)),
+                wait: None,
+            },
+            None,
+        )
+    };
+
+    let mut request = builder.body(deferred_body).map_err(|error| other(&error))?;
+    if let Some(tx_slot) = continue_tx {
+        hyper::ext::on_informational(&mut request, move |res| {
+            if res.status().as_u16() == 100
+                && let Some(tx) = tx_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+            {
+                let _ = tx.send(());
+            }
+        });
+    }
+
+    let work = async {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|_| PostError::Connect)?;
+        let _ = stream.set_nodelay(true);
+        let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+            .max_buf_size(MAX_HTTP_HEADER_BYTES)
+            .handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .map_err(|error| other(&error))?;
+        let driver = tokio::spawn(connection);
+        let answer = async {
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| other(&error))?;
+            let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            // Non-2xx answers (`401`, `503`, `421`, …) map directly from their
+            // status code without reading the body, so a cut-off error body
+            // cannot mask `BAD_TOKEN` or `TURN_ON_AGENTS`.
+            if !(200..300).contains(&status) {
+                return Ok(LoopbackResponse {
+                    status,
+                    content_type,
+                    body: String::new(),
+                });
+            }
+            let bytes = Limited::new(response.into_body(), max_body_bytes)
+                .collect()
+                .await
+                .map_err(|error| {
+                    if error.is::<http_body_util::LengthLimitError>() {
+                        other(&error)
+                    } else {
+                        PostError::TruncatedBody
+                    }
+                })?
+                .to_bytes();
+            Ok(LoopbackResponse {
+                status,
+                content_type,
+                body: String::from_utf8_lossy(&bytes).into_owned(),
+            })
+        }
+        .await;
+        driver.abort();
+        answer
+    };
+    tokio::time::timeout(timeout, work)
+        .await
+        .unwrap_or(Err(PostError::Timeout))
+}
+
 struct Bridge {
-    client: reqwest::Client,
     discovery: PathBuf,
     token: Option<String>,
     /// Started after the first call that reached the listener.
@@ -493,29 +688,14 @@ impl Bridge {
             return None;
         };
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let http = self
-            .client
-            .post(format!("http://127.0.0.1:{port}/mcp"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", BACKEND_PROTOCOL_VERSION)
-            .bearer_auth(token)
-            .timeout(LIST_TIMEOUT)
-            .body(request.to_string())
-            .send()
+        let http = post_loopback(port, token, request.to_string().as_bytes(), LIST_TIMEOUT)
             .await
             .ok()?;
-        if !http.status().is_success() {
+        if !(200..300).contains(&http.status) {
             return None;
         }
-        let content_type = http
-            .headers()
-            .get("content-type")
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let body = http.text().await.ok()?;
-        answer_in_body(&content_type, &body, &id).filter(|message| message.get("result").is_some())
+        answer_in_body(&http.content_type, &http.body, &id)
+            .filter(|message| message.get("result").is_some())
     }
 
     async fn post(
@@ -523,7 +703,7 @@ impl Bridge {
         port: u16,
         token: &str,
         message: &Value,
-    ) -> Result<reqwest::Response, String> {
+    ) -> Result<LoopbackResponse, String> {
         self.post_within(port, token, message, CALL_TIMEOUT).await
     }
 
@@ -533,25 +713,13 @@ impl Bridge {
         token: &str,
         message: &Value,
         timeout: Duration,
-    ) -> Result<reqwest::Response, String> {
-        self.client
-            .post(format!("http://127.0.0.1:{port}/mcp"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .header("mcp-protocol-version", BACKEND_PROTOCOL_VERSION)
-            .bearer_auth(token)
-            .timeout(timeout)
-            .body(message.to_string())
-            .send()
+    ) -> Result<LoopbackResponse, String> {
+        post_loopback(port, token, message.to_string().as_bytes(), timeout)
             .await
-            .map_err(|error| {
-                if error.is_connect() {
-                    "connect".to_string()
-                } else if error.is_timeout() {
-                    NO_ANSWER.to_string()
-                } else {
-                    format!("Couldn't reach Videorc: {error}")
-                }
+            .map_err(|error| match error {
+                PostError::Connect => "connect".to_string(),
+                PostError::Timeout | PostError::TruncatedBody => NO_ANSWER.to_string(),
+                PostError::Other(message) => message,
             })
     }
 
@@ -573,30 +741,22 @@ impl Bridge {
                 .await;
             match answer {
                 Ok(http) => {
-                    let status = http.status();
-                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                    if http.status == 401 {
                         return response(&id, refusal(BAD_TOKEN));
                     }
                     // Agents was turned off while this connection was open.
-                    if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    if http.status == 503 {
                         return response(&id, refusal(TURN_ON_AGENTS));
                     }
-                    let content_type = http
-                        .headers()
-                        .get("content-type")
-                        .and_then(|value| value.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let body = http.text().await.unwrap_or_default();
-                    if !status.is_success() {
+                    if !(200..300).contains(&http.status) {
                         return response(
                             &id,
-                            refusal(&format!("Videorc answered {}.", status.as_u16())),
+                            refusal(&format!("Videorc answered {}.", http.status)),
                         );
                     }
                     self.start_heartbeat(port, token.clone()).await;
                     self.tell_list_changed();
-                    return match answer_in_body(&content_type, &body, &id) {
+                    return match answer_in_body(&http.content_type, &http.body, &id) {
                         Some(message) => message,
                         None => response(&id, refusal(NO_ANSWER)),
                     };
@@ -709,7 +869,6 @@ async fn handle(bridge: Arc<Bridge>, message: Value) -> Option<Value> {
 #[tokio::main]
 async fn main() {
     let bridge = Arc::new(Bridge {
-        client: reqwest::Client::new(),
         discovery: discovery_path(&env_var, &home_dir()),
         token: env_var("VIDEORC_AGENT_TOKEN"),
         heartbeat: tokio::sync::Mutex::new(false),
@@ -956,9 +1115,374 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_http_handles_chunked_eof_crlf_and_timeouts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Header-injection protection on the Bearer token.
+        let err = post_loopback(1, "bad\r\nX-Inject: 1", b"{}", Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PostError::Other(_)));
+
+        // Chunked SSE response over real loopback TCP.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let sse = "data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"ok\":true}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{sse}\r\n0\r\n\r\n",
+                sse.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let resp = post_loopback(port, "tok", b"{}", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            answer_in_body(&resp.content_type, &resp.body, &json!(9)).unwrap()["result"]["ok"],
+            true
+        );
+
+        // Connection-close response without Content-Length.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{}}")
+                .await
+                .unwrap();
+        });
+        let resp = post_loopback(port, "tok", b"{}", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert!(answer_in_body(&resp.content_type, &resp.body, &json!(10)).is_some());
+
+        // Timeout maps to PostError::Timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let err = post_loopback(port, "tok", b"{}", Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(err, PostError::Timeout);
+
+        // A newline-less header flood stops at MAX_HTTP_HEADER_BYTES.
+        // Read the small request first and hold the socket open until the
+        // client closes so Windows does not send TCP RST (10054) before the
+        // client drains the flood.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let flood = vec![b'A'; MAX_HTTP_HEADER_BYTES * 2];
+            let _ = socket.write_all(&flood).await;
+            let _ = socket.read(&mut req).await;
+        });
+        let err = post_loopback(port, "tok", b"{}", Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PostError::Other(_)), "{err:?}");
+
+        // Response body exceeding max_body_bytes is rejected cleanly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = socket.read(&mut req).await;
+            let body = vec![b'z'; 2048];
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        });
+        let err = post_loopback_with_max_body(port, "tok", b"{}", Duration::from_secs(2), 1024)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PostError::Other(_)), "{err:?}");
+
+        // Server reads only headers (like axum's guard()), answers 401 and
+        // immediately closes without reading a 200 KB body. Because
+        // post_loopback sends Expect: 100-continue and gates body writes, zero
+        // unread body bytes sit in the server's receive buffer on Windows.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for _ in 0..20 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut head_buf = Vec::new();
+                    let mut tmp = [0u8; 512];
+                    while !head_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        head_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let big_body = vec![b'x'; 200 * 1024];
+        for _ in 0..20 {
+            let resp = post_loopback(port, "revoked", &big_body, Duration::from_secs(2))
+                .await
+                .expect("early 401 must be read reliably on Windows and Unix");
+            assert_eq!(resp.status, 401);
+        }
+
+        // Body just under 8 KiB (headers + body > Hyper's 8 KiB read buffer)
+        // must also send Expect: 100-continue and read an early 401 cleanly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head_buf = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !head_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                head_buf.extend_from_slice(&tmp[..n]);
+            }
+            let head_str = String::from_utf8_lossy(&head_buf).to_ascii_lowercase();
+            assert!(
+                head_str.contains("expect: 100-continue\r\n"),
+                "expected Expect header for 7900-byte body, got:\n{head_str}"
+            );
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        });
+        let near_8k_body = vec![b'y'; 7900];
+        let resp = post_loopback(port, "revoked", &near_8k_body, Duration::from_secs(2))
+            .await
+            .expect("7900-byte early 401 must use Expect: 100-continue");
+        assert_eq!(resp.status, 401);
+
+        // Large body with 100 Continue -> 200 OK delivers the full 200 KB body
+        // without waiting for EXPECT_CONTINUE_WAIT.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expected_len = big_body.len();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let head_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                head_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head_str = String::from_utf8_lossy(&head_buf[..head_end]).to_ascii_lowercase();
+            assert!(
+                head_str.contains("expect: 100-continue\r\n"),
+                "expected Expect header, got:\n{head_str}"
+            );
+            socket
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .unwrap();
+            let mut body_received = head_buf.len() - head_end;
+            let mut chunk = [0u8; 16 * 1024];
+            while body_received < expected_len {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                body_received += n;
+            }
+            assert_eq!(body_received, expected_len);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let started = Instant::now();
+        let resp = post_loopback(port, "tok", &big_body, Duration::from_secs(2))
+            .await
+            .expect("100-continue 200 KB upload must succeed");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "{}");
+        assert!(
+            started.elapsed() < EXPECT_CONTINUE_WAIT,
+            "100 Continue should release the body immediately, took {:?}",
+            started.elapsed()
+        );
+
+        // Large body to a server that ignores Expect: 100-continue still succeeds
+        // after EXPECT_CONTINUE_WAIT.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let head_end = loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                head_buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let mut body_received = head_buf.len() - head_end;
+            let mut chunk = [0u8; 16 * 1024];
+            while body_received < expected_len {
+                let n = socket.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                body_received += n;
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let resp = post_loopback(port, "tok", &big_body, Duration::from_secs(2))
+            .await
+            .expect("200 KB upload without 100 Continue must still succeed");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, "{}");
+
+        // Interim 100 Continue + bodiless 204 returns immediately without EOF.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 256];
+            let _ = socket.read(&mut req).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n")
+                .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let resp = post_loopback(port, "tok", b"{}", Duration::from_millis(400))
+            .await
+            .expect("204 must not wait for EOF");
+        assert_eq!(resp.status, 204);
+        assert!(resp.body.is_empty());
+
+        // Malformed Content-Length and bad chunk framing are rejected by hyper.
+        for bad_raw in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello"[..],
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 256];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(bad_raw).await;
+                let _ = socket.shutdown().await;
+            });
+            let err = post_loopback(port, "tok", b"{}", Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PostError::Other(_)), "{err:?}");
+        }
+
+        // A 2xx response whose body is cut off (or malformed mid-body) after
+        // headers arrived maps to TruncatedBody -> NO_ANSWER, never "Couldn't
+        // reach Videorc", because the action may already have run.
+        for truncated_200 in [
+            &b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"jsonrpc\":"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX\r\n0\r\n\r\n"[..],
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 256];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(truncated_200).await;
+                let _ = socket.shutdown().await;
+            });
+            let err = post_loopback(port, "tok", b"{}", Duration::from_secs(2))
+                .await
+                .unwrap_err();
+            assert_eq!(err, PostError::TruncatedBody);
+        }
+
+        // End-to-end through Bridge::forward: a cut-off 200 body produces
+        // NO_ANSWER ("Videorc didn't answer in time."), and cut-off 401/503
+        // bodies still preserve BAD_TOKEN / TURN_ON_AGENTS.
+        let dir = std::env::temp_dir().join(format!("videorc-mcp-trunc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let discovery = dir.join("agents.json");
+        let call = json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": { "name": "notify", "arguments": { "message": "hi" } } });
+        for (raw_response, expected_text) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n{\"partial\":"[..],
+                NO_ANSWER,
+            ),
+            (
+                &b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 100\r\n\r\n"[..],
+                BAD_TOKEN,
+            ),
+            (
+                &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100\r\n\r\n"[..],
+                TURN_ON_AGENTS,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 512];
+                let _ = socket.read(&mut req).await;
+                let _ = socket.write_all(raw_response).await;
+                let _ = socket.shutdown().await;
+            });
+            std::fs::write(
+                &discovery,
+                json!({ "protocol": 1, "pid": std::process::id(), "enabled": true, "port": port })
+                    .to_string(),
+            )
+            .unwrap();
+            let bridge = Arc::new(Bridge {
+                discovery: discovery.clone(),
+                token: Some("tok".to_string()),
+                heartbeat: tokio::sync::Mutex::new(true),
+                served_offline: std::sync::atomic::AtomicBool::new(false),
+                notify: std::sync::Mutex::new(None),
+            });
+            let answer = handle(bridge, call.clone()).await.unwrap();
+            assert_eq!(answer["result"]["isError"], true);
+            assert_eq!(answer["result"]["content"][0]["text"], expected_text);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn the_bridge_answers_offline_and_forwards_calls() {
         let bridge = Arc::new(Bridge {
-            client: reqwest::Client::new(),
             discovery: PathBuf::from("/nonexistent/agents.json"),
             token: None,
             heartbeat: tokio::sync::Mutex::new(false),
@@ -1083,7 +1607,6 @@ mod tests {
         .unwrap();
         let call = json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "notify", "arguments": { "message": "hi" } } });
         let good = Arc::new(Bridge {
-            client: reqwest::Client::new(),
             discovery: discovery.clone(),
             token: Some("vrc_agent_good".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
@@ -1104,7 +1627,6 @@ mod tests {
         assert_eq!(listed["id"], 6);
         assert_eq!(listed["result"]["content"][0]["text"], "Done.");
         let bad = Arc::new(Bridge {
-            client: reqwest::Client::new(),
             discovery: discovery.clone(),
             token: Some("vrc_agent_bad".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
@@ -1136,7 +1658,6 @@ mod tests {
         )
         .unwrap();
         let off = Arc::new(Bridge {
-            client: reqwest::Client::new(),
             discovery: discovery.clone(),
             token: Some("vrc_agent_good".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
@@ -1160,7 +1681,6 @@ mod tests {
         )
         .unwrap();
         let refused = Arc::new(Bridge {
-            client: reqwest::Client::new(),
             discovery: discovery.clone(),
             token: Some("vrc_agent_good".to_string()),
             heartbeat: tokio::sync::Mutex::new(true),
