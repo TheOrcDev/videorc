@@ -190,8 +190,6 @@ const RAW_VIDEO_FIFO_WRITE_STALL_TOLERANCE: Duration = Duration::from_secs(10);
 const RAW_VIDEO_FIFO_WRITE_STALL_TOLERANCE: Duration = FIFO_FRAME_WRITE_HARD_TIMEOUT;
 const RAW_VIDEO_FIFO_STARTUP_PRIME_TIMEOUT: Duration = Duration::from_millis(2500);
 #[cfg(target_os = "windows")]
-const WINDOWS_D3D11_GENERATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
-#[cfg(target_os = "windows")]
 const WINDOWS_D3D11_GENERATION_RECOVERY_POLL: Duration = Duration::from_millis(50);
 /// Cadence of the encoder drain's bounded wait for a freshly published
 /// primary frame. Small enough to drain two-frame pump bursts within one
@@ -8954,7 +8952,7 @@ impl WindowsD3d11AcceptedInputs {
     /// first, or a recovery loses it from the take.
     fn adopt_generation(&mut self, generation: Option<WindowsD3d11GenerationAcceptedInputs>) {
         self.collect_generation();
-        self.header.restarted = self.generation.is_some();
+        self.header.restarted = self.header.known.is_some();
         self.generation = generation;
     }
 
@@ -9563,26 +9561,14 @@ fn wait_for_windows_d3d11_generation_replacement(
     cause: String,
 ) -> Result<Option<WindowsD3d11EncoderTicketSourceSnapshot>, String> {
     let generation = current.generation();
-    let stopped = |why: String| {
-        tracing::error!(role = ?current.role, generation, cause, why, "D3D11 writer ends");
-        Err(crate::recording::GRAPHICS_CHIP_STOPPED.to_string())
-    };
-    if let Err(refusal) = current.may_restart() {
-        return stopped(refusal.to_string());
+    let waiting_since = *recovery_wait_started_at.get_or_insert_with(Instant::now);
+    if let Err(refusal) = current.wait_for_restart(waiting_since) {
+        tracing::error!(role = ?current.role, generation, cause, %refusal, "D3D11 writer ends");
+        return Err(crate::recording::GRAPHICS_CHIP_STOPPED.to_string());
     }
-    let recovery_started_at = recovery_wait_started_at.get_or_insert_with(Instant::now);
-    if recovery_started_at.elapsed() >= WINDOWS_D3D11_GENERATION_RECOVERY_TIMEOUT {
-        return stopped("no restart came in time".to_string());
-    }
-    let Some(replacement) =
-        input.wait_for_generation_change(generation, WINDOWS_D3D11_GENERATION_RECOVERY_POLL)
-    else {
-        return Ok(None);
-    };
-    match validate_windows_d3d11_encoder_input(&replacement) {
-        Ok(()) => Ok(Some(replacement)),
-        Err(error) => stopped(error),
-    }
+    // The successor's start checked its encoders. One that died since fails
+    // the next poll, and the monitor decides about it as about any other.
+    Ok(input.wait_for_generation_change(generation, WINDOWS_D3D11_GENERATION_RECOVERY_POLL))
 }
 
 #[cfg(target_os = "windows")]

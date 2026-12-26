@@ -1,9 +1,9 @@
 //! When a take on the Windows graphics chip may restart its chip session.
 //!
-//! The monitor makes the restart, and each encoder writer decides whether to
-//! wait for it. They notice one failure at different moments, so they ask one
-//! shared ledger, and the first answer about a failed generation is the answer
-//! for everyone. With a rule each, one could give up while another restarts.
+//! The monitor alone decides about a failed generation and restarts it. The
+//! encoder writers only wait, and they and the monitor share one ledger: a
+//! writer that gives up writes that down, so no restart is installed for an
+//! output that has already ended, and none ends while its restart succeeds.
 
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -13,32 +13,55 @@ use std::time::{Duration, Instant};
 pub(crate) const GOOD_FOR: Duration = Duration::from_secs(60);
 /// A broken driver must end a take at some point, not stutter for ever.
 pub(crate) const RESTARTS_PER_TAKE: u8 = 5;
-/// How long a restart asks for a free encoder. The writers wait eight seconds
-/// for the whole restart.
+/// How long one restart asks for free encoders, all of them together.
 pub(crate) const BUSY_ENCODER_LIMIT: Duration = Duration::from_secs(5);
+/// How long a writer that gets only errors waits for the monitor to notice. A
+/// silent chip takes it three questions of two seconds.
+const NOTICE_LIMIT: Duration = Duration::from_secs(8);
+/// How long the writers wait for a restart once it runs. Its slowest steps, on
+/// a chip that hangs: ending the old session 3 s, the encoders 9 s, the first
+/// pictures 4 s, the Preview 4 s.
+const RESTART_LIMIT: Duration = Duration::from_secs(20);
 const ASK_AGAIN_AFTER: Duration = Duration::from_millis(250);
 
-/// What stopped the chip session, if anything did: the chip is gone, the
-/// drawing stopped, or an encoder died. A dead encoder alone looks healthy
-/// from everywhere else: the chip still draws, and only its output ends.
+/// What stopped a chip session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChipFailure {
+    /// The chip is gone, silent, or draws no more: every output ends.
+    Session(String),
+    /// One encoder died. It looks healthy from everywhere else: the chip
+    /// still draws, and only this encoder's output ends.
+    Encoder(String),
+}
+
+impl std::fmt::Display for ChipFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Session(why) | Self::Encoder(why)) = self;
+        formatter.write_str(why)
+    }
+}
+
 pub(crate) fn chip_failure(
     device_loss_code: Option<i32>,
     drawing: Option<&str>,
     encoder: Option<&str>,
-) -> Option<String> {
-    drawing.or(encoder).map(str::to_string).or_else(|| {
-        device_loss_code.map(|code| format!("the graphics chip was lost ({code:#010x})"))
-    })
+) -> Option<ChipFailure> {
+    drawing
+        .map(str::to_string)
+        .or_else(|| {
+            device_loss_code.map(|code| format!("the graphics chip was lost ({code:#010x})"))
+        })
+        .map(ChipFailure::Session)
+        .or_else(|| encoder.map(|why| ChipFailure::Encoder(why.to_string())))
 }
 
 /// Asks again for an encoder while the chip has none free: the check that runs
 /// in a session's first seconds holds one for a moment.
 pub(crate) fn once_an_encoder_is_free<T, E: std::fmt::Display>(
-    limit: Duration,
+    deadline: Instant,
     stopped: impl Fn() -> bool,
     mut create: impl FnMut() -> Result<T, E>,
 ) -> Result<T, E> {
-    let deadline = Instant::now() + limit;
     loop {
         match create() {
             Err(error)
@@ -154,6 +177,8 @@ pub(crate) enum RestartRefusal {
     TooMany,
     /// A restart was tried and did not work.
     RestartFailed,
+    /// A writer waited as long as it could.
+    TooLate,
 }
 
 impl std::fmt::Display for RestartRefusal {
@@ -169,16 +194,37 @@ impl std::fmt::Display for RestartRefusal {
                 "it already restarted {RESTARTS_PER_TAKE} times in this take"
             ),
             Self::RestartFailed => formatter.write_str("its restart did not work"),
+            Self::TooLate => formatter.write_str("no restart came in time"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Restarting { since: Instant },
+    Restarted,
+    Refused(RestartRefusal),
 }
 
 #[derive(Debug, Default)]
 struct Ledger {
     restarts: u8,
     running_since: Option<Instant>,
-    /// The newest failed generation and what was decided about it.
-    decided: Option<(u64, Result<(), RestartRefusal>)>,
+    /// The newest failed generation and what became of it.
+    decided: Option<(u64, Decision)>,
+}
+
+impl Ledger {
+    fn decision(&self, generation: u64) -> Option<Decision> {
+        self.decided
+            .filter(|(decided, _)| *decided == generation)
+            .map(|(_, decision)| decision)
+    }
+
+    fn refuse(&mut self, generation: u64, refusal: RestartRefusal) -> RestartRefusal {
+        self.decided = Some((generation, Decision::Refused(refusal)));
+        refusal
+    }
 }
 
 /// One per take, shared by its monitor and its writers.
@@ -186,40 +232,87 @@ struct Ledger {
 pub(crate) struct RestartLedger(Arc<Mutex<Ledger>>);
 
 impl RestartLedger {
-    /// `generation` failed: may it be restarted?
-    pub(crate) fn may_restart(&self, generation: u64, now: Instant) -> Result<(), RestartRefusal> {
+    /// The monitor: `generation` failed and a restart begins, if it may.
+    pub(crate) fn begin(&self, generation: u64, now: Instant) -> Result<(), RestartRefusal> {
         let mut ledger = self.lock();
-        if let Some((decided, answer)) = ledger.decided
-            && decided == generation
-        {
-            return answer;
+        if let Some(Decision::Refused(refusal)) = ledger.decision(generation) {
+            return Err(refusal);
         }
-        let answer = if ledger.restarts >= RESTARTS_PER_TAKE {
-            Err(RestartRefusal::TooMany)
-        } else if ledger
+        if ledger.restarts >= RESTARTS_PER_TAKE {
+            return Err(ledger.refuse(generation, RestartRefusal::TooMany));
+        }
+        if ledger
             .running_since
             .is_some_and(|since| now.saturating_duration_since(since) < GOOD_FOR)
         {
-            Err(RestartRefusal::FailedAgain)
-        } else {
-            Ok(())
-        };
-        ledger.decided = Some((generation, answer));
-        answer
+            return Err(ledger.refuse(generation, RestartRefusal::FailedAgain));
+        }
+        ledger.decided = Some((generation, Decision::Restarting { since: now }));
+        Ok(())
     }
 
-    /// The restart of `failed_generation` works: its successor draws now.
-    pub(crate) fn restarted(&self, failed_generation: u64, now: Instant) {
+    /// The monitor: the successor of `failed_generation` works. Asked before
+    /// any writer gets it, so a writer finds the count and the clock right if
+    /// the successor fails at once. Refused when a writer gave up meanwhile.
+    pub(crate) fn restarted(
+        &self,
+        failed_generation: u64,
+        now: Instant,
+    ) -> Result<(), RestartRefusal> {
         let mut ledger = self.lock();
-        debug_assert_eq!(ledger.decided, Some((failed_generation, Ok(()))));
-        ledger.restarts = ledger.restarts.saturating_add(1);
-        ledger.running_since = Some(now);
+        match ledger.decision(failed_generation) {
+            Some(Decision::Restarting { .. }) => {
+                ledger.restarts = ledger.restarts.saturating_add(1);
+                ledger.running_since = Some(now);
+                ledger.decided = Some((failed_generation, Decision::Restarted));
+                Ok(())
+            }
+            Some(Decision::Refused(refusal)) => Err(refusal),
+            Some(Decision::Restarted) | None => Err(RestartRefusal::RestartFailed),
+        }
     }
 
-    /// The restart of `failed_generation` did not work. Whoever still waits
-    /// for it can stop waiting.
-    pub(crate) fn restart_failed(&self, failed_generation: u64) {
-        self.lock().decided = Some((failed_generation, Err(RestartRefusal::RestartFailed)));
+    /// The monitor: no restart of `failed_generation` comes any more. The
+    /// first reason stays.
+    pub(crate) fn failed(&self, failed_generation: u64) {
+        let mut ledger = self.lock();
+        if !matches!(
+            ledger.decision(failed_generation),
+            Some(Decision::Refused(_))
+        ) {
+            ledger.refuse(failed_generation, RestartRefusal::RestartFailed);
+        }
+    }
+
+    /// A writer that has had only errors from `generation` since
+    /// `waiting_since`: is a successor worth waiting for? One slow answer of
+    /// the chip decides nothing here; the next good one ends the wait.
+    pub(crate) fn wait(
+        &self,
+        generation: u64,
+        waiting_since: Instant,
+        now: Instant,
+    ) -> Result<(), RestartRefusal> {
+        let mut ledger = self.lock();
+        let late = match ledger.decision(generation) {
+            Some(Decision::Refused(refusal)) => return Err(refusal),
+            Some(Decision::Restarted) => false,
+            Some(Decision::Restarting { since }) => {
+                now.saturating_duration_since(since) >= RESTART_LIMIT
+            }
+            // A newer generation failed already, so this one has a successor.
+            None if ledger
+                .decided
+                .is_some_and(|(newest, _)| newest > generation) =>
+            {
+                false
+            }
+            None => now.saturating_duration_since(waiting_since) >= NOTICE_LIMIT,
+        };
+        if late {
+            return Err(ledger.refuse(generation, RestartRefusal::TooLate));
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Ledger> {
@@ -235,29 +328,34 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
+    /// A take whose generation `failed` was restarted at `at`.
+    fn restarted(failed: u64, at: Instant) -> RestartLedger {
+        let ledger = RestartLedger::default();
+        ledger.begin(failed, at).unwrap();
+        ledger.restarted(failed, at).unwrap();
+        ledger
+    }
+
     #[test]
     fn the_first_failure_may_restart_whenever_it_comes() {
         let start = Instant::now();
-        assert_eq!(RestartLedger::default().may_restart(7, start), Ok(()));
+        assert_eq!(RestartLedger::default().begin(7, start), Ok(()));
         let hours_later = start + 3 * 3600 * SECOND;
-        assert_eq!(RestartLedger::default().may_restart(7, hours_later), Ok(()));
+        assert_eq!(RestartLedger::default().begin(7, hours_later), Ok(()));
     }
 
     #[test]
     fn another_restart_needs_sixty_good_seconds() {
         let start = Instant::now();
+        let refused = Err(RestartRefusal::FailedAgain);
         for (ran, answer) in [
-            (Duration::ZERO, Err(RestartRefusal::FailedAgain)),
-            (
-                GOOD_FOR - Duration::from_millis(1),
-                Err(RestartRefusal::FailedAgain),
-            ),
+            (Duration::ZERO, refused),
+            (GOOD_FOR - Duration::from_millis(1), refused),
             (GOOD_FOR, Ok(())),
         ] {
-            let ledger = RestartLedger::default();
-            assert_eq!(ledger.may_restart(7, start), Ok(()));
-            ledger.restarted(7, start);
-            assert_eq!(ledger.may_restart(8, start + ran), answer, "{ran:?}");
+            let ledger = restarted(7, start);
+            assert_eq!(ledger.begin(8, start + ran), answer, "{ran:?}");
+            assert_eq!(ledger.wait(8, start + ran, start + ran), answer, "{ran:?}");
         }
     }
 
@@ -266,50 +364,83 @@ mod tests {
         let ledger = RestartLedger::default();
         let mut now = Instant::now();
         for generation in 1..=u64::from(RESTARTS_PER_TAKE) {
-            assert_eq!(ledger.may_restart(generation, now), Ok(()));
-            ledger.restarted(generation, now);
+            assert_eq!(ledger.begin(generation, now), Ok(()));
+            assert_eq!(ledger.restarted(generation, now), Ok(()));
             now += 10 * GOOD_FOR;
         }
         assert_eq!(
-            ledger.may_restart(6, now),
+            ledger.begin(6, now),
             Err(RestartRefusal::TooMany),
             "however well the last one ran"
         );
     }
 
     #[test]
-    fn the_monitor_and_the_writers_get_one_answer_about_one_failure() {
+    fn a_writers_slow_moment_decides_nothing() {
         let start = Instant::now();
-        let monitor = RestartLedger::default();
-        let writer = monitor.clone();
-        assert_eq!(monitor.may_restart(7, start), Ok(()));
-        monitor.restarted(7, start);
-        // The writer notices just before the sixty seconds, the monitor after.
+        let ledger = restarted(7, start);
+        // One late answer, seconds after a restart: the writer waits on.
+        assert_eq!(ledger.wait(8, start + SECOND, start + 3 * SECOND), Ok(()));
+        // The chip was fine. When it fails for real much later, it restarts.
+        assert_eq!(ledger.begin(8, start + 2 * GOOD_FOR), Ok(()));
+    }
+
+    #[test]
+    fn a_writer_that_gave_up_gets_no_restart_any_more() {
+        let start = Instant::now();
+        let late = Err(RestartRefusal::TooLate);
+        // Nobody noticed the failure.
+        let ledger = RestartLedger::default();
+        let almost = start + NOTICE_LIMIT - Duration::from_millis(1);
+        assert_eq!(ledger.wait(7, start, almost), Ok(()));
+        assert_eq!(ledger.wait(7, start, start + NOTICE_LIMIT), late);
+        assert_eq!(ledger.begin(7, start + NOTICE_LIMIT), late);
+        // The restart took too long. Its own clock counts, not the writer's.
+        let ledger = RestartLedger::default();
+        let begun = start + 7 * SECOND;
+        assert_eq!(ledger.begin(7, begun), Ok(()));
+        let almost = begun + RESTART_LIMIT - Duration::from_millis(1);
+        assert_eq!(ledger.wait(7, start, almost), Ok(()));
+        assert_eq!(ledger.wait(7, start, begun + RESTART_LIMIT), late);
+        assert_eq!(ledger.restarted(7, begun + RESTART_LIMIT), late);
+        // And the other output's writer hears the same.
+        assert_eq!(ledger.wait(7, begun, begun), late);
+    }
+
+    #[test]
+    fn a_successor_that_works_is_waited_for_and_one_that_failed_is_not() {
+        let start = Instant::now();
+        let later = start + 2 * RESTART_LIMIT;
+        let ledger = restarted(7, start);
+        assert_eq!(ledger.wait(7, start, later), Ok(()), "it is on its way");
+        assert_eq!(ledger.wait(6, start, later), Ok(()), "a slow writer");
+        ledger.failed(7);
+        let failed = Err(RestartRefusal::RestartFailed);
+        assert_eq!(ledger.wait(7, start, start), failed, "it never arrived");
+
+        // The successor fails before its writers have even seen it.
+        let ledger = restarted(7, start);
         let refused = Err(RestartRefusal::FailedAgain);
-        let early = start + GOOD_FOR - Duration::from_millis(1);
-        assert_eq!(writer.may_restart(8, early), refused);
-        assert_eq!(monitor.may_restart(8, start + GOOD_FOR), refused);
-        // And one that was allowed stays allowed while its restart takes time.
-        let other = RestartLedger::default();
-        assert_eq!(other.may_restart(1, start), Ok(()));
-        assert_eq!(other.may_restart(1, start + 5 * SECOND), Ok(()));
+        assert_eq!(ledger.begin(8, start), refused);
+        ledger.failed(8);
+        assert_eq!(ledger.wait(8, start, start), refused, "the first reason");
     }
 
     #[test]
     fn a_dead_encoder_is_a_chip_failure_while_the_chip_still_draws() {
         assert_eq!(chip_failure(None, None, None), None);
-        for (code, drawing, encoder, told) in [
-            (None, None, Some("the Record encoder"), "the Record encoder"),
-            (
-                None,
-                Some("composition stopped"),
-                None,
-                "composition stopped",
-            ),
-            (Some(-2005270523), None, None, "0x887a0005"),
+        let dead = Some("the Record encoder");
+        let Some(ChipFailure::Encoder(why)) = chip_failure(None, None, dead) else {
+            panic!("only an encoder died");
+        };
+        assert_eq!(why, "the Record encoder");
+        for (code, drawing, told) in [
+            (None, Some("composition stopped"), "composition stopped"),
+            (Some(-2005270523), None, "0x887a0005"),
         ] {
-            let failure = chip_failure(code, drawing, encoder).expect("a failure");
-            assert!(failure.contains(told), "{failure}");
+            let failure = chip_failure(code, drawing, dead).expect("a failure");
+            assert!(matches!(failure, ChipFailure::Session(_)), "{failure}");
+            assert!(failure.to_string().contains(told), "{failure}");
         }
     }
 
@@ -328,19 +459,19 @@ mod tests {
         let running = || false;
         let free_later = answers(&[Err(FULL), Err(FULL), Ok(1)]);
         assert_eq!(
-            once_an_encoder_is_free(30 * SECOND, running, free_later),
+            once_an_encoder_is_free(Instant::now() + 30 * SECOND, running, free_later),
             Ok(1)
         );
         assert_eq!(asked.get(), 3);
         // Another fault, no time left, or Stop: the first answer counts.
         let broken = answers(&[Err("HRESULT=0x80004005"), Ok(1)]);
-        assert!(once_an_encoder_is_free(30 * SECOND, running, broken).is_err());
+        assert!(once_an_encoder_is_free(Instant::now() + 30 * SECOND, running, broken).is_err());
         assert_eq!(asked.get(), 1);
         let first_start = answers(&[Err(FULL), Ok(1)]);
-        assert!(once_an_encoder_is_free(Duration::ZERO, running, first_start).is_err());
+        assert!(once_an_encoder_is_free(Instant::now(), running, first_start).is_err());
         assert_eq!(asked.get(), 1);
         let stopped = answers(&[Err(FULL), Ok(1)]);
-        assert!(once_an_encoder_is_free(30 * SECOND, || true, stopped).is_err());
+        assert!(once_an_encoder_is_free(Instant::now() + 30 * SECOND, || true, stopped).is_err());
         assert_eq!(asked.get(), 1);
     }
 
@@ -373,18 +504,5 @@ mod tests {
         assert!(join_within(hung, Duration::from_millis(50)).is_none());
         assert!(asked_at.elapsed() < 5 * SECOND);
         drop(wake);
-    }
-
-    #[test]
-    fn nobody_waits_for_a_restart_that_did_not_work() {
-        let start = Instant::now();
-        let monitor = RestartLedger::default();
-        let writer = monitor.clone();
-        assert_eq!(writer.may_restart(7, start), Ok(()));
-        monitor.restart_failed(7);
-        assert_eq!(
-            writer.may_restart(7, start + SECOND),
-            Err(RestartRefusal::RestartFailed)
-        );
     }
 }

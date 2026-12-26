@@ -1918,16 +1918,7 @@ mod runtime {
             if current_generation != expected_generation {
                 return Ok(false);
             }
-            current
-                .restarts
-                .may_restart(expected_generation, Instant::now())
-                .map(|()| true)
-                .map_err(|refusal| {
-                    format!(
-                        "{:?} D3D11 ticket source may not restart: {refusal}",
-                        self.role
-                    )
-                })
+            Ok(true)
         }
 
         pub(crate) fn wait_for_generation_change(
@@ -1985,9 +1976,14 @@ mod runtime {
                 .generation
         }
 
-        /// Whether this generation, which failed, is worth waiting for.
-        pub(crate) fn may_restart(&self) -> Result<(), RestartRefusal> {
-            self.restarts.may_restart(self.generation(), Instant::now())
+        /// Whether a successor of this generation, which has given only
+        /// errors since `waiting_since`, is worth waiting for.
+        pub(crate) fn wait_for_restart(
+            &self,
+            waiting_since: Instant,
+        ) -> Result<(), RestartRefusal> {
+            self.restarts
+                .wait(self.generation(), waiting_since, Instant::now())
         }
 
         /// Newest primary-output sequence the pump has published to the frame
@@ -2246,10 +2242,13 @@ mod runtime {
                 ));
             }
             startup_trace.push((RecordingStartPhase::D3d11CaptureStart, Instant::now()));
-            // A first start has other encoders to turn to and does not wait.
+            // A first start has other encoders to turn to and does not wait. A
+            // restart has one time for all its encoders.
+            let ask_until = Instant::now()
+                + restart_unless_stopped.map_or(Duration::ZERO, |_| BUSY_ENCODER_LIMIT);
             let create_encoder = |role, config: MediaFoundationEncoderConfig, in_flight| {
                 once_an_encoder_is_free(
-                    restart_unless_stopped.map_or(Duration::ZERO, |_| BUSY_ENCODER_LIMIT),
+                    ask_until,
                     || restart_unless_stopped.is_some_and(|stop| stop.load(Ordering::Acquire)),
                     || client.create_encoder(role, config.clone(), in_flight),
                 )
