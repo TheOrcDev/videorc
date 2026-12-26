@@ -379,10 +379,11 @@ export function anchorFile({ features, ptsMs, flashes }) {
  * How often the window on program sent a new picture between two places of a
  * file, by the clock drawn into each picture. The frames themselves come at
  * the recording's rate whatever the window does. Gaps run from edge to edge,
- * so a picture that stands still to the end counts. Null rates: no frame had a
- * readable clock.
+ * so a picture that stands still to the end counts, and so does the part of
+ * the span a short file doesn't hold. Null rates: no frame had a readable
+ * clock. `inset` also reads a window that fills only part of the picture.
  */
-export function picturePace({ features, ptsMs, fromPts, toPts }) {
+export function picturePace({ features, ptsMs, fromPts, toPts, inset = false }) {
   let current = null
   let changedAt = fromPts
   let pictures = 0
@@ -391,7 +392,7 @@ export function picturePace({ features, ptsMs, fromPts, toPts }) {
   for (const feature of features) {
     const pts = ptsMs[feature.index]
     if (pts == null || pts < fromPts || pts >= toPts) continue
-    const reading = feature.contentMs ?? feature.insetMs ?? null
+    const reading = feature.contentMs ?? (inset ? feature.insetMs : null) ?? null
     if (reading == null || reading === current) continue
     if (current != null) {
       pictures += 1
@@ -429,7 +430,7 @@ export function switchPaces({ features, ptsMs, offsetMs, switches }) {
     return {
       label,
       cutAfterMs: Math.round(fromPts + offsetMs - atMs),
-      ...picturePace({ features, ptsMs, fromPts, toPts: untilMs - offsetMs })
+      ...picturePace({ features, ptsMs, fromPts, toPts: untilMs - offsetMs, inset: true })
     }
   })
 }
@@ -441,14 +442,18 @@ export function switchPaces({ features, ptsMs, offsetMs, switches }) {
  */
 export const HIDE_MIN_PICTURES_PER_SECOND = 3
 
-/** Whether the window was sending pictures before Hide and after Show. */
+/**
+ * Whether the window was sending pictures before Hide and after Show. Both
+ * spans keep their full length when the file ends inside one: over the 150 ms
+ * left of a shed file a single picture would read as seven a second.
+ */
 export function hidePaceVerdict({ features, ptsMs, frost, budget = HIDE_CONTENT_BUDGET }) {
   if (!frost) return { before: null, after: null, failures: [] }
   const from = ptsMs[frost.firstIndex]
   const to = ptsMs[frost.lastIndex] + budget.showEdgeMs
   const pace = (fromPts, toPts) => picturePace({ features, ptsMs, fromPts, toPts })
-  const before = pace(Math.max(ptsMs[0], from - budget.liveWindowMs), from)
-  const after = pace(to, Math.min(ptsMs.at(-1), to + budget.liveWindowMs))
+  const before = pace(from - budget.liveWindowMs, from)
+  const after = pace(to, to + budget.liveWindowMs)
   const failures = []
   for (const [when, { perSecond }] of [
     ['before Hide', before],

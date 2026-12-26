@@ -1048,11 +1048,12 @@ describe('anchorFile', () => {
 
 describe('picturePace', () => {
   const offsetMs = 1_798_257_559_104
-  const pace = (drawn, clock) =>
+  const pace = (drawn, clock, inset = clock === 'insetMs') =>
     picturePace({
       ...filmed({ drawn, offsetMs, frames: 100, clock }),
       fromPts: 0,
-      toPts: 3000
+      toPts: 3000,
+      inset
     })
 
   it('counts new pictures, not frames, also of a window that fills part of the picture', () => {
@@ -1061,6 +1062,11 @@ describe('picturePace', () => {
       assert.ok(got.perSecond >= 4.5 && got.perSecond <= 5.1, `${got.perSecond} a second`)
       assert.ok(got.longestGapMs <= 240, `${got.longestGapMs} ms`)
     }
+  })
+
+  it('reads a shrunk window only when asked to', () => {
+    const drawn = every(200, offsetMs - 100, offsetMs + 3000)
+    assert.equal(pace(drawn, 'insetMs', false).perSecond, null)
   })
 
   it('counts a picture that stands still to the end as a gap', () => {
@@ -1126,14 +1132,14 @@ describe('switchPaces', () => {
 describe('hidePaceVerdict', () => {
   const offsetMs = 1_798_257_559_104
   /** Hidden from 3 s to 7 s: no picture in between. */
-  const verdict = (stepMs) => {
+  const verdict = (stepMs, frames = 300) => {
     const { features, ptsMs } = filmed({
       drawn: [
         ...every(stepMs, offsetMs - 100, offsetMs + 3000),
         ...every(stepMs, offsetMs + 7000, offsetMs + 10_000)
       ],
       offsetMs,
-      frames: 300
+      frames
     })
     return hidePaceVerdict({ features, ptsMs, frost: { firstIndex: 90, lastIndex: 209 } })
   }
@@ -1147,6 +1153,14 @@ describe('hidePaceVerdict', () => {
     assert.equal(failures.length, 2)
     assert.match(failures[0], /new pictures a second before Hide \(3 needed\): .* covered/)
     assert.match(failures[1], /after Show/)
+  })
+
+  it('does not take one picture in the short end of a shed file for a lively window', () => {
+    // The span after Show starts at 7.67 s; the file ends 500 ms later.
+    const { after, failures } = verdict(1000, 245)
+    assert.equal(after.pictures, 1)
+    assert.ok(after.perSecond < 1, `${after.perSecond} a second`)
+    assert.match(failures.at(-1), /after Show/)
   })
 
   it('leaves a file without frost to the frost verdict', () => {
