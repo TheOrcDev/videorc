@@ -14,19 +14,22 @@
 // It runs ONLY in an isolated desktop (lib/hide-screen-linux-gates.mjs,
 // isolatedDesktopProblem): no user session, no network, no real device.
 // Anywhere else it is a named SKIP. Something there has to answer the portal's
-// question for the screen. Debug engine only: the forced stall
-// (VIDEORC_TEST_GL_STALL) and the Preview sample do not exist in a packaged one.
+// question for the screen. Debug engine only: the Preview sample does not exist
+// in a packaged one. A loss is made from outside, by letting the engine's drawing
+// thread stand still (fixtures/linux-pause-thread.py), so any version can be judged.
 //
 // Usage: pnpm smoke:hide-screen:linux -- --backend <debug videorc-backend>
 //   --ffmpeg <ffmpeg>   default vendor/ffmpeg/linux-x64/bin/ffmpeg
 //   --out <dir>         default a new folder in the temporary one
 //   --cases a,b         default all (see HIDE_CASES)
 //   --takes N           takes that have to count, per case (3)
+//   --judge <folder>    no engine, no desktop: judge the saved takes in it again
 //   --side <chip|processor>   with --fault: only this one of its takes
 //   --wait-for-chip S   before each take, wait up to S seconds for a graphics chip
 //                       that nobody else uses (0): on a busy one takes miss their moment
-//   --chip-does-not-return   this version stays on the processor after a loss:
-//                       the two cases about the way back are named "not possible"
+//   --without a,b       what this version cannot do with the chip: return (it stays on
+//                       the processor after a loss), practice. The cases that need it
+//                       are named "not possible", if the run confirms it
 //   --fault <name>      with the scratch build that has faults in it only: the
 //                       run is as planned when the check finds the fault
 
@@ -43,7 +46,7 @@ import {
 } from 'node:fs'
 import { createServer } from 'node:net'
 import { networkInterfaces, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
@@ -51,6 +54,7 @@ import { parseArgs } from 'node:util'
 import { siblingFfprobePath } from './lib/ffmpeg-sibling-paths.mjs'
 import { resolveFinalRecordingPath } from './lib/final-recording-path.mjs'
 import {
+  ABILITIES,
   FAULTS,
   FAULT_ENV,
   HIDE_CASES,
@@ -59,20 +63,16 @@ import {
   OUTPUTS,
   RETURN_WAIT_MS,
   chipEvents,
-  clockOffsetMs,
   engineProblem,
   faultVerdict,
   isolatedDesktopProblem,
-  judgeOutput,
-  momentHit,
   resultLines,
   runVerdict,
-  shownPictures,
-  takeVerdict
+  screenFileEndedAt
 } from './lib/hide-screen-linux-gates.mjs'
 import { PORTAL_MONITOR_SOURCE_ID } from './lib/linux-portal-capture-gates.mjs'
+import { featuresAfter, judgeTake, shrink } from './lib/hide-screen-linux-take.mjs'
 import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
-import { frostFeaturesFromRawFrames } from './lib/smart-scenes-gate.mjs'
 import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
 
@@ -87,28 +87,25 @@ const { values: args } = parseArgs({
     takes: { type: 'string', default: '3' },
     fault: { type: 'string' },
     side: { type: 'string' },
+    judge: { type: 'string', multiple: true },
     'wait-for-chip': { type: 'string', default: '0' },
-    'chip-does-not-return': { type: 'boolean', default: false }
+    without: { type: 'string' }
   }
 })
-
-/** When the held picture was handed over, from the engine's own line about the loss. */
-function learn(seen) {
-  const on = seen.find((event) => event.kind === 'on')
-  const left = seen.find((event) => event.kind === 'left')
-  if (on && left?.waitedMs) heldAfterMs = left.atMs - left.waitedMs - on.atMs
-}
 
 /** The take could not reach its moment: it is repeated. */
 class Missed extends Error {}
 
-const WIDTH = 320
-const HEIGHT = 180
 const video = { preset: 'custom', width: 1920, height: 1080, fps: 30, bitrateKbps: 6000 }
-/** Pictures before the one that is held back: about 4 s after the chip took over. */
-const STALL_AFTER = 120
+const ffmpeg = resolve(args.ffmpeg ?? join(repo, 'vendor/ffmpeg/linux-x64/bin/ffmpeg'))
+const ffprobe = siblingFfprobePath(ffmpeg) ?? 'ffprobe'
+/** How long the chip does not answer: longer than any version waits for it. */
 const HOLD_MS = 700
+/** The engine's thread that talks to the chip, in every version. */
+const CHIP_THREAD = 'linux-gpu-compositor'
 const TRIES = 4
+
+if (args.judge) process.exit(await judgeAgain(args.judge))
 
 const problem = isolatedDesktopProblem({
   platform: process.platform,
@@ -123,8 +120,6 @@ if (problem) {
 }
 
 const backend = resolve(args.backend ?? join(repo, 'target/debug/videorc-backend'))
-const ffmpeg = resolve(args.ffmpeg ?? join(repo, 'vendor/ffmpeg/linux-x64/bin/ffmpeg'))
-const ffprobe = siblingFfprobePath(ffmpeg) ?? 'ffprobe'
 const out = resolve(args.out ?? mkdtempSync(join(tmpdir(), 'videorc-hide-linux-')))
 mkdirSync(out, { recursive: true })
 const program = readFileSync(backend)
@@ -135,12 +130,12 @@ if (engineTrouble) {
 }
 const engineName = `${backend} (sha256 ${createHash('sha256').update(program).digest('hex').slice(0, 16)})`
 const wanted = args.cases?.split(',') ?? Object.keys(HIDE_CASES)
+const without = args.without?.split(',') ?? []
+for (const name of without) if (!(name in ABILITIES)) throw new Error(`unknown ability ${name}`)
 for (const name of wanted) if (!(name in HIDE_CASES)) throw new Error(`unknown case ${name}`)
 
 /** How long after `session.start` was sent the chip is asked for; learned from the log. */
 let askedAfterMs = 400
-/** How long after the chip took over it gets the picture that is held; learned the same way. */
-let heldAfterMs = ((STALL_AFTER - 4) * 1000) / video.fps
 /** What the test window printed. */
 let windowSaid = ''
 const fixture = await startWindow()
@@ -154,6 +149,22 @@ try {
 }
 process.exit(code)
 
+/** Every saved take below the folders, by today's rules. Red ones make it fail. */
+async function judgeAgain(folders) {
+  const dirs = folders.flatMap((folder) =>
+    readdirSync(folder, { recursive: true })
+      .filter((name) => name.endsWith('take.json'))
+      .map((name) => join(folder, name, '..'))
+  )
+  let red = 0
+  for (const dir of dirs.sort()) {
+    console.log(dir)
+    red += report(await judgeTake(dir, { ffmpeg, ffprobe })).verdict.red ? 1 : 0
+  }
+  console.log(`${dirs.length} takes judged again, ${red} red`)
+  return dirs.length && !red ? 0 : 1
+}
+
 async function wholeRun() {
   const takesPerCase = Number(args.takes)
   const takes = []
@@ -161,8 +172,8 @@ async function wholeRun() {
     for (let run = 0; run < takesPerCase * TRIES; run += 1) {
       const own = takes.filter((take) => take.case === name)
       if (own.filter((take) => take.verdict.ok).length >= takesPerCase) break
-      // One that shows no way back is enough: the next would show the same.
-      if (own.some((take) => take.verdict.noReturn)) break
+      // One that shows what this engine cannot do is enough.
+      if (own.some((take) => take.verdict.lacks)) break
       const take = await oneTake(name, run, takesPerCase)
       takes.push(take)
       if (take.verdict.red) break
@@ -172,7 +183,7 @@ async function wholeRun() {
     wanted,
     takesPerCase,
     takes,
-    chipDoesNotReturn: args['chip-does-not-return']
+    without
   })
   writeFileSync(
     join(out, 'result.json'),
@@ -216,15 +227,16 @@ async function oneTake(name, run, of) {
   mkdirSync(join(dir, 'files'), { recursive: true })
   // From one end of the moment to the other, not twice the same.
   const part = of > 1 ? (run % of) / (of - 1) : 0.5
-  const stall =
-    name === 'chip' || name === 'processor'
-      ? null
-      : name.startsWith('practice')
-        ? `first:${HOLD_MS}`
-        : `after:${STALL_AFTER}:${HOLD_MS}`
-  const engine = await startEngine(dir, { stall, processor: name === 'processor' })
+  const engine = await startEngine(dir, {
+    slowPractice: name.startsWith('practice'),
+    processor: name === 'processor'
+  })
   const spans = []
   const rows = []
+  const windowFrom = windowSaid.length
+  let missed = null
+  let processorBefore = null
+  let processorPictures = null
   let receiver = null
   let sampling = true
   let sampler = null
@@ -266,6 +278,11 @@ async function oneTake(name, run, of) {
       return status.state === 'live' && status.framesCaptured >= 10
     })
 
+    const processorDrew = async () => {
+      const stats = await rpc('diagnostics.stats')
+      const count = stats.compositorCpuFrames + stats.compositorCpuFallbackFrames
+      return Number.isFinite(count) ? count : null
+    }
     const hide = async () => {
       const hideAtMs = Date.now()
       const from = events.length
@@ -303,6 +320,7 @@ async function oneTake(name, run, of) {
       path: join(dir, 'files')
     })
     sampler = samplePreview(rpc, rows, () => sampling)
+    if (name.startsWith('practice')) processorBefore = await processorDrew()
     const startAtMs = Date.now()
     const starting = rpc('session.start', sessionParams({ sources, layout, grant, receiver }))
     starting.catch(() => {}) // Thrown below, where it is waited for.
@@ -317,52 +335,63 @@ async function oneTake(name, run, of) {
     if (!['recording', 'streaming'].includes(started.state))
       throw new Error(`session.start: ${JSON.stringify(started).slice(0, 300)}`)
 
-    if (name === 'processor') {
-      await sleep(3000)
+    // The next picture goes to the chip within one tick and is not answered.
+    const during = (heldAtMs) => heldAtMs + 45 + part * (LOSS_WAIT_MS - 80)
+    if (!name.startsWith('practice')) {
+      if (name !== 'processor' && !(await chip('on', 15_000)))
+        throw new Missed('the chip never drew')
+      await sleep(2500 + part * 400)
+      processorBefore = await processorDrew()
+    }
+    if (name === 'processor' || name === 'chip') {
       await hide()
       await sleep(4000)
       await show()
-    } else if (!name.startsWith('practice')) {
-      const on = await chip('on', 15_000)
-      if (!on) throw new Missed('the chip never drew')
-      const handedOver = on.atMs + heldAfterMs
-      const during = handedOver + 40 + part * (LOSS_WAIT_MS - 80)
-      if (name === 'chip') {
-        await sleep(2500 + part * 400)
-        await hide()
-        await sleep(4000)
+    } else if (name === 'lost-at-hide') {
+      const heldAtMs = await engine.holdChip()
+      await at(during(heldAtMs ?? Date.now()), hide)
+      await sleep(4000)
+      await show()
+    } else if (name === 'lost-at-show') {
+      await hide()
+      await sleep(2500)
+      const heldAtMs = await engine.holdChip()
+      await at(during(heldAtMs ?? Date.now()), show)
+    } else if (name === 'toggles') {
+      const from = Date.now() + 100
+      const holding = at(from + 1500 + part * 300, engine.holdChip)
+      for (let press = 0; press < 10; press += 1) {
+        await at(from + press * 400, hide)
+        await sleep(200)
         await show()
-      } else if (name === 'lost-at-hide') {
-        await at(during, hide)
-        await sleep(4000)
-        await show()
-      } else if (name === 'lost-at-show') {
-        await at(handedOver - 2500, hide)
-        await at(during, show)
-      } else if (name === 'toggles') {
-        for (let press = 0; press < 10; press += 1) {
-          await at(handedOver - 1500 + press * 400 + part * 100, hide)
-          await sleep(200)
-          await show()
-        }
-      } else {
-        await at(handedOver - 1500, hide)
-        const left = await chip('left', 10_000)
-        if (!left) throw new Missed('the chip was not lost')
-        if (name === 'lost-while-hidden') await sleep(1500)
-        else if (name === 'lost-and-back') {
-          await chip('back', RETURN_WAIT_MS + 1000)
-          await sleep(1000)
-        } else await at(left.atMs + 10_000 + part * 300, async () => {})
-        await show()
-        if (name === 'back-at-show' && !(await chip('back', 1000)))
-          await at(left.atMs + RETURN_WAIT_MS + 500, async () => {})
       }
+      await holding
+    } else if (!name.startsWith('practice')) {
+      await hide()
+      await sleep(1500)
+      await engine.holdChip()
+      const left = await chip('left', 3000)
+      // The screen is hidden by now, so this take is judged as well.
+      if (!left) missed = 'the chip was not lost'
+      else if (name === 'lost-while-hidden') await sleep(1500)
+      else if (name === 'lost-and-back') {
+        await chip('back', RETURN_WAIT_MS + 1000)
+        await sleep(1000)
+      } else await at(left.atMs + 9_450 + part * 300, async () => {})
+      await show()
+      if (left && name === 'back-at-show' && !(await chip('back', 1000)))
+        await at(left.atMs + RETURN_WAIT_MS + 500, async () => {})
     }
     // After a slow practice picture the chip has to be quick for two seconds
     // first, and only its own line then says how long that picture was held.
     if (name.startsWith('practice')) await chip('on', 10_000)
     await sleep(2500)
+    if (processorBefore != null) {
+      const after = await processorDrew()
+      // A count that began anew is all from this take.
+      if (after != null)
+        processorPictures = after >= processorBefore ? after - processorBefore : after
+    }
 
     const accepted = await rpc('replay.save', { seconds: 60 })
     const saved = await until('the clip', async () =>
@@ -374,58 +403,38 @@ async function oneTake(name, run, of) {
     if (saved.event !== 'replay.saved')
       throw new Error(`the clip: ${JSON.stringify(saved.payload)}`)
     const untilMs = Date.now()
-    writeFileSync(join(dir, 'window.log'), windowSaid)
+    writeFileSync(join(dir, 'window.log'), windowSaid.slice(windowFrom))
     sampling = false
     await sampler
     const stopped = await rpc('session.stop')
     const recording = await resolveFinalRecordingPath({ started, stopped, timeoutMs: 60_000 })
     await Promise.race([receiver.gone, sleep(10_000)])
-    const shed = events.find(
-      (event) =>
-        event.event === 'health.event' && event.payload?.code === 'separate-source-recordings-shed'
-    )
-
     const chipSeen = chipLog()
     const on = chipSeen.find((event) => event.kind === 'on')
-    if (on) askedAfterMs = Math.max(0, on.atMs - on.afterMs - startAtMs)
-    learn(chipSeen)
+    if (on?.afterMs != null) askedAfterMs = Math.max(0, on.atMs - on.afterMs - startAtMs)
     const files = {
       recording,
       stream: receiver.path,
       screenFile: takeSiblingPaths(recording).screen,
       clip: saved.payload.path
     }
-    const judge = (seen, provenElsewhere) =>
-      judgeOutput({
-        ...seen,
-        spans,
-        quick: shape.quick,
-        hiddenFromStart: shape.hiddenFromStart,
-        provenElsewhere,
-        shown: shownPictures(windowSaid)
-      })
-    const judged = await Promise.all(
-      Object.entries(files).map(async ([output, file]) => {
-        if (!file || !existsSync(file))
-          return [output, { ok: false, failures: ['the file is missing'], judged: 0 }]
-        const seen = await readFile(file)
-        const offsetMs = clockOffsetMs(seen.features, seen.ptsMs, startAtMs)
-        if (offsetMs == null)
-          return [output, { ok: false, failures: ['no readable clock in it'], judged: 0 }]
-        return [output, judge({ ...seen, offsetMs })]
-      })
-    )
-    const samples = {
-      features: rows.map((row, index) => ({ ...row.feature, index })),
-      ptsMs: rows.map((row) => row.atMs),
-      offsetMs: 0
+    const saw = {
+      case: name,
+      run: run + 1,
+      startAtMs,
+      untilMs,
+      spans,
+      chip: chipSeen,
+      processorPictures,
+      missed,
+      shedAtMs: screenFileEndedAt(readFileSync(engine.log, 'utf8')),
+      files: Object.fromEntries(
+        Object.entries(files).map(([output, file]) => [output, file && relative(dir, file)])
+      ),
+      preview: rows
     }
-    const recorded = judged.find(([output]) => output === 'recording')[1]
-    judged.push(['preview', judge(samples, new Set(recorded.provenAtShow))])
-    const outputs = Object.fromEntries(judged)
-    const moment = momentHit(name, { events: chipSeen, spans, untilMs })
-    const verdict = takeVerdict({ moment, outputs, shedAtMs: shed?.atMs ?? null })
-    return report({ case: name, run: run + 1, moment, verdict, outputs, spans, chip: chipSeen })
+    writeFileSync(join(dir, 'take.json'), JSON.stringify(saw))
+    return report(await judgeTake(dir, { ffmpeg, ffprobe }))
   } catch (error) {
     if (!(error instanceof Missed)) throw error
     const moment = { hit: false, why: error.message }
@@ -433,7 +442,7 @@ async function oneTake(name, run, of) {
       ok: false,
       red: false,
       repeat: error.message,
-      noReturn: false,
+      lacks: null,
       failures: []
     }
     return report({ case: name, run: run + 1, moment, verdict, outputs: {}, spans, chip: [] })
@@ -495,14 +504,15 @@ function sessionParams({ sources, layout, grant, receiver }) {
   }
 }
 
-async function startEngine(dir, { stall, processor }) {
+async function startEngine(dir, { slowPractice, processor }) {
   const home = mkdtempSync(join(tmpdir(), 'hide-engine-'))
   const data = join(home, 'app-data')
   mkdirSync(data)
   const log = join(dir, 'engine.log')
   writeFileSync(log, '')
-  const child = spawn(backend, [], {
-    stdio: ['pipe', 'pipe', 'pipe'],
+  const starter = join(repo, 'scripts/fixtures/linux-pause-thread.py')
+  const child = spawn('python3', [starter, backend], {
+    stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
     env: {
       ...process.env,
       HOME: home,
@@ -518,12 +528,14 @@ async function startEngine(dir, { stall, processor }) {
       VIDEORC_SMOKE_RUN: '1',
       VIDEORC_SMOKE_STATE_DIR: home,
       ...(processor ? { VIDEORC_LINUX_GPU_COMPOSITOR: 'off' } : {}),
-      ...(stall ? { VIDEORC_TEST_GL_STALL: stall } : {}),
+      ...(slowPractice ? { VIDEORC_TEST_GL_STALL: `first:${HOLD_MS}` } : {}),
       ...(args.fault ? { [FAULT_ENV]: args.fault } : {})
     }
   })
   const gone = new Promise((settle) => child.once('exit', settle))
   child.stderr.on('data', (chunk) => appendFileSync(log, chunk))
+  const answers = []
+  createInterface({ input: child.stdio[3] }).on('line', (line) => answers.push(line))
   const ready = await new Promise((settle, reject) => {
     const timer = setTimeout(
       () => reject(new Error(`the engine never got ready, see ${log}`)),
@@ -546,6 +558,14 @@ async function startEngine(dir, { stall, processor }) {
     log,
     events,
     rpc: (method, params = {}) => request(ws, 60_000, method, params),
+    /** The chip stops answering now, for a moment. Since when, or null. */
+    holdChip: async () => {
+      child.stdio[3].write(`pause ${CHIP_THREAD} ${HOLD_MS}\n`)
+      const from = answers.length
+      const said = await until('the chip to stand still', () => answers[from], 5000)
+      if (!said.startsWith('paused ')) console.log(`  the chip could not be held: ${said}`)
+      return said.startsWith('paused ') ? Number(said.split(' ')[1]) : null
+    },
     stop: async () => {
       ws.close()
       child.kill('SIGTERM')
@@ -614,89 +634,18 @@ async function samplePreview(rpc, rows, more) {
   let last = null
   while (more()) {
     const next = sleep(120)
+    // When it was asked for: a picture that came before the show was on air before it.
+    const atMs = Date.now()
     const answer = await rpc('preview.debug.sample', { rects: [], crop }).catch(() => null)
     if (answer?.crop && answer.frameId !== last) {
       last = answer.frameId
       const frame = shrink(answer.crop)
       const feature = featuresAfter(before, frame)[0]
       before = frame
-      rows.push({ atMs: Date.now(), feature })
+      rows.push({ atMs, feature })
     }
     await next
   }
-}
-
-/** The sample's full-size pixels, averaged down to the size that is judged. */
-function shrink({ width, height, rgbBase64 }) {
-  const from = Buffer.from(rgbBase64, 'base64')
-  const to = Buffer.alloc(WIDTH * HEIGHT * 3)
-  for (let y = 0; y < HEIGHT; y += 1) {
-    const y0 = Math.floor((y * height) / HEIGHT)
-    const y1 = Math.max(y0 + 1, Math.floor(((y + 1) * height) / HEIGHT))
-    for (let x = 0; x < WIDTH; x += 1) {
-      const x0 = Math.floor((x * width) / WIDTH)
-      const x1 = Math.max(x0 + 1, Math.floor(((x + 1) * width) / WIDTH))
-      const sum = [0, 0, 0]
-      for (let v = y0; v < y1; v += 1)
-        for (let u = x0; u < x1; u += 1)
-          for (let c = 0; c < 3; c += 1) sum[c] += from[(v * width + u) * 3 + c]
-      const count = (y1 - y0) * (x1 - x0)
-      for (let c = 0; c < 3; c += 1) to[(y * WIDTH + x) * 3 + c] = Math.round(sum[c] / count)
-    }
-  }
-  return to
-}
-
-/** Features of the pictures in `frames`, the first one compared with `before`. */
-function featuresAfter(before, frames) {
-  const size = { width: WIDTH, height: HEIGHT }
-  if (!before) return frostFeaturesFromRawFrames(frames, size)
-  return frostFeaturesFromRawFrames(Buffer.concat([before, frames]), size).slice(1)
-}
-
-/** Every picture of a file, read in pieces: a take is too long to hold at once. */
-async function readFile(file) {
-  const frameBytes = WIDTH * HEIGHT * 3
-  const times = []
-  const probe = spawn(ffprobe, [
-    ...[
-      '-v',
-      'error',
-      '-select_streams',
-      'v:0',
-      '-show_entries',
-      'frame=best_effort_timestamp_time'
-    ],
-    ...['-of', 'csv=p=0', file]
-  ])
-  const probed = new Promise((settle) => probe.once('close', settle))
-  createInterface({ input: probe.stdout }).on('line', (line) => {
-    if (line.trim()) times.push(Number(line.split(',')[0]) * 1000)
-  })
-  const crop = `crop=iw*${JUDGED_REGION}:ih*${JUDGED_REGION}:0:0,scale=${WIDTH}:${HEIGHT}:flags=area`
-  const decode = spawn(ffmpeg, [
-    ...['-v', 'error', '-i', file, '-map', '0:v:0', '-vf', crop, '-fps_mode', 'passthrough'],
-    ...['-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1']
-  ])
-  const decoded = new Promise((settle) => decode.once('close', settle))
-  const features = []
-  let before = null
-  let rest = Buffer.alloc(0)
-  for await (const chunk of decode.stdout) {
-    rest = Buffer.concat([rest, chunk])
-    const whole = Math.floor(rest.length / frameBytes) * frameBytes
-    if (!whole) continue
-    const frames = rest.subarray(0, whole)
-    for (const feature of featuresAfter(before, frames))
-      features.push({ ...feature, index: features.length })
-    before = Buffer.from(frames.subarray(whole - frameBytes))
-    rest = Buffer.from(rest.subarray(whole))
-  }
-  const [status] = await Promise.all([decoded, probed])
-  if (status !== 0) throw new Error(`could not read ${file} (${status})`)
-  if (times.length !== features.length)
-    throw new Error(`${file}: ${features.length} pictures, ${times.length} times`)
-  return { features, ptsMs: times }
 }
 
 /** Waits for two calm seconds in a row; goes on when the time is up. Reads only. */

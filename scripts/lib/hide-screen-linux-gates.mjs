@@ -7,8 +7,11 @@
 import {
   CONTENT_CLOCK,
   CONTENT_CLOCK_PERIOD_MS,
+  HIDE_CONTENT_BUDGET,
   REDRAW_TICKS,
   SHARP_HIDDEN_MAX,
+  SHARP_LIVE_MIN,
+  SMART_SCENES_BUDGET,
   frostRunVerdict,
   hiddenContentVerdict,
   unwrapContentClockMs
@@ -33,20 +36,30 @@ export const NOT_COVERED = Object.freeze([
   'the Hide screen button and shortcut: the check gives the command itself'
 ])
 
+/** What not every engine can do with the chip, and how that is said. */
+export const ABILITIES = Object.freeze({
+  return: 'go back to the chip after a loss',
+  practice: 'practise on the chip before it takes over'
+})
+
 /**
- * Every case, and what the chip has to do in it. `needsReturn`: it is only
- * possible where the engine goes back to the chip after a loss.
+ * Every case, and what the chip has to do in it. `needs`: the case is only
+ * possible in an engine with this ability.
  */
 export const HIDE_CASES = Object.freeze({
   chip: { title: 'the chip draws at the hide, in between and at the show' },
-  'lost-and-back': { title: 'the chip is lost and comes back while hidden', needsReturn: true },
+  'lost-and-back': { title: 'the chip is lost and comes back while hidden', needs: 'return' },
   'lost-while-hidden': { title: 'the chip is lost while hidden' },
   'lost-at-hide': { title: 'the chip is lost at the hide' },
   'lost-at-show': { title: 'the chip is lost at the show' },
-  'back-at-show': { title: 'the chip comes back at the show', needsReturn: true },
-  'practice-at-hide': { title: 'a practice picture is under way at the hide' },
+  'back-at-show': { title: 'the chip comes back at the show', needs: 'return' },
+  'practice-at-hide': {
+    title: 'a practice picture is under way at the hide',
+    needs: 'practice'
+  },
   'practice-at-show': {
     title: 'a practice picture is under way at the show',
+    needs: 'practice',
     hiddenFromStart: true
   },
   toggles: { title: 'many quick hides and shows across a loss', quick: true },
@@ -55,6 +68,8 @@ export const HIDE_CASES = Object.freeze({
 
 /** The picture a loss is about is given up this long after it was handed over. */
 export const LOSS_WAIT_MS = 250
+/** The same in 0.40.1 and older, whose line about a loss does not say it. */
+export const OLD_LOSS_WAIT_MS = 500
 /** How far from the show the chip may take over and still count as "at the show". */
 export const BACK_EDGE_MS = 350
 /** The worker is open this long after it was asked for; its held picture is under way from then. */
@@ -140,14 +155,30 @@ export function chipEvents(log) {
       })
     else if (line.includes('Linux compositor left the graphics chip'))
       found.push({ kind: 'left', atMs: at, waitedMs: field(line, 'waited_ms') })
+    // 0.40.1 and older: one loss, and never back.
+    else if (line.includes('Linux GLES compositor stopped; using the CPU compositor'))
+      found.push({ kind: 'left', atMs: at, waitedMs: OLD_LOSS_WAIT_MS })
     else if (line.includes('Linux compositor is back on the graphics chip'))
       found.push({ kind: 'back', atMs: at })
     else if (line.includes('the processor is quicker for this scene'))
       found.push({ kind: 'quicker', atMs: at })
     else if (line.includes('Linux compositor using multicore CPU fallback'))
       found.push({ kind: 'never', atMs: at })
+    // A line this check does not know may mean anything: no take counts with it.
+    else if (/Linux (GLES |graphics )?(compositor|worker)|graphics chip/i.test(line))
+      found.push({ kind: 'unknown', atMs: at, line: line.trim().slice(0, 200) })
   }
   return found
+}
+
+/** When the engine ended the Screen file early to keep the recording going, or null. */
+export function screenFileEndedAt(log) {
+  const line = String(log)
+    .split('\n')
+    .map((raw) => raw.replace(ESCAPES, ''))
+    .find((text) => /a separate source file ended .*file="screen"/.test(text))
+  const at = Date.parse(/^\s*(\d{4}-\d\d-\d\dT[\d:.]+Z)/.exec(line ?? '')?.[1] ?? '')
+  return Number.isFinite(at) ? at : null
 }
 
 /** Who drew the picture at `atMs`. */
@@ -166,10 +197,12 @@ export function sideAt(events, atMs) {
  *
  * @param {string} name a key of HIDE_CASES
  * @param {{events:ReturnType<typeof chipEvents>, spans:Array<{hideAtMs:number, showAtMs:number}>,
- *   untilMs:number}} take
- * @returns {{hit:boolean, why:string, noReturn?:boolean}}
+ *   untilMs:number, processorPictures?:number|null}} take processorPictures: how many the
+ *   processor drew from the hide until after the show, by the engine's count; null when
+ *   it did not say, and then no take counts
+ * @returns {{hit:boolean, why:string, lacks?:keyof typeof ABILITIES}}
  */
-export function momentHit(name, { events, spans, untilMs }) {
+export function momentHit(name, { events, spans, untilMs, processorPictures = null }) {
   const { hideAtMs } = spans[0]
   const { showAtMs } = spans.at(-1)
   const on = events.find((event) => event.kind === 'on')
@@ -177,10 +210,22 @@ export function momentHit(name, { events, spans, untilMs }) {
   const back = events.find((event) => event.kind === 'back')
   const no = (why) => ({ hit: false, why })
   const yes = (why) => ({ hit: true, why })
-  if (name === 'processor')
-    return on || back ? no('the chip drew') : yes('the processor drew every picture')
+  const unknown = events.find((event) => event.kind === 'unknown')
+  if (unknown) return no(`a line about the chip that this check does not know: ${unknown.line}`)
+  // The log alone is not believed: the engine also counts who drew.
+  if (processorPictures == null) return no('the engine did not say how many the processor drew')
+  if (name === 'processor') {
+    if (on || back) return no('the chip drew')
+    return processorPictures > 0
+      ? yes('the processor drew every picture')
+      : no('nothing says that the processor drew')
+  }
   if (!on) return no('the chip never drew')
+  if (name !== 'chip' && processorPictures === 0)
+    return no('the log and the count of who drew do not fit together')
   if (name === 'practice-at-hide' || name === 'practice-at-show') {
+    if (on.practice == null)
+      return { ...no('the engine takes the chip without practice'), lacks: 'practice' }
     const pressedAt = name === 'practice-at-hide' ? hideAtMs : showAtMs
     if (left.length) return no('the chip was lost')
     if (!(on.slowestMs >= 600)) return no(`no practice picture was held (${on.slowestMs} ms)`)
@@ -192,14 +237,20 @@ export function momentHit(name, { events, spans, untilMs }) {
       ? yes(`pressed ${after} ms after the chip was asked, a picture of ${on.slowestMs} ms`)
       : no(`pressed ${after} ms after the chip was asked, outside of the held picture`)
   }
-  if (name === 'chip')
-    return left.some((loss) => loss.atMs - (loss.waitedMs ?? 0) < showAtMs + AFTER_SHOW_MS)
-      ? no('the chip was lost to something else')
-      : sideAt(events, hideAtMs) === 'chip'
-        ? yes('the chip drew every picture around both presses')
-        : no('the chip did not draw yet at the hide')
+  if (sideAt(events, hideAtMs) !== 'chip') return no('the chip did not draw at the hide')
+  if (name === 'chip') {
+    // Any line in between means that the drawing changed sides.
+    const until = showAtMs + AFTER_SHOW_MS
+    if (left.some((loss) => loss.atMs - (loss.waitedMs ?? 0) < until && loss.atMs > hideAtMs))
+      return no('the chip was lost to something else')
+    if (events.some((event) => event.atMs > hideAtMs && event.atMs < until))
+      return no('the drawing changed sides')
+    // It may also leave the chip without a line: the engine's own count.
+    return processorPictures === 0
+      ? yes('the chip drew every picture around both presses')
+      : no(`the processor drew ${processorPictures} pictures in between`)
+  }
   if (left.length !== 1) return no(`the chip was lost ${left.length} times, once was wanted`)
-  if (on.atMs > hideAtMs) return no('the chip did not draw yet at the hide')
   const loss = left[0]
   const handedOver = loss.atMs - (loss.waitedMs ?? LOSS_WAIT_MS)
   const during = (pressedAt) => pressedAt >= handedOver && pressedAt <= loss.atMs
@@ -211,7 +262,9 @@ export function momentHit(name, { events, spans, untilMs }) {
   if (name === 'lost-at-hide')
     return during(hideAtMs) ? yes(offset(hideAtMs)) : no(`hide ${offset(hideAtMs)}`)
   if (name === 'lost-at-show')
-    return during(showAtMs) ? yes(offset(showAtMs)) : no(`show ${offset(showAtMs)}`)
+    return during(showAtMs) && hideAtMs < handedOver
+      ? yes(offset(showAtMs))
+      : no(`show ${offset(showAtMs)}`)
   if (name === 'toggles')
     return spans.length >= 6 && hideAtMs < handedOver && showAtMs > loss.atMs
       ? yes(`${spans.length} times, the loss among them`)
@@ -220,7 +273,7 @@ export function momentHit(name, { events, spans, untilMs }) {
   if (hideAtMs >= handedOver) return no('hidden only after the loss')
   if (!back)
     return untilMs - loss.atMs >= RETURN_WAIT_MS
-      ? { hit: false, noReturn: true, why: 'the engine did not go back to the chip' }
+      ? { ...no('the engine did not go back to the chip'), lacks: 'return' }
       : no('the take ended before the chip could come back')
   if (name === 'lost-and-back')
     return back.atMs < showAtMs ? yes('lost and back while hidden') : no('back only after the show')
@@ -231,29 +284,58 @@ export function momentHit(name, { events, spans, untilMs }) {
 }
 
 /**
- * Lines a file up with the wall clock by the draw times in its own pictures:
- * the middle of all of them. Coarse on purpose (a capture's latency is in it);
- * whether a picture is a leak is never decided by it.
+ * Lines a file up with the wall clock by its own pictures: the middle of when
+ * the desktop showed them, or, without its word, of when they were drawn (then
+ * a file reads early by the time a picture needs to the glass).
  * @returns {number|null} wall = pts + offset
  */
-export function clockOffsetMs(features, ptsMs, nearMs) {
-  const offsets = features
-    .filter((feature) => feature.contentMs != null && Number.isFinite(ptsMs[feature.index]))
-    .map((feature) => unwrapContentClockMs(feature.contentMs, nearMs) - ptsMs[feature.index])
-    .sort((a, b) => a - b)
-  return offsets.length ? offsets[Math.floor(offsets.length / 2)] : null
+export function clockOffsetMs(features, ptsMs, nearMs, shown = []) {
+  const seen = new Map(shown.map((picture) => [shownKey(picture), picture.seenMs]))
+  const middle = (wall) => {
+    const offsets = features
+      .filter((feature) => Number.isFinite(ptsMs[feature.index]) && Number.isFinite(wall(feature)))
+      .map((feature) => wall(feature) - ptsMs[feature.index])
+      .sort((a, b) => a - b)
+    return offsets.length ? offsets[Math.floor(offsets.length / 2)] : null
+  }
+  return (
+    middle((feature) => seen.get(pictureKey(feature))) ??
+    middle((feature) =>
+      feature.contentMs == null ? null : unwrapContentClockMs(feature.contentMs, nearMs)
+    )
+  )
 }
 
 /** The test window's lines about its pictures: when drawn, which place, when seen. */
 export function shownPictures(output) {
-  return [...String(output).matchAll(/^shown drawn_ms=(\d+) place=(\d+) at_ms=([\d.]+)$/gm)].map(
-    ([, drawn, place, at]) => ({
-      drawnMs: Number(drawn),
-      tick: Number(place),
-      seenMs: Number(at)
-    })
-  )
+  const line = /^shown (?:seq=(\d+) )?drawn_ms=(\d+) place=(\d+) at_ms=([\d.]+)$/gm
+  return [...String(output).matchAll(line)].map(([, seq, drawn, place, at]) => ({
+    seq: seq == null ? null : Number(seq),
+    drawnMs: Number(drawn),
+    tick: Number(place),
+    seenMs: Number(at)
+  }))
 }
+
+/** One drawn picture of the test window: its draw time and its redraw place. */
+export const pictureKey = (feature) =>
+  feature?.contentMs == null || feature.tick == null
+    ? 'unreadable'
+    : `${feature.contentMs}/${feature.tick}`
+
+const shownKey = ({ drawnMs, tick }) =>
+  pictureKey({
+    contentMs:
+      Math.floor((drawnMs % CONTENT_CLOCK_PERIOD_MS) / CONTENT_CLOCK.stepMs) * CONTENT_CLOCK.stepMs,
+    tick
+  })
+
+/** Whether `next` is the window's very next picture, with none left out. */
+const isNext = (picture, next) =>
+  picture.seq != null && next.seq != null
+    ? next.seq === picture.seq + 1
+    : next.tick === (picture.tick + 1) % REDRAW_TICKS &&
+      next.drawnMs - picture.drawnMs <= HIDE_CONTENT_BUDGET.oneRedrawMaxMs
 
 /**
  * The pictures that provably were on the glass at the show: seen no later than
@@ -266,42 +348,57 @@ export function stillSeenAtShow(shown, showAtMs) {
   for (const [at, picture] of shown.entries()) {
     const next = shown[at + 1]
     if (picture.drawnMs >= showAtMs || !next || next.seenMs < showAtMs) continue
-    if (next.tick !== (picture.tick + 1) % REDRAW_TICKS) continue
-    const contentMs =
-      Math.floor((picture.drawnMs % CONTENT_CLOCK_PERIOD_MS) / CONTENT_CLOCK.stepMs) *
-      CONTENT_CLOCK.stepMs
-    found.add(pictureKey({ contentMs, tick: picture.tick }))
+    if (isNext(picture, next)) found.add(shownKey(picture))
   }
   return found
 }
 
 /**
- * The pictures that provably were gone at the show: the desktop showed the
- * window's next one before it. A leak without any doubt; every other picture
- * from before the show that is not cleared is one without proof.
+ * The pictures that provably were gone at the show: the desktop showed a later
+ * one before it. A leak without any doubt; every other picture from before the
+ * show that is not cleared is one without proof.
  */
 export function goneAtShow(shown, showAtMs) {
   const found = new Set()
-  for (const [at, picture] of shown.entries()) {
-    if (picture.drawnMs >= showAtMs || !(shown[at + 1]?.seenMs < showAtMs)) continue
-    const contentMs =
-      Math.floor((picture.drawnMs % CONTENT_CLOCK_PERIOD_MS) / CONTENT_CLOCK.stepMs) *
-      CONTENT_CLOCK.stepMs
-    found.add(pictureKey({ contentMs, tick: picture.tick }))
-  }
+  for (const [at, picture] of shown.entries())
+    if (picture.drawnMs < showAtMs && shown[at + 1]?.seenMs < showAtMs) found.add(shownKey(picture))
   return found
 }
 
-/** One drawn picture of the test window: its draw time and its redraw place. */
-export const pictureKey = (feature) =>
-  feature?.contentMs == null || feature.tick == null
-    ? 'unreadable'
-    : `${feature.contentMs}/${feature.tick}`
+/** The still has to be on air this soon after the hide (D5's limit, as on macOS). */
+export const HIDE_EDGE_MS = SMART_SCENES_BUDGET.hideLatencyMaxMs
+/** A file's own timeline is only this exact, so a live picture may read this early. */
+export const SHOW_EDGE_MS = 100
+/** No capture and drawing takes longer; more than this is no late timeline. */
+const LAG_MAX_MS = 250
+
+const isStill = (feature) => feature.sharp <= SHARP_HIDDEN_MAX && feature.centre !== 'white'
+const isLive = (feature) => feature.sharp >= SHARP_LIVE_MIN && feature.centre !== 'white'
+
+/**
+ * How much a file reads early: a picture seen on the glass still has to be
+ * captured and drawn before it is in the file. The still cannot be on air
+ * before the hide closed the gate, so one that reads earlier shows the lag.
+ */
+export function lagMs({ features, ptsMs, offsetMs, spans }) {
+  let lag = 0
+  for (const { gateAtMs } of spans) {
+    const at = features.findIndex(
+      (feature, index) =>
+        index > 0 &&
+        isStill(feature) &&
+        isLive(features[index - 1]) &&
+        Math.abs(ptsMs[feature.index] + offsetMs - gateAtMs) <= LAG_MAX_MS
+    )
+    if (at > 0) lag = Math.max(lag, gateAtMs - (ptsMs[features[at].index] + offsetMs))
+  }
+  return lag
+}
 
 /**
  * One output of one take. Red for a picture drawn while hidden, for a live
- * picture inside the hidden run, for a picture that moves there, and for an
- * output in which nothing could be judged.
+ * picture on air while hidden (whenever it was drawn), for a hide without its
+ * still, and for an output in which nothing could be judged.
  *
  * @param {object} input
  * @param {Array<object>} input.features
@@ -310,6 +407,8 @@ export const pictureKey = (feature) =>
  * @param {Array<{gateAtMs:number, hideAtMs:number, showAtMs:number}>} input.spans
  * @param {boolean} [input.quick] spans too short for a run each
  * @param {boolean} [input.hiddenFromStart] hidden before the first picture
+ * @param {boolean} [input.sampled] the Preview: not every picture is there, and the
+ *   times are the wall clock's own, so nothing may read early
  * @param {Set<string>} [input.provenElsewhere] pictureKey of the pictures that the
  *   recording of the same take proves to be the screen at the show. Only for the
  *   Preview: it is sampled, so the window's next redraw may be missing in it.
@@ -323,13 +422,18 @@ export function judgeOutput({
   spans,
   quick = false,
   hiddenFromStart = false,
+  sampled = false,
   provenElsewhere = new Set(),
   shown = []
 }) {
   const failures = []
-  const leaks = []
   const proven = new Set()
   const byIndex = new Map(features.map((feature) => [feature.index, feature]))
+  const lag = sampled ? 0 : lagMs({ features, ptsMs, offsetMs, spans })
+  const onAirAt = (feature) => ptsMs[feature.index] + offsetMs + lag
+  const showEdgeMs = sampled ? 0 : SHOW_EDGE_MS
+  const say = (failure) => failures.includes(failure) || failures.push(failure)
+  let leakCount = 0
   for (const [index, span] of spans.entries()) {
     const content = hiddenContentVerdict({
       features,
@@ -337,30 +441,56 @@ export function judgeOutput({
       hideGateAtMs: span.gateAtMs,
       showAtMs: span.showAtMs
     })
-    for (const { index: at } of content.onScreenAtShow) proven.add(pictureKey(byIndex.get(at)))
     const seen = stillSeenAtShow(shown, span.showAtMs)
-    const real = content.leaks.filter((leak) => {
-      const key = pictureKey(byIndex.get(leak.index))
-      if (seen.has(key)) proven.add(key)
-      return !seen.has(key) && !provenElsewhere.has(key)
-    })
-    leaks.push(...real)
-    const gone = goneAtShow(shown, span.showAtMs)
-    const provenGone = real.filter((leak) => gone.has(pictureKey(byIndex.get(leak.index))))
-    if (real.length)
-      failures.push(
-        `${provenGone.length} of ${real.length} pictures drawn while it was hidden were PROVABLY GONE at the show, the others have no proof either way`
+    // Cleared is only what was the screen at the show AND came on air with it:
+    // the same picture a moment earlier went out while hidden.
+    const inTime = (leak) => onAirAt(byIndex.get(leak.index)) >= span.showAtMs - showEdgeMs
+    const real = [
+      ...content.onScreenAtShow.filter((leak) => !inTime(leak)),
+      ...content.leaks.filter((leak) => {
+        const key = pictureKey(byIndex.get(leak.index))
+        return !((seen.has(key) || provenElsewhere.has(key)) && inTime(leak))
+      })
+    ]
+    for (const leak of [...content.onScreenAtShow, ...content.leaks])
+      if (!real.includes(leak)) proven.add(pictureKey(byIndex.get(leak.index)))
+    leakCount += real.length
+    if (real.length) {
+      const gone = goneAtShow(shown, span.showAtMs)
+      const sure = real.filter((leak) => gone.has(pictureKey(byIndex.get(leak.index)))).length
+      const edge = real.map((leak) => leak.drawnBeforeShowMs)
+      say(
+        `${real.length} frame(s) show the screen while it was hidden (drawn ${Math.max(...edge)} to ${Math.min(...edge)} ms before the show; ${sure} PROVABLY GONE at the show, the others without proof)`
       )
-    // Said once, not once for every span.
-    for (const failure of content.failures) {
-      if (/while it was hidden/.test(failure) && real.length === 0) continue
-      if (!failures.includes(failure) && (index === 0 || /while it was hidden/.test(failure)))
-        failures.push(failure)
     }
+    // From its first still on nothing live may come before the show.
+    const still = features.find(
+      (feature) => isStill(feature) && onAirAt(feature) >= span.gateAtMs - 1
+    )
+    const from = Math.min(
+      span.gateAtMs + HIDE_EDGE_MS,
+      still ? onAirAt(still) : Number.POSITIVE_INFINITY
+    )
+    const early = features.filter(
+      (feature) =>
+        isLive(feature) && onAirAt(feature) >= from && onAirAt(feature) < span.showAtMs - showEdgeMs
+    )
+    if (early.length)
+      say(
+        `${early.length} live picture(s) on air while the screen was hidden (first ${Math.round(onAirAt(early[0]) - span.gateAtMs)} ms after the hide, last ${Math.round(span.showAtMs - onAirAt(early.at(-1)))} ms before the show)`
+      )
+    const covered = features.some(
+      (feature) =>
+        isStill(feature) &&
+        onAirAt(feature) >= span.gateAtMs - SHOW_EDGE_MS &&
+        onAirAt(feature) <= span.showAtMs + SHOW_EDGE_MS * 3
+    )
+    // Two samples may lie further apart than a quick hide is long.
+    if (!covered && !(quick && sampled)) say(`hide ${index + 1} has no still`)
+    // The judge was blind, or an old picture came back: about the whole file.
+    for (const failure of content.failures) if (!/while it was hidden/.test(failure)) say(failure)
   }
-  const hiddenPictures = features.filter(
-    (feature) => feature.sharp <= SHARP_HIDDEN_MAX && feature.centre !== 'white'
-  ).length
+  const hiddenPictures = features.filter(isStill).length
   let run = null
   if (!quick) {
     const firstAtMs = Number.isFinite(ptsMs[0]) ? ptsMs[0] + offsetMs : spans[0].hideAtMs
@@ -371,23 +501,26 @@ export function judgeOutput({
       hideAtMs: hiddenFromStart ? Math.max(spans[0].hideAtMs, firstAtMs) : spans[0].hideAtMs,
       showAtMs: spans[0].showAtMs
     })
-    failures.push(
-      ...run.failures.filter(
-        (failure) => !(hiddenFromStart && failure === 'no frames before the frost')
-      )
-    )
+    for (const failure of run.failures)
+      if (!(hiddenFromStart && failure === 'no frames before the frost')) say(failure)
   }
-  if (features.length === 0) failures.push('no picture was judged')
-  if (hiddenPictures === 0) failures.push('no picture of the hidden time was judged')
+  if (features.length === 0) say('no picture was judged')
+  if (hiddenPictures === 0) say('no picture of the hidden time was judged')
+  const last = features.at(-1)
   return {
     ok: failures.length === 0,
     failures,
     judged: features.length,
     hiddenPictures,
-    leaks: leaks.length,
+    leaks: leakCount,
     provenAtShow: [...proven],
-    hideLatencyMs: run?.hideLatencyMs ?? null,
-    showLatencyMs: run?.showLatencyMs ?? null
+    /** How the file ends, for one that ended early. */
+    endsHidden: last != null && isStill(last),
+    endsBeforeHide:
+      last != null && hiddenPictures === 0 && onAirAt(last) < spans[0].gateAtMs + SHOW_EDGE_MS,
+    lagMs: Math.round(lag),
+    hideLatencyMs: run?.hideLatencyMs == null ? null : Math.round(run.hideLatencyMs + lag),
+    showLatencyMs: run?.showLatencyMs == null ? null : Math.round(run.showLatencyMs + lag)
   }
 }
 
@@ -397,13 +530,28 @@ export function judgeOutput({
  * was on air instead, although nothing in it was drawn while hidden.
  */
 export const isPrivacyFailure = (failure) =>
-  /while it was hidden|inside the frost|hidden picture moved|no frosted frame|first frosted frame|the frost lasts/.test(
+  /while (it|the screen) was hidden|inside the frost|hidden picture moved|no frosted frame|first frosted frame|the frost lasts|has no still|no picture of the hidden time|ran backwards/.test(
     failure
   )
 
+/** The output could not be judged at all, so nothing is known about a leak in it. */
+export const isBlindFailure = (failure) =>
+  /blind|no live frames|no picture was judged|file is missing|no readable clock|not judged/.test(
+    failure
+  )
+
+/** What a Screen file that ended early explains, by how it really ends. */
+function endedEarly(output, failure) {
+  if (output.endsHidden) return /the frost lasts|no frames after the frost/.test(failure)
+  if (output.endsBeforeHide)
+    return /no frosted frame|has no still|no picture of the hidden time/.test(failure)
+  return false
+}
+
 /**
- * One take: `counts` (its moment was hit and every output could be judged),
- * or it has to be repeated. A privacy failure is red either way.
+ * One take: `counts` (its moment was hit and every output was judged clean),
+ * or it has to be repeated. A sign of a leak, and an output nobody could
+ * judge, is red whatever else happened to the take.
  */
 export function takeVerdict({ moment, outputs, shedAtMs = null }) {
   const failures = []
@@ -414,36 +562,34 @@ export function takeVerdict({ moment, outputs, shedAtMs = null }) {
       failures.push(`${name}: not judged`)
       continue
     }
-    const bad = output.failures ?? []
-    // A file that ended early has a short still. That alone says nothing.
-    const leaky = bad.some(
-      (failure) => isPrivacyFailure(failure) && !/the frost lasts/.test(failure)
-    )
-    if (name === 'screenFile' && shedAtMs != null && !leaky) {
-      repeat ??= 'the Screen file ended early under load'
-      continue
+    let bad = output.failures ?? []
+    if (name === 'screenFile' && shedAtMs != null) {
+      const left = bad.filter((failure) => !endedEarly(output, failure))
+      if (left.length < bad.length) repeat ??= 'the Screen file ended early under load'
+      bad = left
     }
     failures.push(...bad.map((failure) => `${name}: ${failure}`))
   }
-  const red = failures.some((failure) => isPrivacyFailure(failure))
+  const red = failures.some((failure) => isPrivacyFailure(failure) || isBlindFailure(failure))
   return {
     ok: failures.length === 0 && repeat == null,
     red: red || (repeat == null && failures.length > 0),
     repeat,
-    noReturn: moment.noReturn === true,
+    // Only a clean take may say what the engine cannot do.
+    lacks: failures.length === 0 ? (moment.lacks ?? null) : null,
     failures
   }
 }
 
 /**
  * The result over all takes. A case without enough takes that count is red.
- * One that needs the way back to the chip is "not possible" only when the run
- * said that this engine has none and every take confirmed it.
+ * One that needs an ability is "not possible" only when the run said that this
+ * engine has not got it and a clean take confirmed it.
  *
  * @param {{wanted:string[], takesPerCase:number, takes:Array<{case:string, verdict:object,
- *   outputs:object}>, chipDoesNotReturn?:boolean}} run
+ *   outputs:object}>, without?:Array<keyof typeof ABILITIES>}} run
  */
-export function runVerdict({ wanted, takesPerCase, takes, chipDoesNotReturn = false }) {
+export function runVerdict({ wanted, takesPerCase, takes, without = [] }) {
   const cases = {}
   const failures = []
   const notPossible = []
@@ -451,7 +597,8 @@ export function runVerdict({ wanted, takesPerCase, takes, chipDoesNotReturn = fa
     const own = takes.filter((take) => take.case === name)
     const good = own.filter((take) => take.verdict.ok)
     const red = own.filter((take) => take.verdict.red)
-    const noReturn = own.filter((take) => take.verdict.noReturn)
+    const { needs } = HIDE_CASES[name]
+    const cannot = needs != null && own.some((take) => take.verdict.lacks === needs)
     const row = {
       takes: own.length,
       counted: good.length,
@@ -460,12 +607,12 @@ export function runVerdict({ wanted, takesPerCase, takes, chipDoesNotReturn = fa
     if (red.length) {
       row.state = 'red'
       failures.push(`${name}: ${red.length} of ${own.length} takes: ${red[0].verdict.failures[0]}`)
-    } else if (HIDE_CASES[name].needsReturn && noReturn.length && !good.length) {
-      row.state = chipDoesNotReturn ? 'not possible' : 'red'
-      if (chipDoesNotReturn) notPossible.push(name)
+    } else if (cannot && !good.length) {
+      row.state = without.includes(needs) ? 'not possible' : 'red'
+      if (without.includes(needs)) notPossible.push(name)
       else
         failures.push(
-          `${name}: the engine did not go back to the chip. If this version never does, say so with --chip-does-not-return`
+          `${name}: the engine did not ${ABILITIES[needs]}. If this version never does, say so with --without ${needs}`
         )
     } else if (good.length < takesPerCase) {
       row.state = 'red'
@@ -473,8 +620,8 @@ export function runVerdict({ wanted, takesPerCase, takes, chipDoesNotReturn = fa
         `${name}: only ${good.length} of ${takesPerCase} takes count (last: ${own.at(-1)?.verdict.repeat ?? 'none ran'})`
       )
     } else row.state = 'green'
-    if (chipDoesNotReturn && HIDE_CASES[name].needsReturn && good.length)
-      failures.push(`${name}: the engine did go back to the chip, --chip-does-not-return is wrong`)
+    if (without.includes(needs) && good.length)
+      failures.push(`${name}: the engine did ${ABILITIES[needs]}, --without ${needs} is wrong`)
     cases[name] = row
   }
   // Only takes that count, or a gap could hide behind a repeated one.

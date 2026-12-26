@@ -10,7 +10,7 @@ for the camera. Keep the fractions in step with CONTENT_CLOCK and REDRAW_BLOCK
 in scripts/lib/smart-scenes-gate.mjs.
 
 stdout: `ready pid=<pid> bounds=<w>x<h>` once it is on the screen, then
-`shown drawn_ms=<epoch ms> place=<0..11> at_ms=<epoch ms>` for every picture the
+`shown seq=<n> drawn_ms=<epoch ms> place=<0..11> at_ms=<epoch ms>` for every picture the
 desktop says it has put on the screen: when it was drawn and when it was seen.
 A desktop that does not say it gets no line, and then nothing is proven by it.
 
@@ -77,7 +77,7 @@ def main():
         drawn_ms = int(time.time() * 1000)
         cells = clock_cells(drawn_ms)
         clock = _area.get_frame_clock()
-        waiting.append((clock.get_frame_counter(), drawn_ms, state["frame"] % REDRAW_PLACES))
+        waiting.append((clock.get_frame_counter(), drawn_ms, state["frame"]))
         cell = w * (CLOCK_X1 - CLOCK_X0) / len(cells)
         for index, on in enumerate(cells):
             level = 1 if on else 0
@@ -106,7 +106,7 @@ def main():
         def report():
             clock = area.get_frame_clock()
             while waiting:
-                counter, drawn_ms, place = waiting[0]
+                counter, drawn_ms, seq = waiting[0]
                 timings = clock.get_timings(counter)
                 if timings is not None and not timings.get_complete():
                     return
@@ -115,7 +115,8 @@ def main():
                 seen = timings.get_presentation_time() if timings is not None else 0
                 if seen:
                     at_ms = time.time() * 1000 - (GLib.get_monotonic_time() - seen) / 1000
-                    print(f"shown drawn_ms={drawn_ms} place={place} at_ms={at_ms:.1f}", flush=True)
+                    place = seq % REDRAW_PLACES
+                    print(f"shown seq={seq} drawn_ms={drawn_ms} place={place} at_ms={at_ms:.1f}", flush=True)
 
         GLib.timeout_add(max(1, round(1000 / args.fps)), tick)
 

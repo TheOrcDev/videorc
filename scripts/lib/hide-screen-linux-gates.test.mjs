@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { test } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
   FAULTS,
@@ -18,6 +21,7 @@ import {
   momentHit,
   resultLines,
   runVerdict,
+  screenFileEndedAt,
   shownPictures,
   sideAt,
   stillSeenAtShow,
@@ -29,6 +33,7 @@ const T0 = Date.parse('2026-12-26T05:00:00.000Z')
 const iso = (ms) => new Date(T0 + ms).toISOString()
 const window = join(import.meta.dirname, '..', 'fixtures', 'linux-hide-screen-window.py')
 const hasPython = spawnSync('python3', ['--version']).status === 0
+const starter = join(import.meta.dirname, '..', 'fixtures', 'linux-pause-thread.py')
 
 test(
   'the window draws the clock the judge reads, over a whole round of it',
@@ -119,11 +124,15 @@ test('the log says who drew', () => {
     ['processor', 'chip', 'processor', 'chip']
   )
 })
+const quickerLine = (ms) =>
+  `${iso(ms)}  INFO videorc_backend::compositor::linux_gl_slot: Linux compositor: the graphics chip answers again after 9.0 s; the processor is quicker for this scene`
 
-const take = (log, hide, show, until = 40_000) => ({
+// With nothing but the chip's own line the processor drew nothing.
+const take = (log, hide, show, until = 40_000, processorPictures = log.length === 1 ? 0 : 30) => ({
   events: chipEvents(log.join('\n')),
   spans: [{ hideAtMs: T0 + hide, showAtMs: T0 + show }],
-  untilMs: T0 + until
+  untilMs: T0 + until,
+  processorPictures
 })
 
 test('a take counts only when the log shows its moment', () => {
@@ -137,7 +146,15 @@ test('a take counts only when the log shows its moment', () => {
   // Lost before the hide, right after the show, and long after it.
   assert.equal(hit('chip', [onLine(1000), leftLine(2500)], 3000, 7000), false)
   assert.equal(hit('chip', [onLine(1000), leftLine(8900)], 3000, 7000), false)
-  assert.equal(hit('chip', [onLine(1000), leftLine(9100)], 3000, 7000), true)
+  assert.equal(hit('chip', [onLine(1000), leftLine(9100)], 3000, 7000, 9000, 0), true)
+  // The engine can leave the chip without a word, or with another line.
+  const quiet = (processorPictures) =>
+    momentHit('chip', { ...take(calm, 3000, 7000), processorPictures }).hit
+  assert.deepEqual([quiet(0), quiet(3), quiet(null)], [true, false, false])
+  assert.equal(hit('chip', [...calm, quickerLine(5000)], 3000, 7000), false)
+  assert.equal(hit('lost-while-hidden', [onLine(1000), leftLine(2000)], 3000, 9000), false)
+  // Hidden only after the chip had stopped answering: that is no loss at the show.
+  assert.equal(hit('lost-at-show', lost, 4700, 4900), false)
   assert.equal(hit('processor', [], 3000, 7000), true)
   assert.equal(hit('processor', calm, 3000, 7000), false)
   assert.equal(hit('lost-while-hidden', lost, 3000, 9000), true)
@@ -157,10 +174,64 @@ test('a take counts only when the log shows its moment', () => {
     if (name !== 'processor') assert.equal(hit(name, [], 3000, 7000), false, name)
 })
 
+const oldOn = (ms) =>
+  `${iso(ms)}  INFO videorc_backend::compositor: Linux compositor using hardware EGL/GLES`
+const oldLeft = (ms) =>
+  `${iso(ms)}  WARN videorc_backend::compositor: Linux GLES compositor stopped; using the CPU compositor reason=ContextLost`
+
+test("0.40.1's own lines are read the same way", () => {
+  const lost = [oldOn(1000), oldLeft(5000)]
+  assert.deepEqual(
+    chipEvents(lost.join('\n')).map((event) => [event.kind, event.waitedMs]),
+    [
+      ['on', undefined],
+      ['left', 500]
+    ]
+  )
+  const moment = (name, ...args) => momentHit(name, take(...args))
+  assert.equal(moment('chip', [oldOn(1000)], 3000, 7000).hit, true)
+  assert.equal(moment('chip', lost, 3000, 7000).hit, false)
+  assert.equal(moment('lost-while-hidden', lost, 3000, 9000).hit, true)
+  assert.equal(moment('lost-at-hide', lost, 4600, 9000).hit, true)
+  assert.equal(moment('lost-at-show', lost, 2000, 4800).hit, true)
+  assert.equal(moment('lost-and-back', lost, 3000, 21_000, 24_000).lacks, 'return')
+  // It takes the chip at once, so there is no practice picture to press in.
+  for (const name of ['practice-at-hide', 'practice-at-show']) {
+    const none = moment(name, [oldOn(1000)], 900, 7000, 9000, 20)
+    assert.deepEqual([none.hit, none.lacks], [false, 'practice'])
+  }
+})
+
+test('a take whose chip state cannot be read never counts, in any case', () => {
+  const other = `${iso(4000)}  WARN videorc_backend::compositor: Linux compositor does something new`
+  const lost = [onLine(1000), leftLine(5000)]
+  const good = {
+    chip: [[onLine(1000)], 3000, 7000, 9000, 0],
+    processor: [[], 3000, 7000, 9000, 120],
+    'lost-while-hidden': [lost, 3000, 9000, 11_000, 120],
+    'lost-at-hide': [lost, 4700, 9000, 11_000, 120],
+    'lost-at-show': [lost, 2000, 4800, 7000, 60]
+  }
+  for (const [name, args] of Object.entries(good)) {
+    const hit = (change) => {
+      const [log, hide, show, until, count] = args
+      return momentHit(
+        name,
+        take(change.log ?? log, hide, show, until, 'count' in change ? change.count : count)
+      ).hit
+    }
+    assert.equal(hit({}), true, name)
+    assert.equal(hit({ log: [...args[0], other] }), false, `${name}, a line nobody knows`)
+    assert.equal(hit({ count: null }), false, `${name}, the engine did not count`)
+    // The count says the opposite of the log.
+    assert.equal(hit({ count: name === 'chip' ? 5 : 0 }), false, `${name}, they do not fit`)
+  }
+})
+
 test('a practice picture counts only while it was held', () => {
   // Asked at 100 ms (1000 - 900), held for 700 ms.
   const held = [onLine(1000, 702)]
-  const hit = (name, ...args) => momentHit(name, take(...args)).hit
+  const hit = (name, log, hide, show) => momentHit(name, take(log, hide, show, 9000, 30)).hit
   assert.equal(hit('practice-at-hide', held, 600, 5000), true)
   assert.equal(hit('practice-at-hide', held, 200, 5000), false)
   assert.equal(hit('practice-at-hide', held, 900, 5000), false)
@@ -172,9 +243,9 @@ test('a practice picture counts only while it was held', () => {
 test('an engine that stays on the processor after a loss is named, not passed', () => {
   const lost = [onLine(1000), leftLine(5000)]
   const long = momentHit('lost-and-back', take(lost, 3000, 21_000, 24_000))
-  assert.deepEqual([long.hit, long.noReturn], [false, true])
+  assert.deepEqual([long.hit, long.lacks], [false, 'return'])
   const short = momentHit('lost-and-back', take(lost, 3000, 9000, 12_000))
-  assert.deepEqual([short.hit, short.noReturn], [false, undefined])
+  assert.deepEqual([short.hit, short.lacks], [false, undefined])
 })
 
 // 30 pictures a second: live with the clock, the still while hidden.
@@ -236,16 +307,7 @@ test('the picture from before the hide that stays on air is a leak, in any take'
   const verdict = takeVerdict({ moment: missed, outputs: { ...all(), recording: late } })
   assert.equal(verdict.red, true)
   assert.equal(faultVerdict({ fault: 'pass-while-hidden', outputs: all(late) }).ok, true)
-  // The Screen file that ended early inside the hidden time is no leak.
-  const short = { ...good, ok: false, failures: ['the frost lasts 900 ms in the file, …'] }
-  const shed = takeVerdict({
-    moment: hitMoment,
-    outputs: { ...all(), screenFile: short },
-    shedAtMs: T0
-  })
-  assert.equal(shed.red, false)
-  const inFull = takeVerdict({ moment: hitMoment, outputs: { ...all(), screenFile: short } })
-  assert.equal(inFull.red, true)
+  assert.match(late.failures.join(), /on air while the screen was hidden/)
 })
 
 test('the kept picture put back at the show is red', () => {
@@ -316,11 +378,8 @@ test('a picture that was gone at the show stays a leak, whatever the window says
     { drawnMs: kept, tick: 3, seenMs: kept + 15 },
     { drawnMs: kept + 60, tick: 4, seenMs: T0 + seen }
   ]
-  assert.match(
-    judgeOutput({ ...leak, shown: said(6990) }).failures.join(),
-    /1 of 1 .* PROVABLY GONE/
-  )
-  assert.match(judgeOutput(leak).failures.join(), /0 of 1 .* PROVABLY GONE/)
+  assert.match(judgeOutput({ ...leak, shown: said(6990) }).failures.join(), /1 PROVABLY GONE/)
+  assert.match(judgeOutput(leak).failures.join(), /[^1]0 PROVABLY GONE/)
   assert.deepEqual(judgeOutput({ ...leak, shown: said(7010) }).failures, [])
 })
 
@@ -396,22 +455,113 @@ test('a leak is red even when the take missed its moment', () => {
   assert.deepEqual([only.ok, only.red, only.repeat], [false, false, missed.why])
 })
 
-test('a Screen file that ended early is repeated, a missing output is red', () => {
-  const short = { ...good, ok: false, failures: ['no frames after the frost'] }
-  const shed = takeVerdict({
-    moment: hitMoment,
-    outputs: { ...all(), screenFile: short },
-    shedAtMs: T0
-  })
-  assert.deepEqual([shed.ok, shed.red], [false, false])
+/** The first pictures of a take's output, as of a file that ended early. */
+const cutAt = (end, make = {}) => {
+  const whole = pictures(make)
+  const features = whole.features.filter((feature) => whole.ptsMs[feature.index] < end)
+  return judgeOutput({ ...whole, features, ptsMs: whole.ptsMs.slice(0, features.length) })
+}
+const shedTake = (screenFile, moment = hitMoment) =>
+  takeVerdict({ moment, outputs: { ...all(), screenFile }, shedAtMs: T0 + 5000 })
+
+test('a Screen file that ended early is repeated only when its own end explains it', () => {
+  for (const end of [2500, 5000]) {
+    const verdict = shedTake(cutAt(end))
+    assert.deepEqual([verdict.ok, verdict.red], [false, false], `ended at ${end}`)
+    assert.equal(verdict.repeat, 'the Screen file ended early under load')
+    // Without the engine's own word that it ended the file, it stays red.
+    const unsaid = takeVerdict({ moment: hitMoment, outputs: { ...all(), screenFile: cutAt(end) } })
+    assert.equal(unsaid.red, true, `ended at ${end}, not said`)
+  }
+  // The still is there, then the picture from before the hide until the file ends.
+  const old = {
+    change: ({ at, live }) => (at >= 5000 && at < 7000 ? { ...live, ...before } : null)
+  }
+  for (const end of [5400, 6900, 8000]) {
+    const verdict = shedTake(cutAt(end, old))
+    assert.equal(verdict.red, true, `ended at ${end}`)
+  }
+})
+
+test('an output that nobody could judge is red, also in a take without the way back', () => {
   const { preview: _gone, ...missing } = all()
   assert.equal(takeVerdict({ moment: hitMoment, outputs: missing }).red, true)
+  const noReturn = { hit: false, lacks: 'return', why: 'the engine did not go back to the chip' }
+  assert.equal(takeVerdict({ moment: noReturn, outputs: all() }).lacks, 'return')
+  for (const failure of [
+    'the file is missing',
+    'no readable clock in it',
+    'the content clock is readable on only 3/90 live frames (the judge would be blind)',
+    'the content clock ran backwards 1 time(s) (up to 4000 ms): an old picture came back',
+    'no picture of the hidden time was judged'
+  ]) {
+    const outputs = { ...all(), stream: { ...good, ok: false, failures: [failure] } }
+    const verdict = takeVerdict({ moment: noReturn, outputs })
+    assert.deepEqual([verdict.red, verdict.lacks], [true, null], failure)
+  }
+})
+
+test('an old picture that comes back after the show is a leak in any take', () => {
+  const back = judgeOutput(
+    pictures({
+      change: ({ at, live }) => (at >= 8000 && at < 8100 ? { ...live, ...before } : null)
+    })
+  )
+  assert.match(back.failures.join(), /ran backwards/)
+  const missed = { hit: false, why: 'the chip was lost to something else' }
+  assert.equal(takeVerdict({ moment: missed, outputs: { ...all(), clip: back } }).red, true)
+})
+
+test('the screen at the show is cleared only when it came on air with the show', () => {
+  // Drawn 43 ms before the show and on the glass at it: fine from the show on.
+  const drawn = Math.floor((T0 + 6957) / 8) * 8
+  const last = { contentMs: drawn % CONTENT_CLOCK_PERIOD_MS, tick: 5 }
+  const shown = [
+    { seq: 209, drawnMs: drawn, tick: 5, seenMs: drawn + 15 },
+    { seq: 210, drawnMs: drawn + 66, tick: 6, seenMs: drawn + 80 }
+  ]
+  const from = (start) => ({
+    ...pictures({
+      change: ({ at, live }) => (at >= start && at < 7030 ? { ...live, ...last } : null)
+    }),
+    shown
+  })
+  assert.deepEqual(judgeOutput(from(6999)).failures, [])
+  assert.match(judgeOutput(from(6700)).failures.join(), /while (it|the screen) was hidden/)
+  // The Preview has the wall clock's own times, so not one picture may be early.
+  const sampled = { ...from(6960), offsetMs: T0, sampled: true }
+  assert.match(judgeOutput(sampled).failures.join(), /while (it|the screen) was hidden/)
+})
+
+test('pictures the desktop said nothing about are not taken for none', () => {
+  const picture = { drawnMs: T0 + 6500, tick: 4, seenMs: T0 + 6515 }
+  const next = { drawnMs: T0 + 6930, tick: 5, seenMs: T0 + 7010 }
+  const cleared = (a, b) =>
+    stillSeenAtShow(
+      [
+        { ...picture, ...a },
+        { ...next, ...b }
+      ],
+      T0 + 7000
+    )
+  // Twelve are missing in between: the same place again, but another number.
+  assert.equal(cleared({ seq: 100 }, { seq: 113 }).size, 0)
+  assert.equal(cleared({ seq: 100 }, { seq: 101 }).size, 1)
+  // Without numbers the time in between decides.
+  assert.equal(cleared({}, {}).size, 0)
+  assert.equal(cleared({ drawnMs: T0 + 6900 }, {}).size, 1)
+})
+
+test('the log says when the Screen file ended early', () => {
+  const said = `${iso(4200)}  WARN videorc_backend::recording: a separate source file ended early file="screen"`
+  assert.equal(screenFileEndedAt(said), T0 + 4200)
+  assert.equal(screenFileEndedAt(said.replace('screen', 'camera')), null)
 })
 
 const made = (name, over = {}) => ({
   case: name,
   outputs: all(),
-  verdict: { ok: true, red: false, repeat: null, noReturn: false, failures: [], ...over }
+  verdict: { ok: true, red: false, repeat: null, lacks: null, failures: [], ...over }
 })
 
 test('the result is green only with enough takes that count', () => {
@@ -432,24 +582,24 @@ test('an output with nothing judged turns the whole result red', () => {
 })
 
 test('no way back to the chip is said out loud, and only when it is true', () => {
-  const noReturn = made('lost-and-back', { ok: false, noReturn: true, repeat: 'did not go back' })
-  const run = (takes, chipDoesNotReturn) =>
+  const noReturn = made('lost-and-back', { ok: false, lacks: 'return', repeat: 'did not go back' })
+  const run = (takes, without) =>
     runVerdict({
       wanted: ['chip', 'lost-and-back'],
       takesPerCase: 1,
       takes: [made('chip'), ...takes],
-      chipDoesNotReturn
+      without
     })
-  assert.equal(run([noReturn], false).ok, false)
-  const said = run([noReturn], true)
+  assert.equal(run([noReturn], []).ok, false)
+  const said = run([noReturn], ['return'])
   assert.deepEqual([said.ok, said.cases['lost-and-back'].state], [true, 'not possible'])
   assert.match(
     resultLines({ verdict: said, desktop: 'KDE', engine: 'main' }).join('\n'),
     /NOT POSSIBLE, so not tested: the chip is lost and comes back while hidden/
   )
   // It said so, but the engine did come back, or never showed that it doesn't.
-  assert.equal(run([made('lost-and-back')], true).ok, false)
-  assert.equal(run([], true).ok, false)
+  assert.equal(run([made('lost-and-back')], ['return']).ok, false)
+  assert.equal(run([], ['return']).ok, false)
 })
 
 test('every result names what it does not cover', () => {
@@ -477,3 +627,48 @@ test('a fault put in on purpose has to be found in every output it reaches', () 
   assert.equal(faultVerdict({ ...processor, outputs: chipOnly }).ok, false)
   for (const plan of Object.values(FAULTS)) assert.ok(plan.case in HIDE_CASES)
 })
+
+test(
+  'one thread of a program stands still for a moment, and only that one',
+  { skip: process.platform === 'linux' && hasPython ? false : 'for Linux with python3' },
+  async () => {
+    const program = `
+import ctypes, sys, threading, time
+def run(name):
+    ctypes.CDLL(None).prctl(15, name.encode(), 0, 0, 0)
+    while True:
+        sys.stdout.write(f"{name} {time.time() * 1000:.0f}\\n"); sys.stdout.flush(); time.sleep(0.02)
+threading.Thread(target=run, args=("linux-gpu-compo",), daemon=True).start()
+run("another")
+`
+    const child = spawn('python3', [starter, 'python3', '-c', program], {
+      stdio: ['ignore', 'pipe', 'inherit', 'pipe']
+    })
+    const seen = { 'linux-gpu-compo': [], another: [] }
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      const [name, at] = line.split(' ')
+      seen[name]?.push(Number(at))
+    })
+    const answers = []
+    createInterface({ input: child.stdio[3] }).on('line', (line) => answers.push(line))
+    try {
+      while (seen.another.length < 10) await sleep(10)
+      child.stdio[3].write('pause linux-gpu-compositor 300\npause nobody 10\n')
+      while (answers.length < 3) await sleep(10)
+      await sleep(100)
+      assert.match(answers.join('|'), /^paused \d+\|resumed \d+\|failed 0 threads/)
+      const [from, to] = answers.map((line) => Number(line.split(' ')[1]))
+      assert.ok(to - from >= 290, `${to - from} ms`)
+      const inside = (name) => seen[name].filter((at) => at > from + 5 && at < to - 5).length
+      assert.equal(inside('linux-gpu-compo'), 0)
+      assert.ok(inside('another') >= 5)
+      assert.ok(
+        seen['linux-gpu-compo'].some((at) => at >= to),
+        'it goes on afterwards'
+      )
+    } finally {
+      child.kill('SIGTERM')
+      await once(child, 'exit')
+    }
+  }
+)
