@@ -77,30 +77,16 @@ vec2 cornerSlope(vec2 cell, uint seed, vec2 spin) {
   return lean * spin.x + vec2(lean.y, -lean.x) * across;
 }
 
-/** `cornerSlope` in xy, and a second one in zw. */
-vec4 cornerSlopes(vec2 cell, uint seed, vec2 spin) {
-  uint bits = hashCell(cell, seed);
-  float across = (bits & 1u) == 0u ? spin.y : -spin.y;
-  vec4 lean = vec4(random2(bits), random2(hash(uvec2(bits, 7u)))) * 2.0 - 1.0;
-  return lean * spin.x + vec4(lean.y, -lean.x, lean.w, -lean.z) * across;
-}
-
-/** Two gradient noises, mostly within 0.5 of 0. `spin` is (cos, sin) of a turn. */
-vec2 noise2(vec2 p, uint seed, vec2 spin) {
+/** Gradient noise, mostly within 0.5 of 0. `spin` is (cos, sin) of a turn. */
+float noise1(vec2 p, uint seed, vec2 spin) {
   vec2 cell = floor(p);
   vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  vec4 a = cornerSlopes(cell, seed, spin);
-  vec4 b = cornerSlopes(cell + vec2(1.0, 0.0), seed, spin);
-  vec4 c = cornerSlopes(cell + vec2(0.0, 1.0), seed, spin);
-  vec4 d = cornerSlopes(cell + vec2(1.0, 1.0), seed, spin);
-  vec2 g = f - vec2(1.0, 0.0);
-  vec2 h = f - vec2(0.0, 1.0);
-  vec2 i = f - vec2(1.0, 1.0);
-  return mix(
-    mix(vec2(dot(a.xy, f), dot(a.zw, f)), vec2(dot(b.xy, g), dot(b.zw, g)), w.x),
-    mix(vec2(dot(c.xy, h), dot(c.zw, h)), vec2(dot(d.xy, i), dot(d.zw, i)), w.x),
-    w.y);
+  float a = dot(cornerSlope(cell, seed, spin), f);
+  float b = dot(cornerSlope(cell + vec2(1.0, 0.0), seed, spin), f - vec2(1.0, 0.0));
+  float c = dot(cornerSlope(cell + vec2(0.0, 1.0), seed, spin), f - vec2(0.0, 1.0));
+  float d = dot(cornerSlope(cell + vec2(1.0, 1.0), seed, spin), f - vec2(1.0, 1.0));
+  return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 }
 
 /** One noise in x and its exact slope in yz. */
@@ -154,12 +140,14 @@ vec3 paletteEnd() { return fromOklab(u[9 + STOPS].xyz); }
 
 /** A soft grain that stands still, as large at any size. `p` in short sides. */
 vec3 fineGrain(vec3 light, vec2 p, float amount, uint seed) {
+  float fade = detailFade(0.5 * texel() / PX);
+  if (fade <= 0.0) return light;
   vec2 g = p / PX + 4096.0;
   vec2 still = vec2(1.0, 0.0);
-  float grain = noise2(vec2(0.8 * g.x - 0.6 * g.y, 0.6 * g.x + 0.8 * g.y) * 0.61, seed, still).x
-    + 0.7 * noise2(vec2(0.6 * g.x - 0.8 * g.y, 0.8 * g.x + 0.6 * g.y) * 0.29, seed + 1u, still).x;
+  float grain = noise1(vec2(0.8 * g.x - 0.6 * g.y, 0.6 * g.x + 0.8 * g.y) * 0.61, seed, still)
+    + 0.7 * noise1(vec2(0.6 * g.x - 0.8 * g.y, 0.8 * g.x + 0.6 * g.y) * 0.29, seed + 1u, still);
   vec3 seen = max(pow(max(light, vec3(0.0)), vec3(1.0 / 3.0))
-    + 0.11 * amount * grain * detailFade(0.5 * texel() / PX), vec3(0.0));
+    + 0.11 * amount * grain * fade, vec3(0.0));
   return seen * seen * seen;
 }
 

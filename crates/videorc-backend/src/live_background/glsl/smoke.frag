@@ -4,14 +4,62 @@
 // - `u[2].z`: 0 a thread that rises, 1 fog on the ground.
 // - `u[3] = (amount, sheets, curl, rise)`, `u[4].x`: softness.
 
+/** A noise's slope, and how the slope itself changes: along x, along y, across. */
+struct Bend {
+  vec2 slope;
+  vec3 change;
+};
+
+Bend noiseBend(vec2 p, uint seed, vec2 spin) {
+  vec2 cell = floor(p);
+  vec2 f = p - cell;
+  vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  vec2 ddw = 60.0 * f * (f * (2.0 * f - 3.0) + 1.0);
+  vec2 a = cornerSlope(cell, seed, spin);
+  vec2 b = cornerSlope(cell + vec2(1.0, 0.0), seed, spin);
+  vec2 c = cornerSlope(cell + vec2(0.0, 1.0), seed, spin);
+  vec2 d = cornerSlope(cell + vec2(1.0, 1.0), seed, spin);
+  float va = dot(a, f);
+  float vb = dot(b, f - vec2(1.0, 0.0));
+  float vc = dot(c, f - vec2(0.0, 1.0));
+  float vd = dot(d, f - vec2(1.0, 1.0));
+  float twist = va - vb - vc + vd;
+  vec2 lean = a - b - c + d;
+  vec2 rest = w.yx * twist + vec2(vb, vc) - va;
+  vec2 alongX = b - a + w.y * lean;
+  vec2 alongY = c - a + w.x * lean;
+  Bend bend;
+  bend.slope = a + w.x * (b - a) + w.y * alongY + dw * rest;
+  bend.change = vec3(
+    2.0 * dw * vec2(alongX.x, alongY.y) + ddw * rest,
+    dw.y * alongY.x + dw.x * alongX.y + dw.x * dw.y * twist);
+  return bend;
+}
+
+/** Where the whirls take the point `from`, and a step to the right and up from it. */
+struct Stirred {
+  vec2 from;
+  vec2 to;
+  vec2 right;
+  vec2 above;
+};
+
 /** Moves `p` as whirls stir a liquid. Two whirls of each size, then half as large. */
-vec2 stir(vec2 p, float amount, int steps, uint seed, vec2 spin) {
+Stirred stir(vec2 p, float amount, int steps, uint seed, vec2 spin) {
+  Stirred whirls;
+  whirls.from = p;
+  whirls.right = vec2(1.0, 0.0);
+  whirls.above = vec2(0.0, 1.0);
   for (int i = 0; i < steps; i++) {
     float size = float(1 << (i / 2));
-    vec2 slope = noiseSlope(p * size, seed + uint(i) * 7919u, spin).yz;
-    p += vec2(slope.y, -slope.x) * amount / size;
+    Bend bend = noiseBend(p * size, seed + uint(i) * 7919u, spin);
+    p += vec2(bend.slope.y, -bend.slope.x) * amount / size;
+    whirls.right += amount * vec2(dot(bend.change.zy, whirls.right), -dot(bend.change.xz, whirls.right));
+    whirls.above += amount * vec2(dot(bend.change.zy, whirls.above), -dot(bend.change.xz, whirls.above));
   }
-  return p;
+  whirls.to = p;
+  return whirls;
 }
 
 float heightOf(vec2 q) {
@@ -24,22 +72,30 @@ float widthOf(float up, vec3 b) {
     : 0.3 * u[3].w * (0.6 + 0.6 * b.x);
 }
 
-/** Where a point falls along sheet `i` and across it. */
-vec2 place(vec2 q, int i, vec3 a, vec3 b, vec3 way, uint whirl, float turn, vec2 spin) {
-  float curl = u[3].z;
+/** Where a point enters the whirls. A thread wavers on its way up. */
+vec2 beforeWhirls(vec2 q, int i, vec3 way, float turn) {
+  if (u[2].z < 0.5) {
+    q.y += u[3].z * (0.015 + 0.2 * heightOf(q))
+      * (sin(4.1 * q.x + 6.28 * way.x - turn) + 0.5 * sin(7.3 * q.x + 6.28 * way.y - 2.0 * turn));
+    return q * 1.2;
+  }
+  return q * vec2(0.7, 1.3) + 3.0 * float(i);
+}
+
+/** Where a point falls along sheet `i` and across it. `whirls` were read at it or right beside it. */
+vec2 place(vec2 q, int i, vec3 a, vec3 b, vec3 way, float turn, Stirred whirls) {
   float up = heightOf(q);
   float wide = widthOf(up, b);
+  vec2 before = beforeWhirls(q, i, way, turn);
+  vec2 off = before - whirls.from;
+  vec2 after = whirls.to + off.x * whirls.right + off.y * whirls.above;
   if (u[2].z < 0.5) {
     // One thread that goes up, wavers and then opens.
-    q.y += curl * (0.015 + 0.2 * up)
-      * (sin(4.1 * q.x + 6.28 * way.x - turn) + 0.5 * sin(7.3 * q.x + 6.28 * way.y - 2.0 * turn));
-    q += (stir(q * 1.2, 0.36 * curl, 3, whirl, spin) / 1.2 - q) * ramp(up, 0.1, 0.8);
+    q = mix(before, after, ramp(up, 0.1, 0.8)) / 1.2;
     q.y += (a.y - 0.5) * 0.8 * up * up;
   } else {
     // Sheets that lie one over another, as far as the picture goes.
-    vec2 grain = vec2(0.7, 1.3);
-    float own = 3.0 * float(i);
-    q = (stir(q * grain + own, 0.7 * curl, 4, whirl, spin) - own) / grain;
+    q = (after - 3.0 * float(i)) / vec2(0.7, 1.3);
     q.y -= u[3].w * (0.06 + 0.13 * float(i)) + 0.08 * sin(1.3 * q.x + 6.28 * a.y + turn);
   }
   return vec2(q.x, q.y / wide);
@@ -128,7 +184,8 @@ vec2 sheet(vec2 q, int i, float turn, vec2 spin) {
   vec3 b = random3(hash(uvec2(bits, 3u)));
   vec3 way = random3(seedOf(2u));
   uint whirl = seedOf(3u);
-  vec2 at = place(q, i, a, b, way, whirl, turn, spin);
+  Stirred whirls = stir(beforeWhirls(q, i, way, turn), (rising ? 0.36 : 0.7) * u[3].z, rising ? 3 : 4, whirl, spin);
+  vec2 at = place(q, i, a, b, way, turn, whirls);
   float up = heightOf(q);
   float wide = widthOf(up, b);
   float there = rising
@@ -146,8 +203,8 @@ vec2 sheet(vec2 q, int i, float turn, vec2 spin) {
   // The whirls stretch it, here more and there less. Asked of each point:
   // `dFdx` holds for four pixels, and a narrow fold came out as dashes.
   float print = texel();
-  vec2 aside = place(q + vec2(print, 0.0), i, a, b, way, whirl, turn, spin) - at;
-  vec2 above = place(q + vec2(0.0, print), i, a, b, way, whirl, turn, spin) - at;
+  vec2 aside = place(q + vec2(print, 0.0), i, a, b, way, turn, whirls) - at;
+  vec2 above = place(q + vec2(0.0, print), i, a, b, way, turn, whirls) - at;
   vec2 scale = sqrt(aside * aside + above * above) / print;
   // Where they fold the air over itself a sheet would have no width at all.
   scale = vec2(clamp(scale.x, 0.5, 2.0), max(scale.y, 0.6 / wide));

@@ -127,11 +127,13 @@ void main() {
   }
 
   vec3 light = mix(paletteStart(), palette(0.35), 0.3 * toneOf(here.x, tall * here.yz));
-  float column = floor(p.x / grid.x);
-  for (int i = 0; i < 4; i++) {
-    float x = column + float(i & 1);
+  // A dot that stays inside its own column is looked for in that one only.
+  bool one = u[2].w < 0.5 && 0.5 * space * u[3].w + 0.9 * print < 0.5 * grid.x;
+  float column = floor(p.x / grid.x + (one ? 0.5 : 0.0));
+  for (int i = 0; i < (one ? 2 : 4); i++) {
+    float x = column + (one ? 0.0 : float(i & 1));
     float shift = 0.5 * (x - 2.0 * floor(x / 2.0));
-    float y = floor(base.y / grid.y - shift) + float(i >> 1) + shift;
+    float y = floor(base.y / grid.y - shift) + float(one ? i : i >> 1) + shift;
     vec2 own = vec2(x, y) * grid;
     vec3 spot = clothAt(own, cloth, drift);
     vec2 bend = tall * spot.yz;

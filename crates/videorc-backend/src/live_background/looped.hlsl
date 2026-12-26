@@ -71,32 +71,17 @@ float2 cornerSlope(float2 cell, uint seed, float2 spin)
     return lean * spin.x + float2(lean.y, -lean.x) * across;
 }
 
-/** `cornerSlope` in xy, and a second one in zw. */
-float4 cornerSlopes(float2 cell, uint seed, float2 spin)
-{
-    uint bits = hashCell(cell, seed);
-    float across = (bits & 1u) == 0u ? spin.y : -spin.y;
-    float4 lean = float4(random2(bits), random2(hash(uint2(bits, 7u)))) * 2.0 - 1.0;
-    return lean * spin.x + float4(lean.y, -lean.x, lean.w, -lean.z) * across;
-}
-
-/** Two gradient noises, mostly within 0.5 of 0. `spin` is (cos, sin) of a turn. */
-float2 noise2(float2 p, uint seed, float2 spin)
+/** Gradient noise, mostly within 0.5 of 0. `spin` is (cos, sin) of a turn. */
+float noise1(float2 p, uint seed, float2 spin)
 {
     float2 cell = floor(p);
     float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float4 a = cornerSlopes(cell, seed, spin);
-    float4 b = cornerSlopes(cell + float2(1.0, 0.0), seed, spin);
-    float4 c = cornerSlopes(cell + float2(0.0, 1.0), seed, spin);
-    float4 d = cornerSlopes(cell + float2(1.0, 1.0), seed, spin);
-    float2 g = f - float2(1.0, 0.0);
-    float2 h = f - float2(0.0, 1.0);
-    float2 i = f - float2(1.0, 1.0);
-    return lerp(
-        lerp(float2(dot(a.xy, f), dot(a.zw, f)), float2(dot(b.xy, g), dot(b.zw, g)), w.x),
-        lerp(float2(dot(c.xy, h), dot(c.zw, h)), float2(dot(d.xy, i), dot(d.zw, i)), w.x),
-        w.y);
+    float a = dot(cornerSlope(cell, seed, spin), f);
+    float b = dot(cornerSlope(cell + float2(1.0, 0.0), seed, spin), f - float2(1.0, 0.0));
+    float c = dot(cornerSlope(cell + float2(0.0, 1.0), seed, spin), f - float2(0.0, 1.0));
+    float d = dot(cornerSlope(cell + float2(1.0, 1.0), seed, spin), f - float2(1.0, 1.0));
+    return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
 }
 
 /** One noise in x and its exact slope in yz. */
@@ -155,12 +140,14 @@ float3 paletteEnd(int stops) { return fromOklab(u[9 + stops].xyz); }
 /** A soft grain that stands still, as large at any size. `p` in short sides. */
 float3 fineGrain(float3 light, float2 p, float amount, uint seed)
 {
+    float fade = detailFade(0.5 * texel() / PX);
+    if (fade <= 0.0) return light;
     float2 g = p / PX + 4096.0;
     float2 still = float2(1.0, 0.0);
-    float grain = noise2(float2(0.8 * g.x - 0.6 * g.y, 0.6 * g.x + 0.8 * g.y) * 0.61, seed, still).x
-        + 0.7 * noise2(float2(0.6 * g.x - 0.8 * g.y, 0.8 * g.x + 0.6 * g.y) * 0.29, seed + 1u, still).x;
+    float grain = noise1(float2(0.8 * g.x - 0.6 * g.y, 0.6 * g.x + 0.8 * g.y) * 0.61, seed, still)
+        + 0.7 * noise1(float2(0.6 * g.x - 0.8 * g.y, 0.8 * g.x + 0.6 * g.y) * 0.29, seed + 1u, still);
     float3 seen = max(pow(max(light, (0.0).xxx), (1.0 / 3.0).xxx)
-        + 0.11 * amount * grain * detailFade(0.5 * texel() / PX), (0.0).xxx);
+        + 0.11 * amount * grain * fade, (0.0).xxx);
     return seen * seen * seen;
 }
 
@@ -261,7 +248,7 @@ float4 HorizonPs(LiveVsOutput input) : SV_Target
     if (solid > 0.0)
     {
         // Dust lies in thin layers.
-        float layer = noise2(float2(off * 2.5, 5.0 * log(1.0 + 6.0 * past / tall)), seedOf(1u), spin).x;
+        float layer = noise1(float2(off * 2.5, 5.0 * log(1.0 + 6.0 * past / tall)), seedOf(1u), spin);
         float band = past / tall - 2.4 - layer;
         float veil = exp(-past / tall * (1.0 + 1.4 * haze * layer)) + 0.3 * haze * exp(-band * band * 9.0);
         float air = 1.1 * reach * veil + 1.3 * glow * glare * sqrt(glare)
@@ -287,7 +274,7 @@ float4 HorizonPs(LiveVsOutput input) : SV_Target
         {
             float seen = detailFade(30.0 * print * scale);
             total += weight;
-            if (seen > 0.0) cloud += noise2(at * scale, seed + uint(i) * 7919u, spin).x * weight * seen;
+            if (seen > 0.0) cloud += noise1(at * scale, seed + uint(i) * 7919u, spin) * weight * seen;
             weight *= 0.55;
             scale *= 2.0;
         }
@@ -309,16 +296,67 @@ float4 HorizonPs(LiveVsOutput input) : SV_Target
 // - `u[2].z`: 0 a thread that rises, 1 fog on the ground.
 // - `u[3] = (amount, sheets, curl, rise)`, `u[4].x`: softness.
 
-/** Moves `p` as whirls stir a liquid. Two whirls of each size, then half as large. */
-float2 stir(float2 p, float amount, int steps, uint seed, float2 spin)
+/** A noise's slope, and how the slope itself changes: along x, along y, across. */
+struct Bend
 {
+    float2 slope;
+    float3 change;
+};
+
+Bend noiseBend(float2 p, uint seed, float2 spin)
+{
+    float2 cell = floor(p);
+    float2 f = p - cell;
+    float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    float2 ddw = 60.0 * f * (f * (2.0 * f - 3.0) + 1.0);
+    float2 a = cornerSlope(cell, seed, spin);
+    float2 b = cornerSlope(cell + float2(1.0, 0.0), seed, spin);
+    float2 c = cornerSlope(cell + float2(0.0, 1.0), seed, spin);
+    float2 d = cornerSlope(cell + float2(1.0, 1.0), seed, spin);
+    float va = dot(a, f);
+    float vb = dot(b, f - float2(1.0, 0.0));
+    float vc = dot(c, f - float2(0.0, 1.0));
+    float vd = dot(d, f - float2(1.0, 1.0));
+    float twist = va - vb - vc + vd;
+    float2 lean = a - b - c + d;
+    float2 rest = w.yx * twist + float2(vb, vc) - va;
+    float2 alongX = b - a + w.y * lean;
+    float2 alongY = c - a + w.x * lean;
+    Bend bend = (Bend)0;
+    bend.slope = a + w.x * (b - a) + w.y * alongY + dw * rest;
+    bend.change = float3(
+        2.0 * dw * float2(alongX.x, alongY.y) + ddw * rest,
+        dw.y * alongY.x + dw.x * alongX.y + dw.x * dw.y * twist);
+    return bend;
+}
+
+/** Where the whirls take the point `from`, and a step to the right and up from it. */
+struct Stirred
+{
+    float2 from;
+    float2 to;
+    float2 right;
+    float2 above;
+};
+
+/** Moves `p` as whirls stir a liquid. Two whirls of each size, then half as large. */
+Stirred stir(float2 p, float amount, int steps, uint seed, float2 spin)
+{
+    Stirred whirls = (Stirred)0;
+    whirls.from = p;
+    whirls.right = float2(1.0, 0.0);
+    whirls.above = float2(0.0, 1.0);
     for (int i = 0; i < steps; i++)
     {
         float size = float(1 << (i / 2));
-        float2 slope = noiseSlope(p * size, seed + uint(i) * 7919u, spin).yz;
-        p += float2(slope.y, -slope.x) * amount / size;
+        Bend bend = noiseBend(p * size, seed + uint(i) * 7919u, spin);
+        p += float2(bend.slope.y, -bend.slope.x) * amount / size;
+        whirls.right += amount * float2(dot(bend.change.zy, whirls.right), -dot(bend.change.xz, whirls.right));
+        whirls.above += amount * float2(dot(bend.change.zy, whirls.above), -dot(bend.change.xz, whirls.above));
     }
-    return p;
+    whirls.to = p;
+    return whirls;
 }
 
 float heightOf(float2 q)
@@ -333,26 +371,36 @@ float widthOf(float up, float3 b)
         : 0.3 * u[3].w * (0.6 + 0.6 * b.x);
 }
 
-/** Where a point falls along sheet `i` and across it. */
-float2 place(float2 q, int i, float3 a, float3 b, float3 way, uint whirl, float turn, float2 spin)
+/** Where a point enters the whirls. A thread wavers on its way up. */
+float2 beforeWhirls(float2 q, int i, float3 way, float turn)
 {
-    float curl = u[3].z;
+    if (u[2].z < 0.5)
+    {
+        q.y += u[3].z * (0.015 + 0.2 * heightOf(q))
+            * (sin(4.1 * q.x + 6.28 * way.x - turn) + 0.5 * sin(7.3 * q.x + 6.28 * way.y - 2.0 * turn));
+        return q * 1.2;
+    }
+    return q * float2(0.7, 1.3) + 3.0 * float(i);
+}
+
+/** Where a point falls along sheet `i` and across it. `whirls` were read at it or right beside it. */
+float2 place(float2 q, int i, float3 a, float3 b, float3 way, float turn, Stirred whirls)
+{
     float up = heightOf(q);
     float wide = widthOf(up, b);
+    float2 before = beforeWhirls(q, i, way, turn);
+    float2 off = before - whirls.from;
+    float2 after = whirls.to + off.x * whirls.right + off.y * whirls.above;
     if (u[2].z < 0.5)
     {
         // One thread that goes up, wavers and then opens.
-        q.y += curl * (0.015 + 0.2 * up)
-            * (sin(4.1 * q.x + 6.28 * way.x - turn) + 0.5 * sin(7.3 * q.x + 6.28 * way.y - 2.0 * turn));
-        q += (stir(q * 1.2, 0.36 * curl, 3, whirl, spin) / 1.2 - q) * ramp(up, 0.1, 0.8);
+        q = lerp(before, after, ramp(up, 0.1, 0.8)) / 1.2;
         q.y += (a.y - 0.5) * 0.8 * up * up;
     }
     else
     {
         // Sheets that lie one over another, as far as the picture goes.
-        float2 grain = float2(0.7, 1.3);
-        float own = 3.0 * float(i);
-        q = (stir(q * grain + own, 0.7 * curl, 4, whirl, spin) - own) / grain;
+        q = (after - 3.0 * float(i)) / float2(0.7, 1.3);
         q.y -= u[3].w * (0.06 + 0.13 * float(i)) + 0.08 * sin(1.3 * q.x + 6.28 * a.y + turn);
     }
     return float2(q.x, q.y / wide);
@@ -449,7 +497,8 @@ float2 sheet(float2 q, int i, float turn, float2 spin)
     float3 b = random3(hash(uint2(bits, 3u)));
     float3 way = random3(seedOf(2u));
     uint whirl = seedOf(3u);
-    float2 at = place(q, i, a, b, way, whirl, turn, spin);
+    Stirred whirls = stir(beforeWhirls(q, i, way, turn), (rising ? 0.36 : 0.7) * u[3].z, rising ? 3 : 4, whirl, spin);
+    float2 at = place(q, i, a, b, way, turn, whirls);
     float up = heightOf(q);
     float wide = widthOf(up, b);
     float there = rising
@@ -467,8 +516,8 @@ float2 sheet(float2 q, int i, float turn, float2 spin)
     // The whirls stretch it, here more and there less. Asked of each point:
     // `dFdx` holds for four pixels, and a narrow fold came out as dashes.
     float print = texel();
-    float2 aside = place(q + float2(print, 0.0), i, a, b, way, whirl, turn, spin) - at;
-    float2 above = place(q + float2(0.0, print), i, a, b, way, whirl, turn, spin) - at;
+    float2 aside = place(q + float2(print, 0.0), i, a, b, way, turn, whirls) - at;
+    float2 above = place(q + float2(0.0, print), i, a, b, way, turn, whirls) - at;
     float2 scale = sqrt(aside * aside + above * above) / print;
     // Where they fold the air over itself a sheet would have no width at all.
     scale = float2(clamp(scale.x, 0.5, 2.0), max(scale.y, 0.6 / wide));
@@ -750,12 +799,14 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
     }
 
     float3 light = lerp(paletteStart(), palette(0.35, 4), 0.3 * toneOf(here.x, tall * here.yz));
-    float column = floor(p.x / grid.x);
-    for (int i = 0; i < 4; i++)
+    // A dot that stays inside its own column is looked for in that one only.
+    bool one = u[2].w < 0.5 && 0.5 * space * u[3].w + 0.9 * print < 0.5 * grid.x;
+    float column = floor(p.x / grid.x + (one ? 0.5 : 0.0));
+    for (int i = 0; i < (one ? 2 : 4); i++)
     {
-        float x = column + float(i & 1);
+        float x = column + (one ? 0.0 : float(i & 1));
         float shift = 0.5 * (x - 2.0 * floor(x / 2.0));
-        float y = floor(base.y / grid.y - shift) + float(i >> 1) + shift;
+        float y = floor(base.y / grid.y - shift) + float(one ? i : i >> 1) + shift;
         float2 own = float2(x, y) * grid;
         float3 spot = clothAt(own, cloth, drift);
         float2 bend = tall * spot.yz;

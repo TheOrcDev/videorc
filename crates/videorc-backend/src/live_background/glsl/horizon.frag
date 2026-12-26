@@ -76,7 +76,7 @@ void main() {
   float solid = edge(away, print);
   if (solid > 0.0) {
     // Dust lies in thin layers.
-    float layer = noise2(vec2(off * 2.5, 5.0 * log(1.0 + 6.0 * past / tall)), seedOf(1u), spin).x;
+    float layer = noise1(vec2(off * 2.5, 5.0 * log(1.0 + 6.0 * past / tall)), seedOf(1u), spin);
     float band = past / tall - 2.4 - layer;
     float veil = exp(-past / tall * (1.0 + 1.4 * haze * layer)) + 0.3 * haze * exp(-band * band * 9.0);
     float air = 1.1 * reach * veil + 1.3 * glow * glare * sqrt(glare)
@@ -99,7 +99,7 @@ void main() {
     for (int i = 0; i < 5; i++) {
       float seen = detailFade(30.0 * print * scale);
       total += weight;
-      if (seen > 0.0) cloud += noise2(at * scale, seed + uint(i) * 7919u, spin).x * weight * seen;
+      if (seen > 0.0) cloud += noise1(at * scale, seed + uint(i) * 7919u, spin) * weight * seen;
       weight *= 0.55;
       scale *= 2.0;
     }
