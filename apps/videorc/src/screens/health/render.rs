@@ -348,23 +348,12 @@ impl HealthScreen {
             ));
         }
         if let Some(action) = &group.action {
-            let kind = action.kind;
             section = section.child(
-                Button::new(match kind {
-                    GroupActionKind::RemoveCamera => "health-remove-camera",
-                    GroupActionKind::TryGraphicsCard => "health-try-graphics-card",
-                })
-                .label(action.label.clone())
-                .variant(ButtonVariant::Outline)
-                .disabled(action.disabled)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    match kind {
-                        GroupActionKind::RemoveCamera => &this.confirm,
-                        GroupActionKind::TryGraphicsCard => &this.confirm_graphics_card,
-                    }
-                    .clone()
-                    .open(window, cx)
-                })),
+                Button::new("health-remove-camera")
+                    .label(action.label.clone())
+                    .variant(ButtonVariant::Outline)
+                    .disabled(action.disabled)
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm.open(window, cx))),
             );
         }
         // U7: the raw reasons behind the plain sentence, for a problem
@@ -472,12 +461,28 @@ impl Render for HealthScreen {
                         cx.notify();
                     })),
             );
-        let (alerts, names) = self.permission_warnings(t, cx);
+        let (alerts, mut names) = self.permission_warnings(t, cx);
+        names.extend(self.view.unchecked.iter().cloned());
         let linux_alerts: Vec<_> = self
             .view
             .linux_issues
             .iter()
-            .map(crate::screens::linux_setup::linux_setup_alert)
+            .map(|issue| {
+                let alert = crate::screens::linux_setup::linux_setup_alert(issue);
+                if issue.id != GRAPHICS_CARD {
+                    return alert;
+                }
+                alert.action(
+                    Button::new("health-try-graphics-card")
+                        .label(graphics_card_copy::TRY_AGAIN)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .disabled(self.view.graphics_card_waits || !self.studio.is_connected())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_graphics_card.open(window, cx)
+                        })),
+                )
+            })
             .collect();
         let verdict = h::health_verdict(
             &self.view.checks,

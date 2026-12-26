@@ -27,9 +27,11 @@ use videorc_app_core::protocol::{
 };
 use videorc_app_core::studio::cloud_program_health::{self as cloud_health, ProgramHealthRow};
 use videorc_app_core::studio::health_page::{
-    self as h, CameraGroupInputs, Fields, GroupActionKind, PageInputs, RecordingLog,
+    self as h, CameraGroupInputs, Fields, PageInputs, RecordingLog,
 };
-use videorc_app_core::studio::linux_desktop::{LinuxKeyringStatus, graphics_card_copy};
+use videorc_app_core::studio::linux_desktop::{
+    GRAPHICS_CARD, LinuxKeyringStatus, graphics_card_copy,
+};
 use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::{
     AppPaths, BackendClient, BackendEvent, Logger, Studio,

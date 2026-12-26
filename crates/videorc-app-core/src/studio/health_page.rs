@@ -29,8 +29,8 @@ use videorc_protocol::{
 use super::camera_frame_rate::{CameraLowFrameRate, camera_low_frame_rate_line};
 use super::health::{HealthSummary, HealthTelemetry};
 use super::linux_desktop::{
-    LinuxKeyringStatus, LinuxSetupIssue, graphics_card_copy, graphics_card_locked_out,
-    linux_desktop_checks, linux_desktop_issues,
+    GRAPHICS_CARD, LinuxKeyringStatus, LinuxSetupIssue, graphics_card_copy, linux_desktop_checks,
+    linux_desktop_issues,
 };
 use super::virtual_camera::{VIDEORC_CAMERA, camera_copy, camera_hidden};
 use crate::crash_log::CrashRecord;
@@ -1799,16 +1799,8 @@ impl MetricGroupView {
 /// A group's one button (Videorc Camera's Remove), and whether it waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAction {
-    pub kind: GroupActionKind,
     pub label: String,
     pub disabled: bool,
-}
-
-/// What a group's button asks before it does it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GroupActionKind {
-    RemoveCamera,
-    TryGraphicsCard,
 }
 
 /// Plan 220 S3.6a: what Health's Videorc Camera group reads (plan 214 E3).
@@ -1865,7 +1857,6 @@ pub fn camera_group(camera: &CameraGroupInputs, platform: &str) -> Option<Metric
     ];
     if platform == "darwin" && status.available {
         group.action = Some(GroupAction {
-            kind: GroupActionKind::RemoveCamera,
             label: camera_copy::REMOVE.to_string(),
             disabled: !camera.connected || camera.removing,
         });
@@ -2061,6 +2052,12 @@ pub struct HealthPageView {
     /// Plan 257 S18: one alert per Linux setup problem, above the checks
     /// (`LinuxSetupAlert`); empty off Linux.
     pub linux_issues: Vec<LinuxSetupIssue>,
+    /// Problems with an alert but no check of their own, for the verdict:
+    /// it must not say all is well above a warning.
+    pub unchecked: Vec<String>,
+    /// The graphics card alert's button waits: a recording or stream runs,
+    /// or a try is on its way.
+    pub graphics_card_waits: bool,
     pub groups: Vec<MetricGroupView>,
 }
 
@@ -2221,7 +2218,12 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
                 .flag("recordingAtRisk")
                 .then(|| RECORDING_AT_RISK_ADVICE.to_string())
         });
-    let verdict = health_verdict(&checks, &[], advice);
+    let unchecked: Vec<String> = linux_issues
+        .iter()
+        .filter(|issue| issue.id == GRAPHICS_CARD)
+        .map(|_| graphics_card_copy::NAME.to_string())
+        .collect();
+    let verdict = health_verdict(&checks, &unchecked, advice);
     let needs = |ids: &[&str]| {
         checks
             .iter()
@@ -2285,14 +2287,6 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
         "preview-path",
     ]);
     preview_group.metrics = preview_metrics(&preview, mac, linux);
-    if linux && graphics_card_locked_out(inputs.linux_desktop) {
-        preview_group.attention = true;
-        preview_group.action = Some(GroupAction {
-            kind: GroupActionKind::TryGraphicsCard,
-            label: graphics_card_copy::TRY_AGAIN.to_string(),
-            disabled: inputs.session_runs || inputs.trying_graphics_card,
-        });
-    }
     groups.push(preview_group);
 
     let mut encoder = MetricGroupView::new("recording-and-encoder", "Recording and encoder");
@@ -2341,6 +2335,8 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
         checks,
         ffmpeg_missing: ffmpeg_missing.then_some(ffmpeg_missing_copy(inputs.development, mac)),
         linux_issues,
+        unchecked,
+        graphics_card_waits: inputs.session_runs || inputs.trying_graphics_card,
         groups,
     }
 }

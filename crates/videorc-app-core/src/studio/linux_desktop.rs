@@ -23,7 +23,7 @@ pub struct LinuxKeyringStatus {
 /// `LinuxSetupIssue`: one thing to fix on this desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxSetupIssue {
-    /// `keyring`, `device-groups`, `screen-portal`.
+    /// `keyring`, `device-groups`, `screen-portal`, [`GRAPHICS_CARD`].
     pub id: &'static str,
     pub title: String,
     pub description: String,
@@ -235,7 +235,8 @@ pub fn device_groups_issue(value: &Value) -> Option<LinuxSetupIssue> {
 }
 
 /// A probe of the graphics card never came back, so the compositor leaves it
-/// alone. Preview's button gives it one new try ([`graphics_card_copy`]).
+/// alone. The button in Health's alert gives it one new try
+/// ([`graphics_card_copy`]).
 pub fn graphics_card_locked_out(desktop: Option<&Value>) -> bool {
     desktop
         .and_then(|desktop| desktop.get("graphicsCardLockedOut"))
@@ -243,9 +244,14 @@ pub fn graphics_card_locked_out(desktop: Option<&Value>) -> bool {
         .unwrap_or(false)
 }
 
+/// The graphics card's [`LinuxSetupIssue::id`].
+pub const GRAPHICS_CARD: &str = "graphics-card";
+
 pub mod graphics_card_copy {
+    /// In the verdict, beside the names of the checks.
+    pub const NAME: &str = "Graphics card";
     pub const LOCKED_OUT_TITLE: &str = "Videorc isn't using your graphics card";
-    pub const LOCKED_OUT: &str = "It stopped responding once, so Videorc leaves it alone and draws without it. You can try it again under Preview, but not while you record or stream.";
+    pub const LOCKED_OUT: &str = "It stopped responding once, so Videorc leaves it alone and draws without it. You can try it again, but not while you record or stream.";
     pub const TRY_AGAIN: &str = "Try the graphics card again";
     pub const CONFIRM_TITLE: &str = "Try the graphics card again?";
     pub const CONFIRM: &str = "Your computer may freeze. Save your work in other apps first.";
@@ -411,7 +417,7 @@ pub fn linux_desktop_issues(
             )
         }),
         graphics_card_locked_out(desktop).then(|| LinuxSetupIssue {
-            id: "graphics-card",
+            id: GRAPHICS_CARD,
             title: graphics_card_copy::LOCKED_OUT_TITLE.to_string(),
             description: graphics_card_copy::LOCKED_OUT.to_string(),
         }),

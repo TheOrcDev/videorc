@@ -1303,32 +1303,33 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         .find(|group| group.id == "preview")
         .unwrap();
     assert_eq!(preview.action, None);
-    // The way back to a graphics card that was left alone: Linux only, and
-    // never while a recording or stream runs or a try is on its way.
+    // The way back to a graphics card that was left alone: Linux only, in its
+    // alert, and never while a recording or stream runs or a try is on its way.
     let locked_out = json!({
         "groups": [],
         "portal": {"frontend": "running", "screenCastVersion": 5},
         "graphicsCardLockedOut": true
     });
-    let button = |platform, session_runs, trying_graphics_card| {
+    let page = |platform, session_runs, trying_graphics_card| {
         health_page(&PageInputs {
             linux_desktop: Some(&locked_out),
             session_runs,
             trying_graphics_card,
             ..inputs(platform)
         })
-        .groups
-        .into_iter()
-        .find(|group| group.id == "preview")
-        .unwrap()
-        .action
-        .map(|action| (action.kind, action.disabled))
     };
-    let card = GroupActionKind::TryGraphicsCard;
-    assert_eq!(button("linux", false, false), Some((card, false)));
-    assert_eq!(button("linux", true, false), Some((card, true)));
-    assert_eq!(button("linux", false, true), Some((card, true)));
-    assert_eq!(button("darwin", false, false), None);
+    let linux = page("linux", false, false);
+    assert_eq!(linux.linux_issues.len(), 1);
+    assert_eq!(linux.linux_issues[0].id, GRAPHICS_CARD);
+    assert!(!linux.graphics_card_waits);
+    assert!(page("linux", true, false).graphics_card_waits);
+    assert!(page("linux", false, true).graphics_card_waits);
+    // The verdict above that alert names it, and only there.
+    assert_ne!(linux.verdict.variant, VerdictVariant::Success);
+    assert!(linux.verdict.title.contains("attention: Graphics card"));
+    assert!(!view.verdict.title.contains("Graphics card"));
+    let mac = page("darwin", false, false);
+    assert!(mac.linux_issues.is_empty() && mac.unchecked.is_empty());
     let first: Vec<(&str, &str)> = preview.metrics[..3]
         .iter()
         .map(|m| (m.label.as_str(), m.value.as_str()))
