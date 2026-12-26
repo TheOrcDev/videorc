@@ -1,10 +1,11 @@
+use std::collections::VecDeque;
 #[cfg(all(test, unix))]
 use std::fs::File;
 use std::path::{Path, PathBuf};
 #[cfg(all(test, unix))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 #[cfg(any(test, debug_assertions))]
 use std::thread;
 use std::time::{Duration, Instant};
@@ -162,21 +163,110 @@ impl Default for AudioProcessingSettings {
 /// Lock-free controls read by the session bus at each output boundary.
 /// Gain and mute share one atomic word so the bus cannot observe a mixed pair
 /// from two renderer updates. Device producers enqueue raw normalized PCM.
+///
+/// The word says what holds when a chunk is written. A mute also belongs to the
+/// time it was on: the bus writes what was captured up to seconds ago, so it
+/// silences each buffer by its capture time ([`Self::silence_muted`]).
 #[derive(Debug, Clone)]
 pub struct AudioProcessingSettingsHandle {
     packed: Arc<AtomicU64>,
+    mutes: Arc<Mutex<MuteTimes>>,
+}
+
+/// How long a mute goes on after it was switched off. A capture time can be late
+/// (Pulse stamps by 20 ms, DirectShow's by 10 ms), and what was captured under
+/// the mute must not pass for sound from after it.
+const MUTE_RELEASE: Duration = Duration::from_millis(40);
+/// How long a past mute is remembered: longer than any buffer waits for the bus
+/// or in it.
+const MUTE_MEMORY: Duration = Duration::from_secs(60);
+
+/// When the microphone was muted.
+#[derive(Debug, Default)]
+struct MuteTimes {
+    /// Past mutes, oldest first, each with its [`MUTE_RELEASE`].
+    past: VecDeque<(Option<Instant>, Instant)>,
+    /// The mute that is on, from its start. `Some(None)`: on from the beginning.
+    on: Option<Option<Instant>>,
+}
+
+impl MuteTimes {
+    fn set(&mut self, muted: bool, now: Instant) {
+        if muted && self.on.is_none() {
+            // Within the last one's release it goes on from there, so that quick
+            // mutes in a row stay one.
+            let last = self.past.pop_back_if(|(_, to)| *to >= now);
+            self.on = Some(last.map_or(Some(now), |(from, _)| from));
+        } else if !muted && let Some(from) = self.on.take() {
+            self.past.push_back((from, now + MUTE_RELEASE));
+        }
+        let old = |(_, to): &(_, Instant)| now.saturating_duration_since(*to) > MUTE_MEMORY;
+        while self.past.front().is_some_and(old) {
+            self.past.pop_front();
+        }
+    }
+
+    /// The parts of `from..to` that were muted.
+    fn within(&self, from: Instant, to: Instant) -> impl Iterator<Item = (Instant, Instant)> {
+        let past = self.past.iter().map(|(start, end)| (*start, *end));
+        let on = self.on.iter().map(move |start| (*start, to));
+        past.chain(on)
+            .map(move |(start, end)| (start.map_or(from, |start| start.max(from)), end.min(to)))
+            .filter(|(start, end)| start < end)
+    }
 }
 
 impl AudioProcessingSettingsHandle {
     pub fn new(settings: AudioProcessingSettings) -> Self {
+        let on = settings.muted.then_some(None);
         Self {
             packed: Arc::new(AtomicU64::new(pack_audio_processing_settings(settings))),
+            mutes: Arc::new(Mutex::new(MuteTimes {
+                on,
+                ..MuteTimes::default()
+            })),
         }
     }
 
     pub fn update(&self, settings: AudioProcessingSettings) {
+        // The times first and both under the lock: whoever reads "not muted"
+        // finds the mute that just ended.
+        let mut mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
+        mutes.set(settings.muted, Instant::now());
         self.packed
             .store(pack_audio_processing_settings(settings), Ordering::Release);
+    }
+
+    /// Silences what `frame` captured while the microphone was muted, whatever
+    /// holds now.
+    pub(crate) fn silence_muted(&self, frame: &mut AudioFrame) {
+        let end = frame.captured_at;
+        let start = end.checked_sub(frame.duration()).unwrap_or(end);
+        let frames = frame.frame_count();
+        let channels = usize::from(frame.channels);
+        let position = |at: Instant| {
+            at.saturating_duration_since(start).as_secs_f64() * f64::from(frame.sample_rate)
+        };
+        let mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
+        for (from, to) in mutes.within(start, end) {
+            // A sample that is partly muted is muted. Nothing of the buffer's end
+            // may stay for a rounded duration.
+            let first = position(from).floor() as usize;
+            let last = if to == end {
+                frames
+            } else {
+                (position(to).ceil() as usize).min(frames)
+            };
+            if first < last {
+                frame.samples[first * channels..last * channels].fill(0.0);
+            }
+        }
+    }
+
+    /// Whether the microphone was muted at any time in `from..to`.
+    pub(crate) fn muted_within(&self, from: Instant, to: Instant) -> bool {
+        let mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
+        mutes.within(from, to).next().is_some()
     }
 
     pub(crate) fn load(&self) -> AudioProcessingSettings {
@@ -2969,6 +3059,93 @@ mod tests {
         assert_eq!(frame.frame_count(), 960);
         assert!(frame.samples.iter().all(|sample| *sample == 0.0));
         assert!(stats.captured_frames() >= 960);
+    }
+
+    /// 10 ms of sound that ends at `end`.
+    fn sound_until(end: Instant) -> AudioFrame {
+        AudioFrame {
+            timestamp_micros: 0,
+            captured_at: end,
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![0.5; 960],
+        }
+    }
+
+    fn mute_handle(on: Option<Option<Instant>>, past: &[(Instant, Instant)]) -> MuteTimes {
+        let past = past.iter().map(|(from, to)| (Some(*from), *to)).collect();
+        MuteTimes { past, on }
+    }
+
+    fn silent_frames(times: MuteTimes, end: Instant) -> std::ops::Range<usize> {
+        let handle = AudioProcessingSettingsHandle::new(AudioProcessingSettings::default());
+        *handle.mutes.lock().unwrap() = times;
+        let mut frame = sound_until(end);
+        handle.silence_muted(&mut frame);
+        let silent = |frame: &[f32]| frame == [0.0, 0.0];
+        assert!(
+            frame
+                .samples
+                .chunks_exact(2)
+                .all(|frame| silent(frame) || frame == [0.5, 0.5])
+        );
+        let frames: Vec<bool> = frame.samples.chunks_exact(2).map(silent).collect();
+        let first = frames.iter().position(|silent| *silent).unwrap_or(0);
+        let count = frames.iter().filter(|silent| **silent).count();
+        assert!(frames[first..first + count].iter().all(|silent| *silent));
+        first..first + count
+    }
+
+    #[test]
+    fn a_buffer_is_silent_where_it_was_captured_muted() {
+        let end = Instant::now() + Duration::from_secs(1);
+        let ago = |micros| end - Duration::from_micros(micros);
+        // Never muted: nothing changes.
+        assert_eq!(silent_frames(mute_handle(None, &[]), end), 0..0);
+        // On from the beginning, from its middle, and from after its end.
+        assert_eq!(silent_frames(mute_handle(Some(None), &[]), end), 0..480);
+        let on = |at| mute_handle(Some(Some(at)), &[]);
+        assert_eq!(silent_frames(on(ago(5_000)), end), 240..480);
+        assert_eq!(silent_frames(on(end), end), 0..0);
+        // Over: before it, in it, around it. A sample partly muted is muted.
+        let past = |from, to| mute_handle(None, &[(ago(from), ago(to))]);
+        assert_eq!(silent_frames(past(20_000, 10_000), end), 0..0);
+        assert_eq!(silent_frames(past(7_500, 2_500), end), 120..360);
+        assert_eq!(silent_frames(past(7_490, 2_510), end), 120..360);
+        assert_eq!(silent_frames(past(50_000, 0), end), 0..480);
+        // Two that follow each other.
+        let two = [(ago(9_000), ago(5_000)), (ago(5_000), ago(1_000))];
+        assert_eq!(silent_frames(mute_handle(None, &two), end), 48..432);
+    }
+
+    #[test]
+    fn a_mute_is_remembered_with_its_release_until_no_buffer_can_wait_for_it() {
+        let start = Instant::now() + Duration::from_secs(1);
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut times = MuteTimes::default();
+        times.set(true, at(0));
+        // Another control changes: the mute goes on from where it began.
+        times.set(true, at(100));
+        let whole: Vec<_> = times.within(at(0), at(200)).collect();
+        assert_eq!(whole, [(at(0), at(200))]);
+        times.set(false, at(300));
+        times.set(false, at(310));
+        let over: Vec<_> = times.within(at(0), at(1_000)).collect();
+        assert_eq!(over, [(at(0), at(300) + MUTE_RELEASE)]);
+        // One in the release goes on, a later one is its own.
+        times.set(true, at(320));
+        times.set(false, at(330));
+        times.set(true, at(400));
+        times.set(false, at(410));
+        let both: Vec<_> = times.within(at(0), at(1_000)).collect();
+        let released = |ms| at(ms) + MUTE_RELEASE;
+        assert_eq!(both, [(at(0), released(330)), (at(400), released(410))]);
+        times.set(false, at(500) + MUTE_MEMORY);
+        assert_eq!(times.past.len(), 0);
+        let handle = AudioProcessingSettingsHandle::new(AudioProcessingSettings::default());
+        *handle.mutes.lock().unwrap() = mute_handle(Some(Some(at(50))), &[]);
+        assert!(!handle.muted_within(at(0), at(50)));
+        assert!(handle.muted_within(at(0), at(51)));
     }
 
     #[test]
