@@ -1,4 +1,4 @@
-# Trial, never merged: the stop-hang trap (#3559) on a hosted Mac, against a real FFmpeg hung on a pipe. No build, no app.
+# Trial, never merged: one real folder of the stop-hang trap (#3559), uploaded as a job would, so its content can be checked.
 name: Trial Mac native repeat
 on:
   push:
@@ -6,27 +6,25 @@ on:
 permissions:
   contents: read
 jobs:
-  trap:
+  evidence:
     runs-on: macos-15
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        mac: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with: { ref: 2ff6bb7692560bbfa8ef889e2dfaebd78abbed1d }
       - uses: actions/setup-node@v4
         with: { node-version: '24.6.0' }
       - run: brew list ffmpeg@8 >/dev/null 2>&1 || brew install --quiet ffmpeg@8
-      - name: The trap's tests, twice, none skipped (the first round is the fresh machine)
+      - name: The trap's tests once, on their own temporary folder
         run: |
-          set +e -uo pipefail
-          bad=0
-          for i in 1 2; do
-            node --test --test-reporter=spec scripts/lib/stop-hang-trap.test.mjs > out.txt 2>&1 || bad=1
-            [ "$bad" = 0 ] || cat out.txt
-            grep -qE 'skipped 0$' out.txt || { echo "a test was skipped"; bad=1; }
-            grep -E '^ℹ (pass|fail|skipped)|real FFmpeg|AssertionError|"began":' out.txt
-          done
-          exit "$bad"
+          mkdir -p "$RUNNER_TEMP/t"
+          TMPDIR="$RUNNER_TEMP/t" node --test --test-reporter=spec scripts/lib/stop-hang-trap.test.mjs | tail -9
+          mkdir -p "$RUNNER_TEMP/out"
+          find "$RUNNER_TEMP/t" -type d -name evidence -exec cp -R {} "$RUNNER_TEMP/out/" \;
+          find "$RUNNER_TEMP/out" -type f -exec ls -l {} \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stop-hang-evidence
+          path: ${{ runner.temp }}/out
+          retention-days: 3
+          if-no-files-found: error
