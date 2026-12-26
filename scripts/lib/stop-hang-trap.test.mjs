@@ -18,6 +18,7 @@ import {
   createStopHangTrap,
   ffmpegChildren,
   filesAndPipesOf,
+  holdersOf,
   parseLsof,
   pipesOf,
   stopHangTrapRefusal,
@@ -52,7 +53,7 @@ const lsofText = (recording) =>
     ...['fcwd', 'a ', 'tDIR', 'n/'],
     ...['ftxt', 'a ', 'tREG', 'n/app/ffmpeg'],
     ...['f0', 'ar', 'tCHR', 'n/dev/null'],
-    ...['f3', 'ar', 'tFIFO', 'n/tmp/session/video.ts'],
+    ...['f3', 'ar', 'tFIFO', 'D0x1', 'i42', 'n/tmp/session/video.ts'],
     ...['f4', 'au', 'tIPv4', 'n127.0.0.1:5000->10.0.0.1:1935'],
     ...['f5', 'aw', 'tREG', `n${recording}`],
     ...['f6', 'aw', 'tREG', 'n/tmp/session/ring/00001.ts'],
@@ -61,6 +62,10 @@ const lsofText = (recording) =>
     ...['f9', 'aw', 'tPIPE', 'n->0x1234'],
     ...['f10', 'au', 'tIPv4', 'n127.0.0.1:53127'],
     ...['f11', 'au', 'tREG', 'n/profile/videorc.sqlite'],
+    'p777',
+    'cother',
+    ...['f7', 'aw', 'tFIFO', 'D0x1', 'i42', 'n'],
+    ...['f8', 'aw', 'tFIFO', 'D0x1', 'i43', 'n/tmp/unrelated.fifo'],
     ''
   ].join('\n')
 
@@ -79,12 +84,6 @@ function fakeRun(recording, calls = []) {
         ok: true,
         code: 0,
         stdout: 'Path: /Users/somebody/app/ffmpeg\nThread_1 read (in libsystem)'
-      }
-    if (command === '/usr/sbin/lsof' && args.includes('--'))
-      return {
-        ok: true,
-        code: 0,
-        stdout: 'p777\ncother\nf7\naw\ntFIFO\nn/tmp/session/video.ts\n'
       }
     if (command === '/usr/sbin/lsof') return { ok: true, code: 0, stdout: lsofText(recording) }
     if (command === 'ffprobe') {
@@ -136,9 +135,21 @@ test('open files: pipes and files are kept, sockets never', () => {
     pipesOf(rows).map((row) => [row.command, row.fd, row.access]),
     [
       ['ffmpeg', '3', 'r'],
-      ['videorc-backend', '9', 'w']
+      ['videorc-backend', '9', 'w'],
+      ['other', '7', 'w'],
+      ['other', '8', 'w']
     ]
   )
+  // The same pipe, known by its inode or its name; never an unrelated one.
+  assert.deepEqual(
+    holdersOf(pipesOf(ffmpeg), rows).map((row) => [row.command, row.fd]),
+    [
+      ['ffmpeg', '3'],
+      ['other', '7']
+    ]
+  )
+  assert.equal(holdersOf([{ name: '/a' }], [{ type: 'FIFO', name: '/a' }]).length, 1)
+  assert.equal(holdersOf([{ name: '' }], [{ type: 'FIFO', name: '' }]).length, 0)
   assert.deepEqual(unfinishedRecordings(ffmpeg), ['/rec/a.mkv'])
 })
 
@@ -147,6 +158,8 @@ test('user names and home folders are replaced', () => {
     withoutUser('/Users/jo.smith/a /home/jo/b jo joy "/Users/jo"', 'jo'),
     '/Users/user/a /home/user/b user joy "/Users/user"'
   )
+  assert.equal(withoutUser('/users/Jo/a JO', 'jo'), '/users/user/a user')
+  assert.equal(withoutUser('/Users/jo/a b', ''), '/Users/user/a b')
 })
 
 test('an MP4 without its index, cut inside its media, is told apart', () => {
@@ -164,6 +177,25 @@ test('an MP4 without its index, cut inside its media, is told apart', () => {
     { name: 'ftyp', at: 0, bytes: 12 },
     { name: 'mdat', at: 12, bytes: 28, missing: 72 }
   ])
+})
+
+test('a damaged header never keeps the trap busy', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'videorc-stop-hang-')), 'a.mp4')
+  const header = (size, long) => {
+    const bytes = Buffer.alloc(40)
+    bytes.writeUInt32BE(size, 0)
+    bytes.write('mdat', 4, 'latin1')
+    bytes.writeBigUInt64BE(long, 8)
+    return bytes
+  }
+  // A 64-bit size not filled in yet, one too small, and a short size too small.
+  for (const bytes of [header(1, 0n), header(1, 15n), header(5, 0n)]) {
+    writeFileSync(path, bytes)
+    const { parts, complete } = containerParts(path)
+    assert.deepEqual([parts, complete], [[{ name: 'unreadable', at: 0, bytes: 40 }], false])
+  }
+  writeFileSync(path, header(1, 40n))
+  assert.deepEqual(containerParts(path).parts, [{ name: 'mdat', at: 0, bytes: 40 }])
 })
 
 test('a Stop that ends in time leaves nothing', async () => {
@@ -210,10 +242,16 @@ test('a hung Stop is saved: threads, pipes, who holds them, the recording', asyn
   const open = JSON.parse(readFileSync(join(saved, 'open-files.json'), 'utf8'))
   assert.deepEqual(
     open.whoHoldsFfmpegsNamedPipes.map((row) => [row.pid, row.access]),
-    [[777, 'w']]
+    [
+      [500, 'r'],
+      [777, 'w']
+    ]
   )
   const facts = JSON.parse(readFileSync(join(saved, 'facts.json'), 'utf8'))
-  assert.deepEqual(facts.ffmpeg, [{ pid: 500, sampled: true, code: 0 }])
+  assert.deepEqual(
+    facts.ffmpeg.map(({ pid, sampled, code }) => [pid, sampled, code]),
+    [[500, true, 0]]
+  )
   const [take] = facts.recordings
   assert.deepEqual(
     take.container.parts.map(({ name, bytes, open }) => [name, bytes, open]),
@@ -236,10 +274,39 @@ test('a hung Stop is saved: threads, pipes, who holds them, the recording', asyn
   const everything = readdirSync(saved)
     .map((name) => readFileSync(join(saved, name), 'utf8'))
     .join('\n')
-  assert.doesNotMatch(everything, /not-for-anyone|somebody|127\.0\.0\.1|10\.0\.0\.1|sqlite/)
+  assert.doesNotMatch(
+    everything,
+    /not-for-anyone|somebody|127\.0\.0\.1|10\.0\.0\.1|sqlite|unrelated/
+  )
   assert.ok(
     calls.every(([command, ...args]) => command !== '/bin/ps' || args[1] === 'pid=,ppid=,comm=')
   )
+})
+
+test('a sample that fails early is reported once, never as an unhandled error', async () => {
+  const unhandled = []
+  const note = (error) => unhandled.push(error)
+  process.on('unhandledRejection', note)
+  const lines = []
+  const answer = fakeRun('/not/there.mkv')
+  const trap = createStopHangTrap({
+    env: hosted(mkdtempSync(join(tmpdir(), 'videorc-stop-hang-'))),
+    platform: 'darwin',
+    afterMs: 5,
+    log: (line) => lines.push(line),
+    run: async (command, args) => {
+      if (command === '/usr/bin/sudo') throw new Error('no sample')
+      if (command === '/usr/sbin/lsof') await sleep(30)
+      return answer(command, args)
+    }
+  })
+  trap.onLine(ENGINE)
+  trap.onLine(mark('stopping-published'))
+  await sleep(80)
+  await trap.dispose()
+  process.off('unhandledRejection', note)
+  assert.deepEqual(unhandled, [])
+  assert.match(lines.at(-1), /could not save the hung Stop: no sample/)
 })
 
 test('a trap that fails says so and changes nothing else', async () => {
@@ -248,7 +315,10 @@ test('a trap that fails says so and changes nothing else', async () => {
     env: hosted(join(tmpdir(), 'videorc-stop-hang-none')),
     platform: 'darwin',
     afterMs: 5,
-    log: (line) => lines.push(line),
+    log: (line) => {
+      lines.push(line)
+      throw new Error('the output is closed')
+    },
     run: async () => {
       throw new Error('no such tool')
     }
@@ -266,7 +336,7 @@ const realFfmpeg = ['/opt/homebrew/bin/ffmpeg', '/opt/homebrew/opt/ffmpeg@8/bin/
 
 test(
   'on a Mac: a real FFmpeg waiting on a pipe nobody closes is caught in read()',
-  { skip: process.platform !== 'darwin' || !realFfmpeg },
+  { skip: process.platform !== 'darwin' || !realFfmpeg, timeout: 60_000 },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), 'videorc-stop-hang-'))
     const fifo = join(dir, 'audio.f32le')
@@ -286,15 +356,22 @@ test(
       })
       trap.onLine(`Backend generation 1 spawned as pid ${process.pid}.`)
       trap.onLine(mark('stopping-published'))
+      // The engine kills FFmpeg 4.5 s after the trap began; the sample goes on.
+      setTimeout(() => child.kill('SIGKILL'), 5_000).unref()
       await sleep(900)
       await trap.dispose()
       const saved = join(evidence, `stop-${SESSION}`)
       const sample = readFileSync(join(saved, `ffmpeg-${child.pid}-sample.txt`), 'utf8')
-      assert.match(sample, /\bread\b/)
+      assert.match(sample, /\bread {2}\(in libsystem_kernel/)
       const open = JSON.parse(readFileSync(join(saved, 'open-files.json'), 'utf8'))
-      assert.ok(open.whoHoldsFfmpegsNamedPipes.some((row) => row.pid === process.pid))
+      assert.ok(
+        open.whoHoldsFfmpegsNamedPipes.some((row) => row.pid === process.pid),
+        JSON.stringify(open, null, 2)
+      )
       const facts = JSON.parse(readFileSync(join(saved, 'facts.json'), 'utf8'))
-      assert.ok(facts.afterStopMs.recordingCopied < 3_000, JSON.stringify(facts.afterStopMs))
+      const { began, recordingCopied } = facts.afterStopMs
+      assert.ok(recordingCopied - began < 4_500, JSON.stringify(facts.afterStopMs))
+      console.log(JSON.stringify({ ...facts.afterStopMs, sampleDoneMs: facts.ffmpeg[0].doneMs }))
       assert.equal(facts.recordings.length, 1)
     } finally {
       child.kill('SIGKILL')

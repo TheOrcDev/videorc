@@ -689,14 +689,24 @@ export async function launchDevApp({
     const child = spawn(spawnSpec.command, spawnSpec.args, spawnSpec.options)
     if (child.pid) onSpawn?.(child.pid, child)
     // Hosted Macs only, and only when the job asks for it.
-    const stopHangTrap = createStopHangTrap({ env: { ...process.env, ...env }, log: onLine })
+    const stopHangTrap = createStopHangTrap({
+      env: { ...process.env, ...env },
+      log: (line) => {
+        if (!stopping) onLine?.(line)
+      }
+    })
 
     const stop = async () => {
       stopping = true
       if (launchPollTimer) clearInterval(launchPollTimer)
-      return launchViaMacosLaunchServices
-        ? stopMacosLaunchServicesApp(child, connections, spawnSpec.appOwnership)
-        : stopProcess(child)
+      try {
+        return await (launchViaMacosLaunchServices
+          ? stopMacosLaunchServicesApp(child, connections, spawnSpec.appOwnership)
+          : stopProcess(child))
+      } finally {
+        // Only waits when a hung Stop is being saved; never throws.
+        await stopHangTrap?.dispose()
+      }
     }
     const launchError = (message) => new Error(devAppFailureMessage(message, recentOutput))
     const rejectAfterStop = async (message) => {

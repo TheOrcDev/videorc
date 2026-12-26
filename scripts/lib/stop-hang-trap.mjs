@@ -21,7 +21,8 @@
  * uploads the folder with `retention-days: 3`.
  */
 import { execFile } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFile } from 'node:fs/promises'
 import { tmpdir, userInfo } from 'node:os'
 import { basename, extname, join } from 'node:path'
 
@@ -31,6 +32,11 @@ import { recordingFacts } from './stop-hang-recording.mjs'
 export const STOP_HANG_DIR_ENV = 'VIDEORC_STOP_HANG_DIR'
 /** Well past a normal Stop, and early enough to finish before SIGTERM. */
 export const STOP_HANG_AFTER_MS = 1_500
+/**
+ * `sample` looks for one second, then needs 5 to 7 s for the names on a fresh
+ * hosted Mac (measured 2026-12-26). `-mayDie` lets FFmpeg be killed meanwhile.
+ */
+const SAMPLE_TIMEOUT_MS = 20_000
 const MAX_TRAPS_PER_LAUNCH = 3
 const MAX_RECORDING_BYTES = 200 * 1024 * 1024
 const ESCAPES = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
@@ -58,7 +64,7 @@ export function ffmpegChildren(psText, enginePid) {
     .map((row) => Number(row[1]))
 }
 
-/** `lsof -F pcfatn` as rows; one row per open file. */
+/** `lsof -F pcfatDin` as rows; one row per open file. */
 export function parseLsof(text) {
   const rows = []
   let owner = {}
@@ -69,6 +75,8 @@ export function parseLsof(text) {
     else if (line[0] === 'c') owner.command = value
     else if (line[0] === 'f')
       rows.push((row = { ...owner, fd: value, access: '', type: '', name: '' }))
+    else if (row && line[0] === 'D') row.device = value
+    else if (row && line[0] === 'i') row.inode = value
     else if (row && line[0] === 'a') row.access = value.trim()
     else if (row && line[0] === 't') row.type = value
     else if (row && line[0] === 'n') row.name = value
@@ -89,12 +97,26 @@ export const unfinishedRecordings = (rows) =>
     .map((row) => row.name)
     .filter((path) => ['.mkv', '.mp4'].includes(extname(path)))
 
+/**
+ * Every process that holds one of `pipes`: the same file on disk by device and
+ * inode, else by name. All other rows are dropped, so nothing about an
+ * unrelated process is ever saved.
+ */
+export function holdersOf(pipes, rows) {
+  const keysOf = ({ device, inode, name }) => [
+    ...(device && inode ? [`${device}/${inode}`] : []),
+    ...(name.startsWith('/') ? [name] : [])
+  ]
+  const wanted = new Set(pipes.flatMap(keysOf))
+  return pipesOf(rows).filter((row) => keysOf(row).some((key) => wanted.has(key)))
+}
+
 /** Home folders and the user's name, out of everything that is saved. */
 export function withoutUser(text, user = userInfo().username) {
+  const scrubbed = text.replace(/\/(Users|home)\/[^/\s"]+/gi, '/$1/user')
+  if (!user) return scrubbed
   const name = user.replace(/[^\w-]/g, '\\$&')
-  return text
-    .replace(/\/(Users|home)\/[^/\s"]+/g, '/$1/user')
-    .replace(new RegExp(`(?<![\\w-])${name}(?![\\w-])`, 'g'), 'user')
+  return scrubbed.replace(new RegExp(`(?<![\\w-])${name}(?![\\w-])`, 'gi'), 'user')
 }
 
 function runTool(command, args, timeout = 4_000) {
@@ -110,11 +132,19 @@ function runTool(command, args, timeout = 4_000) {
 export function createStopHangTrap({
   env = process.env,
   platform = process.platform,
-  log = () => {},
+  log: write = () => {},
   run = runTool,
   afterMs = STOP_HANG_AFTER_MS
 } = {}) {
   if (stopHangTrapRefusal(env, platform)) return null
+  // Nothing in here may throw into the smoke, not even its own log.
+  const log = (line) => {
+    try {
+      write(line)
+    } catch {
+      // The smoke's output is already closed.
+    }
+  }
   const waiting = new Map()
   const taken = []
   let enginePid = null
@@ -138,63 +168,71 @@ export function createStopHangTrap({
       facts.note = enginePid ? 'the engine has no FFmpeg any more' : 'the engine pid is not known'
       return saveFacts()
     }
+    log(`[smoke:stop-hang] FFmpeg still runs after Stop; saving ${dir}`)
 
-    const [lists, ...samples] = await Promise.all([
-      run('/usr/sbin/lsof', ['-n', '-P', '-F', 'pcfatn', '-p', [enginePid, ...pids].join(',')]),
-      ...pids.map(async (pid) => {
+    // The samples take the longest: everything else goes on beside them.
+    const samples = Promise.all(
+      pids.map(async (pid) => {
         const args = [String(pid), '1', '10', '-mayDie', '-file', '/dev/stdout']
         // A signed FFmpeg can only be sampled by root; hosted Macs allow it.
-        const root = await run('/usr/bin/sudo', ['-n', '/usr/bin/sample', ...args])
-        return root.ok && root.stdout ? root : run('/usr/bin/sample', args)
+        const root = await run(
+          '/usr/bin/sudo',
+          ['-n', '/usr/bin/sample', ...args],
+          SAMPLE_TIMEOUT_MS
+        )
+        const { ok, code, stdout } =
+          root.ok && root.stdout ? root : await run('/usr/bin/sample', args, SAMPLE_TIMEOUT_MS)
+        save(`ffmpeg-${pid}-sample.txt`, stdout)
+        facts.ffmpeg.push({ pid, sampled: ok && stdout.length > 0, code, doneMs: sinceStop() })
       })
-    ])
-    facts.afterStopMs.sampled = sinceStop()
-    pids.forEach((pid, at) => {
-      const { ok, code, stdout } = samples[at]
-      save(`ffmpeg-${pid}-sample.txt`, stdout)
-      facts.ffmpeg.push({ pid, sampled: ok && stdout.length > 0, code })
-    })
-
-    const rows = parseLsof(lists.stdout)
-    const ofFfmpeg = rows.filter((row) => pids.includes(row.pid))
+    )
+    // Awaited below; a failure before that must not reach the smoke.
+    samples.catch(() => {})
     // The recording as it is before the kill. The copy never leaves the runner.
     const copyDir = mkdtempSync(join(tmpdir(), 'videorc-stop-hang-copy-'))
     try {
-      const copies = []
-      for (const path of new Set(unfinishedRecordings(ofFfmpeg))) {
-        const recording = { type: extname(path), bytes: statSync(path).size }
-        facts.recordings.push(recording)
-        if (recording.bytes > MAX_RECORDING_BYTES) continue
-        const copy = join(copyDir, `${copies.length}${recording.type}`)
-        copyFileSync(path, copy)
-        copies.push({ copy, recording })
-      }
-      facts.afterStopMs.recordingCopied = sinceStop()
-
-      const named = new Set(pipesOf(ofFfmpeg).map((row) => row.name))
-      const paths = [...named].filter((name) => name.startsWith('/'))
-      const holders = paths.length
-        ? await run('/usr/sbin/lsof', ['-n', '-P', '-F', 'pcfatn', '--', ...paths])
-        : { stdout: '' }
+      const own = ['-n', '-P', '-w', '-u', String(userInfo().uid), '-F', 'pcfatDin']
+      const rows = parseLsof((await run('/usr/sbin/lsof', own, SAMPLE_TIMEOUT_MS)).stdout)
+      facts.afterStopMs.listed = sinceStop()
+      const ofFfmpeg = rows.filter((row) => pids.includes(row.pid))
       const open = {
         ffmpeg: filesAndPipesOf(ofFfmpeg),
         engine: pipesOf(rows.filter((row) => row.pid === enginePid)),
-        whoHoldsFfmpegsNamedPipes: pipesOf(parseLsof(holders.stdout))
+        whoHoldsFfmpegsNamedPipes: holdersOf(
+          pipesOf(ofFfmpeg).filter((row) => row.type === 'FIFO'),
+          rows
+        )
       }
       save('open-files.json', JSON.stringify(open, null, 2))
-      facts.afterStopMs.done = sinceStop()
-      // Before the slower reading below: the smoke may end meanwhile.
+
+      const copies = []
+      for (const path of new Set(unfinishedRecordings(ofFfmpeg))) {
+        const recording = { type: extname(path) }
+        facts.recordings.push(recording)
+        try {
+          recording.bytes = statSync(path).size
+          if (recording.bytes > MAX_RECORDING_BYTES) continue
+          const copy = join(copyDir, `${copies.length}${recording.type}`)
+          await copyFile(path, copy)
+          copies.push({ copy, recording })
+        } catch (error) {
+          recording.error = error?.code ?? 'could not be read'
+        }
+      }
+      facts.afterStopMs.recordingCopied = sinceStop()
+      // Before the slower rest: the smoke may end meanwhile.
       saveFacts()
 
       const ffmpeg = env.VIDEORC_SMOKE_FFMPEG_PATH || 'ffmpeg'
       const ffprobe = env.VIDEORC_SMOKE_FFPROBE_PATH || 'ffprobe'
       for (const { copy, recording } of copies)
         Object.assign(recording, await recordingFacts(copy, { run, ffmpeg, ffprobe }))
-      saveFacts()
     } finally {
       rmSync(copyDir, { recursive: true, force: true })
+      await samples
+      facts.afterStopMs.done = sinceStop()
+      saveFacts()
     }
-    log(`[smoke:stop-hang] FFmpeg still runs after Stop; saved ${dir}`)
   }
 
   return {

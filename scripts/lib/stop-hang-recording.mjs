@@ -17,7 +17,9 @@ const MKV_PARTS = {
   ec: 'Void'
 }
 const MKV_SEGMENT = '18538067'
+/** Kept in the report, and read at all: a damaged file must never keep us here. */
 const MAX_PARTS = 200
+const MAX_SCANNED_PARTS = 20_000
 
 /** An EBML size, or null for "unknown": the writer never came back to it. */
 function ebmlSize(bytes, at) {
@@ -47,7 +49,12 @@ function mp4Part(bytes) {
   const name = bytes.toString('latin1', 4, 8)
   if (!/^[\w ]{4}$/.test(name)) return null
   const short = bytes.readUInt32BE(0)
-  if (short === 1) return { name, header: 16, body: Number(bytes.readBigUInt64BE(8)) - 16 }
+  if (short === 1) {
+    // A 64-bit size: 0 while the writer has not filled it in.
+    const long = bytes.readBigUInt64BE(8)
+    return long < 16n ? null : { name, header: 16, body: Number(long) - 16 }
+  }
+  if (short > 1 && short < 8) return null
   return { name, header: 8, body: short === 0 ? null : short - 8 }
 }
 
@@ -68,7 +75,7 @@ export function containerParts(path) {
       readSync(file, head, 0, head.length, at)
       if (at === 0) result.kind = head.readUInt32BE(0) === 0x1a45dfa3 ? 'mkv' : 'mp4'
       const part = result.kind === 'mkv' ? mkvPart(head) : mp4Part(head)
-      if (!part) {
+      if (!part || parts.length >= MAX_SCANNED_PARTS) {
         parts.push({ name: 'unreadable', at, bytes: bytes - at })
         break
       }
