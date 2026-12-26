@@ -1,0 +1,153 @@
+# Trial, never merged: the app steps of smoke:recording-studio with the native app we ship, main and 0.40.1.
+name: Trial Mac native studio
+on:
+  push:
+    branches: [trial/main-mac-native]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    name: ${{ matrix.name }}
+    runs-on: macos-15
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      # Two hosted Macs stay free for others; the first two rows start first.
+      max-parallel: 2
+      matrix:
+        include:
+          - { name: native-main-app1, ref: d2720355dfee2a9dfbaf4741b7ad1fbb66361836, part: app1 }
+          - { name: native-0401-app1, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, part: app1 }
+          - { name: native-main-app2, ref: d2720355dfee2a9dfbaf4741b7ad1fbb66361836, part: app2 }
+          - { name: native-0401-app2, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, part: app2 }
+    env:
+      # The app we ship. Without it the smokes start the old Electron app.
+      VIDEORC_APP: gpui
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      # The tree itself, without this workflow file: the script tests read the real workflow set.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+          # The Rust tests alone: as in ci.yml, or their build takes longer than its limit.
+          if [ "${{ matrix.part }}" = headless ]; then printf '[profile.dev.package.videorc-backend]\nopt-level = 0\n' >> "$HOME/.cargo/config.toml"; fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          vendor/ffmpeg/current/bin/ffmpeg -version | head -1
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Backend and Preview helper
+        timeout-minutes: 110
+        run: |
+          set -euo pipefail
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          if [ "${{ matrix.part }}" = headless ] || [ "${{ matrix.part }}" = sepsrc ]; then cargo test -p videorc-backend --bin videorc-backend --no-run; fi
+          pnpm build:native-preview-addon
+      - name: Checks
+        timeout-minutes: 125
+        env:
+          PART: ${{ matrix.part }}
+          EVIDENCE: ${{ runner.temp }}/evidence
+        run: |
+          mkdir -p "$EVIDENCE"
+          # Tests with a made-up ffprobe of their own fail when this one is set.
+          if [ "$PART" = headless ]; then unset VIDEORC_BUNDLED_FFPROBE_PATH; fi
+          if [ "$PART" = sepsrc ]; then
+            # TMPDIR: the smoke makes its evidence folder there.
+            TMPDIR="$EVIDENCE" VIDEORC_SOURCE_ISO_RUNTIME_COLLECT_FAILURES=1 pnpm smoke:separate-source-runtime
+            exit
+          fi
+          cat > "$RUNNER_TEMP/part.mjs" <<'JS'
+          import { spawn } from 'node:child_process'
+          import { mkdirSync } from 'node:fs'
+          const { buildRecordingStudioGateSteps: plan, recordingStudioStepEnv } = await import(`${process.cwd()}/scripts/lib/recording-studio-gates.mjs`)
+          const headless = plan({ includeAppSmoke: false })
+          const names = new Set(headless.map((s) => s.label))
+          const app = plan({ includeAppSmoke: true }).filter((s) => !names.has(s.label))
+          const steps = { headless, app1: app.slice(0, 14), app2: app.slice(14) }[process.env.PART]
+          const rows = []
+          for (const [i, step] of steps.entries()) {
+            if (step.args.includes('smoke:separate-source-runtime')) { rows.push(`ELSEWHERE ${step.label} (the sepsrc job)`); continue }
+            const dir = `${process.env.EVIDENCE}/${String(i + 1).padStart(2, '0')}-${step.args.at(-1).replace(/[^a-zA-Z0-9-]+/g, '-')}`
+            mkdirSync(dir, { recursive: true })
+            console.log(`\n##[group]${step.label}`)
+            const at = Date.now()
+            const skips = new Set()
+            const code = await new Promise((done) => {
+              const child = spawn(step.command, step.args, {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                detached: true,
+                env: recordingStudioStepEnv(step, process.env, { VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir })
+              })
+              // What a step skips by itself has to stand in the result, not only in its log.
+              for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+                let rest = ''
+                from.setEncoding('utf8')
+                from.on('data', (text) => {
+                  to.write(text)
+                  const lines = (rest + text).split('\n')
+                  rest = lines.pop()
+                  for (const line of lines) if (/\bSKIP(S|PED)?\b|\bBLOCKED\b/.test(line)) skips.add(line.trim().slice(0, 300))
+                })
+              }
+              const late = setTimeout(() => { console.log('OVER 20 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 20 * 60_000)
+              child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
+              child.on('close', (c, s) => { clearTimeout(late); done(c ?? s) })
+            })
+            console.log('##[endgroup]')
+            rows.push(`${code === 0 ? 'PASS' : `FAIL(${code})`} ${Math.round((Date.now() - at) / 1000)}s ${step.label}`)
+            for (const skip of skips) rows.push(`    skipped inside: ${skip}`)
+            console.log(`STEP ${rows.slice(-1 - skips.size).join('\n')}`)
+          }
+          console.log(`\n=== RESULT ${process.env.PART}\n${rows.join('\n')}`)
+          process.exit(rows.some((r) => r.startsWith('FAIL')) ? 1 : 0)
+          JS
+          node "$RUNNER_TEMP/part.mjs"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/evidence/**/*.json
+            ${{ runner.temp }}/evidence/**/*.md
+            ${{ runner.temp }}/evidence/**/*.log
+          if-no-files-found: warn
+          retention-days: 14
