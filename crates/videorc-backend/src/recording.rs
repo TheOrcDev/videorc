@@ -53165,7 +53165,7 @@ mod tests {
             let args = bridge_compositor_split_output_ffmpeg_args_with_replay(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &params,
