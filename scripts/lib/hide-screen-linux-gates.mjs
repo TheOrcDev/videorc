@@ -38,7 +38,7 @@ export const NOT_COVERED = Object.freeze([
  * possible where the engine goes back to the chip after a loss.
  */
 export const HIDE_CASES = Object.freeze({
-  chip: { title: 'the chip draws all the time' },
+  chip: { title: 'the chip draws at the hide, in between and at the show' },
   'lost-and-back': { title: 'the chip is lost and comes back while hidden', needsReturn: true },
   'lost-while-hidden': { title: 'the chip is lost while hidden' },
   'lost-at-hide': { title: 'the chip is lost at the hide' },
@@ -59,6 +59,8 @@ export const LOSS_WAIT_MS = 250
 export const BACK_EDGE_MS = 350
 /** The worker is open this long after it was asked for; its held picture is under way from then. */
 export const OPENED_AFTER_MS = 300
+/** The chip has to draw this much longer than the show for a take without a loss. */
+export const AFTER_SHOW_MS = 1500
 /** A loss without a return in this time means: this engine did not come back. */
 export const RETURN_WAIT_MS = 15_000
 
@@ -191,7 +193,7 @@ export function momentHit(name, { events, spans, untilMs }) {
       : no(`pressed ${after} ms after the chip was asked, outside of the held picture`)
   }
   if (name === 'chip')
-    return left.length
+    return left.some((loss) => loss.atMs - (loss.waitedMs ?? 0) < showAtMs + AFTER_SHOW_MS)
       ? no('the chip was lost to something else')
       : sideAt(events, hideAtMs) === 'chip'
         ? yes('the chip drew every picture around both presses')

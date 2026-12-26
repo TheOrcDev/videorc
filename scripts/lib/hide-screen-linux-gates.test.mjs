@@ -134,6 +134,10 @@ test('a take counts only when the log shows its moment', () => {
   assert.equal(hit('chip', calm, 3000, 7000), true)
   assert.equal(hit('chip', calm, 500, 7000), false)
   assert.equal(hit('chip', lost, 3000, 7000), false)
+  // Lost before the hide, right after the show, and long after it.
+  assert.equal(hit('chip', [onLine(1000), leftLine(2500)], 3000, 7000), false)
+  assert.equal(hit('chip', [onLine(1000), leftLine(8900)], 3000, 7000), false)
+  assert.equal(hit('chip', [onLine(1000), leftLine(9100)], 3000, 7000), true)
   assert.equal(hit('processor', [], 3000, 7000), true)
   assert.equal(hit('processor', calm, 3000, 7000), false)
   assert.equal(hit('lost-while-hidden', lost, 3000, 9000), true)
