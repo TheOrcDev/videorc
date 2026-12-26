@@ -18,7 +18,9 @@
 // Usage: pnpm smoke:smart-scenes [-- --switches 20 --out <dir>]
 // VIDEORC_SMOKE_TIMEOUT_MS, VIDEORC_SMOKE_RTMP_PORT (13937),
 // VIDEORC_SMOKE_FFMPEG_PATH, VIDEORC_SMOKE_FFPROBE_PATH.
-// VIDEORC_SMART_SCENES_MAX_HOST_LOAD optionally waits for a timing host.
+// VIDEORC_SMART_SCENES_MAX_HOST_LOAD optionally waits for a calm host before
+// the timed recordings and before Hide screen (a Screen file shed under load is
+// not judged, and that fails the smoke).
 
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import assert from 'node:assert/strict'
@@ -49,20 +51,18 @@ import {
 } from './lib/fixture-app-process.mjs'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
 import { scenePresetStateReadCode } from './lib/scene-presets-smoke-state.mjs'
-import {
-  anchorFromFlash,
-  percentiles,
-  sceneSwitchVerdict
-} from './lib/scene-window-switch-frames.mjs'
+import { percentiles, sceneSwitchVerdict } from './lib/scene-window-switch-frames.mjs'
 import { takeSiblingPaths } from './lib/separate-source-take-gates.mjs'
 import {
   SMART_SCENES_BUDGET,
   SHARP_HIDDEN_MAX,
   SHARP_LIVE_MIN,
+  anchorFile,
   followBudgetMs,
   followGate,
   frostRunVerdict,
   hiddenContentVerdict,
+  hidePaceVerdict,
   newScenesGate,
   passwordManagerGate,
   outOfSightGate,
@@ -72,6 +72,7 @@ import {
   showProofLines,
   smartScenesVerdict,
   switchGate,
+  switchPaces,
   unwrapContentClockMs,
   windowFillsPictureVerdict,
   windowRefusalVerdict
@@ -121,6 +122,8 @@ const ANALYSIS_WIDTH = 320
 const ANALYSIS_HEIGHT = 180
 const SETTLE_MS = 1200
 const HIDDEN_SPAN_MS = 4000
+/** Where Beta's freeform scene shows its window (fractions of the picture). */
+const BETA_PLACE = Object.freeze({ x: 0.15, y: 0.15, width: 0.7, height: 0.7 })
 const video = { preset: 'custom', width: 1920, height: 1080, fps: 30, bitrateKbps: 8000 }
 /** Custom RTMP destinations are capped at 6000 kbps; the hide step streams at that. */
 const streamVideo = { ...video, bitrateKbps: 6000 }
@@ -255,7 +258,13 @@ try {
   const renderer = createRendererDriver(smoke)
   await renderer.waitFor(() => true, 'renderer scene-preset actions ready')
   await openTab(smoke, 'studio', '[data-videorc-preview-card]')
-  if (gpuiApp) await renderer.command('studio-capture-configure', { config: { video } })
+  // The saved Clips switch too: the GPUI app arms the ring by it once at launch,
+  // which can come after `setClips` and would turn the ring back on for the run
+  // (hosted Mac, 2026-12-26: it ran again right after a refused Record).
+  if (gpuiApp)
+    await renderer.command('studio-capture-configure', {
+      config: { video, replayBuffer: { enabled: false } }
+    })
   else
     await renderer.evaluate(
       `window.__videorcSmokeScenePresets.configure({video: ${JSON.stringify(video)}}); return true`
@@ -546,7 +555,7 @@ try {
   await renderer.applyLayout(
     {
       arrangementMode: 'freeform',
-      sourceTransformOverrides: { 'source:base': { x: 0.15, y: 0.15, width: 0.7, height: 0.7 } }
+      sourceTransformOverrides: { 'source:base': { ...BETA_PLACE } }
     },
     (state) =>
       state.canSave &&
@@ -560,7 +569,7 @@ try {
     'Fixture Beta',
     (scene) =>
       scene.visual.layout.arrangementMode === 'freeform' &&
-      scene.visual.layout.sourceTransformOverrides?.['source:base']?.width === 0.7 &&
+      scene.visual.layout.sourceTransformOverrides?.['source:base']?.width === BETA_PLACE.width &&
       Boolean(scene.visual.sources.app) &&
       !scene.audio,
     'the freeform placement, its app and no audio'
@@ -825,6 +834,7 @@ try {
         })
         current = next
         await sleep(SETTLE_MS)
+        variant.switches.at(-1).untilMs = Date.now()
       }
       await renderer.goTo(targets.alpha)
     })
@@ -1063,6 +1073,8 @@ try {
           await sleep(SETTLE_MS)
           current = next
         }
+        // Camera only follows, which has no window to send pictures.
+        variant.switches.at(-1).untilMs = Date.now()
         const stored = await renderer.storedLibrary()
         const noScreen = stored.scenes.find((scene) => scene.id === 'acceptance-camera-only')
         if (noScreen) {
@@ -1356,18 +1368,19 @@ try {
         .join(', ')}${electronPath ? '' : '; Videorc-in-front not checked'}`
     }
   })
-  // Back on Alpha by hand for the hide step.
-  await activateApp('/System/Library/CoreServices/Finder.app')
-  await waitForFrontApp((front) => front.bundleId === 'com.apple.finder')
+  // Back on Alpha by hand for the hide step, with its window in sight: Follow
+  // ended with Videorc's own window on top of it.
+  await bringAlphaToFront(renderer)
   await renderer.goTo(targets.alpha)
   await waitForScreenLive(alpha.windowId)
 
   // ------------------------------------------------------------------ step 5
   summary.steps.hide = await step('hide', async () => {
+    await waitForCalmHost()
     const privacyBefore = await request(ws, timeoutMs, 'screen.privacy.get')
     // Separate source recordings (the Screen file) need a camera too. The dev
-    // app has no Camera grant on most hosts, so the Screen file is a named
-    // SKIP there, never a silent pass.
+    // app has no Camera grant on most hosts, so the fixture camera stands in.
+    // A Screen file nobody judged fails the step, with the reason.
     // The fixture camera, never a real one unless the run opts in: this step
     // starts the session over RPC, past the Studio's own pickers.
     const cameraList = await request(ws, timeoutMs, 'devices.list', { ffmpegPath })
@@ -1375,7 +1388,7 @@ try {
     const screenFileSkip = camera
       ? null
       : `the dev app has no camera to use (${noSmokeDeviceReason('camera')}), and Separate source recordings need a camera and a screen; the Screen file is not written. Run smoke:separate-source-take on a packaged take for it.`
-    if (screenFileSkip) log(`  Screen file: SKIP (${screenFileSkip})`)
+    if (screenFileSkip) log(`  Screen file: not judged (${screenFileSkip})`)
     if (privacyBefore.hidden)
       fail(`the screen is already hidden before the step: ${JSON.stringify(privacyBefore)}`)
     // Another smoke on this Mac may hold the base port; take the first free one.
@@ -1482,7 +1495,8 @@ try {
       5000
     )
     const showAckMs = Date.now() - showAtMs
-    await sleep(2500)
+    // Longer than the span judged after Show, so the flash never lies in it.
+    await sleep(3000)
     flashes.push(await flashFixtureApp(alpha, 'end'))
     await sleep(1200)
     const untilMs = Date.now()
@@ -1507,7 +1521,7 @@ try {
     const screenFile = camera ? takeSiblingPaths(combined).screen : null
     // Plan 200 D1: under load the separate files are shed so Combined keeps
     // up, and they end there. A shed Screen file is judged for leaks only, and
-    // one that ended before the hide is a named SKIP.
+    // one that ended before the hide names that; both fail as not judged.
     const shedEvent = events
       .slice(sessionEventsFrom)
       .find(
@@ -1522,10 +1536,9 @@ try {
       clip: clipPath
     }
     const outputs = {}
-    const frames = {}
     for (const [name, file] of Object.entries(files)) {
       if (name === 'screenFile' && screenFileSkip) {
-        outputs[name] = { ok: true, skipped: true, reason: screenFileSkip, failures: [] }
+        outputs[name] = { ok: false, skipped: true, reason: screenFileSkip, failures: [] }
         continue
       }
       if (!file || !existsSync(file)) {
@@ -1533,7 +1546,7 @@ try {
         continue
       }
       const analysis = analyzeFile(file, flashes)
-      frames[name] = analysis
+      writeFrames(`hide-${name}`, analysis, { hideGateAtMs })
       // Privacy by content: no picture of the hidden span, at either edge.
       // It reads each picture's own clock, so it needs no alignment.
       const content = hiddenContentVerdict({
@@ -1553,9 +1566,9 @@ try {
             })
           : null
       if (shedSkip) {
-        log(`  Screen file: SKIP (${shedSkip})`)
+        log(`  Screen file: not judged (${shedSkip})`)
         outputs[name] = {
-          ok: true,
+          ok: false,
           skipped: true,
           reason: shedSkip,
           failures: [],
@@ -1570,7 +1583,7 @@ try {
           ok: false,
           failures: [
             ...content.failures,
-            `no white flash frame found in ${analysis.features.length} frames; the file cannot be aligned to the hide and show presses`
+            `no white flash and too few readable clocks in ${analysis.features.length} frames; the file cannot be aligned to the hide and show presses`
           ],
           file,
           frameCount: analysis.features.length
@@ -1586,15 +1599,25 @@ try {
         showAtMs,
         untilMs
       })
+      const pace = hidePaceVerdict({
+        features: analysis.features,
+        ptsMs: analysis.ptsMs,
+        frost: frost.frost
+      })
       const shed =
-        name === 'screenFile' && shedEvent && !frost.ok
+        name === 'screenFile' && shedEvent && (!frost.ok || pace.failures.length > 0)
           ? `separate files shed under load (plan 200 D1) ${shedEvent.atMs - hideAtMs} ms from the hide; the file ends there, so only its leak check is judged`
           : null
+      const failures = [
+        ...content.failures,
+        ...(shed ? [`not judged: ${shed}`] : [...frost.failures, ...pace.failures])
+      ]
       outputs[name] = {
         ...frost,
-        ok: content.ok && (frost.ok || shed != null),
-        failures: [...content.failures, ...(shed ? [] : frost.failures)],
+        ok: failures.length === 0,
+        failures,
         shed,
+        pace,
         content,
         showProof,
         file,
@@ -1602,25 +1625,6 @@ try {
         anchor: analysis.anchor,
         anchorDriftMs: analysis.anchorDriftMs
       }
-      writeFileSync(
-        join(outputDirectory, `hide-${name}-frames.json`),
-        JSON.stringify(
-          analysis.features.map((feature, index) => ({
-            i: index,
-            pts: Math.round(analysis.ptsMs[index] ?? -1),
-            wall: Math.round((analysis.ptsMs[index] ?? 0) + analysis.anchor.offsetMs),
-            c: feature.centre,
-            sharp: feature.sharp,
-            rep: feature.repeated ? 1 : 0,
-            // The fixture's content clock: when this picture was drawn,
-            // relative to the hide gate (null: frost, flash, unreadable).
-            drawn:
-              feature.contentMs == null
-                ? null
-                : Math.round(unwrapContentClockMs(feature.contentMs, hideGateAtMs) - hideGateAtMs)
-          }))
-        )
-      )
     }
     const failures = []
     if (!hidden.reason || hidden.reason !== 'you')
@@ -1644,9 +1648,9 @@ try {
       detail: Object.entries(outputs)
         .map(([name, output]) =>
           output.skipped
-            ? `${name}: SKIP (${output.reason})`
+            ? `${name}: NOT JUDGED (${output.reason})`
             : output.content
-              ? `${name}: ${output.content.leaks.length} hidden picture(s) (last live picture drawn ${fmt(output.content.lastBeforeHideMs)} ms before the hide, first ${fmt(output.content.firstAfterShowMs)} ms after the show; clock read on ${output.content.liveReadable}/${output.content.liveFrames} live frames${output.content.onScreenAtShow.length ? `; ${output.content.onScreenAtShow.length} from before the show, proven still on screen at it` : ''}), ${output.shed ? `frost not judged: ${output.shed}` : `frost ${output.hidden.frostedFrames}/${output.hidden.frames} over ${fmt(output.frost?.durationMs)} ms (sharp max ${output.hidden.sharpMax}, live p50 ${output.liveBefore.sharpP50}→${output.liveAfter.sharpP50}), anchored hide ${fmt(output.hideLatencyMs)} ms, show ${fmt(output.showLatencyMs)} ms`}${output.ok ? '' : ' FAIL'}`
+              ? `${name}: ${output.content.leaks.length} hidden picture(s) (last live picture drawn ${fmt(output.content.lastBeforeHideMs)} ms before the hide, first ${fmt(output.content.firstAfterShowMs)} ms after the show; clock read on ${output.content.liveReadable}/${output.content.liveFrames} live frames${output.content.onScreenAtShow.length ? `; ${output.content.onScreenAtShow.length} from before the show, proven still on screen at it` : ''}), ${output.shed ? `frost not judged: ${output.shed}` : `frost ${output.hidden.frostedFrames}/${output.hidden.frames} over ${fmt(output.frost?.durationMs)} ms (sharp max ${output.hidden.sharpMax}, live p50 ${output.liveBefore.sharpP50}→${output.liveAfter.sharpP50}), new pictures a second ${output.pace.before?.perSecond ?? 'n/a'}→${output.pace.after?.perSecond ?? 'n/a'}, anchored by ${output.anchor.by}: hide ${fmt(output.hideLatencyMs)} ms, show ${fmt(output.showLatencyMs)} ms`}${output.ok ? '' : ' FAIL'}`
               : `${name}: ${output.failures.join('; ')}`
         )
         .join('; ')
@@ -2073,18 +2077,7 @@ async function step(name, run) {
  * and the end for the clock anchor), then decodes the file.
  */
 async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
-  const maxLoad = Number(process.env.VIDEORC_SMART_SCENES_MAX_HOST_LOAD ?? Infinity)
-  if (['switches', 'camera-return'].includes(name) && Number.isFinite(maxLoad)) {
-    const deadline = Date.now() + 600_000
-    while (loadavg()[0] >= maxLoad) {
-      if (Date.now() >= deadline)
-        throw new Error(
-          `No qualifying timing host: load ${loadavg()[0].toFixed(1)} is not below ${maxLoad}`
-        )
-      log(`waiting for a timing host below load ${maxLoad}; current ${loadavg()[0].toFixed(1)}`)
-      await sleep(15000)
-    }
-  }
+  if (['switches', 'camera-return'].includes(name)) await waitForCalmHost()
   const variant = {
     name,
     hostLoad: { start: loadavg()[0].toFixed(1), end: null },
@@ -2098,6 +2091,7 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
     { timeoutMs }
   )
   const renderer = createRendererDriver(smoke)
+  await bringAlphaToFront(renderer, { aboveBeta: true })
   const visual = (await renderer.state()).visual
   const started = await request(ws, timeoutMs, 'session.start', {
     sources: visual.sources,
@@ -2132,6 +2126,8 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
     driveError = error
   }
   await sleep(400)
+  const drivenUntilMs = Date.now()
+  await bringAlphaToFront(renderer)
   variant.flashes.push(await flashFixtureApp(fixtureByKey('alpha'), 'end'))
   await sleep(900)
   const stopped = await request(ws, timeoutMs, 'session.stop')
@@ -2139,21 +2135,34 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
   const file = await resolveFinalRecordingPath({ started, stopped, timeoutMs })
   if (!file || !existsSync(file)) fail(`[${name}] recording file missing: ${file}`)
   const analysis = analyzeFile(file, variant.flashes)
+  writeFrames(name, analysis)
   if (!analysis.anchor)
-    fail(`[${name}] no white flash frame in ${file}; the recording cannot be aligned`)
-  writeFileSync(
-    join(outputDirectory, `${name}-frames.json`),
-    JSON.stringify(
-      analysis.features.map((feature, index) => ({
-        i: index,
-        pts: Math.round(analysis.ptsMs[index] ?? -1),
-        c: feature.centre,
-        mark: feature.layoutMark ? 1 : 0,
-        rep: feature.repeated ? 1 : 0,
-        sharp: feature.sharp
-      }))
+    fail(
+      `[${name}] no white flash and too few readable clocks in ${file}; the recording cannot be aligned`
     )
-  )
+  const moves = variant.switches
+    .map((row) => ({
+      key: row.to ?? row.target,
+      atMs: row.requestedAtMs ?? row.frontAtMs,
+      untilMs: row.untilMs
+    }))
+    .map((move, index, all) => ({
+      ...move,
+      untilMs: move.untilMs ?? all[index + 1]?.atMs ?? drivenUntilMs
+    }))
+    .filter((move) => fixtureByKey(move.key))
+  // Report-only: how the pictures of the new window come in after each switch.
+  variant.pace = switchPaces({
+    features: analysis.features,
+    ptsMs: analysis.ptsMs,
+    offsetMs: analysis.anchor.offsetMs,
+    switches: moves.map(({ key, atMs, untilMs }) => ({
+      label: key,
+      color: fixtureByKey(key).color,
+      atMs,
+      untilMs
+    }))
+  })
   variant.hostLoad.end = loadavg()[0].toFixed(1)
   variant.recording = {
     file,
@@ -2167,6 +2176,7 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
       {
         recording: variant.recording,
         switches: variant.switches,
+        pace: variant.pace,
         verticalOnly: variant.verticalOnly,
         rapidKeys: variant.rapidKeys,
         flashes: variant.flashes,
@@ -2180,8 +2190,14 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
   if (driveError) throw driveError
   variant.analysis = analysis
   log(
-    `  ${name} recording ${file}: ${analysis.features.length} frames, anchor drift ${fmt(analysis.anchorDriftMs)} ms`
+    `  ${name} recording ${file}: ${analysis.features.length} frames, placed by ${analysis.anchor.by}, anchor drift ${fmt(analysis.anchorDriftMs)} ms`
   )
+  for (const row of variant.pace)
+    log(
+      row.cutAfterMs == null
+        ? `    switch to ${row.label}: its picture never came`
+        : `    switch to ${row.label}: first picture after ${row.cutAfterMs} ms, the next ${fmt(row.nextPictureMs)} ms later, ${row.perSecond ?? 'n/a'} a second, longest gap ${fmt(row.longestGapMs)} ms`
+    )
   return variant
 }
 
@@ -2249,40 +2265,81 @@ async function refusedStart(smoke, recordVideo, live) {
   return { refusal, state, files }
 }
 
-/** Decodes one file to per-frame features and anchors it on the flashes. */
+/** Decodes one file to per-frame features and places it on the wall clock. */
 function analyzeFile(file, flashes) {
   const { features, ptsMs, width, height } = decodeSceneFrames(file, {
     ffmpegPath,
     ffprobePath,
     width: ANALYSIS_WIDTH,
-    height: ANALYSIS_HEIGHT
+    height: ANALYSIS_HEIGHT,
+    insetWindow: BETA_PLACE
   })
-  const start = flashes.find((flash) => flash.label === 'start')
-  const end = flashes.find((flash) => flash.label === 'end')
-  let anchor = start ? anchorFromFlash(features, ptsMs, start.drawnAtMs) : null
-  let anchorDriftMs = null
-  let anchoredBy = anchor ? 'start' : null
-  if (anchor && end) {
-    const endAnchor = anchorFromFlash(features, ptsMs, end.drawnAtMs, {
-      afterPtsMs: ptsMs[anchor.frameIndex] + 1000
-    })
-    if (endAnchor) anchorDriftMs = Math.round(endAnchor.offsetMs - anchor.offsetMs)
-    else if (end.drawnAtMs - start.drawnAtMs > 1500) {
-      // One white run only: a file that starts after the start flash (a
-      // clip) holds the end flash alone.
-      anchor = anchorFromFlash(features, ptsMs, end.drawnAtMs)
-      anchoredBy = 'end'
-    }
+  const { anchor, driftMs } = anchorFile({ features, ptsMs, flashes })
+  return { file, width, height, ptsMs, features, anchor, anchorDriftMs: driftMs }
+}
+
+/**
+ * Every frame of a file as the verdicts saw it, kept whether they pass or not:
+ * `drawn` is when its picture was drawn, relative to the hide gate when there
+ * is one, else as the wrapped clock (null: frost, flash, unreadable).
+ */
+function writeFrames(name, { features, ptsMs, anchor }, { hideGateAtMs } = {}) {
+  const drawn = (contentMs) => {
+    if (contentMs == null) return null
+    if (hideGateAtMs == null) return contentMs
+    return Math.round(unwrapContentClockMs(contentMs, hideGateAtMs) - hideGateAtMs)
   }
-  return {
-    file,
-    width,
-    height,
-    ptsMs,
-    features,
-    anchor: anchor ? { ...anchor, by: anchoredBy } : null,
-    anchorDriftMs
+  writeFileSync(
+    join(outputDirectory, `${name}-frames.json`),
+    JSON.stringify(
+      features.map((feature, index) => ({
+        i: index,
+        pts: Math.round(ptsMs[index] ?? -1),
+        wall: anchor ? Math.round((ptsMs[index] ?? 0) + anchor.offsetMs) : null,
+        c: feature.centre,
+        mark: feature.layoutMark ? 1 : 0,
+        rep: feature.repeated ? 1 : 0,
+        sharp: feature.sharp,
+        drawn: drawn(feature.contentMs ?? feature.insetMs)
+      }))
+    )
+  )
+}
+
+/** Waits for a calm Mac, when VIDEORC_SMART_SCENES_MAX_HOST_LOAD asks for one. */
+async function waitForCalmHost() {
+  const maxLoad = Number(process.env.VIDEORC_SMART_SCENES_MAX_HOST_LOAD ?? Infinity)
+  if (!Number.isFinite(maxLoad)) return
+  const deadline = Date.now() + 600_000
+  while (loadavg()[0] >= maxLoad) {
+    if (Date.now() >= deadline)
+      throw new Error(
+        `No qualifying timing host: load ${loadavg()[0].toFixed(1)} is not below ${maxLoad}`
+      )
+    log(`waiting for a timing host below load ${maxLoad}; current ${loadavg()[0].toFixed(1)}`)
+    await sleep(15000)
   }
+}
+
+/**
+ * Alpha's window on top, with the scene that was on stream. macOS sends about
+ * one picture a second of a window that another one covers, and on a small
+ * display Videorc's own window covers both fixtures, so the 200 ms flash fell
+ * between two pictures (hosted Macs, 2026-12-26). `aboveBeta` puts Beta right
+ * below it, also out from under Videorc, for the recordings that switch to it.
+ * Follow may act on the app change, so it settles first.
+ */
+async function bringAlphaToFront(renderer, { aboveBeta = false } = {}) {
+  const order = [...(aboveBeta ? ['beta'] : []), 'alpha'].map(fixtureByKey)
+  if (!aboveBeta && (await frontApp())?.bundleId === order[0].bundleId) return
+  const before = (await renderer.state()).activeId
+  for (const fixture of order) {
+    await activateApp(fixture.appPath)
+    await waitForFrontApp((front) => front.bundleId === fixture.bundleId)
+  }
+  await sleep(SMART_SCENES_BUDGET.followSettleMs + 400)
+  if ((await renderer.state()).activeId !== before)
+    await renderer.goTo({ key: 'before Alpha came to the front', sceneId: before })
 }
 
 // ---------------------------------------------------------------------------
@@ -2882,8 +2939,6 @@ function printHuman(summaryValue) {
         ? 'smoke:smart-scenes: PASS (migration, append/reorder/keys, retained capture, both legs, relaunch, Follow and privacy)'
         : `smoke:smart-scenes: FAIL ${summaryValue.verdict.failures.join('; ')}`
     )
-    for (const line of summaryValue.verdict.notJudged)
-      console.log(`smoke:smart-scenes: NOT JUDGED ${line}`)
   }
 }
 
