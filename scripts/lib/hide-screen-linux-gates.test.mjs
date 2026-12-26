@@ -19,6 +19,7 @@ import {
   glassKnown,
   isolatedDesktopProblem,
   judgeOutput,
+  lagMs,
   momentHit,
   resultLines,
   runVerdict,
@@ -198,8 +199,10 @@ test("0.40.1's own lines are read the same way", () => {
   assert.equal(moment('lost-and-back', lost, 3000, 21_000, 24_000).lacks, 'return')
   // It takes the chip at once, so there is no practice picture to press in.
   for (const name of ['practice-at-hide', 'practice-at-show']) {
-    const none = moment(name, [oldOn(1000)], 900, 7000, 9000, 20)
-    assert.deepEqual([none.hit, none.lacks], [false, 'practice'])
+    for (const drewSome of [0, 20]) {
+      const none = moment(name, [oldOn(1000)], 900, 7000, 9000, drewSome)
+      assert.deepEqual([none.hit, none.lacks], [false, 'practice'])
+    }
   }
 })
 
@@ -552,6 +555,42 @@ test('pictures the desktop said nothing about are not taken for none', () => {
   // Without numbers the time in between decides.
   assert.equal(cleared({}, {}).size, 0)
   assert.equal(cleared({ drawnMs: T0 + 6900 }, {}).size, 1)
+})
+
+test('a hide is not measured by the still of the one before it', () => {
+  // Ten presses, 200 ms hidden and 200 ms live; the file reads `late` ms early,
+  // and one still of them starts 150 ms after its press.
+  const spans = Array.from({ length: 10 }, (_, n) => ({
+    gateAtMs: T0 + 3000 + n * 400,
+    hideAtMs: T0 + 3000 + n * 400,
+    showAtMs: T0 + 3200 + n * 400
+  }))
+  const make = ({ late = 0, endsEarlyBy = 0 }) => {
+    const shot = pictures({
+      hide: 99_999,
+      show: 99_999,
+      change: ({ at, live }) => {
+        const real = T0 + at + late
+        const n = spans.findIndex((s) => real >= s.hideAtMs && real < s.showAtMs)
+        const from = n === 3 ? spans[3].hideAtMs + 150 : spans[n]?.hideAtMs
+        const hidden = n >= 0 && real >= from && real < spans[n].showAtMs - endsEarlyBy
+        return hidden ? { ...FROST, repeated: true } : live
+      }
+    })
+    return { ...shot, offsetMs: T0, spans, quick: true }
+  }
+  assert.ok(lagMs(make({})) <= 34, `${lagMs(make({}))} ms`)
+  const measured = lagMs(make({ late: 90 }))
+  assert.ok(measured >= 60 && measured <= 124, `${measured} ms`)
+  // Every hide ends 100 ms early: live pictures on air while it was hidden.
+  assert.match(judgeOutput(make({ endsEarlyBy: 100 })).failures.join(), /on air while the screen/)
+})
+
+test('a hide that ends 90 ms early is a leak once the file is lined up', () => {
+  const early = pictures({
+    change: ({ at, live }) => (at >= 6910 && at < 7000 ? { ...live, ...before } : null)
+  })
+  assert.match(judgeOutput(early).failures.join(), /on air while the screen was hidden/)
 })
 
 test('a take counts only when the desktop said what was on the screen at every show', () => {

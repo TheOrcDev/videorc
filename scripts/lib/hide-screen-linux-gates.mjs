@@ -221,11 +221,12 @@ export function momentHit(name, { events, spans, untilMs, processorPictures = nu
       : no('nothing says that the processor drew')
   }
   if (!on) return no('the chip never drew')
+  // Before the count: such an engine draws with the chip from the first picture on.
+  if (HIDE_CASES[name].needs === 'practice' && on.practice == null)
+    return { ...no('the engine takes the chip without practice'), lacks: 'practice' }
   if (name !== 'chip' && processorPictures === 0)
     return no('the log and the count of who drew do not fit together')
   if (name === 'practice-at-hide' || name === 'practice-at-show') {
-    if (on.practice == null)
-      return { ...no('the engine takes the chip without practice'), lacks: 'practice' }
     const pressedAt = name === 'practice-at-hide' ? hideAtMs : showAtMs
     if (left.length) return no('the chip was lost')
     if (!(on.slowestMs >= 600)) return no(`no practice picture was held (${on.slowestMs} ms)`)
@@ -376,8 +377,12 @@ export function goneAtShow(shown, showAtMs) {
 
 /** The still has to be on air this soon after the hide (D5's limit, as on macOS). */
 export const HIDE_EDGE_MS = SMART_SCENES_BUDGET.hideLatencyMaxMs
-/** A file's own timeline is only this exact, so a live picture may read this early. */
-export const SHOW_EDGE_MS = 100
+/**
+ * A file's own timeline is only this exact, so a live picture may read this
+ * early: the second one when no hide in it showed how late the file is.
+ */
+export const SHOW_EDGE_MS = 50
+export const LOOSE_SHOW_EDGE_MS = 100
 /** No capture and drawing takes longer; more than this is no late timeline. */
 const LAG_MAX_MS = 250
 
@@ -388,20 +393,24 @@ const isLive = (feature) => feature.sharp >= SHARP_LIVE_MIN && feature.centre !=
  * How much a file reads early: a picture seen on the glass still has to be
  * captured and drawn before it is in the file. The still cannot be on air
  * before the hide closed the gate, so one that reads earlier shows the lag.
+ * The middle of all hides, each searched only up to halfway back to the show
+ * before it, so that no hide is measured by its neighbour's still.
+ * @returns {number|null} null when no hide has a live picture before its still
  */
 export function lagMs({ features, ptsMs, offsetMs, spans }) {
-  let lag = 0
-  for (const { gateAtMs } of spans) {
-    const at = features.findIndex(
-      (feature, index) =>
-        index > 0 &&
-        isStill(feature) &&
-        isLive(features[index - 1]) &&
-        Math.abs(ptsMs[feature.index] + offsetMs - gateAtMs) <= LAG_MAX_MS
-    )
-    if (at > 0) lag = Math.max(lag, gateAtMs - (ptsMs[features[at].index] + offsetMs))
+  const lags = []
+  for (const [index, { gateAtMs }] of spans.entries()) {
+    const gap = index > 0 ? gateAtMs - spans[index - 1].showAtMs : Number.POSITIVE_INFINITY
+    const back = Math.min(LAG_MAX_MS, gap / 2)
+    const at = features.findIndex((feature, place) => {
+      if (place === 0 || !isStill(feature) || !isLive(features[place - 1])) return false
+      const after = ptsMs[feature.index] + offsetMs - gateAtMs
+      return after >= -back && after <= LAG_MAX_MS
+    })
+    if (at > 0) lags.push(Math.max(0, gateAtMs - (ptsMs[features[at].index] + offsetMs)))
   }
-  return lag
+  if (!lags.length) return null
+  return lags.sort((a, b) => a - b)[Math.floor((lags.length - 1) / 2)]
 }
 
 /**
@@ -438,9 +447,10 @@ export function judgeOutput({
   const failures = []
   const proven = new Set()
   const byIndex = new Map(features.map((feature) => [feature.index, feature]))
-  const lag = sampled ? 0 : lagMs({ features, ptsMs, offsetMs, spans })
+  const measured = sampled ? 0 : lagMs({ features, ptsMs, offsetMs, spans })
+  const lag = measured ?? 0
   const onAirAt = (feature) => ptsMs[feature.index] + offsetMs + lag
-  const showEdgeMs = sampled ? 0 : SHOW_EDGE_MS
+  const showEdgeMs = sampled ? 0 : measured == null ? LOOSE_SHOW_EDGE_MS : SHOW_EDGE_MS
   const say = (failure) => failures.includes(failure) || failures.push(failure)
   let leakCount = 0
   for (const [index, span] of spans.entries()) {
@@ -491,8 +501,8 @@ export function judgeOutput({
     const covered = features.some(
       (feature) =>
         isStill(feature) &&
-        onAirAt(feature) >= span.gateAtMs - SHOW_EDGE_MS &&
-        onAirAt(feature) <= span.showAtMs + SHOW_EDGE_MS * 3
+        onAirAt(feature) >= span.gateAtMs - LOOSE_SHOW_EDGE_MS &&
+        onAirAt(feature) <= span.showAtMs + LOOSE_SHOW_EDGE_MS * 3
     )
     // Two samples may lie further apart than a quick hide is long.
     if (!covered && !(quick && sampled)) say(`hide ${index + 1} has no still`)
@@ -526,7 +536,9 @@ export function judgeOutput({
     /** How the file ends, for one that ended early. */
     endsHidden: last != null && isStill(last),
     endsBeforeHide:
-      last != null && hiddenPictures === 0 && onAirAt(last) < spans[0].gateAtMs + SHOW_EDGE_MS,
+      last != null &&
+      hiddenPictures === 0 &&
+      onAirAt(last) < spans[0].gateAtMs + LOOSE_SHOW_EDGE_MS,
     lagMs: Math.round(lag),
     hideLatencyMs: run?.hideLatencyMs == null ? null : Math.round(run.hideLatencyMs + lag),
     showLatencyMs: run?.showLatencyMs == null ? null : Math.round(run.showLatencyMs + lag)
