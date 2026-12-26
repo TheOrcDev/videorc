@@ -893,10 +893,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     }
 
     /// The chip draws, but slowly, and now another scene. It may have passed
-    /// only beside a processor that was slower still: compare them again.
+    /// only beside a processor that was slower still: compare them again. Not
+    /// for a green screen: the processor takes longer for it than the chip, and
+    /// its first picture alone would be a stop (62 to 375 ms).
     fn compare_again(&mut self, now: Instant, canvas: (u32, u32), layers: &[GpuLayer]) {
         if !matches!(&self.state, ChipState::On { slow, scene, .. }
             if *slow >= SLOW_PICTURES && *scene != scene_shape(canvas, layers))
+            || has_green_screen(layers)
         {
             return;
         }

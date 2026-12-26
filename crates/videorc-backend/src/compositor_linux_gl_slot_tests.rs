@@ -986,6 +986,29 @@ fn a_chip_that_draws_slowly_is_compared_again_for_another_scene() {
     }
 }
 
+/// The processor would draw the first picture with the green screen, and a
+/// recording would stand still for it.
+#[test]
+fn a_slow_chip_goes_on_when_a_green_screen_is_switched_on() {
+    let mut run = green_screen();
+    run.scene.layout.camera_chroma_key_enabled = false;
+    run.bench.chip().practice_takes = ms(4);
+    assert_eq!(run.tick(), Drawn::Processor);
+    run.opens_and_takes_over();
+    run.bench.chip().picture_takes = ms(60);
+    let practised = run.bench.chip().practices.len();
+    for green_screen in [false, true] {
+        run.scene.layout.camera_chroma_key_enabled = green_screen;
+        for _ in 0..10 {
+            assert_eq!(run.tick(), Drawn::Chip, "green screen: {green_screen}");
+        }
+    }
+    assert_eq!(run.bench.chip().practices.len(), practised);
+    // Switched off again, it is any other scene: the two are compared.
+    run.scene.layout.camera_chroma_key_enabled = false;
+    assert_eq!(run.tick(), Drawn::Processor);
+}
+
 #[test]
 fn a_worker_that_draws_is_cleared_before_the_next_picture() {
     let mut run = Loop::on_the_chip();
