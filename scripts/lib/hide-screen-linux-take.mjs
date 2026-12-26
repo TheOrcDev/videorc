@@ -111,7 +111,11 @@ export async function judgeTake(dir, tools) {
   const log = join(dir, 'window.log')
   const shown = existsSync(log) ? shownPictures(readFileSync(log, 'utf8')) : []
   const { quick, hiddenFromStart } = HIDE_CASES[take.case]
-  const judge = (seen) => judgeOutput({ ...seen, spans: take.spans, quick, hiddenFromStart, shown })
+  const stalls = take.chip
+    .filter((event) => event.kind === 'left' && event.waitedMs)
+    .map((event) => ({ fromMs: event.atMs - event.waitedMs, toMs: event.atMs }))
+  const judge = (seen) =>
+    judgeOutput({ ...seen, spans: take.spans, quick, hiddenFromStart, shown, stalls })
   const nothing = (failure) => ({ ok: false, failures: [failure], judged: 0, hiddenPictures: 0 })
   const outputs = Object.fromEntries(
     await Promise.all(

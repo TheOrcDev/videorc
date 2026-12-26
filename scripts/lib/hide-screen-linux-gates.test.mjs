@@ -518,24 +518,63 @@ test('an old picture that comes back after the show is a leak in any take', () =
 })
 
 test('the screen at the show is cleared only when it came on air with the show', () => {
-  // Drawn 43 ms before the show and on the glass at it: fine from the show on.
-  const drawn = Math.floor((T0 + 6957) / 8) * 8
-  const last = { contentMs: drawn % CONTENT_CLOCK_PERIOD_MS, tick: 5 }
-  const shown = [
-    { seq: 209, drawnMs: drawn, tick: 5, seenMs: drawn + 15 },
-    { seq: 210, drawnMs: drawn + 66, tick: 6, seenMs: drawn + 80 }
-  ]
-  const from = (start) => ({
-    ...pictures({
+  // Drawn before the show and on the glass until after it: fine from the show on.
+  const make = (drawnAt, start) => {
+    const drawn = Math.floor((T0 + drawnAt) / 8) * 8
+    const last = { contentMs: drawn % CONTENT_CLOCK_PERIOD_MS, tick: 5 }
+    const shot = pictures({
       change: ({ at, live }) => (at >= start && at < 7030 ? { ...live, ...last } : null)
-    }),
-    shown
-  })
-  assert.deepEqual(judgeOutput(from(6999)).failures, [])
-  assert.match(judgeOutput(from(6700)).failures.join(), /while (it|the screen) was hidden/)
+    })
+    const shown = [
+      { seq: 209, drawnMs: drawn, tick: 5, seenMs: drawn + 15 },
+      { seq: 210, drawnMs: T0 + 7010, tick: 6, seenMs: T0 + 7025 }
+    ]
+    return { ...shot, shown }
+  }
+  assert.deepEqual(judgeOutput(make(6957, 6999)).failures, [])
+  assert.deepEqual(judgeOutput(make(6600, 6999)).failures, [])
+  assert.match(judgeOutput(make(6600, 6700)).failures.join(), /while (it|the screen) was hidden/)
   // The Preview has the wall clock's own times, so not one picture may be early.
-  const sampled = { ...from(6960), offsetMs: T0, sampled: true }
+  const sampled = { ...make(6930, 6960), offsetMs: T0, sampled: true }
   assert.match(judgeOutput(sampled).failures.join(), /while (it|the screen) was hidden/)
+})
+
+test('every hide needs a still of its own, unless the engine waited for a lost chip', () => {
+  const spans = Array.from({ length: 10 }, (_, n) => ({
+    gateAtMs: T0 + 3000 + n * 400,
+    hideAtMs: T0 + 3000 + n * 400,
+    showAtMs: T0 + 3200 + n * 400
+  }))
+  // The file stands still from 4490 to 5000, over the whole hide 5 (4600 to 4800).
+  const frozenAt = (picture) => ({
+    ...pictures({
+      hide: 99_999,
+      show: 99_999,
+      change: ({ at, live }) => {
+        if (at >= 4490 && at < 5000) return { ...live, ...picture, repeated: true }
+        const hidden = spans.some((s) => T0 + at >= s.hideAtMs && T0 + at < s.showAtMs)
+        return hidden ? { ...FROST, repeated: true } : live
+      }
+    }),
+    offsetMs: T0,
+    spans,
+    quick: true
+  })
+  const at = (ms) => ({
+    contentMs: (Math.floor((T0 + ms) / 8) * 8) % CONTENT_CLOCK_PERIOD_MS,
+    tick: 3
+  })
+  const stalls = [{ fromMs: T0 + 4500, toMs: T0 + 5000 }]
+  const waited = judgeOutput({ ...frozenAt(at(4480)), stalls })
+  assert.deepEqual([waited.failures, waited.frozenHides], [[], 1])
+  // Nobody waited, the wait was elsewhere, or the picture was drawn while hidden.
+  assert.match(judgeOutput(frozenAt(at(4480))).failures.join(), /hide 5 has no still/)
+  const elsewhere = [{ fromMs: T0 + 3900, toMs: T0 + 4400 }]
+  assert.match(
+    judgeOutput({ ...frozenAt(at(4480)), stalls: elsewhere }).failures.join(),
+    /hide 5 has no still/
+  )
+  assert.equal(judgeOutput({ ...frozenAt(at(4650)), stalls }).ok, false)
 })
 
 test('pictures the desktop said nothing about are not taken for none', () => {
@@ -645,7 +684,11 @@ test('the result is green only with enough takes that count', () => {
   const takes = [made('chip'), made('chip')]
   const run = (extra) => runVerdict({ wanted: ['chip'], takesPerCase: 2, takes, ...extra })
   assert.equal(run().ok, true)
-  assert.deepEqual(run().outputs.preview, { judged: 600, hiddenPictures: 240 })
+  assert.deepEqual(run().outputs.preview, {
+    judged: 600,
+    hiddenPictures: 240,
+    frozenHides: 0
+  })
   assert.equal(run({ takesPerCase: 3 }).ok, false)
   assert.equal(run({ takes: [] }).ok, false)
   assert.equal(run({ wanted: ['chip', 'lost-at-hide'] }).cases['lost-at-hide'].state, 'red')

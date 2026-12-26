@@ -437,6 +437,8 @@ export function lagMs({ features, ptsMs, offsetMs, spans }) {
  *   Preview: it is sampled, so the window's next redraw may be missing in it.
  * @param {ReturnType<typeof shownPictures>} [input.shown] what the test window was told
  *   by the desktop about its pictures
+ * @param {Array<{fromMs:number, toMs:number}>} [input.stalls] when the engine waited for a
+ *   chip that it then gave up
  */
 export function judgeOutput({
   features,
@@ -447,17 +449,26 @@ export function judgeOutput({
   hiddenFromStart = false,
   sampled = false,
   provenElsewhere = new Set(),
-  shown = []
+  shown = [],
+  stalls = []
 }) {
   const failures = []
   const proven = new Set()
   const byIndex = new Map(features.map((feature) => [feature.index, feature]))
   const measured = sampled ? 0 : lagMs({ features, ptsMs, offsetMs, spans })
   const lag = measured ?? 0
-  const onAirAt = (feature) => ptsMs[feature.index] + offsetMs + lag
+  // Never before the picture itself was drawn: where a file says so (just after
+  // a loss it can), its timeline is early there.
+  const onAirAt = (feature) => {
+    const at = ptsMs[feature.index] + offsetMs + lag
+    return feature.contentMs == null
+      ? at
+      : Math.max(at, unwrapContentClockMs(feature.contentMs, spans[0].hideAtMs))
+  }
   const showEdgeMs = sampled ? 0 : measured == null ? LOOSE_SHOW_EDGE_MS : SHOW_EDGE_MS
   const say = (failure) => failures.includes(failure) || failures.push(failure)
   let leakCount = 0
+  let frozenHides = 0
   for (const [index, span] of spans.entries()) {
     const content = hiddenContentVerdict({
       features,
@@ -495,30 +506,43 @@ export function judgeOutput({
       span.gateAtMs + HIDE_EDGE_MS,
       still ? onAirAt(still) : Number.POSITIVE_INFINITY
     )
-    // A picture that shows a time after the show was not on air before it: there
-    // the file's timeline is early (it can be, just after a loss), not the picture.
-    const drawnAfterShow = (feature) =>
-      feature.contentMs != null &&
-      unwrapContentClockMs(feature.contentMs, span.showAtMs) >= span.showAtMs
     const early = features.filter(
       (feature) =>
-        isLive(feature) &&
-        !drawnAfterShow(feature) &&
-        onAirAt(feature) >= from &&
-        onAirAt(feature) < span.showAtMs - showEdgeMs
+        isLive(feature) && onAirAt(feature) >= from && onAirAt(feature) < span.showAtMs - showEdgeMs
     )
     if (early.length)
       say(
         `${early.length} live picture(s) on air while the screen was hidden (first ${Math.round(onAirAt(early[0]) - span.gateAtMs)} ms after the hide, last ${Math.round(span.showAtMs - onAirAt(early.at(-1)))} ms before the show)`
       )
+    const until = Math.min(
+      span.showAtMs + LOOSE_SHOW_EDGE_MS * 3,
+      spans[index + 1]?.gateAtMs ?? Number.POSITIVE_INFINITY
+    )
     const covered = features.some(
       (feature) =>
         isStill(feature) &&
         onAirAt(feature) >= span.gateAtMs - LOOSE_SHOW_EDGE_MS &&
-        onAirAt(feature) <= span.showAtMs + LOOSE_SHOW_EDGE_MS * 3
+        onAirAt(feature) < until
     )
+    // A short hide can lie in the moment in which the engine waits for a lost
+    // chip and draws nothing. Then one picture from before it stands still.
+    const waited = stalls.some(
+      (stall) => stall.fromMs < span.showAtMs && stall.toMs > span.gateAtMs
+    )
+    const onAir = features.filter(
+      (feature) => onAirAt(feature) >= span.gateAtMs + 34 && onAirAt(feature) < span.showAtMs
+    )
+    const frozen =
+      waited &&
+      onAir.every(
+        (feature) =>
+          pictureKey(feature) === pictureKey(onAir[0]) &&
+          feature.contentMs != null &&
+          unwrapContentClockMs(feature.contentMs, span.gateAtMs) < span.gateAtMs
+      )
     // Two samples may lie further apart than a quick hide is long.
-    if (!covered && !(quick && sampled)) say(`hide ${index + 1} has no still`)
+    if (!covered && quick && frozen) frozenHides += 1
+    else if (!covered && !(quick && sampled)) say(`hide ${index + 1} has no still`)
     // The judge was blind, or an old picture came back: about the whole file.
     for (const failure of content.failures) if (!/while it was hidden/.test(failure)) say(failure)
   }
@@ -545,6 +569,8 @@ export function judgeOutput({
     judged: features.length,
     hiddenPictures,
     leaks: leakCount,
+    /** Quick hides without a still, because the engine waited for the lost chip. */
+    frozenHides,
     provenAtShow: [...proven],
     /** How the file ends, for one that ended early. */
     endsHidden: last != null && isStill(last),
@@ -670,7 +696,11 @@ export function runVerdict({ wanted, takesPerCase, takes, without = [] }) {
   for (const name of OUTPUTS) {
     const rows = takes.filter((take) => take.verdict.ok).map((take) => take.outputs[name])
     const sum = (key) => rows.reduce((total, row) => total + (row?.[key] ?? 0), 0)
-    outputs[name] = { judged: sum('judged'), hiddenPictures: sum('hiddenPictures') }
+    outputs[name] = {
+      judged: sum('judged'),
+      hiddenPictures: sum('hiddenPictures'),
+      frozenHides: sum('frozenHides')
+    }
     if (outputs[name].judged === 0) failures.push(`${name}: no picture was judged`)
     else if (outputs[name].hiddenPictures === 0)
       failures.push(`${name}: no picture of the hidden time was judged`)
@@ -709,7 +739,13 @@ export function resultLines({ verdict, desktop, engine, dated = null }) {
       `${row.state.toUpperCase().padEnd(12)} ${HIDE_CASES[name].title}: ${row.counted} takes count, ${row.repeated} repeated. ${row.proven} of them with a picture from before the show on air, each one proven`
     )
   for (const [name, row] of Object.entries(verdict.outputs))
-    lines.push(`${name}: ${row.judged} pictures judged, ${row.hiddenPictures} of them hidden`)
+    lines.push(
+      `${name}: ${row.judged} pictures judged, ${row.hiddenPictures} of them hidden${
+        row.frozenHides
+          ? `; ${row.frozenHides} quick hide(s) without a still: the engine waited for the lost chip, the picture from before the hide stood still`
+          : ''
+      }`
+    )
   for (const name of verdict.notPossible)
     lines.push(
       `NOT POSSIBLE, so not tested: ${HIDE_CASES[name].title} (this engine does not ${ABILITIES[HIDE_CASES[name].needs]})`
