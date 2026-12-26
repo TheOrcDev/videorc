@@ -1185,7 +1185,10 @@ mod runtime {
         WindowsD3d11UploadPixels, WindowsDxgiOutputSelection,
     };
     use crate::windows_d3d11_preview::{WindowsD3d11PresenterStatus, WindowsD3d11PreviewPlacement};
-    use crate::windows_d3d11_restart::{RestartLedger, RestartRefusal};
+    use crate::windows_d3d11_restart::{
+        BUSY_ENCODER_LIMIT, Provoked, RestartLedger, RestartRefusal, join_within,
+        once_an_encoder_is_free, provoked,
+    };
     use crate::windows_media_foundation_encoder::MediaFoundationEncoderConfig;
 
     use super::{
@@ -1213,6 +1216,8 @@ mod runtime {
     }
 
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(4);
+    /// Ending takes one tick, unless the chip does not answer.
+    const PUMP_END_LIMIT: Duration = Duration::from_secs(1);
     pub(super) const CAPTURE_SOURCE_ID: u64 = 1;
     /// A colour, not an upload: every black box of a tick has it.
     const BLACK_CAMERA_BOX_SOURCE_ID: u64 = 3;
@@ -1667,7 +1672,6 @@ mod runtime {
         pub(crate) preview_sequence: Option<u64>,
         pub(crate) primary_sequence: Option<u64>,
         pub(crate) auxiliary_sequence: Option<u64>,
-        pub(crate) device_lost: bool,
         pub(crate) terminal_error: Option<String>,
         pub(crate) stopped: bool,
     }
@@ -1776,6 +1780,15 @@ mod runtime {
 
         pub(crate) fn close_preview_handover(&self, token: u64) {
             self.client.close_preview_handover(token);
+        }
+
+        /// Why the drawing stopped, if it did. Never asks the chip.
+        pub(crate) fn drawing_error(&self) -> Option<String> {
+            self.snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .terminal_error
+                .clone()
         }
 
         pub(crate) fn diagnostics_snapshot(
@@ -2068,7 +2081,12 @@ mod runtime {
             mut camera: Option<WindowsD3d11CameraInput>,
             overlays: WindowsD3d11OverlayInput,
             mut live_sources: WindowsLiveSources,
+            // Set when this start replaces a session that failed mid-take.
+            restart_unless_stopped: Option<&AtomicBool>,
         ) -> Result<Self, String> {
+            if restart_unless_stopped.is_some() && provoked(Provoked::Restart, Duration::ZERO) {
+                return Err("a test asked for this restart to fail".to_string());
+            }
             let resuming = live_sources.bootstrap.is_some();
             if let Some(current) = live_sources.bootstrap.as_ref() {
                 plan.camera_required = current
@@ -2228,18 +2246,25 @@ mod runtime {
                 ));
             }
             startup_trace.push((RecordingStartPhase::D3d11CaptureStart, Instant::now()));
-            let primary_encoder = client
-                .create_encoder(
-                    plan.primary_role,
-                    encoder_config(plan.primary, encoder_plan.low_latency),
-                    encoder_plan.in_flight,
+            // A first start has other encoders to turn to and does not wait.
+            let create_encoder = |role, config: MediaFoundationEncoderConfig, in_flight| {
+                once_an_encoder_is_free(
+                    restart_unless_stopped.map_or(Duration::ZERO, |_| BUSY_ENCODER_LIMIT),
+                    || restart_unless_stopped.is_some_and(|stop| stop.load(Ordering::Acquire)),
+                    || client.create_encoder(role, config.clone(), in_flight),
                 )
-                .map_err(|error| {
-                    format!(
-                        "could not attach the {:?} Media Foundation surface encoder: {error}",
-                        plan.primary_role
-                    )
-                })?;
+            };
+            let primary_encoder = create_encoder(
+                plan.primary_role,
+                encoder_config(plan.primary, encoder_plan.low_latency),
+                encoder_plan.in_flight,
+            )
+            .map_err(|error| {
+                format!(
+                    "could not attach the {:?} Media Foundation surface encoder: {error}",
+                    plan.primary_role
+                )
+            })?;
             if primary_encoder.role != plan.primary_role
                 || !primary_encoder.diagnostics.d3d11_aware
                 || !primary_encoder.diagnostics.dxgi_manager_bound
@@ -2255,7 +2280,7 @@ mod runtime {
             let primary_encoder_adapter_luid = primary_encoder.diagnostics.adapter_luid;
             let mut auxiliary_encoder_adapter_luid = None;
             if let Some(auxiliary) = plan.auxiliary {
-                match client.create_encoder(
+                match create_encoder(
                     WindowsD3d11MediaRole::Stream,
                     encoder_config(auxiliary, true),
                     2,
@@ -2373,12 +2398,12 @@ mod runtime {
                 }),
                 Ok(Err(error)) => {
                     stop.store(true, Ordering::Relaxed);
-                    let _ = worker.join();
+                    let _ = join_within(worker, PUMP_END_LIMIT);
                     Err(error)
                 }
                 Err(_) => {
                     stop.store(true, Ordering::Relaxed);
-                    let _ = worker.join();
+                    let _ = join_within(worker, PUMP_END_LIMIT);
                     Err(format!(
                         "D3D11 session did not publish its first preview/encoder surfaces within {}ms",
                         STARTUP_TIMEOUT.as_millis()
@@ -2453,10 +2478,24 @@ mod runtime {
                 .clone()
         }
 
-        pub(crate) fn stop(&mut self) {
+        /// Ends the drawing for a restart. The chip's own thread is gone, so
+        /// there is nobody left to ask for anything.
+        pub(crate) fn leave(&mut self) {
+            let _ = self.end_drawing();
+        }
+
+        /// Whether the drawing ended now. Not in time means the chip does not
+        /// answer, and every further question would wait for it again.
+        fn end_drawing(&mut self) -> bool {
             self.stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
+            self.worker
+                .take()
+                .is_some_and(|worker| join_within(worker, PUMP_END_LIMIT).is_some())
+        }
+
+        pub(crate) fn stop(&mut self) {
+            if !self.end_drawing() {
+                return;
             }
             let _ = self.destroy_preview();
             let roles = self
@@ -3108,6 +3147,7 @@ mod runtime {
         mut live_sources: WindowsLiveSources,
     ) {
         let mut startup_tx = Some(startup_tx);
+        let started_at = Instant::now();
         let render_fps = plan
             .auxiliary
             .map(|auxiliary| auxiliary.fps)
@@ -3456,7 +3496,6 @@ mod runtime {
                 }
                 Err(error) => {
                     attribute_adapter_mismatch(&snapshot, &error);
-                    attribute_device_loss(&snapshot, &error);
                     finish_with_error(
                         &snapshot,
                         &mut startup_tx,
@@ -3799,7 +3838,20 @@ mod runtime {
                     .unwrap_or_default(),
             };
             let compose_started_at = Instant::now();
-            let composition = match client.compose_scene(scene, sources, consumers) {
+            let composed = if provoked(Provoked::Device, started_at.elapsed()) {
+                Err(WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::DeviceLost,
+                    "a test asked for this failure",
+                ))
+            } else if provoked(Provoked::Drawing, started_at.elapsed()) {
+                Err(WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::CompositorUnavailable,
+                    "a test asked for this failure",
+                ))
+            } else {
+                client.compose_scene(scene, sources, consumers)
+            };
+            let composition = match composed {
                 Ok(composition) => composition,
                 Err(error) if is_transient_pressure(&error) => {
                     // #3116: the session's frame accounting sees the interval
@@ -3820,7 +3872,6 @@ mod runtime {
                 }
                 Err(error) => {
                     attribute_adapter_mismatch(&snapshot, &error);
-                    attribute_device_loss(&snapshot, &error);
                     finish_with_error(
                         &snapshot,
                         &mut startup_tx,
@@ -4094,15 +4145,6 @@ mod runtime {
             update_snapshot(snapshot, |current| {
                 current.adapter_mismatches = current.adapter_mismatches.saturating_add(1);
             });
-        }
-    }
-
-    fn attribute_device_loss(
-        snapshot: &Arc<StdMutex<WindowsD3d11SessionPumpSnapshot>>,
-        error: &WindowsD3d11Error,
-    ) {
-        if error.code == WindowsD3d11ErrorCode::DeviceLost {
-            update_snapshot(snapshot, |current| current.device_lost = true);
         }
     }
 

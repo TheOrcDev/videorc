@@ -6558,6 +6558,7 @@ async fn start_session_with_timeline(
                     camera_input.clone(),
                     overlays.clone(),
                     live_sources,
+                    None,
                 ) {
                     Ok(pump) => {
                         for (phase, at) in pump.startup_trace() {
@@ -23861,6 +23862,16 @@ fn u64_ms_option(micros: u64) -> Option<f64> {
     }
 }
 
+/// Why the chip session must restart, if it must.
+#[cfg(target_os = "windows")]
+fn windows_d3d11_failure(snapshot: &WindowsD3d11SessionDiagnosticsSnapshot) -> Option<String> {
+    crate::windows_d3d11_restart::chip_failure(
+        snapshot.device.device_loss_code,
+        snapshot.pump.terminal_error.as_deref(),
+        snapshot.device.failed_encoder.as_deref(),
+    )
+}
+
 #[cfg(target_os = "windows")]
 fn windows_d3d11_live_diagnostics(
     mode: WindowsD3d11MediaMode,
@@ -23877,11 +23888,11 @@ fn windows_d3d11_live_diagnostics(
         .presenter
         .as_ref()
         .map(|status| &status.diagnostics);
-    let terminal_error = snapshot.pump.terminal_error.clone();
     let capture_fallback = capture
         .and_then(|diagnostics| diagnostics.fallback_reason)
         .map(|reason| reason.as_str().to_string());
-    let state = if terminal_error.is_some() || snapshot.device.device_loss_code.is_some() {
+    let failure = windows_d3d11_failure(snapshot);
+    let state = if failure.is_some() {
         crate::protocol::WindowsD3d11MediaState::Failed
     } else {
         crate::protocol::WindowsD3d11MediaState::Live
@@ -24000,7 +24011,7 @@ fn windows_d3d11_live_diagnostics(
             .runtime
             .stage_timings
             .map(windows_d3d11_media_stage_timings),
-        fallback_reason: terminal_error.or_else(|| snapshot.pump.capture_source_error.clone())
+        fallback_reason: failure.or_else(|| snapshot.pump.capture_source_error.clone())
             .or_else(|| snapshot.pump.capture_cleanup_pending.then(|| "Previous capture is still closing; output continues on the committed source".into()))
             .or_else(|| (snapshot.pump.capture_upload_frames > 0).then(|| "Live capture replacement uses the existing preview BGRA upload route".into()))
             .or(capture_fallback),
@@ -24307,7 +24318,10 @@ async fn recover_windows_d3d11_session(
     failed_generation: u64,
     old_monitor: WindowsD3d11SessionMonitor,
     configured_placement: Option<crate::windows_d3d11_preview::WindowsD3d11PreviewPlacement>,
-    stop: &AtomicBool,
+    // A chip that does not answer is asked for nothing more: every question
+    // costs two of the writers' eight seconds.
+    chip_answers: bool,
+    stop: &Arc<AtomicBool>,
 ) -> Result<RecoveredWindowsD3d11Session, String> {
     if stop.load(Ordering::Acquire) {
         return Err("D3D11 recovery was cancelled by session stop".to_string());
@@ -24334,7 +24348,9 @@ async fn recover_windows_d3d11_session(
         )
         .await;
     }
-    let _ = old_monitor.destroy_preview();
+    if chip_answers {
+        let _ = old_monitor.destroy_preview();
+    }
     // The monitor's media client must be gone before the authority is joined.
     // Remaining writer/ticket clients own the shared wake event safely.
     drop(old_monitor);
@@ -24378,10 +24394,17 @@ async fn recover_windows_d3d11_session(
         (pump, recovery)
     };
 
-    let retired = match crate::state::retire_windows_d3d11_media_for_device_loss(
-        &state.windows_d3d11_media,
-        failed_generation,
-    ) {
+    let media = Arc::clone(&state.windows_d3d11_media);
+    // Both waits are bounded, and neither holds up another async task.
+    let retired = tokio::task::spawn_blocking(move || {
+        let retired =
+            crate::state::retire_windows_d3d11_media_for_device_loss(&media, failed_generation);
+        old_pump.leave();
+        retired.map_err(|error| error.to_string())
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()));
+    let retired = match retired {
         Ok(retired) => retired,
         Err(error) => {
             fail_windows_d3d11_recovery(state, session_id).await;
@@ -24396,10 +24419,6 @@ async fn recover_windows_d3d11_session(
             "D3D11 generation {failed_generation} was already retired before recovery ownership was acquired"
         ));
     }
-    // Join the capture/compositor worker after the media thread is retired.
-    old_pump.stop();
-    drop(old_pump);
-
     if stop.load(Ordering::Acquire) {
         fail_windows_d3d11_recovery(state, session_id).await;
         return Err("D3D11 recovery was cancelled after authority retirement".to_string());
@@ -24415,13 +24434,25 @@ async fn recover_windows_d3d11_session(
                 return Err(error);
             }
         };
-    let pump = match WindowsD3d11SessionPump::start(
-        &state.windows_d3d11_media,
-        recovery.plan.clone(),
-        recovery.camera.clone(),
-        recovery.overlays.clone(),
-        recovery_sources,
-    ) {
+    let started = {
+        let media = Arc::clone(&state.windows_d3d11_media);
+        let (plan, camera) = (recovery.plan.clone(), recovery.camera.clone());
+        let overlays = recovery.overlays.clone();
+        let stop = Arc::clone(stop);
+        tokio::task::spawn_blocking(move || {
+            WindowsD3d11SessionPump::start(
+                &media,
+                plan,
+                camera,
+                overlays,
+                recovery_sources,
+                Some(&stop),
+            )
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()))
+    };
+    let pump = match started {
         Ok(pump) => pump,
         Err(error) => {
             fail_windows_d3d11_recovery(state, session_id).await;
@@ -24662,82 +24693,76 @@ async fn run_windows_d3d11_session_monitor(
         let current_monitor = monitor
             .as_ref()
             .expect("the D3D11 monitor is owned except during synchronous recovery");
-        let snapshot = match current_monitor.diagnostics_snapshot() {
-            Ok(snapshot) => {
-                consecutive_snapshot_errors = 0;
-                snapshot
-            }
-            Err(error) => {
-                if windows_d3d11_monitor_stop_requested(&stop, current_monitor) {
-                    break;
-                }
-                consecutive_snapshot_errors = consecutive_snapshot_errors.saturating_add(1);
-                if consecutive_snapshot_errors >= 3 {
-                    let reason = format!("windows-d3d11-media-monitor-failed: {error}");
-                    if windows_d3d11_monitor_stop_requested(&stop, current_monitor) {
-                        break;
-                    }
-                    let failed_monitor = monitor
-                        .take()
-                        .expect("the failed D3D11 monitor is still owned");
-                    match recover_windows_d3d11_session(
-                        &state,
-                        &session_id,
-                        generation,
-                        failed_monitor,
-                        configured_placement.take(),
-                        &stop,
-                    )
-                    .await
-                    {
-                        Ok(recovered) => {
-                            *last_snapshot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                Some(recovered.diagnostics_snapshot.clone());
-                            generation = recovered.generation;
-                            configured_placement = recovered.configured_placement;
-                            last_presenter = recovered.presenter_diagnostics;
-                            monitor = Some(recovered.monitor);
-                            last_placement_error = None;
-                            consecutive_snapshot_errors = 0;
-                            continue 'monitor;
-                        }
-                        Err(recovery_error) => {
-                            if windows_d3d11_recording_is_stopping(&state, &stop, &session_id).await
-                            {
-                                break 'monitor;
-                            }
-                            let terminal_reason = format!(
-                                "{reason}; automatic generation recovery failed: {recovery_error}"
-                            );
-                            fail_windows_d3d11_recovery(&state, &session_id).await;
-                            publish_windows_d3d11_monitor_failure(
-                                &state,
-                                &session_id,
-                                terminal_reason.clone(),
-                            )
-                            .await;
-                            state.emit_log(
-                                "error",
-                                format!(
-                                    "D3D11 diagnostics monitor failed for session {session_id}; recovery stopped: {recovery_error}"
-                                ),
-                            );
-                            break 'monitor;
-                        }
-                    }
-                }
-                windows_d3d11_monitor_tick(&wake).await;
-                continue;
-            }
-        };
-        let current_monitor = monitor
-            .as_ref()
-            .expect("the D3D11 monitor was restored after recovery");
+        let answer = current_monitor.diagnostics_snapshot();
         if windows_d3d11_monitor_stop_requested(&stop, current_monitor) {
             break;
         }
+        let (failure, snapshot) = match answer {
+            Ok(snapshot) => {
+                consecutive_snapshot_errors = 0;
+                (windows_d3d11_failure(&snapshot), Some(snapshot))
+            }
+            Err(error) => {
+                consecutive_snapshot_errors = consecutive_snapshot_errors.saturating_add(1);
+                let silent = (consecutive_snapshot_errors >= 3)
+                    .then(|| format!("the graphics chip does not answer: {error}"));
+                (current_monitor.drawing_error().or(silent), None)
+            }
+        };
+        if let Some(failure) = failure {
+            let chip_answers = snapshot.is_some();
+            if let Some(snapshot) = snapshot {
+                *last_snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(snapshot);
+            }
+            tracing::warn!(session_id, generation, failure, "D3D11 session failed");
+            let failed_monitor = monitor
+                .take()
+                .expect("the failed D3D11 monitor is still owned");
+            match recover_windows_d3d11_session(
+                &state,
+                &session_id,
+                generation,
+                failed_monitor,
+                configured_placement.take(),
+                chip_answers,
+                &stop,
+            )
+            .await
+            {
+                Ok(recovered) => {
+                    *last_snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        Some(recovered.diagnostics_snapshot.clone());
+                    generation = recovered.generation;
+                    configured_placement = recovered.configured_placement;
+                    last_presenter = recovered.presenter_diagnostics;
+                    monitor = Some(recovered.monitor);
+                    last_placement_error = None;
+                    consecutive_snapshot_errors = 0;
+                    continue 'monitor;
+                }
+                Err(recovery_error) => {
+                    if windows_d3d11_recording_is_stopping(&state, &stop, &session_id).await {
+                        break 'monitor;
+                    }
+                    let reason = format!(
+                        "D3D11 generation {generation} failed ({failure}) and did not restart: {recovery_error}"
+                    );
+                    fail_windows_d3d11_recovery(&state, &session_id).await;
+                    publish_windows_d3d11_monitor_failure(&state, &session_id, reason.clone())
+                        .await;
+                    state.emit_log("error", reason);
+                    break 'monitor;
+                }
+            }
+        }
+        let Some(snapshot) = snapshot else {
+            windows_d3d11_monitor_tick(&wake).await;
+            continue;
+        };
         if snapshot.pump.generation != generation
             || !windows_d3d11_monitor_identity_is_current(&state, &stop, &session_id, generation)
                 .await
@@ -24977,7 +25002,6 @@ async fn run_windows_d3d11_session_monitor(
             &snapshot,
             crate::diagnostics::PREVIEW_POLL_COUNTS.snapshot(),
         );
-        let terminal = public.state == crate::protocol::WindowsD3d11MediaState::Failed;
         let emitted = {
             let mut diagnostics = state.diagnostics.lock().await;
             if windows_d3d11_monitor_stop_requested(&stop, current_monitor)
@@ -24998,72 +25022,6 @@ async fn run_windows_d3d11_session_monitor(
             "diagnostics.stats",
             apply_runtime_diagnostics_snapshot(emitted, state.ffmpeg_work.snapshot()),
         );
-        if terminal {
-            if snapshot.pump.device_lost || snapshot.device.device_loss_code.is_some() {
-                let failed_monitor = monitor
-                    .take()
-                    .expect("the terminal D3D11 monitor is still owned");
-                match recover_windows_d3d11_session(
-                    &state,
-                    &session_id,
-                    generation,
-                    failed_monitor,
-                    configured_placement.take(),
-                    &stop,
-                )
-                .await
-                {
-                    Ok(recovered) => {
-                        *last_snapshot
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                            Some(recovered.diagnostics_snapshot.clone());
-                        generation = recovered.generation;
-                        configured_placement = recovered.configured_placement;
-                        last_presenter = recovered.presenter_diagnostics;
-                        monitor = Some(recovered.monitor);
-                        last_placement_error = None;
-                        consecutive_snapshot_errors = 0;
-                        continue 'monitor;
-                    }
-                    Err(recovery_error) => {
-                        if windows_d3d11_recording_is_stopping(&state, &stop, &session_id).await {
-                            break 'monitor;
-                        }
-                        let terminal_reason = format!(
-                            "windows-d3d11-media-terminal-failure; automatic generation recovery failed: {recovery_error}"
-                        );
-                        fail_windows_d3d11_recovery(&state, &session_id).await;
-                        publish_windows_d3d11_monitor_failure(&state, &session_id, terminal_reason)
-                            .await;
-                        state.emit_log(
-                            "error",
-                            format!(
-                                "D3D11 generation {generation} device loss could not be recovered: {recovery_error}"
-                            ),
-                        );
-                        break 'monitor;
-                    }
-                }
-            }
-            let _ = current_monitor.destroy_preview();
-            if let Some(previous) = configured_placement.take() {
-                let _ = crate::preview_surface::teardown_windows_d3d11_presenter_status(
-                    &state,
-                    previous.media_generation,
-                    previous.preview_generation,
-                    "windows-d3d11-media-terminal-failure",
-                )
-                .await;
-                crate::preview_surface::cancel_windows_d3d11_presenter_configuration(
-                    &state,
-                    previous.media_generation,
-                    previous.preview_generation,
-                )
-                .await;
-            }
-            break;
-        }
         windows_d3d11_monitor_tick(&wake).await;
     }
     if let Some(monitor) = monitor.as_ref() {
@@ -33684,8 +33642,21 @@ fn recording_output_failure_action(
     }
 }
 
+/// What a writer reports when its chip session did not come back. It is the
+/// cause as the user reads it; the technical one is in the log.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const GRAPHICS_CHIP_STOPPED: &str =
+    "the graphics chip stopped working, and Videorc could not start it again";
+
 fn recording_output_failed_message(error: &str, ending_take: bool) -> String {
-    if ending_take {
+    if error == GRAPHICS_CHIP_STOPPED {
+        let rest = if ending_take {
+            "Videorc ended the take, and the recording up to this point is being saved. If this happens again, restart your computer."
+        } else {
+            "Your stream is still live; the recording up to this point will be saved when you stop."
+        };
+        format!("Recording stopped: {error}. {rest}")
+    } else if ending_take {
         format!(
             "Recording stopped: the video encoder stopped accepting frames ({error}), so Videorc ended the take. The recording up to this point is being saved. This computer could not keep up with the selected output; try a lower resolution or the Auto encoder in Settings."
         )
@@ -33699,6 +33670,11 @@ fn recording_output_failed_message(error: &str, ending_take: bool) -> String {
 /// A stream that rides the recording's encode (always on Linux, plan 0016)
 /// goes off the air when that shared writer dies, and the take ends with it.
 fn shared_stream_output_failed_message(error: &str) -> String {
+    if error == GRAPHICS_CHIP_STOPPED {
+        return format!(
+            "Streaming stopped: {error}. Videorc ended the take; the recording up to this point is being saved."
+        );
+    }
     format!(
         "Streaming stopped: the video encoder your stream shares with the recording stopped accepting frames ({error}). Videorc ended the take; the recording up to this point is being saved."
     )
@@ -58666,6 +58642,23 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(ending.contains("FIFO timed out"), "{ending}");
         let streaming = recording_output_failed_message("FIFO timed out", false);
         assert!(streaming.contains("stream is still live"), "{streaming}");
+    }
+
+    #[test]
+    fn a_stopped_graphics_chip_is_not_called_a_slow_computer() {
+        for message in [
+            recording_output_failed_message(GRAPHICS_CHIP_STOPPED, true),
+            recording_output_failed_message(GRAPHICS_CHIP_STOPPED, false),
+            shared_stream_output_failed_message(GRAPHICS_CHIP_STOPPED),
+            stream_output_failed_message(GRAPHICS_CHIP_STOPPED),
+        ] {
+            assert!(
+                message.contains("graphics chip stopped working"),
+                "{message}"
+            );
+            assert!(!message.contains("could not keep up"), "{message}");
+            assert!(!message.contains("stopped accepting frames"), "{message}");
+        }
     }
 
     #[test]

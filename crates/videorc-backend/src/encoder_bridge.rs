@@ -3841,8 +3841,12 @@ const FURTHER_ENCODER_DEADLINE: Duration = Duration::from_millis(1500);
 /// `kVTVideoEncoderNotAvailableNowErr`.
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn is_encoder_session_limit(error: &anyhow::Error) -> bool {
-    let text = format!("{error:#}").to_ascii_uppercase();
-    text.contains("0XC00D6D76") || text.contains("-12915")
+    let text = format!("{error:#}");
+    #[cfg(any(target_os = "windows", test))]
+    if crate::windows_d3d11_restart::names_encoder_limit(&text) {
+        return true;
+    }
+    text.contains("-12915")
 }
 
 impl RecordingStartBarrier {
@@ -8860,6 +8864,70 @@ struct WindowsD3d11AcceptedInputs {
     /// the old pump) before the writer installs the replacement, so the
     /// client can no longer find that worker by then.
     generation: Option<WindowsD3d11GenerationAcceptedInputs>,
+    header: H264HeaderWatch,
+}
+
+/// Whether a restarted encoder writes the header (SPS and PPS) its
+/// predecessor wrote. The file and the viewers keep the first one, so a
+/// different one explains a picture that breaks after a restart.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct H264HeaderWatch {
+    known: Option<Vec<u8>>,
+    restarted: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl H264HeaderWatch {
+    /// The first header of a take and of each restart is read, nothing else.
+    /// Answers after a restart: the header before it and the one now.
+    fn read(&mut self, access_unit: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        if self.known.is_some() && !self.restarted {
+            return None;
+        }
+        let header = h264_header(access_unit)?;
+        self.restarted = false;
+        let before = self.known.replace(header.clone())?;
+        Some((before, header))
+    }
+}
+
+/// The SPS and PPS of an Annex B access unit, one after the other.
+#[cfg(any(target_os = "windows", test))]
+fn h264_header(access_unit: &[u8]) -> Option<Vec<u8>> {
+    let starts: Vec<usize> = access_unit
+        .windows(3)
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == [0, 0, 1])
+        .map(|(at, _)| at + 3)
+        .collect();
+    let mut header = Vec::new();
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts
+            .get(index + 1)
+            .map_or(access_unit.len(), |next| next - 3);
+        let mut unit = &access_unit[start..end];
+        // A four-byte start code leaves its first zero here.
+        while let [rest @ .., 0] = unit {
+            unit = rest;
+        }
+        if unit
+            .first()
+            .is_some_and(|kind| matches!(kind & 0x1f, 7 | 8))
+        {
+            header.extend_from_slice(unit);
+        }
+    }
+    (header.first()? & 0x1f == 7).then_some(header)
+}
+
+/// `profile/level` as the SPS says it, such as `100/42`.
+#[cfg(any(target_os = "windows", test))]
+fn h264_profile_and_level(header: &[u8]) -> String {
+    match header {
+        [_, profile, _, level, ..] => format!("{profile}/{level}"),
+        _ => "unknown".to_string(),
+    }
 }
 
 /// Takes what one generation's encoder worker accepted since it was last
@@ -8874,6 +8942,10 @@ impl WindowsD3d11AcceptedInputs {
             accounts_session_frames,
             window: 0,
             generation: None,
+            header: H264HeaderWatch {
+                known: None,
+                restarted: false,
+            },
         }
     }
 
@@ -8882,6 +8954,7 @@ impl WindowsD3d11AcceptedInputs {
     /// first, or a recovery loses it from the take.
     fn adopt_generation(&mut self, generation: Option<WindowsD3d11GenerationAcceptedInputs>) {
         self.collect_generation();
+        self.header.restarted = self.generation.is_some();
         self.generation = generation;
     }
 
@@ -9489,28 +9562,27 @@ fn wait_for_windows_d3d11_generation_replacement(
     recovery_wait_started_at: &mut Option<Instant>,
     cause: String,
 ) -> Result<Option<WindowsD3d11EncoderTicketSourceSnapshot>, String> {
+    let generation = current.generation();
+    let stopped = |why: String| {
+        tracing::error!(role = ?current.role, generation, cause, why, "D3D11 writer ends");
+        Err(crate::recording::GRAPHICS_CHIP_STOPPED.to_string())
+    };
     if let Err(refusal) = current.may_restart() {
-        return Err(format!(
-            "Unified D3D11 generation {} is not restarted for the {:?} encoder input, {refusal}: {cause}",
-            current.generation(),
-            current.role
-        ));
+        return stopped(refusal.to_string());
     }
     let recovery_started_at = recovery_wait_started_at.get_or_insert_with(Instant::now);
-    let observed_generation = current.generation();
     if recovery_started_at.elapsed() >= WINDOWS_D3D11_GENERATION_RECOVERY_TIMEOUT {
-        return Err(format!(
-            "Unified D3D11 generation {observed_generation} was not replaced before the {:?} encoder recovery deadline: {cause}",
-            current.role
-        ));
+        return stopped("no restart came in time".to_string());
     }
-    let Some(replacement) = input
-        .wait_for_generation_change(observed_generation, WINDOWS_D3D11_GENERATION_RECOVERY_POLL)
+    let Some(replacement) =
+        input.wait_for_generation_change(generation, WINDOWS_D3D11_GENERATION_RECOVERY_POLL)
     else {
         return Ok(None);
     };
-    validate_windows_d3d11_encoder_input(&replacement)?;
-    Ok(Some(replacement))
+    match validate_windows_d3d11_encoder_input(&replacement) {
+        Ok(()) => Ok(Some(replacement)),
+        Err(error) => stopped(error),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -9600,6 +9672,17 @@ fn write_windows_d3d11_encoder_progress<W: StdWrite>(
     stall_track: WindowsD3d11StallTrack<'_>,
 ) -> io::Result<()> {
     accepted.take(progress.accepted_inputs);
+    for frame in &progress.encoded_frames {
+        if let Some((before, now)) = accepted.header.read(&frame.bytes) {
+            tracing::info!(
+                role = ?progress.role,
+                same = before == now,
+                before = h264_profile_and_level(&before),
+                now = h264_profile_and_level(&now),
+                "D3D11 encoder header after a restart"
+            );
+        }
+    }
     let mut zero_copy_frames = 0;
     write_media_foundation_frames(
         progress.encoded_frames,
@@ -11442,6 +11525,33 @@ mod tests {
         );
         accepted.collect_generation();
         assert_eq!(accepted.take_window(), 0, "collected once");
+    }
+
+    #[test]
+    fn a_restarted_encoders_header_is_compared_once() {
+        // SPS (High, level 4.2), PPS, IDR; four-byte and three-byte codes.
+        let key = |level: u8| {
+            let mut unit = vec![0, 0, 0, 1, 0x67, 100, 0, level, 9];
+            unit.extend([0, 0, 0, 1, 0x68, 7, 0, 0, 1, 0x65, 1, 2]);
+            unit
+        };
+        let picture = [0, 0, 0, 1, 0x41, 3];
+        let mut watch = H264HeaderWatch::default();
+        assert_eq!(watch.read(&picture), None);
+        assert_eq!(watch.read(&key(42)), None, "the take's first header");
+        assert_eq!(watch.read(&key(50)), None, "only a restart asks again");
+
+        watch.restarted = true;
+        assert_eq!(watch.read(&picture), None, "waits for the first header");
+        let (before, now) = watch.read(&key(42)).expect("a comparison");
+        assert_eq!(before, [0x67, 100, 0, 42, 9, 0x68, 7]);
+        assert_eq!(before, now);
+        assert_eq!(watch.read(&key(50)), None, "once per restart");
+
+        watch.restarted = true;
+        let (before, now) = watch.read(&key(50)).expect("a comparison");
+        assert_eq!(h264_profile_and_level(&before), "100/42");
+        assert_eq!(h264_profile_and_level(&now), "100/50");
     }
 
     /// #3116: the D3D11 writer's two-second windows add up to session

@@ -385,6 +385,8 @@ mod windows_d3d11_preview;
 #[allow(dead_code)]
 mod windows_d3d11_preview_handover;
 #[cfg(any(target_os = "windows", test))]
+// Off Windows only its tests use it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod windows_d3d11_restart;
 #[allow(dead_code)]
 mod windows_d3d11_session;

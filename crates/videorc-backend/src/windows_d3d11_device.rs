@@ -1791,6 +1791,9 @@ pub(crate) struct WindowsD3d11DeviceStatus {
     pub(crate) last_signaled_fence: u64,
     pub(crate) completed_fence: u64,
     pub(crate) device_loss_code: Option<i32>,
+    /// An encoder that died, by role. It answers nothing any more, while the
+    /// chip may still draw.
+    pub(crate) failed_encoder: Option<String>,
     pub(crate) capture_authority: Option<WindowsD3d11CaptureAuthorityKind>,
     pub(crate) compositor_ready: bool,
     pub(crate) pump: WindowsD3d11MediaPumpMetrics,
@@ -2023,12 +2026,16 @@ mod runtime {
     };
     use windows::core::Interface;
 
+    use crate::windows_d3d11_restart::{Provoked, join_within, provoked};
+
     const MEDIA_COMMAND_QUEUE_CAPACITY: usize = 64;
     const MEDIA_RELEASE_QUEUE_CAPACITY: usize = 64;
     const MEDIA_BATCH_LIMIT: usize = 32;
     const MESSAGE_BATCH_LIMIT: usize = 32;
     const MEDIA_WAIT_TIMEOUT_MS: u32 = 16;
     const MEDIA_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
+    /// Ending takes milliseconds on a chip that answers.
+    const MEDIA_THREAD_END_LIMIT: Duration = Duration::from_secs(2);
     const MAX_CAPTURE_WAIT_MS: u32 = 100;
     const MAX_ENCODER_WAIT_MS: u32 = 10_000;
     const MAX_COMPOSITION_SOURCES: usize = 64;
@@ -2784,6 +2791,12 @@ mod runtime {
             self.status_of(&state)
         }
 
+        /// Why this encoder died, if it did. A full queue is no failure.
+        fn failure(&self) -> Option<String> {
+            let error = self.lock_state().error.clone()?;
+            Some(format!("the {:?} encoder stopped: {error}", self.role))
+        }
+
         /// Hands the writer everything collected since it last asked.
         fn take_progress_locked(
             &self,
@@ -2860,6 +2873,23 @@ mod runtime {
             assert!(worker.poll().is_err());
             assert_eq!(worker.take_accepted_inputs(), 1);
             assert_eq!(worker.take_accepted_inputs(), 0, "taken once");
+        }
+
+        #[test]
+        fn a_dead_encoder_says_so_and_a_busy_one_does_not() {
+            let worker = worker();
+            worker.lock_state().capacity_refusals = 5;
+            assert_eq!(worker.failure(), None);
+            worker_fail(
+                &worker,
+                WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::EncoderUnavailable,
+                    "ProcessOutput failed",
+                ),
+            );
+            let failure = worker.failure().expect("a dead encoder");
+            assert!(failure.contains("Record encoder"), "{failure}");
+            assert!(failure.contains("ProcessOutput failed"), "{failure}");
         }
 
         /// #3116 review: Media Foundation takes an input after the writer's
@@ -2947,7 +2977,7 @@ mod runtime {
                             let _ = startup_sender.send(Err(WindowsD3d11Error::new(
                                 WindowsD3d11ErrorCode::EncoderUnavailable,
                                 format!(
-                                    "creating the {role:?} D3D11 Media Foundation encoder failed: {error}"
+                                    "creating the {role:?} D3D11 Media Foundation encoder failed: {error:#}"
                                 ),
                             )));
                             return;
@@ -3028,7 +3058,21 @@ mod runtime {
         shared: &WindowsD3d11EncoderWorkerShared,
         commands: Receiver<WindowsD3d11EncoderWorkerCommand>,
     ) {
+        let started_at = Instant::now();
         while !shared.stop.load(AtomicOrdering::Acquire) {
+            let failure = match shared.role {
+                WindowsD3d11MediaRole::Stream => Provoked::StreamEncoder,
+                _ => Provoked::RecordEncoder,
+            };
+            if provoked(failure, started_at.elapsed()) {
+                worker_fail(
+                    shared,
+                    WindowsD3d11Error::new(
+                        WindowsD3d11ErrorCode::EncoderUnavailable,
+                        "a test asked for this failure",
+                    ),
+                );
+            }
             match commands.try_recv() {
                 Ok(WindowsD3d11EncoderWorkerCommand::Submit(submission)) => {
                     worker_submit(generation, &mut runtime, shared, submission);
@@ -3430,6 +3474,8 @@ mod runtime {
         /// #3117 review: whether this generation published to the CPU
         /// preview ring, so its retirement clears only a ring it fed.
         preview_ring_use: PreviewRingUse,
+        /// See [`WindowsD3d11MediaThread::left_behind`].
+        left_behind: Arc<AtomicBool>,
         /// Plan 260 D17/R2: the Preview read back for the CPU preview ring
         /// while one wants it (`preview_cpu_readback.rs`).
         cpu_readback: Option<crate::windows_d3d11_cpu_readback::WindowsD3d11CpuReadback>,
@@ -3465,6 +3511,7 @@ mod runtime {
                 preview_handover_active: Arc::new(AtomicBool::new(false)),
                 private_preview_read_back: Arc::default(),
                 preview_ring_use: PreviewRingUse::default(),
+                left_behind: Arc::default(),
                 cpu_readback: None,
                 cpu_readback_failed: false,
                 retired_encoder_counters: WindowsD3d11MediaRuntimeCounters::default(),
@@ -4611,6 +4658,9 @@ mod runtime {
     pub(crate) struct WindowsD3d11MediaThread {
         client: WindowsD3d11MediaClient,
         shutdown_requested: Arc<AtomicBool>,
+        /// Set when this thread did not end in time: whatever it still does
+        /// may not reach the Preview its successor draws.
+        left_behind: Arc<AtomicBool>,
         join: Option<JoinHandle<()>>,
     }
 
@@ -4643,6 +4693,8 @@ mod runtime {
             let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
             let cancel_startup = Arc::new(AtomicBool::new(false));
             let thread_cancel = cancel_startup.clone();
+            let left_behind = Arc::new(AtomicBool::new(false));
+            let thread_left_behind = Arc::clone(&left_behind);
             let preview_slot: Arc<Mutex<Option<WindowsD3d11QueuedPreviewFrame>>> =
                 Arc::new(Mutex::new(None));
             let thread_preview_slot = Arc::clone(&preview_slot);
@@ -4670,6 +4722,7 @@ mod runtime {
                         thread_encoders,
                         startup_sender,
                         thread_cancel,
+                        thread_left_behind,
                     );
                 })
                 .map_err(|error| {
@@ -4703,6 +4756,7 @@ mod runtime {
                     encoders,
                 },
                 shutdown_requested: cancel_startup,
+                left_behind,
                 join: Some(join),
             })
         }
@@ -4718,13 +4772,20 @@ mod runtime {
         fn shutdown_inner(&mut self) -> Result<(), WindowsD3d11Error> {
             self.shutdown_requested.store(true, AtomicOrdering::Release);
             let signal_result = self.client.wake();
+            // The caller holds the coordinator, so the next Record waits as
+            // long as this does. A thread left behind owns its own device,
+            // encoders and pictures, sees `shutdown_requested` when its
+            // driver call comes back, and draws nothing in a newer Preview.
             if let Some(join) = self.join.take() {
-                join.join().map_err(|_| {
-                    WindowsD3d11Error::new(
-                        WindowsD3d11ErrorCode::DeviceLost,
-                        "D3D11 media thread panicked during shutdown",
-                    )
-                })?;
+                match join_within(join, MEDIA_THREAD_END_LIMIT) {
+                    Some(ended) => ended.map_err(|_| {
+                        WindowsD3d11Error::new(
+                            WindowsD3d11ErrorCode::DeviceLost,
+                            "D3D11 media thread panicked during shutdown",
+                        )
+                    })?,
+                    None => self.left_behind.store(true, AtomicOrdering::Release),
+                }
             }
             signal_result
         }
@@ -4755,6 +4816,7 @@ mod runtime {
         encoder_registry: WindowsD3d11EncoderRegistry,
         startup_sender: SyncSender<Result<MediaThreadStartup, WindowsD3d11Error>>,
         cancel_startup: Arc<AtomicBool>,
+        left_behind: Arc<AtomicBool>,
     ) {
         let setup = (|| {
             let apartment = ComApartment::initialize()?;
@@ -4768,6 +4830,7 @@ mod runtime {
             media_runtime.wake_event = Some(event.clone());
             media_runtime.preview_handover_active = Arc::clone(&preview_handover_active);
             media_runtime.private_preview_read_back = Arc::clone(&private_preview_read_back);
+            media_runtime.left_behind = Arc::clone(&left_behind);
             Ok::<_, WindowsD3d11Error>((apartment, event, device, texture_pool, media_runtime))
         })();
         let Ok((apartment, event, mut device, mut texture_pool, mut media_runtime)) = setup else {
@@ -4976,7 +5039,10 @@ mod runtime {
         // This generation's last read-back frame is not the program any more:
         // the CPU preview ring goes back to the compositor's frames. A
         // generation that never published there leaves it alone (#3117).
-        if media_runtime.preview_ring_use.clears_at_retirement() {
+        // One left behind ends later than its successor starts.
+        if media_runtime.preview_ring_use.clears_at_retirement()
+            && !left_behind.load(AtomicOrdering::Acquire)
+        {
             crate::preview_cpu_readback::readback().clear();
         }
         drop(media_runtime);
@@ -5189,6 +5255,7 @@ mod runtime {
                     .frames
                     .fetch_add(1, AtomicOrdering::AcqRel);
             }
+            Ok(Some(_)) if media_runtime.left_behind.load(AtomicOrdering::Acquire) => {}
             Ok(Some(read_back)) => {
                 media_runtime.preview_ring_use.note_published();
                 readback.publish(read_back);
@@ -5354,6 +5421,10 @@ mod runtime {
                             last_signaled_fence: texture_pool.state.last_signaled_fence(),
                             completed_fence: texture_pool.state.completed_fence(),
                             device_loss_code: device.device_loss_code,
+                            failed_encoder: media_runtime
+                                .encoders
+                                .values()
+                                .find_map(|worker| worker.shared.failure()),
                             capture_authority: media_runtime.contract.capture,
                             compositor_ready: media_runtime.compositor.is_ok(),
                             pump: metrics,
