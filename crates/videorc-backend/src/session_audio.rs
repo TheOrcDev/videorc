@@ -138,6 +138,10 @@ pub struct AudioTimeline {
     lost_ahead: LostSound,
     /// The source's last sample, once Stop has come.
     stops_at: Option<u64>,
+    /// The end of the newest packet a mute silenced as a whole, because its
+    /// source has no capture times. Its silence says nothing about the
+    /// microphone, however long after the mute it plays.
+    silenced_to: u64,
 }
 
 /// What [`AudioTimeline::push_outcome`] did with one packet.
@@ -214,6 +218,7 @@ impl AudioTimeline {
             ahead_limit: MAX_BUFFERED_FRAMES,
             lost_ahead: LostSound::default(),
             stops_at: None,
+            silenced_to: 0,
         }
     }
 
@@ -1053,7 +1058,7 @@ struct CaptureWorkerTestFaults {
     /// Discard the worker's frames for this long after the open, so
     /// readiness sees its first fresh frame then (the slow laptop microphone).
     first_pcm_delay: Option<Duration>,
-    /// Fail readiness at once, which drives the direct DirectShow fallback.
+    /// Fail readiness at once, which drives the backup capture.
     fail: bool,
 }
 
@@ -2235,7 +2240,7 @@ pub async fn prepare_initial_adapter(
 ) -> anyhow::Result<InitialAudioSource> {
     // Incident reproduction only: a shipping release cannot enable this hook.
     // Returning through the real acquisition boundary preserves the production
-    // DirectShow fallback and its diagnostics instead of simulating success.
+    // backup capture and its diagnostics instead of simulating success.
     #[cfg(all(target_os = "windows", debug_assertions))]
     if incident_worker_open_failure_enabled(
         cfg!(debug_assertions),
@@ -2252,6 +2257,55 @@ pub async fn prepare_initial_adapter(
         ffmpeg_path,
         Arc::new(AtomicBool::new(false)),
         count.clone(),
+    )
+    .await?;
+    Ok(InitialAudioSource {
+        source: InitialInput::Owned { producer, count },
+    })
+}
+
+/// What a session start may spend until its microphone is ready, a failed
+/// capture worker included. The app gives the start 30 s (`backendClient.ts`),
+/// and FFmpeg still has to start.
+const MICROPHONE_START_SHARE: Duration = Duration::from_secs(22);
+const BACKUP_BUDGET_LEAST: Duration = Duration::from_secs(3);
+
+/// How long the backup may take to deliver once the start has spent `spent`.
+fn backup_readiness_budget(device_id: &str, spent: Duration) -> Option<Duration> {
+    let whole =
+        microphone_readiness_budget(device_id) + crate::audio_capture_adapter::BACKUP_SETTLING;
+    let budget = whole.min(MICROPHONE_START_SHARE.saturating_sub(spent));
+    (budget >= BACKUP_BUDGET_LEAST).then_some(budget)
+}
+
+/// Opens the microphone with a plain FFmpeg after the capture worker failed on
+/// it with `failed`.
+pub async fn prepare_initial_backup(
+    device_id: String,
+    ffmpeg_path: String,
+    failed: &anyhow::Error,
+    spent: Duration,
+) -> anyhow::Result<InitialAudioSource> {
+    if failed.is::<PreparationCleanupPending>() {
+        anyhow::bail!("The capture worker still holds the microphone.");
+    }
+    let budget = backup_readiness_budget(&device_id, spent)
+        .ok_or_else(|| anyhow::anyhow!("The session start had no time left for it."))?;
+    let count = Arc::new(AtomicU64::new(0));
+    let producer = prepare_producer_in(
+        SourceRole::Microphone,
+        move || {
+            crate::audio_capture_adapter::open_plain(&ffmpeg_path, &device_id)
+                .map(|source| ProducerSource::worker(device_id, source))
+        },
+        Arc::new(AtomicBool::new(false)),
+        count.clone(),
+        spawn_owner,
+        |_| {},
+        Some(ReadinessPolicy {
+            budget,
+            ..ReadinessPolicy::standard()
+        }),
     )
     .await?;
     Ok(InitialAudioSource {
@@ -2577,6 +2631,10 @@ impl SessionAudio {
         slot: &Arc<MicrophoneHandover>,
         device_id: &str,
     ) -> bool {
+        // The next session tries the capture worker again.
+        if self.stats().is_backup() {
+            return false;
+        }
         let mut shared = self.handle.shared.lock().unwrap_or_else(|p| p.into_inner());
         let selected = shared.owner_present
             && shared.status.selected_input
@@ -4131,7 +4189,10 @@ fn ingest_pending(
                 stats.record_capture_evidence(frame.frame_count() as u64, peak);
                 totals.record_capture_evidence(frame.frame_count() as u64, peak);
                 // However long it now waits: a mute goes by when it was captured.
-                settings.silence_muted(&mut frame);
+                let without_times = frame.captured_within.is_some();
+                if settings.silence_muted(&mut frame) && without_times {
+                    timeline.silenced_to = start + frames;
+                }
                 match timeline.push_outcome_at(
                     generation,
                     start,
@@ -5078,6 +5139,7 @@ pub(crate) fn test_current_audio_on_epoch(
                 started + Duration::from_secs_f64((next_frame + packet_frames) as f64 / 48_000.0);
             let frame = AudioFrame {
                 timestamp_micros: next_frame as u64 * 1_000_000 / 48_000,
+                captured_within: None,
                 captured_at,
                 sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
                 channels: NATIVE_AUDIO_CHANNELS,
@@ -7852,6 +7914,7 @@ fn run_bus_owned(
                 && !ramp_old
                 && !settings.load().muted
                 && !settings.muted_within(captured, captured + CHUNK_DURATION)
+                && start >= timeline.silenced_to
                 && stats.input_state() == NativeAudioInputState::Live;
             sync_microphone_reference(
                 &mut microphone_reference,
@@ -8174,6 +8237,7 @@ fn run_bus_owned(
         }
         let frame = AudioFrame {
             timestamp_micros: start * 1_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+            captured_within: None,
             captured_at: epoch
                 + Duration::from_nanos(start * 1_000_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE)),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
@@ -9445,6 +9509,7 @@ mod tests {
         sender
             .send(AudioFrame {
                 timestamp_micros: 1,
+                captured_within: None,
                 captured_at: now,
                 sample_rate: 48000,
                 channels: 2,
@@ -9653,6 +9718,7 @@ mod tests {
     fn frame(value: f32, count: usize) -> AudioFrame {
         AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -10536,6 +10602,7 @@ mod tests {
         );
         let frame = AudioFrame {
             timestamp_micros: 20_000,
+            captured_within: None,
             captured_at: now,
             sample_rate: 48_000,
             channels: 2,
@@ -11212,6 +11279,154 @@ mod tests {
             .expect("the next session closes the carried microphone");
             assert_eq!(*completion.borrow(), ProducerCompletion::Closed, "{exit}");
             assert_eq!(count.load(Ordering::Acquire), 0, "{exit}");
+        }
+    }
+
+    /// A plain FFmpeg feeds the real mix: heard, silent for a mute and for what
+    /// can still come from it, heard again, never handed to the next session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_backup_microphone_goes_through_the_mix() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
+            return;
+        };
+        let program = std::env::temp_dir().join(format!("backup-mic-{}", uuid::Uuid::new_v4()));
+        // It stands in for the device: 0.5 on both channels, in real time.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nexec '{ffmpeg}' -hide_banner -nostdin -loglevel error -re -f lavfi \\\n\
+                 -i 'aevalsrc=0.5|0.5:s=48000' -c:a pcm_f32le -f f32le -flush_packets 1 pipe:1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id = crate::linux_pulse_audio::linux_pulse_microphone_id("lab_mic");
+        let failed = anyhow::anyhow!("the worker failed");
+        let source = prepare_initial_backup(
+            id.clone(),
+            program.to_string_lossy().into_owned(),
+            &failed,
+            Duration::ZERO,
+        )
+        .await
+        .expect("the backup opens");
+        let InitialInput::Owned { count, .. } = &source.source else {
+            panic!("the backup is owned");
+        };
+        let count = count.clone();
+        let (path, close_reader, mut received, reader) = handover_pcm_reader("backup");
+        let session = attach_prepared(
+            Some(source),
+            path,
+            None,
+            AudioProcessingSettings::default(),
+            Duration::from_secs(1),
+        );
+        await_captured_pcm(&mut received).await;
+        let slot = Arc::new(MicrophoneHandover::default());
+        assert!(!session.offer_microphone_handover(&slot, &id));
+        let muted = |muted| AudioProcessingSettings {
+            muted,
+            ..AudioProcessingSettings::default()
+        };
+        session.update_processing_settings(muted(true));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.update_processing_settings(muted(false));
+        let mut silent = 0;
+        let whole = async {
+            loop {
+                let samples = received.recv().await.expect("the mix runs");
+                if samples.iter().all(|sample| *sample == 0.0) {
+                    silent += 1;
+                } else if silent > 0 && samples.iter().all(|sample| *sample > 0.4) {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), whole)
+            .await
+            .expect("heard again after the mute");
+        // 300 ms, the release of 40 ms, and 250 ms on the way: 590 ms.
+        assert!((56..150).contains(&silent), "{silent} silent chunks");
+        drop(session);
+        close_reader.store(true, Ordering::Release);
+        reader.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the backup closes with its session");
+        std::fs::remove_file(&program).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_backup_never_starts_while_the_worker_is_still_there() {
+        let id = crate::linux_pulse_audio::linux_pulse_microphone_id("lab_mic");
+        let failed = anyhow::Error::from(PreparationCleanupPending("It failed.".into()));
+        let refused = prepare_initial_backup(id, "/no/ffmpeg".into(), &failed, Duration::ZERO)
+            .await
+            .err()
+            .expect("refused");
+        assert!(refused.to_string().contains("still holds"), "{refused:#}");
+    }
+
+    #[test]
+    fn the_backup_gets_only_the_start_time_that_is_left() {
+        let windows = "microphone:windows-dshow:00";
+        let linux = "microphone:linux-pulse:00";
+        let seconds = Duration::from_secs;
+        assert_eq!(microphone_readiness_budget(windows), seconds(10));
+        assert_eq!(
+            backup_readiness_budget(windows, seconds(1)),
+            Some(seconds(11))
+        );
+        assert_eq!(backup_readiness_budget(linux, seconds(1)), Some(seconds(3)));
+        // The worker took 8 s for its check and 10 s to say nothing.
+        assert_eq!(
+            backup_readiness_budget(windows, seconds(18)),
+            Some(seconds(4))
+        );
+        assert_eq!(backup_readiness_budget(windows, seconds(20)), None);
+        assert_eq!(backup_readiness_budget(windows, seconds(60)), None);
+    }
+
+    /// The backup's sound is silent for up to 15 s after a mute when its device
+    /// had a gap. That is Videorc's silence, not the microphone's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sound_silenced_by_its_span_never_counts_as_a_silent_microphone() {
+        for within in [true, false] {
+            let epoch = Instant::now() + Duration::from_millis(100);
+            // Without a span: a microphone that really is silent is reported.
+            let sound = |_| if within { (0.5, 0.5) } else { (0.0, 0.0) };
+            let mut packets = signal_packets(epoch, 0, 240_000, 480, sound);
+            for packet in packets.iter_mut().filter(|_| within) {
+                packet.captured_within = Some((epoch, packet.captured_at));
+            }
+            let settings = |muted| AudioProcessingSettings {
+                muted,
+                ..AudioProcessingSettings::default()
+            };
+            let bus = start_bus_observed(
+                epoch,
+                Some(packets),
+                settings(true),
+                SessionAudioOptions {
+                    echo_guard: false,
+                    ..system_options()
+                },
+                None,
+                None,
+            )
+            .await;
+            bus.wait_for_frames(9_600).await;
+            bus.session.update_processing_settings(settings(false));
+            bus.wait_for_frames(210_000).await;
+            let events = bus.session.observation(false).silence_events;
+            assert_eq!(events.len(), usize::from(!within), "span: {within}");
         }
     }
 
@@ -12809,7 +13024,7 @@ mod tests {
                 error.clone()
             ))
             .is_none(),
-            "an injected failure drives the direct DirectShow fallback, never silence"
+            "an injected failure drives the backup capture, never silence"
         );
         assert_source_closed_and_capacity_released(&count, &closed_rx);
     }
@@ -13517,6 +13732,7 @@ mod mix_tests {
         }
         AudioFrame {
             timestamp_micros: (first as u64) * 1_000_000 / 48_000,
+            captured_within: None,
             captured_at: epoch
                 + Duration::from_nanos(((first + FIXTURE_PACKET) as u64) * 1_000_000_000 / 48_000),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
@@ -14066,6 +14282,7 @@ mod mix_tests {
             }
             packets.push(AudioFrame {
                 timestamp_micros: 7_000_000_000 + (start as u64) * 1_000_000 / 48_000,
+                captured_within: None,
                 captured_at: epoch
                     + Duration::from_nanos(((start + count) as u64) * 1_000_000_000 / 48_000),
                 sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
@@ -18646,6 +18863,7 @@ mod mix_tests {
     fn a_timeline_counts_what_it_lost_of_the_sound_owed_at_stop() {
         let packet = |frames: usize| AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -19509,6 +19727,7 @@ mod rnnoise_bus_tests {
     fn frame(samples: &[f32]) -> AudioFrame {
         AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: 48000,
             channels: 2,

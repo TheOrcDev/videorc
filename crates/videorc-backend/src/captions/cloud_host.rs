@@ -293,6 +293,7 @@ pub async fn audio(state: &AppState, input: Pcm) -> Result<Status> {
     a.sample_rate = Some(input.sample_rate);
     let frame = AudioFrame {
         timestamp_micros: owner.origin.elapsed().as_micros() as u64,
+        captured_within: None,
         captured_at: Instant::now(),
         sample_rate: input.sample_rate,
         channels: 1,

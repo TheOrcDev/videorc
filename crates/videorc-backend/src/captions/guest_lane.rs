@@ -437,6 +437,7 @@ pub async fn audio(state: &AppState, input: GuestPcm) -> Result<GuestStatus> {
     }
     let frame = AudioFrame {
         timestamp_micros: runtime.source.origin.elapsed().as_micros() as u64,
+        captured_within: None,
         captured_at: Instant::now(),
         sample_rate: input.sample_rate,
         channels: 1,

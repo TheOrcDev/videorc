@@ -167,6 +167,7 @@ async fn captions_hear(
             tick.tick().await;
             let frame = AudioFrame {
                 timestamp_micros: index * 20_000,
+                captured_within: None,
                 captured_at: Instant::now(),
                 sample_rate: 48_000,
                 channels: 1,

@@ -81,6 +81,10 @@ pub fn audio_capture_coverage(
 pub struct AudioFrame {
     pub timestamp_micros: u64,
     pub captured_at: Instant,
+    /// The span in which any of it can have been captured, from a source
+    /// without capture times (the backup microphone). `captured_at` is then
+    /// only where it goes; a mute goes by the span.
+    pub captured_within: Option<(Instant, Instant)>,
     pub sample_rate: u32,
     pub channels: u16,
     pub samples: Vec<f32>,
@@ -238,8 +242,16 @@ impl AudioProcessingSettingsHandle {
     }
 
     /// Silences what `frame` captured while the microphone was muted, whatever
-    /// holds now.
-    pub(crate) fn silence_muted(&self, frame: &mut AudioFrame) {
+    /// holds now. Without capture times that is all of it, if any of it may
+    /// have been. Returns whether that was so.
+    pub(crate) fn silence_muted(&self, frame: &mut AudioFrame) -> bool {
+        if let Some((from, to)) = frame.captured_within {
+            let muted = self.muted_within(from, to);
+            if muted {
+                frame.samples.fill(0.0);
+            }
+            return muted;
+        }
         let end = frame.captured_at;
         let start = end.checked_sub(frame.duration()).unwrap_or(end);
         let frames = frame.frame_count();
@@ -247,8 +259,10 @@ impl AudioProcessingSettingsHandle {
         let position = |at: Instant| {
             at.saturating_duration_since(start).as_secs_f64() * f64::from(frame.sample_rate)
         };
+        let mut muted = false;
         let mutes = self.mutes.lock().unwrap_or_else(|p| p.into_inner());
         for (from, to) in mutes.within(start, end) {
+            muted = true;
             // A sample that is partly muted is muted. Nothing of the buffer's end
             // may stay for a rounded duration.
             let first = position(from).floor() as usize;
@@ -261,6 +275,7 @@ impl AudioProcessingSettingsHandle {
                 frame.samples[first * channels..last * channels].fill(0.0);
             }
         }
+        muted
     }
 
     /// Whether the microphone was muted at any time in `from..to`.
@@ -490,6 +505,8 @@ pub struct AudioCaptureStats {
     // by its own stamp, in microseconds: the delay the driver reports and the
     // buffer's length. 0 = not known. Never reset: it describes the device.
     hand_over_age_micros: AtomicU64,
+    /// The backup capture of a microphone the capture worker could not open.
+    backup: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -517,6 +534,14 @@ impl AudioCaptureStats {
 
     /// The most a buffer's first sample was old when it was handed over.
     /// Zero where the capture doesn't know it.
+    pub(crate) fn mark_backup(&self) {
+        self.backup.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_backup(&self) -> bool {
+        self.backup.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn hand_over_age(&self) -> Duration {
         Duration::from_micros(self.hand_over_age_micros.load(Ordering::Relaxed))
     }
@@ -1419,6 +1444,7 @@ fn processed_capture_frame_at(
     let plan = fold.plan(input, source_channels);
     AudioFrame {
         timestamp_micros,
+        captured_within: None,
         captured_at,
         sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
         channels: NATIVE_AUDIO_CHANNELS,
@@ -1697,6 +1723,7 @@ fn fake_pcm_frames(frame_count: usize, chunk_frames: usize, frequency_hz: f32) -
         }
         frames.push(AudioFrame {
             timestamp_micros: timestamp_for_frame(produced as u64),
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -2541,6 +2568,7 @@ mod tests {
     fn frame_at(captured_at: Instant, samples: usize) -> AudioFrame {
         AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at,
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -3065,6 +3093,7 @@ mod tests {
     fn sound_until(end: Instant) -> AudioFrame {
         AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: end,
             sample_rate: 48_000,
             channels: 2,
@@ -3116,6 +3145,37 @@ mod tests {
         // Two that follow each other.
         let two = [(ago(9_000), ago(5_000)), (ago(5_000), ago(1_000))];
         assert_eq!(silent_frames(mute_handle(None, &two), end), 48..432);
+    }
+
+    /// Sound without capture times is silent as a whole when a mute touches the
+    /// span it can come from, and only then.
+    #[test]
+    fn a_piece_is_silent_when_a_mute_touches_its_span() {
+        let end = Instant::now() + Duration::from_secs(1);
+        let ago = |ms| end - Duration::from_millis(ms);
+        let silent = |times: MuteTimes| {
+            let handle = AudioProcessingSettingsHandle::new(AudioProcessingSettings::default());
+            *handle.mutes.lock().unwrap() = times;
+            let mut frame = sound_until(ago(100));
+            frame.captured_within = Some((ago(400), end));
+            let silenced = handle.silence_muted(&mut frame);
+            assert!(
+                frame
+                    .samples
+                    .iter()
+                    .all(|sample| (*sample == 0.0) == silenced)
+            );
+            silenced
+        };
+        let past = |from, to| mute_handle(None, &[(ago(from), ago(to))]);
+        assert!(!silent(mute_handle(None, &[])));
+        assert!(!silent(past(500, 400)), "over when the span begins");
+        assert!(silent(past(500, 399)), "one ms into the span");
+        assert!(silent(past(300, 290)), "within it");
+        assert!(silent(past(500, 0)), "around it");
+        assert!(silent(mute_handle(Some(Some(ago(1))), &[])), "still on");
+        assert!(!silent(mute_handle(Some(Some(end)), &[])), "after it");
+        assert!(silent(mute_handle(Some(None), &[])), "on from the start");
     }
 
     #[test]

@@ -323,6 +323,7 @@ async fn produce_caption_contract_test_audio_at_peak(
         tokio::time::sleep_until(tokio::time::Instant::from_std(buffer_end)).await;
         let mut frame = AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 2,
@@ -10581,6 +10582,7 @@ mod tests {
         let session = test_caption_session(&state, false);
         let old = AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 2,
@@ -10603,6 +10605,7 @@ mod tests {
             // This known past buffer ends at most 10ms after the first grant.
             // Its 20ms PCM crosses that boundary; no future wall-clock stamp.
             let crossing = AudioFrame {
+                captured_within: None,
                 captured_at: first_grant
                     + first_grant
                         .elapsed()
@@ -11242,6 +11245,7 @@ mod tests {
     async fn handover_backlog_replays_before_live_frames() {
         let frame = |timestamp_micros| AudioFrame {
             timestamp_micros,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -13281,6 +13285,7 @@ mod tests {
         let probe = install_caption_sign_out_test_session(&state).await;
         offer_caption_frame(&crate::audio::AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -13959,6 +13964,7 @@ mod tests {
         // Must never panic or block from the audio thread when captions are off.
         offer_caption_frame(&AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 2,
@@ -17125,6 +17131,7 @@ mod tests {
         session.receiver = queued_rx;
         let raw_frame = |captured_at| AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at,
             sample_rate: 16_000,
             channels: 1,
