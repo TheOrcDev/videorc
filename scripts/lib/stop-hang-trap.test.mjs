@@ -270,6 +270,7 @@ test('a hung Stop is saved: threads, pipes, who holds them, the recording', asyn
     { track: 1, kind: 'audio', packets: 1, lastSeconds: 3.5 }
   ])
   assert.equal(take.ffmpegReadsToTheEnd, false)
+  assert.ok(!calls.flat().includes('-mayDie'), 'too slow on a fresh Mac')
   // Public evidence: no app log, no address, no command line was asked for.
   const everything = readdirSync(saved)
     .map((name) => readFileSync(join(saved, name), 'utf8'))
@@ -356,7 +357,7 @@ test(
       })
       trap.onLine(`Backend generation 1 spawned as pid ${process.pid}.`)
       trap.onLine(mark('stopping-published'))
-      // The engine kills FFmpeg 4.5 s after the trap began; the sample goes on.
+      // The engine kills FFmpeg 4.5 s after the trap began.
       setTimeout(() => child.kill('SIGKILL'), 5_000).unref()
       await sleep(900)
       await trap.dispose()
@@ -371,6 +372,7 @@ test(
       const facts = JSON.parse(readFileSync(join(saved, 'facts.json'), 'utf8'))
       const { began, recordingCopied } = facts.afterStopMs
       assert.ok(recordingCopied - began < 4_500, JSON.stringify(facts.afterStopMs))
+      assert.ok(facts.ffmpeg[0].doneMs - began < 4_500, JSON.stringify(facts))
       console.log(JSON.stringify({ ...facts.afterStopMs, sampleDoneMs: facts.ffmpeg[0].doneMs }))
       assert.equal(facts.recordings.length, 1)
     } finally {

@@ -33,10 +33,11 @@ export const STOP_HANG_DIR_ENV = 'VIDEORC_STOP_HANG_DIR'
 /** Well past a normal Stop, and early enough to finish before SIGTERM. */
 export const STOP_HANG_AFTER_MS = 1_500
 /**
- * `sample` looks for one second, then needs 5 to 7 s for the names on a fresh
- * hosted Mac (measured 2026-12-26). `-mayDie` lets FFmpeg be killed meanwhile.
+ * `sample` is done after 1.6 s, also the first time on a fresh hosted Mac
+ * (measured 2026-12-26). Never with `-mayDie`: that reads all names before it
+ * looks, 5 to 7 s the first time, and the engine has killed FFmpeg by then.
  */
-const SAMPLE_TIMEOUT_MS = 20_000
+const SAMPLE_TIMEOUT_MS = 10_000
 const MAX_TRAPS_PER_LAUNCH = 3
 const MAX_RECORDING_BYTES = 200 * 1024 * 1024
 const ESCAPES = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g')
@@ -173,7 +174,7 @@ export function createStopHangTrap({
     // The samples take the longest: everything else goes on beside them.
     const samples = Promise.all(
       pids.map(async (pid) => {
-        const args = [String(pid), '1', '10', '-mayDie', '-file', '/dev/stdout']
+        const args = [String(pid), '1', '10', '-file', '/dev/stdout']
         // A signed FFmpeg can only be sampled by root; hosted Macs allow it.
         const root = await run(
           '/usr/bin/sudo',
