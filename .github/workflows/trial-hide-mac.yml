@@ -59,7 +59,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Script tests of the changed rules
         run: node --test scripts/lib/smart-scenes-gate.test.mjs scripts/lib/scene-artifact-frames.test.mjs scripts/lib/scene-window-switch-frames.test.mjs
+      # First, so that a fault that doesn't compile shows at once.
+      - name: The engine with two faults to choose from
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          git apply .github/trial/hide-faults.patch
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          mkdir -p "$RUNNER_TEMP/faulty"
+          cp target/debug/videorc-backend "$RUNNER_TEMP/faulty/"
+          git checkout -- crates
+          git diff --exit-code
       - name: The app as it is
+        id: app
         timeout-minutes: 75
         run: |
           set -euo pipefail
@@ -68,6 +80,10 @@ jobs:
           pnpm build:native-preview-addon
           mkdir -p "$RUNNER_TEMP/clean"
           cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/clean/"
+          cp target/debug/Videorc target/debug/videorc-mcp "$RUNNER_TEMP/faulty/"
+          # The two engines must be the right way round.
+          grep -q 'videorc-trial-hide-fault' "$RUNNER_TEMP/faulty/videorc-backend"
+          if grep -q 'videorc-trial-hide-fault' "$RUNNER_TEMP/clean/videorc-backend"; then echo 'the fault is in the clean engine'; exit 1; fi
           system_profiler SPDisplaysDataType | grep -iE 'resolution|metal' || true
           cat > "$RUNNER_TEMP/one.sh" <<'SH'
           # one.sh <name> <clean|a|b> <gpui|electron> <folder with the app>
@@ -93,29 +109,19 @@ jobs:
           exit $judged
           SH
       - name: Native app, first run
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         timeout-minutes: 20
         run: bash "$RUNNER_TEMP/one.sh" native-1 clean gpui "$RUNNER_TEMP/clean"
       - name: Native app, second run
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         timeout-minutes: 20
         run: bash "$RUNNER_TEMP/one.sh" native-2 clean gpui "$RUNNER_TEMP/clean"
-      - name: The same app with two faults to choose from
-        id: faulty
-        if: ${{ !cancelled() }}
-        timeout-minutes: 45
-        run: |
-          set -euo pipefail
-          git apply .github/trial/hide-faults.patch
-          cargo build --locked -p videorc-backend --bin videorc-backend
-          mkdir -p "$RUNNER_TEMP/faulty"
-          cp "$RUNNER_TEMP/clean/Videorc" "$RUNNER_TEMP/clean/videorc-mcp" target/debug/videorc-backend "$RUNNER_TEMP/faulty/"
       - name: Fault A, live pictures go out while hidden
-        if: ${{ !cancelled() && steps.faulty.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         timeout-minutes: 20
         run: bash "$RUNNER_TEMP/one.sh" fault-a a gpui "$RUNNER_TEMP/faulty"
       - name: Fault B, a hidden picture goes out at Show
-        if: ${{ !cancelled() && steps.faulty.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
         timeout-minutes: 20
         run: bash "$RUNNER_TEMP/one.sh" fault-b b gpui "$RUNNER_TEMP/faulty"
       - uses: actions/upload-artifact@v4
