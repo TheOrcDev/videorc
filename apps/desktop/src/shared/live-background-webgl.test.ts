@@ -15,7 +15,7 @@ type Pass = {
 }
 type Background = {
   id: string
-  soft: boolean
+  maxShortSide: number | null
   looks: Look[]
   passes: Pass[]
   shaders: Record<string, string>
@@ -293,7 +293,7 @@ describe('live background WebGL runner (plan 190)', () => {
 
 describe('live background WebGL runner (plan 194 S5)', () => {
   it('runs every background', () => {
-    expect(render.backgrounds).toHaveLength(15)
+    expect(render.backgrounds).toHaveLength(14)
     for (const entry of render.backgrounds) {
       expect(runner.runnable(entry.id), entry.id).toBe(true)
     }
@@ -439,7 +439,7 @@ describe('live background WebGL runner (plan 194 S5)', () => {
     const fake = fakeGl()
     const live = runner.create(fake.gl, render)
     live.draw({ id: 'dither', look: 'classic', phase: 12, width: 3840, height: 2160 })
-    // Dither is not soft: 4K renders 4K, so no present pass; the cell is
+    // Dither draws at full size: 4K renders 4K, so no present pass; the cell is
     // round(2 × 2160 / 1080) = 4 pixels, one texel each.
     expect(fake.named('drawArrays')).toHaveLength(2)
     expect(live.programsCompiled()).toBe(2)

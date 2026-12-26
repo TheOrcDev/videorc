@@ -1,4 +1,4 @@
-// Shared by Horizon, Smoke, Topography, Dot Field and Night Lights:
+// Shared by Horizon, Smoke, Topography and Dot Field:
 // `glsl.rs` puts these lines before each of their files, after the version
 // line and a `#define STOPS`.
 //

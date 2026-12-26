@@ -39,7 +39,7 @@ macro_rules! thumb {
 
 /// Every live background's every look (`LIVE_BACKGROUND_THUMBNAILS`), in
 /// `LIVE_BACKGROUND_IDS` order with each id's looks in catalogue order.
-const THUMBS: [(&str, &str, &[u8]); 45] = [
+const THUMBS: [(&str, &str, &[u8]); 42] = [
     thumb!("silk", "satin"),
     thumb!("silk", "champagne"),
     thumb!("silk", "midnight"),
@@ -82,9 +82,6 @@ const THUMBS: [(&str, &str, &[u8]); 45] = [
     thumb!("dot-field", "night-relief"),
     thumb!("dot-field", "reeds"),
     thumb!("dot-field", "drum-skin"),
-    thumb!("night-lights", "distant"),
-    thumb!("night-lights", "anamorphic"),
-    thumb!("night-lights", "city"),
 ];
 
 /// The app icon (`assets/videorc-logo.png`).
@@ -170,7 +167,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(THUMBS.len(), 45);
+        assert_eq!(THUMBS.len(), 42);
     }
 
     #[test]

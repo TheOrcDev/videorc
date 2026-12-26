@@ -136,7 +136,6 @@ pub fn live_background_name(id: &str) -> &'static str {
         "smoke" => "Smoke",
         "topography" => "Topography",
         "dot-field" => "Dot Field",
-        "night-lights" => "Night Lights",
         _ => "Live",
     }
 }
@@ -211,11 +210,6 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
             ("night-relief", "Night Relief"),
             ("reeds", "Reeds"),
             ("drum-skin", "Drum Skin"),
-        ],
-        "night-lights" => &[
-            ("distant", "Distant"),
-            ("anamorphic", "Anamorphic"),
-            ("city", "City"),
         ],
         _ => &[],
     }
@@ -733,7 +727,7 @@ mod tests {
     fn live_names() {
         assert_eq!(live_background_name("silk"), "Silk");
         assert_eq!(live_background_label("silk", "satin"), "Silk · Satin");
-        assert_eq!(live_backgrounds_offered().len(), 15);
+        assert_eq!(live_backgrounds_offered().len(), 14);
         assert_eq!(live_backgrounds_in_setup().last(), Some(&"ghost-fibers"));
     }
 }

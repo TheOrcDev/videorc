@@ -47,7 +47,7 @@ pub fn bundled_background_name(id: &str) -> Option<&'static str> {
 }
 
 /// `LIVE_BACKGROUND_IDS`, in `LIVE_BACKGROUND_DEFAULT_LOOKS`' order.
-pub const LIVE_BACKGROUND_IDS: [&str; 15] = [
+pub const LIVE_BACKGROUND_IDS: [&str; 14] = [
     "silk",
     "side-rays",
     "plasma-wave",
@@ -62,7 +62,6 @@ pub const LIVE_BACKGROUND_IDS: [&str; 15] = [
     "smoke",
     "topography",
     "dot-field",
-    "night-lights",
 ];
 
 /// The managed-asset URL root a saved background resolves under.

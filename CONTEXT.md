@@ -309,7 +309,7 @@ _Avoid_: HTML overlay (in copy), browser source, web source, widget
 
 **Live background**:
 An animated background behind the screen and camera, such as Silk, Liquid
-Chrome or Horizon (`docs/live-backgrounds.md` has all fifteen). Images →
+Chrome or Horizon (`docs/live-backgrounds.md` has all fourteen). Images →
 Backgrounds → Live puts one on the scene, and a click on its tile takes it
 off. A scene has one background, live or an image. Where it can't move, it
 shows a still frame of its look, and its Adjust style says why.

@@ -144,7 +144,6 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::Smoke => "smoke_main",
         LivePass::Topography => "topography_main",
         LivePass::DotField => "dot_field_main",
-        LivePass::NightLights => "night_lights_main",
     }
 }
 
@@ -177,8 +176,7 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::Horizon
         | LivePass::Smoke
         | LivePass::Topography
-        | LivePass::DotField
-        | LivePass::NightLights => FRAME_FORMAT,
+        | LivePass::DotField => FRAME_FORMAT,
     }
 }
 
@@ -931,8 +929,7 @@ impl LiveBackgroundMetalRenderer {
             | LiveBackgroundId::Horizon
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
-            | LiveBackgroundId::DotField
-            | LiveBackgroundId::NightLights => Scratch::None,
+            | LiveBackgroundId::DotField => Scratch::None,
         };
         self.targets = Some(Targets {
             id,
@@ -1228,8 +1225,8 @@ mod tests {
         frames: Vec<GoldenFrame>,
     }
 
-    /// The fixture: the 90 grids rendered from the GLSL in WebGL2 (three
-    /// looks at two phases for each of the fifteen backgrounds).
+    /// The fixture: the 84 grids rendered from the GLSL in WebGL2 (three
+    /// looks at two phases for each of the fourteen backgrounds).
     fn load_golden() -> Golden {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(GOLDEN).expect("golden fixture"))
@@ -1264,7 +1261,7 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(frames.len(), 90);
+        assert_eq!(frames.len(), 84);
         Golden { size, grid, frames }
     }
 

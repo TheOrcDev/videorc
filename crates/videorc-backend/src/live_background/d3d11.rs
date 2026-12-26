@@ -158,7 +158,6 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::Smoke => "SmokePs",
         LivePass::Topography => "TopographyPs",
         LivePass::DotField => "DotFieldPs",
-        LivePass::NightLights => "NightLightsPs",
     }
 }
 
@@ -1163,8 +1162,7 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::Horizon
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
-            | LiveBackgroundId::DotField
-            | LiveBackgroundId::NightLights => Scratch::None,
+            | LiveBackgroundId::DotField => Scratch::None,
         };
         self.targets = Some(Targets {
             id,
@@ -2033,7 +2031,6 @@ mod tests {
             (LiveBackgroundId::Smoke, "wisps", 1, (0, 0)),
             (LiveBackgroundId::Topography, "night-lines", 1, (0, 0)),
             (LiveBackgroundId::DotField, "night-relief", 1, (0, 0)),
-            (LiveBackgroundId::NightLights, "distant", 1, (0, 0)),
         ];
         for (id, look, programs, (scratch_min, scratch_max)) in cases {
             let Some((mut renderer, board)) = renderer() else {

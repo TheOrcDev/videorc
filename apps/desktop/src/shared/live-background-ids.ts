@@ -19,8 +19,7 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   horizon: 'silver-line',
   smoke: 'wisps',
   topography: 'night-lines',
-  'dot-field': 'night-relief',
-  'night-lights': 'distant'
+  'dot-field': 'night-relief'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS

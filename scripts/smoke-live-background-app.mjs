@@ -115,7 +115,6 @@ const CASES = (
     'smoke:1080p30',
     'topography:1080p30',
     'dot-field:1080p30',
-    'night-lights:1080p30',
     'dot-field:2160p30+stream1080p30'
   ].join(',')
 )
@@ -142,8 +141,7 @@ const CASES = (
           horizon: 'silver-line',
           smoke: 'wisps',
           topography: 'night-lines',
-          'dot-field': 'night-relief',
-          'night-lights': 'distant'
+          'dot-field': 'night-relief'
         }[id] ?? null,
       width: widthFor(height),
       height,

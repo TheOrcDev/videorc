@@ -551,7 +551,6 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "smoke" => "wisps",
         "topography" => "night-lines",
         "dot-field" => "night-relief",
-        "night-lights" => "distant",
         _ => return None,
     })
 }

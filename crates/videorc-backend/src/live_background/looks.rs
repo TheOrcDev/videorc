@@ -21,8 +21,8 @@ pub type Uniforms = [[f32; 4]; UNIFORM_VEC4_COUNT];
 pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
 /// Catalogue order: the plan 190 five, the plan 194 five (N4), then Horizon,
-/// Smoke, Topography, Dot Field and Night Lights.
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 15] = [
+/// Smoke, Topography and Dot Field.
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 14] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -37,7 +37,6 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 15] = [
     LiveBackgroundId::Smoke,
     LiveBackgroundId::Topography,
     LiveBackgroundId::DotField,
-    LiveBackgroundId::NightLights,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +76,6 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Smoke => "smoke",
         LiveBackgroundId::Topography => "topography",
         LiveBackgroundId::DotField => "dot-field",
-        LiveBackgroundId::NightLights => "night-lights",
     }
 }
 
@@ -98,21 +96,7 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Smoke => "Smoke",
         LiveBackgroundId::Topography => "Topography",
         LiveBackgroundId::DotField => "Dot Field",
-        LiveBackgroundId::NightLights => "Night Lights",
     }
-}
-
-/// Soft backgrounds render at most 1080 on their short side and are drawn
-/// up. Thin detail renders at full size: Line Waves' and Topography's 1–2 px
-/// lines, Dither's per-pixel cells and Dot Field's marks.
-pub fn is_soft(id: LiveBackgroundId) -> bool {
-    !matches!(
-        id,
-        LiveBackgroundId::LineWaves
-            | LiveBackgroundId::Dither
-            | LiveBackgroundId::Topography
-            | LiveBackgroundId::DotField
-    )
 }
 
 /// Calm runs at half the React Bits speed (plan 190 D5).
@@ -148,7 +132,6 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             smoke_looks(),
             topography_looks(),
             dot_field_looks(),
-            night_lights_looks(),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -1443,7 +1426,7 @@ fn ghost_fibers_looks() -> Vec<LiveLook> {
 
 // ---------------------------------------------------------------- The looped designs
 //
-// Horizon, Smoke, Topography, Dot Field and Night Lights: one full-screen pass
+// Horizon, Smoke, Topography and Dot Field: one full-screen pass
 // each, one seamless loop, and a palette of up to six stops. `glsl/field_kit.glsl`
 // says what the shared rows hold; each design's file lists its own.
 
@@ -1966,118 +1949,6 @@ fn dot_field_looks() -> Vec<LiveLook> {
     ]
 }
 
-// ---------------------------------------------------------------- Night Lights
-
-#[derive(Clone, Copy)]
-enum NightLightsScene {
-    Road = 0,
-    /// The other shore of a bay.
-    Bay = 1,
-}
-
-#[derive(Clone, Copy)]
-enum NightLightsLens {
-    Round = 0,
-    /// Ovals, with a streak from side to side.
-    Squeezed = 1,
-}
-
-struct NightLights {
-    scene: NightLightsScene,
-    lens: NightLightsLens,
-    seed: f32,
-    lights: f32,
-    size: f32,
-    depth: f32,
-}
-
-const NIGHT_LIGHTS_LOOK: NightLights = NightLights {
-    scene: NightLightsScene::Road,
-    lens: NightLightsLens::Round,
-    seed: 10.0,
-    lights: 38.0,
-    size: 0.1,
-    depth: 0.9,
-};
-
-/// How far to the right the lights weigh, 0 to 1.
-const NIGHT_LIGHTS_SIDE: f32 = 0.75;
-
-fn night_lights(
-    id: &'static str,
-    name: &'static str,
-    colors: &'static [Stop],
-    props: NightLights,
-) -> LiveLook {
-    looped(
-        Looped {
-            id,
-            name,
-            period: 24.0,
-            still: 5.0,
-            seed: props.seed,
-            variant: [props.scene as i32 as f32, props.lens as i32 as f32],
-            colors,
-        },
-        [[props.lights, props.size, props.depth, NIGHT_LIGHTS_SIDE]],
-    )
-}
-
-fn night_lights_looks() -> Vec<LiveLook> {
-    vec![
-        night_lights(
-            "distant",
-            "Distant",
-            &[
-                (0.0, "#0a1426"),
-                (0.25, "#ff6a3a"),
-                (0.5, "#ffb765"),
-                (0.8, "#ffe2b0"),
-                (1.0, "#a9d4ff"),
-            ],
-            NightLights {
-                scene: NightLightsScene::Bay,
-                seed: 0.0,
-                lights: 60.0,
-                size: 0.05,
-                depth: 0.65,
-                ..NIGHT_LIGHTS_LOOK
-            },
-        ),
-        night_lights(
-            "anamorphic",
-            "Anamorphic",
-            &[
-                (0.0, "#03050a"),
-                (0.25, "#2f6fe0"),
-                (0.45, "#4fa8d8"),
-                (0.7, "#8fbcff"),
-                (1.0, "#ffe9cf"),
-            ],
-            NightLights {
-                lens: NightLightsLens::Squeezed,
-                seed: 2.0,
-                lights: 20.0,
-                size: 0.09,
-                depth: 0.65,
-                ..NIGHT_LIGHTS_LOOK
-            },
-        ),
-        night_lights(
-            "city",
-            "City",
-            &[
-                (0.0, "#090d18"),
-                (0.25, "#e02c18"),
-                (0.45, "#2fa58c"),
-                (0.7, "#ff9a35"),
-                (1.0, "#fff0d6"),
-            ],
-            NIGHT_LIGHTS_LOOK,
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2273,7 +2144,6 @@ mod tests {
             LiveBackgroundId::Smoke,
             LiveBackgroundId::Topography,
             LiveBackgroundId::DotField,
-            LiveBackgroundId::NightLights,
         ] {
             for look in looks(id) {
                 assert_eq!(look.rate, 1.0, "{id:?} {}: seconds", look.id);

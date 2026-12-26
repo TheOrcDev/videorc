@@ -46,7 +46,6 @@ pub const HORIZON: &str = looped_source!(6, "glsl/horizon.frag");
 pub const SMOKE: &str = looped_source!(4, "glsl/smoke.frag");
 pub const TOPOGRAPHY: &str = looped_source!(4, "glsl/topography.frag");
 pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
-pub const NIGHT_LIGHTS: &str = looped_source!(5, "glsl/night_lights.frag");
 
 /// A full-screen triangle; every full-screen pass uses it.
 pub const VERTEX: &str = "#version 300 es
@@ -101,7 +100,6 @@ pub enum LivePass {
     Smoke,
     Topography,
     DotField,
-    NightLights,
 }
 
 /// How a pass's fragments land in its target.
@@ -158,7 +156,6 @@ impl LivePass {
             Self::Smoke => LiveBackgroundId::Smoke,
             Self::Topography => LiveBackgroundId::Topography,
             Self::DotField => LiveBackgroundId::DotField,
-            Self::NightLights => LiveBackgroundId::NightLights,
         }
     }
 
@@ -183,8 +180,7 @@ impl LivePass {
             | Self::Horizon
             | Self::Smoke
             | Self::Topography
-            | Self::DotField
-            | Self::NightLights => "main",
+            | Self::DotField => "main",
             Self::DitherWave => "wave",
             Self::FerrofluidBound => "bound",
             Self::FerrofluidRender => "render",
@@ -272,7 +268,6 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
         LiveBackgroundId::Smoke => &[LivePass::Smoke],
         LiveBackgroundId::Topography => &[LivePass::Topography],
         LiveBackgroundId::DotField => &[LivePass::DotField],
-        LiveBackgroundId::NightLights => &[LivePass::NightLights],
     }
 }
 
@@ -292,7 +287,6 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Smoke => SMOKE,
         LiveBackgroundId::Topography => TOPOGRAPHY,
         LiveBackgroundId::DotField => DOT_FIELD,
-        LiveBackgroundId::NightLights => NIGHT_LIGHTS,
     }
 }
 

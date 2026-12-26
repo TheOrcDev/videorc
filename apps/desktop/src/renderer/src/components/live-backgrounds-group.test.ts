@@ -118,8 +118,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
       'horizon',
       'smoke',
       'topography',
-      'dot-field',
-      'night-lights'
+      'dot-field'
     ])
     const thumbnail = (id: string): string =>
       liveTile(id).querySelector('img')?.getAttribute('src') ?? ''
@@ -162,7 +161,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
     )!
     // happy-dom has no layout: pin the track recipe, which caps a row at five
     // (a track is at least a fifth of the row) and wraps narrower panes.
-    expect(liveGrid.children).toHaveLength(15)
+    expect(liveGrid.children).toHaveLength(14)
     expect(liveGrid.className).toContain(
       '[grid-template-columns:repeat(auto-fill,minmax(max(11rem,calc((100%_-_3rem)/5_-_1px)),1fr))]'
     )

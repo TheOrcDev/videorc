@@ -1159,7 +1159,6 @@ pub enum LiveBackgroundId {
     Smoke,
     Topography,
     DotField,
-    NightLights,
 }
 
 /// Calm runs at half the React Bits speed, Normal at the React Bits speed.

@@ -1,6 +1,6 @@
 //! Live backgrounds (plans 190 and 194): shaders behind the screen and camera,
-//! on every platform. Ten come from React Bits; Horizon, Smoke, Topography, Dot
-//! Field and Night Lights each draw one pass that repeats.
+//! on every platform. Ten come from React Bits; Horizon, Smoke, Topography
+//! and Dot Field each draw one pass that repeats.
 //!
 //! A live background is a bundled picture with a shader attached. The scene's
 //! `EffectiveSceneBackground.asset_id` names the look's poster
@@ -66,8 +66,7 @@ pub use guard::{GuardLevel, LiveBackgroundGuard};
 pub use looks::{
     ALL_LIVE_BACKGROUNDS, BASE_COLOR, FerrofluidCamera, GhostFibersInstances, LiveLook,
     UNIFORM_VEC4_COUNT, Uniforms, css_id, display_name, ferrofluid_camera, ferrofluid_look_camera,
-    ghost_fibers_instances, is_soft, look_or_first, looks, motion_factor, poster_asset_id,
-    uniforms,
+    ghost_fibers_instances, look_or_first, looks, motion_factor, poster_asset_id, uniforms,
 };
 pub use runtime::{
     CpuLiveFrame, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundRuntime,

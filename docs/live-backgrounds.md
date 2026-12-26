@@ -1,12 +1,12 @@
 # Live backgrounds
 
 A live background is an animated background behind your screen and camera
-(plan 190). Fifteen ship. Ten are from React Bits by David Haz: **Silk**,
+(plan 190). Fourteen ship. Ten are from React Bits by David Haz: **Silk**,
 **Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
 190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
-Fibers** (plan 194). Five are looped designs: **Horizon**, **Smoke**,
-**Topography**, **Dot Field** and **Night Lights**. Each has three looks. They
-are free for everyone, on macOS, Windows and Linux.
+Fibers** (plan 194). Four are looped designs: **Horizon**, **Smoke**,
+**Topography** and **Dot Field**. Each has three looks. They are free for
+everyone, on macOS, Windows and Linux.
 
 ## Using them
 
@@ -42,7 +42,6 @@ are free for everyone, on macOS, Windows and Linux.
 | Smoke         | Wisps, Low Fog, Incense           |
 | Topography    | Night Lines, Guide Glow, Graphite |
 | Dot Field     | Night Relief, Reeds, Drum Skin    |
-| Night Lights  | Distant, Anamorphic, City         |
 
 ## Where it moves, and where it shows a still
 
@@ -65,7 +64,7 @@ already exists, and says why in `CompositorStatus.liveBackground.reason`.
 | A software GPU (llvmpipe, SwiftShader)                       | No, the poster      | `software-gpu`                                                                                                                                                 |
 | Windows on WARP (no D3D11 session)                           | No, the poster      | `cpu-fallback`                                                                                                                                                 |
 | Linux without EGL/GLES or a usable render node               | No, the poster      | `no-gpu`, `quarantined-node`                                                                                                                                   |
-| Cloud show, talk show: Horizon to Night Lights               | No, the poster      | The room page can't draw these five yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                      |
+| Cloud show, talk show: Horizon to Dot Field                  | No, the poster      | The room page can't draw these four yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                      |
 | Vertical simulcast leg, ISO legs, Clean cut                  | No, as for pictures | Windows' vertical leg draws the poster; the others draw no background                                                                                          |
 
 ### Welcome screen
@@ -251,9 +250,11 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   - `u[1]` = the background's internal size and Dim;
   - `u[2..16]` = per-look constants.
 - `sizes.rs`: internal sizes and scratch:
-  - soft backgrounds render at most 1080 on the short side, Ferrofluid at
-    most 810 (its march is the costliest; owner call, plan 194);
-  - Line Waves, Dither, Topography and Dot Field render at full size;
+  - `max_short_side`: the longest short side each background renders at, above
+    which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
+    is the costliest; owner call, plan 194) and Horizon, 540 for Smoke, 1440
+    for Topography and Dot Field. Line Waves and Dither always render at full
+    size;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
     Dither's cell field, Ferrofluid's grid and Ghost Fibers' bloom chain.
 - `looks.rs` again, `period`: a looped design repeats after this many seconds
@@ -266,7 +267,7 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   source of truth. Metal and D3D11 run hand ports that must match golden
   grids rendered from these
   (`crates/videorc-backend/tests/fixtures/live-background-golden.json`).
-- `glsl/field_kit.glsl`: what the five looped designs share (loop, noise,
+- `glsl/field_kit.glsl`: what the four looped designs share (loop, noise,
   OKLab palette, sRGB). `glsl.rs` puts it before each of their files. Their
   ports are `looped.metal` and `looped.hlsl`, function by function in the same
   order.

@@ -31,9 +31,6 @@ import lineWavesSilk from '../assets/backgrounds/live-thumbs/live-line-waves-sil
 import liquidChromeGold from '../assets/backgrounds/live-thumbs/live-liquid-chrome-gold.webp'
 import liquidChromeMercury from '../assets/backgrounds/live-thumbs/live-liquid-chrome-mercury.webp'
 import liquidChromePolished from '../assets/backgrounds/live-thumbs/live-liquid-chrome-polished.webp'
-import nightLightsAnamorphic from '../assets/backgrounds/live-thumbs/live-night-lights-anamorphic.webp'
-import nightLightsCity from '../assets/backgrounds/live-thumbs/live-night-lights-city.webp'
-import nightLightsDistant from '../assets/backgrounds/live-thumbs/live-night-lights-distant.webp'
 import plasmaWaveEmber from '../assets/backgrounds/live-thumbs/live-plasma-wave-ember.webp'
 import plasmaWaveGlacier from '../assets/backgrounds/live-thumbs/live-plasma-wave-glacier.webp'
 import plasmaWavePlasma from '../assets/backgrounds/live-thumbs/live-plasma-wave-plasma.webp'
@@ -112,10 +109,7 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-topography-graphite': topographyGraphite,
   'live-dot-field-night-relief': dotFieldNightRelief,
   'live-dot-field-reeds': dotFieldReeds,
-  'live-dot-field-drum-skin': dotFieldDrumSkin,
-  'live-night-lights-distant': nightLightsDistant,
-  'live-night-lights-anamorphic': nightLightsAnamorphic,
-  'live-night-lights-city': nightLightsCity
+  'live-dot-field-drum-skin': dotFieldDrumSkin
 }
 
 /**

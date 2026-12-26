@@ -324,8 +324,7 @@ describe('proof surface live background library script', () => {
       'horizon',
       'smoke',
       'topography',
-      'dot-field',
-      'night-lights'
+      'dot-field'
     ])
     expect(renderJson).toBe(
       readFileSync(join(here, '../shared/live-backgrounds.render.generated.json'), 'utf8')

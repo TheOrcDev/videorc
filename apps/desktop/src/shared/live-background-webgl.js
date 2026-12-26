@@ -61,8 +61,7 @@
     horizon: true,
     smoke: true,
     topography: true,
-    'dot-field': true,
-    'night-lights': true
+    'dot-field': true
   }
 
   function roundHalfUp(value) {
@@ -74,9 +73,9 @@
     var background = findBackground(render, id)
     var width = Math.max(1, output[0])
     var height = Math.max(1, output[1])
-    var maxShortSide = id === 'ferrofluid' ? render.ferrofluidMaxShortSide : render.softMaxShortSide
-    var scale =
-      background && background.soft ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
+    // null draws at full size.
+    var maxShortSide = background && background.maxShortSide
+    var scale = maxShortSide ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
     if (level === 'half') scale *= 0.5
     return [Math.max(16, roundHalfUp(width * scale)), Math.max(16, roundHalfUp(height * scale))]
   }
