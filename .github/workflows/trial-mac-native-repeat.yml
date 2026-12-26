@@ -1,4 +1,4 @@
-# Trial, never merged: one real folder of the stop-hang trap (#3559), uploaded as a job would, so its content can be checked.
+# Trial, never merged: the 15 new live background looks (#3561) on a hosted Mac's Metal: the golden pictures, then the cost of every look.
 name: Trial Mac native repeat
 on:
   push:
@@ -6,25 +6,46 @@ on:
 permissions:
   contents: read
 jobs:
-  evidence:
+  metal:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 2ff6bb7692560bbfa8ef889e2dfaebd78abbed1d }
-      - uses: actions/setup-node@v4
-        with: { node-version: '24.6.0' }
-      - run: brew list ffmpeg@8 >/dev/null 2>&1 || brew install --quiet ffmpeg@8
-      - name: The trap's tests once, on their own temporary folder
+        with: { ref: 09be9312d1d44f24fbb0cf4ce647946669bd6bff }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        # Written to CARGO_HOME (not the repo) so it also covers the dev app's
+        # own `cargo run` in the sentinel. Release builds are untouched.
         run: |
-          mkdir -p "$RUNNER_TEMP/t"
-          TMPDIR="$RUNNER_TEMP/t" node --test --test-reporter=spec scripts/lib/stop-hang-trap.test.mjs | tail -9
-          mkdir -p "$RUNNER_TEMP/out"
-          find "$RUNNER_TEMP/t" -type d -name evidence -exec cp -R {} "$RUNNER_TEMP/out/" \;
-          find "$RUNNER_TEMP/out" -type f -exec ls -l {} \;
-      - uses: actions/upload-artifact@v4
-        with:
-          name: stop-hang-evidence
-          path: ${{ runner.temp }}/out
-          retention-days: 3
-          if-no-files-found: error
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+          cat "$HOME/.cargo/config.toml"
+          # At opt-level 0 the RPC dispatcher's unoptimized frame alone
+          # outgrows the 2 MiB default thread stack, so every test that calls
+          # it (and the sentinel backend's tokio workers) overflows. Give
+          # those threads the 8 MiB the macOS backend thread already gets
+          # (BACKEND_THREAD_STACK_BYTES); opt-level 2 builds need ~256 KiB.
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: rust, save-if: false }
+      - name: Compile
+        timeout-minutes: 90
+        run: cargo test -p videorc-backend --bin videorc-backend --no-run
+      - name: Golden pictures on Metal
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --nocapture --test-threads=1 live_background::metal::tests::golden_grids_match live_background::metal::tests::light_formats 2>&1 | tee golden.txt | grep -E 'device|golden|skipping|test result|panicked|FAILED' 
+          if grep -q "skipping: no Metal" golden.txt; then echo "no Metal here"; exit 1; fi
+          grep -q 'golden_grids_match_the_glsl_reference' golden.txt
+      - name: Cost of every look
+        if: ${{ !cancelled() }}
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --nocapture --test-threads=1 live_background::metal::tests::live_frame_gpu_times 2>&1 | tail -400
