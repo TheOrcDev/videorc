@@ -82,6 +82,8 @@ pub struct Hub {
     studio: Arc<Studio<BackendClient>>,
     runtime: tokio::runtime::Handle,
     quality: HashSet<String>,
+    /// The refused start the bell already lists.
+    start_refused_at: Option<std::time::Instant>,
     targets: BTreeMap<String, videorc_app_core::protocol::streaming::StreamTargetState>,
     legacy_actions: HashMap<(String, String), NoticeAction>,
     /// A saved clip's file by its entry key (`clip:<saveId>`), for the
@@ -224,6 +226,7 @@ impl Hub {
             studio,
             runtime,
             quality: HashSet::new(),
+            start_refused_at: None,
             targets: BTreeMap::new(),
             legacy_actions: HashMap::new(),
             clip_paths: HashMap::new(),
@@ -1124,6 +1127,61 @@ mod tests {
     use videorc_app_core::nav::PageId;
     use videorc_app_core::notices::NoticeAction;
     use videorc_kit::toast::{ToastData, ToastKind};
+
+    /// W259: a refused start said so in a toast that the next press took
+    /// away, and the bell knew nothing of it.
+    #[gpui::test]
+    fn a_refused_start_is_one_toast_and_stays_in_the_bell(cx: &mut gpui::TestAppContext) {
+        use super::{Delivery, Hub};
+        use gpui::AppContext as _;
+        use std::{cell::RefCell, rc::Rc};
+        use videorc_app_core::StartOutcome;
+        use videorc_app_core::notices::Effect;
+
+        // Refuses `session.start`, as everything else.
+        let backend = crate::test_backend::Counting::start("session.start", "none");
+        let hub = {
+            let _entered = backend.runtime.enter();
+            let handle = backend.runtime.handle().clone();
+            let (studio, state) = (backend.studio.clone(), backend.state.subscribe());
+            cx.new(|cx| Hub::new(studio, handle, state, None, cx))
+        };
+        let toasts = Rc::new(RefCell::new((0, 0)));
+        let counted = toasts.clone();
+        cx.update(|cx| {
+            cx.subscribe(&hub, move |_, delivery: &Delivery, _| match delivery {
+                Delivery::Press(_) => counted.borrow_mut().0 += 1,
+                Delivery::Store(Effect::Show { .. }) => counted.borrow_mut().1 += 1,
+                _ => {}
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        for tries in 1..=2 {
+            let outcome = backend
+                .runtime
+                .block_on(backend.studio.start_livestream(None));
+            assert!(matches!(outcome, StartOutcome::Refused { .. }));
+            cx.run_until_parked();
+            assert_eq!(
+                *toasts.borrow(),
+                (tries, 0),
+                "one toast a try, from the press"
+            );
+        }
+        backend.studio.dismiss_start_failure();
+        cx.run_until_parked();
+        hub.read_with(cx, |hub, _| {
+            let listed: Vec<_> = hub
+                .store
+                .snapshot()
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .filter(|title| title.starts_with("Couldn't"))
+                .collect();
+            assert_eq!(listed, ["Couldn't go live"]);
+        });
+    }
 
     /// Bug hunt 2026-12-19 #12: the bell hears a failed thumbnail upload,
     /// and its entry's Retry is a press the bell runs.

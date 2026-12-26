@@ -3633,6 +3633,32 @@ async fn a_second_record_joins_the_start_in_flight_and_the_click_is_timed() {
     assert!(latency.stop.is_none());
 }
 
+/// W259: the first press after a fresh install took 5.5 s to reach the
+/// engine, and its timeline said 3 s: the Record button never gave its time.
+#[tokio::test]
+async fn a_pressed_record_carries_the_time_of_the_press() {
+    let backend = Scripted::new();
+    let studio = studio_on(&backend);
+    studio.handle_event(ready()).await;
+    studio.set_test_pattern(true).await.unwrap();
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let pressed = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(3))
+        .expect("the computer has run for 3 s");
+    assert_eq!(studio.record_pressed(pressed).await, StartOutcome::Started);
+    let requested = backend.script.lock().unwrap().started_with[0]
+        .requested_at_ms
+        .expect("the request carries the press's time");
+    assert!(
+        requested.abs_diff(now_ms - 3_000) < 1_000,
+        "{requested} vs a press 3 s before {now_ms}"
+    );
+}
+
 // --- S3.5c: Go Live through its dialog ----------------------------------
 
 /// The accounts' announcement never validates them again: a validation

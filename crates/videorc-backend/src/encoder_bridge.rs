@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex, OnceLock};
 use std::thread;
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 #[cfg(any(test, debug_assertions))]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(any(test, debug_assertions))]
@@ -3107,6 +3107,10 @@ pub struct EncoderBridgeRecordingSession {
     terminal_failure: Arc<StdMutex<Option<String>>>,
     startup_ready: Option<oneshot::Receiver<std::result::Result<(), String>>>,
     preparation_deadline: Duration,
+    /// How long FFmpeg may take in all to open a pipe whose writer is ready
+    /// ([`Self::wait_for_slow_ffmpeg`]). `None` holds the whole start to
+    /// `preparation_deadline`.
+    pipe_open_deadline: Option<Duration>,
     /// The writer thread's start-step stamps (#1267), folded into the
     /// session's start timeline once the bridge is ready.
     startup_trace: Arc<BridgeStartupTrace>,
@@ -3327,15 +3331,66 @@ impl EncoderBridgeRecordingSession {
     }
 
     pub async fn wait_until_ready(&mut self) -> Result<()> {
-        let Some(startup_ready) = self.startup_ready.take() else {
+        let Some(mut startup_ready) = self.startup_ready.take() else {
             return Ok(());
         };
-        match tokio::time::timeout(self.preparation_deadline, startup_ready).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(message))) => bail!(message),
-            Ok(Err(_)) => bail!("Encoder bridge stopped before its first frame was ready"),
-            Err(_) => bail!("Encoder bridge first-frame priming timed out"),
+        let started = tokio::time::Instant::now();
+        let mut opened_after = None;
+        loop {
+            let waited = started.elapsed();
+            if opened_after.is_none() && self.startup_trace.has(RecordingStartPhase::BridgeFifoOpen)
+            {
+                opened_after = Some(waited);
+            }
+            let limit = self.startup_limit(opened_after);
+            if waited >= limit {
+                return Err(self.startup_timed_out(waited, opened_after));
+            }
+            let step = (limit - waited).min(STARTUP_WAIT_STEP);
+            match tokio::time::timeout(step, &mut startup_ready).await {
+                Ok(Ok(Ok(()))) => return Ok(()),
+                Ok(Ok(Err(message))) => bail!(message),
+                Ok(Err(_)) => bail!("Encoder bridge stopped before its first frame was ready"),
+                Err(_) => {}
+            }
         }
+    }
+
+    /// W259: on a busy computer Windows can need more than
+    /// [`PREPARATION_DEADLINE`] to load FFmpeg. With this the start waits for
+    /// an FFmpeg that still runs, and its first frame gets its full time from
+    /// the moment the pipe opened. An encoder that never reaches the pipe
+    /// ends the start as before.
+    pub fn wait_for_slow_ffmpeg(&mut self) {
+        self.pipe_open_deadline = Some(SLOW_FFMPEG_PIPE_DEADLINE);
+    }
+
+    /// How long the start may take in all, as far as it has come.
+    fn startup_limit(&self, opened_after: Option<Duration>) -> Duration {
+        match (self.pipe_open_deadline, opened_after) {
+            (Some(_), Some(opened_after)) => opened_after + self.preparation_deadline,
+            (Some(pipe), None) if self.startup_trace.at_pipe() => {
+                pipe.max(self.preparation_deadline)
+            }
+            _ => self.preparation_deadline,
+        }
+    }
+
+    /// The person reads [`RECORDER_SLOW_TO_START`]; the session log names the
+    /// step too.
+    fn startup_timed_out(&self, waited: Duration, opened_after: Option<Duration>) -> anyhow::Error {
+        let waited_ms = waited.as_millis();
+        let step = match opened_after {
+            Some(opened_after) => format!(
+                "no first frame after {waited_ms} ms, FFmpeg had opened the video pipe after {} ms",
+                opened_after.as_millis()
+            ),
+            None if self.startup_trace.at_pipe() => {
+                format!("FFmpeg had not opened the video pipe after {waited_ms} ms")
+            }
+            None => format!("the encoder was not ready after {waited_ms} ms"),
+        };
+        anyhow!(step).context(RECORDER_SLOW_TO_START)
     }
 
     #[cfg(test)]
@@ -3367,6 +3422,7 @@ impl EncoderBridgeRecordingSession {
                 terminal_failure: Arc::new(StdMutex::new(None)),
                 startup_ready: None,
                 preparation_deadline: PREPARATION_DEADLINE,
+                pipe_open_deadline: None,
                 startup_trace: Arc::default(),
                 bootstrap_reader: StdMutex::new(None),
                 fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -3836,6 +3892,17 @@ impl RecordingStartBarrierState {
 const PREPARATION_DEADLINE: Duration = Duration::from_secs(4);
 const FURTHER_ENCODER_DEADLINE: Duration = Duration::from_millis(1500);
 
+/// How long a slow FFmpeg may take to open the pipe (W259). The slowest that
+/// went on to record took 5.3 s. The first frame then has
+/// [`PREPARATION_DEADLINE`], and both fit in the 20 s Windows gives FFmpeg
+/// from its launch to its first output.
+const SLOW_FFMPEG_PIPE_DEADLINE: Duration = Duration::from_secs(12);
+/// How often a waiting start looks whether the pipe has opened.
+const STARTUP_WAIT_STEP: Duration = Duration::from_millis(100);
+
+/// What a start that ran out of time says in both apps.
+pub const RECORDER_SLOW_TO_START: &str = "The recorder took too long to start. This computer may be busy. Close other apps, then try again.";
+
 /// The computer runs no more video encoders at once: `MF_E_UNSUPPORTED_D3D_TYPE`,
 /// which NVIDIA's encoder answers past its session limit, and VideoToolbox's
 /// `kVTVideoEncoderNotAvailableNowErr`.
@@ -4246,6 +4313,7 @@ pub fn start_synthetic_recording_bridge(
         bootstrap_reader: StdMutex::new(bootstrap_reader),
         startup_ready: Some(startup_ready_rx),
         preparation_deadline,
+        pipe_open_deadline: None,
         startup_trace,
         fifo_path,
         writer: Some(writer),
@@ -4675,6 +4743,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
     };
     #[cfg(not(target_os = "windows"))]
     let mut barrier_start: Option<(Instant, Option<FedCompositorFrame>)> = None;
+    startup_trace.reach_pipe();
     let fifo = match open_recording_fifo_writer(&fifo_path, &stop, true) {
         Ok(fifo) => {
             startup_trace.stamp(RecordingStartPhase::BridgeFifoOpen);
@@ -11903,6 +11972,7 @@ mod tests {
             terminal_failure: Arc::new(StdMutex::new(None)),
             startup_ready: None,
             preparation_deadline: PREPARATION_DEADLINE,
+            pipe_open_deadline: None,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -12209,6 +12279,7 @@ mod tests {
             terminal_failure,
             startup_ready: None,
             preparation_deadline: PREPARATION_DEADLINE,
+            pipe_open_deadline: None,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -12432,6 +12503,7 @@ mod tests {
             terminal_failure,
             startup_ready: None,
             preparation_deadline: PREPARATION_DEADLINE,
+            pipe_open_deadline: None,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -14828,6 +14900,144 @@ mod tests {
         assert!(combined.active());
     }
 
+    type StartupReady = oneshot::Sender<std::result::Result<(), String>>;
+
+    /// A session whose writer the test plays: it reaches the pipe, opens it
+    /// and answers when the test says so.
+    fn starting_session() -> (
+        EncoderBridgeRecordingSession,
+        Arc<BridgeStartupTrace>,
+        StartupReady,
+    ) {
+        let (ready, startup_ready) = oneshot::channel();
+        let trace = Arc::<BridgeStartupTrace>::default();
+        let session = EncoderBridgeRecordingSession {
+            stop: Arc::new(AtomicBool::new(false)),
+            graceful_stop_at: None,
+            stop_catch_up: None,
+            iso_member: None,
+            terminal_failure: Arc::new(StdMutex::new(None)),
+            startup_ready: Some(startup_ready),
+            preparation_deadline: PREPARATION_DEADLINE,
+            pipe_open_deadline: None,
+            startup_trace: trace.clone(),
+            bootstrap_reader: StdMutex::new(None),
+            fifo_path: PathBuf::from("/nonexistent-test-fifo"),
+            writer: None,
+            diagnostics_task: None,
+            writer_events: None,
+            lifecycle: None,
+            #[cfg(target_os = "windows")]
+            d3d11_input: None,
+        };
+        (session, trace, ready)
+    }
+
+    /// Runs the wait with a writer that opens its pipe and has its first
+    /// frame at these times, and says how long the wait took.
+    async fn wait_for_start(
+        mut session: EncoderBridgeRecordingSession,
+        trace: Arc<BridgeStartupTrace>,
+        ready: StartupReady,
+        opens_ms: Option<u64>,
+        first_frame_ms: Option<u64>,
+    ) -> (Result<()>, u128) {
+        let started = tokio::time::Instant::now();
+        let writer = async move {
+            if let Some(at) = opens_ms {
+                tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+                trace.stamp(RecordingStartPhase::BridgeFifoOpen);
+            }
+            match first_frame_ms {
+                Some(at) => {
+                    tokio::time::sleep_until(started + Duration::from_millis(at)).await;
+                    let _ = ready.send(Ok(()));
+                }
+                None => std::future::pending::<()>().await,
+            }
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = session.wait_until_ready() => result,
+            () = writer => unreachable!("the writer never ends"),
+        };
+        (result, started.elapsed().as_millis())
+    }
+
+    /// W259: a Windows 11 computer under load needed more than 4 s to load
+    /// FFmpeg, and the first recording was refused though FFmpeg still ran.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_waits_for_an_ffmpeg_that_is_slow_to_open_the_pipe() {
+        for (opens, first_frame) in [(5_300, 5_400), (3_950, 4_050), (10_000, 13_900)] {
+            let (mut session, trace, ready) = starting_session();
+            session.wait_for_slow_ffmpeg();
+            trace.reach_pipe();
+            let (result, waited) =
+                wait_for_start(session, trace, ready, Some(opens), Some(first_frame)).await;
+            result.expect("the recording starts");
+            assert_eq!(waited, u128::from(first_frame));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_runs_out_of_time_says_so_and_logs_the_step() {
+        // (at the pipe, waits for a slow FFmpeg, opens at, ends at, the step).
+        // The pipe opens between two looks, so the look that sees it is known.
+        for (at_pipe, slow, opens, ends, step) in [
+            (
+                true,
+                true,
+                None,
+                12_000,
+                "FFmpeg had not opened the video pipe after 12000 ms",
+            ),
+            (
+                true,
+                true,
+                Some(10_950),
+                15_000,
+                "no first frame after 15000 ms, FFmpeg had opened the video pipe after 11000 ms",
+            ),
+            (
+                false,
+                true,
+                None,
+                4_000,
+                "the encoder was not ready after 4000 ms",
+            ),
+            (
+                true,
+                false,
+                None,
+                4_000,
+                "FFmpeg had not opened the video pipe after 4000 ms",
+            ),
+            (
+                true,
+                false,
+                Some(2_950),
+                4_000,
+                "no first frame after 4000 ms, FFmpeg had opened the video pipe after 3000 ms",
+            ),
+        ] {
+            let (mut session, trace, ready) = starting_session();
+            if slow {
+                session.wait_for_slow_ffmpeg();
+            }
+            if at_pipe {
+                trace.reach_pipe();
+            }
+            let (result, waited) = wait_for_start(session, trace, ready, opens, None).await;
+            let error = result.expect_err("the start is refused");
+            assert_eq!(waited, ends, "{step}");
+            assert_eq!(error.to_string(), RECORDER_SLOW_TO_START);
+            assert_eq!(
+                format!("{error:#}"),
+                format!("{RECORDER_SLOW_TO_START}: {step}")
+            );
+        }
+    }
+
     #[test]
     fn recording_session_exposes_the_first_terminal_bridge_failure() {
         let terminal_failure = Arc::new(StdMutex::new(None));
@@ -14839,6 +15049,7 @@ mod tests {
             terminal_failure: terminal_failure.clone(),
             startup_ready: None,
             preparation_deadline: PREPARATION_DEADLINE,
+            pipe_open_deadline: None,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: std::env::temp_dir().join(format!(

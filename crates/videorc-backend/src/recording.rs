@@ -1987,6 +1987,21 @@ const fn defers_ffmpeg_output_startup_proof(output: EncoderBridgeVideoOutput) ->
     }
 }
 
+/// W259: whether a start gives a slow FFmpeg more time to open its pipes.
+/// Windows only, where a busy computer was seen to need more than 5 s. Not
+/// with separate files: their members set the take's clock before they open
+/// their pipes, so a long wait would cost the take its first seconds. Not for
+/// Clips or the performance check either, which nobody waits for and which
+/// would hold up a Record.
+const fn start_waits_for_slow_ffmpeg(
+    windows: bool,
+    separate_files: bool,
+    replay_only: bool,
+    performance_check: bool,
+) -> bool {
+    windows && !separate_files && !replay_only && !performance_check
+}
+
 /// `deadline` is absolute from `started_at` (the process spawn); see
 /// [`ffmpeg_output_startup_deadline`] for its value per input topology.
 async fn wait_for_ffmpeg_output_startup(
@@ -8468,6 +8483,15 @@ async fn start_session_with_timeline(
                 return Err(error);
             }
         };
+        let waits_for_slow_ffmpeg = start_waits_for_slow_ffmpeg(
+            cfg!(target_os = "windows"),
+            source_iso_start_barrier.is_some(),
+            replay_only,
+            params.purpose.is_performance_check(),
+        );
+        if waits_for_slow_ffmpeg && let Some(bridge) = recording_bridge.as_mut() {
+            bridge.wait_for_slow_ffmpeg();
+        }
         let mut stream_bridge = None;
         let bridge_startup = async {
             stream_bridge = match (
@@ -8530,6 +8554,10 @@ async fn start_session_with_timeline(
                 .as_mut()
                 .expect("recording bridge was just started");
             if let Some(stream_bridge) = stream_bridge.as_mut() {
+                // FFmpeg opens this pipe after the recording's.
+                if waits_for_slow_ffmpeg {
+                    stream_bridge.wait_for_slow_ffmpeg();
+                }
                 let _ = tokio::try_join!(
                     recording_bridge.wait_until_ready(),
                     stream_bridge.wait_until_ready()
@@ -36733,9 +36761,8 @@ mod tests {
     #[tokio::test]
     async fn an_ffmpeg_that_exits_during_bridge_priming_fails_the_start_at_once_with_its_reason() {
         let (mut process, progress) = capture_process_rejecting_an_argument();
-        // Priming never resolves here; for real it would wait out its 4 s
-        // deadline and report only "Encoder bridge first-frame priming timed
-        // out".
+        // Priming never resolves here; for real it would wait out its
+        // deadline and report only that the recorder was slow.
         let (origin, error) = timeout(
             Duration::from_secs(2),
             process.prime_bridges(&progress, std::future::pending()),
@@ -36785,6 +36812,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_windows_record_or_go_live_waits_for_a_slow_ffmpeg() {
+        assert!(start_waits_for_slow_ffmpeg(true, false, false, false));
+        for (windows, separate_files, replay_only, performance_check) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(!start_waits_for_slow_ffmpeg(
+                windows,
+                separate_files,
+                replay_only,
+                performance_check
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn bridge_priming_keeps_its_own_result_while_ffmpeg_runs() {
         let mut command = long_running_capture_command();
@@ -36802,7 +36847,7 @@ mod tests {
         let (origin, error) = process
             .prime_bridges(&progress, async {
                 Err(anyhow::anyhow!(
-                    "Encoder bridge first-frame priming timed out"
+                    "Could not open recording encoder bridge FIFO"
                 ))
             })
             .await
@@ -36810,7 +36855,7 @@ mod tests {
         assert_eq!(origin, PublishedSessionStartFailureOrigin::EncoderBridge);
         assert_eq!(
             format!("{error:#}"),
-            "Encoder bridge first-frame priming timed out"
+            "Could not open recording encoder bridge FIFO"
         );
 
         process.terminate_and_reap_before_fifo_writer_join().await;
