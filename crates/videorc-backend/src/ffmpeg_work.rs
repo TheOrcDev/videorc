@@ -136,6 +136,26 @@ impl FfmpegWorkCoordinator {
         }
     }
 
+    /// Returns once no recording or livestream holds the capture or waits for
+    /// it. A buffer-only session's light permit is not waited for.
+    #[cfg(any(target_os = "windows", test))]
+    pub async fn wait_until_capture_released(&self) {
+        loop {
+            // Registered before the state is read, so a release in between is
+            // never missed.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let state = self.state.lock().expect("ffmpeg work state poisoned");
+                if state.captures == 0 && state.capture_waiting == 0 {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
     pub fn begin_finalizing(self: &Arc<Self>) -> FinalizingPermit {
         {
             let mut state = self.state.lock().expect("ffmpeg work state poisoned");
