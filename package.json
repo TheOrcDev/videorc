@@ -300,6 +300,7 @@
     "smoke:scene-presets": "node scripts/smoke-scene-presets-app.mjs",
     "smoke:smart-scenes": "node scripts/smoke-smart-scenes-app.mjs",
     "smoke:hide-screen:windows": "node scripts/smoke-hide-screen-windows-app.mjs",
+    "smoke:hide-screen:linux": "node scripts/smoke-hide-screen-linux.mjs",
     "smoke:virtual-camera": "node scripts/smoke-virtual-camera.mjs",
     "smoke:status-item": "node scripts/smoke-status-item.mjs",
     "smoke:recording-studio": "node scripts/smoke-recording-studio.mjs",
