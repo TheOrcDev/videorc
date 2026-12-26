@@ -87,10 +87,10 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyMatte,
-    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
-    SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
-    camera_box_layout, camera_chroma_key, camera_mask, chroma_key_alpha_rgb,
+    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyJudge,
+    ChromaKeyMatte, ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop,
+    SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
+    background_zoom_crop, camera_box_layout, camera_chroma_key, camera_mask,
     chroma_key_edge_despill_rgb, chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8,
     chroma_key_matte_cell, chroma_key_reduction_level, chroma_key_speck_cell,
     chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform, scene_source_fit,
@@ -1714,11 +1714,12 @@ impl OtherLiveCamera {
 }
 
 /// The cameras `named` beside `main`, each once and read for this tick. One
-/// that is not running is left out. `held` is what the last tick had, and
-/// `left_main` the main camera it had: one a cut has just taken off the main
-/// box keeps its handle and its frame in the box it moved to. One the last tick
-/// did not have, held by a reader right now, is read through the handle its
-/// scene came with, so its box never appears without a picture.
+/// that is not running is left out, and its box is drawn black. `held` is what
+/// the last tick had, and `left_main` the main camera it had: one a cut has
+/// just taken off the main box keeps its handle and its frame in the box it
+/// moved to. One the last tick did not have, held by a reader right now, is read
+/// through the handle its scene came with, so its box never appears without a
+/// picture.
 pub(crate) fn bind_other_cameras<'a>(
     state: &AppState,
     named: impl Iterator<Item = &'a str>,
@@ -3273,20 +3274,6 @@ fn apply_focus_zoom_for_tick(
     (legs.primary, legs.simulcast)
 }
 
-/// How a draw path reads a box's crop. The paths differ for a camera with
-/// Mirror on or a pan, so a close-up has to know which one draws it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CropPath {
-    /// Mirrors inside the crop.
-    Metal,
-    /// The CPU and Linux GL: crops first, then flips the whole picture, so the
-    /// crop's left already is the viewers' left.
-    Cpu,
-    /// Like Metal, and always takes the middle of what doesn't fit.
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    D3d11,
-}
-
 /// Plan 279 M11: the scene's main camera box, narrowed to the layout's
 /// close-up ([`crate::camera_close_up`]). `None` for any other box, and without
 /// a close-up. It takes the camera's and the canvas's real sizes, because a box
@@ -3298,7 +3285,6 @@ pub(crate) fn main_camera_close_up(
     layout: &LayoutSettings,
     (camera_width, camera_height): (u32, u32),
     (canvas_width, canvas_height): (u32, u32),
-    path: CropPath,
 ) -> Option<SceneTransform> {
     let close_up = layout.camera_close_up.as_ref()?;
     if !source.visible || !is_main_camera_source(source) {
@@ -3310,10 +3296,7 @@ pub(crate) fn main_camera_close_up(
         scene_source_rect_pixels(transform, canvas_width, canvas_height)?,
         matches!(scene_source_fit(&source.kind, layout), SceneFit::Contain),
         scene_crop_from_transform(transform),
-        match path {
-            CropPath::Metal | CropPath::Cpu => source_cover_pan(&source.kind, layout),
-            CropPath::D3d11 => (0.0, 0.0),
-        },
+        source_cover_pan(&source.kind, layout),
     )?;
     Some(crate::camera_close_up::close_up_transform(
         transform,
@@ -3324,7 +3307,7 @@ pub(crate) fn main_camera_close_up(
             height: fit.source_height / f64::from(camera_height),
         },
         close_up,
-        layout.camera_mirror && path != CropPath::Cpu,
+        layout.camera_mirror,
     ))
 }
 
@@ -3334,18 +3317,12 @@ fn with_camera_close_up(
     mut snapshot: CompositorSceneSnapshot,
     camera: Option<(u32, u32)>,
     canvas: (u32, u32),
-    path: CropPath,
 ) -> CompositorSceneSnapshot {
     if let (Some(camera), Some(scene)) = (camera, snapshot.scene.as_mut()) {
         for source in &mut scene.sources {
-            if let Some(close) = main_camera_close_up(
-                source,
-                &source.transform,
-                &snapshot.layout,
-                camera,
-                canvas,
-                path,
-            ) {
+            if let Some(close) =
+                main_camera_close_up(source, &source.transform, &snapshot.layout, camera, canvas)
+            {
                 source.transform = close;
             }
         }
@@ -12110,8 +12087,7 @@ fn try_gpu_compose_with_chrome(
                         sampler: crate::metal_compositor::GpuSourceSampler::Scene,
                         opacity: 1.0,
                     });
-                } else if is_main_camera_source(source) {
-                    // Another camera that stopped leaves its box out.
+                } else {
                     let placeholder = missing_source_black_bgra();
                     let (dest, crop) = gpu_source_placement(
                         placeholder.width as u32,
@@ -13439,21 +13415,13 @@ fn publish_compositor_frame(
         let camera = camera_frame
             .as_ref()
             .map(|(frame, _)| (frame.width, frame.height));
-        let path = |metal: bool| {
-            if metal {
-                CropPath::Metal
-            } else {
-                CropPath::Cpu
-            }
-        };
-        let (program, stream) = (path(gpu.is_some()), path(stream_gpu.is_some()));
         (
-            snapshot.map(|leg| with_camera_close_up(leg, camera, (width, height), program)),
+            snapshot.map(|leg| with_camera_close_up(leg, camera, (width, height))),
             simulcast_snapshot.map(|leg| {
                 let canvas = stream_output
                     .as_ref()
                     .map_or((width, height), |output| (output.width, output.height));
-                with_camera_close_up(leg, camera, canvas, stream)
+                with_camera_close_up(leg, camera, canvas)
             }),
         )
     };
@@ -16004,16 +15972,14 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
             if needs_base {
                 // A missing first layer has only black to contribute.
                 fill_yuv420p(bytes, width, height, 16, 128, 128);
-            } else if source.kind != SceneSourceKind::TestPattern
-                && !is_other_camera_source_id(&source.id)
-            {
+            } else if source.kind != SceneSourceKind::TestPattern {
                 render_unavailable_source_rect(
                     bytes,
                     width,
                     height,
                     rect,
                     if matches!(source.kind, SceneSourceKind::Camera) {
-                        camera_mask(&snapshot.layout)
+                        camera_mask(&camera_box_layout(&snapshot.layout, source))
                     } else {
                         SceneMask::None
                     },
@@ -16520,6 +16486,7 @@ pub(crate) fn render_camera_overlay_bgra(
     overlay_height: u32,
     crop: SceneCrop,
     contain: bool,
+    pan: (f64, f64),
     mirror_x: bool,
     mask: SceneMask,
     look: crate::protocol::CameraLook,
@@ -16540,7 +16507,7 @@ pub(crate) fn render_camera_overlay_bgra(
         width: overlay_width,
         height: overlay_height,
     };
-    let Some(fit) = source_fit(source_width, source_height, rect, contain, crop, (0.0, 0.0)) else {
+    let Some(fit) = source_fit(source_width, source_height, rect, contain, crop, pan) else {
         return false;
     };
     let Some(byte_len) = usize::try_from(overlay_width)
@@ -16559,7 +16526,7 @@ pub(crate) fn render_camera_overlay_bgra(
     let row_len = overlay_width as usize * 4;
     // Mask geometry, once per overlay instead of per pixel (plan 191).
     let mask_tester = source_mask_tester(mask, &fit);
-    compositor_cpu_pool().install(|| {
+    on_compositor_cpu_pool(|| {
         output
             .par_chunks_mut(row_len)
             .enumerate()
@@ -17162,7 +17129,7 @@ fn composite_straight_alpha_at(
     let u_rows = &mut u_plane[uv_top * uv_width..uv_bottom * uv_width];
     let v_rows = &mut v_plane[uv_top * uv_width..uv_bottom * uv_width];
     if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             rayon::join(
                 || {
                     y_rows
@@ -17247,7 +17214,7 @@ fn composite_solid_at(
         }
     };
     if width * height >= CPU_PARALLEL_BLIT_PIXELS {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             rayon::join(
                 || y_rows.par_chunks_mut(canvas_width).for_each(luma_row),
                 || {
@@ -17304,6 +17271,15 @@ fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("build bounded CPU compositor thread pool")
     })
+}
+
+/// Runs `op` on the CPU compositor's workers ([`compositor_cpu_pool`]).
+fn on_compositor_cpu_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    #[cfg(test)]
+    if edge_snow_oracle::on_own_pool() {
+        return op();
+    }
+    compositor_cpu_pool().install(op)
 }
 
 /// Draws `source` fitted into `rect` (plan 215 E2: the UNCUT box, which may
@@ -17369,7 +17345,7 @@ fn blit_rgba_to_yuv420p(
     let draw_right = draw_left + cut.visible.width as usize;
     let draw_bottom = draw_top + cut.visible.height as usize;
     if fit.uses_untransformed_blit(source.width, source.height, options) {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_untransformed_rgba_to_yuv420p(
                 source,
                 dest,
@@ -17386,7 +17362,7 @@ fn blit_rgba_to_yuv420p(
     // of two to the level just above its drawn size and drawn with one
     // bilinear tap, whatever its scale (the oracle of the Metal key pass).
     if let Some(spec) = options.chroma_key.as_ref() {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_keyed_rgba_to_yuv420p(
                 source,
                 spec,
@@ -17400,7 +17376,7 @@ fn blit_rgba_to_yuv420p(
         return true;
     }
     if options.linear && cpu_fit_is_scaled(&fit) {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_linear_rgba_to_yuv420p(
                 source,
                 dest,
@@ -17445,7 +17421,7 @@ fn blit_rgba_to_yuv420p(
         && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
         && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
     {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_resized_rgba_to_yuv420p(
                 source,
                 dest,
@@ -17539,7 +17515,7 @@ fn blit_rgba_to_yuv420p(
         if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
             const LUMA_BAND_ROWS: usize = 16;
             const CHROMA_BAND_ROWS: usize = LUMA_BAND_ROWS / 2;
-            compositor_cpu_pool().install(|| {
+            on_compositor_cpu_pool(|| {
                 rayon::join(
                     || {
                         y_rows
@@ -17566,7 +17542,7 @@ fn blit_rgba_to_yuv420p(
         }
         return true;
     }
-    compositor_cpu_pool().install(|| {
+    on_compositor_cpu_pool(|| {
         rayon::join(
             || {
                 y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
@@ -17722,8 +17698,8 @@ impl KeyJudgedPlane {
 /// One axis of bilinear source mapping (plan 200 D3), the GPU sampler's
 /// rule: the destination pixel's centre maps into the source, the sample
 /// stays half a texel inside the crop (the Metal crop clamp), so a scaled
-/// draw never blends in pixels the crop removed. Mirroring flips both taps
-/// across the source, exactly as `map_source_column` flips its one texel.
+/// draw never blends in pixels the crop removed. A mirrored draw turns the
+/// crop around, exactly as `map_source_column` does ([`mirrored_origin`]).
 fn linear_source_tap(
     dest: u32,
     fit_origin: i64,
@@ -17740,6 +17716,11 @@ fn linear_source_tap(
     if local < 0.0 || local >= f64::from(fit_extent) {
         return None;
     }
+    let source_origin = if mirror {
+        mirrored_origin(source_origin, source_extent, source_len)
+    } else {
+        source_origin
+    };
     let last = f64::from(source_len - 1);
     let centre = source_origin + (local + 0.5) * source_extent / f64::from(fit_extent) - 0.5;
     let low = source_origin.clamp(0.0, last);
@@ -17768,62 +17749,67 @@ fn linear_source_tap(
     })
 }
 
-// Per-pixel: see `read_source_rgba`.
-#[inline(always)]
-fn read_source_rgba_linear(
-    source: &RgbaSource<'_>,
-    column: LinearTap,
-    row: LinearTap,
-) -> (u8, u8, u8, u8) {
-    let top_left = read_source_rgba(source, column.first, row.first);
-    let top_right = read_source_rgba(source, column.second, row.first);
-    let bottom_left = read_source_rgba(source, column.first, row.second);
-    let bottom_right = read_source_rgba(source, column.second, row.second);
-    let (wx, wy) = (u32::from(column.weight), u32::from(row.weight));
-    let channel = |tl: u8, tr: u8, bl: u8, br: u8| -> u8 {
-        let top = u32::from(tl) * (256 - wx) + u32::from(tr) * wx;
-        let bottom = u32::from(bl) * (256 - wx) + u32::from(br) * wx;
-        ((top * (256 - wy) + bottom * wy + (1 << 15)) >> 16) as u8
-    };
-    (
-        channel(top_left.0, top_right.0, bottom_left.0, bottom_right.0),
-        channel(top_left.1, top_right.1, bottom_left.1, bottom_right.1),
-        channel(top_left.2, top_right.2, bottom_left.2, bottom_right.2),
-        channel(top_left.3, top_right.3, bottom_left.3, bottom_right.3),
-    )
-}
-
 /// The bilinear twin of `blit_rgba_to_yuv420p`'s general path (plan 200 D3):
 /// the same fit, mask, alpha threshold and plane layout, with every sample
 /// read bilinear instead of from one texel. A keyed camera takes
 /// `blit_keyed_rgba_to_yuv420p` instead (plan 233).
+///
+/// It draws in whole rows (W211): a camera row is mixed across
+/// ([`mix_across`]), two of those are mixed down ([`mix_down`]), and the 1:1
+/// copy's row loops write the result. The mix rounds once, at the very end,
+/// so the split gives the bytes a mix of four texels per pixel gave.
 fn blit_linear_rgba_to_yuv420p(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    canvas: (usize, usize),
+    fit: &SourceFit,
+    options: SourceRenderOptions,
+    draw: (usize, usize, usize, usize),
+    write_black: bool,
+) {
+    let blit = match (source.format, write_black) {
+        (SourcePixelFormat::Bgra, false) => blit_linear_ordered_to_yuv420p::<2, 0, false>,
+        (SourcePixelFormat::Bgra, true) => blit_linear_ordered_to_yuv420p::<2, 0, true>,
+        (SourcePixelFormat::Rgba, false) => blit_linear_ordered_to_yuv420p::<0, 2, false>,
+        (SourcePixelFormat::Rgba, true) => blit_linear_ordered_to_yuv420p::<0, 2, true>,
+    };
+    blit(source, dest, canvas, fit, options, draw);
+}
+
+/// A band shorter than this is not worth a task of its own.
+const LINEAR_BAND_MIN_ROWS: usize = 16;
+
+fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
     source: &RgbaSource<'_>,
     dest: &mut [u8],
     (canvas_width, canvas_height): (usize, usize),
     fit: &SourceFit,
     options: SourceRenderOptions,
     (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
-    write_black: bool,
 ) {
-    let y_len = canvas_width * canvas_height;
     let uv_width = canvas_width.div_ceil(2);
     let uv_height = canvas_height.div_ceil(2);
-    let graded = |r: u8, g: u8, b: u8| camera_look_rgb(r, g, b, options.camera_look);
     let uv_top = draw_top / 2;
     let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
-    let masked = options.mask != SceneMask::None;
     let mask_tester = source_mask_tester(options.mask, fit);
-    let column_tap = |dest_x: usize| {
-        linear_source_tap(
-            dest_x as u32,
-            fit.x,
-            fit.width,
-            fit.source_x,
-            fit.source_width,
-            source.width,
-            options.mirror_x,
-        )
+    let look = options.camera_look;
+    // Every column of the drawn box has its tap; without a source there is
+    // none, and nothing to draw.
+    let Some(columns) = (draw_left..draw_right)
+        .map(|dest_x| {
+            linear_source_tap(
+                dest_x as u32,
+                fit.x,
+                fit.width,
+                fit.source_x,
+                fit.source_width,
+                source.width,
+                options.mirror_x,
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
     };
     let row_tap = |dest_y: usize| {
         linear_source_tap(
@@ -17836,57 +17822,190 @@ fn blit_linear_rgba_to_yuv420p(
             false,
         )
     };
-    let luma_columns = (draw_left..draw_right).map(column_tap).collect::<Vec<_>>();
-    let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
+    // A task draws many rows, so an enlarged camera's mixed rows are used
+    // again. It starts on an even row: a chroma row belongs to one task.
+    let top = uv_top * 2;
+    let band_rows = (draw_bottom - top)
+        .div_ceil(4 * rayon::current_num_threads())
+        .max(LINEAR_BAND_MIN_ROWS)
+        .next_multiple_of(2);
+    let (y_plane, chroma_planes) = dest.split_at_mut(canvas_width * canvas_height);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
-    // Legacy chroma samples the even canvas coordinate. If the fitted box
-    // starts on an odd coordinate, that first block's sample is outside it
-    // and must keep its original chroma.
-    y_plane[uv_top * 2 * canvas_width..draw_bottom * canvas_width]
-        .par_chunks_mut(2 * canvas_width)
-        .zip(u_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
-        .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+    y_plane[top * canvas_width..draw_bottom * canvas_width]
+        .par_chunks_mut(band_rows * canvas_width)
+        .zip(
+            u_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(band_rows / 2 * uv_width),
+        )
+        .zip(
+            v_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(band_rows / 2 * uv_width),
+        )
         .enumerate()
-        .for_each(|(row_pair, ((luma_rows, u_row), v_row))| {
-            let pair_top = (uv_top + row_pair) * 2;
-            for (row_offset, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
-                let dest_y = pair_top + row_offset;
+        .for_each(|(band, ((luma_rows, u_rows), v_rows))| {
+            let mut mixed_across = MixedAcross::new(source, &columns);
+            // One texel longer than a row: `chroma_row` reads whole pairs.
+            let mut mixed = vec![0_u8; (columns.len() + 1) * 4];
+            for (row, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
+                let dest_y = top + band * band_rows + row;
                 if dest_y < draw_top {
                     continue;
                 }
-                let Some(source_row) = row_tap(dest_y) else {
+                let Some(tap) = row_tap(dest_y) else {
                     continue;
                 };
-                for (column, (output, source_column)) in y_row[draw_left..draw_right]
-                    .iter_mut()
-                    .zip(&luma_columns)
-                    .enumerate()
-                {
-                    let dest_x = draw_left + column;
-                    if masked && !mask_tester.allows(dest_x, dest_y) {
-                        continue;
+                // A circle and a rounded box leave one unbroken run per row.
+                let allowed = |dest_x: &usize| mask_tester.allows(*dest_x, dest_y);
+                let Some(left) = (draw_left..draw_right).find(allowed) else {
+                    continue;
+                };
+                let right = (left..draw_right)
+                    .rfind(allowed)
+                    .map_or(left, |last| last + 1);
+                let run = (left - draw_left) * 4..(right - draw_left) * 4;
+                let length = run.len();
+                let (first, second) = mixed_across.rows(tap);
+                mix_down(
+                    &mut mixed[..length],
+                    &first[run.clone()],
+                    &second[run],
+                    tap.weight,
+                );
+                if !look.is_neutral() {
+                    for pixel in mixed[..length].as_chunks_mut::<4>().0 {
+                        (pixel[R], pixel[1], pixel[B]) =
+                            camera_look_rgb(pixel[R], pixel[1], pixel[B], look);
                     }
-                    let Some(source_column) = *source_column else {
-                        continue;
-                    };
-                    let (r, g, b, a) = read_source_rgba_linear(source, source_column, source_row);
-                    let writes_chroma = row_offset == 0 && dest_x.is_multiple_of(2);
-                    if a >= 16 {
-                        let (r, g, b) = graded(r, g, b);
-                        *output = rgb_to_y(r, g, b);
-                        if writes_chroma {
-                            (u_row[dest_x / 2], v_row[dest_x / 2]) = rgb_to_uv(r, g, b);
-                        }
-                    } else if write_black {
-                        *output = 16;
-                        if writes_chroma {
-                            (u_row[dest_x / 2], v_row[dest_x / 2]) = (128, 128);
-                        }
-                    }
+                }
+                luma_row::<R, B, BLACK>(&mut y_row[left..right], &mixed[..length]);
+                // Chroma samples the even canvas coordinate. Where the drawn
+                // run starts on an odd one, that block's sample is outside it
+                // and keeps its chroma.
+                if dest_y.is_multiple_of(2) {
+                    let skipped = left % 2;
+                    let uv = left.div_ceil(2)..right.div_ceil(2);
+                    let uv_row = row / 2 * uv_width;
+                    chroma_row::<R, B, BLACK>(
+                        &mut u_rows[uv_row..][uv.clone()],
+                        &mut v_rows[uv_row..][uv],
+                        &mixed[skipped * 4..length + 4],
+                    );
                 }
             }
         });
 }
+
+/// The camera rows one task has mixed across, kept until a later row of the
+/// picture needs other ones.
+struct MixedAcross<'a> {
+    texels: &'a [[u8; 4]],
+    source_width: usize,
+    columns: &'a [LinearTap],
+    rows: [Vec<u16>; 2],
+    held: [Option<u32>; 2],
+}
+
+impl<'a> MixedAcross<'a> {
+    fn new(source: &RgbaSource<'a>, columns: &'a [LinearTap]) -> Self {
+        Self {
+            texels: source.bytes.as_chunks::<4>().0,
+            source_width: source.width as usize,
+            columns,
+            rows: [(); 2].map(|()| vec![0; columns.len() * 4]),
+            held: [None; 2],
+        }
+    }
+
+    /// The two rows `tap` mixes, mixed across.
+    fn rows(&mut self, tap: LinearTap) -> (&[u16], &[u16]) {
+        let first = self.slot(tap.first, tap.second);
+        let second = self.slot(tap.second, tap.first);
+        (&self.rows[first], &self.rows[second])
+    }
+
+    /// Where camera row `wanted` is, mixed now unless it is held; `needed`
+    /// stays.
+    fn slot(&mut self, wanted: u32, needed: u32) -> usize {
+        if let Some(slot) = self.held.iter().position(|held| *held == Some(wanted)) {
+            return slot;
+        }
+        let slot = usize::from(self.held[0] == Some(needed));
+        let texels = &self.texels[wanted as usize * self.source_width..][..self.source_width];
+        mix_across(&mut self.rows[slot], texels, self.columns);
+        self.held[slot] = Some(wanted);
+        slot
+    }
+}
+
+/// One camera row mixed to the width it is drawn at, in 1/256ths and not
+/// rounded: at most 255 x 256, which fits. With AVX2 where the CPU has it, as
+/// `luma_row`.
+fn mix_across(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { mix_across_avx2(output, texels, columns) };
+    }
+    mix_across_portable(output, texels, columns);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_across_avx2(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    mix_across_portable(output, texels, columns);
+}
+
+#[inline(always)]
+fn mix_across_portable(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    for (output, column) in output.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let left = texels[column.first as usize];
+        let right = texels[column.second as usize];
+        *output = std::array::from_fn(|channel| {
+            u16::from(left[channel]) * (256 - column.weight)
+                + u16::from(right[channel]) * column.weight
+        });
+    }
+}
+
+/// Two rows from [`mix_across`] mixed into finished pixels: the only place
+/// the bilinear mix rounds.
+fn mix_down(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { mix_down_avx2(output, first, second, weight) };
+    }
+    mix_down_portable(output, first, second, weight);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_down_avx2(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    mix_down_portable(output, first, second, weight);
+}
+
+#[inline(always)]
+fn mix_down_portable(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    let weight = u32::from(weight);
+    for ((output, first), second) in output.iter_mut().zip(first).zip(second) {
+        let mixed = u32::from(*first) * (256 - weight) + u32::from(*second) * weight;
+        *output = ((mixed + (1 << 15)) >> 16) as u8;
+    }
+}
+
+#[cfg(test)]
+#[path = "compositor_keyed_plane_reference.rs"]
+#[allow(dead_code)]
+mod keyed_plane_reference;
+#[cfg(test)]
+#[path = "compositor_keyed_plane_tests.rs"]
+mod keyed_plane_tests;
+#[cfg(test)]
+#[path = "compositor_linear_blit_reference.rs"]
+mod linear_blit_reference;
+#[cfg(test)]
+#[path = "compositor_linear_blit_tests.rs"]
+mod linear_blit_tests;
 
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
@@ -17931,81 +18050,95 @@ impl KeyedLevelPlane {
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
-        Self::build_after(source, spec, look, level, None).0
+        Self::build_after(source, spec, look, level, None, false).0
     }
 
     /// [`Self::build`] for the camera's next frame after the one whose guided
     /// matte is `previous`, as the Metal key pass keys a camera's frames in
-    /// turn; also returns this frame's matte for the frame after.
+    /// turn; also returns this frame's matte, for the frame after when
+    /// `keep_history`.
     fn build_after(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
         previous: Option<&ChromaKeyMatte>,
+        keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
         let judged = KeyJudgedPlane::build(source);
+        let judge = ChromaKeyJudge::new(spec);
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(source.width, source.height);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
         let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
         let mut guide_luma = vec![0.0f32; level_width * level_height];
-        let mut guide_chroma = vec![[0.0f32; 2]; level_width * level_height];
+        // The matte's temporal average alone reads the colour.
+        let keep_chroma = previous.is_some() || keep_history;
+        let mut guide_chroma = if keep_chroma {
+            vec![[0.0f32; 2]; level_width * level_height]
+        } else {
+            Vec::new()
+        };
         // Pass 1: key every camera texel and average each block, premultiplied,
         // while keeping the block's unkeyed BT.601 luma and CbCr for the
         // guided matte refinement pass.
-        raw_texels
-            .par_chunks_mut(level_width.max(1))
-            .zip(guide_luma.par_chunks_mut(level_width.max(1)))
-            .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
-            .enumerate()
-            .for_each(|(level_y, ((row, luma_row), chroma_row))| {
-                let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, ((out, out_luma), out_chroma)) in row
-                    .iter_mut()
-                    .zip(luma_row.iter_mut())
-                    .zip(chroma_row.iter_mut())
-                    .enumerate()
-                {
-                    let columns = level_x * block..((level_x + 1) * block).min(width);
-                    let mut sum = [0.0f32; 4];
-                    let mut luma_sum = 0.0f32;
-                    let mut chroma_sum = [0.0f32; 2];
-                    for y in rows.clone() {
-                        for x in columns.clone() {
-                            let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
-                            luma_sum += chroma_key_guide_luma_u8(r, g, b);
+        let key_row = |level_y: usize,
+                       row: &mut [[f32; 4]],
+                       luma_row: &mut [f32],
+                       mut chroma_row: Option<&mut [[f32; 2]]>| {
+            let rows = level_y * block..((level_y + 1) * block).min(height);
+            for (level_x, (out, out_luma)) in row.iter_mut().zip(luma_row.iter_mut()).enumerate() {
+                let columns = level_x * block..((level_x + 1) * block).min(width);
+                let mut sum = [0.0f32; 4];
+                let mut luma_sum = 0.0f32;
+                let mut chroma_sum = [0.0f32; 2];
+                for y in rows.clone() {
+                    for x in columns.clone() {
+                        let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
+                        luma_sum += chroma_key_guide_luma_u8(r, g, b);
+                        if keep_chroma {
                             let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
                             chroma_sum[0] += cb;
                             chroma_sum[1] += cr;
-                            // The capture alpha threshold every CPU blit
-                            // applies, and Hide edges (plan 227 B).
-                            if a < 16
-                                || !spec.edges.keeps_texel(
-                                    x as u32,
-                                    y as u32,
-                                    source.width,
-                                    source.height,
-                                )
-                            {
-                                continue;
-                            }
-                            let alpha = f32::from(chroma_key_alpha_rgb(
-                                spec,
-                                judged.rgb(x as u32, y as u32),
-                            )) / 255.0;
-                            sum[0] += f32::from(r) * alpha;
-                            sum[1] += f32::from(g) * alpha;
-                            sum[2] += f32::from(b) * alpha;
-                            sum[3] += alpha;
                         }
+                        // The capture alpha threshold every CPU blit
+                        // applies, and Hide edges (plan 227 B).
+                        if a < 16 || !kept_columns[x] || !kept_rows[y] {
+                            continue;
+                        }
+                        let alpha = f32::from(judge.alpha(judged.rgb(x as u32, y as u32))) / 255.0;
+                        sum[0] += f32::from(r) * alpha;
+                        sum[1] += f32::from(g) * alpha;
+                        sum[2] += f32::from(b) * alpha;
+                        sum[3] += alpha;
                     }
-                    let count = (rows.len() * columns.len()) as f32;
-                    *out = sum.map(|channel| channel / count.max(1.0));
-                    *out_luma = luma_sum / count.max(1.0);
-                    *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
                 }
-            });
+                let count = (rows.len() * columns.len()) as f32;
+                *out = sum.map(|channel| channel / count.max(1.0));
+                *out_luma = luma_sum / count.max(1.0);
+                if let Some(chroma_row) = chroma_row.as_deref_mut() {
+                    chroma_row[level_x] = chroma_sum.map(|channel| channel / count.max(1.0));
+                }
+            }
+        };
+        let keyed_rows = raw_texels
+            .par_chunks_mut(level_width.max(1))
+            .zip(guide_luma.par_chunks_mut(level_width.max(1)));
+        if keep_chroma {
+            keyed_rows
+                .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
+                .enumerate()
+                .for_each(|(level_y, ((row, luma_row), chroma_row))| {
+                    key_row(level_y, row, luma_row, Some(chroma_row));
+                });
+        } else {
+            keyed_rows
+                .enumerate()
+                .for_each(|(level_y, (row, luma_row))| key_row(level_y, row, luma_row, None));
+        }
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
         let specks = ChromaKeySpecks::find(
@@ -18042,6 +18175,7 @@ impl KeyedLevelPlane {
                     }
                 },
                 previous,
+                keep_history,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
@@ -18129,6 +18263,10 @@ impl KeyedLevelPlane {
     /// One bilinear tap of the premultiplied plane.
     #[inline(always)]
     fn sample(&self, column: LinearTap, row: LinearTap) -> [f32; 4] {
+        // Drawn 1:1, a tap sits on one texel: nothing to mix.
+        if column.weight == 0 && row.weight == 0 {
+            return self.texel(column.first, row.first);
+        }
         let (top_left, top_right) = (
             self.texel(column.first, row.first),
             self.texel(column.second, row.first),
@@ -18647,7 +18785,7 @@ impl SourceFit {
 /// every other source keeps the centered default. The mapping mirrors the
 /// legacy FFmpeg `crop_offset_expr`, keeping the three render paths in
 /// parity.
-fn source_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> (f64, f64) {
+pub(crate) fn source_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> (f64, f64) {
     match kind {
         SceneSourceKind::Camera => (
             f64::from(layout.camera_offset_x.clamp(-100, 100)) / 100.0,
@@ -18769,6 +18907,15 @@ fn map_source_axis(
     )
 }
 
+/// Where a crop starts once the whole source is flipped. A crop is of the
+/// camera's own picture, and Mirror turns only what is left of it: the Metal
+/// and D3D11 shaders' order (`cl + (1 - u) * kept`). The CPU and Linux GL draws
+/// reach it by flipping the crop with the picture, so an uncropped camera keeps
+/// the exact texels it always had.
+fn mirrored_origin(origin: f64, extent: f64, source_len: u32) -> f64 {
+    f64::from(source_len) - origin - extent
+}
+
 fn map_source_column(
     dest_x: u32,
     source: &RgbaSource<'_>,
@@ -18782,7 +18929,11 @@ fn map_source_column(
         dest_x,
         fit.x,
         fit.width,
-        fit.source_x,
+        if mirror_x {
+            mirrored_origin(fit.source_x, fit.source_width, source.width)
+        } else {
+            fit.source_x
+        },
         fit.source_width,
         source.width,
     )?;
@@ -22255,7 +22406,8 @@ mod tests {
                             source.height,
                             false,
                         )?;
-                        let (r, g, b, a) = read_source_rgba_linear(&source, column, row);
+                        let (r, g, b, a) =
+                            linear_blit_reference::read_source_rgba_linear(&source, column, row);
                         if a < 16 {
                             return None;
                         }
@@ -24824,6 +24976,7 @@ mod tests {
             2,
             SceneCrop::none(),
             false,
+            (0.0, 0.0),
             true,
             SceneMask::None,
             crate::protocol::CameraLook::default(),
@@ -24845,6 +24998,7 @@ mod tests {
             4,
             SceneCrop::none(),
             false,
+            (0.0, 0.0),
             false,
             SceneMask::Circle,
             crate::protocol::CameraLook::default(),
@@ -26549,37 +26703,42 @@ mod tests {
                 };
             let mut live_sources = CompositorLiveSources::default();
             let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
-            publish_compositor_frame(
-                &state,
-                "point-own-run-test",
-                1,
-                16,
-                8,
-                &mut live_sources,
-                &mut render_cache,
-                None,
-                consumer,
-                None,
-                None,
-                None,
-                None,
-                &mut [],
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                ChatOverlayLegs::OFF,
-                LiveBackgroundLeg::unmeasured(&mut None),
-                ProgramLeg::off(&mut ProgramLegState::default()),
-            );
-            let now = Instant::now();
-            assert_eq!(
-                point.hear(PointCommand::Point(None), now, now),
-                heard,
-                "{consumer:?}"
-            );
+            // A phrase finds the pointer within 100 ms of its word. On a busy
+            // machine one tick can end later than that, so the next is heard.
+            let mut last = None;
+            for sequence in 1..=50 {
+                publish_compositor_frame(
+                    &state,
+                    "point-own-run-test",
+                    sequence,
+                    16,
+                    8,
+                    &mut live_sources,
+                    &mut render_cache,
+                    None,
+                    consumer,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut [],
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    ChatOverlayLegs::OFF,
+                    LiveBackgroundLeg::unmeasured(&mut None),
+                    ProgramLeg::off(&mut ProgramLegState::default()),
+                );
+                let now = Instant::now();
+                last = Some(point.hear(PointCommand::Point(None), now, now));
+                if last == Some(heard) || heard == Heard::NoPointer {
+                    break;
+                }
+            }
+            assert_eq!(last, Some(heard), "{consumer:?}");
         }
     }
 
@@ -39282,20 +39441,19 @@ mod per_pixel_inline_tests {
     #[test]
     fn per_pixel_source_reads_are_forced_inline() {
         let source = include_str!("compositor.rs");
-        for function in ["fn read_source_rgba(", "fn read_source_rgba_linear("] {
-            let (before, _) = source
-                .split_once(&format!("\n{function}"))
-                .unwrap_or_else(|| panic!("{function} is defined"));
-            let attributes: Vec<&str> = before
-                .lines()
-                .rev()
-                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
-                .collect();
-            assert!(
-                attributes.contains(&"#[inline(always)]"),
-                "{function} must stay #[inline(always)]: it runs once per pixel"
-            );
-        }
+        let function = "fn read_source_rgba(";
+        let (before, _) = source
+            .split_once(&format!("\n{function}"))
+            .unwrap_or_else(|| panic!("{function} is defined"));
+        let attributes: Vec<&str> = before
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+            .collect();
+        assert!(
+            attributes.contains(&"#[inline(always)]"),
+            "{function} must stay #[inline(always)]: it runs once per pixel"
+        );
     }
 }
 

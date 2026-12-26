@@ -74,6 +74,11 @@ impl CameraEntry {
     pub fn is_kept_off(&self) -> bool {
         self.state == State::Closed && matches!(self.reason, Some(Reason::BackgroundLimit { .. }))
     }
+
+    /// Closed with the others while the streamer has the camera off.
+    pub fn is_turned_off(&self) -> bool {
+        self.state == State::Closed && self.reason == Some(Reason::CameraOff)
+    }
 }
 
 /// The cameras the backend holds, in their order, then every other camera
@@ -131,21 +136,6 @@ pub fn entries(status: &CamerasStatus, devices: &[Device]) -> Vec<CameraEntry> {
 /// kept when the connection goes.
 pub fn is_newer(kept: Option<&CamerasStatus>, next: &CamerasStatus) -> bool {
     kept.is_none_or(|kept| next.revision >= kept.revision)
-}
-
-/// The ready list with one camera switched, in the strip's order: a new one
-/// goes last. The main camera is always in it (a cut away from a main camera
-/// that isn't would close it).
-pub fn ready_ids_after(entries: &[CameraEntry], id: &str, ready: bool) -> Vec<String> {
-    let mut ids: Vec<String> = entries
-        .iter()
-        .filter(|camera| camera.ready && (camera.id != id || ready || camera.main))
-        .map(|camera| camera.id.clone())
-        .collect();
-    if ready && !ids.iter().any(|known| known == id) {
-        ids.push(id.to_string());
-    }
-    ids
 }
 
 /// Why a cut can't happen: the warning's title and its line.

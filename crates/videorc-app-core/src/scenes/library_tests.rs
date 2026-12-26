@@ -56,6 +56,7 @@ fn state() -> ScenesState {
             pending_shortcuts: None,
             vertical_layouts_repaired: true,
             camera: None,
+            kept: Default::default(),
         },
         read_only: false,
         error: None,
@@ -321,6 +322,7 @@ fn picking_a_windows_screen_in_one_scene_leaves_other_old_scenes_unchanged() {
         pending_shortcuts: None,
         vertical_layouts_repaired: true,
         camera: None,
+        kept: Default::default(),
     };
 
     // 1. With one known monitor (`only_known_display: Some(true)`), every old
@@ -469,4 +471,78 @@ fn picking_a_windows_screen_in_one_scene_leaves_other_old_scenes_unchanged() {
             "{untouched} must still require choosing a screen on a two-monitor PC"
         );
     }
+}
+
+/// A library with no scene this build can read: the new one is made beside
+/// the stored scenes, never in their place.
+#[test]
+fn a_library_with_no_usable_scene_is_made_anew_beside_the_stored_ones() {
+    let mut unread = state().library.scenes[0].to_json();
+    unread["background"] = json!({"assetId": "live-not-known-here-calm"});
+    let id = unread["id"].clone();
+    let stored =
+        json!({"version": 2, "scenes": [unread], "onStreamId": id.clone(), "notKnownHere": "kept"});
+    let storage = json!({"videorc.settings": {"globalShortcuts": {
+        "scenes": {id.as_str().unwrap(): "Control+Alt+9"}
+    }}});
+    let loaded = load(Some(&stored), &storage);
+    assert!(!loaded.state.read_only);
+    let library = loaded.state.pending_write().expect("stored once");
+    assert!(!library.scenes.is_empty());
+    let written = library.to_json();
+    assert_eq!(written["scenes"][0], stored["scenes"][0]);
+    assert_eq!(written["notKnownHere"], "kept");
+    assert_eq!(
+        written["scenes"].as_array().unwrap().len(),
+        library.scenes.len() + 1
+    );
+    // Its own id and name: a version that reads both lists both. The stored
+    // scene keeps its shortcut.
+    let unread = &stored["scenes"][0];
+    assert_eq!(library.scenes[0].id, format!("{}-2", id.as_str().unwrap()));
+    assert_eq!(library.scenes[0].name, "Screen + camera 2");
+    assert_eq!(library.on_stream_id, library.scenes[0].id);
+    assert_eq!(
+        library.pending_shortcuts.as_ref().unwrap()["scenes"],
+        json!({id.as_str().unwrap(): "Control+Alt+9"})
+    );
+    let written_ids: Vec<&Value> = written["scenes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|scene| scene["id"] == unread["id"] || scene["name"] == unread["name"])
+        .collect();
+    assert_eq!(written_ids, [unread]);
+    // Read again, the new scenes are the ones listed and the old one stays.
+    let again = load(Some(&written), &json!({})).state.library;
+    assert_eq!(again.scenes, library.scenes);
+    assert_eq!(again.to_json()["scenes"][0], stored["scenes"][0]);
+}
+
+/// A field this build couldn't read, then set, then cleared, stays cleared:
+/// the stored one doesn't come back later in the same session.
+#[test]
+fn a_cleared_field_never_comes_back_from_the_stored_scene() {
+    let mut stored = state().library.to_json();
+    stored["scenes"][0]["cloud"] = json!({"version": "newer"});
+    stored["scenes"][0]["notKnownHere"] = json!(7);
+    let mut state = load(Some(&stored), &json!({})).state;
+    let mut scene = state.library.scenes[0].clone();
+    assert_eq!(scene.cloud, None);
+
+    let mut save = |scene: &crate::scenes::v2::Scene| {
+        let library = state.replace(scene).unwrap();
+        let written = library.to_json()["scenes"][0].clone();
+        state.written(library);
+        written
+    };
+    // Untouched by another edit.
+    scene.name = "Renamed".into();
+    assert_eq!(save(&scene)["cloud"], json!({"version": "newer"}));
+    scene.cloud = Some(json!({"version": 1}));
+    assert_eq!(save(&scene)["cloud"], json!({"version": 1}));
+    scene.cloud = None;
+    let cleared = save(&scene);
+    assert_eq!(cleared.get("cloud"), None);
+    assert_eq!(cleared["notKnownHere"], 7);
 }

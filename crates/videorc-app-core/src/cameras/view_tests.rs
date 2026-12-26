@@ -1,7 +1,7 @@
 use serde_json::json;
 use videorc_protocol::cameras::{CameraCutRefusal, CamerasStatus};
 
-use super::super::{CloseUps, close_up, cut_refusal, entries, is_newer, ready_ids_after};
+use super::super::{CloseUps, close_up, cut_refusal, entries, is_newer};
 use super::*;
 
 /// A status as the backend sends it. `state` is its word on the wire.
@@ -70,28 +70,6 @@ fn a_main_camera_outside_the_list_still_shows_as_ready() {
         with(main("Face"), json!({ "ready": false })),
     ]);
     assert!(all[1].ready);
-    // Switching another one on puts it into the list, so a cut away from it
-    // doesn't close it.
-    assert_eq!(
-        ready_ids_after(&all, "camera:Wide", true),
-        ["camera:Desk", "camera:Face", "camera:Wide"]
-    );
-}
-
-#[test]
-fn switching_one_off_keeps_the_others_in_order() {
-    let all = held(vec![
-        main("Face"),
-        camera("Desk", "running"),
-        camera("Wide", "running"),
-    ]);
-    assert_eq!(
-        ready_ids_after(&all, "camera:Desk", false),
-        ["camera:Face", "camera:Wide"]
-    );
-    // The scenes' camera never leaves the list.
-    assert_eq!(ready_ids_after(&all, "camera:Face", false).len(), 3);
-    assert_eq!(ready_ids_after(&all, "camera:Desk", true).len(), 3);
 }
 
 #[test]
@@ -473,4 +451,25 @@ fn a_camera_without_a_picture_offers_no_close_up() {
     assert_eq!(can_add(&all), [true, false, false]);
     let row = &ReadyCamerasView::of(&close(all, &["Desk"], false)).rows[1];
     assert!(row.close_up.is_some());
+}
+
+/// Camera Off closes them all. They are off, not on their way, and still chosen.
+#[test]
+fn a_ready_camera_is_off_while_the_camera_is_turned_off() {
+    let off = json!({ "reason": { "code": "camera-off" }, "mode": null });
+    let cameras = held(vec![
+        with(camera("Face", "closed"), off.clone()),
+        with(camera("Desk", "closed"), off),
+    ]);
+    for row in ReadyCamerasView::of(&cameras).rows {
+        assert_eq!(
+            (row.status, row.tone, row.ready),
+            ("Off", Tone::Neutral, true)
+        );
+        assert_eq!(row.line, None);
+    }
+    for card in StripView::of(&cameras).cameras {
+        assert_eq!(card.note.as_deref(), Some("Off"));
+        assert!(!card.starting && !card.can_cut && !card.warn);
+    }
 }

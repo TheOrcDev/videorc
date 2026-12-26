@@ -191,6 +191,8 @@ mod buddy_pet_create;
 mod h264_profile;
 mod host_pressure;
 mod incident_tone;
+#[cfg(any(test, target_os = "windows"))]
+mod key_frame_limit;
 mod kick;
 mod kick_chat;
 mod linux_desktop_check;
@@ -272,6 +274,7 @@ mod recording_finalization;
 mod recording_timeline;
 mod remote_control;
 mod remote_lan;
+mod remote_lan_firewall;
 mod remote_lan_server;
 mod repair;
 mod repair_service;
@@ -388,6 +391,8 @@ mod windows_d3d11_stage_timing;
 #[allow(dead_code)]
 mod windows_d3d11_test_pattern;
 mod windows_displays;
+#[cfg(any(test, target_os = "windows"))]
+mod windows_encoder_recheck;
 #[cfg(target_os = "windows")]
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]
@@ -749,7 +754,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     let token = Uuid::new_v4().to_string();
     let (events, _) = broadcast::channel(256);
     boot.mark("listeners");
-    let database = Database::open_default()?;
+    let database = Database::open_default(|| boot.mark("database file"))?;
     boot.mark("database");
     database.recover_scheduled_operations_after_restart()?;
     // Plan 254 S7: what each CoreAudio microphone id named before this
@@ -1012,6 +1017,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // already failed: the launch replay ring's encoder probes, off the lane.
     #[cfg(target_os = "windows")]
     recording::spawn_windows_replay_ring_prewarm(&state);
+    #[cfg(target_os = "windows")]
+    recording::spawn_windows_encoder_rechecks(&state);
     // Plan 166 S1: the metrics journal, off unless the setting or
     // VIDEORC_METRICS_JOURNAL=1 turns it on. Nothing is running yet, so there
     // is no state to seed.
@@ -14758,6 +14765,9 @@ async fn handle_text_message_with_role(
             Err(error) => ServerResponse::error(command.id, "remote-control", error.to_string()),
         },
         "remote.lan.status" => {
+            // Settings asks each time its window comes to the front, so also
+            // right after Windows' firewall question was answered.
+            crate::remote_lan_server::check_firewall(state);
             ServerResponse::ok(command.id, crate::remote_lan_server::status(state))
         }
         "remote.lan.enable" => {

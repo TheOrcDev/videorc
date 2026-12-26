@@ -276,6 +276,15 @@ pub(crate) mod tests {
             events,
             crate::storage::Database::open_in_memory_for_tests(),
         );
+        let (first, second) = put_two_cameras_on_air(&state, background).await;
+        (state, first, second)
+    }
+
+    /// [`two_cameras_on_air`] in a state of the caller's.
+    pub(crate) async fn put_two_cameras_on_air(
+        state: &AppState,
+        background: Option<CameraBackground>,
+    ) -> (String, String) {
         let (first, second) = (numbered_fixture_device_id(1), numbered_fixture_device_id(2));
         let params = |layout_preset| {
             let mut layout = default_layout_settings();
@@ -296,8 +305,8 @@ pub(crate) mod tests {
                 transition_ms: None,
             }
         };
-        update_compositor_scene(&state, params(LayoutPreset::CameraOnly)).await;
-        update_compositor_simulcast_scene(&state, params(LayoutPreset::VerticalCameraOnly)).await;
+        update_compositor_scene(state, params(LayoutPreset::CameraOnly)).await;
+        update_compositor_simulcast_scene(state, params(LayoutPreset::VerticalCameraOnly)).await;
         start_preview_camera(
             state.clone(),
             PreviewCameraStartParams {
@@ -309,7 +318,7 @@ pub(crate) mod tests {
         )
         .await;
         set_ready_cameras(
-            &state,
+            state,
             CamerasReadySetParams {
                 cameras: [(&first, None), (&second, background)]
                     .into_iter()
@@ -321,12 +330,13 @@ pub(crate) mod tests {
                     .collect(),
                 video: video(),
                 ffmpeg_path: Some("ffmpeg".to_string()),
+                camera_off: false,
             },
         )
         .await
         .unwrap();
         for _ in 0..200 {
-            let status = cameras_status(&state).await;
+            let status = cameras_status(state).await;
             if status
                 .cameras
                 .iter()
@@ -334,11 +344,11 @@ pub(crate) mod tests {
                 .count()
                 == 2
             {
-                return (state, first, second);
+                return (first, second);
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        panic!("the cameras never ran: {:?}", cameras_status(&state).await);
+        panic!("the cameras never ran: {:?}", cameras_status(state).await);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -736,6 +746,7 @@ pub(crate) mod tests {
             cameras: vec![ready(&first, Some(off)), ready(&second, None)],
             video: video(),
             ffmpeg_path: Some("ffmpeg".to_string()),
+            camera_off: false,
         };
         set_ready_cameras(&state, list).await.unwrap();
         assert!(

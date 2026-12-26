@@ -11,7 +11,7 @@
 
 use serde_json::Value;
 
-use super::migration::{Migrated, StoredForMigration, migrate_stored_scenes};
+use super::migration::{Migrated, StoredForMigration, beside_unread, migrate_stored_scenes};
 use super::model::{moved_scenes, scene_name_error};
 use super::store::{
     DeleteRule, VerticalRepair, can_delete_scene, hydrate_scenes, normalize_scene,
@@ -89,9 +89,11 @@ pub fn load_scenes(stored: &StoredScenes) -> Loaded {
     let library = if read_only {
         library
     } else {
+        // No stored scene is usable here, but they are still the streamer's:
+        // the new library is written with them.
         SceneLibrary {
             pending_shortcuts: Some(global_shortcuts.clone()),
-            ..library
+            ..beside_unread(library, hydrated.kept)
         }
     };
     Loaded {
@@ -140,7 +142,7 @@ impl ScenesState {
 
     /// The store took `library`: it is the state now.
     pub fn written(&mut self, library: SceneLibrary) {
-        self.library = library;
+        self.library = library.written();
         self.unwritten = false;
     }
 

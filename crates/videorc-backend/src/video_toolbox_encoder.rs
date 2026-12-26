@@ -18,6 +18,7 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_ExpectedFrameRate,
     kVTCompressionPropertyKey_MaxFrameDelayCount, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+    kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
     kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
     kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
@@ -69,6 +70,7 @@ pub struct VideoToolboxRealtimePropertyStatuses {
     pub allow_frame_reordering: OSStatus,
     pub expected_frame_rate: OSStatus,
     pub max_key_frame_interval: OSStatus,
+    pub max_key_frame_interval_duration: OSStatus,
     pub average_bit_rate: Option<OSStatus>,
     pub prioritize_encoding_speed: OSStatus,
     pub max_frame_delay_count: Option<OSStatus>,
@@ -386,6 +388,7 @@ impl VideoToolboxH264Session {
                 allow_frame_reordering: NO_ERR,
                 expected_frame_rate: NO_ERR,
                 max_key_frame_interval: NO_ERR,
+                max_key_frame_interval_duration: NO_ERR,
                 average_bit_rate: None,
                 prioritize_encoding_speed: NO_ERR,
                 max_frame_delay_count: None,
@@ -785,6 +788,20 @@ impl VideoToolboxH264Session {
             unsafe { kVTCompressionPropertyKey_MaxKeyFrameInterval },
             max_key_frame_interval_value.as_ref(),
         )?;
+        // The same limit in seconds; the encoder keeps whichever comes first.
+        // After a stall the frame count alone comes late by the whole stall,
+        // and a viewer who joins or seeks waits that long for a picture. While
+        // frames come steadily both limits fall on the same frame. The first
+        // frame after a stall can become one early: VideoToolbox does that when
+        // a gap as long as the last would pass the limit (measured, not
+        // documented). Best-effort: an encoder that refuses it goes on by its
+        // count.
+        let max_key_frame_seconds =
+            f64::from(max_key_frame_interval) / f64::from(expected_frame_rate);
+        let max_key_frame_interval_duration = self.set_property_status(
+            unsafe { kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration },
+            CFNumber::new_f64(max_key_frame_seconds).as_ref(),
+        );
         let average_bit_rate = average_bit_rate_bps.map(|bit_rate| {
             let average_bit_rate_value = CFNumber::new_i64(bit_rate);
             self.set_property_status(
@@ -852,6 +869,7 @@ impl VideoToolboxH264Session {
             allow_frame_reordering,
             expected_frame_rate: expected_frame_rate_status,
             max_key_frame_interval: max_key_frame_interval_status,
+            max_key_frame_interval_duration,
             average_bit_rate,
             prioritize_encoding_speed,
             max_frame_delay_count,
@@ -1404,6 +1422,128 @@ mod tests {
             copied_sequence_bytes > 0,
             "VideoToolbox sequence copied no encoded bytes"
         );
+    }
+
+    /// The key frames that break the rule for `frames`: each comes with the
+    /// first frame `limit` after the one before. Only the first frame after a
+    /// gap may be one sooner, when the same gap again would pass the limit.
+    fn misplaced_key_frames(frames: &[i64], keys: &[i64], limit: i64) -> Vec<String> {
+        let mut wrong = Vec::new();
+        if keys.first() != frames.first() {
+            wrong.push(format!("the first is {:?}", keys.first()));
+        }
+        for (index, last) in keys.iter().enumerate() {
+            let due = frames.iter().find(|frame| **frame >= last + limit);
+            let next = keys.get(index + 1);
+            let after_a_gap = next.is_some_and(|next| {
+                let before = frames.iter().rfind(|frame| *frame < next);
+                let gap = before.map_or(0, |before| next - before);
+                gap > 1 && *next < last + limit && next + gap > last + limit
+            });
+            if next != due && !after_a_gap {
+                wrong.push(format!("after {last} comes {next:?}, not {due:?}"));
+            }
+        }
+        wrong
+    }
+
+    #[test]
+    fn misplaced_key_frames_are_found() {
+        let stalled: Vec<i64> = (0..75).chain(105..210).collect();
+        let wrong = |frames: &[i64], keys: &[i64]| misplaced_key_frames(frames, keys, 60).len();
+        assert_eq!(wrong(&stalled, &[0, 60, 105, 165]), 0, "after the gap");
+        assert_eq!(wrong(&stalled, &[0, 60, 120, 180]), 0, "or when it is due");
+        assert_eq!(wrong(&stalled, &[0, 60, 150]), 1, "by the count: late");
+        assert_eq!(
+            wrong(&stalled, &[0, 60, 110, 170]),
+            1,
+            "early, after no gap"
+        );
+        assert_eq!(wrong(&stalled, &[0, 60, 105, 120, 180]), 1, "one too many");
+        assert_eq!(wrong(&stalled, &[0, 60]), 1, "none at all");
+        let short_gap: Vec<i64> = (0..75).chain(80..210).collect();
+        assert_eq!(wrong(&short_gap, &[0, 60, 80, 140, 200]), 1, "too early");
+    }
+
+    /// After a stall the next key frame comes two seconds after the last one at
+    /// the latest, not two seconds' worth of frames after it. A steady recording
+    /// keeps its own.
+    #[test]
+    fn video_toolbox_key_frames_come_every_two_seconds_through_a_stall_or_skips() {
+        const WIDTH: usize = 640;
+        const HEIGHT: usize = 360;
+        let Some(mut compositor) = MetalSceneCompositor::new() else {
+            eprintln!("skipping: no Metal device available in this environment");
+            return;
+        };
+        compositor
+            .compose_bgra(WIDTH, HEIGHT, [0.2, 0.4, 0.6, 1.0], &[])
+            .expect("compose retained Metal target");
+        let Some(target) = compositor.latest_target_pixel_buffer() else {
+            eprintln!("skipping: IOSurface-backed Metal target unavailable");
+            return;
+        };
+        if let Err(error) = probe_h264_session_ready(WIDTH, HEIGHT) {
+            eprintln!("skipping: VideoToolbox H.264 session unavailable: {error:#}");
+            return;
+        }
+        let key_frames = |fps: i32, low_latency: bool, frames: Vec<i64>| {
+            let session = VideoToolboxH264Session::new_tuned(
+                WIDTH,
+                HEIGHT,
+                fps,
+                fps * 2,
+                Some(2_000_000),
+                low_latency,
+            )
+            .expect("VideoToolbox H.264 session");
+            session.prepare().expect("VideoToolbox session prepares");
+            let statuses = session.property_statuses;
+            assert_eq!(statuses.max_key_frame_interval_duration, NO_ERR);
+            frames
+                .into_iter()
+                .filter(|frame| {
+                    let timing = VideoToolboxFrameTiming::frame_index(*frame, fps).expect("timing");
+                    session
+                        .encode_retained_target_annex_b_with_timing(&target, timing)
+                        .expect("encode a frame")
+                        .is_idr
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut wrong = Vec::new();
+        for low_latency in [true, false] {
+            for fps in [30, 60] {
+                let second = i64::from(fps);
+                let end = second * 7;
+                let stalled = |from: i64, to: i64| (0..from).chain(to..end).collect::<Vec<_>>();
+                let cases = [
+                    ("steady", (0..end).collect()),
+                    // No frame at 4 s, two seconds after the last key frame.
+                    ("stalled over 4 s", stalled(second * 3, second * 9 / 2)),
+                    ("stalled for 1 s", stalled(second * 5 / 2, second * 7 / 2)),
+                    ("stalled for 0.5 s", stalled(second * 5 / 2, second * 3)),
+                    (
+                        "a tenth lost",
+                        (0..end).filter(|frame| frame % 10 != 7).collect(),
+                    ),
+                ];
+                for (case, frames) in cases {
+                    let keys = key_frames(fps, low_latency, frames.clone());
+                    let mut found = misplaced_key_frames(&frames, &keys, second * 2);
+                    if case == "steady" && keys != [0, second * 2, second * 4, second * 6] {
+                        found.push("a steady recording has other key frames".to_string());
+                    }
+                    let verdict = if found.is_empty() { "right" } else { "WRONG" };
+                    let what = format!("{case}, {fps} fps, low latency {low_latency}: {keys:?}");
+                    eprintln!("{verdict}: {what} {found:?}");
+                    if !found.is_empty() {
+                        wrong.push(what);
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Plan 218 S1 on-box check for S3a: a running real-time stream session

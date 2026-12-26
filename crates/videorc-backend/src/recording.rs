@@ -157,6 +157,10 @@ use crate::windows_d3d11_session::{
 };
 use crate::windows_displays::WindowsScreenId;
 #[cfg(target_os = "windows")]
+use crate::windows_encoder_recheck::{
+    CheckedEncoder, EncoderAnswer, EncoderCheck, EncoderRechecks,
+};
+#[cfg(target_os = "windows")]
 use crate::windows_media_foundation_encoder::{
     MediaFoundationEncoderConfig, probe_hardware_encoder,
 };
@@ -7014,6 +7018,10 @@ async fn start_session_with_timeline(
                             scene_source_fit(&SceneSourceKind::Camera, &params.layout),
                             SceneFit::Contain
                         ),
+                        pan: crate::compositor::source_cover_pan(
+                            &SceneSourceKind::Camera,
+                            &params.layout,
+                        ),
                         mirror_x: params.layout.camera_mirror,
                         mask: camera_mask(&params.layout),
                     })
@@ -12647,6 +12655,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                             observation.output_stalls,
                             observation.silence_events,
                             observation.denoise_events,
+                            observation
+                                .sound_missing_ms
+                                .and_then(|ms| sound_missing_message(active, ms, false)),
                             active.stop_requested,
                         )
                     })
@@ -12671,6 +12682,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             output_stalls,
             silence_events,
             denoise_events,
+            sound_missing,
             stop_requested,
         )) = counters
         else {
@@ -12709,6 +12721,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
         }
         for report in &output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -12982,6 +12997,60 @@ fn audio_output_stalled_message(report: &crate::session_audio::OutputStallReport
         report.duration_ms as f64 / 1_000.0,
         report.lost_ms as f64 / 1_000.0
     )
+}
+
+/// W162: sound is missing because this computer is too slow. The app shows it
+/// during the take, beside "Recording is falling behind".
+const SOUND_MISSING_CODE: &str = "sound-missing";
+
+fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: &str) {
+    let _ = emit_health_event(
+        state,
+        Some(session_id),
+        HealthLevel::Warn,
+        SOUND_MISSING_CODE,
+        message,
+    );
+}
+
+/// `None` for a session nobody keeps: Clips alone, or the performance check.
+fn sound_missing_message(
+    active: &ActiveRecording,
+    missing_ms: u64,
+    finished: bool,
+) -> Option<String> {
+    (!active.replay_only && !active.performance_check).then(|| {
+        sound_missing_words(
+            missing_ms,
+            active.output_path.is_some(),
+            active.stream_url.is_some(),
+            finished,
+        )
+    })
+}
+
+/// Free of device words, so the health row links no permission pane.
+fn sound_missing_words(missing_ms: u64, records: bool, streams: bool, finished: bool) -> String {
+    let seconds = ((missing_ms + 500) / 1_000).max(1);
+    let sound = if seconds == 1 {
+        "1 second of sound is".to_string()
+    } else {
+        format!("{seconds} seconds of sound are")
+    };
+    let take = match (records, streams) {
+        (true, true) => "your stream and its recording",
+        (false, true) => "your stream",
+        _ => "this recording",
+    };
+    if finished {
+        format!(
+            "This computer couldn't keep up, so about {sound} missing from {take}. Next time, close other apps or choose a lower resolution in Output settings."
+        )
+    } else {
+        format!(
+            "This computer can't keep up, so about {sound} missing from {take} so far. Close other apps, or choose a lower resolution in Output settings."
+        )
+    }
 }
 
 /// Plan 076: the microphone's timeline loss ended; it never stopped.
@@ -13796,6 +13865,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
+                    unreported_sound_missing: observation
+                        .sound_missing_ms
+                        .and_then(|ms| sound_missing_message(active, ms, true)),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14180,6 +14252,9 @@ async fn monitor_session(
         }
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &native_audio_stats.unreported_sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -15862,7 +15937,7 @@ fn enqueue_post_recording_gate(
             pipeline_reported_freezes: freeze_evidence.pipeline_reported_freezes,
             still_source: freeze_evidence.still_source,
         };
-        let mut job = RepairJob::pending(
+        let job = RepairJob::pending(
             Uuid::new_v4().to_string(),
             path_str.clone(),
             &expectations,
@@ -15875,142 +15950,239 @@ fn enqueue_post_recording_gate(
             format!("Queued post-recording quality check for {path_str}."),
         );
 
-        sleep(POST_RECORDING_GATE_IDLE_DELAY).await;
-        let _maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-        let cancel_token = _maintenance.cancel_token();
-        // A user deleting a test recording before the idle gate runs is
-        // routine, not a failure (2026-08-28: six WARNs in one second for
-        // deliberately deleted test files). Cancel quietly.
-        if cancel_deleted_quality_check(&mut job, &final_path, Utc::now().to_rfc3339()) {
-            let _ = state.database.upsert_repair_job(&job);
+        run_quality_check_when_idle(
+            state,
+            Some(session_id),
+            ffmpeg_path,
+            job,
+            duration_ms,
+            POST_RECORDING_GATE_IDLE_DELAY,
+        )
+        .await;
+    });
+}
+
+/// How one turn at a quality check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityCheckTurn {
+    /// A verdict, a failure, or the recording is gone.
+    Finished,
+    /// Something that goes first (a recording, a live, a poster) stopped it.
+    Interrupted,
+}
+
+/// Works a queued quality check off in the idle maintenance slot. A recording
+/// or a live stops it at once; it starts over once Videorc is idle again,
+/// instead of waiting for the next launch (W162).
+async fn run_quality_check_when_idle(
+    state: AppState,
+    session_id: Option<String>,
+    ffmpeg_path: String,
+    mut job: RepairJob,
+    duration_ms: Option<u64>,
+    idle_delay: Duration,
+) {
+    // What the user was already told, so a check that starts over does not
+    // say it twice.
+    let mut reported = None;
+    loop {
+        sleep(idle_delay).await;
+        let maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
+        if state.process_shutdown_requested() {
+            // The job stays queued for the next launch.
+            return;
+        }
+        // A check was once seen starting beside an FFmpeg five minutes old
+        // (0.39.16): most likely the Clips buffer's, not proven. So the running
+        // session itself is asked too, and the log says which it was.
+        let (take_runs, clips_run) = {
+            let recording = state.recording.lock().await;
+            let replay_only = recording.as_ref().map(|active| active.replay_only);
+            (replay_only == Some(false), replay_only == Some(true))
+        };
+        if take_runs {
+            drop(maintenance);
+            state.emit_log(
+                "warn",
+                "The quality check's turn came while a recording or stream runs; it waits.",
+            );
+            continue;
+        }
+        if clips_run {
             state.emit_log(
                 "info",
-                format!("Skipped quality check for deleted recording {path_str}."),
+                "The quality check runs beside the Clips buffer; nothing is recording or live.",
             );
+        }
+        let turn = run_quality_check_turn(
+            &state,
+            session_id.as_deref(),
+            &ffmpeg_path,
+            &mut job,
+            duration_ms,
+            maintenance.cancel_token(),
+            &mut reported,
+        )
+        .await;
+        if turn == QualityCheckTurn::Interrupted {
+            job.defer(
+                "quality check interrupted; it starts over when Videorc is idle".to_string(),
+                Utc::now().to_rfc3339(),
+            );
+        }
+        let _ = state.database.upsert_repair_job(&job);
+        drop(maintenance);
+        // On quit the job stays pending, and the next launch takes it up.
+        if turn == QualityCheckTurn::Finished || state.process_shutdown_requested() {
             return;
         }
-        job.mark_running(Utc::now().to_rfc3339());
-        let _ = state.database.upsert_repair_job(&job);
-
         state.emit_log(
             "info",
-            format!("Running idle post-recording quality check on {path_str}."),
-        );
-
-        let assessment_budget = post_recording_assessment_timeout(duration_ms);
-        let fast_assessment = timeout(
-            assessment_budget,
-            run_quality_assessment(
-                ffmpeg_path.clone(),
-                path_str.clone(),
-                expectations,
-                cancel_token.clone(),
+            format!(
+                "Stopped the quality check on {}; it starts over when Videorc is idle.",
+                job.file_path
             ),
+        );
+    }
+}
+
+/// Emits a verdict's health event unless it is the one already reported.
+fn report_gate_health(
+    state: &AppState,
+    session_id: Option<&str>,
+    status: &GateStatus,
+    reported: &mut Option<serde_json::Value>,
+) {
+    let value = serde_json::to_value(status).ok();
+    if value.is_none() || *reported != value {
+        emit_gate_health(state, session_id, status);
+        *reported = value;
+    }
+}
+
+async fn run_quality_check_turn(
+    state: &AppState,
+    session_id: Option<&str>,
+    ffmpeg_path: &str,
+    job: &mut RepairJob,
+    duration_ms: Option<u64>,
+    cancel_token: MaintenanceCancelToken,
+    reported: &mut Option<serde_json::Value>,
+) -> QualityCheckTurn {
+    let path = job.file_path.clone();
+    // A user deleting a test recording before the idle gate runs is
+    // routine, not a failure (2026-08-28: six WARNs in one second for
+    // deliberately deleted test files). Cancel quietly.
+    if cancel_deleted_quality_check(job, Path::new(&path), Utc::now().to_rfc3339()) {
+        state.emit_log(
+            "info",
+            format!("Skipped quality check for deleted recording {path}."),
+        );
+        return QualityCheckTurn::Finished;
+    }
+    job.mark_running(Utc::now().to_rfc3339());
+    let _ = state.database.upsert_repair_job(job);
+    state.emit_log(
+        "info",
+        format!("Running idle post-recording quality check on {path}."),
+    );
+
+    let expectations = job.expectations();
+    let assessment_budget = post_recording_assessment_timeout(duration_ms);
+    let assessment = timeout(
+        assessment_budget,
+        run_quality_assessment(
+            ffmpeg_path.to_string(),
+            path.clone(),
+            expectations,
+            cancel_token.clone(),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "quality assessment timed out after {}s",
+            assessment_budget.as_secs()
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "quality assessment timed out after {}s",
-                assessment_budget.as_secs()
-            )
-        })
-        .and_then(|result| result);
-
-        let should_attempt_repair = match fast_assessment {
-            Ok(status) => match post_recording_gate_step(&status) {
-                PostRecordingGateStep::Complete => {
-                    job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    emit_gate_health(&state, Some(&session_id), &status);
-                    return;
-                }
-                PostRecordingGateStep::AttemptRepair => {
-                    record_running_quality_snapshot(&mut job, &status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    emit_gate_health(&state, Some(&session_id), &status);
-                    true
-                }
-            },
-            Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                job.defer(
-                    "quality check deferred because capture started".to_string(),
-                    Utc::now().to_rfc3339(),
-                );
-                let _ = state.database.upsert_repair_job(&job);
-                return;
-            }
-            Err(error) => {
-                state.emit_log(
-                    "warn",
-                    format!("Fast post-recording quality assessment could not run: {error}"),
-                );
-                if expectations.pipeline_reported_freezes {
-                    emit_unverified_frozen_recording_health(&state, Some(&session_id), &error);
-                }
-                job.fail(
-                    format!("quality assessment task failed: {error}"),
-                    Utc::now().to_rfc3339(),
-                );
-                let _ = state.database.upsert_repair_job(&job);
-                let failed = GateStatus::Failed {
-                    path: path_str.clone(),
-                    reason: error,
-                };
-                emit_gate_health(&state, Some(&session_id), &failed);
-                return;
-            }
-        };
-
-        if !should_attempt_repair {
-            return;
+    })
+    .and_then(|result| result);
+    let status = match assessment {
+        Ok(status) => status,
+        Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
+            return QualityCheckTurn::Interrupted;
         }
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Fast post-recording quality assessment could not run: {error}"),
+            );
+            if expectations.pipeline_reported_freezes {
+                emit_unverified_frozen_recording_health(state, session_id, &error);
+            }
+            job.fail(
+                format!("quality assessment task failed: {error}"),
+                Utc::now().to_rfc3339(),
+            );
+            let failed = GateStatus::Failed {
+                path,
+                reason: error,
+            };
+            report_gate_health(state, session_id, &failed, reported);
+            return QualityCheckTurn::Finished;
+        }
+    };
+    if post_recording_gate_step(&status) == PostRecordingGateStep::Complete {
+        job.complete_with_gate(&status, Utc::now().to_rfc3339());
+        report_gate_health(state, session_id, &status, reported);
+        return QualityCheckTurn::Finished;
+    }
+    record_running_quality_snapshot(job, &status, Utc::now().to_rfc3339());
+    let _ = state.database.upsert_repair_job(job);
+    report_gate_health(state, session_id, &status, reported);
 
-        let repair_budget = post_recording_repair_timeout(duration_ms);
-        match timeout(
-            repair_budget,
-            run_quality_gate(ffmpeg_path, path_str, expectations, cancel_token),
+    let repair_budget = post_recording_repair_timeout(duration_ms);
+    let repair = timeout(
+        repair_budget,
+        run_quality_gate(
+            ffmpeg_path.to_string(),
+            path.clone(),
+            expectations,
+            cancel_token,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "quality repair timed out after {}s",
+            repair_budget.as_secs()
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "quality repair timed out after {}s",
-                repair_budget.as_secs()
-            )
-        })
-        .and_then(|result| result)
-        {
-            Ok(status) => {
-                let changed = job.outcome.as_ref() != serde_json::to_value(&status).ok().as_ref();
-                job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                let _ = state.database.upsert_repair_job(&job);
-                if changed {
-                    emit_gate_health(&state, Some(&session_id), &status);
-                }
-            }
-            Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                job.defer(
-                    "quality check deferred because capture started".to_string(),
-                    Utc::now().to_rfc3339(),
-                );
-            }
-            Err(error) => {
-                state.emit_log(
-                    "warn",
-                    format!("Post-recording quality check could not run: {error}"),
-                );
-                job.fail(
-                    format!("quality check task failed: {error}"),
-                    Utc::now().to_rfc3339(),
-                );
-                let failed = GateStatus::Failed {
-                    path: job.file_path.clone(),
-                    reason: error,
-                };
-                emit_gate_health(&state, Some(&session_id), &failed);
-            }
+    })
+    .and_then(|result| result);
+    match repair {
+        Ok(status) => {
+            job.complete_with_gate(&status, Utc::now().to_rfc3339());
+            report_gate_health(state, session_id, &status, reported);
         }
-        let _ = state.database.upsert_repair_job(&job);
-    });
+        Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
+            return QualityCheckTurn::Interrupted;
+        }
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Post-recording quality check could not run: {error}"),
+            );
+            job.fail(
+                format!("quality check task failed: {error}"),
+                Utc::now().to_rfc3339(),
+            );
+            let failed = GateStatus::Failed {
+                path,
+                reason: error,
+            };
+            report_gate_health(state, session_id, &failed, reported);
+        }
+    }
+    QualityCheckTurn::Finished
 }
 
 /// Runs the strict read-only quality assessment on a blocking thread so the app can
@@ -16279,154 +16451,17 @@ pub async fn resume_pending_repair_jobs(state: AppState) {
     );
     let ffmpeg_path = resolve_ffmpeg_path(None);
 
-    for mut job in resumable_jobs {
-        let state = state.clone();
-        let ffmpeg_path = ffmpeg_path.clone();
-        tokio::spawn(async move {
-            sleep(POST_RECORDING_GATE_IDLE_DELAY).await;
-            let _maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-            let cancel_token = _maintenance.cancel_token();
-            let job_path = job.file_path.clone();
-            if cancel_deleted_quality_check(&mut job, Path::new(&job_path), Utc::now().to_rfc3339())
-            {
-                let _ = state.database.upsert_repair_job(&job);
-                state.emit_log(
-                    "info",
-                    format!(
-                        "Skipped quality check for deleted recording {}.",
-                        job.file_path
-                    ),
-                );
-                return;
-            }
-            job.mark_running(Utc::now().to_rfc3339());
-            let _ = state.database.upsert_repair_job(&job);
-
-            // A boot-resumed job has no session duration on hand; the capped
-            // budget applies (see post_recording_assessment_timeout).
-            let assessment_budget = post_recording_assessment_timeout(None);
-            let fast_assessment = timeout(
-                assessment_budget,
-                run_quality_assessment(
-                    ffmpeg_path.clone(),
-                    job.file_path.clone(),
-                    job.expectations(),
-                    cancel_token.clone(),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "quality assessment timed out after {}s",
-                    assessment_budget.as_secs()
-                )
-            })
-            .and_then(|result| result);
-
-            let should_attempt_repair = match fast_assessment {
-                Ok(status) => match post_recording_gate_step(&status) {
-                    PostRecordingGateStep::Complete => {
-                        job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                        let _ = state.database.upsert_repair_job(&job);
-                        emit_gate_health(&state, None, &status);
-                        return;
-                    }
-                    PostRecordingGateStep::AttemptRepair => {
-                        record_running_quality_snapshot(&mut job, &status, Utc::now().to_rfc3339());
-                        let _ = state.database.upsert_repair_job(&job);
-                        emit_gate_health(&state, None, &status);
-                        true
-                    }
-                },
-                Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                    job.defer(
-                        "repair job deferred because capture started".to_string(),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let _ = state.database.upsert_repair_job(&job);
-                    return;
-                }
-                Err(error) => {
-                    state.emit_log(
-                        "warn",
-                        format!(
-                            "Could not resume quality assessment for {}: {error}",
-                            job.file_path
-                        ),
-                    );
-                    if job.expectations().pipeline_reported_freezes {
-                        emit_unverified_frozen_recording_health(&state, None, &error);
-                    }
-                    job.fail(
-                        format!("resume assessment failed: {error}"),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let failed = GateStatus::Failed {
-                        path: job.file_path.clone(),
-                        reason: error,
-                    };
-                    emit_gate_health(&state, None, &failed);
-                    let _ = state.database.upsert_repair_job(&job);
-                    return;
-                }
-            };
-
-            if !should_attempt_repair {
-                return;
-            }
-
-            let repair_budget = post_recording_repair_timeout(None);
-            let gate = timeout(
-                repair_budget,
-                run_quality_gate(
-                    ffmpeg_path,
-                    job.file_path.clone(),
-                    job.expectations(),
-                    cancel_token,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "quality repair timed out after {}s",
-                    repair_budget.as_secs()
-                )
-            })
-            .and_then(|result| result);
-            match gate {
-                Ok(status) => {
-                    let changed =
-                        job.outcome.as_ref() != serde_json::to_value(&status).ok().as_ref();
-                    job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    if changed {
-                        emit_gate_health(&state, None, &status);
-                    }
-                }
-                Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                    job.defer(
-                        "repair job deferred because capture started".to_string(),
-                        Utc::now().to_rfc3339(),
-                    );
-                }
-                Err(error) => {
-                    state.emit_log(
-                        "warn",
-                        format!("Could not resume repair for {}: {error}", job.file_path),
-                    );
-                    job.fail(
-                        format!("resume task failed: {error}"),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let failed = GateStatus::Failed {
-                        path: job.file_path.clone(),
-                        reason: error,
-                    };
-                    emit_gate_health(&state, None, &failed);
-                }
-            }
-            let _ = state.database.upsert_repair_job(&job);
-        });
+    for job in resumable_jobs {
+        // A boot-resumed job has no session duration on hand; the capped
+        // budgets apply (see post_recording_assessment_timeout).
+        tokio::spawn(run_quality_check_when_idle(
+            state.clone(),
+            None,
+            ffmpeg_path.clone(),
+            job,
+            None,
+            POST_RECORDING_GATE_IDLE_DELAY,
+        ));
     }
 }
 
@@ -16789,6 +16824,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
+    /// What the take's missing sound came to, when the sampler last said less.
+    unreported_sound_missing: Option<String>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -19254,6 +19291,25 @@ enum WindowsQsvVerdict {
     Rejected(String),
 }
 
+/// Why a Quick Sync check failed. `NoAnswer` (it ran out of time, or FFmpeg
+/// could not start) says nothing about the encoder and is asked again in the
+/// background (`windows_encoder_recheck`).
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsQsvProbeFailure {
+    NoAnswer(String),
+    Rejected(String),
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsQsvProbeFailure {
+    fn reason(&self) -> &str {
+        match self {
+            Self::NoAnswer(reason) | Self::Rejected(reason) => reason,
+        }
+    }
+}
+
 /// The raw-path encoder a verdict selects, or `None` to leave the decision
 /// as the pre-090 OpenH264 fallback.
 #[cfg(any(test, target_os = "windows"))]
@@ -19365,7 +19421,7 @@ async fn run_windows_qsv_probe(
     ffmpeg_path: &str,
     args: &[String],
     deadline: Duration,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), WindowsQsvProbeFailure> {
     let mut command = Command::new(ffmpeg_path);
     command
         .args(args)
@@ -19375,23 +19431,27 @@ async fn run_windows_qsv_probe(
         // Dropping the timed-out future kills and reaps the owned child.
         .kill_on_drop(true);
     match timeout(deadline, command.output()).await {
-        Err(_) => Err(format!(
+        Err(_) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
             "the encoder did not answer within {} s",
             deadline.as_secs()
-        )),
-        Ok(Err(error)) => Err(format!("FFmpeg could not start: {error}")),
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(bounded_stream_output_topology_fallback_reason(&format!(
-            "{}: {}",
-            match output.status.code() {
-                Some(code) => format!("exit code {code}"),
-                None => "terminated".to_string(),
-            },
-            String::from_utf8_lossy(&output.stderr)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
         ))),
+        Ok(Err(error)) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
+            "FFmpeg could not start: {error}"
+        ))),
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(WindowsQsvProbeFailure::Rejected(
+            bounded_stream_output_topology_fallback_reason(&format!(
+                "{}: {}",
+                match output.status.code() {
+                    Some(code) => format!("exit code {code}"),
+                    None => "terminated".to_string(),
+                },
+                String::from_utf8_lossy(&output.stderr)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+        )),
     }
 }
 
@@ -19406,34 +19466,46 @@ const WINDOWS_QSV_LADDER: [FfmpegH264Platform; 2] = [
 #[cfg(any(test, target_os = "windows"))]
 async fn walk_windows_qsv_ladder<Probe, Outcome>(
     mut probe: Probe,
-) -> std::result::Result<FfmpegH264Platform, String>
+) -> std::result::Result<FfmpegH264Platform, WindowsQsvProbeFailure>
 where
     Probe: FnMut(FfmpegH264Platform) -> Outcome,
-    Outcome: std::future::Future<Output = std::result::Result<(), String>>,
+    Outcome: std::future::Future<Output = std::result::Result<(), WindowsQsvProbeFailure>>,
 {
     let mut rejections = Vec::new();
+    let mut unanswered = false;
     for platform in WINDOWS_QSV_LADDER {
         match probe(platform).await {
             Ok(()) => return Ok(platform),
-            Err(reason) => rejections.push(format!(
-                "{}: {reason}",
-                if platform == FfmpegH264Platform::WindowsQsv {
-                    "default"
-                } else {
-                    "low-power off"
-                }
-            )),
+            Err(failure) => {
+                unanswered |= matches!(failure, WindowsQsvProbeFailure::NoAnswer(_));
+                rejections.push(format!(
+                    "{}: {}",
+                    if platform == FfmpegH264Platform::WindowsQsv {
+                        "default"
+                    } else {
+                        "low-power off"
+                    },
+                    failure.reason()
+                ));
+            }
         }
     }
-    Err(rejections.join("; "))
+    let reason = rejections.join("; ");
+    // The step that never answered may be the one that works.
+    Err(if unanswered {
+        WindowsQsvProbeFailure::NoAnswer(reason)
+    } else {
+        WindowsQsvProbeFailure::Rejected(reason)
+    })
 }
 
 /// One Quick Sync decision per backend lifetime per FFmpeg binary, adapter +
 /// driver and profile: the topology probe RPC and session start both resolve
-/// through here, and a rejecting PC must not pay for the ladder twice.
+/// through here, and a rejecting PC must not pay for the ladder twice. Only
+/// the background recheck asks again, after a check that got no answer.
 #[cfg(target_os = "windows")]
 static WINDOWS_QSV_DECISIONS: std::sync::OnceLock<
-    StdMutex<std::collections::HashMap<String, std::result::Result<FfmpegH264Platform, String>>>,
+    StdMutex<std::collections::HashMap<String, WindowsQsvVerdict>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
@@ -19455,42 +19527,66 @@ async fn windows_qsv_verdict(
         .lock()
         .ok()
         .and_then(|cache| cache.get(&key).cloned());
-    let resolved = match cached {
-        Some(resolved) => resolved,
-        None => {
-            let started = Instant::now();
-            let resolved =
-                walk_windows_qsv_ladder(|platform| {
-                    let args = windows_qsv_probe_args(video, platform);
-                    async move {
-                        run_windows_qsv_probe(ffmpeg_path, &args, WINDOWS_QSV_PROBE_TIMEOUT).await
-                    }
-                })
-                .await;
-            tracing::info!(
-                "Quick Sync probe for {}x{}@{} {}kbps finished in {}ms: {}",
-                video.width,
-                video.height,
-                video.fps,
-                video.bitrate_kbps,
-                started.elapsed().as_millis(),
-                match &resolved {
-                    Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
-                        "passed with low-power off".to_string(),
-                    Ok(_) => "passed".to_string(),
-                    Err(reason) => format!("rejected ({reason})"),
-                }
-            );
-            if let Ok(mut cache) = decisions.lock() {
-                cache.insert(key, resolved.clone());
-            }
-            resolved
-        }
-    };
-    match resolved {
-        Ok(platform) => WindowsQsvVerdict::Passed(platform),
-        Err(reason) => WindowsQsvVerdict::Rejected(reason),
+    match cached {
+        Some(verdict) => verdict,
+        None => ask_windows_quick_sync(ffmpeg_path, video, graphics_adapter_driver_identity).await,
     }
+}
+
+/// Really asks Quick Sync, and remembers what it said.
+#[cfg(target_os = "windows")]
+async fn ask_windows_quick_sync(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    graphics_adapter_driver_identity: &str,
+) -> WindowsQsvVerdict {
+    let probe_key = windows_media_foundation_probe_key(ffmpeg_path, video);
+    let key = format!("{probe_key:?}|{graphics_adapter_driver_identity}");
+    let started = Instant::now();
+    let resolved = walk_windows_qsv_ladder(|platform| {
+        let args = windows_qsv_probe_args(video, platform);
+        async move { run_windows_qsv_probe(ffmpeg_path, &args, WINDOWS_QSV_PROBE_TIMEOUT).await }
+    })
+    .await;
+    tracing::info!(
+        "Quick Sync probe for {}x{}@{} {}kbps finished in {}ms: {}",
+        video.width,
+        video.height,
+        video.fps,
+        video.bitrate_kbps,
+        started.elapsed().as_millis(),
+        match &resolved {
+            Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
+                "passed with low-power off".to_string(),
+            Ok(_) => "passed".to_string(),
+            Err(WindowsQsvProbeFailure::Rejected(reason)) => format!("rejected ({reason})"),
+            Err(WindowsQsvProbeFailure::NoAnswer(reason)) => format!("no answer ({reason})"),
+        }
+    );
+    note_windows_encoder_answer(
+        &windows_encoder_check(
+            CheckedEncoder::QuickSync,
+            ffmpeg_path,
+            video,
+            graphics_adapter_driver_identity,
+        ),
+        if matches!(resolved, Err(WindowsQsvProbeFailure::NoAnswer(_))) {
+            EncoderAnswer::Unclear
+        } else {
+            EncoderAnswer::Clear
+        },
+    );
+    let verdict = match resolved {
+        Ok(platform) => WindowsQsvVerdict::Passed(platform),
+        Err(failure) => WindowsQsvVerdict::Rejected(failure.reason().to_string()),
+    };
+    if let Ok(mut cache) = WINDOWS_QSV_DECISIONS
+        .get_or_init(|| StdMutex::new(Default::default()))
+        .lock()
+    {
+        cache.insert(key, verdict.clone());
+    }
+    verdict
 }
 
 /// The real-args VAAPI probe (Plan 052): the session's own H.264 arguments
@@ -22127,6 +22223,36 @@ fn select_windows_recordable_video(
     }
 }
 
+/// Moves a remembered canvas up to `works` when the hardware encoder now
+/// takes that rung of `requested` and the canvas was picked smaller, or for
+/// the software encoder.
+#[cfg(any(test, target_os = "windows"))]
+fn step_up_recordable_video(
+    requested: &VideoSettings,
+    selected: &mut WindowsRecordableVideo,
+    works: &VideoSettings,
+) {
+    let rungs = windows_recordable_video_rungs(requested);
+    let Some(better) = rungs.iter().position(|rung| rung == works) else {
+        return;
+    };
+    let is_better = match selected.reason {
+        // The requested canvas itself: nothing to gain.
+        None => false,
+        Some(WindowsRecordableVideoReason::SoftwareCap) => true,
+        Some(WindowsRecordableVideoReason::HardwareStepDown) => rungs
+            .iter()
+            .position(|rung| *rung == selected.video)
+            .is_none_or(|current| better < current),
+    };
+    if is_better {
+        *selected = WindowsRecordableVideo {
+            video: works.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+    }
+}
+
 #[cfg(any(test, target_os = "windows"))]
 fn windows_recordable_video_health_message(
     requested: &VideoSettings,
@@ -22629,9 +22755,8 @@ static WINDOWS_MF_PROBE_REJECTIONS: std::sync::OnceLock<StdMutex<MediaFoundation
 /// Plan 195 S5: Media Foundation rejections remembered across app runs
 /// (`windows_mf_rejections`), so a PC whose MFT rejects everything stops
 /// paying seconds of probes on the first start of every run. Loaded once at
-/// backend start; written through on every real rejection. A probe that
-/// timed out or was refused behind a wedged driver is NOT stored: a reboot
-/// may clear that, and the process-lifetime cache above already covers it.
+/// backend start; written through on every real rejection, and on every slow
+/// answer with how often it came in a row (`windows_encoder_recheck`).
 #[cfg(target_os = "windows")]
 struct WindowsMfRejectionStore {
     database: Database,
@@ -22721,6 +22846,7 @@ pub(crate) fn load_windows_mf_rejection_store(database: &Database) {
         remembered = adopted.entries.len(),
         "Media Foundation rejection store loaded"
     );
+    resume_windows_encoder_rechecks(&adopted);
     if WINDOWS_MF_PERSISTED_REJECTIONS
         .set(WindowsMfRejectionStore {
             database: database.clone(),
@@ -22750,6 +22876,20 @@ fn remember_mf_rejection(
     key: crate::windows_mf_rejections::RejectionKey,
     graphics_adapter_driver_identity: &str,
     reason: &str,
+    slow_in_a_row: u32,
+) {
+    change_mf_rejection_store(graphics_adapter_driver_identity, |store| {
+        store.remember_slow(key, reason, slow_in_a_row, Utc::now());
+        true
+    });
+}
+
+/// Applies `change` to the stored rejections of this driver and saves them
+/// when it says they changed.
+#[cfg(target_os = "windows")]
+fn change_mf_rejection_store(
+    graphics_adapter_driver_identity: &str,
+    change: impl FnOnce(&mut crate::windows_mf_rejections::StoredRejections) -> bool,
 ) {
     let Some(handle) = WINDOWS_MF_PERSISTED_REJECTIONS.get() else {
         return;
@@ -22758,10 +22898,9 @@ fn remember_mf_rejection(
         let Ok(mut store) = handle.store.lock() else {
             return;
         };
-        if store.driver_identity != graphics_adapter_driver_identity {
+        if store.driver_identity != graphics_adapter_driver_identity || !change(&mut store) {
             return;
         }
-        store.remember(key, reason, Utc::now());
         store.clone()
     };
     if let Err(error) = handle
@@ -22770,6 +22909,225 @@ fn remember_mf_rejection(
     {
         tracing::warn!("Could not save the remembered Media Foundation rejections: {error:#}");
     }
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_ENCODER_RECHECKS: std::sync::OnceLock<StdMutex<EncoderRechecks>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn windows_encoder_check(
+    encoder: CheckedEncoder,
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    graphics_adapter_driver_identity: &str,
+) -> EncoderCheck {
+    EncoderCheck {
+        encoder,
+        adapter_driver: graphics_adapter_driver_identity.to_string(),
+        preference: windows_h264_encoder_preference_label(windows_h264_encoder_preference().0)
+            .to_string(),
+        ffmpeg_path: ffmpeg_path.to_string(),
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        bitrate_kbps: video.bitrate_kbps,
+    }
+}
+
+/// Notes a real answer for the background recheck; returns the unclear ones
+/// in a row.
+#[cfg(target_os = "windows")]
+fn note_windows_encoder_answer(check: &EncoderCheck, answer: EncoderAnswer) -> u32 {
+    let in_a_row = WINDOWS_ENCODER_RECHECKS
+        .get_or_init(Default::default)
+        .lock()
+        .map_or(1, |mut rechecks| rechecks.note(check, answer, Utc::now()));
+    if in_a_row > 0 {
+        tracing::warn!(
+            in_a_row,
+            "The GPU encoder check for {}x{}@{} had no clear answer; it is asked again in the background after {} minutes",
+            check.width,
+            check.height,
+            check.fps,
+            crate::windows_encoder_recheck::pause_after(in_a_row).as_secs() / 60
+        );
+    }
+    in_a_row
+}
+
+/// Goes on with the slow answers an earlier app run stored.
+#[cfg(target_os = "windows")]
+fn resume_windows_encoder_rechecks(store: &crate::windows_mf_rejections::StoredRejections) {
+    let ffmpeg_path = resolve_ffmpeg_path(None);
+    let Ok(mut rechecks) = WINDOWS_ENCODER_RECHECKS
+        .get_or_init(Default::default)
+        .lock()
+    else {
+        return;
+    };
+    for (key, asked_at, in_a_row) in store.slow_answers() {
+        let Some(role) = [
+            EncoderOutputTopologyProbeRole::Shared,
+            EncoderOutputTopologyProbeRole::Recording,
+            EncoderOutputTopologyProbeRole::Stream,
+        ]
+        .into_iter()
+        .find(|role| role.capability_label() == key.topology) else {
+            continue;
+        };
+        rechecks.resume(
+            EncoderCheck {
+                encoder: CheckedEncoder::MediaFoundation(role.capability_label()),
+                adapter_driver: store.driver_identity.clone(),
+                preference: key.encoder_preference.clone(),
+                ffmpeg_path: ffmpeg_path.clone(),
+                width: key.width,
+                height: key.height,
+                fps: key.fps,
+                bitrate_kbps: key.bitrate_kbps,
+            },
+            asked_at,
+            in_a_row,
+        );
+    }
+}
+
+/// Whether the encoder may be asked in the background: no recording or
+/// stream starts, runs or ends, and no performance check measures. The Clips
+/// buffer alone does not forbid it: with Clips on it runs whenever the app is
+/// open, and the encoder would never be asked again.
+#[cfg(any(test, target_os = "windows"))]
+async fn encoder_is_idle(state: &AppState) -> bool {
+    let clips_buffer_only = state
+        .recording
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|active| active.replay_only);
+    (clips_buffer_only || state.capture_interruption.capture_admission_is_idle())
+        && !state.performance_check.is_running()
+}
+
+/// The background recheck (`windows_encoder_recheck`): the only place that
+/// asks an encoder again after an unclear answer.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_windows_encoder_rechecks(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        // The last check's stop flag. Its encoder thread holds it until it
+        // ends, also after the check was dropped or ran out of time: a thread
+        // stuck in the driver never gets a second one beside it.
+        let mut last_stop = std::sync::Weak::<std::sync::atomic::AtomicBool>::new();
+        loop {
+            tokio::time::sleep(crate::windows_encoder_recheck::LOOK_EVERY).await;
+            if last_stop.strong_count() > 0 {
+                continue;
+            }
+            let identity = graphics_adapter_driver_identity();
+            let preference =
+                windows_h264_encoder_preference_label(windows_h264_encoder_preference().0);
+            let due = WINDOWS_ENCODER_RECHECKS
+                .get_or_init(Default::default)
+                .lock()
+                .ok()
+                .and_then(|rechecks| {
+                    rechecks.next_due(Utc::now(), |check| {
+                        check.adapter_driver == identity && check.preference == preference
+                    })
+                });
+            let Some(check) = due else {
+                continue;
+            };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            last_stop = Arc::downgrade(&stop);
+            let finished = crate::windows_encoder_recheck::ask_while_idle(
+                || encoder_is_idle(&state),
+                &stop,
+                ask_windows_encoder_again(&check, stop.clone()),
+            )
+            .await;
+            // `None`: a session runs or came in between, so it stays due.
+            if finished.is_some()
+                && let Some(rechecks) = WINDOWS_ENCODER_RECHECKS.get()
+                && let Ok(mut rechecks) = rechecks.lock()
+            {
+                rechecks.note_if_still_due(&check, Utc::now());
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+async fn ask_windows_encoder_again(check: &EncoderCheck, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let video = VideoSettings {
+        preset: VideoPreset::Custom,
+        width: check.width,
+        height: check.height,
+        fps: check.fps,
+        bitrate_kbps: check.bitrate_kbps,
+    };
+    let works = match check.encoder {
+        CheckedEncoder::MediaFoundation(topology) => ask_windows_native_encoded_bridge(
+            &check.ffmpeg_path,
+            &video,
+            topology,
+            &check.adapter_driver,
+            stop,
+        )
+        .await
+        .is_ok(),
+        CheckedEncoder::QuickSync => matches!(
+            ask_windows_quick_sync(&check.ffmpeg_path, &video, &check.adapter_driver).await,
+            WindowsQsvVerdict::Passed(_)
+        ),
+    };
+    if works {
+        use_encoder_for_remembered_canvases(check, &video);
+    }
+}
+
+/// A recording size picked without this encoder gets better now that it
+/// works, without the next Record asking anything.
+#[cfg(target_os = "windows")]
+fn use_encoder_for_remembered_canvases(check: &EncoderCheck, works: &VideoSettings) {
+    // A record-only session asks Media Foundation as the shared role.
+    if !matches!(
+        check.encoder,
+        CheckedEncoder::QuickSync | CheckedEncoder::MediaFoundation("shared")
+    ) {
+        return;
+    }
+    let Some(Ok(mut cache)) = WINDOWS_RECORDABLE_VIDEO_CACHE
+        .get()
+        .map(|cache| cache.lock())
+    else {
+        return;
+    };
+    let asked_as = format!("{}|h264={}|", check.adapter_driver, check.preference);
+    cache.retain(
+        |(host, ffmpeg_path, width, height, fps, bitrate_kbps), selected| {
+            if !host.starts_with(&asked_as) || *ffmpeg_path != check.ffmpeg_path {
+                return true;
+            }
+            let requested = VideoSettings {
+                preset: VideoPreset::Custom,
+                width: *width,
+                height: *height,
+                fps: *fps,
+                bitrate_kbps: *bitrate_kbps,
+            };
+            if requested == *works {
+                // Picked anew from the answer now in memory, with the preset the
+                // user has.
+                return false;
+            }
+            if check.encoder != CheckedEncoder::QuickSync {
+                step_up_recordable_video(&requested, selected, works);
+            }
+            true
+        },
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -22828,35 +23186,6 @@ async fn probe_windows_native_encoded_bridge(
     {
         return Ok(probe);
     }
-    let probe = probe_windows_native_encoded_bridge_uncached(
-        ffmpeg_path,
-        video,
-        topology,
-        graphics_adapter_driver_identity,
-    )
-    .await?;
-    if let Ok(mut cache) = successes.lock() {
-        cache.insert(success_key, probe.clone());
-    }
-    Ok(probe)
-}
-
-#[cfg(target_os = "windows")]
-async fn probe_windows_native_encoded_bridge_uncached(
-    ffmpeg_path: &str,
-    video: &VideoSettings,
-    topology: &'static str,
-    graphics_adapter_driver_identity: &str,
-) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
-    let config = MediaFoundationEncoderConfig {
-        width: video.width,
-        height: video.height,
-        fps: video.fps,
-        bitrate_kbps: video.bitrate_kbps,
-        low_latency: true,
-        // The probe walks the topology ladder itself (plan 065, B2).
-        input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology::Auto,
-    };
     let rejection_key = (
         graphics_adapter_driver_identity.to_string(),
         video.width,
@@ -22874,7 +23203,28 @@ async fn probe_windows_native_encoded_bridge_uncached(
         bail!("{reason} (remembered from an earlier probe)");
     }
     // Plan 195 S5: a rejection remembered from an earlier app run.
-    let remembered_key = crate::windows_mf_rejections::RejectionKey {
+    if let Some(reason) = remembered_mf_rejection(
+        &windows_mf_rejection_key(video, topology),
+        graphics_adapter_driver_identity,
+    ) {
+        bail!("{reason} (remembered from an earlier app run)");
+    }
+    ask_windows_native_encoded_bridge(
+        ffmpeg_path,
+        video,
+        topology,
+        graphics_adapter_driver_identity,
+        Arc::default(),
+    )
+    .await
+}
+
+#[cfg(target_os = "windows")]
+fn windows_mf_rejection_key(
+    video: &VideoSettings,
+    topology: &'static str,
+) -> crate::windows_mf_rejections::RejectionKey {
+    crate::windows_mf_rejections::RejectionKey {
         encoder_preference: windows_h264_encoder_preference_label(
             windows_h264_encoder_preference().0,
         )
@@ -22884,28 +23234,155 @@ async fn probe_windows_native_encoded_bridge_uncached(
         height: video.height,
         fps: video.fps,
         bitrate_kbps: video.bitrate_kbps,
-    };
-    if let Some(reason) = remembered_mf_rejection(&remembered_key, graphics_adapter_driver_identity)
-    {
-        bail!("{reason} (remembered from an earlier app run)");
     }
+}
+
+/// Really asks the encoder, and remembers what it said. `stop` ends the check
+/// early; a stopped check says nothing and nothing is remembered.
+#[cfg(target_os = "windows")]
+async fn ask_windows_native_encoded_bridge(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    topology: &'static str,
+    graphics_adapter_driver_identity: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
+    let check = windows_encoder_check(
+        CheckedEncoder::MediaFoundation(topology),
+        ffmpeg_path,
+        video,
+        graphics_adapter_driver_identity,
+    );
+    let probe =
+        run_windows_native_encoded_check(ffmpeg_path, video, topology, &check, stop).await?;
+    note_windows_encoder_answer(
+        &check,
+        if probe.passed_after_slow_topology {
+            EncoderAnswer::Unclear
+        } else {
+            EncoderAnswer::Clear
+        },
+    );
+    if let Some(rejections) = WINDOWS_MF_PROBE_REJECTIONS.get()
+        && let Ok(mut cache) = rejections.lock()
+    {
+        cache.entries.remove(&(
+            graphics_adapter_driver_identity.to_string(),
+            video.width,
+            video.height,
+            video.fps,
+            video.bitrate_kbps,
+        ));
+    }
+    let remembered_key = windows_mf_rejection_key(video, topology);
+    change_mf_rejection_store(graphics_adapter_driver_identity, |store| {
+        store.forget(&remembered_key)
+    });
+    if let Ok(mut cache) = WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+        .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        cache.insert(
+            (
+                graphics_adapter_driver_identity.to_string(),
+                ffmpeg_path.to_string(),
+                topology,
+                video.width,
+                video.height,
+                video.fps,
+                video.bitrate_kbps,
+            ),
+            probe.clone(),
+        );
+    }
+    Ok(probe)
+}
+
+/// One real check: the encoder, then FFmpeg copying what it made. Failures
+/// are remembered here, where what failed is still known. An encoder that
+/// already passed in this app run keeps that answer: it is only asked again
+/// for a better one, and a bad moment must not be stored against it.
+#[cfg(target_os = "windows")]
+async fn run_windows_native_encoded_check(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    topology: &'static str,
+    check: &EncoderCheck,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
+    use crate::windows_mf_rejections::{FailureMemory, failure_memory};
+    let graphics_adapter_driver_identity = check.adapter_driver.as_str();
+    let config = MediaFoundationEncoderConfig {
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        bitrate_kbps: video.bitrate_kbps,
+        low_latency: true,
+        // The probe walks the topology ladder itself (plan 065, B2).
+        input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology::Auto,
+    };
+    let rejection_key = (
+        graphics_adapter_driver_identity.to_string(),
+        video.width,
+        video.height,
+        video.fps,
+        video.bitrate_kbps,
+    );
+    let remembered_key = windows_mf_rejection_key(video, topology);
+    let rejections = WINDOWS_MF_PROBE_REJECTIONS
+        .get_or_init(|| StdMutex::new(MediaFoundationProbeRejections::default()));
+    // Looked up when a failure is written: a session may have passed since.
+    let has_passed = || {
+        WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+            .get()
+            .and_then(|successes| successes.lock().ok())
+            .is_some_and(|cache| {
+                cache.contains_key(&(
+                    graphics_adapter_driver_identity.to_string(),
+                    ffmpeg_path.to_string(),
+                    topology,
+                    video.width,
+                    video.height,
+                    video.fps,
+                    video.bitrate_kbps,
+                ))
+            })
+    };
+    let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
         &WINDOWS_MF_WEDGED_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
-        move || probe_hardware_encoder(config),
+        move || probe_hardware_encoder(config, &stop),
     )
     .await
     {
         BlockingProbeOutcome::Finished(Ok(probe)) => probe,
         BlockingProbeOutcome::Finished(Err(error)) => {
+            if stopped.load(Ordering::Acquire) {
+                return Err(error);
+            }
             let reason = format!("{error:#}");
             // A GPU with every encoder session taken can encode this profile
             // once one frees up; remembering it would downgrade it for a week.
-            if !crate::windows_mf_rejections::is_encoder_session_exhaustion(&reason) {
+            let memory = failure_memory(&reason);
+            let in_a_row = note_windows_encoder_answer(
+                check,
+                if memory == FailureMemory::Week {
+                    EncoderAnswer::Clear
+                } else {
+                    EncoderAnswer::Unclear
+                },
+            );
+            if memory != FailureMemory::None && !has_passed() {
                 if let Ok(mut cache) = rejections.lock() {
                     cache.insert(rejection_key, reason.clone(), Instant::now());
                 }
-                remember_mf_rejection(remembered_key, graphics_adapter_driver_identity, &reason);
+                remember_mf_rejection(
+                    remembered_key,
+                    graphics_adapter_driver_identity,
+                    &reason,
+                    in_a_row,
+                );
             }
             return Err(error);
         }
@@ -22925,8 +23402,17 @@ async fn probe_windows_native_encoded_bridge_uncached(
                     .to_string()
             };
             tracing::warn!("{reason}");
-            if let Ok(mut cache) = rejections.lock() {
-                cache.insert(rejection_key, reason.clone(), Instant::now());
+            let in_a_row = note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+            if !has_passed() {
+                if let Ok(mut cache) = rejections.lock() {
+                    cache.insert(rejection_key, reason.clone(), Instant::now());
+                }
+                remember_mf_rejection(
+                    remembered_key,
+                    graphics_adapter_driver_identity,
+                    &reason,
+                    in_a_row,
+                );
             }
             bail!("{reason}");
         }
@@ -22994,6 +23480,9 @@ async fn probe_windows_native_encoded_bridge_uncached(
         .kill_on_drop(true);
     let mut child = command
         .spawn()
+        .inspect_err(|_| {
+            note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+        })
         .context("native encoded bridge probe could not start FFmpeg")?;
     let mut stdin = child
         .stdin
@@ -23010,6 +23499,9 @@ async fn probe_windows_native_encoded_bridge_uncached(
         child.wait_with_output(),
     )
     .await
+    .inspect_err(|_| {
+        note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+    })
     .context("native encoded bridge copy-topology probe timed out")??;
     let outcome = ensure_probe_status(output.status, &output.stderr)
         .err()
@@ -28041,6 +28533,13 @@ fn camera_look_filter(layout: &LayoutSettings) -> String {
     )
 }
 
+/// Mirror, right after the picture was cropped and fitted: a crop is of the
+/// camera's own picture and Mirror turns what is left, the order every other
+/// path draws in (`compositor::mirrored_origin`).
+fn camera_mirror_filter(layout: &LayoutSettings) -> &'static str {
+    if layout.camera_mirror { ",hflip" } else { "" }
+}
+
 fn scene_source_layer_filter(
     input_index: usize,
     layer_label: &str,
@@ -28050,8 +28549,8 @@ fn scene_source_layer_filter(
     height: u32,
     params: &StartSessionParams,
 ) -> String {
-    let mirror = if matches!(kind, SceneSourceKind::Camera) && params.layout.camera_mirror {
-        "hflip,"
+    let mirror = if matches!(kind, SceneSourceKind::Camera) {
+        camera_mirror_filter(&params.layout)
     } else {
         ""
     };
@@ -28081,7 +28580,7 @@ fn scene_source_layer_filter(
         String::new()
     };
     format!(
-        "[{input_index}:v]setpts=PTS-STARTPTS,{mirror}{chroma}{look}{crop}{fit}{shape}[{layer_label}]"
+        "[{input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}{crop}{fit}{mirror}{shape}[{layer_label}]"
     )
 }
 
@@ -28120,7 +28619,7 @@ fn camera_chroma_key_filter(layout: &LayoutSettings) -> String {
     } else {
         String::new()
     };
-    let edges = camera_chroma_key_edges_filter(layout);
+    let edges = camera_chroma_key_edges_filter(&spec.edges);
     format!(
         "chromakey=color=0x{r:02X}{g:02X}{b:02X}:similarity={similarity:.4}:blend={blend:.4}{despill}{edges},"
     )
@@ -28129,10 +28628,8 @@ fn camera_chroma_key_filter(layout: &LayoutSettings) -> String {
 /// Hide edges (plan 227 B) on the FFmpeg leg: one transparent box per hidden
 /// side, right after the key. `drawbox`'s `replace=1` writes the box's alpha
 /// (0) instead of blending, so the edge becomes see-through like the CPU,
-/// Metal and D3D11 paths. This leg mirrors with `hflip` BEFORE keying, so it
-/// takes the edges as the streamer sees them, not the mirror-resolved spec.
-fn camera_chroma_key_edges_filter(layout: &LayoutSettings) -> String {
-    let edges = crate::scene_geometry::camera_chroma_key_edges_as_seen(layout);
+/// Metal and D3D11 paths.
+fn camera_chroma_key_edges_filter(edges: &crate::scene_geometry::ChromaKeyEdges) -> String {
     let clear = "color=black@0:t=fill:replace=1";
     let mut filters = String::new();
     if edges.left > 0.0 {
@@ -28209,8 +28706,18 @@ fn scene_source_fit_filter(
             "scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
         );
     }
+    // Position picks what stays of what Fill cuts, as `source_cover_pan` does.
+    let position = if matches!(kind, SceneSourceKind::Camera) {
+        format!(
+            ":x='{}':y='{}'",
+            crop_offset_expr(params.layout.camera_offset_x, "iw", "ow"),
+            crop_offset_expr(params.layout.camera_offset_y, "ih", "oh")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},format=rgba"
+        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}{position},format=rgba"
     )
 }
 
@@ -28370,17 +28877,13 @@ fn video_filter(
 
 fn camera_only_video_filter(params: &StartSessionParams, preview: bool) -> String {
     let video = &params.output.video;
-    let prefix = if params.layout.camera_mirror {
-        "[0:v]setpts=PTS-STARTPTS,hflip,"
-    } else {
-        "[0:v]setpts=PTS-STARTPTS,"
-    };
     // The camera fills the whole canvas as a rectangle, reusing the same
     // fit/fill/zoom/pan treatment as the overlay box so preview and output match.
     let frame = camera_frame_filter(video.width, video.height, &params.layout);
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
     let look = camera_look_filter(&params.layout);
-    format!("{prefix}{look}{frame}{final_scale}[v]")
+    let mirror = camera_mirror_filter(&params.layout);
+    format!("[0:v]setpts=PTS-STARTPTS,{look}{frame}{mirror}{final_scale}[v]")
 }
 
 fn side_by_side_video_filter(
@@ -28409,15 +28912,11 @@ fn side_by_side_video_filter(
     let Some(index) = camera_input_index else {
         return format!("{screen}{final_scale}[v]");
     };
-    let mirror = if params.layout.camera_mirror {
-        "hflip,"
-    } else {
-        ""
-    };
+    let mirror = camera_mirror_filter(&params.layout);
     let frame = camera_frame_filter(camera_width, height, &params.layout);
     let look = camera_look_filter(&params.layout);
     format!(
-        "{screen}[sbs_screen];[{index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},format=yuv420p[sbs_camera];[sbs_screen][sbs_camera]overlay=x={camera_x}:y=0{final_scale}[v]"
+        "{screen}[sbs_screen];[{index}:v]setpts=PTS-STARTPTS,{look}{frame}{mirror},format=yuv420p[sbs_camera];[sbs_screen][sbs_camera]overlay=x={camera_x}:y=0{final_scale}[v]"
     )
 }
 
@@ -28525,17 +29024,13 @@ fn vertical_video_filter(
     let screen = format!(
         "[0:v]setpts=PTS-STARTPTS,{band},format=yuv420p,pad={width}:{height}:0:{screen_y}:black[vt_screen]"
     );
-    let mirror = if params.layout.camera_mirror {
-        "hflip,"
-    } else {
-        ""
-    };
+    let mirror = camera_mirror_filter(&params.layout);
     let mut band_layout = params.layout.clone();
     band_layout.camera_fit = CameraFit::Fill;
     let frame = camera_frame_filter(width, camera_height, &band_layout);
     let look = camera_look_filter(&params.layout);
     let camera = format!(
-        "[{camera_index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},format=yuv420p[vt_camera]"
+        "[{camera_index}:v]setpts=PTS-STARTPTS,{look}{frame}{mirror},format=yuv420p[vt_camera]"
     );
     format!("{screen};{camera};[vt_screen][vt_camera]overlay=x=0:y={camera_y}{final_scale}[v]")
 }
@@ -28595,12 +29090,9 @@ fn camera_chain_filter(camera_input_index: usize, params: &StartSessionParams) -
     // ordering as scene_source_layer_filter.
     let chroma = camera_chroma_key_filter(&params.layout);
     let look = camera_look_filter(&params.layout);
-    let prefix = if params.layout.camera_mirror {
-        format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,hflip,{chroma}{look}")
-    } else {
-        format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}")
-    };
-    let frame = camera_frame_filter(width, height, &params.layout);
+    let prefix = format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}");
+    let mirror = camera_mirror_filter(&params.layout);
+    let frame = camera_frame_filter(width, height, &params.layout) + mirror;
 
     match overlay_shape {
         CameraShape::Rectangle => format!("{prefix}{frame}[cam]"),
@@ -34888,6 +35380,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_sound_is_said_with_how_much_and_where() {
+        assert_eq!(
+            sound_missing_words(1_200, true, false, false),
+            "This computer can't keep up, so about 1 second of sound is missing from this recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(4_600, true, true, false),
+            "This computer can't keep up, so about 5 seconds of sound are missing from your stream and its recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(12_000, false, true, true),
+            "This computer couldn't keep up, so about 12 seconds of sound are missing from your stream. Next time, close other apps or choose a lower resolution in Output settings."
+        );
+    }
+
+    /// Clips alone and the performance check keep no take to warn about.
+    #[test]
+    fn missing_sound_is_said_only_for_a_take() {
+        let mut active = test_active_recording_stub("sound-missing");
+        assert!(sound_missing_message(&active, 2_000, false).is_some());
+        active.replay_only = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+        active.replay_only = false;
+        active.performance_check = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+    }
+
+    #[test]
     fn audio_output_stalled_message_names_no_platform() {
         // #1175: the warning reached Windows testers as "this Mac was busy".
         let message = audio_output_stalled_message(&crate::session_audio::OutputStallReport {
@@ -35880,6 +36400,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
+            unreported_sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
@@ -38456,9 +38977,10 @@ mod tests {
 
         let map = args.iter().position(|arg| arg == "-map").unwrap();
         args.drain(map..map + 2);
-        let reason = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
+        let failure = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
             .await
             .unwrap_err();
+        let reason = failure.reason();
         assert!(
             reason.contains("does not contain any stream"),
             "an unmapped tee output is what broke the probe: {reason}"
@@ -38481,7 +39003,7 @@ mod tests {
             attempts.borrow_mut().push(platform);
             async move {
                 if platform == FfmpegH264Platform::WindowsQsv {
-                    Err("unsupported".to_string())
+                    Err(WindowsQsvProbeFailure::Rejected("unsupported".to_string()))
                 } else {
                     Ok(())
                 }
@@ -38494,10 +39016,88 @@ mod tests {
         );
         assert_eq!(attempts.borrow().len(), 2);
 
-        let rejected = walk_windows_qsv_ladder(|_| async { Err("no runtime".to_string()) }).await;
-        let reason = rejected.unwrap_err();
-        assert!(reason.contains("default: no runtime"), "{reason}");
-        assert!(reason.contains("low-power off: no runtime"), "{reason}");
+        let rejected = walk_windows_qsv_ladder(|_| async {
+            Err(WindowsQsvProbeFailure::Rejected("no runtime".to_string()))
+        })
+        .await;
+        assert_eq!(
+            rejected,
+            Err(WindowsQsvProbeFailure::Rejected(
+                "default: no runtime; low-power off: no runtime".to_string()
+            ))
+        );
+
+        // The first step never answered: it may be the one that works.
+        let unanswered = walk_windows_qsv_ladder(|platform| async move {
+            Err(if platform == FfmpegH264Platform::WindowsQsv {
+                WindowsQsvProbeFailure::NoAnswer("did not answer".to_string())
+            } else {
+                WindowsQsvProbeFailure::Rejected("exit code 187".to_string())
+            })
+        })
+        .await;
+        assert_eq!(
+            unanswered,
+            Err(WindowsQsvProbeFailure::NoAnswer(
+                "default: did not answer; low-power off: exit code 187".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_remembered_recording_size_steps_up_when_the_encoder_answers() {
+        let requested = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let rungs = windows_recordable_video_rungs(&requested);
+        assert!(rungs.len() >= 2, "{rungs:?}");
+        let step_down = |video: &VideoSettings| WindowsRecordableVideo {
+            video: video.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+        let after = |mut selected: WindowsRecordableVideo, works: &VideoSettings| {
+            step_up_recordable_video(&requested, &mut selected, works);
+            selected
+        };
+        let software = WindowsRecordableVideo {
+            video: rungs[1].clone(),
+            reason: Some(WindowsRecordableVideoReason::SoftwareCap),
+        };
+        // The slow rung works now: up from a smaller one, and off the
+        // software encoder at any size.
+        assert_eq!(after(step_down(&rungs[1]), &rungs[0]), step_down(&rungs[0]));
+        assert_eq!(after(software, &rungs[1]), step_down(&rungs[1]));
+        // Never down, and not from a profile that is no rung of this one.
+        assert_eq!(after(step_down(&rungs[0]), &rungs[1]), step_down(&rungs[0]));
+        let other = VideoSettings {
+            fps: 60,
+            ..rungs[0].clone()
+        };
+        assert_eq!(after(step_down(&rungs[1]), &other), step_down(&rungs[1]));
+        let full = WindowsRecordableVideo {
+            video: requested.clone(),
+            reason: None,
+        };
+        assert_eq!(after(full.clone(), &rungs[0]), full);
+    }
+
+    #[tokio::test]
+    async fn the_encoder_is_only_asked_in_the_background_without_a_session() {
+        let state = test_state();
+        assert!(encoder_is_idle(&state).await);
+        let starting = state
+            .capture_interruption
+            .try_begin_session_start()
+            .unwrap();
+        assert!(!encoder_is_idle(&state).await, "a session starts");
+        starting.commit();
+        assert!(!encoder_is_idle(&state).await, "a session runs or ends");
+        state.capture_interruption.capture_finished();
+        assert!(encoder_is_idle(&state).await);
     }
 
     #[cfg(unix)]
@@ -38548,9 +39148,11 @@ mod tests {
             directory.path(),
             "echo 'Error creating a MFX session: -9.' >&2\nexit 187",
         );
-        let reason = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
+        let failure = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::Rejected(_)));
+        let reason = failure.reason();
         assert!(reason.contains("exit code 187"), "{reason}");
         assert!(reason.contains("MFX session"), "{reason}");
         assert!(!reason.contains('\n'), "{reason}");
@@ -38560,17 +39162,21 @@ mod tests {
         // dropping the timed-out future kills it rather than a wrapper.
         let hanging = fake_ffmpeg(directory.path(), "exec sleep 600");
         let started = Instant::now();
-        let reason = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
+        let failure = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("did not answer"), "{reason}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let missing = directory.path().join("no-such-ffmpeg");
-        let reason =
+        let failure =
             run_windows_qsv_probe(&missing.to_string_lossy(), &args, Duration::from_secs(5))
                 .await
                 .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("could not start"), "{reason}");
     }
 
@@ -41464,17 +42070,88 @@ mod tests {
             camera_publish_stage_us: [u64; 4],
             screen_publish_stage_us: [u64; 4],
         }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SoundTiming {
+            sequence: u64,
+            captured_ms: f64,
+            delivered_ms: f64,
+        }
         crate::encoder_bridge::test_source_iso_trace_ms(Instant::now());
+        let source_origin = Instant::now();
+        let pulse_at = |sequence: u64| {
+            if matches!(sequence % 290, 0..=49 | 80..=119 | 190..=209 | 250..=289) {
+                255
+            } else {
+                100
+            }
+        };
+        // Real devices hand over sound on a thread of their own. In the
+        // pictures' loop, 4K pictures held it back by up to 1.3 s and the bus
+        // rightly dropped it: whole takes were silent.
+        let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sound_stopping = sound_stop.clone();
+        let sound_producer = std::thread::spawn(move || {
+            let mut timing_trace = Vec::with_capacity(1024);
+            let mut captured_at = source_origin;
+            while !sound_stopping.load(std::sync::atomic::Ordering::Acquire) {
+                captured_at += Duration::from_millis(10);
+                std::thread::sleep(captured_at.saturating_duration_since(Instant::now()));
+                // AudioFrame.captured_at is the last sample's clock boundary,
+                // not when an asynchronously scheduled callback delivered it.
+                let delivered_at = Instant::now();
+                let source_tick =
+                    SourceIsoFixtureTick::at(source_origin, captured_at, Duration::ZERO);
+                let sequence = source_tick.sequence;
+                let loud = live_controls || pulse_at(sequence - 1) == 255;
+                let tone = |frequency: f64, amplitude: f32| -> Vec<f32> {
+                    (0..480)
+                        .flat_map(|index| {
+                            let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
+                            let value = if loud {
+                                (time * frequency * std::f64::consts::TAU).sin() as f32 * amplitude
+                            } else {
+                                0.0
+                            };
+                            [value, value * stereo_right_gain]
+                        })
+                        .collect()
+                };
+                let frame = |samples: Vec<f32>| crate::audio::AudioFrame {
+                    timestamp_micros: (sequence - 1) * 10_000,
+                    captured_at,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples,
+                };
+                if producer_system_sender
+                    .lock()
+                    .unwrap()
+                    .try_send(frame(tone(317.0, 0.2)))
+                    .is_ok()
+                {
+                    producer_system_stats.record_captured_frames(480);
+                }
+                if microphone_tx.try_send(frame(tone(997.0, 0.25))).is_ok() {
+                    microphone_stats.record_captured_frames(480);
+                }
+                if timing_trace.len() < 4096 {
+                    timing_trace.push(SoundTiming {
+                        sequence,
+                        captured_ms: crate::encoder_bridge::test_source_iso_trace_ms(captured_at),
+                        delivered_ms: crate::encoder_bridge::test_source_iso_trace_ms(delivered_at),
+                    });
+                }
+            }
+            timing_trace
+        });
         let producer = tokio::spawn(async move {
             let mut timing_trace = Vec::with_capacity(512);
-            let source_origin = Instant::now();
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::from_std(source_origin + Duration::from_millis(10)),
                 Duration::from_millis(10),
             );
             loop {
-                // AudioFrame.captured_at is the last sample's clock boundary,
-                // not when an asynchronously scheduled callback delivered it.
                 let captured_at = tokio::select! {
                     _ = &mut producer_stopping => break,
                     at = tick.tick() => at.into_std(),
@@ -41486,65 +42163,6 @@ mod tests {
                     Duration::from_millis(capture_latency_ms),
                 );
                 let sequence = source_tick.sequence;
-                let pulse_at = |sequence: u64| {
-                    if matches!(sequence % 290, 0..=49 | 80..=119 | 190..=209 | 250..=289) {
-                        255
-                    } else {
-                        100
-                    }
-                };
-                let pulse = if live_controls {
-                    255
-                } else {
-                    pulse_at(sequence - 1)
-                };
-                let samples = (0..480)
-                    .flat_map(|index| {
-                        let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
-                        let value = if pulse == 255 {
-                            (time * 997.0 * std::f64::consts::TAU).sin() as f32 * 0.25
-                        } else {
-                            0.0
-                        };
-                        [value, value * stereo_right_gain]
-                    })
-                    .collect();
-                let system_samples = (0..480)
-                    .flat_map(|index| {
-                        let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
-                        let value = if pulse == 255 {
-                            (time * 317.0 * std::f64::consts::TAU).sin() as f32 * 0.2
-                        } else {
-                            0.0
-                        };
-                        [value, value * stereo_right_gain]
-                    })
-                    .collect();
-                if producer_system_sender
-                    .lock()
-                    .unwrap()
-                    .try_send(crate::audio::AudioFrame {
-                        timestamp_micros: (sequence - 1) * 10_000,
-                        captured_at,
-                        sample_rate: 48_000,
-                        channels: 2,
-                        samples: system_samples,
-                    })
-                    .is_ok()
-                {
-                    producer_system_stats.record_captured_frames(480);
-                }
-                let frame = crate::audio::AudioFrame {
-                    timestamp_micros: (sequence - 1) * 10_000,
-                    captured_at,
-                    sample_rate: 48_000,
-                    channels: 2,
-                    samples,
-                };
-                if microphone_tx.try_send(frame).is_ok() {
-                    microphone_stats.record_captured_frames(480);
-                }
-
                 let video_sequence = source_tick.video_sequence;
                 let video_pulse = pulse_at(video_sequence);
                 let video_captured_at = source_tick.video_captured_at;
@@ -41827,14 +42445,16 @@ mod tests {
                 "endSeconds": diagnostics["sourceIsoEndOffsetMs"].as_f64().unwrap() / 1000.0}})
         } else { serde_json::json!({}) };
         // Plan 200 D1: a file shed so Combined keeps up (a slow 4K take) ends
-        // early by design; the take gate judges it on its explicit end.
+        // early by design; the take gate judges it on its explicit end, as
+        // it does for one that ended just before Stop.
         for role in ["screen", "camera"] {
             let Ok(row) = state.database.session_finalization_snapshot(&format!("{session_id}-{role}")) else {
                 continue;
             };
             let diagnostics: serde_json::Value =
                 serde_json::from_str(&row.diagnostics_json).unwrap_or_default();
-            if diagnostics["sourceIsoOutcome"] == "shed" {
+            let outcome = diagnostics["sourceIsoOutcome"].as_str();
+            if matches!(outcome, Some("shed" | "just-before-stop")) {
                 intervals[role] = serde_json::json!({"outcome": "shed", "startSeconds": 0,
                     "endSeconds": diagnostics["sourceIsoEndOffsetMs"].as_f64().unwrap_or(0.0) / 1000.0});
             }
@@ -41855,7 +42475,9 @@ mod tests {
         })).unwrap()).unwrap();
         }).catch_unwind().await;
         let _ = producer_stop.send(());
+        sound_stop.store(true, std::sync::atomic::Ordering::Release);
         let producer_result = producer.await;
+        let sound_timing = sound_producer.join().expect("sound producer retired");
         shutdown_capture_processes(state.clone()).await;
         assert!(
             crate::compositor::shutdown_compositor(&state).await,
@@ -41879,6 +42501,28 @@ mod tests {
             serde_json::to_vec_pretty(&producer_timing).unwrap(),
         )
         .unwrap();
+        std::fs::write(
+            directory.join("sound-timing.json"),
+            serde_json::to_vec_pretty(&sound_timing).unwrap(),
+        )
+        .unwrap();
+        // What the app told the user, also for a take that failed.
+        let notices: serde_json::Map<String, serde_json::Value> = state
+            .database
+            .list_session_items_page(None, 20)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| {
+                let events = state.database.list_health_events(&item.id).unwrap();
+                (item.id, serde_json::json!(events))
+            })
+            .collect();
+        std::fs::write(
+            directory.join("notices.json"),
+            serde_json::to_vec_pretty(&notices).unwrap(),
+        )
+        .unwrap();
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
@@ -41892,6 +42536,96 @@ mod tests {
             events,
             Database::open_in_memory_for_tests(),
         )
+    }
+
+    /// W162: a recording (or a live) stops a running quality check at once,
+    /// none starts while it runs, and the same check starts over afterwards
+    /// without a relaunch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recording_stops_the_quality_check_and_it_starts_over_afterwards() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("VIDEORC_BUNDLED_FFPROBE_PATH").is_some() {
+            eprintln!("skipping: a bundled FFprobe is set, so the test's own would not run");
+            return;
+        }
+        let directory = crate::test_temp_dir::TestTempDir::new("quality-check-waits");
+        let runs = directory.join("runs");
+        // The first check runs until it is stopped; the second one ends.
+        let script = directory.join("ffprobe.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho run >> '{0}'\n[ \"$(wc -l < '{0}')\" -gt 1 ] && exit 1\nexec sleep 600\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copied by a child: a process another test starts meanwhile can hold
+        // a file this one wrote open, and then it does not run (ETXTBSY).
+        let copied = std::process::Command::new("cp")
+            .args([&script, &directory.join("ffprobe")])
+            .status();
+        assert!(copied.is_ok_and(|copied| copied.success()));
+        let recording = directory.join("take.mp4");
+        std::fs::write(&recording, b"take").unwrap();
+        let count = || std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let state = test_state();
+        // A take that holds no permit still keeps the check away.
+        *state.recording.lock().await = Some(test_active_recording_stub("take"));
+        let job = RepairJob::pending(
+            "quality-check-waits".to_string(),
+            recording.display().to_string(),
+            &QualityExpectations::default(),
+            Utc::now().to_rfc3339(),
+        );
+        state.database.upsert_repair_job(&job).unwrap();
+        let check = tokio::spawn(run_quality_check_when_idle(
+            state.clone(),
+            None,
+            directory.join("ffmpeg").display().to_string(),
+            job,
+            None,
+            Duration::from_millis(10),
+        ));
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 0, "a take runs");
+        // The Clips buffer alone does not.
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
+        until("the check runs", || count() == 1).await;
+
+        let capture = timeout(
+            Duration::from_secs(5),
+            state.ffmpeg_work.begin_capture_when_available(),
+        )
+        .await
+        .expect("Record does not wait for the check to finish");
+        until("the stopped check is kept for later", || {
+            let jobs = state.database.incomplete_repair_jobs().unwrap();
+            jobs.len() == 1 && jobs[0].status == crate::repair::RepairJobStatus::Pending
+        })
+        .await;
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 1, "nothing is checked beside a recording");
+
+        drop(capture);
+        timeout(Duration::from_secs(10), check)
+            .await
+            .expect("the check starts over once the recording ends")
+            .unwrap();
+        assert_eq!(count(), 2);
+        assert!(state.database.incomplete_repair_jobs().unwrap().is_empty());
     }
 
     /// W200: the first-run performance check on a Windows computer with no
@@ -47310,7 +48044,10 @@ mod tests {
 
         let filter = video_filter(None, &params, false);
 
-        assert!(filter.starts_with("[0:v]setpts=PTS-STARTPTS,hflip,"));
+        assert!(
+            filter.ends_with("(ih-oh)/200',hflip[v]"),
+            "cropped, then turned: {filter}"
+        );
         assert!(
             filter.contains("crop=w=2560:h=1440"),
             "expected full-canvas crop: {filter}"
@@ -49236,7 +49973,8 @@ mod tests {
             (
                 CameraFit::Fill,
                 [
-                    "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160,format=rgba",
+                    "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160:x='",
+                    "',format=rgba",
                 ]
                 .as_slice(),
             ),
@@ -52894,8 +53632,8 @@ mod tests {
         }
     }
 
-    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves (CI has none), so
-    /// it is ignored. `smoke:recording-studio` runs it with
+    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves, so it is
+    /// ignored; the Linux gates run it by name. `smoke:recording-studio` runs it with
     /// `VIDEORC_BUNDLED_FFMPEG_PATH` pinned to the bundled LGPL binary: a
     /// PATH ffmpeg with GPL `eq` is how 0.18.0 shipped a chain the bundle
     /// refused (`No such filter: 'eq'`).
@@ -53144,7 +53882,7 @@ mod tests {
     }
 
     /// Plan 227 B: Hide edges on the FFmpeg leg are transparent boxes
-    /// after the key, as the streamer sees the camera (this leg flips first).
+    /// after the key, on the camera's own sides (this leg mirrors last).
     #[test]
     fn camera_chroma_key_filter_hides_edges_with_transparent_boxes() {
         let mut layout = crate::protocol::default_layout_settings();
@@ -53160,19 +53898,19 @@ mod tests {
         assert_eq!(
             camera_chroma_key_filter(&layout),
             "chromakey=color=0x44AB43:similarity=0.1175:blend=0.0128,despill=type=green:mix=0.1000,\
-drawbox=x=0:y=0:w=iw*0.010000:h=ih:color=black@0:t=fill:replace=1,\
-drawbox=x=iw-iw*0.030000:y=0:w=iw*0.030000:h=ih:color=black@0:t=fill:replace=1,\
+drawbox=x=0:y=0:w=iw*0.030000:h=ih:color=black@0:t=fill:replace=1,\
+drawbox=x=iw-iw*0.010000:y=0:w=iw*0.010000:h=ih:color=black@0:t=fill:replace=1,\
 drawbox=x=0:y=0:w=iw:h=ih*0.020000:color=black@0:t=fill:replace=1,\
 drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,",
-            "as seen (no mirror swap: hflip runs first), bottom clamped to 25 %"
+            "mirrored: the camera's other side, bottom clamped to 25 %"
         );
         layout.camera_chroma_key_edges = crate::protocol::CameraKeyEdges {
             right_pct: 5,
             ..Default::default()
         };
         assert_eq!(
-            camera_chroma_key_edges_filter(&layout),
-            ",drawbox=x=iw-iw*0.050000:y=0:w=iw*0.050000:h=ih:color=black@0:t=fill:replace=1"
+            camera_chroma_key_edges_filter(&camera_chroma_key(&layout).unwrap().edges),
+            ",drawbox=x=0:y=0:w=iw*0.050000:h=ih:color=black@0:t=fill:replace=1"
         );
     }
 
@@ -58215,8 +58953,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
     /// The scene graph for one screen source at `transform` on a 128x72
     /// canvas, run on the fixture picture in a real FFmpeg, and the samples
-    /// read back; skips with a line where FFmpeg is not on PATH (the Rust CI
-    /// job).
+    /// read back; skips with a line where there is no FFmpeg.
     fn ffmpeg_draws_the_screen_fixture(
         name: &str,
         transform: crate::protocol::SceneTransform,
@@ -58226,16 +58963,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             SOURCE_HEIGHT, SOURCE_WIDTH, sample_pixel, source_bgra,
         };
         use std::io::Write as _;
-        let ffmpeg_runs = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !ffmpeg_runs {
-            eprintln!("{name}: skipped, ffmpeg is not on PATH");
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let (width, height) = (128_u32, 72_u32);
         let mut params = base_params(true, false);
         params.output.video.width = width;
@@ -58265,7 +58995,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             },
             &params,
         );
-        let mut child = std::process::Command::new("ffmpeg")
+        let mut child = std::process::Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo"])
             .args(["-pix_fmt", "bgra", "-framerate", "30", "-video_size"])
             .arg(format!("{SOURCE_WIDTH}x{SOURCE_HEIGHT}"))
@@ -59609,7 +60339,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// `true` when `ffmpeg` and `ffprobe` run and `ffmpeg` ships an H.264
-    /// encoder; otherwise the real-file test logs a skip line and returns.
+    /// encoder; otherwise the real-file test logs a skip line and returns, or
+    /// fails where FFmpeg is required.
     fn plan200_ffmpeg_available(test: &str) -> bool {
         let runs = |tool: &str| {
             std::process::Command::new(tool)
@@ -59620,7 +60351,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 .is_ok_and(|status| status.success())
         };
         if !(runs("ffmpeg") && runs("ffprobe")) {
-            eprintln!("{test}: skipped, ffmpeg/ffprobe are not on PATH");
+            crate::ffmpeg::for_tests::skip(&format!("{test}: ffmpeg/ffprobe are not on PATH"));
             return false;
         }
         crate::repair::test_h264_encode_args("ffmpeg", test).is_some()
@@ -59863,8 +60594,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// Exercises FFmpeg's actual `-n` behavior against the production argument
-    /// builder. Ignored in default CI because the Rust test job deliberately
-    /// has no FFmpeg dependency; run explicitly on recording-studio hosts.
+    /// builder. Ignored because it needs FFmpeg on PATH; the Linux gates run it
+    /// by name.
     #[tokio::test]
     #[ignore = "spawns ffmpeg and writes media; run with --ignored"]
     async fn real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output() {
@@ -60038,6 +60769,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     /// Runs the production microphone filter/duration policy through real
     /// FFmpeg: a one-second mic EOF must become silence until the three-second
     /// video EOF, then `-shortest` must terminate the padded output.
+    ///
+    /// FFmpeg ends the padded silence up to 0.6 s after the video, by chance:
+    /// 600 runs by hand gave 3.007 to 3.605 s. The same command
+    /// without the padding ends with the sound, at 1.021 s in 100 runs; it
+    /// runs here too, so the test shows that it can tell the two apart.
     #[test]
     #[ignore = "spawns ffmpeg and ffprobe; run on recording-studio hosts"]
     fn real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock() {
@@ -60046,6 +60782,28 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             Uuid::new_v4()
         ));
         std::fs::create_dir_all(&directory).unwrap();
+        let padded = microphone_eof_output_seconds(&directory, true);
+        let unpadded = microphone_eof_output_seconds(&directory, false);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            padded >= 2.9,
+            "the file ends at {padded:.3}s, before the 3 s of video: the microphone's EOF cut it"
+        );
+        assert!(
+            padded <= 4.0,
+            "the file ends at {padded:.3}s, long after the 3 s of video: the padding ran on"
+        );
+        assert!(
+            unpadded < 2.9,
+            "without padding the file must end with the 1 s of sound, not at {unpadded:.3}s"
+        );
+    }
+
+    /// Three seconds of video and one of microphone through real FFmpeg with
+    /// the production audio arguments, or with their padding taken out: how
+    /// long the file is.
+    fn microphone_eof_output_seconds(directory: &Path, padded: bool) -> f64 {
         let output = directory.join("microphone-continuity.mkv");
         let input_layout = microphone_input_layout(false);
         let audio = AudioSettings::default();
@@ -60074,6 +60832,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             OutputAudioCodec::StreamAac,
             OutputVideoSource::Legacy,
         );
+        if !padded {
+            let filter = args.iter_mut().find(|arg| arg.ends_with(",apad"));
+            let filter = filter.expect("the production filter pads the microphone");
+            filter.truncate(filter.len() - ",apad".len());
+        }
         args.push(output.display().to_string());
 
         let status = std::process::Command::new("ffmpeg")
@@ -60095,17 +60858,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .output()
             .expect("ffprobe should be on PATH for this ignored test");
         assert!(probe.status.success(), "microphone continuity probe failed");
-        let duration = String::from_utf8(probe.stdout)
+        String::from_utf8(probe.stdout)
             .unwrap()
             .trim()
-            .parse::<f64>()
-            .unwrap();
-        assert!(
-            (2.9..=3.1).contains(&duration),
-            "audio EOF shortened the {duration:.3}s output instead of padding to video EOF"
-        );
-
-        std::fs::remove_dir_all(directory).unwrap();
+            .parse()
+            .unwrap()
     }
 
     #[test]
@@ -60481,7 +61238,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         params.layout.camera_offset_y = -20;
         let filter = camera_chain_filter(1, &params);
 
-        assert!(filter.starts_with("[1:v]setpts=PTS-STARTPTS,hflip,"));
+        // Cropped, then turned: Position is of the camera's own picture.
+        assert!(
+            filter.ends_with("(-20)*(ih-oh)/200',hflip[cam]"),
+            "{filter}"
+        );
         assert!(filter.contains("scale=1080:609"));
         assert!(filter.contains("crop=w=720:h=406"));
         assert!(filter.contains("(40)*(iw-ow)/200"));

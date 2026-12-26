@@ -246,6 +246,14 @@ describe('recordingStartupHealthToast', () => {
       title: 'Recording is falling behind'
     })
     expect(degraded?.duration).toBeLessThan(Infinity)
+    expect(
+      recordingStartupHealthToast({ code: 'sound-missing', level: 'warn', message: 'How much.' })
+    ).toMatchObject({
+      variant: 'warning',
+      id: 'sound-missing',
+      title: 'Sound is missing',
+      description: 'How much.'
+    })
   })
 
   it('surfaces the Windows microphone capture-worker outcomes as keyed warnings', () => {

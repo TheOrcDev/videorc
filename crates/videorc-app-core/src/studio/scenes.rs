@@ -43,8 +43,8 @@ use crate::scenes::cameras::{CameraChoice, SceneCamera, remember_scene_camera};
 use crate::scenes::library::{Refused, ScenesState, StoredScenes, load_scenes};
 use crate::scenes::migration::StoredForMigration;
 use crate::scenes::model::{
-    SavedScene, hydrate_working_scene, load_json, merge_visual_sources, same_scene_audio,
-    same_scene_visual, scene_audio, without_scene_app,
+    Origin, SavedScene, WorkingScene, hydrate_working_scene, load_json, merge_visual_sources,
+    same_scene_audio, same_scene_visual, scene_audio, without_scene_app,
 };
 use crate::scenes::store::hydrate_scenes;
 use crate::scenes::switch_progress::{
@@ -166,8 +166,8 @@ pub(super) struct ScenesCore {
     pub(super) state: Option<ScenesState>,
     /// `activeSavedSceneId`.
     pub(super) on_stream: Option<String>,
-    /// The second camera of each scene that saved none, by scene, until the app
-    /// quits.
+    /// The second camera of each scene that saved none, by scene
+    /// ([`Inner::save_second_cameras`]).
     pub(super) seconds: std::collections::BTreeMap<String, String>,
     /// The app memory, as last stored.
     pub(super) apps: RememberedSceneApps,
@@ -293,7 +293,7 @@ impl Inner {
             }
         }
         let mut state = loaded.state;
-        self.overlay_working_scene();
+        self.overlay_working_scene(&state.library);
         // The migration, stored once, quietly (`useScenes`' first effect).
         if let Some(library) = state.pending_write()
             && self.stage_quietly(&[library_write(&library)])
@@ -323,14 +323,35 @@ impl Inner {
         }
         self.scenes.apps = RememberedSceneApps(Vec::new());
         self.scenes.state = Some(state);
+        self.load_second_cameras();
         self.set_scene_on_stream(&on_stream);
     }
 
     /// The working setup over the capture config (`use-studio.tsx` ~3420):
     /// its sources (never its app), its layout, the canvas turned to its
     /// orientation. Not a write: the stored config stays what it syncs on.
-    fn overlay_working_scene(&mut self) {
-        let working = hydrate_working_scene(read(self, keys::WORKING_SCENE).as_ref());
+    ///
+    /// When the scene it belongs to can't be read (it names a background or a
+    /// screen from another version), the Studio starts with the whole look of
+    /// the scene the library falls to. With the unread scene's look on that
+    /// one, its next edit would save the wrong layout and background into it.
+    fn overlay_working_scene(&mut self, library: &SceneLibrary) {
+        let stored = read(self, keys::WORKING_SCENE).filter(|stored| !stored.is_null());
+        let working = hydrate_working_scene(stored.as_ref()).filter(|working| {
+            !working.scene_id.as_deref().is_some_and(|id| {
+                library.kept.is_unread(id) && !library.scenes.iter().any(|scene| scene.id == id)
+            })
+        });
+        let working = working.or_else(|| {
+            stored?;
+            let scene = library.on_stream();
+            let sources = &self.capture.config["sources"];
+            Some(WorkingScene {
+                origin: Origin::Saved,
+                scene_id: Some(scene.id.clone()),
+                visual: saved_scene_view(scene, self.scene_orientation(), sources).visual,
+            })
+        });
         // Part 3b: the working app, background and origin come back with it.
         self.scenes.switch.launch(working.as_ref());
         let Some(working) = working else {
@@ -498,6 +519,7 @@ impl Inner {
             self.scenes
                 .seconds
                 .insert(id.to_string(), before.id.clone());
+            self.save_second_cameras();
         }
         let library = self.scenes.state.as_ref().and_then(|state| {
             remember_scene_camera(&state.library, id, previous, picked, &ready, now)

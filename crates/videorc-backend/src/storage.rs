@@ -334,27 +334,23 @@ fn purge_stored_stream_credentials(conn: &mut Connection) -> Result<StoredCreden
 }
 
 /// A database this open created has nothing to scrub or purge, so it gets
-/// both markers, in one transaction, and never runs the scrub, the `VACUUM`
-/// or the checkpoint: every unit test and every new install opens one, and
-/// the purge's disk work there was pure load. The schema itself is not
-/// created in one transaction (`PRAGMA foreign_keys` and the community
-/// schema run outside one), so this runs right after it; a first open cut
-/// off in between leaves no markers, and the next open runs the purge once
-/// on a database that is still all but empty.
-fn mark_new_database_purged(conn: &mut Connection) -> Result<()> {
-    let transaction = conn.transaction()?;
+/// both markers, in the transaction that creates its schema, and never runs
+/// the scrub, the `VACUUM` or the checkpoint: every unit test and every new
+/// install opens one, and the purge's disk work there was pure load. A first
+/// open cut off before that commit leaves an empty file, which the next open
+/// creates again.
+fn mark_new_database_purged(conn: &Connection) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     for key in [
         STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY,
         STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
     ] {
-        transaction.execute(
+        conn.execute(
             "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, '1', ?2)
              ON CONFLICT(key) DO NOTHING",
             params![key, now],
         )?;
     }
-    transaction.commit()?;
     Ok(())
 }
 
@@ -1975,7 +1971,10 @@ fn enable_write_ahead_log(conn: &Connection, path: &Path) {
 }
 
 impl Database {
-    pub fn open_default() -> Result<Self> {
+    /// `file_opened` runs once the file is open and in WAL mode, before the
+    /// schema: a start-up step of its own, so that on a slow disk neither
+    /// half has to fit the supervisor's stall limit together with the other.
+    pub fn open_default(file_opened: impl FnOnce()) -> Result<Self> {
         let path = default_database_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -1985,6 +1984,7 @@ impl Database {
         let conn = Connection::open(&path)
             .with_context(|| format!("Could not open SQLite database {}", path.display()))?;
         enable_write_ahead_log(&conn, &path);
+        file_opened();
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
@@ -9160,17 +9160,54 @@ impl Database {
         self.migrate().unwrap();
     }
 
+    /// Creates the schema, or brings an older one up to date, in ONE
+    /// transaction (W238). Every statement on its own is a commit, and every
+    /// commit waits for the disk (`synchronous = FULL`): a new database took
+    /// more than 100 of those waits. On Windows just after a boot, with the
+    /// disk busy, that was a minute or more of a first start, and past 90 s
+    /// the supervisor ended the engine as hung in the middle of it. One transaction waits
+    /// once, and a start cut off leaves the database as it was.
     fn migrate(&self) -> Result<()> {
         let mut conn = self.lock()?;
+        // SQLite ignores this one inside a transaction.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let transaction =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Asked before anything is created: a database with no schema yet is
         // one this open creates, which no older build ever wrote to.
         let created_by_this_open =
-            !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master)", [], |row| {
+            !transaction.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master)", [], |row| {
                 row.get::<_, bool>(0)
             })?;
+        Self::write_schema(&transaction)?;
+        if created_by_this_open {
+            mark_new_database_purged(&transaction)?;
+        }
+        transaction.commit()?;
+        if created_by_this_open {
+            return Ok(());
+        }
+        // A privacy cleanup never keeps the app from opening its data: what
+        // did not finish leaves its marker unwritten, and the next launch
+        // tries again.
+        match purge_stored_stream_credentials(&mut conn) {
+            Ok(StoredCredentialsPurge::CheckpointBusy) => tracing::warn!(
+                "Stream credentials older builds stored are scrubbed, but the write-ahead log could not be emptied (busy); the next launch retries"
+            ),
+            Ok(StoredCredentialsPurge::AlreadyDone | StoredCredentialsPurge::Done) => {}
+            Err(error) => tracing::warn!(
+                "Could not purge stream credentials older builds stored; the next launch retries: {error:#}"
+            ),
+        }
+        Ok(())
+    }
+
+    /// The schema's statements. Only [`Self::migrate`] runs them, inside its
+    /// transaction: nothing here may need to be outside one (`VACUUM`, a
+    /// `PRAGMA` that changes the connection).
+    fn write_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "
-            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS scheduled_stream_events (
                 id TEXT PRIMARY KEY, provider TEXT NOT NULL, account_id TEXT NOT NULL,
                 provider_event_id TEXT, start_utc TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -9560,11 +9597,11 @@ impl Database {
             // every mark made before it, which reads as 30 s.
             ("lookback_seconds", "lookback_seconds INTEGER"),
         ] {
-            ensure_column(&conn, "clip_marks", column, definition)?;
+            ensure_column(conn, "clip_marks", column, definition)?;
         }
-        ensure_column(&conn, "sessions", "container", "container TEXT")?;
+        ensure_column(conn, "sessions", "container", "container TEXT")?;
         // Plan 268: a video takeover's video (JSON), NULL for a picture.
-        ensure_column(&conn, "stream_screens", "video_json", "video_json TEXT")?;
+        ensure_column(conn, "stream_screens", "video_json", "video_json TEXT")?;
         // Noise-cleanup derivatives used to store their literal mp4-family
         // extension as the container, which the session protocol enum rejects —
         // one such row broke sessions.list (and with it recording) for every
@@ -9578,45 +9615,45 @@ impl Database {
              WHERE container IN ('mp4', 'mov', 'm4v')",
             [],
         )?;
-        ensure_column(&conn, "sessions", "duration_ms", "duration_ms INTEGER")?;
+        ensure_column(conn, "sessions", "duration_ms", "duration_ms INTEGER")?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "file_size_bytes",
             "file_size_bytes INTEGER",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "diagnostics_json",
             "diagnostics_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "session_file_operations",
             "published_identity_json",
             "published_identity_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "session_file_operations",
             "staging_cleanup_path",
             "staging_cleanup_path TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "session_file_operations",
             "staging_object_identity_json",
             "staging_object_identity_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "library_hidden",
             "library_hidden INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "derived_from_session_id",
             "derived_from_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL",
@@ -9627,33 +9664,33 @@ impl Database {
         conn.execute_batch(include_str!("storage/cloud_source_iso.sql"))?;
         conn.execute_batch(include_str!("storage/cloud_clips.sql"))?;
         conn.execute_batch(include_str!("storage/cloud_latency.sql"))?;
-        ensure_column(&conn, "sessions", "source_title", "source_title TEXT")?;
-        ensure_column(&conn, "sessions", "processing_kind", "processing_kind TEXT")?;
+        ensure_column(conn, "sessions", "source_title", "source_title TEXT")?;
+        ensure_column(conn, "sessions", "processing_kind", "processing_kind TEXT")?;
         // Stream Manager (plan 055): structured event facts, reply context and
         // the first-message flag travel with each persisted chat row.
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "details_json",
             "details_json TEXT",
         )?;
-        ensure_column(&conn, "live_chat_messages", "reply_json", "reply_json TEXT")?;
+        ensure_column(conn, "live_chat_messages", "reply_json", "reply_json TEXT")?;
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "first_message",
             "first_message INTEGER NOT NULL DEFAULT 0",
         )?;
         // Plan 086: the author's organization badge (X affiliation).
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "author_affiliation_json",
             "author_affiliation_json TEXT",
         )?;
         // Plan 167: the author's verified check (X `verified_type`).
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "author_verified",
             "author_verified TEXT",
@@ -9666,22 +9703,22 @@ impl Database {
         // Plan 225: a returning person's arrival facts, so History shows
         // the chip; and the community store's own tables.
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "arrival_json",
             "arrival_json TEXT",
         )?;
-        crate::community_store::create_community_schema(&conn)?;
+        crate::community_store::create_community_schema(conn)?;
         // Background MP4 finalization (instant-record P2). Never write into
         // `container` (the 0.9.55 "mp4" row bricked sessions.list).
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "finalization_state",
             "finalization_state TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "finalization_error",
             "finalization_error TEXT",
@@ -9689,31 +9726,31 @@ impl Database {
         // Plan 157: separate source recordings. Every file of one take shares
         // `take_id` (the Combined session's id); `recording_role` names the
         // file (`combined`, `screen`, `camera`). Both NULL on ordinary rows.
-        ensure_column(&conn, "sessions", "take_id", "take_id TEXT")?;
+        ensure_column(conn, "sessions", "take_id", "take_id TEXT")?;
         // An interrupted take's automatic recovery: `pending` | `recovered` |
         // `failed` | `none`. NULL on every row Videorc did not stop mid-take.
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "interruption_recovery",
             "interruption_recovery TEXT",
         )?;
-        ensure_column(&conn, "sessions", "recording_role", "recording_role TEXT")?;
+        ensure_column(conn, "sessions", "recording_role", "recording_role TEXT")?;
         // Plan 279 M7: the camera's name, on the Camera files of a take with
         // more than one. Every one of them has the role `camera`.
-        ensure_column(&conn, "sessions", "source_label", "source_label TEXT")?;
+        ensure_column(conn, "sessions", "source_label", "source_label TEXT")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_take_id ON sessions(take_id)",
             [],
         )?;
         ensure_column(
-            &conn,
+            conn,
             "noise_cleanup_jobs",
             "source_object_identity_json",
             "source_object_identity_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "noise_cleanup_jobs",
             "source_full_sha256",
             "source_full_sha256 TEXT",
@@ -9817,15 +9854,15 @@ impl Database {
         // Plan 119 S13: the render's staging and final paths. A column on
         // Clean cut's own table, never a new `session_file_operations` kind:
         // older readers name their columns and never see it.
-        ensure_column(&conn, "clean_cut_jobs", "render_json", "render_json TEXT")?;
+        ensure_column(conn, "clean_cut_jobs", "render_json", "render_json TEXT")?;
         ensure_column(
-            &conn,
+            conn,
             "health_events",
             "permission_pane",
             "permission_pane TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "repair_jobs",
             "pipeline_reported_audio_loss",
             "pipeline_reported_audio_loss INTEGER NOT NULL DEFAULT 0",
@@ -9834,13 +9871,13 @@ impl Database {
         // Check quality and a resumed job answer as the post-recording gate
         // did. Older readers name their columns and never see these.
         ensure_column(
-            &conn,
+            conn,
             "repair_jobs",
             "pipeline_reported_freezes",
             "pipeline_reported_freezes INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "repair_jobs",
             "still_source_json",
             "still_source_json TEXT",
@@ -9849,7 +9886,7 @@ impl Database {
         // picture comes from after the join. Older readers name their columns
         // and never see it.
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "sources_joined_at_ms",
             "sources_joined_at_ms INTEGER",
@@ -9859,7 +9896,7 @@ impl Database {
         // its columns and never sees this one (it would draw nothing for an
         // HTML overlay, whose stored image may not exist yet).
         ensure_column(
-            &conn,
+            conn,
             "banners",
             "kind",
             "kind TEXT NOT NULL DEFAULT 'image'",
@@ -9890,22 +9927,6 @@ impl Database {
                 updated_at_ms INTEGER NOT NULL
             );",
         )?;
-        if created_by_this_open {
-            mark_new_database_purged(&mut conn)?;
-            return Ok(());
-        }
-        // A privacy cleanup never keeps the app from opening its data: what
-        // did not finish leaves its marker unwritten, and the next launch
-        // tries again.
-        match purge_stored_stream_credentials(&mut conn) {
-            Ok(StoredCredentialsPurge::CheckpointBusy) => tracing::warn!(
-                "Stream credentials older builds stored are scrubbed, but the write-ahead log could not be emptied (busy); the next launch retries"
-            ),
-            Ok(StoredCredentialsPurge::AlreadyDone | StoredCredentialsPurge::Done) => {}
-            Err(error) => tracing::warn!(
-                "Could not purge stream credentials older builds stored; the next launch retries: {error:#}"
-            ),
-        }
         Ok(())
     }
 
@@ -15289,6 +15310,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// The commits in the write-ahead log beside `path`. Each one waited for
+    /// the disk (`synchronous = FULL`). The file format is SQLite's own
+    /// (<https://www.sqlite.org/fileformat2.html#walformat>).
+    fn commits_in_wal(path: &Path) -> usize {
+        // No log, or an empty one: nothing was committed since the open.
+        let wal = std::fs::read(path.with_extension("sqlite3-wal")).unwrap_or_default();
+        if wal.len() < 32 {
+            return 0;
+        }
+        let number = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
+        let frame = 24 + number(8) as usize;
+        (32..wal.len())
+            .step_by(frame)
+            .take_while(|at| at + frame <= wal.len())
+            // Frames of this log, not leftovers from before a restart of it.
+            .take_while(|at| wal[at + 8..at + 16] == wal[16..24])
+            // Only a commit's last frame holds the database's size.
+            .filter(|at| number(at + 4) != 0)
+            .count()
+    }
+
+    /// W238: a first start on Windows spent a minute or more here, one wait
+    /// for a busy disk per statement; past 90 s it was ended as hung.
+    #[test]
+    fn a_new_database_is_created_in_one_commit() {
+        let directory = TestTempDir::new("schema-one-commit");
+        let path = directory.join("videorc.sqlite3");
+        let database = Database::open_file_for_tests(&path);
+        assert_eq!(
+            commits_in_wal(&path),
+            1,
+            "the whole schema and its markers are one wait for the disk"
+        );
+        let foreign_keys: bool = database
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(foreign_keys, "switched on outside the transaction");
+        // The count sees each single write.
+        for code in ["one", "two"] {
+            database
+                .add_health_event(None, HealthLevel::Info, code, "An autocommit write.")
+                .unwrap();
+        }
+        assert_eq!(commits_in_wal(&path), 3);
+        drop(database);
+
+        // A later start brings the schema up to date in one commit too.
+        let database = Database::open_file_for_tests(&path);
+        assert!(commits_in_wal(&path) <= 1);
+        drop(database);
+    }
+
+    /// A start that is cut off or fails leaves no half-made schema behind.
+    #[test]
+    fn a_schema_that_cannot_be_finished_leaves_the_database_as_it_was() {
+        let database = Database {
+            conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+            path: PathBuf::from(":memory:"),
+        };
+        let names = |database: &Database| -> Vec<String> {
+            let conn = database.lock().unwrap();
+            let mut query = conn.prepare("SELECT name FROM sqlite_master").unwrap();
+            query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // One of the last steps puts an index on this name; a view takes none.
+        database
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE VIEW agent_activity AS SELECT 1 AS at")
+            .unwrap();
+        assert!(database.migrate().is_err());
+        assert_eq!(names(&database), ["agent_activity"]);
+
+        database
+            .lock()
+            .unwrap()
+            .execute_batch("DROP VIEW agent_activity")
+            .unwrap();
+        database.migrate().unwrap();
+        assert!(names(&database).iter().any(|name| name == "sessions"));
+        assert!(
+            setting_text(&database, STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY).is_some(),
+            "still a new database to the credential purge"
+        );
+    }
+
     #[test]
     fn wal_database_keeps_committed_rows_across_a_reopen() {
         let directory =
@@ -19997,18 +20110,15 @@ mod tests {
     /// Plan 268: the FFmpeg the import would use, with the encoders a test
     /// needs to make its own fixture; `None` (and why) otherwise.
     fn video_fixture_ffmpeg(encoders: &[&str]) -> Option<String> {
-        let path = crate::ffmpeg::resolve_ffmpeg_path(None);
-        let Ok(output) = Command::new(&path)
+        let path = crate::ffmpeg::for_tests::real_ffmpeg()?;
+        let output = Command::new(&path)
             .args(["-hide_banner", "-encoders"])
             .output()
-        else {
-            eprintln!("skipping: no FFmpeg at {path} on this machine");
-            return None;
-        };
+            .unwrap();
         let listed = String::from_utf8_lossy(&output.stdout).to_string();
         for encoder in encoders {
             if !listed.contains(&format!(" {encoder} ")) {
-                eprintln!("skipping: FFmpeg at {path} has no {encoder} encoder");
+                crate::ffmpeg::for_tests::skip(&format!("{path} has no {encoder} encoder"));
                 return None;
             }
         }
@@ -20016,7 +20126,7 @@ mod tests {
     }
 
     /// A lavfi test video with a 1 kHz tone, made at test time.
-    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[&str]) {
+    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[String]) {
         let status = Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args([
@@ -20045,17 +20155,17 @@ mod tests {
 
     #[test]
     fn a_video_takeover_imports_with_its_still_sound_and_level() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["aac"]) else {
             return;
         };
+        let Some(mut codecs) = crate::repair::test_h264_encode_args(&ffmpeg, "video takeover")
+        else {
+            return;
+        };
+        codecs.extend(["-c:a", "aac"].map(String::from));
         let dir = TestTempDir::new("video-takeover");
         let source = dir.join("my-intro.mp4");
-        make_video_fixture(
-            &ffmpeg,
-            &source,
-            "2",
-            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
-        );
+        make_video_fixture(&ffmpeg, &source, "2", &codecs);
         let database = test_database();
 
         let screen = database
@@ -20108,7 +20218,11 @@ mod tests {
     /// MP4 edit list included).
     #[test]
     fn a_video_takeovers_sound_lines_up_with_its_picture() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["aac"]) else {
+            return;
+        };
+        let Some(h264) = crate::repair::test_h264_encode_args(&ffmpeg, "video takeover sync")
+        else {
             return;
         };
         let dir = TestTempDir::new("video-takeover-sync");
@@ -20128,7 +20242,8 @@ mod tests {
                 "[0:v][1:v]overlay=enable='gte(t,1)'[v];[2:a]volume=enable='lt(t,1)':volume=0[a]",
             ])
             .args(["-map", "[v]", "-map", "[a]"])
-            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(h264)
+            .args(["-c:a", "aac"])
             .arg(&source)
             .status()
             .unwrap();
@@ -20200,7 +20315,8 @@ mod tests {
                 "realtime",
                 "-c:a",
                 "libopus",
-            ],
+            ]
+            .map(String::from),
         );
         let database = test_database();
         let screen = database

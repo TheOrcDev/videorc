@@ -33,6 +33,8 @@ const TAP_QUEUE_CHUNKS: usize = 300;
 /// 279 M12): 8 s, about 3 MB.
 #[cfg(target_os = "linux")]
 const TAP_QUEUE_CHUNKS: usize = 800;
+/// One stereo sample pair as the FIFO carries it.
+const STEREO_F32_FRAME_BYTES: u64 = 8;
 /// Wait for the FIFO reader this long before the tap gives up. Mirrors the
 /// bus's own epoch deadline spirit: a muxer that never opened is a failed
 /// writer, not a reason to block.
@@ -43,6 +45,74 @@ const READER_OPEN_RETRY: Duration = Duration::from_millis(5);
 const CLOSE_DRAIN_DEADLINE: Duration = Duration::from_secs(5);
 /// A slow muxer that still reads gets its sound, up to here.
 const CLOSE_DRAIN_CAP: Duration = Duration::from_secs(20);
+
+/// Sound the mix lost ahead of its cursor: thrown away or refused because it
+/// ran too far behind. Positions are samples of the bus.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LostSound {
+    /// Nothing before this sample was lost.
+    from: u64,
+    /// Nor from this one on.
+    to: u64,
+    frames: u64,
+}
+
+impl LostSound {
+    pub fn add(&mut self, from: u64, frames: u64) {
+        if frames > 0 {
+            self.from = match self.frames {
+                0 => from,
+                _ => self.from.min(from),
+            };
+            self.to = self.to.max(from + frames);
+            self.frames += frames;
+        }
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        self.add(other.from, other.frames);
+        self.to = self.to.max(other.to);
+    }
+
+    /// The most of it that can lie in `from..to`.
+    pub fn within(self, from: u64, to: u64) -> Self {
+        let (from, to) = (self.from.max(from), self.to.min(to));
+        match to.saturating_sub(from).min(self.frames) {
+            0 => Self::default(),
+            frames => Self { from, to, frames },
+        }
+    }
+
+    /// Whether a mix at `cursor` has all of it behind itself.
+    pub fn passed_by(&self, cursor: u64) -> bool {
+        self.to <= cursor
+    }
+
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// The part a file ending at `end` can miss.
+    fn before(&self, end: u64) -> u64 {
+        self.frames.min(end.saturating_sub(self.from))
+    }
+}
+
+/// What a finished file has no sound for, in samples.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MissingAtEnd {
+    /// The mix ended before it reached the file's end.
+    pub not_reached: u64,
+    /// Silent in the file's last part: the mix had it still to write at Stop
+    /// and lost it.
+    pub lost: u64,
+}
+
+impl MissingAtEnd {
+    pub fn frames(&self) -> u64 {
+        self.not_reached + self.lost
+    }
+}
 
 /// One queued bus chunk plus the silence owed for chunks dropped right
 /// before it, so the writer lays both down in bus order.
@@ -59,9 +129,17 @@ pub struct SourceAudioTap {
     offered: Arc<AtomicU64>,
     offered_samples: AtomicU64,
     end_frame: AtomicU64,
+    /// Sound the finished file needs, from its start to its last picture.
+    needed_frames: AtomicU64,
     dropped: Arc<AtomicU64>,
     /// Samples dropped at `offer` that the writer still owes as silence.
     owed_silence: Arc<AtomicU64>,
+    /// Sound of [`SourceAudioTap::offer_rest`] that found the queue full. The
+    /// writer sends it last, after the queue and the owed silence.
+    late_sound: Arc<Mutex<Vec<f32>>>,
+    /// The bus has ended: no more sound will be offered.
+    sound_ended: AtomicBool,
+    lost: Mutex<LostSound>,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
     failure: Arc<Mutex<Option<String>>>,
     /// The muxer closed the FIFO before the tap did.
@@ -98,6 +176,7 @@ impl SourceAudioTap {
         let offered = Arc::new(AtomicU64::new(0));
         let dropped = Arc::new(AtomicU64::new(0));
         let owed_silence = Arc::new(AtomicU64::new(0));
+        let late_sound = Arc::new(Mutex::new(Vec::new()));
         let failure = Arc::new(Mutex::new(None));
         let reader_left = Arc::new(AtomicBool::new(false));
         let taken_bytes = Arc::new(AtomicU64::new(0));
@@ -106,15 +185,22 @@ impl SourceAudioTap {
             let path = path.clone();
             let stop = stop.clone();
             let owed_silence = owed_silence.clone();
+            let late_sound = late_sound.clone();
             let failure = failure.clone();
             let reader_left = reader_left.clone();
             let taken_bytes = taken_bytes.clone();
             thread::Builder::new()
                 .name(format!("videorc-source-audio-tap-{label}"))
                 .spawn(move || {
-                    if let Err(error) =
-                        run_tap_writer(&path, &stop, receiver, &owed_silence, &taken_bytes, label)
-                    {
+                    if let Err(error) = run_tap_writer(
+                        &path,
+                        &stop,
+                        receiver,
+                        &owed_silence,
+                        &late_sound,
+                        &taken_bytes,
+                        label,
+                    ) {
                         if error.kind() == std::io::ErrorKind::BrokenPipe {
                             reader_left.store(true, Ordering::Release);
                         }
@@ -135,8 +221,12 @@ impl SourceAudioTap {
             offered,
             offered_samples: AtomicU64::new(0),
             end_frame: AtomicU64::new(u64::MAX),
+            needed_frames: AtomicU64::new(u64::MAX),
             dropped,
             owed_silence,
+            late_sound,
+            sound_ended: AtomicBool::new(false),
+            lost: Mutex::new(LostSound::default()),
             failure,
             reader_left,
             taken_bytes,
@@ -149,8 +239,44 @@ impl SourceAudioTap {
         self.end_frame.fetch_min(frame, Ordering::AcqRel);
     }
 
+    /// Set with the file's end: from here on a muxer that has this much sound
+    /// may leave.
+    pub fn file_needs_frames(&self, frames: u64) {
+        self.needed_frames.store(frames, Ordering::Release);
+    }
+
     pub fn offered_frames(&self) -> u64 {
         self.offered_samples.load(Ordering::Acquire) / 2
+    }
+
+    /// Whether the file still takes sound.
+    fn is_open(&self) -> bool {
+        self.offered_frames() < self.end_frame.load(Ordering::Acquire)
+            && self.terminal_failure().is_none()
+            && self
+                .sender
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
+    }
+
+    pub fn sound_ended(&self) -> bool {
+        self.sound_ended.load(Ordering::Acquire)
+    }
+
+    /// What a file that ends at sample `end` of the bus has no sound for. Final
+    /// once the bus has ended: only then does it say what it lost.
+    pub fn missing_at_end(&self, end: u64) -> MissingAtEnd {
+        let offered = self.offered_frames();
+        MissingAtEnd {
+            not_reached: end.saturating_sub(offered),
+            lost: self
+                .lost
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                // Lost sound the bus never reached is counted above.
+                .before(end.min(offered)),
+        }
     }
 
     pub fn terminal_failure(&self) -> Option<String> {
@@ -160,15 +286,36 @@ impl SourceAudioTap {
             .clone()
     }
 
-    /// The failure once the file's end is set. On Linux FFmpeg leaves as soon as
-    /// it has the sound for the last picture, often before the tap has written
-    /// all of its own, and on a computer that can't keep up it may read too
-    /// slowly for `close`. Its exit status and the file's length then tell
-    /// whether the file is whole.
+    /// The failure that ends the file at once. After Stop FFmpeg may already
+    /// have all its sound and be gone before the file's end is set, so from
+    /// then on [`Self::failure_after_end`] judges instead. Reads the failure
+    /// before `stop`: one that Stop caused must not look like an earlier one.
+    pub fn failure_while_recording(&self, stop: &AtomicBool) -> Option<String> {
+        self.terminal_failure()
+            .filter(|_| !stop.load(Ordering::Acquire))
+    }
+
+    /// The failure once the file's end is set. FFmpeg leaves as soon as it has
+    /// the sound for the last picture, often before the tap has written all of
+    /// its own. Its exit status and the file's length then tell whether the file
+    /// is whole. A muxer that leaves before it has that sound failed. On Linux
+    /// those two judge every end, also a forced one: on a computer that can't
+    /// keep up FFmpeg may read too slowly for `close`.
     pub fn failure_after_end(&self) -> Option<String> {
-        let ffmpeg_tells = cfg!(target_os = "linux")
-            && (self.reader_left.load(Ordering::Acquire) || self.forced.load(Ordering::Acquire));
-        self.terminal_failure().filter(|_| !ffmpeg_tells)
+        self.failure_after_end_on(cfg!(target_os = "linux"))
+    }
+
+    fn failure_after_end_on(&self, linux: bool) -> Option<String> {
+        // The error first: the writer sets `reader_left` before it.
+        let failure = self.terminal_failure()?;
+        let left = self.reader_left.load(Ordering::Acquire);
+        let ffmpeg_tells = if linux {
+            left || self.forced.load(Ordering::Acquire)
+        } else {
+            left && self.taken_bytes.load(Ordering::Acquire) / STEREO_F32_FRAME_BYTES
+                >= self.needed_frames.load(Ordering::Acquire)
+        };
+        (!ffmpeg_tells).then_some(failure)
     }
 
     pub fn path(&self) -> &Path {
@@ -180,10 +327,22 @@ impl SourceAudioTap {
     /// does get queued, so the file's sample position keeps tracking the bus
     /// clock.
     pub fn offer(&self, samples: &[f32]) {
+        self.offer_or_keep(samples, false);
+    }
+
+    /// [`Self::offer`] for the rest of the sound after the main recording has
+    /// its end. The bus renders it far faster than it plays, so a full queue is
+    /// no sign of a stalled muxer: what does not fit is kept, not dropped. The
+    /// bus bounds how much that can be.
+    fn offer_rest(&self, samples: &[f32]) {
+        self.offer_or_keep(samples, true);
+    }
+
+    fn offer_or_keep(&self, samples: &[f32], keep_when_full: bool) {
         self.offered.fetch_add(1, Ordering::Relaxed);
         let sender = self.sender.lock().unwrap_or_else(|p| p.into_inner());
+        // A file that is closed has all it takes: nothing is dropped.
         let Some(sender) = sender.as_ref() else {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
         let start = self.offered_samples.load(Ordering::Relaxed) / 2;
@@ -191,15 +350,28 @@ impl SourceAudioTap {
         let mut owned_samples = samples.to_vec();
         let keep = remaining.saturating_mul(2).min(owned_samples.len() as u64) as usize;
         owned_samples[keep..].fill(0.0);
-        let owed = self.owed_silence.swap(0, Ordering::AcqRel);
-        let chunk = TapChunk {
-            leading_silence_samples: usize::try_from(owed).unwrap_or(usize::MAX),
-            samples: owned_samples,
-        };
-        if sender.try_send(chunk).is_err() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            self.owed_silence
-                .fetch_add(owed + samples.len() as u64, Ordering::AcqRel);
+        let mut late = self.late_sound.lock().unwrap_or_else(|p| p.into_inner());
+        if late.is_empty() {
+            let owed = self.owed_silence.swap(0, Ordering::AcqRel);
+            let chunk = TapChunk {
+                leading_silence_samples: usize::try_from(owed).unwrap_or(usize::MAX),
+                samples: owned_samples,
+            };
+            match sender.try_send(chunk) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(chunk)) if keep_when_full => {
+                    self.owed_silence.fetch_add(owed, Ordering::AcqRel);
+                    *late = chunk.samples;
+                }
+                Err(_) => {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.owed_silence
+                        .fetch_add(owed + samples.len() as u64, Ordering::AcqRel);
+                }
+            }
+        } else {
+            // Behind sound that waits already, or it would overtake it.
+            late.extend_from_slice(&owned_samples);
         }
         // Publish coverage after queue/debt ownership, under close's mutex.
         self.offered_samples
@@ -276,6 +448,7 @@ fn run_tap_writer(
     stop: &AtomicBool,
     receiver: mpsc::Receiver<TapChunk>,
     owed_silence: &AtomicU64,
+    late_sound: &Mutex<Vec<f32>>,
     taken_bytes: &AtomicU64,
     label: &'static str,
 ) -> std::io::Result<()> {
@@ -309,6 +482,14 @@ fn run_tap_writer(
     let owed = usize::try_from(owed_silence.swap(0, Ordering::AcqRel)).unwrap_or(0);
     if owed > 0 && !stop.load(Ordering::Acquire) {
         write_fully(&mut file, &vec![0u8; owed * 4], stop, taken_bytes)?;
+    }
+    let late = std::mem::take(&mut *late_sound.lock().unwrap_or_else(|p| p.into_inner()));
+    if !late.is_empty() && !stop.load(Ordering::Acquire) {
+        let bytes: Vec<u8> = late
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        write_fully(&mut file, &bytes, stop, taken_bytes)?;
     }
     Ok(())
 }
@@ -383,15 +564,61 @@ impl SourceAudioTaps {
     /// while the bus runs microphone-only; the system tap then receives
     /// silence of the same length so the Screen file's track stays continuous.
     pub fn offer_chunk(&self, microphone: &[f32], system: Option<&[f32]>) {
+        self.offer_with(SourceAudioTap::offer, microphone, system);
+    }
+
+    /// [`Self::offer_chunk`] after the main recording has its end.
+    pub fn offer_rest(&self, microphone: &[f32], system: Option<&[f32]>) {
+        self.offer_with(SourceAudioTap::offer_rest, microphone, system);
+    }
+
+    fn offer_with(
+        &self,
+        offer: fn(&SourceAudioTap, &[f32]),
+        microphone: &[f32],
+        system: Option<&[f32]>,
+    ) {
         for tap in &self.microphones {
-            tap.offer(microphone);
+            offer(tap, microphone);
         }
         if let Some(tap) = self.system.as_ref() {
             match system {
-                Some(system) => tap.offer(system),
-                None => tap.offer(&vec![0.0; microphone.len()]),
+                Some(system) => offer(tap, system),
+                None => offer(tap, &vec![0.0; microphone.len()]),
             }
         }
+    }
+
+    /// Whether any file still takes sound.
+    pub fn any_open(&self) -> bool {
+        self.iter().any(SourceAudioTap::is_open)
+    }
+
+    /// Tells each file what its source lost of the sound still owed at Stop.
+    pub fn note_lost(&self, microphone: LostSound, system: LostSound) {
+        for (taps, lost) in [
+            (self.microphones.as_slice(), microphone),
+            (self.system.as_slice(), system),
+        ] {
+            for tap in taps {
+                tap.lost
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .merge(lost);
+            }
+        }
+    }
+
+    /// The bus has ended, whichever way: whoever waits for sound stops waiting.
+    pub fn end_sound(&self) {
+        for tap in self.iter() {
+            tap.sound_ended.store(true, Ordering::Release);
+        }
+    }
+
+    /// Chunks the files have dropped so far.
+    pub fn dropped_chunks(&self) -> u64 {
+        self.iter().map(|tap| tap.report().dropped_chunks).sum()
     }
 }
 
@@ -409,8 +636,12 @@ mod tests {
             offered: Arc::new(AtomicU64::new(0)),
             offered_samples: AtomicU64::new(0),
             end_frame: AtomicU64::new(u64::MAX),
+            needed_frames: AtomicU64::new(u64::MAX),
             dropped: Arc::new(AtomicU64::new(0)),
             owed_silence: Arc::new(AtomicU64::new(0)),
+            late_sound: Arc::default(),
+            sound_ended: AtomicBool::new(false),
+            lost: Mutex::default(),
             writer: Mutex::new(None),
             failure: Arc::new(Mutex::new(None)),
             reader_left: Arc::new(AtomicBool::new(false)),
@@ -418,6 +649,45 @@ mod tests {
             forced: AtomicBool::new(false),
         };
         (tap, receiver)
+    }
+
+    #[test]
+    fn sound_the_bus_lost_and_never_reached_is_missing_once() {
+        let (tap, _receiver) = queued_test_tap();
+        tap.offered_samples.store(456_000 * 2, Ordering::Release);
+        let end = 480_000;
+        for (lost_from, lost_frames, lost) in [
+            (456_000, 24_000, 0),
+            (446_400, 33_600, 9_600),
+            (432_000, 4_800, 4_800),
+        ] {
+            *tap.lost.lock().unwrap() = LostSound::default();
+            tap.lost.lock().unwrap().add(lost_from, lost_frames);
+            let missing = tap.missing_at_end(end);
+            assert_eq!((missing.not_reached, missing.lost), (24_000, lost));
+        }
+    }
+
+    /// A file whose source was turned off ends while the take records. The bus
+    /// goes on then, so waiting for its end would only cost time.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_stopped_take_waits_for_the_bus_to_end() {
+        use crate::source_iso::{BUS_END_WAIT, wait_for_bus_end_after_stop};
+        let (tap, _receiver) = queued_test_tap();
+        for (stopped, ended, waits) in [
+            (false, false, Duration::ZERO),
+            (true, false, BUS_END_WAIT),
+            (true, true, Duration::ZERO),
+        ] {
+            tap.sound_ended.store(ended, Ordering::Release);
+            let begun = tokio::time::Instant::now();
+            wait_for_bus_end_after_stop(&tap, &AtomicBool::new(stopped)).await;
+            let waited = begun.elapsed();
+            assert!(
+                waited >= waits && waited <= waits + Duration::from_millis(10),
+                "stopped {stopped}, ended {ended}: {waited:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -438,7 +708,9 @@ mod tests {
             assert_eq!(required, expected);
             tap.offer(&vec![0.25; (required as usize - 480) * 2]);
             let mut wait = std::pin::pin!(crate::source_iso::wait_for_source_iso_audio_boundary(
-                &tap, required
+                &tap,
+                required,
+                || required
             ));
             assert!(
                 futures_util::poll!(wait.as_mut()).is_pending(),
@@ -534,6 +806,12 @@ mod tests {
         assert_eq!(report.offered_chunks as usize, TAP_QUEUE_CHUNKS + 10);
         assert!(report.dropped_chunks >= 1, "queue overflow must be counted");
         let _ = tap.abort();
+        tap.offer(&[0.0; 960]);
+        assert_eq!(
+            tap.report().dropped_chunks,
+            report.dropped_chunks,
+            "a closed file misses nothing"
+        );
         let _ = crate::fifo::cleanup(&path);
     }
 
@@ -651,6 +929,221 @@ mod tests {
         assert!(tap.terminal_failure().is_some());
         assert_eq!(tap.failure_after_end().is_none(), cfg!(target_os = "linux"));
         drop(reader);
+        let _ = crate::fifo::cleanup(&path);
+    }
+
+    /// Lets a muxer take `takes_ms` of sound and leave, with the rest of the
+    /// tap's sound still to come. Answers the failure for Linux and for the
+    /// other systems.
+    #[cfg(unix)]
+    fn after_the_reader_left(takes_ms: u64, needs_ms: u64) -> [Option<String>; 2] {
+        let path = crate::fifo::transport_path(&format!(
+            "videorc-source-audio-tap-left-{}.f32le",
+            uuid::Uuid::new_v4()
+        ));
+        crate::fifo::create_audio(&path).unwrap();
+        let tap = SourceAudioTap::spawn(path.clone(), "test-left");
+        tap.file_needs_frames(needs_ms * 48);
+        let reader_path = path.clone();
+        let reader = thread::spawn(move || {
+            let mut file = std::fs::File::open(reader_path).unwrap();
+            let mut bytes = vec![0; (takes_ms * 48 * STEREO_F32_FRAME_BYTES) as usize];
+            file.read_exact(&mut bytes).unwrap();
+        });
+        // 2 s of sound: far more than the pipe holds beyond what the reader takes.
+        for _ in 0..200 {
+            tap.offer(&[0.1; 960]);
+        }
+        reader.join().unwrap();
+        let _ = tap.close();
+        assert!(tap.terminal_failure().is_some(), "the pipe broke");
+        let _ = crate::fifo::cleanup(&path);
+        [
+            tap.failure_after_end_on(true),
+            tap.failure_after_end_on(false),
+        ]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_muxer_that_has_the_sound_for_its_last_picture_may_leave() {
+        assert_eq!(after_the_reader_left(1_000, 1_000), [None, None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_muxer_that_leaves_before_it_has_the_files_sound_failed() {
+        // The pipe itself holds up to 171 ms that the reader never took.
+        let [linux, others] = after_the_reader_left(200, 1_000);
+        assert_eq!(linux, None, "FFmpeg's exit and the length tell on Linux");
+        assert!(others.is_some());
+        // Before the file's end is set, no muxer may leave.
+        let (tap, _receiver) = queued_test_tap();
+        tap.taken_bytes.store(u64::MAX, Ordering::Release);
+        tap.reader_left.store(true, Ordering::Release);
+        *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+        assert!(tap.failure_after_end_on(false).is_some());
+    }
+
+    #[test]
+    fn a_muxer_that_left_at_stop_is_judged_by_the_files_end() {
+        let (tap, _receiver) = queued_test_tap();
+        tap.taken_bytes
+            .store(48_000 * STEREO_F32_FRAME_BYTES, Ordering::Release);
+        tap.reader_left.store(true, Ordering::Release);
+        *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+        // Before Stop nobody may leave.
+        let stop = AtomicBool::new(false);
+        assert!(tap.failure_while_recording(&stop).is_some());
+        stop.store(true, Ordering::Release);
+        assert_eq!(tap.failure_while_recording(&stop), None);
+        // Then the file's end decides, and a short sound still fails.
+        tap.file_needs_frames(48_000);
+        assert_eq!(tap.failure_after_end_on(false), None);
+        tap.file_needs_frames(48_001);
+        assert!(tap.failure_after_end_on(false).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_ends_short_while_its_sound_is_awaited_needs_less_of_it() {
+        // The muxer left with 1 s of sound; the file's own end is at 1.1 s.
+        for (short, clean) in [(true, true), (false, false)] {
+            let (tap, _receiver) = queued_test_tap();
+            tap.taken_bytes
+                .store(48_000 * STEREO_F32_FRAME_BYTES, Ordering::Release);
+            tap.reader_left.store(true, Ordering::Release);
+            *tap.failure.lock().unwrap() = Some("Broken pipe".into());
+            let asked = std::cell::Cell::new(0);
+            // The encoder gives up only after the wait has begun.
+            let needed = || {
+                asked.set(asked.get() + 1);
+                if short && asked.get() > 1 {
+                    48_000
+                } else {
+                    52_800
+                }
+            };
+            let mut wait = std::pin::pin!(crate::source_iso::wait_for_source_iso_audio_boundary(
+                &tap, 52_800, needed
+            ));
+            let first = futures_util::poll!(wait.as_mut());
+            if cfg!(target_os = "linux") || clean {
+                assert!(first.is_pending(), "it still waits for the bus");
+                tap.offer(&vec![0.1; 52_800 * 2]);
+                wait.await.expect("the file has all the sound it needs");
+            } else {
+                assert!(matches!(first, std::task::Poll::Ready(Err(_))));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_sound_ends_with_the_bus_and_lasts_while_sound_comes() {
+        use crate::source_iso::wait_for_source_iso_audio_boundary as wait_for;
+        let taps = || {
+            let (tap, receiver) = queued_test_tap();
+            let taps = SourceAudioTaps {
+                microphones: vec![tap],
+                system: None,
+            };
+            (taps, receiver)
+        };
+        // The bus ends 1 s short: no reason to wait any longer.
+        let (ended, _receiver) = taps();
+        let tap = &ended.microphones[0];
+        tap.offer(&vec![0.1; 48_000 * 2]);
+        ended.end_sound();
+        let started = tokio::time::Instant::now();
+        wait_for(tap, 96_000, || 96_000).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(tap.missing_at_end(96_000).not_reached, 48_000);
+        assert_eq!(tap.missing_at_end(48_000).frames(), 0, "its own end counts");
+
+        // A bus that says nothing, and does not end either, is stuck.
+        let (silent, _receiver) = taps();
+        let started = tokio::time::Instant::now();
+        assert!(
+            wait_for(&silent.microphones[0], 480, || 480)
+                .await
+                .unwrap_err()
+                .starts_with("Audio bus ended")
+        );
+        assert!(started.elapsed() >= crate::source_iso::SILENT_BUS_LIMIT);
+
+        // One that is slow, but not stuck.
+        let (slow, _receiver) = taps();
+        let started = tokio::time::Instant::now();
+        let wait = wait_for(&slow.microphones[0], 5 * 480, || 5 * 480);
+        let feed = async {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                slow.offer_chunk(&[0.1; 960], None);
+            }
+        };
+        let (waited, ()) = tokio::join!(wait, feed);
+        waited.expect("every sample came");
+        assert!(started.elapsed() > Duration::from_secs(7));
+    }
+
+    #[test]
+    fn lost_sound_counts_only_up_to_the_files_own_end() {
+        let mut lost = LostSound::default();
+        lost.add(9_000, 0);
+        lost.add(5_000, 1_000);
+        lost.add(4_000, 500);
+        assert_eq!(lost.frames(), 1_500);
+        assert_eq!(lost.within(5_500, 5_700).frames(), 200);
+        assert_eq!(lost.within(6_000, 90_000), LostSound::default());
+        assert!(lost.passed_by(6_000) && !lost.passed_by(5_999));
+        for (end, missing) in [(3_000, 0), (4_000, 0), (4_200, 200), (90_000, 1_500)] {
+            assert_eq!(lost.before(end), missing, "a file that ends at {end}");
+        }
+    }
+
+    /// The rest of the sound arrives in one burst, far more than the queue
+    /// holds: the file gets all of it, in order, behind the silence owed for
+    /// what was dropped during the take.
+    #[cfg(unix)]
+    #[test]
+    fn the_rest_of_the_sound_is_never_dropped() {
+        let path = crate::fifo::transport_path(&format!(
+            "videorc-source-audio-tap-rest-{}.f32le",
+            uuid::Uuid::new_v4()
+        ));
+        crate::fifo::create_audio(&path).unwrap();
+        let tap = SourceAudioTap::spawn(path.clone(), "test-rest");
+        // Nobody reads yet, so the queue fills and the take drops three.
+        let chunk = |value: usize| [value as f32; 2];
+        for value in 0..TAP_QUEUE_CHUNKS + 3 {
+            tap.offer(&chunk(value));
+        }
+        let rest = TAP_QUEUE_CHUNKS * 2;
+        for value in 0..rest {
+            tap.offer_rest(&chunk(10_000 + value));
+        }
+        assert_eq!(tap.report().dropped_chunks, 3);
+        let reader_path = path.clone();
+        let reader = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            std::fs::File::open(reader_path)
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            bytes
+        });
+        tap.close();
+        let got: Vec<f32> = reader
+            .join()
+            .unwrap()
+            .chunks_exact(8)
+            .map(|frame| f32::from_le_bytes(frame[..4].try_into().unwrap()))
+            .collect();
+        let wanted: Vec<f32> = (0..TAP_QUEUE_CHUNKS)
+            .chain([0; 3])
+            .chain(10_000..10_000 + rest)
+            .map(|value| value as f32)
+            .collect();
+        assert_eq!(got, wanted);
         let _ = crate::fifo::cleanup(&path);
     }
 

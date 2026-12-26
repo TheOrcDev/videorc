@@ -21,7 +21,7 @@ use videorc_app_core::cameras::sync::{
 };
 use videorc_app_core::cameras::{
     CHANGED_EVENT, CameraCloseUp, CameraEntry, CamerasStatus, CloseUps, ReadyCamerasView,
-    StripView, entries, is_newer, ready_ids_after,
+    StripView, entries, is_newer,
 };
 use videorc_app_core::client::BackendEvent;
 use videorc_app_core::desktop::global_shortcuts::{
@@ -204,10 +204,8 @@ impl CamerasController {
     /// Keeps a camera ready or lets it close. Asking again for one that
     /// failed is another try.
     pub fn set_ready(&self, id: &str, ready: bool) {
-        let ids = ready_ids_after(&self.entries, id, ready);
-        let studio = self.studio.clone();
         self.runtime
-            .spawn(async move { studio.choose_ready_cameras(&ids).await });
+            .spawn(self.studio.switch_ready_camera(id, ready));
     }
 
     /// The scene's own layout (none), or one with two cameras.

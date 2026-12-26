@@ -16,6 +16,7 @@
 use serde_json::{Map, Value, json};
 
 use super::cameras::SceneCamera;
+use super::kept::Kept;
 use super::model::{NamedScene, SceneAudio, normalize_scene_app};
 use crate::studio::capture_config::{layout_preset_is_vertical, parse_preset};
 use crate::studio::js_value::{get, string, truthy};
@@ -432,6 +433,9 @@ pub struct SceneLibrary {
     /// Plan 279: the camera of the scenes that don't remember one, kept from
     /// before the first change that one scene remembered.
     pub camera: Option<SceneCamera>,
+    /// The scenes and fields of the stored library this build can't read:
+    /// not listed, and never lost to a save.
+    pub kept: Kept,
 }
 
 impl SceneLibrary {
@@ -441,9 +445,17 @@ impl SceneLibrary {
         out.insert("version".into(), json!(2));
         out.insert(
             "scenes".into(),
-            Value::Array(self.scenes.iter().map(Scene::to_json).collect()),
+            Value::Array(self.kept.scenes_json(&self.scenes)),
         );
         out.insert("onStreamId".into(), json!(self.on_stream_id));
+        out.extend(self.own_fields());
+        self.kept.put_back_fields(&mut out);
+        Value::Object(out)
+    }
+
+    /// The fields beside the scenes and the one on stream.
+    pub(super) fn own_fields(&self) -> Map<String, Value> {
+        let mut out = Map::new();
         if let Some(pending) = &self.pending_shortcuts {
             out.insert("pendingShortcuts".into(), pending.clone());
         }
@@ -453,7 +465,14 @@ impl SceneLibrary {
         if let Some(camera) = &self.camera {
             out.insert("camera".into(), camera.to_json());
         }
-        Value::Object(out)
+        out
+    }
+
+    /// The library as stored now ([`Kept::written`]).
+    pub(super) fn written(mut self) -> Self {
+        let fields = self.own_fields();
+        self.kept.written(&self.scenes, fields);
+        self
     }
 
     /// `sceneOnStream`.
@@ -490,6 +509,31 @@ pub fn scene_position<T: NamedScene>(scenes: &[T], id: &str) -> Option<usize> {
 /// `layoutShowsScreen`: Freeform, or a built-in layout with a screen.
 pub fn layout_shows_screen(layout: &Value) -> bool {
     layout_is_freeform(layout) || preset_needs_screen(layout_preset(layout))
+}
+
+/// W162: the layout has a place for the screen, but the streamer hid it there
+/// ("Visible in scene" is off). Its capture stays closed, unlike a layout
+/// with no screen at all, which keeps a running one for the switch back
+/// (plan 231 D18).
+pub fn layout_hides_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout)
+        && layout.pointer("/sourceVisibility/capture") == Some(&Value::Bool(false))
+}
+
+/// The layout puts the screen on the picture.
+pub fn layout_draws_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout) && !layout_hides_screen(layout)
+}
+
+/// The sources a layout has to wait for: a screen it hides counts as Off.
+pub fn sources_in_use(sources: &Value, layout: &Value) -> Value {
+    let mut sources = sources.clone();
+    if layout_hides_screen(layout)
+        && let Value::Object(map) = &mut sources
+    {
+        map.insert("captureOff".into(), Value::Bool(true));
+    }
+    sources
 }
 
 /// `firstSceneWithLayout` (D14: where a remote's legacy `layoutPreset`

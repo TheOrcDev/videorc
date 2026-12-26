@@ -7,11 +7,13 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::StudioConfig;
-use videorc_app_core::{BackendClient, BackendEvent, BackendState, ClientConfig, Studio};
+use videorc_app_core::{
+    BackendClient, BackendEvent, BackendState, ClientConfig, ConnectionState, Studio,
+};
 use videorc_protocol::BackendConnection;
 use videorc_protocol::backend_proof::{ProofKey, prove_answer};
 
@@ -65,13 +67,94 @@ pub fn ready() -> BackendEvent {
     })
 }
 
+/// A studio over a backend that writes down the requests called `method`, by
+/// their `key`, and answers everything else with [`not_here`].
+pub struct Counting {
+    pub studio: Arc<Studio<BackendClient>>,
+    pub state: watch::Sender<BackendState>,
+    pub runtime: tokio::runtime::Runtime,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl Counting {
+    pub fn start(method: &'static str, key: &'static str) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let wrote = asked.clone();
+        let bootstrap = runtime.block_on(start(Arc::new(Mutex::new(
+            move |called: &str, params: &Value| {
+                if called == method {
+                    let of = params[key].as_str().unwrap_or_default().to_string();
+                    wrote.lock().unwrap().push(of);
+                }
+                Err(not_here())
+            },
+        ))));
+        let (state, backend) = watch::channel(BackendState::Ready {
+            generation: 1,
+            bootstrap,
+        });
+        let (client, _) = {
+            let _entered = runtime.enter();
+            BackendClient::start(backend, ClientConfig::default())
+        };
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let backend = studio.backend().clone();
+        until("the backend is connected", || {
+            matches!(backend.current_state(), ConnectionState::Connected { .. })
+        });
+        Self {
+            studio,
+            state,
+            runtime,
+            asked,
+        }
+    }
+
+    /// What was asked for, once `count` of them came and nothing more is on
+    /// its way.
+    pub fn asked(&self, count: usize, cx: &mut gpui::TestAppContext) -> Vec<String> {
+        let _entered = self.runtime.enter();
+        until("the requests came", || {
+            cx.run_until_parked();
+            self.asked.lock().unwrap().len() >= count
+        });
+        // One too many would be right behind them; then a request of our own,
+        // answered after everything sent before it.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        let _ = self
+            .runtime
+            .block_on(self.studio.backend().request("test.after", json!({})));
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "not in time: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Serves on a free loopback port of its own, on the current runtime.
 pub async fn start(answers: Answers) -> BackendBootstrap {
+    start_telling(answers, broadcast::channel(1).0).await
+}
+
+/// [`start`], and what is sent to `events` (`{ "event", "payload" }`) goes
+/// out to the client as the backend's own.
+pub async fn start_telling(answers: Answers, events: broadcast::Sender<Value>) -> BackendBootstrap {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(serve(stream, port, answers.clone()));
+            tokio::spawn(serve(stream, port, answers.clone(), events.subscribe()));
         }
     });
     BackendBootstrap {
@@ -86,7 +169,12 @@ pub async fn start(answers: Answers) -> BackendBootstrap {
     }
 }
 
-async fn serve(stream: TcpStream, port: u16, answers: Answers) {
+async fn serve(
+    stream: TcpStream,
+    port: u16,
+    answers: Answers,
+    mut events: broadcast::Receiver<Value>,
+) {
     let mut head = [0u8; 32];
     while stream.peek(&mut head).await.is_ok_and(|read| read < 21) {
         tokio::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -103,7 +191,20 @@ async fn serve(stream: TcpStream, port: u16, answers: Answers) {
         "payload": { "host": "127.0.0.1", "port": port, "token": TOKEN, "pid": PID }
     });
     let _ = sink.send(Message::text(ready.to_string())).await;
-    while let Some(Ok(message)) = source.next().await {
+    loop {
+        // The accept loop above holds the sender for as long as this runs.
+        let message = tokio::select! {
+            message = source.next() => message,
+            Ok(event) = events.recv() => {
+                if sink.send(Message::text(event.to_string())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Some(Ok(message)) = message else {
+            return;
+        };
         let Message::Text(text) = message else {
             continue;
         };

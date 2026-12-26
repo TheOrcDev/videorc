@@ -84,6 +84,7 @@ pub struct DirectD3D11CameraOverlay {
     pub destination: PixelRect,
     pub crop: SceneCrop,
     pub contain: bool,
+    pub pan: (f64, f64),
     pub mirror_x: bool,
     pub mask: SceneMask,
 }
@@ -2626,6 +2627,55 @@ fn iso_terminal_video_tick(
     }
 }
 
+/// More than this missing at the end is an encoder that stopped, not one that
+/// was slow at Stop.
+const ISO_STOP_SHORTFALL_LIMIT: Duration = Duration::from_secs(2);
+
+/// Ends a writer whose Stop drain did not reach the boundary, and answers the
+/// failure, if it is one. A file that only ran out of time ends at its last
+/// picture: one slow picture at Stop must not mark it as failed. FFmpeg's
+/// `-shortest` ends its sound there too. The main recording (Combined) ends as
+/// a recording without separate files does. A separate file ends like a shed
+/// one: its supervisor reads the frames it kept, tells the user and records the
+/// shorter length. Both still fail when no picture arrived, when more than
+/// [`ISO_STOP_SHORTFALL_LIMIT`] is missing, or when the encoder reported an
+/// error.
+fn end_iso_video_short_of_stop(
+    tick: IsoTerminalVideoTick,
+    member: Option<&IsoBatchMember>,
+    terminal_failure: &Arc<StdMutex<Option<String>>>,
+    boundary: Instant,
+    epoch: Instant,
+    fps: u32,
+    submitted: u64,
+) -> Option<String> {
+    let missing = boundary.saturating_duration_since(source_iso_batch::source_iso_frame_boundary(
+        epoch, fps, submitted,
+    ));
+    if tick == IsoTerminalVideoTick::TimedOut
+        && let Some(member) = member
+        && submitted > 0
+        && missing <= ISO_STOP_SHORTFALL_LIMIT
+        && read_encoder_bridge_terminal_failure(terminal_failure).is_none()
+    {
+        if member.role != source_iso_batch::COMBINED {
+            // Before the FIFO closes, so whoever sees FFmpeg leave sees this.
+            member.store.end_short_at_stop(member.role, submitted);
+        }
+        tracing::warn!(
+            role = member.role,
+            missing_ms = missing.as_millis() as u64,
+            drain_ms = ISO_TERMINAL_VIDEO_DRAIN.as_millis() as u64,
+            "a file's encoder was still behind after Stop; the file ends at its last picture"
+        );
+        return None;
+    }
+    Some(record_encoder_bridge_terminal_failure(
+        terminal_failure,
+        "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
+    ))
+}
+
 struct HeldIsoCompositorFrame {
     frame: FedCompositorFrame,
     #[cfg(target_os = "macos")]
@@ -3115,6 +3165,12 @@ impl EncoderBridgeRecordingSession {
         self.iso_member
             .as_ref()
             .and_then(IsoBatchMember::shed_frames)
+    }
+
+    /// Reads [`Self::source_iso_shed_frames`] also after the bridge is reaped.
+    pub(crate) fn source_iso_shed_reader(&self) -> impl Fn() -> Option<u64> + use<> {
+        let member = self.iso_member.clone();
+        move || member.as_ref().and_then(IsoBatchMember::shed_frames)
     }
 
     /// W135: once Stop has its boundary, end a separate file that is too far
@@ -5361,12 +5417,19 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             ) {
                 IsoTerminalVideoTick::Complete => break,
                 IsoTerminalVideoTick::Continue => {}
-                IsoTerminalVideoTick::TimedOut | IsoTerminalVideoTick::MissingFinalFrame => {
-                    let error = record_encoder_bridge_terminal_failure(
+                tick @ (IsoTerminalVideoTick::TimedOut
+                | IsoTerminalVideoTick::MissingFinalFrame) => {
+                    if let Some(error) = end_iso_video_short_of_stop(
+                        tick,
+                        iso_member.as_ref(),
                         &terminal_failure,
-                        "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
-                    );
-                    terminal_writer_error.get_or_insert(error);
+                        boundary,
+                        epoch,
+                        target_fps,
+                        last_submitted_video_end,
+                    ) {
+                        terminal_writer_error.get_or_insert(error);
+                    }
                     break;
                 }
             }
@@ -5880,12 +5943,19 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 ) {
                     IsoTerminalVideoTick::Complete => break,
                     IsoTerminalVideoTick::Continue => {}
-                    IsoTerminalVideoTick::TimedOut | IsoTerminalVideoTick::MissingFinalFrame => {
-                        let error = record_encoder_bridge_terminal_failure(
+                    tick @ (IsoTerminalVideoTick::TimedOut
+                    | IsoTerminalVideoTick::MissingFinalFrame) => {
+                        if let Some(error) = end_iso_video_short_of_stop(
+                            tick,
+                            iso_member.as_ref(),
                             &terminal_failure,
-                            "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
-                        );
-                        terminal_writer_error.get_or_insert(error);
+                            boundary,
+                            epoch,
+                            target_fps,
+                            last_submitted_video_end,
+                        ) {
+                            terminal_writer_error.get_or_insert(error);
+                        }
                         break;
                     }
                 }
@@ -6304,6 +6374,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                                                 config.destination.height,
                                                 config.crop,
                                                 config.contain,
+                                                config.pan,
                                                 config.mirror_x,
                                                 config.mask,
                                                 look,
@@ -14423,6 +14494,114 @@ mod tests {
                 ),
                 IsoTerminalVideoTick::Complete
             );
+        }
+    }
+
+    /// Runs the drain's end as the writer does and answers the file's failure,
+    /// and the frames its supervisor reads when it ends early.
+    fn end_file_short_of_stop(
+        role: usize,
+        attempted: u64,
+        submitted: u64,
+        stop_ms: u64,
+        encoder_error: Option<&str>,
+    ) -> (Option<String>, Option<u64>) {
+        let epoch = Instant::now();
+        let boundary = epoch + Duration::from_millis(stop_ms);
+        let member = IsoBatchMember {
+            store: Arc::new(SourceIsoBatchStore::default()),
+            role,
+        };
+        let terminal_failure = Arc::new(StdMutex::new(encoder_error.map(str::to_owned)));
+        let tick = iso_terminal_video_tick(
+            boundary,
+            epoch,
+            30,
+            attempted,
+            submitted,
+            boundary + ISO_TERMINAL_VIDEO_DRAIN,
+        );
+        let answered = end_iso_video_short_of_stop(
+            tick,
+            Some(&member),
+            &terminal_failure,
+            boundary,
+            epoch,
+            30,
+            submitted,
+        );
+        let recorded = read_encoder_bridge_terminal_failure(&terminal_failure);
+        assert_eq!(answered, recorded, "the session reads the recorded failure");
+        (recorded, member.shed_frames())
+    }
+
+    fn end_short_of_stop(
+        role: usize,
+        attempted: u64,
+        submitted: u64,
+        stop_ms: u64,
+        encoder_error: Option<&str>,
+    ) -> Option<String> {
+        end_file_short_of_stop(role, attempted, submitted, stop_ms, encoder_error).0
+    }
+
+    #[test]
+    fn a_main_recording_that_is_slow_at_stop_ends_at_its_last_picture() {
+        let combined = source_iso_batch::COMBINED;
+        // Hosted Mac takes: one picture of 125 missing, and 0.37 s missing.
+        assert_eq!(end_short_of_stop(combined, 124, 124, 4_137, None), None);
+        assert_eq!(end_short_of_stop(combined, 48, 48, 1_967, None), None);
+        // Up to the limit, at the end of a longer take.
+        assert_eq!(end_short_of_stop(combined, 240, 240, 10_000, None), None);
+    }
+
+    #[test]
+    fn a_main_recording_that_is_really_short_still_fails() {
+        let combined = source_iso_batch::COMBINED;
+        // More than 2 s missing: the encoder stopped long before Stop.
+        assert!(end_short_of_stop(combined, 239, 239, 10_000, None).is_some());
+        // No picture at all, however short the take.
+        assert!(end_short_of_stop(combined, 0, 0, 300, None).is_some());
+        // The encoder's own error is the take's error.
+        assert_eq!(
+            end_short_of_stop(combined, 124, 124, 4_137, Some("encoder error")).as_deref(),
+            Some("encoder error")
+        );
+        // The last picture was tried and refused.
+        assert!(end_short_of_stop(combined, 125, 124, 4_137, None).is_some());
+    }
+
+    #[test]
+    fn a_separate_file_that_is_slow_at_stop_ends_early_at_its_last_picture() {
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            for (kept, stop_ms) in [(124, 4_137), (48, 1_967), (240, 10_000)] {
+                assert_eq!(
+                    end_file_short_of_stop(role, kept, kept, stop_ms, None),
+                    (None, Some(kept))
+                );
+            }
+        }
+        // The main recording ends short too, but it is never a shed file.
+        assert_eq!(
+            end_file_short_of_stop(source_iso_batch::COMBINED, 124, 124, 4_137, None),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_separate_file_that_is_really_short_still_fails() {
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            for (attempted, submitted, stop_ms, error) in [
+                (239, 239, 10_000, None),
+                (0, 0, 300, None),
+                (124, 124, 4_137, Some("encoder error")),
+                (125, 124, 4_137, None),
+            ] {
+                let (failure, kept) =
+                    end_file_short_of_stop(role, attempted, submitted, stop_ms, error);
+                assert!(failure.is_some());
+                assert_eq!(kept, None, "a failed file is no shed one");
+            }
         }
     }
 
