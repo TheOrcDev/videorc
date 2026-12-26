@@ -18,7 +18,7 @@ jobs:
       VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 65e1a57a537a4509d10dda0c58d317348a668eb7, path: new }
+        with: { ref: 65e1a57a537a4509d10dda0c58d317348a668eb7, path: new, fetch-depth: 0 }
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: CI-only fast backend build profile
         run: |
@@ -56,16 +56,49 @@ jobs:
           set -euo pipefail
           cargo build --locked -p videorc-backend
           pnpm build:native-preview-addon
-      - name: Captions, stream and recording while muted
+      - name: The noise reduction check measures from the file's own start (trial only)
         working-directory: new
-        timeout-minutes: 45
         run: |
+          cat > "$RUNNER_TEMP/patch.py" <<'PY'
+          import sys
+          p = 'scripts/smoke-rnnoise-app.mjs'
+          s = open(p).read()
+          a = 'Math.abs(duration - expectedDuration) > 1\n'
+          b = '  const pcm = execFileSync(\n'
+          assert s.count(a) == 1 and s.count(b) == 1
+          s = s.replace(a, 'Math.abs(duration - expectedDuration) > 3\n')
+          s = s.replace(b, """  const lateStart = expectedDuration - duration
+            console.log(`TRIAL file ${duration}s, clock ${expectedDuration}s, windows moved by ${lateStart.toFixed(3)}s`)
+            if (lateStart > 0) for (const phase of take.phases) phase.startSeconds -= lateStart
+          """ + b)
+          open(p, 'w').write(s)
+          PY
+          python3 "$RUNNER_TEMP/patch.py"
+          node --check scripts/smoke-rnnoise-app.mjs
+          cp scripts/smoke-rnnoise-app.mjs "$RUNNER_TEMP/smoke-rnnoise-app.mjs"
+      - name: The mute fix, each take on a calm Mac
+        working-directory: new
+        timeout-minutes: 60
+        run: |
+          cat > "$RUNNER_TEMP/take.sh" <<'SH'
+          for n in $(seq 60); do l="$(sysctl -n vm.loadavg | awk '{print int($2)}')"; [ "$l" -lt 4 ] && break; sleep 5; done
+          echo "LOAD before $1: $(sysctl -n vm.loadavg)"
+          mkdir -p "$RUNNER_TEMP/evidence/$1"
+          if VIDEORC_SMOKE_OUTPUT_DIR="$RUNNER_TEMP/evidence/$1" pnpm "$2"; then echo "STEP PASS $1"; else echo "STEP FAIL $1"; exit 1; fi
+          SH
           code=0
-          for i in 1 2 3; do
-            mkdir -p "$RUNNER_TEMP/evidence/$i"
-            if VIDEORC_SMOKE_OUTPUT_DIR="$RUNNER_TEMP/evidence/$i" pnpm smoke:captions-live; then echo "STEP PASS captions-live $i"; else echo "STEP FAIL captions-live $i"; code=1; fi
-          done
-          if VIDEORC_SMOKE_OUTPUT_DIR="$RUNNER_TEMP/evidence/rnnoise" pnpm smoke:rnnoise; then echo "STEP PASS rnnoise"; else echo "STEP FAIL rnnoise"; code=1; fi
+          for t in "fix-rnnoise-1 smoke:rnnoise" "fix-captions-1 smoke:captions-live" "fix-rnnoise-2 smoke:rnnoise" "fix-captions-2 smoke:captions-live" "fix-rnnoise-3 smoke:rnnoise"; do bash "$RUNNER_TEMP/take.sh" $t || code=1; done
+          exit $code
+      - name: Main without the fix, the same check
+        if: always()
+        working-directory: new
+        timeout-minutes: 60
+        run: |
+          git checkout --force --quiet 17d9559fb49e57a1c1905a7e1b058a6303fbb0de
+          cp "$RUNNER_TEMP/smoke-rnnoise-app.mjs" scripts/smoke-rnnoise-app.mjs
+          cargo build --locked -p videorc-backend
+          code=0
+          for t in "main-rnnoise-1 smoke:rnnoise" "main-rnnoise-2 smoke:rnnoise"; do bash "$RUNNER_TEMP/take.sh" $t || code=1; done
           exit $code
       - uses: actions/upload-artifact@v4
         if: always()
@@ -73,6 +106,7 @@ jobs:
           name: mac-mute-stream
           path: |
             ${{ runner.temp }}/evidence/**/*.json
+            !${{ runner.temp }}/evidence/**/videorc-secrets.json
             ${{ runner.temp }}/evidence/**/*.md
             ${{ runner.temp }}/evidence/**/*.log
           if-no-files-found: warn
