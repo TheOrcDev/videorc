@@ -120,7 +120,7 @@ export const BUDDY_LIBRARY_COPY = {
   makeAlive: 'Make it Alive',
   /** Opens the onboarding, which asks for more: an ellipsis (docs/ui-copy.md). */
   newBuddy: 'New avatar…',
-  emptyMine: 'Avatars you create show up here, on videorc.com and in the app.',
+  emptyMine: 'Avatars you create show up here and in your Videorc account.',
   deleteBody: 'Its pictures are removed from your Videorc account.',
   cancel: 'Cancel',
   signedOut: 'Sign in to see the avatars you made on videorc.com.',
@@ -154,9 +154,9 @@ export function buddyLibraryDeleteTitle(name: string): string {
   return `Delete ${name}?`
 }
 
-/** "Grum was picked on videorc.com." */
+/** "Grum was picked in your Videorc account." */
 export function buddyLibraryPickedElsewhere(name: string): string {
-  return `${name} was picked on videorc.com.`
+  return `${name} was picked in your Videorc account.`
 }
 
 /** "Mossback is only on this computer." (plan 172 D10) */

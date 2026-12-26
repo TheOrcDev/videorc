@@ -4,18 +4,23 @@
 use std::sync::{Arc, Mutex};
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
+use gpui::{TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message;
 use videorc_app_core::process::BackendBootstrap;
+use videorc_app_core::smoke::gpui_tree::parse_gpui_tree;
+use videorc_app_core::smoke::ui_tree::{UiNode, UiSelector};
 use videorc_app_core::studio::StudioConfig;
 use videorc_app_core::{
     BackendClient, BackendEvent, BackendState, ClientConfig, ConnectionState, Studio,
 };
 use videorc_protocol::BackendConnection;
 use videorc_protocol::backend_proof::{ProofKey, prove_answer};
+
+use crate::app::accounts::{self, AppAccounts};
 
 const TOKEN: &str = "11111111-2222-3333-4444-555555555555";
 const ADMIN: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
@@ -54,6 +59,79 @@ pub fn studio_alone() -> (watch::Sender<BackendState>, Arc<Studio<BackendClient>
 /// It never yields, so a page built right before has had no turn yet.
 pub fn land(studio: &Studio<BackendClient>, event: BackendEvent) {
     let _ = studio.handle_event(event).now_or_never();
+}
+
+/// The account every page reaches, over a studio from [`studio_alone`].
+pub fn install_accounts(
+    runtime: &tokio::runtime::Runtime,
+    backend: &watch::Sender<BackendState>,
+    studio: &Arc<Studio<BackendClient>>,
+    cx: &mut TestAppContext,
+) -> AppAccounts {
+    let handle = runtime.handle().clone();
+    let client = studio.backend().clone();
+    let accounts = accounts::start(&handle, client, backend.subscribe(), studio.clone());
+    let shared = accounts::Shared {
+        accounts: accounts.clone(),
+        studio: studio.clone(),
+        runtime: handle,
+        web: accounts::web_links(false),
+        development: false,
+    };
+    cx.update(|cx| accounts::install(cx, shared));
+    accounts
+}
+
+/// The backend says which of Videorc's two sites it reaches, in its own event.
+pub fn reaches(accounts: &AppAccounts, origin: &str) {
+    accounts.on_event(&BackendEvent::Untyped {
+        event: videorc_app_core::accounts::methods::WEB_HOST_EVENT.into(),
+        payload: json!({ "origin": origin }),
+    });
+}
+
+/// What the window tells a screen reader, drawn afresh.
+pub fn a11y_tree(window: &mut VisualTestContext) -> UiNode {
+    window.update(|window, _| {
+        window.activate_a11y_in_process();
+        window.refresh();
+    });
+    window.run_until_parked();
+    let dump = window.update(|window, _| window.debug_a11y_tree_json().unwrap());
+    parse_gpui_tree(&dump).unwrap()
+}
+
+/// Every name and text in the window with one of Videorc's two sites in it.
+pub fn sites_named(window: &mut VisualTestContext) -> Vec<String> {
+    a11y_tree(window)
+        .walk()
+        .into_iter()
+        .flat_map(|node| {
+            [
+                Some(&node.label),
+                node.value.as_ref(),
+                node.description.as_ref(),
+            ]
+        })
+        .flatten()
+        .filter(|text| text.contains("videorc.com") || text.contains("videorc.app"))
+        .cloned()
+        .collect()
+}
+
+/// A click in the middle of the one `role` with this name.
+pub fn press(window: &mut VisualTestContext, role: &str, label: &str) {
+    let tree = a11y_tree(window);
+    let wanted = UiSelector {
+        role: Some(role.into()),
+        ..UiSelector::label(label)
+    };
+    let node = wanted.find(&tree);
+    let node = node.unwrap_or_else(|| panic!("no {role} {label:?} in {:#?}", tree.walk()));
+    let (x, y) = node.bounds.as_ref().expect("placed").center();
+    let at = gpui::point(gpui::px(x as f32), gpui::px(y as f32));
+    window.simulate_click(at, gpui::Modifiers::default());
+    window.run_until_parked();
 }
 
 /// The backend's first word on a connection: the studio reads as connected.
