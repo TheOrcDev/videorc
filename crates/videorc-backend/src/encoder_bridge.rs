@@ -11574,10 +11574,8 @@ mod tests {
 
         const GENERATION: u64 = 1;
         const ROLE: WindowsD3d11MediaRole = WindowsD3d11MediaRole::Record;
-        let selection = WindowsDxgiOutputSelection {
-            adapter_luid: DxgiAdapterLuid::from_u64(7),
-            output_index: 0,
-        };
+        let selection =
+            WindowsDxgiOutputSelection::resolve("screen:dxgi:0000000000000007:0").unwrap();
         let store: CompositorFrameStore =
             Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
         let publish = {
