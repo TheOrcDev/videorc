@@ -1122,8 +1122,82 @@ pub(crate) mod tests {
     /// test's outline or capture border would land in their frame.
     pub(crate) static DISPLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// A small magenta square in the captured display's corner, over everything
+    /// and never focused: a change every running capture has to deliver.
+    struct DisplayChange(windows::Win32::Foundation::HWND);
+
+    impl DisplayChange {
+        const SIZE: i32 = 32;
+
+        fn show(source: WindowsScreenId) -> Self {
+            use windows::Win32::Foundation::{COLORREF, RECT};
+            use windows::Win32::Graphics::Gdi::{
+                CreateSolidBrush, DeleteObject, FillRect, GdiFlush, GetDC, GetMonitorInfoW,
+                MONITORINFO, ReleaseDC, UpdateWindow,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                WS_VISIBLE,
+            };
+            let (_, monitor, _) = find_dxgi_output(source).expect("display output");
+            let mut display = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            assert!(unsafe { GetMonitorInfoW(monitor, &mut display) }.as_bool());
+            let window = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!(""),
+                    WS_POPUP | WS_VISIBLE,
+                    display.rcMonitor.left,
+                    display.rcMonitor.top,
+                    Self::SIZE,
+                    Self::SIZE,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("a window to change the display with");
+            let change = Self(window);
+            let square = RECT {
+                left: 0,
+                top: 0,
+                right: Self::SIZE,
+                bottom: Self::SIZE,
+            };
+            unsafe {
+                let _ = UpdateWindow(window);
+                let context = GetDC(Some(window));
+                let magenta = CreateSolidBrush(COLORREF(0x00ff_00ff));
+                assert_ne!(FillRect(context, &square, magenta), 0);
+                let _ = DeleteObject(magenta.into());
+                ReleaseDC(Some(window), context);
+                let _ = GdiFlush();
+            }
+            change
+        }
+
+        /// Whether the square is in this picture of the display.
+        fn is_in(bgra: &[u8], width: u32) -> bool {
+            let middle = Self::SIZE as usize / 2;
+            let at = (middle * width as usize + middle) * 4;
+            bgra[at] > 200 && bgra[at + 1] < 60 && bgra[at + 2] > 200
+        }
+    }
+
+    impl Drop for DisplayChange {
+        fn drop(&mut self) {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
     /// A second, short capture answers with the display's picture while the
-    /// first one runs, and leaves that one running.
+    /// first one runs, and leaves that one running: it still delivers what
+    /// changes on the display afterwards.
     #[test]
     #[ignore = "needs an awake, unlocked Windows display"]
     fn current_frame_answers_beside_a_running_capture() {
@@ -1136,19 +1210,31 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(8))
             .expect("running capture")
             .expect("its first frame");
+        let mut pixels = Vec::new();
         for _ in 0..5 {
             let frame = capture
                 .current_frame(Duration::from_secs(1))
                 .expect("a second capture")
                 .expect("its first frame");
             assert_eq!((frame.width, frame.height), (first.width, first.height));
-            let mut pixels = Vec::new();
             capture.read_bgra(&frame, &mut pixels).expect("readback");
             assert!(pixels.iter().any(|byte| *byte != 0), "a picture");
         }
-        capture
-            .recv_timeout(Duration::from_millis(100))
-            .expect("the first capture still runs");
+        assert!(!DisplayChange::is_in(&pixels, first.width));
+        let _change = DisplayChange::show(source);
+        // Frames from before the change may still be queued.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut delivered = false;
+        while !delivered && Instant::now() < deadline {
+            if let Some(frame) = capture
+                .recv_timeout(Duration::from_millis(100))
+                .expect("the first capture still runs")
+            {
+                capture.read_bgra(&frame, &mut pixels).expect("readback");
+                delivered = DisplayChange::is_in(&pixels, frame.width);
+            }
+        }
+        assert!(delivered, "the first capture delivers the change");
     }
 
     /// One Desktop Duplication frame of `adapter`'s first output, read for

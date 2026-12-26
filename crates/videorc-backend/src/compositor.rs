@@ -17342,6 +17342,8 @@ fn blit_rgba_to_yuv420p(
         && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
         && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
     {
+        #[cfg(test)]
+        RESIZED_ROW_DRAWS.with(|draws| draws.set(draws.get() + 1));
         on_compositor_cpu_pool(|| {
             blit_resized_rgba_to_yuv420p(
                 source,
@@ -18352,6 +18354,12 @@ fn blit_keyed_rgba_to_yuv420p(
                 });
         },
     );
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The draws this thread sent to the resized row loops.
+    static RESIZED_ROW_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A nearest-neighbour draw with no mask, key or camera look: each row's
@@ -22026,6 +22034,9 @@ mod tests {
         for (index, ((canvas_w, canvas_h), (source_w, source_h), (x, y, width, height))) in
             cases.into_iter().enumerate()
         {
+            // The first chroma texel of a box at an odd left edge starts
+            // outside it, so that draw keeps the per-pixel loops.
+            let odd_left = x > 0 && x % 2 == 1;
             let pixels = noisy_rgba(source_w, source_h, 0x51_7cc1 + index as u64);
             let canvas = noisy_rgba(canvas_w, canvas_h, 11 + index as u64);
             let before = canvas[..raw_yuv420p_len(canvas_w, canvas_h)].to_vec();
@@ -22079,6 +22090,7 @@ mod tests {
                         needs_base,
                     );
                     let mut actual = before.clone();
+                    let draws = RESIZED_ROW_DRAWS.get();
                     assert!(blit_rgba_to_yuv420p(
                         &source,
                         &mut actual,
@@ -22089,6 +22101,11 @@ mod tests {
                         options,
                     ));
                     assert_eq!(
+                        RESIZED_ROW_DRAWS.get() - draws,
+                        u64::from(!odd_left),
+                        "case {index} contain {contain} mirror {mirror_x}"
+                    );
+                    assert_eq!(
                         actual, expected,
                         "case {index} {format:?} base {needs_base} contain {contain} mirror {mirror_x}"
                     );
@@ -22098,7 +22115,7 @@ mod tests {
         assert!(resized > 60, "{resized}");
     }
 
-    /// `cargo test -p videorc-backend --lib resized_1080p_cost -- --ignored --nocapture`
+    /// `cargo test -p videorc-backend --bin videorc-backend resized_1080p_cost -- --ignored --nocapture`
     #[test]
     #[ignore = "timing probe, run by hand"]
     fn resized_1080p_cost() {
@@ -22117,8 +22134,9 @@ mod tests {
                 width,
                 height,
             };
-            // A mask-free draw with a look that changes nothing visible takes
-            // the per-pixel loops, so it is the "before".
+            // A look too small to see keeps a draw on the per-pixel loops. It
+            // costs more than they did without one, which nothing takes any
+            // more, so it is an upper bound on them and not the "before".
             for (label, contrast) in [("row loops", 1.0), ("per pixel, with a look", 1.000_01)] {
                 let options = SourceRenderOptions {
                     crop: SceneCrop::none(),

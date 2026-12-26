@@ -594,7 +594,7 @@ impl Render for LibraryScreen {
                     .disabled(view.importing || !self.core.data().online)
                     .child(icon(IconName::UploadSimple, 16., ink))
                     .child(label)
-                    .on_click(cx.listener(|this, _, _, cx| this.import(cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.import(window, cx)))
             })
             .child(
                 Button::new("library-open-studio")
@@ -1062,12 +1062,15 @@ impl LibraryScreen {
         };
         let index = rows.iter().position(|row| row.id == *id);
         // The scrollbar sends the list no scroll event: a list that moved
-        // while the row was not there yet was moved by the user.
+        // while the row was not there yet was moved by the user. Unless it now
+        // ends above where it stood (a taller window): then the layout put it
+        // at its end.
         let at = self.scroll.offset().y;
-        if self
-            .show_from
-            .is_some_and(|from| f32::from(from - at).abs() >= 1.)
-        {
+        let end = -self.scroll.max_offset().y;
+        if self.show_from.is_some_and(|from| {
+            let at_new_end = from < end && f32::from(end - at).abs() < 1.;
+            f32::from(from - at).abs() >= 1. && !at_new_end
+        }) {
             self.show(None);
             return;
         }
