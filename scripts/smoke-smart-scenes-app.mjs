@@ -258,7 +258,13 @@ try {
   const renderer = createRendererDriver(smoke)
   await renderer.waitFor(() => true, 'renderer scene-preset actions ready')
   await openTab(smoke, 'studio', '[data-videorc-preview-card]')
-  if (gpuiApp) await renderer.command('studio-capture-configure', { config: { video } })
+  // The saved Clips switch too: the GPUI app arms the ring by it once at launch,
+  // which can come after `setClips` and would turn the ring back on for the run
+  // (hosted Mac, 2026-12-26: it ran again right after a refused Record).
+  if (gpuiApp)
+    await renderer.command('studio-capture-configure', {
+      config: { video, replayBuffer: { enabled: false } }
+    })
   else
     await renderer.evaluate(
       `window.__videorcSmokeScenePresets.configure({video: ${JSON.stringify(video)}}); return true`
@@ -1067,6 +1073,8 @@ try {
           await sleep(SETTLE_MS)
           current = next
         }
+        // Camera only follows, which has no window to send pictures.
+        variant.switches.at(-1).untilMs = Date.now()
         const stored = await renderer.storedLibrary()
         const noScreen = stored.scenes.find((scene) => scene.id === 'acceptance-camera-only')
         if (noScreen) {
