@@ -253,27 +253,22 @@ impl<W> Warming<W> {
 }
 
 /// When to leave a chip that is late, for the scene drawn now: only if the
-/// processor is seen to keep up with that scene. It draws the picture after
-/// each late one, so a chip that is in time never makes room for it.
+/// processor is seen to keep up with that scene. To see it, the processor
+/// draws the picture after a late one, so a chip that is in time never makes
+/// room for it. Where the processor is slow that picture is a stop of its own:
+/// one, and the next one no sooner than [`OUTDONE_FOR`] later.
 #[derive(Default)]
 struct Patience {
-    /// What the processor took when it last drew this scene, if it ever did.
+    /// What the processor took when it last drew this scene, if that is known.
     processor_took: Option<Duration>,
-    /// The last two late pictures, the older one first.
-    late: [Option<LatePicture>; 2],
+    /// When the last two late pictures were shown, the older one first.
+    late: [Option<Instant>; 2],
     /// The processor is to draw the next picture.
     processor_next: bool,
     /// The tick of the last picture it drew for that.
     processor_at: Option<Instant>,
     /// It does not keep up either: until then nothing is held against the chip.
     patient_until: Option<Instant>,
-}
-
-#[derive(Clone, Copy)]
-struct LatePicture {
-    at: Instant,
-    /// What the processor took for the picture after it.
-    processor_took: Option<Duration>,
 }
 
 impl Patience {
@@ -290,27 +285,21 @@ impl Patience {
         if waited <= frame * 2 || self.patient_until.is_some_and(|until| now < until) {
             return false;
         }
-        let [older, newer] = self.late;
-        if let (Some(older), Some(newer)) = (older, newer)
-            && now.saturating_duration_since(older.at) <= LATE_WITHIN
-        {
-            self.late = [None; 2];
-            // The quicker one: a single slow picture can be anybody's fault.
-            let processor_took = [older.processor_took, newer.processor_took]
-                .into_iter()
-                .flatten()
-                .min();
-            if processor_took.is_some_and(|took| took <= frame) {
-                return true;
-            }
-            self.patient_until = Some(now + OUTDONE_FOR);
+        if self.processor_took.is_some_and(|took| took > frame) {
+            // Then it is seen anew: one slow picture can be anybody's fault.
+            *self = Self {
+                patient_until: Some(now + OUTDONE_FOR),
+                ..Self::default()
+            };
             return false;
         }
-        let this = LatePicture {
-            at: now,
-            processor_took: None,
-        };
-        self.late = [newer, Some(this)];
+        let [older, newer] = self.late;
+        if self.processor_took.is_some()
+            && older.is_some_and(|at| now.saturating_duration_since(at) <= LATE_WITHIN)
+        {
+            return true;
+        }
+        self.late = [newer, Some(now)];
         self.processor_next = true;
         false
     }
@@ -327,9 +316,6 @@ impl Patience {
     fn processor_drew(&mut self, now: Instant, took: Duration) {
         if self.processor_at == Some(now) {
             self.processor_took = Some(took);
-            if let [_, Some(late)] = &mut self.late {
-                late.processor_took = Some(took);
-            }
         }
     }
 }
