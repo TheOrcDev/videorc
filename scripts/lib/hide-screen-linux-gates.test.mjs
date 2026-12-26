@@ -488,6 +488,17 @@ test('a Screen file that ended early is repeated only when its own end explains 
   }
 })
 
+test('a loss in the hidden time does not turn an early end or an empty file into a leak', () => {
+  const stalls = [{ fromMs: T0 + 4500, toMs: T0 + 5000 }]
+  const whole = pictures()
+  const features = whole.features.filter((feature) => whole.ptsMs[feature.index] < 2500)
+  const short = judgeOutput({ ...whole, features, ptsMs: whole.ptsMs.slice(0, 75), stalls })
+  const verdict = shedTake(short)
+  assert.deepEqual([verdict.ok, verdict.red], [false, false], short.failures.join('; '))
+  const none = { ...whole, features: [], ptsMs: [], stalls, hiddenFromStart: true }
+  assert.match(judgeOutput(none).failures.join(), /no picture was judged/)
+})
+
 test('an output that nobody could judge is red, also in a take without the way back', () => {
   const { preview: _gone, ...missing } = all()
   assert.equal(verdictOf({ moment: hitMoment, outputs: missing }).red, true)
@@ -669,6 +680,8 @@ test('the picture from before a hide may stay only as long as the engine waits',
   assert.match(until(900, [2950, 3450]).failures.join(), /stayed on air/)
   // A wait of seconds excuses no picture that stands for seconds.
   assert.match(until(900, [2950, 7950]).failures.join(), /allowed 700/)
+  // A loss long after the hide explains nothing about its still.
+  assert.match(until(400, [4500, 5000]).failures.join(), /allowed 300/)
   const missed = { hit: false, why: 'the chip was lost to something else' }
   const red = takeVerdict({ moment: missed, outputs: { ...all(), clip: until(400) } })
   assert.equal(red.red, true)

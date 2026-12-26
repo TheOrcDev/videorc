@@ -553,12 +553,16 @@ export function judgeOutput({
     // Two samples may lie further apart than a quick hide is long.
     if (!firstStill && quick && frozen) frozenHides += 1
     else if (!firstStill && !(quick && sampled)) say(`hide ${index + 1} has no still`)
-    if (firstStill || frozen) {
+    if (features.length > 0 && (firstStill || (quick && frozen))) {
       const from = hiddenFromStart ? Math.max(span.gateAtMs, onAirAt(features[0])) : span.gateAtMs
       const stayedMs = Math.max(0, (firstStill ? onAirAt(firstStill) : span.showAtMs) - from)
       const usualMs = OLD_PICTURE_MS + (sampled ? SAMPLE_MS : 0)
-      const waitMs = stall
-        ? Math.min(stall.toMs - from, OLD_LOSS_WAIT_MS) + AFTER_WAIT_MS + (sampled ? SAMPLE_MS : 0)
+      // Only a wait the hide itself ran into: one that begins later explains nothing.
+      const wait = stalls.find(
+        ({ fromMs, toMs }) => fromMs < Math.min(span.showAtMs, from + OLD_PICTURE_MS) && toMs > from
+      )
+      const waitMs = wait
+        ? Math.min(wait.toMs - from, OLD_LOSS_WAIT_MS) + AFTER_WAIT_MS + (sampled ? SAMPLE_MS : 0)
         : 0
       const allowedMs = Math.max(usualMs, waitMs)
       oldPictureMs = Math.max(oldPictureMs, Math.round(stayedMs))
