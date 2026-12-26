@@ -8,9 +8,9 @@
 //! bytes here; without bytes, prepare fails with a clear note and the
 //! scene still commits without a background asset.
 //!
-//! Gap: look-specific live clock rates/poster phases from
-//! `live_background/looks.rs` are not mirrored in app-core; calm uses half
-//! of [`DEFAULT_LIVE_CLOCK_RATE`].
+//! A live background's clock runs at its look's own rate and starts at its
+//! poster phase ([`LIVE_LOOK_CLOCKS`]), as the engine's does; Calm is half
+//! the rate.
 
 use std::path::{Path, PathBuf};
 
@@ -135,9 +135,74 @@ pub struct LiveClockMemory {
     pub clock: LiveBackgroundClock,
 }
 
-/// Look clock constants when the backend render export is unavailable.
-pub const DEFAULT_LIVE_CLOCK_RATE: f64 = 1.0;
-pub const DEFAULT_LIVE_POSTER_PHASE: f64 = 0.0;
+/// The clock of one look of a live background.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveLookClock {
+    pub id: &'static str,
+    pub look: &'static str,
+    /// Phase per second at Normal motion.
+    pub rate: f64,
+    /// Where the animation starts, so the first frame is the look's still.
+    pub poster_phase: f64,
+}
+
+const fn look_clock(
+    id: &'static str,
+    look: &'static str,
+    rate: f64,
+    poster_phase: f64,
+) -> LiveLookClock {
+    LiveLookClock {
+        id,
+        look,
+        rate,
+        poster_phase,
+    }
+}
+
+/// Every look's clock (the engine's `live_background/looks.rs`), each
+/// background's first look first. A test pins it to the engine's export,
+/// `live-backgrounds.render.generated.json`.
+pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 30] = [
+    look_clock("silk", "satin", 0.5, 3.0),
+    look_clock("silk", "champagne", 0.5, 3.0),
+    look_clock("silk", "midnight", 0.35, 3.0),
+    look_clock("side-rays", "sunbeam", 2.5, 15.0),
+    look_clock("side-rays", "moonlight", 1.5, 15.0),
+    look_clock("side-rays", "spotlight", 2.5, 15.0),
+    look_clock("plasma-wave", "plasma", 1.0, 6.0),
+    look_clock("plasma-wave", "ember", 1.0, 6.0),
+    look_clock("plasma-wave", "glacier", 1.0, 6.0),
+    look_clock("liquid-chrome", "polished", 0.2, 1.2),
+    look_clock("liquid-chrome", "gold", 0.2, 1.2),
+    look_clock("liquid-chrome", "mercury", 0.14, 1.2),
+    look_clock("line-waves", "silk", 0.75, 4.5),
+    look_clock("line-waves", "gold", 0.75, 4.5),
+    look_clock("line-waves", "aurora", 0.75, 4.5),
+    look_clock("beams", "studio", 1.0, 24.0),
+    look_clock("beams", "chrome", 1.0, 24.0),
+    look_clock("beams", "ember", 1.0, 24.0),
+    look_clock("color-bends", "default", 0.2, 3.0),
+    look_clock("color-bends", "ember", 0.2, 3.0),
+    look_clock("color-bends", "ocean", 0.2, 3.0),
+    look_clock("dither", "classic", 1.0, 12.0),
+    look_clock("dither", "amber", 1.0, 12.0),
+    look_clock("dither", "blueprint", 1.0, 12.0),
+    look_clock("ferrofluid", "studio", 0.5, 5.0),
+    look_clock("ferrofluid", "ember", 0.5, 5.0),
+    look_clock("ferrofluid", "frost", 0.5, 5.0),
+    look_clock("ghost-fibers", "violet", 0.5, 9.0),
+    look_clock("ghost-fibers", "fiber", 0.5, 9.0),
+    look_clock("ghost-fibers", "ember", 0.7, 9.0),
+];
+
+/// The clock of `look`, or of the background's first look when this build
+/// doesn't know it, as the engine's `look_or_first`.
+pub fn live_look_clock(id: &str, look: &str) -> Option<&'static LiveLookClock> {
+    let mut looks = LIVE_LOOK_CLOCKS.iter().filter(|clock| clock.id == id);
+    let first = looks.clone().next();
+    looks.find(|clock| clock.look == look).or(first)
+}
 
 fn clamp(value: f64, min: f64, max: f64) -> f64 {
     value.clamp(min, max)
@@ -276,14 +341,16 @@ pub fn prepare_room_background(
     let bg = Some(background);
     if let Some(live) = get(bg, "live") {
         let id = string(get(Some(live), "id")).unwrap_or_default();
-        if !LIVE_BACKGROUND_IDS.contains(&id) {
-            return Err("This live background is not known here.".into());
-        }
         let look = string(get(Some(live), "look")).unwrap_or("default");
+        let Some(look_clock) =
+            live_look_clock(id, look).filter(|_| LIVE_BACKGROUND_IDS.contains(&id))
+        else {
+            return Err("This live background is not known here.".into());
+        };
         let motion = string(get(Some(live), "motion")).unwrap_or("normal");
         let dim_percent = finite_number(get(bg, "dimPercent")).unwrap_or(0.0);
-        let rate = DEFAULT_LIVE_CLOCK_RATE * if motion == "calm" { 0.5 } else { 1.0 };
-        let clock = next_live_clock(previous_live, id, rate, DEFAULT_LIVE_POSTER_PHASE, now_ms);
+        let rate = look_clock.rate * if motion == "calm" { 0.5 } else { 1.0 };
+        let clock = next_live_clock(previous_live, id, rate, look_clock.poster_phase, now_ms);
         let memory = LiveClockMemory {
             id: id.to_string(),
             clock,
@@ -292,7 +359,9 @@ pub fn prepare_room_background(
             PreparedBackground {
                 background: SceneBackground::Live {
                     id: id.to_string(),
-                    look: look.to_string(),
+                    // The look this clock belongs to, which is the one the
+                    // engine draws for a look it doesn't know.
+                    look: look_clock.look.to_string(),
                     dim: live_background_dim(dim_percent),
                     clock,
                 },
@@ -428,12 +497,84 @@ mod tests {
                 assert_eq!(id, "silk");
                 assert_eq!(look, "satin");
                 assert!((dim - 0.2).abs() < 1e-9);
-                assert!((clock.rate - 0.5).abs() < 1e-9);
+                // Satin runs at 0.5; Calm is half of that.
+                assert!((clock.rate - 0.25).abs() < 1e-9);
                 assert_eq!(clock.anchor_at, 1_000);
             }
             other => panic!("expected live, got {other:?}"),
         }
         assert_eq!(memory.unwrap().id, "silk");
+    }
+
+    /// The engine's own clock for every look, against what the room is sent.
+    #[test]
+    fn every_look_is_sent_with_the_engines_own_clock() {
+        let export: Value = serde_json::from_str(include_str!(
+            "../../../../apps/desktop/src/shared/live-backgrounds.render.generated.json"
+        ))
+        .expect("the export");
+        let mut looks = 0;
+        let mut wrong = Vec::new();
+        for background in export["backgrounds"].as_array().expect("backgrounds") {
+            let id = background["id"].as_str().expect("id");
+            for look in background["looks"].as_array().expect("looks") {
+                looks += 1;
+                let name = look["id"].as_str().expect("look");
+                let rate = look["rate"].as_f64().expect("rate");
+                let start = look["posterPhase"].as_f64().expect("poster phase");
+                for (motion, factor) in [("normal", 1.0), ("calm", 0.5)] {
+                    let (prepared, _) = prepare_room_background(
+                        &json!({
+                            "assetId": format!("live-{id}-{name}"),
+                            "live": { "id": id, "look": name, "motion": motion }
+                        }),
+                        1_000,
+                        None,
+                        None,
+                    )
+                    .expect("a known live background");
+                    let SceneBackground::Live { clock, .. } = prepared.background else {
+                        panic!("{id} {name} is sent as a live background");
+                    };
+                    if (clock.rate - rate * factor).abs() > 1e-9
+                        || (clock.anchor_phase - start).abs() > 1e-9
+                    {
+                        wrong.push(format!(
+                            "{id} {name} {motion}: sent rate {} from {}, the engine runs {} from {start}",
+                            clock.rate,
+                            clock.anchor_phase,
+                            rate * factor,
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(looks > 0, "the export has looks");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn another_look_of_the_same_background_goes_on_at_its_own_rate() {
+        let prepare = |look: &str, now, previous: Option<&LiveClockMemory>| {
+            let background = json!({
+                "live": { "id": "side-rays", "look": look, "motion": "normal" }
+            });
+            let (prepared, memory) =
+                prepare_room_background(&background, now, previous, None).expect("live");
+            let SceneBackground::Live { look: sent, .. } = prepared.background else {
+                panic!("{look} is sent as a live background");
+            };
+            assert_eq!(sent == look, look != "from-a-newer-version");
+            memory.expect("a clock")
+        };
+        let sunbeam = prepare("sunbeam", 0, None);
+        let moonlight = prepare("moonlight", 2_000, Some(&sunbeam));
+        assert!((moonlight.clock.rate - 1.5).abs() < 1e-9);
+        // 15 at the start, then two seconds at Sunbeam's 2.5.
+        assert!((moonlight.clock.anchor_phase - 20.0).abs() < 1e-9);
+        // A look this build doesn't know is drawn as the first one.
+        let unknown = prepare("from-a-newer-version", 0, None);
+        assert_eq!(unknown.clock, sunbeam.clock);
     }
 
     #[test]
