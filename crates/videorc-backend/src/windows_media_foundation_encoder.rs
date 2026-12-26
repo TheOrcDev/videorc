@@ -47,29 +47,30 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonLowLatency, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncCommonRealTime,
-    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, ICodecAPI, IMF2DBuffer2,
-    IMFActivate, IMFAsyncCallback, IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes,
-    IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEventGenerator, IMFSample, IMFShutdown,
-    IMFTrackedSample, IMFTransform, METransformDrainComplete, METransformHaveOutput,
-    METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_E_UNSUPPORTED_D3D_TYPE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY,
-    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MF2DBuffer_LockFlags_Write,
-    MFCreate2DMediaBuffer, MFCreateAttributes, MFCreateDXGIDeviceManager,
-    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235, MFSTARTUP_FULL, MFShutdown,
-    MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_I420, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransFunc_709,
-    MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer2, IMFActivate, IMFAsyncCallback,
+    IMFAsyncCallback_Impl, IMFAsyncResult, IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer,
+    IMFMediaEventGenerator, IMFSample, IMFShutdown, IMFTrackedSample, IMFTransform,
+    METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_UNSUPPORTED_D3D_TYPE,
+    MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE,
+    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
+    MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MF2DBuffer_LockFlags_Write, MFCreate2DMediaBuffer, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateTrackedSample, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_FULL, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+    MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_I420, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
+    eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -82,6 +83,7 @@ use windows::core::{ComObject, GUID, IUnknown, Interface, Ref};
 use crate::capture_resize::{RetiringSlots, fitted_source_rect};
 use crate::diagnostics::RECORDING_FRAME_ACCOUNTING;
 use crate::frame_store::RetainedD3D11Texture;
+use crate::key_frame_limit::KeyFrameLimit;
 use crate::windows_d3d11_encoder_contract::{
     MediaFoundationInputTopology, WindowsD3d11EncoderContractErrorCode,
     WindowsD3d11EncoderDiagnostics, WindowsD3d11EncoderLeaseRelease,
@@ -291,6 +293,7 @@ pub struct MediaFoundationH264Encoder {
     input_subtype: MediaFoundationInputSubtype,
     sequence_header: Vec<u8>,
     submitted_pts: VecDeque<i64>,
+    key_frames: KeyFrameLimit,
     submitted_surface_slots: VecDeque<Option<SubmittedSurfaceSlot>>,
     d3d11_input: Option<D3D11SurfaceInput>,
     d3d11_cpu_upload: Option<D3D11CpuUploadInput>,
@@ -627,6 +630,7 @@ pub(crate) struct MediaFoundationD3d11H264Encoder {
     ownership: WindowsD3d11EncoderOwnershipState,
     sequence_header: Vec<u8>,
     submitted_pts: VecDeque<i64>,
+    key_frames: KeyFrameLimit,
     /// #1042: when each in-flight lease's `ProcessInput` succeeded.
     input_submitted_at: BTreeMap<u64, Instant>,
     last_output_pts: Option<i64>,
@@ -988,6 +992,7 @@ impl MediaFoundationH264Encoder {
                 })?;
         }
         let sequence_header = media_type_sequence_header(&output_type).unwrap_or_default();
+        let key_frames = KeyFrameLimit::new(key_frame_every_frames(&config));
         startup_steps.restamp(MediaFoundationStartupStep::Configured);
         Ok(Self {
             config,
@@ -998,6 +1003,7 @@ impl MediaFoundationH264Encoder {
             input_subtype,
             sequence_header,
             submitted_pts: VecDeque::new(),
+            key_frames,
             submitted_surface_slots: VecDeque::new(),
             d3d11_input,
             d3d11_cpu_upload,
@@ -1129,6 +1135,7 @@ impl MediaFoundationH264Encoder {
                 None,
             )
         };
+        let key_frame = key_frame_if_due(&self.transform, &self.key_frames, pts, &self.identity);
         if let Err(error) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
             if let Some(SubmittedSurfaceSlot::CpuUpload(surface_slot)) = submitted_surface_slot
                 && let Some(d3d11_cpu_upload) = self.d3d11_cpu_upload.as_mut()
@@ -1144,6 +1151,7 @@ impl MediaFoundationH264Encoder {
             ));
         }
         self.submitted_pts.push_back(pts);
+        self.key_frames.submitted(pts, key_frame);
         self.submitted_surface_slots
             .push_back(submitted_surface_slot);
         self.input_credits = self.input_credits.saturating_sub(1);
@@ -1192,6 +1200,7 @@ impl MediaFoundationH264Encoder {
                     self.config.profile_label()
                 )
             })?;
+        let key_frame = key_frame_if_due(&self.transform, &self.key_frames, pts, &self.identity);
         let process_result = unsafe { self.transform.ProcessInput(0, &sample, 0) };
         if let Err(error) = process_result {
             if let Some(d3d11_input) = self.d3d11_input.as_mut() {
@@ -1206,6 +1215,7 @@ impl MediaFoundationH264Encoder {
             ));
         }
         self.submitted_pts.push_back(pts);
+        self.key_frames.submitted(pts, key_frame);
         self.submitted_surface_slots
             .push_back(Some(SubmittedSurfaceSlot::Direct(surface_slot)));
         self.input_credits = self.input_credits.saturating_sub(1);
@@ -1816,6 +1826,7 @@ impl MediaFoundationH264Encoder {
             bytes = with_header;
         }
         if contains_idr {
+            self.key_frames.key_frame_out(pts, self.submitted_pts.len());
             self.saw_first_idr = true;
         }
         let frame_index = frame_index_from_100ns(pts, self.config.fps)?;
@@ -2873,6 +2884,7 @@ impl MediaFoundationD3d11H264Encoder {
         })
         .into_interface();
         let sequence_header = media_type_sequence_header(&output_type).unwrap_or_default();
+        let key_frames = KeyFrameLimit::new(key_frame_every_frames(&config));
         Ok(Self {
             config,
             activation: ManuallyDrop::new(activation),
@@ -2893,6 +2905,7 @@ impl MediaFoundationD3d11H264Encoder {
             )?,
             sequence_header,
             submitted_pts: VecDeque::new(),
+            key_frames,
             input_submitted_at: BTreeMap::new(),
             last_output_pts: None,
             started_at: Instant::now(),
@@ -3014,6 +3027,12 @@ impl MediaFoundationD3d11H264Encoder {
                 ));
             }
         };
+        let key_frame = key_frame_if_due(
+            &self.transform,
+            &self.key_frames,
+            metadata.input_pts_100ns,
+            &self.identity,
+        );
         let process_input_started_at = Instant::now();
         let process_result = unsafe { self.transform.ProcessInput(0, &sample, 0) };
         progress.call_timings.process_input_micros = Some(elapsed_micros(process_input_started_at));
@@ -3046,6 +3065,8 @@ impl MediaFoundationD3d11H264Encoder {
         self.input_submitted_at
             .insert(metadata.lease_id, process_input_started_at);
         self.submitted_pts.push_back(metadata.input_pts_100ns);
+        self.key_frames
+            .submitted(metadata.input_pts_100ns, key_frame);
         // This is the ownership transfer point. No sample, buffer, attributes,
         // texture, or tracked-sample COM reference remains in application code.
         drop(sample);
@@ -3493,6 +3514,9 @@ impl MediaFoundationD3d11H264Encoder {
             with_header.extend_from_slice(&bytes);
             bytes = with_header;
         }
+        if contains_idr {
+            self.key_frames.key_frame_out(pts, self.submitted_pts.len());
+        }
         let frame_index = frame_index_from_100ns(pts, self.config.fps)?;
         Ok(Some(MediaFoundationEncodedFrame {
             frame_index,
@@ -3572,6 +3596,46 @@ fn validate_nv12_surface_descriptor(
     Ok(())
 }
 
+/// The encoder makes a key frame every this many frames: two seconds of them.
+fn key_frame_every_frames(config: &MediaFoundationEncoderConfig) -> u32 {
+    config.fps.saturating_mul(2)
+}
+
+/// Asks for the next input to become a key frame when a stall left the last one
+/// two seconds behind. An encoder that cannot do it goes on by its own count.
+fn key_frame_if_due(
+    transform: &IMFTransform,
+    key_frames: &KeyFrameLimit,
+    pts: i64,
+    identity: &str,
+) -> bool {
+    if !key_frames.is_due(pts) {
+        return false;
+    }
+    let asked = transform.cast::<ICodecAPI>().and_then(|codec_api| unsafe {
+        codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &variant_u32(1))
+    });
+    if let Err(error) = &asked {
+        tracing::debug!(
+            "Media Foundation encoder {identity:?} takes no key frame request after a stall: {error}"
+        );
+    }
+    asked.is_ok()
+}
+
+/// What this encoder made of the key frames it was asked for, once at its end:
+/// no test machine has a real one.
+fn log_key_frame_requests(key_frames: &KeyFrameLimit, identity: &str) {
+    if key_frames.asked() > 0 {
+        tracing::info!(
+            asked = key_frames.asked(),
+            answered = key_frames.answered(),
+            count_went_on = key_frames.count_went_on(),
+            "Media Foundation encoder {identity:?} was asked for a key frame after a stall."
+        );
+    }
+}
+
 fn configure_codec_api(
     transform: &IMFTransform,
     config: &MediaFoundationEncoderConfig,
@@ -3606,7 +3670,7 @@ fn configure_codec_api(
         ),
         (
             &CODECAPI_AVEncMPVGOPSize,
-            variant_u32(config.fps.saturating_mul(2)),
+            variant_u32(key_frame_every_frames(config)),
             "gop-size",
         ),
         (
@@ -3869,6 +3933,7 @@ fn retry_after_encoder_session_exhaustion(failure: &str, profile: &str) -> bool 
 
 impl Drop for MediaFoundationH264Encoder {
     fn drop(&mut self) {
+        log_key_frame_requests(&self.key_frames, &self.identity);
         unsafe {
             stop_async_transform_streaming(&self.transform, self.drained);
             retire_transform(RetiredTransform {
@@ -3893,6 +3958,7 @@ impl Drop for MediaFoundationH264Encoder {
 
 impl Drop for MediaFoundationD3d11H264Encoder {
     fn drop(&mut self) {
+        log_key_frame_requests(&self.key_frames, &self.identity);
         unsafe {
             shutdown_async_transform(&self.transform, self.drained);
             let activation = ManuallyDrop::take(&mut self.activation);
@@ -4352,7 +4418,7 @@ fn create_video_type(
         media_type.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, u32::from(profile.is_none()))?;
         if let Some(profile) = profile {
             media_type.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
-            media_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, config.fps.saturating_mul(2))?;
+            media_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, key_frame_every_frames(config))?;
         }
     }
     Ok(media_type)
