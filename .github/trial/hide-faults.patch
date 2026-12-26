@@ -34,10 +34,10 @@ index f8c7d0dc5..86350df50 100644
          #[cfg(target_os = "windows")]
          let texture = guard.held_live_d3d11.is_some();
 diff --git i/crates/videorc-backend/src/screen_privacy.rs w/crates/videorc-backend/src/screen_privacy.rs
-index f264bc6c9..a64cf5572 100644
+index f264bc6c9..c3145e85b 100644
 --- i/crates/videorc-backend/src/screen_privacy.rs
 +++ w/crates/videorc-backend/src/screen_privacy.rs
-@@ -425,6 +425,9 @@ pub fn admit_screen_frame_at(
+@@ -425,11 +425,18 @@ pub fn admit_screen_frame_at(
      time: ScreenFrameTime,
  ) -> ScreenFrameAdmission {
      if view.hidden {
@@ -47,7 +47,16 @@ index f264bc6c9..a64cf5572 100644
          return frost_or_hold(view, cursor);
      }
      let Some(shown_at) = view.shown_at else {
-@@ -449,6 +452,21 @@ pub fn admit_screen_frame_at(
+         return ScreenFrameAdmission::Publish;
+     };
++    // Trial fault b: the hidden picture stays until every output has drawn it.
++    if trial_fault() == b'b' && shown_at.elapsed() < Duration::from_millis(200) {
++        return ScreenFrameAdmission::Hold;
++    }
+     match time {
+         ScreenFrameTime::Captured(captured_at) if captured_at <= shown_at => {
+             ScreenFrameAdmission::Hold
+@@ -449,6 +456,21 @@ pub fn admit_screen_frame_at(
      }
  }
  

@@ -23,6 +23,9 @@ for (const name of ['recording', 'stream', 'screenFile', 'clip']) {
   if (output?.skipped) console.log(`      ${output.reason}`)
   if (want === 'clean' && !output?.ok) problems.push(`${name} is not green`)
   if (want !== 'clean' && !leak) problems.push(`${name} does not name the leak`)
+  // Fault b leaks at the Show only: the hidden span itself must hold.
+  if (want === 'b' && output?.hidden?.leaks?.length !== 0)
+    problems.push(`${name} is not hidden all the way to the Show`)
 }
 if (want === 'clean' && code !== '0') problems.push(`the smoke ended with ${code}`)
 if (want !== 'clean') {
