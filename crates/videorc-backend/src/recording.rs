@@ -24813,6 +24813,11 @@ async fn run_windows_d3d11_session_monitor(
             windows_d3d11_monitor_tick(&wake).await;
             continue;
         };
+        // Borrowed again: a recovery above takes the monitor, and only the
+        // ways that leave it in place come here.
+        let current_monitor = monitor
+            .as_ref()
+            .expect("the D3D11 monitor is still owned when nothing was restarted");
         if snapshot.pump.generation != generation
             || !windows_d3d11_monitor_identity_is_current(&state, &stop, &session_id, generation)
                 .await
