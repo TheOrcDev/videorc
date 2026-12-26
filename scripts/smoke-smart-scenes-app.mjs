@@ -1487,7 +1487,8 @@ try {
       5000
     )
     const showAckMs = Date.now() - showAtMs
-    await sleep(2500)
+    // Longer than the span judged after Show, so the flash never lies in it.
+    await sleep(3000)
     flashes.push(await flashFixtureApp(alpha, 'end'))
     await sleep(1200)
     const untilMs = Date.now()
@@ -1590,15 +1591,15 @@ try {
         showAtMs,
         untilMs
       })
-      const shed =
-        name === 'screenFile' && shedEvent && !frost.ok
-          ? `separate files shed under load (plan 200 D1) ${shedEvent.atMs - hideAtMs} ms from the hide; the file ends there, so only its leak check is judged`
-          : null
       const pace = hidePaceVerdict({
         features: analysis.features,
         ptsMs: analysis.ptsMs,
         frost: frost.frost
       })
+      const shed =
+        name === 'screenFile' && shedEvent && (!frost.ok || pace.failures.length > 0)
+          ? `separate files shed under load (plan 200 D1) ${shedEvent.atMs - hideAtMs} ms from the hide; the file ends there, so only its leak check is judged`
+          : null
       const failures = [
         ...content.failures,
         ...(shed ? [`not judged: ${shed}`] : [...frost.failures, ...pace.failures])
@@ -2082,7 +2083,7 @@ async function recordWhile(name, smoke, drive, { streaming, simulcast } = {}) {
     { timeoutMs }
   )
   const renderer = createRendererDriver(smoke)
-  await bringAlphaToFront(renderer)
+  await bringAlphaToFront(renderer, { aboveBeta: true })
   const visual = (await renderer.state()).visual
   const started = await request(ws, timeoutMs, 'session.start', {
     sources: visual.sources,
@@ -2316,15 +2317,18 @@ async function waitForCalmHost() {
  * Alpha's window on top, with the scene that was on stream. macOS sends about
  * one picture a second of a window that another one covers, and on a small
  * display Videorc's own window covers both fixtures, so the 200 ms flash fell
- * between two pictures (hosted Macs, 2026-12-26). Follow may act on the app
- * change, so it settles first.
+ * between two pictures (hosted Macs, 2026-12-26). `aboveBeta` puts Beta right
+ * below it, also out from under Videorc, for the recordings that switch to it.
+ * Follow may act on the app change, so it settles first.
  */
-async function bringAlphaToFront(renderer) {
-  const alpha = fixtureByKey('alpha')
-  if ((await frontApp())?.bundleId === alpha.bundleId) return
+async function bringAlphaToFront(renderer, { aboveBeta = false } = {}) {
+  const order = [...(aboveBeta ? ['beta'] : []), 'alpha'].map(fixtureByKey)
+  if (!aboveBeta && (await frontApp())?.bundleId === order[0].bundleId) return
   const before = (await renderer.state()).activeId
-  await activateApp(alpha.appPath)
-  await waitForFrontApp((front) => front.bundleId === alpha.bundleId)
+  for (const fixture of order) {
+    await activateApp(fixture.appPath)
+    await waitForFrontApp((front) => front.bundleId === fixture.bundleId)
+  }
   await sleep(SMART_SCENES_BUDGET.followSettleMs + 400)
   if ((await renderer.state()).activeId !== before)
     await renderer.goTo({ key: 'before Alpha came to the front', sceneId: before })
