@@ -21,8 +21,8 @@ use super::{
 };
 use crate::linux_gl_compositor::{
     COMMAND_TIMEOUT, ChipLimit, ChipLoss, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest,
-    GpuFallbackReason, GpuLayer, LinuxGlCompositor, OpenFailure, PRACTICE_LIMIT, PRACTICE_SLOW,
-    PracticeNews, PracticeOutcome, releases,
+    GpuFallbackReason, GpuLayer, GpuLayerMask, LinuxGlCompositor, OpenFailure, PRACTICE_LIMIT,
+    PRACTICE_SLOW, PracticeNews, PracticeOutcome, releases,
 };
 use crate::screen_privacy::ScreenPrivacyView;
 
@@ -138,6 +138,7 @@ struct Opening<W> {
     /// The tick that asked for it.
     asked_at: Instant,
     scene: SceneShape,
+    drawing: Drawing,
     processor_took: ProcessorTook,
     /// A source went, or Hide screen came or went: the round is of no use.
     stale: bool,
@@ -154,6 +155,32 @@ fn scene_shape(canvas: (u32, u32), layers: &[GpuLayer]) -> SceneShape {
         (source.source_key, source.width, source.height, keyed)
     };
     (canvas, layers.iter().map(layer).collect())
+}
+
+/// How the processor has to draw the layers of a scene: a camera it only copies
+/// takes it a fraction of one that is resized or has changed colours.
+type Drawing = Vec<LayerDrawing>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct LayerDrawing {
+    size: [i32; 2],
+    copied: bool,
+    resized: bool,
+    mirrored: bool,
+    masked: bool,
+    coloured: bool,
+}
+
+fn drawing(layers: &[GpuLayer]) -> Drawing {
+    let layer = |layer: &GpuLayer| LayerDrawing {
+        size: [layer.dest_rect[2], layer.dest_rect[3]],
+        copied: layer.copied,
+        resized: layer.bilinear,
+        mirrored: layer.mirror_x,
+        masked: !matches!(layer.mask, GpuLayerMask::None),
+        coloured: layer.camera_look.is_some(),
+    };
+    layers.iter().map(layer).collect()
 }
 
 fn has_green_screen(layers: &[GpuLayer]) -> bool {
@@ -196,6 +223,7 @@ impl<W> Warming<W> {
             stale: false,
             processor_took: ProcessorTook::measured(Duration::ZERO),
             scene: SceneShape::default(),
+            drawing: Drawing::default(),
             scene_at: None,
             awake: false,
             good: 0,
@@ -259,6 +287,8 @@ impl<W> Warming<W> {
 /// one, and the next one no sooner than [`OUTDONE_FOR`] later.
 #[derive(Default)]
 struct Patience {
+    /// The rest holds for this one.
+    drawing: Drawing,
     /// What the processor took when it last drew this scene, if that is known.
     processor_took: Option<Duration>,
     /// When the last two late pictures were shown, the older one first.
@@ -288,6 +318,7 @@ impl Patience {
         if self.processor_took.is_some_and(|took| took > frame) {
             // Then it is seen anew: one slow picture can be anybody's fault.
             *self = Self {
+                drawing: std::mem::take(&mut self.drawing),
                 patient_until: Some(now + OUTDONE_FOR),
                 ..Self::default()
             };
@@ -339,6 +370,7 @@ struct Warming<W> {
     processor_took: ProcessorTook,
     /// The scene of the last practice picture.
     scene: SceneShape,
+    drawing: Drawing,
     /// The last tick with a scene the chip could draw.
     scene_at: Option<Instant>,
     /// The first picture of a round only wakes the chip: after a rest it can
@@ -574,6 +606,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                         stale: opening.stale,
                         processor_took: opening.processor_took,
                         scene: std::mem::take(&mut opening.scene),
+                        drawing: std::mem::take(&mut opening.drawing),
                         since: opening.asked_at,
                         doubted: self.lost.is_some(),
                         owes_clear: opening.stale,
@@ -729,6 +762,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         let seen = !took.assumed && !took.time.is_zero();
         self.state = ChipState::On {
             patience: Patience {
+                drawing: warming.drawing,
                 processor_took: seen.then_some(took.time),
                 ..Patience::default()
             },
@@ -882,6 +916,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     /// Ask for a worker, and hand it the scene for its first round.
     fn begin_opening(&mut self, now: Instant, canvas: (u32, u32), layers: Vec<GpuLayer>) {
         let shape = scene_shape(canvas, &layers);
+        let drawing = drawing(&layers);
         let processor_took = ProcessorTook::unknown(&layers);
         // What the chip can take is known once it is open: the worker checks.
         let any_size = u32::MAX;
@@ -898,6 +933,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 opened: (self.open)(scene, ROUND),
                 asked_at: now,
                 scene: shape,
+                drawing,
                 processor_took,
                 stale: false,
             });
@@ -933,6 +969,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             true => 1,
             false => u32::from(!warming.awake) + GOOD_PRACTICES - warming.good,
         };
+        let drawing = drawing(&layers);
         let processor_took = ProcessorTook::unknown(&layers);
         if let Some(request) = GpuCompositeRequest::scene(
             canvas,
@@ -945,6 +982,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             warming.in_flight = Some(now);
             warming.processor_took = processor_took;
             warming.scene = scene;
+            warming.drawing = drawing;
             warming.outdone = None;
         }
     }
@@ -1005,9 +1043,13 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         _ => return slot.meanwhile(now, green_screen),
     };
     let shape = scene_shape(canvas, &layers);
-    if *scene != shape {
+    let drawing = drawing(&layers);
+    if *scene != shape || patience.drawing != drawing {
         // Nothing is known of the processor with this one.
-        *patience = Patience::default();
+        *patience = Patience {
+            drawing,
+            ..Patience::default()
+        };
         *scene = shape;
     }
     if patience.is_the_processors(now) {

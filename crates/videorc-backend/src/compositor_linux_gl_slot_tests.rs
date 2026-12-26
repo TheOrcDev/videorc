@@ -8,7 +8,7 @@ use super::super::tests::{screen_crop_inputs, test_scene_snapshot};
 use super::super::{CompositorSceneSnapshot, FrameStore};
 use super::*;
 use crate::linux_gl_compositor::PracticeAnswer;
-use crate::protocol::LayoutPreset;
+use crate::protocol::{LayoutPreset, LayoutSettings};
 
 const FRAME: Duration = Duration::from_nanos(33_333_333);
 const PRACTICES: usize = ROUND as usize;
@@ -1222,6 +1222,36 @@ fn a_late_chip_is_judged_by_the_scene_it_draws_now() {
     run.canvas = CANVAS;
     assert_eq!(drawn(&mut run, &[100; 90], ms(5)), (3, 2));
     assert!(run.slot.is_resting());
+}
+
+/// The same camera in the same size, but the processor has more to do for it.
+#[test]
+fn a_camera_that_is_drawn_in_another_way_is_another_scene_to_the_processor() {
+    let coloured: fn(&mut LayoutSettings) = |layout| layout.camera_look.saturation = 1.3;
+    let mirrored: fn(&mut LayoutSettings) = |layout| layout.camera_mirror = !layout.camera_mirror;
+    let closer: fn(&mut LayoutSettings) = |layout| layout.camera_zoom = 150;
+    let plain: fn(&mut LayoutSettings) = |_| {};
+    for (before, change) in [
+        (plain, coloured),
+        (plain, mirrored),
+        (plain, closer),
+        // Not copied before either.
+        (mirrored, closer),
+    ] {
+        let mut run = green_screen();
+        run.scene.layout.camera_chroma_key_enabled = false;
+        before(&mut run.scene.layout);
+        run.bench.chip().practice_takes = ms(4);
+        assert_eq!(run.tick(), Drawn::Processor);
+        run.opens_and_takes_over();
+        assert_eq!(drawn(&mut run, &[4], ms(5)), (1, 0));
+        assert_eq!(run.bench.chip().may_wait, MAY_WAIT);
+
+        change(&mut run.scene.layout);
+        assert_eq!(drawn(&mut run, &[4], ms(50)), (1, 0));
+        assert_eq!(run.bench.chip().may_wait, COMMAND_TIMEOUT);
+        assert_eq!(drawn(&mut run, &[190; 60], ms(50)), (59, 1));
+    }
 }
 
 #[test]
