@@ -1915,10 +1915,7 @@ mod runtime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .generation;
-            if current_generation != expected_generation {
-                return Ok(false);
-            }
-            Ok(true)
+            Ok(current_generation == expected_generation)
         }
 
         pub(crate) fn wait_for_generation_change(
