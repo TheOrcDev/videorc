@@ -18345,21 +18345,29 @@ mod mix_tests {
         }
     }
 
-    /// The output takes nothing for 600 ms, less than the mix keeps sound for it:
-    /// every file has every sample in its place.
+    /// The output takes nothing for 350 ms, less than the mix keeps sound for it:
+    /// every file has every sample in its place. The queue holds a second past
+    /// the cursor, and the delay of these tests takes half of it: a mix that is
+    /// further behind than the rest loses the newest sound on macOS and Windows,
+    /// as it should.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_short_pause_of_the_output_loses_no_sound() {
         const PAUSES_AT: usize = 72_000;
         const END: usize = PAUSES_AT + 96_000;
+        const ROOM: usize = MAX_BUFFERED_FRAMES as usize - SEPARATE_FILES_DELAY_FRAMES;
         for attempt in 1..=5 {
-            let pause = (PAUSES_AT, Duration::from_millis(600));
+            let pause = (PAUSES_AT, Duration::from_millis(350));
             let run = SeparateFilesBus::start(480, pause).await;
-            let mut behind = 0;
+            // How far behind the mix was for certain, and how far it can have
+            // been between two looks.
+            let (mut behind, mut at_most, mut before) = (0, 0, 0);
             loop {
                 let written = *run.bus.progress.borrow();
                 let due = sample_at(run.epoch, Instant::now().max(run.epoch));
                 let due = due.saturating_sub(SEPARATE_FILES_DELAY_FRAMES);
                 behind = due.saturating_sub(written).max(behind);
+                at_most = due.saturating_sub(before).max(at_most);
+                before = written;
                 if written >= END {
                     break;
                 }
@@ -18367,8 +18375,8 @@ mod mix_tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let files = run.stop_at(Instant::now());
-            if behind < 24_000 || (OUTPUT_BACKLOG_FRAMES == 0 && behind >= 43_200) {
-                println!("attempt {attempt} shows nothing: {behind} behind");
+            if behind < 14_400 || (OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM) {
+                println!("attempt {attempt} shows nothing: {behind} to {at_most} behind");
                 continue;
             }
             let wrong = |samples: &[f32], expected: &dyn Fn(usize) -> f32| {
@@ -18387,7 +18395,7 @@ mod mix_tests {
                     wrong(&files.screen, &system),
                 ],
                 [0, 0, 0],
-                "main, Camera and Screen, {behind} behind"
+                "main, Camera and Screen, {behind} to {at_most} behind"
             );
             return;
         }
