@@ -1,5 +1,4 @@
-# Trial, never merged: Record taking over from Clips, counted on three hosted Macs. "fix" is the pull request; "oldengine" is
-# the pull request's app with main's engine rule, so its engine still reports the false crash and the app has to bring Clips back.
+# Trial, never merged: the stop-hang trap (#3559) on a hosted Mac, against a real FFmpeg hung on a pipe. No build, no app.
 name: Trial Mac native repeat
 on:
   push:
@@ -7,163 +6,23 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  trap:
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 91bbd8d49fff7ed9e4ea11d3aca7da90355b7faa, fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: The app with its engine, then the same app with main's engine rule
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.cargo"
-          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
-          pack() {
-            tar -cLf - --exclude 'target/debug/deps' --exclude 'target/debug/incremental' --exclude 'target/debug/.fingerprint' \
-              --exclude '*.rlib' --exclude '*.rmeta' --exclude '*.o' --exclude '*.a' target/debug | gzip -1 > "$RUNNER_TEMP/$1.tgz"
-            shasum -a 256 target/debug/Videorc target/debug/videorc-backend
-          }
-          cargo build --locked -p videorc-backend -p videorc-app
-          pack fix; before="$(shasum -a 256 < target/debug/videorc-backend)"
-          git checkout "$(git merge-base HEAD origin/main)" -- crates/videorc-backend/src/recording.rs
-          cargo build --locked -p videorc-backend
-          test "$before" != "$(shasum -a 256 < target/debug/videorc-backend)"
-          pack oldengine
-      - uses: actions/upload-artifact@v4
-        with:
-          {
-            name: app-clips,
-            path: '${{ runner.temp }}/*.tgz',
-            compression-level: 0,
-            retention-days: 14
-          }
-  repeat:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix: { mac: [1, 2, 3] }
-    runs-on: macos-15
-    timeout-minutes: 80
-    env:
-      VIDEORC_APP: gpui
-      VIDEORC_SMOKE_HOST_LOCK: '0'
-      VIDEORC_SMOKE_MEMORY_CHECK: '0'
-      VIDEORC_SMOKE_BUILD_SLOTS: '0'
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: 91bbd8d49fff7ed9e4ea11d3aca7da90355b7faa, path: fix }
-      - uses: actions/checkout@v4
-        with: { ref: 91bbd8d49fff7ed9e4ea11d3aca7da90355b7faa, path: oldengine }
-      - uses: actions/download-artifact@v4
-        with: { path: '${{ runner.temp }}/apps', merge-multiple: true }
-      - uses: pnpm/action-setup@v4
-        with: { version: 11.0.9, run_install: false }
+        with: { ref: 4595be78f40430015ef3431d4883ccda6d814372 }
       - uses: actions/setup-node@v4
         with: { node-version: '24.6.0' }
-      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+      - run: brew list ffmpeg@8 >/dev/null 2>&1 || brew install --quiet ffmpeg@8
+      - name: The trap's tests, five times, none skipped
         run: |
-          set -euo pipefail
-          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
-          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
-          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
-          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
-          for t in fix oldengine; do mkdir -p $t/vendor/ffmpeg; cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" $t/vendor/ffmpeg/current; done
-          chmod +x */vendor/ffmpeg/current/bin/ffmpeg */vendor/ffmpeg/current/bin/ffprobe
-          fix/vendor/ffmpeg/current/bin/ffmpeg -version | head -1
-          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
-          brew install --quiet ffmpeg@8
-          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
-          echo "$p/bin" >> "$GITHUB_PATH"
-          {
-            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
-            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/fix/vendor/ffmpeg/current/bin/ffmpeg"
-            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/fix/vendor/ffmpeg/current/bin/ffprobe"
-          } >> "$GITHUB_ENV"
-      - name: Both apps in place; still pictures and quality findings are counted, not a stop (trial only)
-        run: |
-          set -euo pipefail
-          for t in fix oldengine; do
-            tar -xzf "$RUNNER_TEMP/apps/$t.tgz" -C $t
-            test -x $t/target/debug/Videorc && test -x $t/target/debug/videorc-backend
-            ( cd $t && pnpm install --frozen-lockfile >/dev/null )
-            python3 - $t/scripts/smoke-record-latency-app.mjs <<'PY'
-          import re, sys
-          p = sys.argv[1]; s = open(p).read()
-          for name in ('startupReport', 'qualityReport'):
-              s, n = re.subn(r"(if \(!%s\.verdict\.pass\) \{\s+)fail\(" % name, r"\1console.log('COUNTED', ", s); assert n == 1, n
-          open(p, 'w').write(s)
-          PY
-            node --check $t/scripts/smoke-record-latency-app.mjs
+          set -uo pipefail
+          bad=0
+          for i in 1 2 3 4 5; do
+            node --test --test-reporter=spec scripts/lib/stop-hang-trap.test.mjs > out.txt 2>&1 || bad=1
+            grep -qE 'skipped 0$' out.txt || { echo "a test was skipped"; bad=1; }
+            grep -E '^ℹ (pass|fail|skipped)|real FFmpeg|AssertionError' out.txt
           done
-      - name: By turns, then the count
-        timeout-minutes: 55
-        run: |
-          mkdir -p "$RUNNER_TEMP/evidence"
-          cat > "$RUNNER_TEMP/count.py" <<'PY'
-          # count-mac.py <job log...>: how did each Clips session end that Record replaced, and did Clips come back after Stop?
-          # A replaced session is one that stopped while a start was under way: the start's own mark "clips-stopped" names no session,
-          # so the session is the last one that went "stopping" before the next session's "starting".
-          import re, sys
-          ansi = re.compile(r'\x1b\[[0-9;]*m'); U = r'([0-9a-f-]{36})'
-          total = {'failed': 0, 'idle': 0}; stayed_off = {'failed': 0, 'idle': 0}; missing = 0
-          for name in sys.argv[1:]:
-              text = [ansi.sub('', l) for l in open(name, errors='replace')]
-              ring = set(); end = {}; order = []; off_at = []
-              for i, line in enumerate(text):
-                  m = re.search(r'Replay buffer session ' + U + r' hands over', line)
-                  if m and m.group(1) not in ring: ring.add(m.group(1)); order.append((i, m.group(1)))
-                  m = re.search(r'\[event\] recording\.status (failed|idle) ' + U, line)
-                  if m: end[m.group(2)] = m.group(1)
-                  if re.search(r'Error: .*timed out waiting for replay buffer on', line): off_at.append(i)
-              n = {'failed': 0, 'idle': 0}; off = {'failed': 0, 'idle': 0}
-              for k, (i, s) in enumerate(order):
-                  if s not in end: missing += 1; continue
-                  n[end[s]] += 1
-                  until = order[k + 1][0] if k + 1 < len(order) else len(text)
-                  if any(i < j < until for j in off_at): off[end[s]] += 1
-              print(name.split('/')[-1], 'replaced Clips sessions ended', n, '| Clips stayed off after', off)
-              for k in n: total[k] += n[k]; stayed_off[k] += off[k]
-          print('TOTAL takes', sum(total.values()), 'ended', total, '| Clips stayed off after', stayed_off, '| end not in the log', missing)
-          PY
-          cat > "$RUNNER_TEMP/turns.mjs" <<'JS'
-          import { spawn } from 'node:child_process'
-          import { createWriteStream, mkdirSync } from 'node:fs'
-          import { loadavg } from 'node:os'
-          const began = Date.now(), temp = process.env.RUNNER_TEMP, space = process.env.GITHUB_WORKSPACE
-          const LIMIT = Number(process.env.TURN_MINUTES ?? 30) * 60_000
-          for (let i = 1; Date.now() - began < LIMIT; i += 1) {
-            // Every fourth turn is the old engine: enough false crashes to see the app bring Clips back.
-            const tree = i % 4 === 2 ? 'oldengine' : 'fix'
-            const name = `${String(i).padStart(2, '0')}-${tree}`, dir = `${temp}/out/${name}`
-            mkdirSync(dir, { recursive: true })
-            const log = createWriteStream(`${temp}/evidence/${name}.log`)
-            const at = Date.now(), load = loadavg()[0].toFixed(1)
-            const code = await new Promise((done) => {
-              const child = spawn('node', ['scripts/smoke-record-latency-app.mjs', '--cycles', '8'], {
-                cwd: `${space}/${tree}`,
-                stdio: ['ignore', 'pipe', 'pipe'],
-                detached: true,
-                env: { ...process.env, VIDEORC_RECORD_LATENCY_DEBUG: '1', VIDEORC_SMOKE_TIMEOUT_MS: '30000', VIDEORC_GPUI_APP_BINARY: `${space}/${tree}/target/debug/Videorc`, VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }
-              })
-              child.stdout.pipe(log, { end: false })
-              child.stderr.pipe(log, { end: false })
-              const late = setTimeout(() => { console.log('OVER 6 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 6 * 60_000)
-              child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
-              child.on('close', (c, s) => { clearTimeout(late); done(c ?? s) })
-            })
-            await new Promise((done) => log.end(done))
-            console.log(`STEP ${name} exit ${code} ${Math.round((Date.now() - at) / 1000)}s load ${load}`)
-          }
-          JS
-          node "$RUNNER_TEMP/turns.mjs"
-          for t in fix oldengine; do echo "=== $t"; python3 "$RUNNER_TEMP/count.py" "$RUNNER_TEMP"/evidence/*-$t.log; done
-          # Red when the fix still fails once, or too little was measured (three Macs make about 300).
-          python3 "$RUNNER_TEMP/count.py" "$RUNNER_TEMP"/evidence/*-fix.log | grep -E "^TOTAL takes ([89][0-9]|[1-9][0-9]{2,}) ended \{'failed': 0, .*stayed off after \{'failed': 0, 'idle': 0\} \| end not in the log 0$"
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: 'mac-clips-${{ matrix.mac }}'
-          path: '${{ runner.temp }}/evidence/*.log'
-          if-no-files-found: warn
-          retention-days: 14
+          [ "$bad" = 0 ] || cat out.txt
+          exit "$bad"
