@@ -1,0 +1,119 @@
+# Trial, never merged: the tests W216 (#3551) touches, 25 times on a hosted Windows machine, on that branch merged with main.
+name: Trial W216 Windows 25
+on:
+  push:
+    branches: [trial/w216-windows-25]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4fc95918919fadca363882dc497e1e925aeb0feb
+          persist-credentials: false
+
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default 1.100.1
+
+      - name: CI-only fast backend build profile
+        # Plan 242 S6: the profile ci.yml (macOS) and linux.yml already use.
+        # The backend crate builds at opt-level 0 with line tables only, and
+        # dependencies keep opt-level 2. A correctness gate, not a perf gate.
+        # Written to CARGO_HOME, not the repo, so release builds are untouched.
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
+          $config = Join-Path $cargoHome 'config.toml'
+          Add-Content -Path $config -Value @'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          '@
+          Get-Content $config
+          # At opt-level 0 the RPC dispatcher's frame outgrows the 2 MiB
+          # default thread stack (see ci.yml); give test threads 8 MiB.
+          Add-Content -Path $env:GITHUB_ENV -Value 'RUST_MIN_STACK=8388608'
+
+      - name: Cache cargo build
+        # Plan 242 S6: one key for pull requests and main. Only refs/heads/main
+        # saves it; PRs and workflow_dispatch runs on release/gate branches
+        # restore it without spending ~1 min saving unreadable branch-scoped
+        # caches or adding ~600 MB per branch toward the 10 GB repo cap (other
+        # workflows can still evict main's cache until updated separately).
+        # v2.9.3 (PR #371 + #377): fixes Cargo V2 build-dir cleanup on Windows
+        # (v2.8.2 wiped build-script/proc-macro outputs and forced 135 external
+        # crates to recompile on every warm cache hit). v3 avoids colliding
+        # with broken v2.8.2 entries.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-gates-v3
+          cache-workspace-crates: false
+          save-if: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda
+        with:
+          version: 11.0.9
+          run_install: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fetch the pinned Windows FFmpeg for the backend tests
+        # The runner has no FFmpeg, so the tests that need one (posters, sounds,
+        # video takeovers, clips, freeze search, screen crop, noise cleanup)
+        # returned at once and still counted as passed. Every test step below
+        # now uses this one. Required, so a missing FFmpeg or encoder fails.
+        # Before the first compile: a failed download ends the job early.
+        shell: pwsh
+        run: |
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $ffmpeg = Join-Path $env:GITHUB_WORKSPACE 'vendor\ffmpeg\windows-x64\bin\ffmpeg.exe'
+          Add-Content -Path $env:GITHUB_ENV -Value "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg"
+          Add-Content -Path $env:GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'
+
+      - name: The touched tests, 25 times
+        shell: pwsh
+        run: |
+          $filters = @('windows_d3d11', 'windows_take', 'windows_restart', 'dead_', 'preview_cpu', 'a_windows_')
+          $names = @(cargo test -p videorc-backend -- --list --format terse 2>$null | Where-Object { $_ -match ': test$' } | ForEach-Object { $_ -replace ': test$', '' })
+          if ($LASTEXITCODE -ne 0) { throw 'the list failed' }
+          $off = @(cargo test -p videorc-backend -- --list --format terse --ignored 2>$null | Where-Object { $_ -match ': test$' } | ForEach-Object { $_ -replace ': test$', '' })
+          foreach ($f in $filters) {
+            $n = @($names | Where-Object { $_.Contains($f) }).Count
+            Write-Host "FILTER $f $n"
+            if ($n -lt 1) { throw "no test for $f" }
+          }
+          $hit = { param($list) @($list | Where-Object { $name = $_; @($filters | Where-Object { $name.Contains($_) }).Count -gt 0 }).Count }
+          $expected = (& $hit $names) - (& $hit $off)
+          Write-Host "EXPECTED $expected"
+          $bad = 0
+          foreach ($pass in 1..25) {
+            $result = cargo test -p videorc-backend -- @filters 2>&1 | Out-String
+            $status = $LASTEXITCODE
+            $passed = 0
+            foreach ($m in [regex]::Matches($result, '(\d+) passed;')) { $passed += [int]$m.Groups[1].Value }
+            Write-Host "PASS $pass exit $status passed $passed of $expected"
+            if ($pass -eq 1 -or $status -ne 0 -or $passed -ne $expected) { Write-Host $result }
+            if ($status -ne 0 -or $passed -ne $expected) { $bad++ }
+          }
+          Write-Host "BAD PASSES $bad of 25"
+          if ($bad) { exit 1 }
