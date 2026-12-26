@@ -1,0 +1,71 @@
+diff --git i/crates/videorc-backend/src/preview_screen.rs w/crates/videorc-backend/src/preview_screen.rs
+index f8c7d0dc5..86350df50 100644
+--- i/crates/videorc-backend/src/preview_screen.rs
++++ w/crates/videorc-backend/src/preview_screen.rs
+@@ -1726,8 +1726,17 @@ fn admit_past_protected_windows(
+     verdict
+ }
+ 
++static TRIAL_HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
+ fn hold_live_frame(guard: &mut PreviewScreenShared, frame: HeldLiveFrame) -> Option<HeldLiveFrame> {
+     guard.privacy_held_frames = guard.privacy_held_frames.saturating_add(1);
++    // Trial fault b keeps the third picture of the hidden span: early enough
++    // that it can't be what the screen still shows at the Show.
++    if crate::screen_privacy::trial_fault() == b'b'
++        && TRIAL_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 3
++    {
++        return Some(frame);
++    }
+     guard.held_live.replace(frame)
+ }
+ 
+@@ -2252,6 +2261,12 @@ impl crate::screen_privacy::ScreenPrivacyStore for StdMutex<PreviewScreenShared>
+         if guard.privacy.view().hidden {
+             return false;
+         }
++        if crate::screen_privacy::trial_fault() == b'b' {
++            TRIAL_HELD.store(0, std::sync::atomic::Ordering::Relaxed);
++            let published = release_cpu_store_now(&mut guard);
++            tracing::warn!("[trial] a picture from the hidden span went out: {published}");
++            return published;
++        }
+         let cpu = guard.held_live.is_some();
+         #[cfg(target_os = "windows")]
+         let texture = guard.held_live_d3d11.is_some();
+diff --git i/crates/videorc-backend/src/screen_privacy.rs w/crates/videorc-backend/src/screen_privacy.rs
+index f264bc6c9..a64cf5572 100644
+--- i/crates/videorc-backend/src/screen_privacy.rs
++++ w/crates/videorc-backend/src/screen_privacy.rs
+@@ -425,6 +425,9 @@ pub fn admit_screen_frame_at(
+     time: ScreenFrameTime,
+ ) -> ScreenFrameAdmission {
+     if view.hidden {
++        if trial_fault() == b'a' {
++            return ScreenFrameAdmission::Publish;
++        }
+         return frost_or_hold(view, cursor);
+     }
+     let Some(shown_at) = view.shown_at else {
+@@ -449,6 +452,21 @@ pub fn admit_screen_frame_at(
+     }
+ }
+ 
++/// TRIAL ONLY, never merged: the fault this run puts in on purpose. `a`: live
++/// pictures go out while hidden. `b`: a picture from the hidden span goes out
++/// at the Show.
++pub fn trial_fault() -> u8 {
++    static FAULT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *FAULT.get_or_init(|| {
++        let fault = std::fs::read("/tmp/videorc-trial-hide-fault")
++            .ok()
++            .and_then(|bytes| bytes.first().copied())
++            .unwrap_or(0);
++        tracing::warn!("[trial] Hide screen fault: {}", fault as char);
++        fault
++    })
++}
++
+ fn frost_or_hold(
+     view: ScreenPrivacyView,
+     cursor: &mut ScreenPrivacyCursor,

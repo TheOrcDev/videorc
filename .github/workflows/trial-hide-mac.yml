@@ -1,0 +1,131 @@
+# Trial, never merged: smoke:smart-scenes on a hosted Mac, with test windows and the test camera only.
+# Main plus the fix must be green with all four files judged; two faults put in on purpose must be red.
+name: Trial Hide screen on a Mac
+on:
+  push:
+    branches: [trial/hide-mac]
+permissions:
+  contents: read
+jobs:
+  hide:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Line tables only
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          # Homebrew's FFmpeg 9.1 hangs in one of the checks on this runner.
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Script tests of the changed rules
+        run: node --test scripts/lib/smart-scenes-gate.test.mjs scripts/lib/scene-artifact-frames.test.mjs scripts/lib/scene-window-switch-frames.test.mjs
+      - name: The app as it is
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          pnpm build:native-preview-addon
+          mkdir -p "$RUNNER_TEMP/clean"
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/clean/"
+          system_profiler SPDisplaysDataType | grep -iE 'resolution|metal' || true
+          cat > "$RUNNER_TEMP/one.sh" <<'SH'
+          # one.sh <name> <clean|a|b> <gpui|electron> <folder with the app>
+          name=$1; want=$2; app=$3; bin=$4; out="$RUNNER_TEMP/out/$name"; keep="$RUNNER_TEMP/keep/$name"
+          mkdir -p "$out" "$keep"
+          # A build that just ended sheds the separate files: wait for a calm Mac.
+          for _ in $(seq 60); do sysctl -n vm.loadavg | awk '{exit !($2 < 3)}' && break; sleep 10; done
+          rm -f /tmp/videorc-trial-hide-fault; [ "$want" = clean ] || printf %s "$want" > /tmp/videorc-trial-hide-fault
+          export VIDEORC_SMOKE_OUTPUT_DIR="$out" VIDEORC_APP="$app"
+          [ "$app" = gpui ] && export VIDEORC_GPUI_APP_BINARY="$bin/Videorc"
+          echo "##[group]$name, load $(sysctl -n vm.loadavg)"
+          node scripts/smoke-smart-scenes-app.mjs 2>&1 | tee "$keep/lines.txt"; code=${PIPESTATUS[0]}
+          echo '##[endgroup]'
+          rm -f /tmp/videorc-trial-hide-fault
+          echo "=== $name ($app), wanted $want, ended with $code"
+          node .github/trial/judge.mjs "$want" "$out" "$code"; judged=$?
+          cp "$out"/*.json "$keep/" 2>/dev/null
+          # The keys of the run's own local sockets stay out of the evidence.
+          perl -pe 's/(token|capability|secret).*/$1 [left out]/i' "$out/dev-app.log" > "$keep/dev-app.log" 2>/dev/null
+          for file in "$out"/*.mp4 "$out"/hide-stream.flv "$out"/Clips/*.mp4; do
+            [ -f "$file" ] && ffmpeg -v error -i "$file" -vf 'fps=1,scale=480:-2' -frames:v 16 "$keep/$(basename "${file%.*}")-%02d.jpg" </dev/null
+          done
+          exit $judged
+          SH
+      - name: Native app, first run
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" native-1 clean gpui "$RUNNER_TEMP/clean"
+      - name: Native app, second run
+        if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" native-2 clean gpui "$RUNNER_TEMP/clean"
+      - name: Electron app, once
+        if: ${{ !cancelled() }}
+        timeout-minutes: 25
+        run: bash "$RUNNER_TEMP/one.sh" electron clean electron none
+      - name: The same app with two faults to choose from
+        id: faulty
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          git apply .github/trial/hide-faults.patch
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          mkdir -p "$RUNNER_TEMP/faulty"
+          cp "$RUNNER_TEMP/clean/Videorc" "$RUNNER_TEMP/clean/videorc-mcp" target/debug/videorc-backend "$RUNNER_TEMP/faulty/"
+      - name: Fault A, live pictures go out while hidden
+        if: ${{ !cancelled() && steps.faulty.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" fault-a a gpui "$RUNNER_TEMP/faulty"
+      - name: Fault B, a hidden picture goes out at Show
+        if: ${{ !cancelled() && steps.faulty.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" fault-b b gpui "$RUNNER_TEMP/faulty"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hide-mac
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: warn
+          retention-days: 14
