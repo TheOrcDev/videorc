@@ -1,4 +1,5 @@
-# Trial, never merged: smoke:recording-studio on hosted Macs with test sources only, main after batch U and 0.40.1 to compare.
+# Trial, never merged: the separate-source smoke on a hosted Mac with test sources only, 0.40.1 to compare with main (run 51873947010).
+# Its optimised test build alone took 89 minutes for main, so the limits are wide.
 name: Trial Mac main studio
 on:
   push:
@@ -9,20 +10,14 @@ jobs:
   smoke:
     name: ${{ matrix.name }}
     runs-on: macos-15
-    timeout-minutes: 200
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       # Two hosted Macs stay free for others; the first two rows start first.
       max-parallel: 2
       matrix:
         include:
-          - { name: main-app1, ref: 8cba9cf6e7bf55bd564945a2a0287f7960f03398, part: app1 }
-          - { name: main-app2, ref: 8cba9cf6e7bf55bd564945a2a0287f7960f03398, part: app2 }
-          - { name: main-sepsrc, ref: 8cba9cf6e7bf55bd564945a2a0287f7960f03398, part: sepsrc }
-          - { name: 0401-app1, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, part: app1 }
-          - { name: 0401-app2, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, part: app2 }
           - { name: 0401-sepsrc, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, part: sepsrc }
-          - { name: main-headless, ref: 8cba9cf6e7bf55bd564945a2a0287f7960f03398, part: headless }
     env:
       RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
@@ -75,7 +70,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - run: pnpm install --frozen-lockfile
       - name: Backend and Preview helper
-        timeout-minutes: 110
+        timeout-minutes: 200
         run: |
           set -euo pipefail
           cargo build -p videorc-backend --bin videorc-backend
