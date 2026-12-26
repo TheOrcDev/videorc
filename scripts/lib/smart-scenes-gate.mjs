@@ -204,6 +204,17 @@ export function decodeContentClock(frame, width, height, clock = CONTENT_CLOCK) 
   return value * clock.stepMs
 }
 
+/** The clock's strip when the window fills only `place` of the picture (fractions). */
+export function contentClockIn(place, clock = CONTENT_CLOCK) {
+  return {
+    ...clock,
+    x0: place.x + place.width * clock.x0,
+    x1: place.x + place.width * clock.x1,
+    y0: place.y + place.height * clock.y0,
+    y1: place.y + place.height * clock.y1
+  }
+}
+
 /** The epoch milliseconds a decoded (wrapped) clock value nearest `referenceMs` stands for. */
 export function unwrapContentClockMs(moduloMs, referenceMs, periodMs = CONTENT_CLOCK_PERIOD_MS) {
   const base = referenceMs - (((referenceMs % periodMs) + periodMs) % periodMs)
@@ -247,18 +258,212 @@ export function decodeRedrawTick(frame, width, height) {
 /**
  * The probe's per-frame features plus `sharp` (the hard-edge share) and
  * `contentMs` (the fixture's content clock, wrapped, or null) for one rgb24
- * buffer of many frames.
+ * buffer of many frames. With `insetWindow`, the place of a window that does
+ * not fill the picture, a frame laid out that way also gets `insetMs`, the
+ * same clock read there. The Hide screen verdicts never read that one.
  */
-export function frostFeaturesFromRawFrames(buffer, { width, height, repeatThreshold } = {}) {
+export function frostFeaturesFromRawFrames(
+  buffer,
+  { width, height, repeatThreshold, insetWindow } = {}
+) {
   const features = featuresFromRawFrames(buffer, { width, height, repeatThreshold })
   const frameBytes = width * height * 3
+  const insetClock = insetWindow ? contentClockIn(insetWindow) : null
   for (const feature of features) {
     const frame = buffer.subarray(feature.index * frameBytes, (feature.index + 1) * frameBytes)
     feature.sharp = Number(sharpFraction(frame, width, height).toFixed(5))
     feature.contentMs = decodeContentClock(frame, width, height)
     feature.tick = decodeRedrawTick(frame, width, height)
+    if (insetClock && feature.contentMs == null && feature.layoutMark)
+      feature.insetMs = decodeContentClock(frame, width, height, insetClock)
   }
   return features
+}
+
+// ---------------------------------------------------------------------------
+// Placing a file on the wall clock, and how often its window sent a picture
+// ---------------------------------------------------------------------------
+
+/** A white run this close to a flash, by the content clock, is that flash. */
+const FLASH_MATCH_MS = 1000
+/** Fewer pictures with a readable clock than this place no file. */
+const CLOCK_ANCHOR_MIN_PICTURES = 5
+
+/**
+ * The file's offset by the content clock: the middle one of "drawn at" minus
+ * "in the file at" over every new picture. `roughOffsetMs` only picks the
+ * clock's round (131 s), so it may be many seconds off. A strip that lies
+ * elsewhere in the picture (a resized window) can be misread, so more than
+ * half of the pictures must agree, or the clock places nothing.
+ */
+function anchorFromContentClock(features, ptsMs, roughOffsetMs) {
+  const offsets = []
+  let previous = null
+  let frameIndex = null
+  for (const feature of features) {
+    const pts = ptsMs[feature.index]
+    if (pts == null || feature.contentMs == null || feature.contentMs === previous) continue
+    previous = feature.contentMs
+    frameIndex ??= feature.index
+    offsets.push(unwrapContentClockMs(feature.contentMs, pts + roughOffsetMs) - pts)
+  }
+  if (offsets.length < CLOCK_ANCHOR_MIN_PICTURES) return null
+  const offsetMs = median(offsets)
+  const agree = offsets.filter((offset) => Math.abs(offset - offsetMs) <= FLASH_MATCH_MS / 2)
+  return agree.length * 2 > offsets.length ? { offsetMs, frameIndex } : null
+}
+
+/**
+ * Places one file on the wall clock: `wallMs = ptsMs + offsetMs`.
+ *
+ * The fixture flashes white at the start and at the end, but a flash is only
+ * in the file when a picture was taken during its 200 ms, and a clip may begin
+ * after the first one. So the content clock says which flash a white run is.
+ * Taking the only one for the wrong flash moved every time in a file by 12 s
+ * (2026-12-26). With no flash in the file the clock itself places it.
+ *
+ * Without a readable clock (a leg that crops the strip), two white runs are
+ * the two flashes, and a lone one is the first only if the file goes on for
+ * long enough after it to hold the second.
+ *
+ * @param {object} input
+ * @param {Array<{index:number,centre:string,contentMs?:number|null}>} input.features
+ * @param {number[]} input.ptsMs
+ * @param {Array<{label:string,drawnAtMs:number}>} input.flashes
+ * @returns {{anchor:{offsetMs:number,frameIndex:number,by:string}|null, driftMs:number|null}}
+ */
+export function anchorFile({ features, ptsMs, flashes }) {
+  const start = flashes.find((flash) => flash.label === 'start')
+  const end = flashes.find((flash) => flash.label === 'end')
+  const last = end ?? start
+  if (!last || features.length === 0) return { anchor: null, driftMs: null }
+  const runs = features
+    .filter(
+      (feature, position) =>
+        feature.centre === 'white' &&
+        features[position - 1]?.centre !== 'white' &&
+        ptsMs[feature.index] != null
+    )
+    .map((feature) => feature.index)
+  const clock = anchorFromContentClock(features, ptsMs, last.drawnAtMs - ptsMs.at(-1))
+  let startRun
+  let endRun
+  if (clock) {
+    const runOf = (flash) =>
+      flash &&
+      runs.find(
+        (index) => Math.abs(ptsMs[index] + clock.offsetMs - flash.drawnAtMs) <= FLASH_MATCH_MS
+      )
+    startRun = runOf(start)
+    endRun = runOf(end)
+  } else if (runs.length > 0) {
+    const first = runs[0]
+    const second = runs.find((index) => ptsMs[index] >= ptsMs[first] + 1000)
+    const holdsBoth = start && end && ptsMs.at(-1) - ptsMs[first] >= end.drawnAtMs - start.drawnAtMs
+    if (!start) endRun = first
+    else if (!end || second != null || holdsBoth) startRun = first
+    else endRun = first
+    if (startRun != null && end) endRun = second
+  }
+  const place = (index, flash, by) =>
+    index == null ? null : { offsetMs: flash.drawnAtMs - ptsMs[index], frameIndex: index, by }
+  const byStart = place(startRun, start, 'start')
+  const byEnd = place(endRun, end, 'end')
+  return {
+    anchor: byStart ?? byEnd ?? (clock ? { ...clock, by: 'clock' } : null),
+    driftMs: byStart && byEnd ? Math.round(byEnd.offsetMs - byStart.offsetMs) : null
+  }
+}
+
+/**
+ * How often the window on program sent a new picture between two places of a
+ * file, by the clock drawn into each picture. The frames themselves come at
+ * the recording's rate whatever the window does. Gaps run from edge to edge,
+ * so a picture that stands still to the end counts, and so does the part of
+ * the span a short file doesn't hold. Null rates: no frame had a readable
+ * clock. `inset` also reads a window that fills only part of the picture.
+ */
+export function picturePace({ features, ptsMs, fromPts, toPts, inset = false }) {
+  let current = null
+  let changedAt = fromPts
+  let pictures = 0
+  let longestGapMs = 0
+  let nextPictureMs = null
+  for (const feature of features) {
+    const pts = ptsMs[feature.index]
+    if (pts == null || pts < fromPts || pts >= toPts) continue
+    const reading = feature.contentMs ?? (inset ? feature.insetMs : null) ?? null
+    if (reading == null || reading === current) continue
+    if (current != null) {
+      pictures += 1
+      nextPictureMs ??= Math.round(pts - fromPts)
+      longestGapMs = Math.max(longestGapMs, pts - changedAt)
+      changedAt = pts
+    }
+    current = reading
+  }
+  if (current == null || toPts <= fromPts)
+    return { pictures: 0, perSecond: null, longestGapMs: null, nextPictureMs: null }
+  return {
+    pictures,
+    perSecond: Number(((pictures * 1000) / (toPts - fromPts)).toFixed(1)),
+    longestGapMs: Math.round(Math.max(longestGapMs, toPts - changedAt)),
+    nextPictureMs
+  }
+}
+
+/**
+ * The pictures after each switch: when the new window appeared, how long its
+ * first picture stood, and how often it sent one until `untilMs`.
+ *
+ * @param {object} input
+ * @param {Array<{label:string,color:string,atMs:number,untilMs:number}>} input.switches
+ */
+export function switchPaces({ features, ptsMs, offsetMs, switches }) {
+  return switches.map(({ label, color, atMs, untilMs }) => {
+    const cut = features.find((feature) => {
+      const wall = ptsMs[feature.index] + offsetMs
+      return wall >= atMs && wall < untilMs && feature.centre === color
+    })
+    if (!cut) return { label, cutAfterMs: null }
+    const fromPts = ptsMs[cut.index]
+    return {
+      label,
+      cutAfterMs: Math.round(fromPts + offsetMs - atMs),
+      ...picturePace({ features, ptsMs, fromPts, toPts: untilMs - offsetMs, inset: true })
+    }
+  })
+}
+
+/**
+ * New pictures a second the window must send around the hidden span. A window
+ * covered by another one sends about one, and then a file without a hidden
+ * picture proves little. Hosted Macs reach 5 to 7 with the window in sight.
+ */
+export const HIDE_MIN_PICTURES_PER_SECOND = 3
+
+/**
+ * Whether the window was sending pictures before Hide and after Show. Both
+ * spans keep their full length when the file ends inside one: over the 150 ms
+ * left of a shed file a single picture would read as seven a second.
+ */
+export function hidePaceVerdict({ features, ptsMs, frost, budget = HIDE_CONTENT_BUDGET }) {
+  if (!frost) return { before: null, after: null, failures: [] }
+  const from = ptsMs[frost.firstIndex]
+  const to = ptsMs[frost.lastIndex] + budget.showEdgeMs
+  const pace = (fromPts, toPts) => picturePace({ features, ptsMs, fromPts, toPts })
+  const before = pace(from - budget.liveWindowMs, from)
+  const after = pace(to, to + budget.liveWindowMs)
+  const failures = []
+  for (const [when, { perSecond }] of [
+    ['before Hide', before],
+    ['after Show', after]
+  ])
+    if (perSecond == null || perSecond < HIDE_MIN_PICTURES_PER_SECOND)
+      failures.push(
+        `${perSecond ?? 'no'} new pictures a second ${when} (${HIDE_MIN_PICTURES_PER_SECOND} needed): the test window is covered or stands still, so Hide screen can't be judged`
+      )
+  return { before, after, failures }
 }
 
 /**
@@ -582,8 +787,8 @@ export function showProofLines({ leaks, onScreenAtShow }) {
 
 /**
  * Plan 200 D1: a Screen file shed under load ends early. One that ended
- * before the hide can't show how the hide looks in it, so it is a named SKIP,
- * never a pass. Every picture must prove it: the shed was reported before the
+ * before the hide can't show how the hide looks in it, so this names why
+ * nobody judged it, and the smoke fails with that. Every picture must prove it: the shed was reported before the
  * hide, each live picture's clock is from before it, and there is no hidden
  * still in the file. Null when that isn't so: then the file is judged as ever.
  *
@@ -982,11 +1187,11 @@ export function windowRefusalVerdict({ name, wanted, refusal, state, files }) {
 
 /**
  * The whole run: every step's verdict in one list, in step order, so the
- * summary's last lines name what failed.
+ * summary's last lines name what failed. An output of the hide step that
+ * nobody judged is a failure: a green run must mean every output was looked at.
  */
 export function smartScenesVerdict(steps) {
   const failures = []
-  const notJudged = []
   for (const [name, step] of Object.entries(steps ?? {})) {
     if (!step) {
       failures.push(`${name}: not run`)
@@ -1001,11 +1206,11 @@ export function smartScenesVerdict(steps) {
           continue
         }
         for (const failure of verdict.failures ?? []) failures.push(`${name}/${output}: ${failure}`)
-        if (verdict.skipped) notJudged.push(`${name}/${output}: ${verdict.reason}`)
+        if (verdict.skipped) failures.push(`${name}/${output}: not judged: ${verdict.reason}`)
       }
     }
   }
-  return { ok: failures.length === 0, failures, notJudged }
+  return { ok: failures.length === 0, failures }
 }
 
 function median(values) {

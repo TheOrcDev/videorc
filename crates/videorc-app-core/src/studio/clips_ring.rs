@@ -145,6 +145,8 @@ fn active(state: &RecordingState) -> bool {
 pub struct ClipsRing {
     replay: ReplayStateEvent,
     armed: bool,
+    /// An `error` disarmed the ring, not the user: it is armed again later.
+    died: bool,
     launch_armed: bool,
     blocked_reason: Option<String>,
     /// The ring's own start has not answered (`replayStartPromiseRef`).
@@ -187,6 +189,7 @@ impl ClipsRing {
         Self {
             replay: ring_off(),
             armed: false,
+            died: false,
             launch_armed: false,
             blocked_reason: None,
             starting: false,
@@ -244,6 +247,7 @@ impl ClipsRing {
     /// `setReplayArmed`.
     fn set_armed(&mut self, armed: bool) -> ClipsCommand {
         self.armed = armed;
+        self.died = false;
         self.reset_attempts();
         ClipsCommand::Schedule(Duration::ZERO)
     }
@@ -252,12 +256,13 @@ impl ClipsRing {
     fn rearm_after_error(&mut self, switch_on: bool) -> Option<ClipsCommand> {
         clips::should_rearm_after_error(
             self.armed,
-            self.replay.state,
+            self.died,
             switch_on,
             self.blocked_reason.is_some(),
         )
         .then(|| {
             self.armed = true;
+            self.died = false;
             ClipsCommand::Schedule(PASS_DELAY)
         })
     }
@@ -285,6 +290,7 @@ impl ClipsRing {
     pub fn on_replay_state(&mut self, event: ReplayStateEvent) -> Vec<ClipsCommand> {
         if event.state == ReplayBufferState::Error {
             self.armed = false;
+            self.died = true;
         }
         self.replay = event;
         vec![ClipsCommand::Schedule(PASS_DELAY)]
