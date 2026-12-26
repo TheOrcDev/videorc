@@ -16,10 +16,18 @@
   idea: Talk Show guests simulcast the show to their own channels (growth:
   each guest's audience sees it), plus an off-camera Producer who changes
   layouts, banners and highlights during the show.
-- **State (2026-12-25):** P1 to P3 and G1 to G2 are on main; G1 and G2 stay
+- **State (2026-12-26):** P1 to P3 and G1 to G2 are on main; G1 and G2 stay
   hidden until the web says a show supports guest channels. The owner gave
-  the go for W1 to W3 on 2026-12-25; they are built as draft PRs from "The
-  exact cloud plan" below. W4 to W6 come after.
+  the go for W1 to W3 on 2026-12-25, built from "The exact cloud plan" below:
+  - **Web half:** merged and live since 2026-12-25 with the switch
+    `features.guestChannels` off, so nobody sees it yet.
+  - **Runner half:** a reviewed draft in `videorc-cloud`, with two fixes it
+    needs: FFmpeg gave no picture on Linux, and the key proxy could hang up on
+    its own FFmpeg and lose the end of a stream. The long local tests pass
+    with all three together on FFmpeg 6.1.
+  - **Before the switch goes on,** back to the owner: the privacy text, the
+    cost, and one test show with a real platform.
+  - W4 to W6 come after, with their own go.
 - **Base:** `origin/main` `578f12c3a` (2026-12-20).
 - **Route:** Orchestrator, then Implementation with UI/Product Design, fit 8,
   Claude Hub Opus. A Neon thread reviews each PR (cross-model rule).
