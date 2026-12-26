@@ -186,6 +186,14 @@ async fn within<T: Send + 'static>(
         .ok()
 }
 
+/// The power facts, on the same terms as [`sample_within`] and with a place
+/// of their own. A read slower than `limit` is dropped: it would no longer
+/// say what a session started on.
+pub async fn sample_power_within(limit: std::time::Duration) -> Option<MachinePower> {
+    static READING: AtomicBool = AtomicBool::new(false);
+    within(limit, &READING, sample_power).await
+}
+
 /// The power facts alone: cheap enough for a log line at a session's start.
 /// Blocking: run it off the runtime.
 pub fn sample_power() -> MachinePower {
@@ -773,8 +781,8 @@ mod tests {
         .await;
         assert_eq!(stuck, None);
         // Still stuck: the next one is turned away and never starts a read.
-        let second = within(long, &READING, || panic!("a second read started")).await;
-        assert_eq!(second, None::<()>);
+        // (An admitted read would answer `Some`; a panic would read as `None`.)
+        assert_eq!(within(long, &READING, || ()).await, None);
         drop(release);
         let _ = end.await;
         // `ended` drops just before the place does.
