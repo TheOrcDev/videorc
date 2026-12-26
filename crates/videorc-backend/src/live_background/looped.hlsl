@@ -169,7 +169,7 @@ float4 present(float3 light, float2 frag)
 {
     light = max(light, (0.0).xxx);
     light /= max(1.0, max(light.r, max(light.g, light.b)));
-    float3 shown = lerp(light * 12.92, 1.055 * pow(light, (1.0 / 2.4).xxx) - 0.055, step(0.0031308, light));
+    float3 shown = lerp(light * 12.92, 1.055 * pow(light, (1.0 / 2.4).xxx) - 0.055, step((0.0031308).xxx, light));
     uint2 p = uint2(frag);
     shown += (random1(hash(p)) - random1(hash(p + 8191u))) / 255.0;
     return float4(clamp(shown, 0.0, 1.0) * (1.0 - u[1].z), 1.0);
@@ -405,8 +405,8 @@ float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 ac
                 // widths make a soft pixel.
                 float4 reach = w * float4(0.25, 0.5, 0.75, 1.0);
                 float4 above = B * B - A * (lo + reach);
-                float4 under = sqrt(max(above + 2.0 * A * reach, 0.0));
-                above = sqrt(max(above, 0.0));
+                float4 under = sqrt(max(above + 2.0 * A * reach, (0.0).xxxx));
+                above = sqrt(max(above, (0.0).xxxx));
                 float4 t0 = clamp((above - B) / A, 0.0, 1.0);
                 float4 t1 = clamp((under - B) / A, 0.0, 1.0);
                 float4 t2 = clamp((-above - B) / A, 0.0, 1.0);
@@ -623,14 +623,14 @@ struct Cloth
 /** The slow noises under the wave, read at `at` (from the focus). */
 struct Drift
 {
-    float2 at = float2(0.0, 0.0);
+    float2 at;
     float3 first;
     float3 second;
 };
 
 Drift driftAt(float2 p, Cloth cloth)
 {
-    Drift drift;
+    Drift drift = (Drift)0;
     float2 q = p - cloth.focus;
     float k = cloth.k;
     drift.at = q;
@@ -724,7 +724,7 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
     float2 frag = gl(input.position);
     float print = texel();
     float2 view = frame();
-    Cloth cloth;
+    Cloth cloth = (Cloth)0;
     cloth.turn = loopTurn();
     cloth.spin = float2(cos(cloth.turn), sin(cloth.turn));
     cloth.focus = (u[3].xy - 0.5) * view;
@@ -797,7 +797,7 @@ float4 NightLightsPs(LiveVsOutput input) : SV_Target
     uint dustSeed = seedOf(5u);
     float pick = random1(seedOf(2u));
     // Where they weigh: to the sides, or up and down in a tall picture.
-    float2 shift = (u[3].w - 0.5) * float2(1.4, 0.5) * max(view - 1.0, 0.0);
+    float2 shift = (u[3].w - 0.5) * float2(1.4, 0.5) * max(view - 1.0, (0.0).xx);
     float3 light = paletteStart()
         * (0.55 + (bay ? 1.6 * exp(-6.0 * abs(p.y - shift.y + 0.08)) : 0.9 * ramp(p.y, 0.5, -0.6)));
     float3 streak = palette(0.25, 5);

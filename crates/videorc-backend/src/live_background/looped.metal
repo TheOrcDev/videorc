@@ -237,7 +237,7 @@ inline float4 horizon(float2 frag, constant float4* u) {
   float reach = pow(close, 0.8);
   float glare = 1.0 / (1.0 + 40.0 * off * off + 160.0 * away * away / (0.25 + glow));
 
-  float3 light;
+  float3 light = float3(0.0);
   float solid = edge(away, print);
   if (solid > 0.0) {
     // Dust lies in thin layers.
@@ -369,8 +369,8 @@ inline float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, fl
         // widths make a soft pixel.
         float4 reach = w * float4(0.25, 0.5, 0.75, 1.0);
         float4 above = B * B - A * (lo + reach);
-        float4 under = sqrt(max(above + 2.0 * A * reach, 0.0));
-        above = sqrt(max(above, 0.0));
+        float4 under = sqrt(max(above + 2.0 * A * reach, float4(0.0)));
+        above = sqrt(max(above, float4(0.0)));
         float4 t0 = clamp((above - B) / A, 0.0, 1.0);
         float4 t1 = clamp((under - B) / A, 0.0, 1.0);
         float4 t2 = clamp((-above - B) / A, 0.0, 1.0);
@@ -521,7 +521,7 @@ inline float4 topography(float2 frag, constant float4* u) {
   float away = curveAt(land.x - own, steep, bend);
   // Where there is no room for all of them, the thin ones leave.
   float room = ramp(steep * PX, 0.5, 0.22);
-  float3 light;
+  float3 light = float3(0.0);
   if (u[2].z < 0.5) {
     bool guide = u[4].x > 0.5 && own - every * floor(own / every) < 0.5;
     float cover = guide ? stripe(away, 1.9 * width, print) : 0.6 * stripe(away, width, print) * room;
@@ -723,7 +723,7 @@ inline float4 night_lights(float2 frag, constant float4* u) {
   uint dustSeed = seedOf(5u, u);
   float pick = random1(seedOf(2u, u));
   // Where they weigh: to the sides, or up and down in a tall picture.
-  float2 shift = (u[3].w - 0.5) * float2(1.4, 0.5) * max(view - 1.0, 0.0);
+  float2 shift = (u[3].w - 0.5) * float2(1.4, 0.5) * max(view - 1.0, float2(0.0));
   float3 light = paletteStart(u)
     * (0.55 + (bay ? 1.6 * exp(-6.0 * abs(p.y - shift.y + 0.08)) : 0.9 * ramp(p.y, 0.5, -0.6)));
   float3 streak = palette(0.25, 5, u);

@@ -14,8 +14,8 @@
  * mipmapped half-float field, Dither's cell field (fetched by texel),
  * Ferrofluid's grid and bound, and Ghost Fibers' scene and bloom chain.
  *
- * The shaders are ported from React Bits by David Haz (https://reactbits.dev)
- * and used in Videorc with the author's permission.
+ * Silk to Ghost Fibers are ported from React Bits by David Haz
+ * (https://reactbits.dev) and used in Videorc with the author's permission.
  *
  * Usage:
  *   const runner = VideorcLiveBackground.create(gl, renderJson)

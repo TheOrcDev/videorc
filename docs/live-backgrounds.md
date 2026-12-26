@@ -14,6 +14,7 @@ are free for everyone, on macOS, Windows and Linux.
   five). A click puts it on the scene, and a click on the active tile takes it
   off. Picking a picture takes a live background off, and the other way round:
   a scene has one background.
+- **First-run setup** offers the first ten.
 - **Adjust style** on a live tile has four controls:
   - **Look**: three per background.
   - **Motion**: Calm (the default) or Normal. Calm is half speed:
@@ -309,8 +310,9 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 ### macOS (Metal)
 
 `live_background/metal.rs` runs the MSL ports on the primary leg's device
-and queue. The MSL itself is `live_background/live_background.metal`, a file
-of its own because the GPUI app compiles it too: first-run setup's backdrop
+and queue. The MSL itself is `live_background/live_background.metal` and, for the
+looped designs, `looped.metal`. The first is a file of its own because the GPUI
+app compiles it too: first-run setup's backdrop
 draws its Liquid Chrome pass in the app's own process
 (`apps/videorc/src/screens/first_run/backdrop.rs`, rules in
 `videorc_app_core::first_run::backdrop`), as Electron's renderer does with
@@ -338,7 +340,7 @@ In the backend:
 
 ### Windows (D3D11)
 
-`live_background/d3d11.rs` runs `d3d11.hlsl`, the hand port, on the D3D11
+`live_background/d3d11.rs` runs `d3d11.hlsl` and `looped.hlsl`, the hand ports, on the D3D11
 media thread:
 
 - **Where.** The session pump sends the primary leg's live background as a

@@ -324,6 +324,12 @@ pub fn live_backgrounds_offered() -> &'static [&'static str] {
     &LIVE_BACKGROUND_IDS
 }
 
+/// The live backgrounds first-run setup offers: the first ten, so its picker
+/// keeps three rows (Electron's `LIVE_BACKGROUND_SETUP`).
+pub fn live_backgrounds_in_setup() -> &'static [&'static str] {
+    &LIVE_BACKGROUND_IDS[..10]
+}
+
 /// Takeover import button label.
 pub fn takeover_import_label(choosing: bool, importing: bool) -> &'static str {
     if choosing {
@@ -728,5 +734,6 @@ mod tests {
         assert_eq!(live_background_name("silk"), "Silk");
         assert_eq!(live_background_label("silk", "satin"), "Silk · Satin");
         assert_eq!(live_backgrounds_offered().len(), 15);
+        assert_eq!(live_backgrounds_in_setup().last(), Some(&"ghost-fibers"));
     }
 }

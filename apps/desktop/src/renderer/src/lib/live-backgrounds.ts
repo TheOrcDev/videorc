@@ -120,14 +120,17 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
 
 /**
  * The live backgrounds Assets offers: those with a bundled thumbnail for
- * every look, in catalogue order. All have them; a
- * background added to the catalogue without its pictures stays out of the
- * Live group, so a tile without a picture is never shown.
+ * every look, in catalogue order. All have them; a background added to the
+ * catalogue without its pictures stays out of the Live group, so a tile
+ * without a picture is never shown.
  */
 export const LIVE_BACKGROUND_OFFERED: readonly LiveBackgroundEntry[] =
   LIVE_BACKGROUND_CATALOG.filter((entry) =>
     entry.looks.every((look) => livePosterAssetId(entry.id, look.id) in LIVE_BACKGROUND_THUMBNAILS)
   )
+
+/** What first-run setup offers: the first ten, so its picker keeps three rows. */
+export const LIVE_BACKGROUND_SETUP = LIVE_BACKGROUND_OFFERED.slice(0, 10)
 
 /**
  * The look this build shows for a stored look id: the look itself, or the

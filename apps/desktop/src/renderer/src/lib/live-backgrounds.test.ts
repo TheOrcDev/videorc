@@ -6,6 +6,7 @@ import type { LiveBackgroundStillReason } from '@/lib/backend'
 import {
   LIVE_BACKGROUND_CATALOG,
   LIVE_BACKGROUND_OFFERED,
+  LIVE_BACKGROUND_SETUP,
   LIVE_BACKGROUND_THUMBNAILS,
   liveBackgroundLabel,
   liveBackgroundLook,
@@ -63,6 +64,7 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'night-lights'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)
+    expect(LIVE_BACKGROUND_SETUP.at(-1)?.id).toBe('ghost-fibers')
   })
 
   it('keeps every bundled live picture inside its size limit (plan 190: 250 KB, 20 KB)', () => {
