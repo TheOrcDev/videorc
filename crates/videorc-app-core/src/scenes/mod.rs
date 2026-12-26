@@ -12,6 +12,8 @@
 //!   layouts, the library with the scene on stream.
 //! - [`store`]: the v2 reader, the delete rule, the #1706 repair and the
 //!   autosave (`lib/scenes-store.ts`).
+//! - [`kept`]: what a stored library says that this build can't read, put
+//!   back into every write.
 //! - [`migration`]: the v1 to v2 migration (`lib/scenes-migration.ts`).
 //! - [`section`]: the Scenes section's words (`lib/scene-section.ts`).
 //! - [`list`]: one list of scenes in library order, the ⋯ edits, the keys
@@ -39,6 +41,7 @@ pub mod background;
 pub mod cameras;
 pub mod follow;
 pub mod framing;
+pub mod kept;
 pub mod library;
 pub mod list;
 pub mod migration;

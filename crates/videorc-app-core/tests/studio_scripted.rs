@@ -3825,6 +3825,115 @@ async fn a_library_from_a_newer_videorc_is_never_written() {
     );
 }
 
+/// A saved scene with a background this version doesn't know is not listed,
+/// and is still there, unchanged, after other scenes are saved.
+#[tokio::test]
+async fn a_scene_with_an_unknown_background_survives_saving_other_scenes() {
+    let (backend, first) = scenes_studio(capture_config_with_camera()).await;
+    drop(first);
+    let mut library = stored_json(&backend, keys::SCENES).unwrap();
+    let scene = &mut library["scenes"][1];
+    let id = scene["id"].as_str().unwrap().to_string();
+    scene["name"] = json!("From another version");
+    scene["background"] = json!({
+        "assetId": "live-not-known-here-calm",
+        "live": {"id": "not-known-here", "look": "calm", "motion": "calm"}
+    });
+    let unknown = scene.clone();
+    backend.with(|script| {
+        script
+            .settings
+            .insert(keys::SCENES.to_string(), Value::String(library.to_string()));
+    });
+
+    // Twice: what the first launch wrote is what the second one reads.
+    for name in ["Talk", "Talk again"] {
+        let studio = new_studio(&backend);
+        studio.handle_event(ready()).await;
+        let view = studio.snapshot().scenes;
+        assert!(!view.read_only);
+        assert!(view.error.is_some(), "the list says a scene is missing");
+        assert!(!scene_ids(&view).contains(&id));
+        let other = view.scenes[0].id.clone();
+        assert!(studio.rename_scene(&other, name).await);
+        assert!(apply(&studio, "default-camera-only").await);
+        let stored = stored_json(&backend, keys::SCENES).unwrap();
+        assert_eq!(stored["scenes"][0]["name"], name);
+        assert_eq!(stored["scenes"][1], unknown);
+    }
+}
+
+/// The scene on stream has a background this version doesn't know: the
+/// Studio starts on another scene with that scene's own look, so an edit
+/// never saves the unread scene's layout into it.
+#[tokio::test]
+async fn an_unread_scene_on_stream_leaves_the_next_scenes_look_alone() {
+    // The working setup doesn't read either (a background), or it does (it
+    // holds no screen kind) and still belongs to a scene that is not listed.
+    for unread in [
+        json!({"background": {"assetId": "live-not-known-here-calm"}}),
+        json!({"shows": {"kind": "hologram"}}),
+    ] {
+        starts_with_the_look_of_the_scene_it_falls_to(&unread).await;
+    }
+}
+
+async fn starts_with_the_look_of_the_scene_it_falls_to(unread: &Value) {
+    let (backend, first) = scenes_studio(capture_config_with_camera()).await;
+    assert!(apply(&first, "default-screen-only").await);
+    drop(first);
+    let mut library = stored_json(&backend, keys::SCENES).unwrap();
+    let mut look = Value::Null;
+    for scene in library["scenes"].as_array_mut().unwrap() {
+        match scene["id"].as_str().unwrap() {
+            "default-screen-only" => {
+                for (key, value) in unread.as_object().unwrap() {
+                    scene[key] = value.clone();
+                }
+            }
+            "default-screen-camera" => {
+                scene["background"] = json!({"assetId": "builtin-bg-02"});
+                scene["layouts"]["horizontal"]["cameraCorner"] = json!("top-left");
+                scene["shows"] = json!({
+                    "kind": "app", "bundleId": "com.figma.Desktop", "name": "Figma", "follows": false
+                });
+                look = scene["layouts"]["horizontal"].clone();
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(library["scenes"][0]["id"], "default-screen-camera");
+    let mut working = stored_json(&backend, keys::WORKING_SCENE).unwrap();
+    if let Some(background) = unread.get("background") {
+        working["visual"]["background"] = background.clone();
+    }
+    backend.with(|script| {
+        for (key, value) in [(keys::SCENES, &library), (keys::WORKING_SCENE, &working)] {
+            script
+                .settings
+                .insert(key.to_string(), Value::String(value.to_string()));
+        }
+    });
+
+    let studio = new_studio(&backend);
+    studio.handle_event(ready()).await;
+    let snapshot = studio.snapshot();
+    assert_eq!(
+        snapshot.scenes.on_stream_id.as_deref(),
+        Some("default-screen-camera")
+    );
+    let layout = &snapshot.settings.capture_doc["layout"];
+    assert_eq!(layout["layoutPreset"], look["layoutPreset"]);
+    assert_eq!(layout["cameraCorner"], "top-left");
+    assert_eq!(
+        snapshot.scenes.working_background.as_ref().unwrap()["assetId"],
+        "builtin-bg-02"
+    );
+    // Its app too: the Studio asks for that app's window.
+    let asked = backend.script.lock().unwrap().resolver_calls.clone();
+    assert_eq!(asked[0]["bundleId"], "com.figma.Desktop");
+}
+
 #[tokio::test]
 async fn the_main_display_is_named_when_the_device_list_first_has_one() {
     let backend = Scripted::new();
