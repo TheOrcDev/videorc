@@ -1,0 +1,37 @@
+# Check for 0.40.2, never merged: the signed Mac version installs over the
+# published 0.40.1 and 0.40.0 on a hosted Mac. "candidate" reads the files
+# from a private draft release; "live" reads the published feed.
+name: Check 0.40.2 on a hosted Mac
+on:
+  push:
+    branches: [check/0402-mac-update]
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DRAFT: check-0.40.2-mac-candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The signed candidate, from the private draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/feed"; echo "SOURCE=live" >> "$GITHUB_ENV"
+          [ "$(cat scripts/check-0402/MODE)" = candidate ] || exit 0
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$DRAFT\")|.assets[]|\"\(.id) \(.name)\"" > list
+          while read -r id name; do gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/feed/$name"; done < list
+          cd "$RUNNER_TEMP/feed"; ls -l; shasum -a 256 -c "$GITHUB_WORKSPACE/scripts/check-0402/SHA256SUMS"
+          echo "SOURCE=$RUNNER_TEMP/feed" >> "$GITHUB_ENV"
+      - name: Update from the published 0.40.0
+        if: always()
+        run: |
+          D=scripts/check-0402; for m in sandbox plain; do /bin/zsh $D/update-hosted.sh "$SOURCE" 0.40.0 $m || true; cat $D/proof-0.40.0-$m/proof.log; grep -qx DONE $D/proof-0.40.0-$m/result && exit 0; done; exit 1
+      - name: Update from the published 0.40.1
+        if: always()
+        run: |
+          D=scripts/check-0402; for m in sandbox plain; do /bin/zsh $D/update-hosted.sh "$SOURCE" 0.40.1 $m || true; cat $D/proof-0.40.1-$m/proof.log; grep -qx DONE $D/proof-0.40.1-$m/result && exit 0; done; exit 1

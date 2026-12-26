@@ -1,0 +1,7 @@
+{
+  "sources": { "cameraOff": true, "captureOff": true, "microphoneOff": true },
+  "audio": { "systemAudioEnabled": false },
+  "replayBuffer": { "enabled": false, "explicit": true },
+  "recordEnabled": true,
+  "streamEnabled": false
+}
