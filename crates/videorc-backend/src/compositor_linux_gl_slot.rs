@@ -1,12 +1,15 @@
 //! Who draws the program on Linux: the graphics chip, or the processor while
 //! the chip is not to be trusted.
 //!
+//! The chip has to prove itself first: a worker draws practice pictures beside
+//! the processor, which are never published, and takes over after three good
+//! ones in a row, or two seconds of good ones once it was seen to be slow.
+//! Nothing here waits on the drawing thread unless the chip is the one drawing.
+//!
 //! A chip that answers too slowly once is left at once, as a recording cannot
-//! wait for it. It is tried again after a pause, and it has to prove itself
-//! first: a new worker draws practice pictures beside the processor, which are
-//! never published, and takes over after three good ones in a row, or two
-//! seconds of good ones once it was seen to be slow. Nothing here waits on the
-//! drawing thread unless the chip is the one drawing.
+//! wait for it, and the processor draws until the run ends. Trying it again
+//! after a pause is written and tested here, but switched off, see
+//! [`LinuxGlCompositorSlot::comes_back`].
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -53,7 +56,7 @@ const GREEN_SCREEN: Duration = Duration::from_millis(100);
 /// Shown pictures in a row that took the chip longer than a frame lasts,
 /// before another scene is a reason to compare it with the processor again.
 const SLOW_PICTURES: u32 = 3;
-/// The pauses after one loss, a second, and so on.
+/// The pauses after one loss, a second, and so on, if the chip comes back.
 const PAUSES: [Duration; 6] = [
     Duration::from_secs(10),
     Duration::from_secs(20),
@@ -305,6 +308,7 @@ enum ChipState<W> {
         slow: u32,
         owes_clear: bool,
     },
+    /// Lost. Tried again then, if it comes back at all.
     Resting {
         until: Instant,
     },
@@ -345,6 +349,10 @@ pub(super) struct LinuxGlCompositorSlot<W: ChipWorker = LinuxGlCompositor> {
     lost: Option<Lost>,
     /// Losses since the chip last did well for [`GOOD_FOR`].
     losses: usize,
+    /// Whether a lost chip is tried again after a pause. Off in the app: while
+    /// another program filled the chip in waves, a recording stood still more
+    /// often with it than without (26 Dec 2026). Only the tests turn it on.
+    comes_back: bool,
     /// The scene the worker turned down. Like one the chip cannot draw, it is
     /// neither practised on nor a reason to open a worker.
     rejected: Option<SceneShape>,
@@ -402,6 +410,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             begun: false,
             lost: None,
             losses: 0,
+            comes_back: false,
             rejected: None,
             good_under: Duration::ZERO,
             devices: [None, None],
@@ -641,7 +650,8 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
         };
     }
 
-    /// Leave the chip and rest. The worker is let go without waiting for it.
+    /// Leave the chip, for this run or for a pause. The worker is let go
+    /// without waiting for it.
     fn lose(&mut self, now: Instant, loss: ChipLoss) {
         let (pictures, on_for) = match std::mem::replace(&mut self.state, ChipState::Unopened) {
             ChipState::On {
@@ -679,7 +689,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             waited_ms = loss.waited.as_millis() as u64,
             pictures,
             on_for_s = on_for.as_millis() as f64 / 1000.0,
-            next_try_s = pause.as_secs(),
+            next_try_s = self.comes_back.then_some(pause.as_secs()),
             detail = loss.detail.as_deref().unwrap_or("none"),
             "Linux compositor left the graphics chip"
         );
@@ -874,7 +884,7 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     }
     let due = match &slot.state {
         ChipState::Unopened => true,
-        ChipState::Resting { until } => now >= *until,
+        ChipState::Resting { until } => slot.comes_back && now >= *until,
         _ => false,
     };
     if due {

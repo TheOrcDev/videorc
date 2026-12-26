@@ -221,12 +221,13 @@ impl Loop {
         let bench = Bench::default();
         let opening = bench.opening.clone();
         let now = Instant::now();
-        let slot = LinuxGlCompositorSlot::opening_with(Arc::new(move |scene, pictures| {
+        let mut slot = LinuxGlCompositorSlot::opening_with(Arc::new(move |scene, pictures| {
             let (opened, answer) = mpsc::channel();
             let round = Some((scene, pictures));
             opening.lock().unwrap().push((opened, round));
             answer
         }));
+        slot.comes_back = true;
         Self {
             slot,
             bench,
@@ -386,6 +387,33 @@ fn a_slow_first_picture_is_the_processors_until_the_chip_has_proved_itself() {
     assert_eq!(chip.practices.len(), PRACTICES);
     assert_eq!((chip.pictures.len(), chip.abandoned), (1, 0));
     assert_eq!(run.bench.opened(), 1);
+}
+
+/// The app: one loss, and the processor draws until the run ends.
+#[test]
+fn a_lost_chip_stays_away_in_the_app() {
+    let app = LinuxGlCompositorSlot::default().comes_back;
+    assert!(!app);
+
+    let mut drawing = Loop::on_the_chip();
+    drawing.slot.comes_back = app;
+    drawing.bench.chip().fails_with = Some(ChipLoss::new(ChipLimit::Wait, ms(250)));
+    assert_eq!(drawing.tick(), Drawn::Fallback);
+    assert_eq!(drawing.rest(PAUSES[5] * 2), 0);
+
+    // The same for one that never got as far as drawing.
+    let mut opening = Loop::new();
+    opening.slot.comes_back = app;
+    assert_eq!(opening.tick(), Drawn::Processor);
+    let refused = ChipLoss::new(ChipLimit::Start, ms(2_000));
+    opening
+        .bench
+        .answer_opening(Err(OpenFailure::Lost(refused)));
+    assert_eq!(opening.tick(), Drawn::Fallback);
+    assert_eq!(opening.rest(PAUSES[5] * 2), 0);
+
+    // The next run begins afresh.
+    Loop::on_the_chip();
 }
 
 #[test]
