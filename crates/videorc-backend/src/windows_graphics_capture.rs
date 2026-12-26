@@ -1122,8 +1122,55 @@ pub(crate) mod tests {
     /// test's outline or capture border would land in their frame.
     pub(crate) static DISPLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    /// A small white square in the captured display's corner, over everything and
+    /// never focused: a change every running capture has to deliver.
+    struct DisplayChange(windows::Win32::Foundation::HWND);
+
+    impl DisplayChange {
+        fn show(source: WindowsScreenId) -> Self {
+            use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, UpdateWindow};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_POPUP, WS_VISIBLE,
+            };
+            const SS_WHITERECT: u32 = 6;
+            let (_, monitor, _) = find_dxgi_output(source).expect("display output");
+            let mut display = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            assert!(unsafe { GetMonitorInfoW(monitor, &mut display) }.as_bool());
+            let window = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    windows::core::w!("STATIC"),
+                    windows::core::w!(""),
+                    WS_POPUP | WS_VISIBLE | WINDOW_STYLE(SS_WHITERECT),
+                    display.rcMonitor.left,
+                    display.rcMonitor.top,
+                    32,
+                    32,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("a window to change the display with");
+            let _ = unsafe { UpdateWindow(window) };
+            Self(window)
+        }
+    }
+
+    impl Drop for DisplayChange {
+        fn drop(&mut self) {
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+        }
+    }
+
     /// A second, short capture answers with the display's picture while the
-    /// first one runs, and leaves that one running.
+    /// first one runs, and leaves that one running: it still delivers what
+    /// changes on the display afterwards.
     #[test]
     #[ignore = "needs an awake, unlocked Windows display"]
     fn current_frame_answers_beside_a_running_capture() {
@@ -1146,9 +1193,22 @@ pub(crate) mod tests {
             capture.read_bgra(&frame, &mut pixels).expect("readback");
             assert!(pixels.iter().any(|byte| *byte != 0), "a picture");
         }
-        capture
+        // What came in before the change proves nothing.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while capture
             .recv_timeout(Duration::from_millis(100))
-            .expect("the first capture still runs");
+            .expect("the first capture still runs")
+            .is_some()
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        let _change = DisplayChange::show(source);
+        capture
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the first capture still runs")
+            .expect("and delivers the change");
     }
 
     /// One Desktop Duplication frame of `adapter`'s first output, read for
