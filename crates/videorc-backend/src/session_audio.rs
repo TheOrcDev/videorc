@@ -4645,6 +4645,8 @@ struct MixTestObservation {
     delivery: [MixDeliveryObservation; 2],
     trace: Option<MixWindowTrace>,
     fixture_gate: Option<Arc<MixFixtureGate>>,
+    /// When the mix went on for the separate files alone.
+    main_left: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -4668,6 +4670,7 @@ impl MixTestObservation {
             delivery: Default::default(),
             trace: None,
             fixture_gate: None,
+            main_left: None,
         }
     }
 
@@ -6710,15 +6713,16 @@ impl SeparateRest {
         main_end: io::Result<()>,
         from: u64,
     ) -> Result<Self, io::Result<()>> {
-        let taps = shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .source_taps
-            .clone()
-            .filter(|taps| taps.any_open());
-        let Some(taps) = taps else {
+        let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let taps = shared.source_taps.clone();
+        let Some(taps) = taps.filter(|taps| taps.any_open()) else {
             return Err(main_end);
         };
+        #[cfg(test)]
+        if let Some(observation) = &shared.mix_observation {
+            observation.lock().unwrap().main_left = Some(Instant::now());
+        }
+        drop(shared);
         Ok(Self {
             dropped_before: taps.dropped_chunks(),
             taps,
@@ -17423,10 +17427,15 @@ mod mix_tests {
         camera: Vec<f32>,
         screen: Vec<f32>,
         taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
+        /// When the bus had been asked to stop.
+        asked: Instant,
         /// From Stop until the bus was gone.
         took: Duration,
-        /// When both sources had handed over the sound of the traced window.
-        delivered: Option<Instant>,
+        /// When the first and the second source had handed over the sound of the
+        /// traced window.
+        delivered: Option<(Instant, Instant)>,
+        /// When the mix went on without the main recording.
+        main_left: Option<Instant>,
     }
 
     impl SeparateFilesBus {
@@ -17529,26 +17538,33 @@ mod mix_tests {
 
         fn stop_at(self, stop: Instant) -> SeparateFiles {
             self.bus.session.request_stop_at(stop);
+            let asked = Instant::now();
             drop(self.bus.session);
             let took = stop.elapsed();
             println!("the bus was gone {took:?} after Stop");
             assert!(self.taps.iter().all(|tap| tap.sound_ended()));
             self.taps.close_all();
-            let delivered = self.bus.observation.as_deref().and_then(delivered_by);
+            let observation = self.bus.observation.as_deref();
+            let delivered = observation.and_then(delivered_by);
+            let main_left = observation.and_then(|seen| seen.lock().unwrap().main_left);
             SeparateFiles {
                 main: decode(&self.bus.reader.join().unwrap()),
                 camera: decode(&self.camera.join().unwrap()),
                 screen: decode(&self.screen.join().unwrap()),
                 taps: self.taps,
+                asked,
                 took,
                 delivered,
+                main_left,
             }
         }
     }
 
-    /// When the later of the two sources had handed over the sound of the traced
-    /// window. `None` when one never did.
-    fn delivered_by(observation: &std::sync::Mutex<MixTestObservation>) -> Option<Instant> {
+    /// When the first and the second of the two sources had handed over the sound
+    /// of the traced window. `None` when one never did.
+    fn delivered_by(
+        observation: &std::sync::Mutex<MixTestObservation>,
+    ) -> Option<(Instant, Instant)> {
         let observation = observation.lock().unwrap();
         let trace = observation.trace.as_ref()?;
         let sent = |role| {
@@ -17559,28 +17575,39 @@ mod mix_tests {
                 })
                 .and_then(|(_, record)| record.post_send_us)
         };
-        let latest = sent(0)?.max(sent(1)?);
-        Some(observation.epoch + Duration::from_micros(latest))
+        let at = |sent: u64| observation.epoch + Duration::from_micros(sent);
+        let (microphone, system) = (at(sent(0)?), at(sent(1)?));
+        Some((microphone.min(system), microphone.max(system)))
     }
 
     impl SeparateFiles {
-        /// Past the system slot's start, every sample up to `end` is its own.
         fn assert_whole(&self, end: usize) {
+            self.whole(end)
+                .unwrap_or_else(|missing| panic!("{missing}"));
+        }
+
+        /// Past the system slot's start, every sample up to `end` is its own.
+        fn whole(&self, end: usize) -> Result<(), String> {
             type Placed = fn(usize) -> (f32, f32);
             let files: [(&str, &[f32], Placed); 2] = [
                 ("Camera", &self.camera, placed_microphone),
                 ("Screen", &self.screen, placed_system),
             ];
             for (name, samples, placed) in files {
-                assert!(samples.len() / 2 >= end, "{name}: {}", samples.len() / 2);
+                if samples.len() / 2 < end {
+                    return Err(format!("{name} ends at {} of {end}", samples.len() / 2));
+                }
                 for position in 36_000..end {
                     let (got, wanted) = (samples[position * 2], placed(position).0);
-                    assert!(
-                        (got - wanted).abs() < 1.0e-5,
-                        "{name} at {position} of {end}: {got}, not {wanted}"
-                    );
+                    let same = (got - wanted).abs() < 1.0e-5;
+                    if !same {
+                        return Err(format!(
+                            "{name} at {position} of {end}: {got}, not {wanted}"
+                        ));
+                    }
                 }
             }
+            Ok(())
         }
     }
 
@@ -17590,12 +17617,15 @@ mod mix_tests {
 
     /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
     /// The buffer that covers Stop arrives 20 ms later still, 20 ms before the
-    /// mix stops waiting for it. A busy computer can hand it over later than
-    /// that. Such a run shows nothing, so it is made again, never passed.
+    /// mix stops waiting for it. On a busy computer Stop itself can come after the
+    /// main FFmpeg left, which rightly ends the mix. The sound can come too late
+    /// and be missing, or the mix can see only after it that the main FFmpeg left.
+    /// Such a run shows nothing, so it is made again, never passed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
         const PACKET: usize = 2_400;
-        const ATTEMPTS: usize = 5;
+        const ATTEMPTS: usize = 10;
+        const LEAVES_AFTER: Duration = Duration::from_millis(20);
         let stop_sample = 40 * PACKET + 480;
         let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
         for attempt in 1..=ATTEMPTS {
@@ -17612,15 +17642,32 @@ mod mix_tests {
             run.until(stop).await;
             let written = run.bus.session.switch_handle();
             let files = run.stop_at(stop);
-            // Whenever the sound came: the mix must not give up on it sooner.
-            assert!(files.took >= STOP_DRAIN_ARRIVAL, "{:?}", files.took);
-            let in_time = |at: Instant| at < stop + STOP_DRAIN_ARRIVAL;
-            if !files.delivered.is_some_and(in_time) {
-                let after = files.delivered.map(|at| at.duration_since(stop));
-                println!("attempt {attempt} shows nothing: sound handed over {after:?} after Stop");
+            if files.asked >= stop + LEAVES_AFTER {
+                let late = files.asked.duration_since(stop);
+                println!("attempt {attempt} shows nothing: Stop came {late:?} late");
                 continue;
             }
-            files.assert_whole(stop_sample);
+            // Whenever the sound came: the mix must not give up on it sooner.
+            assert!(files.took >= STOP_DRAIN_ARRIVAL, "{:?}", files.took);
+            let (first, last) = files.delivered.unzip();
+            let left = files.main_left;
+            let after_stop = |at: Option<Instant>| at.map(|at| at.duration_since(stop));
+            println!(
+                "attempt {attempt}: main recording gone {:?} after Stop, sound handed over {:?} and {:?}",
+                after_stop(left),
+                after_stop(first),
+                after_stop(last)
+            );
+            if let Err(missing) = files.whole(stop_sample) {
+                let in_time = last.is_some_and(|at| at < stop + STOP_DRAIN_ARRIVAL);
+                assert!(!in_time, "{missing}");
+                println!("shows nothing: the sound came late, {missing}");
+                continue;
+            }
+            if left.is_none() || first <= left {
+                println!("shows nothing: the sound came before the main recording was gone");
+                continue;
+            }
             assert!(
                 files.main.len() / 2 < stop_sample,
                 "the main file ended before the mix reached Stop: {}",
@@ -17643,7 +17690,7 @@ mod mix_tests {
             );
             return;
         }
-        panic!("in {ATTEMPTS} attempts this computer never handed the sound over in time");
+        panic!("{ATTEMPTS} attempts on this computer showed nothing");
     }
 
     /// The main FFmpeg takes no sound when Stop comes, so the mix runs out of
