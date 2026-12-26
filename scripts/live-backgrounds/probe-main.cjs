@@ -32,7 +32,7 @@ const page = `<!doctype html><html><head><meta charset="utf-8"></head>
 <script>
 const RENDER = ${render};
 
-// The shared runner draws all ten (plan 194 S5 moved the probe's instanced
+// The shared runner draws every one (plan 194 S5 moved the probe's instanced
 // passes into it).
 function combinedRunner(gl) {
   return VideorcLiveBackground.create(gl, RENDER);

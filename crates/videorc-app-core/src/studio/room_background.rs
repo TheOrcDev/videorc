@@ -1,7 +1,9 @@
 //! Plan 249 S14: prepare a Studio working background for a room scene
 //! commit (`room-background.ts` / `cloud-background.ts`).
 //!
-//! Live backgrounds become [`SceneBackground::Live`] with a phase clock.
+//! Live backgrounds become [`SceneBackground::Live`] with a phase clock. The
+//! room page refuses a scene that names a live background it can't draw, so
+//! one outside its list goes as its still, a picture ([`room_draws_live`]).
 //! Picture backgrounds need encoded bytes (hash/mime/width/height). The
 //! GPUI host resolves [`managed_background_file_name`] under
 //! [`managed_background_roots`], encodes (WebP/JPEG), and passes the
@@ -23,6 +25,13 @@ use crate::cloud_scene::types::{
 };
 use crate::studio::js_value::{finite_number, get, string};
 use crate::studio::room_scene::PreparedBackgroundAsset;
+
+/// Whether the room page moves this working background itself. `false` for a
+/// picture and for a live background the page doesn't have: its still goes.
+pub fn room_draws_live(background: &Value) -> bool {
+    string(get(get(Some(background), "live"), "id"))
+        .is_some_and(|id| LIVE_BACKGROUND_IDS.contains(&id))
+}
 
 /// Bytes of one encoded picture (WebP/JPEG/PNG), header excluded.
 pub const BACKGROUND_ASSET_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -163,7 +172,7 @@ const fn look_clock(
 /// Every look's clock (the engine's `live_background/looks.rs`), each
 /// background's first look first. A test pins it to the engine's export,
 /// `live-backgrounds.render.generated.json`.
-pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 30] = [
+pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 45] = [
     look_clock("silk", "satin", 0.5, 3.0),
     look_clock("silk", "champagne", 0.5, 3.0),
     look_clock("silk", "midnight", 0.35, 3.0),
@@ -194,6 +203,21 @@ pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 30] = [
     look_clock("ghost-fibers", "violet", 0.5, 9.0),
     look_clock("ghost-fibers", "fiber", 0.5, 9.0),
     look_clock("ghost-fibers", "ember", 0.7, 9.0),
+    look_clock("horizon", "silver-line", 1.0, 6.0),
+    look_clock("horizon", "orbit", 1.0, 6.0),
+    look_clock("horizon", "coal-edge", 1.0, 6.0),
+    look_clock("smoke", "wisps", 1.0, 12.9),
+    look_clock("smoke", "low-fog", 1.0, 12.9),
+    look_clock("smoke", "incense", 1.0, 12.9),
+    look_clock("topography", "night-lines", 1.0, 10.0),
+    look_clock("topography", "guide-glow", 1.0, 10.0),
+    look_clock("topography", "graphite", 1.0, 10.0),
+    look_clock("dot-field", "night-relief", 1.0, 10.0),
+    look_clock("dot-field", "reeds", 1.0, 10.0),
+    look_clock("dot-field", "drum-skin", 1.0, 10.0),
+    look_clock("night-lights", "distant", 1.0, 5.0),
+    look_clock("night-lights", "anamorphic", 1.0, 5.0),
+    look_clock("night-lights", "city", 1.0, 5.0),
 ];
 
 /// The clock of `look`, or of the background's first look when this build

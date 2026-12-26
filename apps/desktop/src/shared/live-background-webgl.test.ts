@@ -292,8 +292,8 @@ describe('live background WebGL runner (plan 190)', () => {
 })
 
 describe('live background WebGL runner (plan 194 S5)', () => {
-  it('runs all ten backgrounds', () => {
-    expect(render.backgrounds).toHaveLength(10)
+  it('runs every background', () => {
+    expect(render.backgrounds).toHaveLength(15)
     for (const entry of render.backgrounds) {
       expect(runner.runnable(entry.id), entry.id).toBe(true)
     }

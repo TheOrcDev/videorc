@@ -371,7 +371,7 @@ impl Drop for LiveBackgroundGlRenderer {
     }
 }
 
-/// The backgrounds this renderer can draw: all ten since plan 194 S5 (the
+/// The backgrounds this renderer can draw: every one since plan 194 S5 (the
 /// GLSL runs as it is; the scratch and the instanced pass are here).
 pub fn ported(_id: LiveBackgroundId) -> bool {
     true
@@ -1944,7 +1944,7 @@ mod tests {
         assert_eq!(vertex_source(LivePass::GhostFibersBright), VERTEX);
     }
 
-    /// The GLSL of all ten backgrounds through real GLES against the golden
+    /// The GLSL of every background through real GLES against the golden
     /// grids, when this host has EGL (Linux CI may only have Mesa's llvmpipe:
     /// `VIDEORC_LIVE_BACKGROUND_GL_ALLOW_SOFTWARE=1`). Skips otherwise.
     #[cfg(target_os = "linux")]

@@ -547,6 +547,11 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "color-bends" => "default",
         "dither" => "classic",
         "ghost-fibers" => "violet",
+        "horizon" => "silver-line",
+        "smoke" => "wisps",
+        "topography" => "night-lines",
+        "dot-field" => "night-relief",
+        "night-lights" => "distant",
         _ => return None,
     })
 }

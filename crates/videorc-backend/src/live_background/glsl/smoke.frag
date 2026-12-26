@@ -1,0 +1,178 @@
+// Smoke: a few thin sheets of smoke that rise, open and curl, or lie on the
+// ground.
+//
+// - `u[2].z`: 0 a thread that rises, 1 fog on the ground.
+// - `u[3] = (amount, sheets, curl, rise)`, `u[4].x`: softness.
+
+/** Moves `p` as whirls stir a liquid. Two whirls of each size, then half as large. */
+vec2 stir(vec2 p, float amount, int steps, uint seed, vec2 spin) {
+  for (int i = 0; i < steps; i++) {
+    float size = float(1 << (i / 2));
+    vec2 slope = noiseSlope(p * size, seed + uint(i) * 7919u, spin).yz;
+    p += vec2(slope.y, -slope.x) * amount / size;
+  }
+  return p;
+}
+
+float heightOf(vec2 q) {
+  return max(u[2].z < 0.5 ? q.x : q.y, 0.0) / u[3].w;
+}
+
+float widthOf(float up, vec3 b) {
+  return u[2].z < 0.5
+    ? 0.007 + 0.08 * up + 0.42 * up * up * (0.6 + 0.8 * b.x)
+    : 0.3 * u[3].w * (0.6 + 0.6 * b.x);
+}
+
+/** Where a point falls along sheet `i` and across it. */
+vec2 place(vec2 q, int i, vec3 a, vec3 b, vec3 way, uint whirl, float turn, vec2 spin) {
+  float curl = u[3].z;
+  float up = heightOf(q);
+  float wide = widthOf(up, b);
+  if (u[2].z < 0.5) {
+    // One thread that goes up, wavers and then opens.
+    q.y += curl * (0.015 + 0.2 * up)
+      * (sin(4.1 * q.x + 6.28 * way.x - turn) + 0.5 * sin(7.3 * q.x + 6.28 * way.y - 2.0 * turn));
+    q += (stir(q * 1.2, 0.36 * curl, 3, whirl, spin) / 1.2 - q) * ramp(up, 0.1, 0.8);
+    q.y += (a.y - 0.5) * 0.8 * up * up;
+  } else {
+    // Sheets that lie one over another, as far as the picture goes.
+    vec2 grain = vec2(0.7, 1.3);
+    float own = 3.0 * float(i);
+    q = (stir(q * grain + own, 0.7 * curl, 4, whirl, spin) - own) / grain;
+    q.y -= u[3].w * (0.06 + 0.13 * float(i)) + 0.08 * sin(1.3 * q.x + 6.28 * a.y + turn);
+  }
+  return vec2(q.x, q.y / wide);
+}
+
+/**
+ * A thin sheet folded in depth and seen on edge: in x how much of it falls on
+ * the pixel, in y from which part of it, -1 to 1. The sheet is a chain of
+ * parabolas, and each one gives exactly where it crosses the pixel, so a fold
+ * is sharp at any size and has no noise.
+ */
+vec2 foldedSheet(vec2 at, vec2 scale, vec4 tall, vec4 along, vec4 across, vec4 phase, float blur, float pixel, vec3 fibers) {
+  float ds = 2.0 / 27.0;
+  phase += along * at.x - across;
+  vec4 rise = sin(phase);
+  vec4 run = cos(phase);
+  vec4 stepRise = sin(across * ds);
+  vec4 stepRun = cos(across * ds);
+  float soft = max(1.2 * pixel, blur / scale.y);
+  // The widest a pixel can be on this sheet.
+  float widest = length(vec2(scale.y, dot(tall, abs(along)) * scale.x)) * soft;
+  float s = -1.0;
+  float q0 = 0.0;
+  float q1 = 0.0;
+  float sum = 0.0;
+  float from = 0.0;
+  for (int j = 0; j < 28; j++) {
+    float q2 = s + dot(tall, rise) - at.y;
+    if (j > 1) {
+      // From one middle to the next, with the node as handle: lo + 2 B t + A t^2.
+      float lo = 0.5 * (q0 + q1);
+      float hi = 0.5 * (q1 + q2);
+      // The piece stays between its two ends and its handle: most don't touch the pixel.
+      bool touches = min(min(lo, hi), q1) < widest && max(max(lo, hi), q1) > -widest;
+      if (touches) {
+        float A = lo - 2.0 * q1 + hi;
+        float B = q1 - lo;
+        if (abs(A) < 1e-4) {
+          B -= 0.5 * (1e-4 - A);
+          A = 1e-4;
+        }
+        float lean = dot(tall * along, run) * scale.x;
+        float w = length(vec2(scale.y, lean)) * soft;
+        // Where both ways of the parabola enter the pixel and leave it; four
+        // widths make a soft pixel.
+        vec4 reach = w * vec4(0.25, 0.5, 0.75, 1.0);
+        vec4 above = B * B - A * (lo + reach);
+        vec4 under = sqrt(max(above + 2.0 * A * reach, 0.0));
+        above = sqrt(max(above, 0.0));
+        vec4 t0 = clamp((above - B) / A, 0.0, 1.0);
+        vec4 t1 = clamp((under - B) / A, 0.0, 1.0);
+        vec4 t2 = clamp((-above - B) / A, 0.0, 1.0);
+        vec4 t3 = clamp((-under - B) / A, 0.0, 1.0);
+        vec2 part = vec2(dot(abs(t0 - t1), vec4(1.0)), dot(abs(t2 - t3), vec4(1.0))) * 0.2 * ds / w;
+        if (part.x + part.y > 0.0) {
+          vec2 much = abs(vec2(t0.w - t1.w, t2.w - t3.w)) * ds;
+          vec2 where = s + (0.5 * vec2(t0.w + t1.w, t2.w + t3.w) - 1.5) * ds;
+          vec2 inside = 1.0 - where * where;
+          part *= inside * inside;
+          // Threads that fold with it. They fade when the pixel holds more than one.
+          float fine = 19.0;
+          for (int k = 0; k < 3; k++) {
+            part *= 1.0 + 0.3 * cos(where * fine + fibers[k]) * exp(-0.02 * much * much * fine * fine);
+            fine *= 2.4622888;
+          }
+          sum += part.x + part.y;
+          from += dot(part, where);
+        }
+      }
+    }
+    q0 = q1;
+    q1 = q2;
+    s += ds;
+    vec4 last = rise;
+    rise = rise * stepRun + run * stepRise;
+    run = run * stepRun - last * stepRise;
+  }
+  return vec2(sum, from / max(sum, 1e-4));
+}
+
+/** Sheet `i`: how much of it falls on the pixel, and from which part. */
+vec2 sheet(vec2 q, int i, float turn, vec2 spin) {
+  bool rising = u[2].z < 0.5;
+  uint bits = hashCell(vec2(float(i), 0.0), seedOf(1u));
+  vec3 a = random3(bits);
+  vec3 b = random3(hash(uvec2(bits, 3u)));
+  vec3 way = random3(seedOf(2u));
+  uint whirl = seedOf(3u);
+  vec2 at = place(q, i, a, b, way, whirl, turn, spin);
+  float up = heightOf(q);
+  float wide = widthOf(up, b);
+  float there = rising
+    ? ramp(at.x, -0.03, 0.05) * ramp(up, 1.3, 0.3)
+    : exp(-2.2 * up * up) * (0.6 + 0.5 * a.z);
+  float open = rising ? ramp(up, 0.0, 0.6) : 1.0;
+  if (there <= 0.0) return vec2(0.0);
+  vec4 along = (rising ? vec4(2.6, -3.9, 5.6, 8.3) : vec4(1.1, -1.7, 2.9, 4.7))
+    * (0.8 + 0.4 * vec4(b, a.z));
+  vec4 across = vec4(2.2, 4.1, 6.3, 9.9) * (0.85 + 0.3 * vec4(a, b.x));
+  vec4 tall = vec4(0.95, 0.5, 0.28, 0.12) * 1.2 * u[3].z * open;
+  // Past its folds the sheet can't fall on the pixel.
+  if (abs(at.y) > 1.2 + dot(tall, vec4(1.0)) + 0.4 / wide) return vec2(0.0);
+  vec4 phase = TAU * vec4(a.yz, b.xy) + turn * vec4(-1.0, 1.0, -2.0, -2.0);
+  // The whirls stretch it, here more and there less. Asked of each point:
+  // `dFdx` holds for four pixels, and a narrow fold came out as dashes.
+  float print = texel();
+  vec2 aside = place(q + vec2(print, 0.0), i, a, b, way, whirl, turn, spin) - at;
+  vec2 above = place(q + vec2(0.0, print), i, a, b, way, whirl, turn, spin) - at;
+  vec2 scale = sqrt(aside * aside + above * above) / print;
+  // Where they fold the air over itself a sheet would have no width at all.
+  scale = vec2(clamp(scale.x, 0.5, 2.0), max(scale.y, 0.6 / wide));
+  float softness = u[4].x;
+  float blur = (0.003 + 0.07 * softness * softness) * (1.0 + 2.0 * up) * min(scale.y, 1.5 / wide);
+  vec2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, TAU * b + turn);
+  return vec2(seen.x * there, seen.y);
+}
+
+void main() {
+  float turn = loopTurn();
+  vec2 spin = vec2(cos(turn), sin(turn));
+  vec2 view = frame();
+  vec2 p = (gl_FragCoord.xy / u[0].xy - 0.5) * view;
+  // `q.x` goes along the smoke's way, from 0 where it is born.
+  vec2 q = u[2].z < 0.5
+    ? vec2(p.y + 0.5 * view.y, 0.2 * view.x - p.x)
+    : vec2(p.x, p.y + 0.5 * view.y);
+  float amount = u[3].x;
+  vec3 light = paletteStart();
+  for (int i = int(u[3].y) - 1; i >= 0; i--) {
+    vec2 seen = sheet(q, i, turn, spin);
+    float cover = 1.0 - exp(-1.3 * amount * amount * seen.x);
+    if (cover <= 0.0) continue;
+    light = mix(light, palette(clamp(0.38 + 0.6 * cover + 0.12 * seen.y, 0.1, 1.0)), cover);
+  }
+  present(fineGrain(light, p, 0.08, seedOf(9u)));
+}

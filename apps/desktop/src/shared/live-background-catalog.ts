@@ -1,5 +1,5 @@
-// The live background catalogue (plan 190): names and looks, from React Bits'
-// own presets. The backend owns it (crates/videorc-backend/src/
+// The live background catalogue (plan 190): names and looks (the first ten
+// from React Bits' own presets). The backend owns it (crates/videorc-backend/src/
 // live_background/looks.rs); `live-background-catalog.test.ts` pins this copy
 // to the generated `live-backgrounds.catalog.generated.json`.
 //
@@ -109,6 +109,51 @@ export const LIVE_BACKGROUND_CATALOG: readonly LiveBackgroundEntry[] = [
       { id: 'violet', name: 'Violet' },
       { id: 'fiber', name: 'Fiber Optic' },
       { id: 'ember', name: 'Ember' }
+    ]
+  },
+  {
+    id: 'horizon',
+    name: 'Horizon',
+    looks: [
+      { id: 'silver-line', name: 'Silver Line' },
+      { id: 'orbit', name: 'Orbit' },
+      { id: 'coal-edge', name: 'Coal Edge' }
+    ]
+  },
+  {
+    id: 'smoke',
+    name: 'Smoke',
+    looks: [
+      { id: 'wisps', name: 'Wisps' },
+      { id: 'low-fog', name: 'Low Fog' },
+      { id: 'incense', name: 'Incense' }
+    ]
+  },
+  {
+    id: 'topography',
+    name: 'Topography',
+    looks: [
+      { id: 'night-lines', name: 'Night Lines' },
+      { id: 'guide-glow', name: 'Guide Glow' },
+      { id: 'graphite', name: 'Graphite' }
+    ]
+  },
+  {
+    id: 'dot-field',
+    name: 'Dot Field',
+    looks: [
+      { id: 'night-relief', name: 'Night Relief' },
+      { id: 'reeds', name: 'Reeds' },
+      { id: 'drum-skin', name: 'Drum Skin' }
+    ]
+  },
+  {
+    id: 'night-lights',
+    name: 'Night Lights',
+    looks: [
+      { id: 'distant', name: 'Distant' },
+      { id: 'anamorphic', name: 'Anamorphic' },
+      { id: 'city', name: 'City' }
     ]
   }
 ]

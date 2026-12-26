@@ -278,6 +278,23 @@ mod tests {
     }
 
     #[test]
+    fn fine_lines_and_dots_render_at_full_size_and_soft_light_does_not() {
+        for (id, size) in [
+            (LiveBackgroundId::Topography, (3840, 2160)),
+            (LiveBackgroundId::DotField, (3840, 2160)),
+            (LiveBackgroundId::Horizon, (1920, 1080)),
+            (LiveBackgroundId::Smoke, (1920, 1080)),
+            (LiveBackgroundId::NightLights, (1920, 1080)),
+        ] {
+            assert_eq!(
+                internal_size(id, (3840, 2160), GuardLevel::Full),
+                size,
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
     fn soft_backgrounds_render_at_most_1080_on_the_short_side() {
         let silk = LiveBackgroundId::Silk;
         assert_eq!(

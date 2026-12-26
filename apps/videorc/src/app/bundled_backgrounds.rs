@@ -222,8 +222,8 @@ mod tests {
         assert_eq!(ids[9], "builtin-bg-10");
         assert!(ids.contains(&"live-silk-satin"));
         assert!(ids[10..].iter().all(|id| id.starts_with("live-")));
-        // Ten backgrounds with three looks each.
-        assert_eq!(ids.len(), 10 + 30);
+        // Fifteen live backgrounds with three looks each.
+        assert_eq!(ids.len(), 10 + 45);
     }
 
     /// Plan 264 C1: imports register under their stem; thumbnails, bad

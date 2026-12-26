@@ -1140,8 +1140,8 @@ pub struct EffectiveSceneBackground {
 
 pub const DEFAULT_BACKGROUND_VISIBILITY_PERCENT: f64 = 20.0;
 
-/// The ten live backgrounds, from React Bits: five from plan 190 and five
-/// more from plan 194.
+/// The live backgrounds. The first ten are from React Bits: five from plan
+/// 190 and five more from plan 194.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum LiveBackgroundId {
@@ -1155,6 +1155,11 @@ pub enum LiveBackgroundId {
     Dither,
     Ferrofluid,
     GhostFibers,
+    Horizon,
+    Smoke,
+    Topography,
+    DotField,
+    NightLights,
 }
 
 /// Calm runs at half the React Bits speed, Normal at the React Bits speed.

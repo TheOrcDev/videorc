@@ -66,6 +66,8 @@ fn size_cases() -> Value {
         LiveBackgroundId::LineWaves,
         LiveBackgroundId::Dither,
         LiveBackgroundId::Ferrofluid,
+        LiveBackgroundId::DotField,
+        LiveBackgroundId::NightLights,
     ] {
         for output in outputs {
             for (level, name) in [(GuardLevel::Full, "full"), (GuardLevel::Half, "half")] {
@@ -218,6 +220,7 @@ fn render() -> Value {
                 let mut entry = json!({
                     "id": look.id,
                     "rate": look.rate,
+                    "period": look.period,
                     "posterPhase": look.poster_phase,
                     "statics": look.statics,
                 });
@@ -282,6 +285,15 @@ fn uniform_cases() -> Value {
             (1080, 1920),
             (1080, 1920),
             3.0,
+            0.0,
+        ),
+        // Two and a half loops in: the shader gets the half.
+        (
+            LiveBackgroundId::Horizon,
+            "orbit",
+            (1920, 1080),
+            (1920, 1080),
+            75.0,
             0.0,
         ),
     ];

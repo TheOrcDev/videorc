@@ -93,13 +93,16 @@ pub const FERROFLUID_GRID_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 /// the packed format's 5–6-bit mantissas would round away.
 pub const GHOST_FIBERS_SCENE_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 
-/// The MSL for every pass of the ten backgrounds, compiled at runtime the
+/// The MSL for every pass, compiled at runtime the
 /// first time a leg needs a live background (this Mac has no offline Metal
 /// toolchain; `metal_compositor.rs` does the same for the scene shader). It
-/// is a file of its own because the GPUI app compiles it too: first-run
-/// setup's backdrop draws the Liquid Chrome pass from this very text
+/// is in files of its own because the GPUI app compiles the first too: first-run
+/// setup's backdrop draws the Liquid Chrome pass from that very text
 /// (`apps/videorc/src/screens/first_run/backdrop.rs`).
-pub const LIVE_BACKGROUND_MSL: &str = include_str!("live_background.metal");
+pub const LIVE_BACKGROUND_MSL: &str = concat!(
+    include_str!("live_background.metal"),
+    include_str!("looped.metal")
+);
 
 /// The MSL vertex function of a pass: the full-screen triangle, or an
 /// instanced pass's own.
@@ -137,6 +140,11 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::GhostFibersDown => "ghost_fibers_down",
         LivePass::GhostFibersUp => "ghost_fibers_up",
         LivePass::GhostFibersComposite => "ghost_fibers_composite",
+        LivePass::Horizon => "horizon_main",
+        LivePass::Smoke => "smoke_main",
+        LivePass::Topography => "topography_main",
+        LivePass::DotField => "dot_field_main",
+        LivePass::NightLights => "night_lights_main",
     }
 }
 
@@ -165,7 +173,12 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::ColorBends
         | LivePass::DitherComposite
         | LivePass::FerrofluidRender
-        | LivePass::GhostFibersComposite => FRAME_FORMAT,
+        | LivePass::GhostFibersComposite
+        | LivePass::Horizon
+        | LivePass::Smoke
+        | LivePass::Topography
+        | LivePass::DotField
+        | LivePass::NightLights => FRAME_FORMAT,
     }
 }
 
@@ -426,12 +439,8 @@ impl LiveBackgroundMetalRenderer {
         let (phase, dim) = (draw.phase, draw.dim);
         match scratch {
             Scratch::None => {
-                let pass = match draw.id {
-                    LiveBackgroundId::SideRays => LivePass::SideRays,
-                    LiveBackgroundId::LiquidChrome => LivePass::LiquidChrome,
-                    LiveBackgroundId::ColorBends => LivePass::ColorBends,
-                    _ => LivePass::LineWaves,
-                };
+                // A background without scratch is one pass.
+                let pass = super::glsl::passes(draw.id)[0];
                 self.encode(
                     &command_buffer,
                     pass,
@@ -918,7 +927,12 @@ impl LiveBackgroundMetalRenderer {
             LiveBackgroundId::SideRays
             | LiveBackgroundId::LiquidChrome
             | LiveBackgroundId::LineWaves
-            | LiveBackgroundId::ColorBends => Scratch::None,
+            | LiveBackgroundId::ColorBends
+            | LiveBackgroundId::Horizon
+            | LiveBackgroundId::Smoke
+            | LiveBackgroundId::Topography
+            | LiveBackgroundId::DotField
+            | LiveBackgroundId::NightLights => Scratch::None,
         };
         self.targets = Some(Targets {
             id,
@@ -1214,8 +1228,8 @@ mod tests {
         frames: Vec<GoldenFrame>,
     }
 
-    /// The fixture: the 60 grids rendered from the GLSL in WebGL2 (three
-    /// looks at two phases for each of the ten backgrounds).
+    /// The fixture: the 90 grids rendered from the GLSL in WebGL2 (three
+    /// looks at two phases for each of the fifteen backgrounds).
     fn load_golden() -> Golden {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(GOLDEN).expect("golden fixture"))
@@ -1250,7 +1264,7 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(frames.len(), 60);
+        assert_eq!(frames.len(), 90);
         Golden { size, grid, frames }
     }
 
@@ -1741,6 +1755,54 @@ mod tests {
         assert!(!renderer.holds_resources());
         assert_eq!(board.snapshot().1, 0);
         assert_eq!(board.snapshot().2, 0);
+    }
+
+    /// The looped designs: one pipeline each and nothing but the live frame,
+    /// the same picture for the same phase, another one half a loop later,
+    /// and the first one again when the loop is over, also after a day.
+    #[test]
+    fn the_looped_designs_close_their_loop_and_hold_only_the_frame() {
+        let Some((mut renderer, _board)) = renderer() else {
+            return;
+        };
+        let looped = ALL_LIVE_BACKGROUNDS
+            .into_iter()
+            .filter(|id| looks(*id)[0].period > 0.0)
+            .collect::<Vec<_>>();
+        assert_eq!(looped.len(), 5);
+        for (index, id) in looped.into_iter().enumerate() {
+            let look = &looks(id)[0];
+            let mut read = |phase: f64| {
+                let frame = renderer
+                    .draw(&LiveDraw {
+                        id,
+                        look,
+                        phase,
+                        dim: 0.0,
+                        output: (320, 180),
+                        level: GuardLevel::Full,
+                    })
+                    .expect("renders");
+                let (programs, bytes) = renderer.resources();
+                assert_eq!(programs, index as u32 + 1, "{id:?}");
+                assert_eq!(bytes, frame_bytes(&renderer), "{id:?}: only the live frame");
+                renderer.read_frame_bgra(&frame).unwrap()
+            };
+            let period = look.period;
+            let first = read(1.0);
+            assert_eq!(first, read(1.0), "{id:?} is not deterministic");
+            assert_eq!(first, read(1.0 + period), "{id:?} has a seam");
+            assert_eq!(first, read(1.0 + 5000.0 * period), "{id:?} drifts");
+            let changed = first
+                .iter()
+                .zip(read(1.0 + period / 2.0))
+                .filter(|(a, b)| a.abs_diff(*b) > 2)
+                .count();
+            eprintln!("{}: {changed} of {} bytes moved", css_id(id), first.len());
+            assert!(changed > first.len() / 50, "{id:?}: {changed}");
+        }
+        renderer.release();
+        assert_eq!(renderer.resources(), (0, 0));
     }
 
     /// Plan 193 with an instanced background: on a record-and-stream split

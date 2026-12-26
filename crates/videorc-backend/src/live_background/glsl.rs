@@ -28,6 +28,26 @@ pub const GHOST_FIBERS: &str = include_str!("glsl/ghost_fibers.frag");
 /// The vertex shaders of Ghost Fibers' two instanced passes (plan 194 N2).
 pub const GHOST_FIBERS_VERTEX: &str = include_str!("glsl/ghost_fibers.vert");
 
+/// A looped design's file behind the version line, its number of palette stops
+/// and the shared `field_kit.glsl`.
+macro_rules! looped_source {
+    ($stops:literal, $file:literal) => {
+        concat!(
+            "#version 300 es\n#define STOPS ",
+            $stops,
+            "\n",
+            include_str!("glsl/field_kit.glsl"),
+            include_str!($file)
+        )
+    };
+}
+
+pub const HORIZON: &str = looped_source!(6, "glsl/horizon.frag");
+pub const SMOKE: &str = looped_source!(4, "glsl/smoke.frag");
+pub const TOPOGRAPHY: &str = looped_source!(4, "glsl/topography.frag");
+pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
+pub const NIGHT_LIGHTS: &str = looped_source!(5, "glsl/night_lights.frag");
+
 /// A full-screen triangle; every full-screen pass uses it.
 pub const VERTEX: &str = "#version 300 es
 const vec2 corners[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -50,7 +70,7 @@ void main() {
 ///   → `GhostFibersBright` (level 0) → `GhostFibersDown` ×4 (levels 1–4) →
 ///   `GhostFibersUp` ×4 (levels 3, 2, 1, 0; each adds the matching down
 ///   level, as Plasma's does) → `GhostFibersComposite` (scene and up level 0).
-/// - The rest: one pass.
+/// - The rest, the looped designs included: one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LivePass {
     SilkField,
@@ -77,6 +97,11 @@ pub enum LivePass {
     GhostFibersDown,
     GhostFibersUp,
     GhostFibersComposite,
+    Horizon,
+    Smoke,
+    Topography,
+    DotField,
+    NightLights,
 }
 
 /// How a pass's fragments land in its target.
@@ -129,6 +154,11 @@ impl LivePass {
             | Self::GhostFibersDown
             | Self::GhostFibersUp
             | Self::GhostFibersComposite => LiveBackgroundId::GhostFibers,
+            Self::Horizon => LiveBackgroundId::Horizon,
+            Self::Smoke => LiveBackgroundId::Smoke,
+            Self::Topography => LiveBackgroundId::Topography,
+            Self::DotField => LiveBackgroundId::DotField,
+            Self::NightLights => LiveBackgroundId::NightLights,
         }
     }
 
@@ -146,7 +176,15 @@ impl LivePass {
             | Self::BeamsComposite
             | Self::DitherComposite
             | Self::GhostFibersComposite => "composite",
-            Self::SideRays | Self::LiquidChrome | Self::LineWaves | Self::ColorBends => "main",
+            Self::SideRays
+            | Self::LiquidChrome
+            | Self::LineWaves
+            | Self::ColorBends
+            | Self::Horizon
+            | Self::Smoke
+            | Self::Topography
+            | Self::DotField
+            | Self::NightLights => "main",
             Self::DitherWave => "wave",
             Self::FerrofluidBound => "bound",
             Self::FerrofluidRender => "render",
@@ -230,6 +268,11 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             LivePass::GhostFibersUp,
             LivePass::GhostFibersComposite,
         ],
+        LiveBackgroundId::Horizon => &[LivePass::Horizon],
+        LiveBackgroundId::Smoke => &[LivePass::Smoke],
+        LiveBackgroundId::Topography => &[LivePass::Topography],
+        LiveBackgroundId::DotField => &[LivePass::DotField],
+        LiveBackgroundId::NightLights => &[LivePass::NightLights],
     }
 }
 
@@ -245,6 +288,11 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => DITHER,
         LiveBackgroundId::Ferrofluid => FERROFLUID,
         LiveBackgroundId::GhostFibers => GHOST_FIBERS,
+        LiveBackgroundId::Horizon => HORIZON,
+        LiveBackgroundId::Smoke => SMOKE,
+        LiveBackgroundId::Topography => TOPOGRAPHY,
+        LiveBackgroundId::DotField => DOT_FIELD,
+        LiveBackgroundId::NightLights => NIGHT_LIGHTS,
     }
 }
 
@@ -280,17 +328,45 @@ mod tests {
     use crate::live_background::{ALL_LIVE_BACKGROUNDS, UNIFORM_VEC4_COUNT, looks};
 
     #[test]
-    fn every_source_is_glsl_es_300_with_the_packed_uniforms_and_credit() {
+    fn every_source_is_glsl_es_300_with_the_packed_uniforms() {
         let declaration = format!("uniform vec4 u[{UNIFORM_VEC4_COUNT}];");
         for id in ALL_LIVE_BACKGROUNDS {
             let source = background_source(id);
             assert!(source.starts_with("#version 300 es\n"), "{id:?}");
             assert!(source.contains(&declaration), "{id:?}");
+        }
+        // The first ten come from React Bits and name their author.
+        for id in &ALL_LIVE_BACKGROUNDS[..10] {
+            let source = background_source(*id);
             assert!(source.contains("React Bits by David Haz"), "{id:?}");
         }
         assert!(GHOST_FIBERS_VERTEX.starts_with("#version 300 es\n"));
         assert!(GHOST_FIBERS_VERTEX.contains(&declaration));
         assert!(GHOST_FIBERS_VERTEX.contains("React Bits by David Haz"));
+    }
+
+    /// The looped designs share one helper file, and each searches exactly as
+    /// many palette stops as its longest look has.
+    #[test]
+    fn looped_sources_carry_the_kit_once_and_their_own_number_of_stops() {
+        for id in &ALL_LIVE_BACKGROUNDS[10..] {
+            let source = background_source(*id);
+            assert_eq!(source.matches("#version").count(), 1, "{id:?}");
+            assert_eq!(source.matches("void main()").count(), 1, "{id:?}");
+            assert_eq!(source.matches("vec3 palette(float at)").count(), 1);
+            let stops = looks(*id)
+                .iter()
+                .map(|look| {
+                    let places: Vec<_> = look.statics[8..].iter().map(|row| row[3]).collect();
+                    1 + places.iter().position(|at| *at == 1.0).unwrap()
+                })
+                .max()
+                .unwrap();
+            assert!(
+                source.contains(&format!("#define STOPS {stops}\n")),
+                "{id:?}: {stops}"
+            );
+        }
     }
 
     #[test]

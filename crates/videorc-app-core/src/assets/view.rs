@@ -132,6 +132,11 @@ pub fn live_background_name(id: &str) -> &'static str {
         "dither" => "Dither",
         "ferrofluid" => "Ferrofluid",
         "ghost-fibers" => "Ghost Fibers",
+        "horizon" => "Horizon",
+        "smoke" => "Smoke",
+        "topography" => "Topography",
+        "dot-field" => "Dot Field",
+        "night-lights" => "Night Lights",
         _ => "Live",
     }
 }
@@ -186,6 +191,31 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
             ("violet", "Violet"),
             ("fiber", "Fiber Optic"),
             ("ember", "Ember"),
+        ],
+        "horizon" => &[
+            ("silver-line", "Silver Line"),
+            ("orbit", "Orbit"),
+            ("coal-edge", "Coal Edge"),
+        ],
+        "smoke" => &[
+            ("wisps", "Wisps"),
+            ("low-fog", "Low Fog"),
+            ("incense", "Incense"),
+        ],
+        "topography" => &[
+            ("night-lines", "Night Lines"),
+            ("guide-glow", "Guide Glow"),
+            ("graphite", "Graphite"),
+        ],
+        "dot-field" => &[
+            ("night-relief", "Night Relief"),
+            ("reeds", "Reeds"),
+            ("drum-skin", "Drum Skin"),
+        ],
+        "night-lights" => &[
+            ("distant", "Distant"),
+            ("anamorphic", "Anamorphic"),
+            ("city", "City"),
         ],
         _ => &[],
     }
@@ -289,7 +319,7 @@ pub fn wants_live_background_status(working_background: Option<&Value>) -> bool 
         .is_some_and(|id| !id.is_empty())
 }
 
-/// The ten live backgrounds the Images page offers, in catalogue order.
+/// The live backgrounds the Images page offers, in catalogue order.
 pub fn live_backgrounds_offered() -> &'static [&'static str] {
     &LIVE_BACKGROUND_IDS
 }
@@ -318,18 +348,7 @@ pub fn background_import_label(importing: bool) -> &'static str {
 /// Resolve by saved identity so live shader metadata and all style defaults
 /// follow the scene background normalizer.
 pub fn live_background_style(id: &str) -> Option<serde_json::Value> {
-    let look = match id {
-        "silk" => "satin",
-        "side-rays" => "sunbeam",
-        "plasma-wave" => "plasma",
-        "liquid-chrome" => "polished",
-        "line-waves" => "silk",
-        "beams" | "ferrofluid" => "studio",
-        "color-bends" => "default",
-        "dither" => "classic",
-        "ghost-fibers" => "violet",
-        _ => return None,
-    };
+    let look = super::live_background_default_look(id)?;
     crate::scenes::background::normalize_saved_background(Some(&serde_json::json!({
         "assetId": format!("live-{id}-{look}"),
     })))
@@ -708,6 +727,6 @@ mod tests {
     fn live_names() {
         assert_eq!(live_background_name("silk"), "Silk");
         assert_eq!(live_background_label("silk", "satin"), "Silk · Satin");
-        assert_eq!(live_backgrounds_offered().len(), 10);
+        assert_eq!(live_backgrounds_offered().len(), 15);
     }
 }
