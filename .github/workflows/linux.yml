@@ -216,13 +216,14 @@ jobs:
             recording::tests::real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output \
             recording::tests::real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock \
             recording::tests::the_scene_canvas_is_black_and_follows_the_capture \
+            repair::tests::gate_leaves_a_long_hole_and_fills_short_ones \
             repair::tests::gate_passes_a_clean_recording \
             repair::tests::gate_repairs_a_one_sided_recording \
             repair::tests::repairs_a_one_sided_recording_end_to_end \
             replay_buffer::runtime_tests::real_ffmpeg_clip_keeps_every_frame_at_segment_joins \
             replay_buffer::runtime_tests::real_ffmpeg_ring_saves_a_probed_replay_with_a_library_row \
             session_ops::tests::real_ffmpeg_mov_import_stays_quicktime_and_probes 2>&1 | tee ffmpeg-tests.log
-          grep -q 'test result: ok\. 18 passed' ffmpeg-tests.log
+          grep -q 'test result: ok\. 19 passed' ffmpeg-tests.log
 
       - name: Point word reading budget (run alone)
         # Plan 274 S5: a time limit means nothing beside the parallel suite, so

@@ -17425,6 +17425,8 @@ mod mix_tests {
         taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
         /// From Stop until the bus was gone.
         took: Duration,
+        /// When both sources had handed over the sound of the traced window.
+        delivered: Option<Instant>,
     }
 
     impl SeparateFilesBus {
@@ -17448,6 +17450,26 @@ mod mix_tests {
             reader_stall: (usize, Duration),
             playout_delay: Duration,
         ) -> Self {
+            Self::start_traced(
+                settings,
+                microphone,
+                packet_frames,
+                reader_stall,
+                playout_delay,
+                None,
+            )
+            .await
+        }
+
+        /// [`Self::start_with`], noting when the sound of `window` is handed over.
+        async fn start_traced(
+            settings: AudioProcessingSettings,
+            microphone: impl Fn(usize) -> (f32, f32),
+            packet_frames: usize,
+            reader_stall: (usize, Duration),
+            playout_delay: Duration,
+            window: Option<(u64, u64)>,
+        ) -> Self {
             use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
             // Before the start is set: computing a voice can take a second, and a
             // mix that starts later than that refuses what waits beyond its first
@@ -17455,7 +17477,12 @@ mod mix_tests {
             let sound: Vec<_> = (0..480_000).map(microphone).collect();
             let epoch = Instant::now() + Duration::from_millis(200);
             let packets = signal_packets(epoch, 0, sound.len(), packet_frames, |at| sound[at]);
-            let bus = start_bus_with_stall(
+            let observation = window.map(|(from, to)| {
+                let mut observation = MixTestObservation::new(epoch, playout_delay);
+                observation.trace = Some(MixWindowTrace::new(from, to));
+                Arc::new(std::sync::Mutex::new(observation))
+            });
+            let bus = start_bus_observed(
                 epoch,
                 Some(packets),
                 settings,
@@ -17465,6 +17492,7 @@ mod mix_tests {
                     ..system_options()
                 },
                 Some(reader_stall),
+                observation,
             )
             .await;
             let file = |name: &'static str| {
@@ -17506,14 +17534,33 @@ mod mix_tests {
             println!("the bus was gone {took:?} after Stop");
             assert!(self.taps.iter().all(|tap| tap.sound_ended()));
             self.taps.close_all();
+            let delivered = self.bus.observation.as_deref().and_then(delivered_by);
             SeparateFiles {
                 main: decode(&self.bus.reader.join().unwrap()),
                 camera: decode(&self.camera.join().unwrap()),
                 screen: decode(&self.screen.join().unwrap()),
                 taps: self.taps,
                 took,
+                delivered,
             }
         }
+    }
+
+    /// When the later of the two sources had handed over the sound of the traced
+    /// window. `None` when one never did.
+    fn delivered_by(observation: &std::sync::Mutex<MixTestObservation>) -> Option<Instant> {
+        let observation = observation.lock().unwrap();
+        let trace = observation.trace.as_ref()?;
+        let sent = |role| {
+            let mut deliveries = trace.deliveries.iter();
+            deliveries
+                .rfind(|(position, record)| {
+                    matches!(position, MixTracePosition::Intersecting) && record.role == role
+                })
+                .and_then(|(_, record)| record.post_send_us)
+        };
+        let latest = sent(0)?.max(sent(1)?);
+        Some(observation.epoch + Duration::from_micros(latest))
     }
 
     impl SeparateFiles {
@@ -17542,38 +17589,61 @@ mod mix_tests {
     }
 
     /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
-    /// The buffer that covers Stop arrives 20 ms later still.
+    /// The buffer that covers Stop arrives 20 ms later still, 20 ms before the
+    /// mix stops waiting for it. A busy computer can hand it over later than
+    /// that. Such a run shows nothing, so it is made again, never passed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
         const PACKET: usize = 2_400;
+        const ATTEMPTS: usize = 5;
         let stop_sample = 40 * PACKET + 480;
         let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
-        let run = SeparateFilesBus::start(PACKET, (left_at, Duration::MAX)).await;
-        let stop = run.epoch + Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000);
-        run.until(stop).await;
-        let written = run.bus.session.switch_handle();
-        let files = run.stop_at(stop);
-        files.assert_whole(stop_sample);
-        assert!(
-            files.main.len() / 2 < stop_sample,
-            "the main file ended before the mix reached Stop: {}",
-            files.main.len() / 2
-        );
-        assert!(
-            files.took < Duration::from_millis(400),
-            "the rest is rendered, not played: {:?}",
-            files.took
-        );
-        for tap in files.taps.iter() {
-            assert_eq!(tap.missing_at_end(stop_sample as u64).frames(), 0);
+        for attempt in 1..=ATTEMPTS {
+            let run = SeparateFilesBus::start_traced(
+                AudioProcessingSettings::default(),
+                placed_microphone,
+                PACKET,
+                (left_at, Duration::MAX),
+                SEPARATE_FILES_DELAY,
+                Some((stop_sample as u64 - 480, stop_sample as u64)),
+            )
+            .await;
+            let stop = run.epoch + Duration::from_micros(stop_sample as u64 * 1_000_000 / 48_000);
+            run.until(stop).await;
+            let written = run.bus.session.switch_handle();
+            let files = run.stop_at(stop);
+            // Whenever the sound came: the mix must not give up on it sooner.
+            assert!(files.took >= STOP_DRAIN_ARRIVAL, "{:?}", files.took);
+            let in_time = |at: Instant| at < stop + STOP_DRAIN_ARRIVAL;
+            if !files.delivered.is_some_and(in_time) {
+                let after = files.delivered.map(|at| at.duration_since(stop));
+                println!("attempt {attempt} shows nothing: sound handed over {after:?} after Stop");
+                continue;
+            }
+            files.assert_whole(stop_sample);
+            assert!(
+                files.main.len() / 2 < stop_sample,
+                "the main file ended before the mix reached Stop: {}",
+                files.main.len() / 2
+            );
+            assert!(
+                files.took < Duration::from_millis(400),
+                "the rest is rendered, not played: {:?}",
+                files.took
+            );
+            for tap in files.taps.iter() {
+                assert_eq!(tap.missing_at_end(stop_sample as u64).frames(), 0);
+            }
+            // Nothing after the main file's end counts as written to it.
+            let status = written.shared.lock().unwrap().status.clone();
+            assert!(
+                (status.sample_cursor as usize) < stop_sample,
+                "{}",
+                status.sample_cursor
+            );
+            return;
         }
-        // Nothing after the main file's end counts as written to it.
-        let status = written.shared.lock().unwrap().status.clone();
-        assert!(
-            (status.sample_cursor as usize) < stop_sample,
-            "{}",
-            status.sample_cursor
-        );
+        panic!("in {ATTEMPTS} attempts this computer never handed the sound over in time");
     }
 
     /// The main FFmpeg takes no sound when Stop comes, so the mix runs out of

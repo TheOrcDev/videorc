@@ -191,6 +191,8 @@ mod buddy_pet_create;
 mod h264_profile;
 mod host_pressure;
 mod incident_tone;
+#[cfg(any(test, target_os = "windows"))]
+mod key_frame_limit;
 mod kick;
 mod kick_chat;
 mod linux_desktop_check;
