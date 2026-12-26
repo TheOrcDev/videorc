@@ -4051,6 +4051,7 @@ fn ingest_pending(
     clock: &mut Option<SourceClock>,
     generation: u64,
     placement: Placement,
+    settings: &AudioProcessingSettingsHandle,
     delay_frames: impl Fn() -> u64,
     stats: &AudioCaptureStats,
     totals: &AudioCaptureStats,
@@ -4077,7 +4078,7 @@ fn ingest_pending(
                 let trimmed = crate::audio::trim_audio_frame_before_epoch(frame, epoch);
                 timeline.counters.discarded_frames += trimmed.discarded_frames;
                 timeline.losses.discarded_before_epoch += trimmed.discarded_frames;
-                let Some(frame) = trimmed.frame else {
+                let Some(mut frame) = trimmed.frame else {
                     continue;
                 };
                 // Read for this very frame: the capture tells its age before it
@@ -4111,6 +4112,8 @@ fn ingest_pending(
                 let captured_at = frame.captured_at;
                 stats.record_capture_evidence(frame.frame_count() as u64, peak);
                 totals.record_capture_evidence(frame.frame_count() as u64, peak);
+                // However long it now waits: a mute goes by when it was captured.
+                settings.silence_muted(&mut frame);
                 match timeline.push_outcome_at(
                     generation,
                     start,
@@ -4645,6 +4648,8 @@ struct MixTestObservation {
     delivery: [MixDeliveryObservation; 2],
     trace: Option<MixWindowTrace>,
     fixture_gate: Option<Arc<MixFixtureGate>>,
+    /// When the mix went on for the separate files alone.
+    main_left: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -4668,6 +4673,7 @@ impl MixTestObservation {
             delivery: Default::default(),
             trace: None,
             fixture_gate: None,
+            main_left: None,
         }
     }
 
@@ -5228,7 +5234,7 @@ impl PendingHandoff {
         self
     }
 
-    fn poll(&mut self, epoch: Instant, now: Instant) {
+    fn poll(&mut self, epoch: Instant, now: Instant, settings: &AudioProcessingSettingsHandle) {
         let Some(candidate) = self.command.candidate.as_ref() else {
             return;
         };
@@ -5237,7 +5243,7 @@ impl PendingHandoff {
         };
         loop {
             match receiver.try_recv() {
-                Ok(frame) => {
+                Ok(mut frame) => {
                     if !valid_fresh_frame(&frame, now) {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
@@ -5253,6 +5259,7 @@ impl PendingHandoff {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
                     };
+                    settings.silence_muted(&mut frame);
                     // The timeline floor removes every sample before cutover,
                     // including straddling blocks and fractional clock mapping.
                     self.pcm
@@ -6710,15 +6717,16 @@ impl SeparateRest {
         main_end: io::Result<()>,
         from: u64,
     ) -> Result<Self, io::Result<()>> {
-        let taps = shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .source_taps
-            .clone()
-            .filter(|taps| taps.any_open());
-        let Some(taps) = taps else {
+        let shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+        let taps = shared.source_taps.clone();
+        let Some(taps) = taps.filter(|taps| taps.any_open()) else {
             return Err(main_end);
         };
+        #[cfg(test)]
+        if let Some(observation) = &shared.mix_observation {
+            observation.lock().unwrap().main_left = Some(Instant::now());
+        }
+        drop(shared);
         Ok(Self {
             dropped_before: taps.dropped_chunks(),
             taps,
@@ -7278,7 +7286,7 @@ fn run_bus_owned(
             );
         }
         if let Some(pending) = pending.as_mut() {
-            pending.poll(epoch, Instant::now());
+            pending.poll(epoch, Instant::now(), settings);
         }
         if let Some(stats) = producer_stats.as_ref() {
             let drops = stats.dropped_frames();
@@ -7341,6 +7349,7 @@ fn run_bus_owned(
                 &mut clock,
                 generation,
                 placement,
+                settings,
                 || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
                 &stats,
                 &totals,
@@ -7810,11 +7819,17 @@ fn run_bus_owned(
             let (peak, captured_frames) = captured_peak(&raw);
             let active_generation =
                 (producer.is_some() && !draining.load(Ordering::Acquire)).then_some(generation);
+            let captured = epoch
+                + Duration::from_nanos(
+                    start.saturating_sub(logged_delay) * 1_000_000_000
+                        / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+                );
             let eligible = active_generation.is_some()
                 && separate_rest.is_none()
                 && !ramp_in
                 && !ramp_old
                 && !settings.load().muted
+                && !settings.muted_within(captured, captured + CHUNK_DURATION)
                 && stats.input_state() == NativeAudioInputState::Live;
             sync_microphone_reference(
                 &mut microphone_reference,
@@ -7985,6 +8000,7 @@ fn run_bus_owned(
                     &mut clock,
                     generation,
                     placement,
+                    settings,
                     || microphone_room().delay_frames_for(hand_over_age(&producer_stats)),
                     &stats,
                     &totals,
@@ -9378,6 +9394,7 @@ mod tests {
                 backlog_frames: 0,
                 late_start: false,
             },
+            &unmuted(),
             || 0,
             &stats,
             &totals,
@@ -9427,6 +9444,7 @@ mod tests {
                 backlog_frames: LATE_START_FRAMES,
                 late_start: false,
             },
+            &unmuted(),
             || 0,
             &stats,
             &AudioCaptureStats::default(),
@@ -9851,6 +9869,7 @@ mod tests {
                 backlog_frames: OUTPUT_BACKLOG_FRAMES,
                 late_start: false,
             },
+            &unmuted(),
             || {
                 asked.set(asked.get() + 1);
                 if asked.get() == 1 { 0 } else { 65 * 48 }
@@ -11327,6 +11346,40 @@ mod tests {
         Arc::new(std::sync::Mutex::new(coordinator))
     }
 
+    /// The controls of a microphone that never was muted.
+    pub(super) fn unmuted() -> AudioProcessingSettingsHandle {
+        AudioProcessingSettingsHandle::new(AudioProcessingSettings::default())
+    }
+
+    /// The microphone switched to has its queue filled before it is heard: a mute
+    /// covers that sound too.
+    #[test]
+    fn a_mute_covers_the_microphone_that_is_switched_to() {
+        let settings = AudioProcessingSettingsHandle::new(AudioProcessingSettings {
+            muted: true,
+            ..AudioProcessingSettings::default()
+        });
+        // The switch is 10 ms after the epoch, and the sound 10 ms after that.
+        let end = Instant::now();
+        let epoch = end - Duration::from_millis(30);
+        settings.update(AudioProcessingSettings::default());
+        for (settings, heard) in [(settings, 0.0), (unmuted(), 0.7)] {
+            let (mut handoff, sender) = handoff(epoch, 0, epoch);
+            let mut packet = frame(0.7, 480);
+            packet.captured_at = end;
+            sender.send(packet).unwrap();
+            handoff.poll(epoch, end, &settings);
+            let queued: Vec<f32> = handoff
+                .pcm
+                .packets
+                .iter()
+                .flat_map(|packet| packet.samples.iter().copied())
+                .collect();
+            assert_eq!(queued.len(), 960);
+            assert!(queued.iter().all(|sample| *sample == heard), "{heard}");
+        }
+    }
+
     fn handoff(
         epoch: Instant,
         cursor: u64,
@@ -11388,7 +11441,7 @@ mod tests {
                 // The buffer came 9 ms before the pass that picks it up.
                 packet.captured_at = now - Duration::from_millis(9 + reported_ms);
                 sender.send(packet).unwrap();
-                handoff.poll(epoch, now);
+                handoff.poll(epoch, now, &unmuted());
                 match handoff.action(cursor_at(now), now, false) {
                     HandoffAction::Continue => {}
                     HandoffAction::RampOld => handoff.old_ramped_down = true,
@@ -11452,7 +11505,7 @@ mod tests {
         second.timestamp_micros = 21_250;
         second.captured_at = epoch + Duration::from_nanos(1_520 * 1_000_000_000 / 48_000);
         sender.send(second).unwrap();
-        handoff.poll(epoch, epoch + Duration::from_millis(35));
+        handoff.poll(epoch, epoch + Duration::from_millis(35), &unmuted());
         assert!(handoff.ready());
         assert_eq!(handoff.pcm.counters.discarded_frames, 240);
         assert!(handoff.pcm.packets.iter().all(|packet| packet.start >= 960));
@@ -11491,7 +11544,7 @@ mod tests {
         let (mut handoff, sender) = handoff(epoch, 0, epoch);
         handoff.pcm.push(1, 480, frame(0.7, 480));
         drop(sender);
-        handoff.poll(epoch, epoch);
+        handoff.poll(epoch, epoch, &unmuted());
         assert_eq!(handoff.action(0, epoch, false), HandoffAction::Cancel);
         assert_eq!(handoff.action(0, epoch, true), HandoffAction::Cancel);
         assert_eq!(
@@ -17423,10 +17476,15 @@ mod mix_tests {
         camera: Vec<f32>,
         screen: Vec<f32>,
         taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
+        /// When the bus had been asked to stop.
+        asked: Instant,
         /// From Stop until the bus was gone.
         took: Duration,
-        /// When both sources had handed over the sound of the traced window.
-        delivered: Option<Instant>,
+        /// When the first and the second source had handed over the sound of the
+        /// traced window.
+        delivered: Option<(Instant, Instant)>,
+        /// When the mix went on without the main recording.
+        main_left: Option<Instant>,
     }
 
     impl SeparateFilesBus {
@@ -17529,26 +17587,33 @@ mod mix_tests {
 
         fn stop_at(self, stop: Instant) -> SeparateFiles {
             self.bus.session.request_stop_at(stop);
+            let asked = Instant::now();
             drop(self.bus.session);
             let took = stop.elapsed();
             println!("the bus was gone {took:?} after Stop");
             assert!(self.taps.iter().all(|tap| tap.sound_ended()));
             self.taps.close_all();
-            let delivered = self.bus.observation.as_deref().and_then(delivered_by);
+            let observation = self.bus.observation.as_deref();
+            let delivered = observation.and_then(delivered_by);
+            let main_left = observation.and_then(|seen| seen.lock().unwrap().main_left);
             SeparateFiles {
                 main: decode(&self.bus.reader.join().unwrap()),
                 camera: decode(&self.camera.join().unwrap()),
                 screen: decode(&self.screen.join().unwrap()),
                 taps: self.taps,
+                asked,
                 took,
                 delivered,
+                main_left,
             }
         }
     }
 
-    /// When the later of the two sources had handed over the sound of the traced
-    /// window. `None` when one never did.
-    fn delivered_by(observation: &std::sync::Mutex<MixTestObservation>) -> Option<Instant> {
+    /// When the first and the second of the two sources had handed over the sound
+    /// of the traced window. `None` when one never did.
+    fn delivered_by(
+        observation: &std::sync::Mutex<MixTestObservation>,
+    ) -> Option<(Instant, Instant)> {
         let observation = observation.lock().unwrap();
         let trace = observation.trace.as_ref()?;
         let sent = |role| {
@@ -17559,28 +17624,39 @@ mod mix_tests {
                 })
                 .and_then(|(_, record)| record.post_send_us)
         };
-        let latest = sent(0)?.max(sent(1)?);
-        Some(observation.epoch + Duration::from_micros(latest))
+        let at = |sent: u64| observation.epoch + Duration::from_micros(sent);
+        let (microphone, system) = (at(sent(0)?), at(sent(1)?));
+        Some((microphone.min(system), microphone.max(system)))
     }
 
     impl SeparateFiles {
-        /// Past the system slot's start, every sample up to `end` is its own.
         fn assert_whole(&self, end: usize) {
+            self.whole(end)
+                .unwrap_or_else(|missing| panic!("{missing}"));
+        }
+
+        /// Past the system slot's start, every sample up to `end` is its own.
+        fn whole(&self, end: usize) -> Result<(), String> {
             type Placed = fn(usize) -> (f32, f32);
             let files: [(&str, &[f32], Placed); 2] = [
                 ("Camera", &self.camera, placed_microphone),
                 ("Screen", &self.screen, placed_system),
             ];
             for (name, samples, placed) in files {
-                assert!(samples.len() / 2 >= end, "{name}: {}", samples.len() / 2);
+                if samples.len() / 2 < end {
+                    return Err(format!("{name} ends at {} of {end}", samples.len() / 2));
+                }
                 for position in 36_000..end {
                     let (got, wanted) = (samples[position * 2], placed(position).0);
-                    assert!(
-                        (got - wanted).abs() < 1.0e-5,
-                        "{name} at {position} of {end}: {got}, not {wanted}"
-                    );
+                    let same = (got - wanted).abs() < 1.0e-5;
+                    if !same {
+                        return Err(format!(
+                            "{name} at {position} of {end}: {got}, not {wanted}"
+                        ));
+                    }
                 }
             }
+            Ok(())
         }
     }
 
@@ -17590,12 +17666,15 @@ mod mix_tests {
 
     /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
     /// The buffer that covers Stop arrives 20 ms later still, 20 ms before the
-    /// mix stops waiting for it. A busy computer can hand it over later than
-    /// that. Such a run shows nothing, so it is made again, never passed.
+    /// mix stops waiting for it. On a busy computer Stop itself can come after the
+    /// main FFmpeg left, which rightly ends the mix. The sound can come too late
+    /// and be missing, or the mix can see only after it that the main FFmpeg left.
+    /// Such a run shows nothing, so it is made again, never passed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
         const PACKET: usize = 2_400;
-        const ATTEMPTS: usize = 5;
+        const ATTEMPTS: usize = 10;
+        const LEAVES_AFTER: Duration = Duration::from_millis(20);
         let stop_sample = 40 * PACKET + 480;
         let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
         for attempt in 1..=ATTEMPTS {
@@ -17612,15 +17691,32 @@ mod mix_tests {
             run.until(stop).await;
             let written = run.bus.session.switch_handle();
             let files = run.stop_at(stop);
-            // Whenever the sound came: the mix must not give up on it sooner.
-            assert!(files.took >= STOP_DRAIN_ARRIVAL, "{:?}", files.took);
-            let in_time = |at: Instant| at < stop + STOP_DRAIN_ARRIVAL;
-            if !files.delivered.is_some_and(in_time) {
-                let after = files.delivered.map(|at| at.duration_since(stop));
-                println!("attempt {attempt} shows nothing: sound handed over {after:?} after Stop");
+            if files.asked >= stop + LEAVES_AFTER {
+                let late = files.asked.duration_since(stop);
+                println!("attempt {attempt} shows nothing: Stop came {late:?} late");
                 continue;
             }
-            files.assert_whole(stop_sample);
+            // Whenever the sound came: the mix must not give up on it sooner.
+            assert!(files.took >= STOP_DRAIN_ARRIVAL, "{:?}", files.took);
+            let (first, last) = files.delivered.unzip();
+            let left = files.main_left;
+            let after_stop = |at: Option<Instant>| at.map(|at| at.duration_since(stop));
+            println!(
+                "attempt {attempt}: main recording gone {:?} after Stop, sound handed over {:?} and {:?}",
+                after_stop(left),
+                after_stop(first),
+                after_stop(last)
+            );
+            if let Err(missing) = files.whole(stop_sample) {
+                let in_time = last.is_some_and(|at| at < stop + STOP_DRAIN_ARRIVAL);
+                assert!(!in_time, "{missing}");
+                println!("shows nothing: the sound came late, {missing}");
+                continue;
+            }
+            if left.is_none() || first <= left {
+                println!("shows nothing: the sound came before the main recording was gone");
+                continue;
+            }
             assert!(
                 files.main.len() / 2 < stop_sample,
                 "the main file ended before the mix reached Stop: {}",
@@ -17643,7 +17739,7 @@ mod mix_tests {
             );
             return;
         }
-        panic!("in {ATTEMPTS} attempts this computer never handed the sound over in time");
+        panic!("{ATTEMPTS} attempts on this computer showed nothing");
     }
 
     /// The main FFmpeg takes no sound when Stop comes, so the mix runs out of
@@ -17795,6 +17891,7 @@ mod mix_tests {
             &mut None,
             0,
             placement,
+            &super::tests::unmuted(),
             || microphone_delay,
             &AudioCaptureStats::default(),
             &AudioCaptureStats::default(),
@@ -18175,6 +18272,210 @@ mod mix_tests {
             assert_eq!(heard(&files.camera), 0, "drained: {drained}");
             let system = heard(&files.screen);
             assert_eq!(system > 0, !drained, "drained: {drained}, {system}");
+        }
+    }
+
+    /// A session with every place the microphone goes to at once: the main
+    /// sound, which the recording, the streams and the clips share, the Camera
+    /// file and the captions.
+    struct MuteCase {
+        /// How long the main FFmpeg takes no sound; the mutes fall in that time.
+        pause: Duration,
+        starts_muted: bool,
+        /// Each mute: the time before it and its length, in ms.
+        mutes: &'static [(u64, u64)],
+        noise_suppression: crate::protocol::MicrophoneNoiseSuppression,
+        microphone: fn(usize) -> (f32, f32),
+    }
+
+    /// What the files and the captions got of a session with mutes.
+    struct MutedSound {
+        /// From when to when it was muted.
+        mutes: Vec<std::ops::Range<usize>>,
+        places: [(&'static str, Vec<f32>); 3],
+        screen: Vec<f32>,
+        end: usize,
+    }
+
+    impl MuteCase {
+        const PAUSE_AT: usize = 72_000;
+
+        fn new(pause_ms: u64, mutes: &'static [(u64, u64)]) -> Self {
+            Self {
+                pause: Duration::from_millis(pause_ms),
+                starts_muted: false,
+                mutes,
+                noise_suppression: Default::default(),
+                microphone: placed_microphone,
+            }
+        }
+
+        async fn run(self) -> MutedSound {
+            let settings = |muted| AudioProcessingSettings {
+                muted,
+                noise_suppression: self.noise_suppression,
+                ..AudioProcessingSettings::default()
+            };
+            let run = SeparateFilesBus::start_with(
+                settings(self.starts_muted),
+                self.microphone,
+                480,
+                (Self::PAUSE_AT, self.pause),
+                SYSTEM_AUDIO_PLAYOUT_DELAY,
+            )
+            .await;
+            let captions = Arc::new(std::sync::Mutex::new(Vec::<(u64, Vec<f32>)>::new()));
+            let heard = captions.clone();
+            let observer: CaptionObserver = Arc::new(move |frame: &AudioFrame| {
+                let chunk = (frame.timestamp_micros, frame.samples.clone());
+                heard.lock().unwrap().push(chunk);
+            });
+            let session = &run.bus.session;
+            session.handle.shared.lock().unwrap().caption_observer = Some(observer);
+            run.bus.wait_for_frames(Self::PAUSE_AT).await;
+            // The pipe is full by now when the reader pauses.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let mut from = self.starts_muted.then_some(0);
+            let mut mutes = Vec::new();
+            let mut written = 0;
+            for (before, length) in self.mutes {
+                // A session that starts muted has its first mute already.
+                let on = from.take();
+                if on.is_none() {
+                    tokio::time::sleep(Duration::from_millis(*before)).await;
+                    session.update_processing_settings(settings(true));
+                }
+                let on = on.unwrap_or_else(|| sample_at(run.epoch, Instant::now()) + 1);
+                tokio::time::sleep(Duration::from_millis(*length)).await;
+                written = *run.bus.progress.borrow();
+                let off = sample_at(run.epoch, Instant::now());
+                session.update_processing_settings(settings(false));
+                mutes.push(on..off);
+            }
+            let last = mutes.last().unwrap().end;
+            println!("muted {mutes:?}, {written} written at the end");
+            if !self.pause.is_zero() {
+                let waited = if self.starts_muted {
+                    last
+                } else {
+                    mutes[0].start
+                };
+                assert!(written < waited, "the reader still paused: {written}");
+            }
+            // Well past the pause and the mix's delay.
+            let end = last + 72_000;
+            run.bus.wait_for_frames(end).await;
+            let files = run.stop_at(Instant::now());
+            // What the main sound has beside the system sound.
+            let main = files.main.chunks_exact(2).enumerate();
+            let main: Vec<f32> = main
+                .map(|(at, frame)| frame[0] - files.screen.get(at * 2).unwrap_or(&0.0))
+                .collect();
+            let mut captioned = vec![0.0; main.len()];
+            for (at_micros, samples) in captions.lock().unwrap().iter() {
+                let at = (at_micros * 48 / 1_000) as usize;
+                for (offset, frame) in samples.chunks_exact(2).enumerate() {
+                    if let Some(sample) = captioned.get_mut(at + offset) {
+                        *sample = frame[0];
+                    }
+                }
+            }
+            let camera = files.camera.chunks_exact(2).map(|frame| frame[0]).collect();
+            MutedSound {
+                mutes,
+                places: [("main", main), ("Camera", camera), ("captions", captioned)],
+                screen: files.screen,
+                end,
+            }
+        }
+    }
+
+    impl MutedSound {
+        /// Nothing captured during a mute is anywhere, the microphone is back
+        /// after the last one, and the system sound never was muted.
+        fn assert_silent_while_muted(&self) {
+            let mut faults = Vec::new();
+            for (name, samples) in &self.places {
+                for mute in &self.mutes {
+                    let heard = mute.clone().filter(|at| samples[*at].abs() > 1.0e-4);
+                    let heard = heard.count();
+                    if heard > 0 {
+                        faults.push(format!("{name}: {heard} of {} frames", mute.len()));
+                    }
+                }
+                // Its own sample at its own place, not merely some sound.
+                let after = self.mutes.last().unwrap().end + 4_800..self.end - 4_800;
+                let back =
+                    after.filter(|at| (samples[*at] - placed_microphone(*at).0).abs() < 1.0e-4);
+                let back = back.count();
+                if back < 48_000 {
+                    faults.push(format!("{name}: only {back} frames after the mute"));
+                }
+            }
+            for mute in &self.mutes {
+                let from = mute.start.max(36_000);
+                let own = |at: &usize| (self.screen[at * 2] - placed_system(*at).0).abs() < 1.0e-4;
+                let system = (from..mute.end).filter(own).count();
+                if system * 10 < (mute.end - from) * 9 {
+                    faults.push(format!("{system} system frames in {mute:?}"));
+                }
+            }
+            assert!(faults.is_empty(), "{faults:#?}");
+        }
+    }
+
+    /// A mute covers the microphone sound captured while it was on, whenever the
+    /// mix gets to write it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mute_covers_the_sound_captured_while_it_was_on() {
+        let sound = MuteCase::new(0, &[(0, 300)]).run().await;
+        sound.assert_silent_while_muted();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mute_covers_its_sound_while_the_output_pauses() {
+        let sound = MuteCase::new(800, &[(0, 300)]).run().await;
+        sound.assert_silent_while_muted();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn short_mutes_in_a_row_each_cover_their_sound() {
+        for pause in [0, 800] {
+            let mutes = &[(0, 60), (70, 5), (70, 60), (70, 60)];
+            let sound = MuteCase::new(pause, mutes).run().await;
+            sound.assert_silent_while_muted();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_that_starts_muted_stays_silent_until_it_is_unmuted() {
+        for pause in [0, 800] {
+            let mut case = MuteCase::new(pause, &[(0, 300)]);
+            case.starts_muted = true;
+            case.run().await.assert_silent_while_muted();
+        }
+    }
+
+    /// Noise reduction hears nothing of a mute either, so nothing of it is left
+    /// in what it makes of the sound around it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn noise_reduction_leaves_nothing_of_a_muted_sound() {
+        // Sound only from 1.75 s to 1.95 s, while the output pauses.
+        let microphone = |position: usize| match position {
+            84_000..93_600 => placed_microphone(position * 9),
+            _ => (0.0, 0.0),
+        };
+        let mut case = MuteCase::new(800, &[(0, 300)]);
+        case.starts_muted = true;
+        case.noise_suppression = crate::protocol::MicrophoneNoiseSuppression::Rnnoise;
+        case.microphone = microphone;
+        let sound = case.run().await;
+        assert!(sound.mutes[0].end > 93_600, "{:?}", sound.mutes);
+        for (name, samples) in &sound.places {
+            let loudest = samples[..sound.end]
+                .iter()
+                .fold(0.0_f32, |loudest, sample| loudest.max(sample.abs()));
+            assert!(loudest < 1.0e-4, "{name}: {loudest}");
         }
     }
 
