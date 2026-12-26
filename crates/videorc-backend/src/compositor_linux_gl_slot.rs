@@ -6,10 +6,10 @@
 //! ones in a row, or two seconds of good ones once it was seen to be slow.
 //! Nothing here waits on the drawing thread unless the chip is the one drawing.
 //!
-//! A chip that answers too slowly once is left at once, as a recording cannot
-//! wait for it, and the processor draws until the run ends. Trying it again
-//! after a pause is written and tested here, but switched off, see
-//! [`LinuxGlCompositorSlot::comes_back`].
+//! A chip that answers far too slowly once, or slowly three times in a second,
+//! is left at once, as a recording cannot wait for it, and the processor draws
+//! until the run ends. Trying it again after a pause is written and tested
+//! here, but switched off, see [`LinuxGlCompositorSlot::comes_back`].
 
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -20,9 +20,9 @@ use super::{
     source_frame_is_too_stale,
 };
 use crate::linux_gl_compositor::{
-    ChipLimit, ChipLoss, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
-    GpuLayer, LinuxGlCompositor, OpenFailure, PRACTICE_LIMIT, PRACTICE_SLOW, PracticeNews,
-    PracticeOutcome, releases,
+    COMMAND_TIMEOUT, ChipLimit, ChipLoss, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest,
+    GpuFallbackReason, GpuLayer, LinuxGlCompositor, OpenFailure, PRACTICE_LIMIT, PRACTICE_SLOW,
+    PracticeNews, PracticeOutcome, releases,
 };
 use crate::screen_privacy::ScreenPrivacyView;
 
@@ -56,6 +56,13 @@ const GREEN_SCREEN: Duration = Duration::from_millis(100);
 /// Shown pictures in a row that took the chip longer than a frame lasts,
 /// before another scene is a reason to compare it with the processor again.
 const SLOW_PICTURES: u32 = 3;
+/// A chip that others keep busy is left before a recording shows it: when one
+/// picture has to wait this long, or at the third one within a second that
+/// took longer than two frames last. A chip that needs 100 ms for every
+/// picture stayed under all other limits: ten pictures a second, for as long
+/// as the other program ran (26 Dec 2026).
+const MAY_WAIT: Duration = Duration::from_millis(150);
+const LATE_WITHIN: Duration = Duration::from_secs(1);
 /// The pauses after one loss, a second, and so on, if the chip comes back.
 const PAUSES: [Duration; 6] = [
     Duration::from_secs(10),
@@ -306,6 +313,11 @@ enum ChipState<W> {
         /// The scene it draws, and how many pictures of it in a row were slow.
         scene: SceneShape,
         slow: u32,
+        /// The processor was seen to need longer than a frame here, without a
+        /// green screen: leaving the chip early would help nobody.
+        processor_slow: bool,
+        /// When the last two late pictures were shown, the older one first.
+        late: [Option<Instant>; 2],
         owes_clear: bool,
     },
     /// Lost. Tried again then, if it comes back at all.
@@ -649,7 +661,10 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 "Linux compositor using hardware EGL/GLES"
             ),
         }
+        let green_screen = warming.scene.1.iter().any(|layer| layer.3.is_some());
         self.state = ChipState::On {
+            processor_slow: !green_screen && warming.processor_took.time > self.good_under * 2,
+            late: [None; 2],
             worker: warming.worker,
             since: now,
             pictures: 0,
@@ -903,14 +918,16 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     slot.compare_again(now, canvas, &layers);
     let green_screen = has_green_screen(&layers);
     let privacy_generation = slot.privacy_generation;
-    let (worker, pictures, slow, scene) = match &mut slot.state {
+    let (worker, pictures, slow, scene, processor_slow, late) = match &mut slot.state {
         ChipState::On {
             worker,
             pictures,
             slow,
             scene,
+            processor_slow,
+            late,
             ..
-        } => (worker, pictures, slow, scene),
+        } => (worker, pictures, slow, scene, *processor_slow, late),
         ChipState::Warming(_) => {
             slot.practise(now, canvas, layers);
             return slot.meanwhile(now, green_screen);
@@ -918,7 +935,7 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         _ => return slot.meanwhile(now, green_screen),
     };
     *scene = scene_shape(canvas, &layers);
-    let Some(request) = GpuCompositeRequest::scene(
+    let Some(mut request) = GpuCompositeRequest::scene(
         canvas,
         layers,
         privacy_generation,
@@ -926,6 +943,13 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         bytes,
     ) else {
         return LinuxGlComposeOutcome::UseCpu;
+    };
+    // A green screen takes the processor longer than most late pictures.
+    let leaves_early = !green_screen && !processor_slow;
+    request.may_wait = if leaves_early {
+        MAY_WAIT
+    } else {
+        COMMAND_TIMEOUT
     };
     match worker.composite(request) {
         Ok(output) => {
@@ -936,6 +960,15 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
                 true => *slow + 1,
                 false => 0,
             };
+            let took = Duration::from_micros(took);
+            if leaves_early && took > frame_interval * 2 {
+                let [older, newer] = *late;
+                *late = [newer, Some(now)];
+                if older.is_some_and(|at| now.saturating_duration_since(at) <= LATE_WITHIN) {
+                    // This one is there and is shown. The next is the processor's.
+                    slot.lose(now, ChipLoss::new(ChipLimit::Late, took));
+                }
+            }
             LinuxGlComposeOutcome::Composed(output)
         }
         Err((reason, recycled)) => {

@@ -44,6 +44,8 @@ struct Chip {
     now: Option<Instant>,
     /// What the chip says a shown picture took.
     picture_takes: Duration,
+    /// How long the last shown picture might have waited.
+    may_wait: Duration,
 }
 
 /// Where the answer to one opening goes, and its first round.
@@ -81,6 +83,7 @@ impl ChipWorker for FakeWorker {
             return Err((GpuFallbackReason::ContextLost, None));
         }
         chip.pictures.push(request.privacy_generation);
+        chip.may_wait = request.may_wait;
         let mut i420 = request.output_i420;
         i420.fill(CHIP);
         Ok(GpuCompositeOutput {
@@ -958,8 +961,8 @@ fn a_green_screen_is_compared_with_a_time_the_processor_really_took() {
 fn a_chip_that_draws_slowly_is_compared_again_for_another_scene() {
     // (a shown picture, a practice picture of the other scene, who draws it)
     for (shown, practice, drawn) in [
-        (ms(190), ms(45), Drawn::Processor),
-        (ms(190), ms(4), Drawn::Chip),
+        (ms(60), ms(45), Drawn::Processor),
+        (ms(60), ms(4), Drawn::Chip),
         (ms(20), ms(45), Drawn::Chip),
     ] {
         let mut run = Loop::on_the_chip();
@@ -1150,4 +1153,61 @@ fn a_worker_with_nothing_to_practise_on_forgets_what_it_drew() {
     let used = (0..5).any(|_| run.tick() == Drawn::Chip);
     assert!(used, "the chip never took over");
     assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 0));
+}
+
+/// Shown pictures that take `takes` ms, one a tick. Who drew each, as far as
+/// the first one that is not the chip's.
+fn shown(run: &mut Loop, takes: &[u64]) -> usize {
+    let on_the_chip = |took: &&u64| {
+        run.bench.chip().picture_takes = ms(**took);
+        run.tick() == Drawn::Chip
+    };
+    takes.iter().take_while(on_the_chip).count()
+}
+
+#[test]
+fn a_chip_that_is_late_three_times_in_a_second_is_left() {
+    // The third is still shown.
+    let mut run = Loop::on_the_chip();
+    assert_eq!(shown(&mut run, &[4, 100, 4, 67, 100, 4, 4]), 5);
+    assert!(run.slot.is_resting());
+    assert_eq!(run.bench.chip().abandoned, 1);
+    assert_eq!(run.tick(), Drawn::Fallback);
+
+    // Two in a second and one after it, again and again.
+    let mut run = Loop::on_the_chip();
+    let mut takes = vec![100, 100];
+    takes.extend([4; 30]);
+    let takes = takes.repeat(5);
+    assert_eq!(shown(&mut run, &takes), takes.len());
+    // Slow, but no later than two frames.
+    assert_eq!(shown(&mut run, &[66; 100]), 100);
+}
+
+#[test]
+fn a_chip_is_not_left_early_where_the_processor_is_slow() {
+    let mut plain = Loop::on_the_chip();
+    assert_eq!(shown(&mut plain, &[4]), 1);
+    assert_eq!(plain.bench.chip().may_wait, MAY_WAIT);
+
+    // It needed longer than a frame for this scene.
+    let mut slow = Loop::new();
+    assert_eq!(slow.tick_drawn_in(ms(40)), Drawn::Processor);
+    slow.opens_and_takes_over();
+
+    let mut green = green_screen();
+    assert_eq!(green.tick(), Drawn::Nothing);
+    green.bench.answer_opening(Ok(()));
+    while green.tick() != Drawn::Chip {}
+
+    for run in [&mut slow, &mut green] {
+        assert_eq!(shown(run, &[190; 60]), 60);
+        assert_eq!(run.bench.chip().may_wait, COMMAND_TIMEOUT);
+    }
+
+    // The green screen goes: a plain scene is left early again.
+    assert_eq!(shown(&mut green, &[4]), 1);
+    let plain = Loop::new();
+    (green.scene, green.camera) = (plain.scene, None);
+    assert_eq!(shown(&mut green, &[100; 60]), 3);
 }

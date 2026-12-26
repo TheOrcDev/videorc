@@ -1,6 +1,7 @@
 //! Headless GLES scene compositor. All GL names, mappings and fences live on
 //! one thread. Row zero in every texture represents the top of the picture,
 //! including in clip space (logical top maps to GL's bottom at every pass).
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -222,6 +223,9 @@ pub(crate) struct GpuCompositeRequest {
     /// Match the CPU scene blit's pixel origins, alpha threshold and co-sited chroma.
     pub(crate) cpu_scene_sampling: bool,
     pub(crate) privacy_generation: u64,
+    /// How long all waits for the chip inside this picture may take together,
+    /// if it is shown.
+    pub(crate) may_wait: Duration,
     pub(crate) output_i420: Vec<u8>,
     pub(crate) output_preview_bgra: Option<Vec<u8>>,
 }
@@ -249,6 +253,7 @@ impl GpuCompositeRequest {
             preview_size: None,
             cpu_scene_sampling: true,
             privacy_generation,
+            may_wait: COMMAND_TIMEOUT,
             output_i420: std::mem::take(bytes),
             output_preview_bgra: None,
         })
@@ -267,7 +272,7 @@ pub(crate) struct GpuCompositeOutput {
 }
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
-const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 const FENCE_TIMEOUT: Duration = Duration::from_millis(250);
 /// Time for practice pictures before the chip rests: for one that does not
 /// come, and for slow ones together.
@@ -504,10 +509,13 @@ pub(crate) fn leave_no_probe_behind() {
 /// Which limit the graphics chip passed, as the log names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChipLimit {
-    /// One wait inside a picture that is shown ([`FENCE_TIMEOUT`]).
+    /// The waits inside a picture that is shown: one of them
+    /// ([`FENCE_TIMEOUT`]), or all ([`GpuCompositeRequest::may_wait`]).
     Wait,
     /// A whole picture ([`COMMAND_TIMEOUT`]).
     Picture,
+    /// None by itself, but several shown pictures were late.
+    Late,
     /// Opening a worker ([`STARTUP_TIMEOUT`]).
     Start,
     /// Practice pictures of a worker that is not used yet ([`PRACTICE_LIMIT`]).
@@ -521,6 +529,7 @@ impl ChipLimit {
         match self {
             Self::Wait => "wait",
             Self::Picture => "picture",
+            Self::Late => "late",
             Self::Start => "start",
             Self::Practice => "practice",
             Self::Error => "error",
@@ -607,9 +616,13 @@ fn practice_outcome(drawn: Result<(), RenderFault>, took: Duration) -> PracticeO
 /// How long a picture may wait for the chip.
 #[derive(Clone, Debug)]
 enum ChipWait {
-    /// One that is shown: [`FENCE_TIMEOUT`] for a wait, as a recording cannot
-    /// wait for it.
-    Shown,
+    /// One that is shown: [`FENCE_TIMEOUT`] for a wait, and a limit for all of
+    /// them, as a recording cannot wait for it. Only waiting counts: a thread
+    /// that gets no core says nothing about the chip.
+    Shown {
+        may_wait: Duration,
+        waited: Cell<Duration>,
+    },
     /// A practice picture: until [`PRACTICE_LIMIT`] after it was handed over,
     /// all its waits together, or until its worker is let go: the engine may
     /// be ending, and waits for its sentinel ([`leave_no_probe_behind`]).
@@ -620,18 +633,31 @@ enum ChipWait {
 }
 
 impl ChipWait {
+    fn shown(may_wait: Duration) -> Self {
+        Self::Shown {
+            may_wait,
+            waited: Cell::default(),
+        }
+    }
+
     /// Ask `wait` for one slice after the other until the chip is done or the
     /// time is up.
     fn run(&self, mut wait: impl FnMut(Duration) -> u32) -> Result<(), RenderFault> {
         let started = Instant::now();
         loop {
             let slice = match self {
-                Self::Shown => FENCE_TIMEOUT,
+                Self::Shown { may_wait, waited } => {
+                    may_wait.saturating_sub(waited.get()).min(FENCE_TIMEOUT)
+                }
                 Self::Practice { asked_at, .. } => PRACTICE_LIMIT
                     .saturating_sub(asked_at.elapsed())
                     .min(PRACTICE_SLICE),
             };
-            match wait(slice) {
+            let status = wait(slice);
+            if let Self::Shown { waited, .. } = self {
+                waited.set(waited.get() + started.elapsed());
+            }
+            match status {
                 glow::ALREADY_SIGNALED | glow::CONDITION_SATISFIED => return Ok(()),
                 glow::TIMEOUT_EXPIRED => {}
                 status => {
@@ -639,7 +665,9 @@ impl ChipWait {
                 }
             }
             let go_on = match self {
-                Self::Shown => false,
+                Self::Shown { waited, .. } => {
+                    return Err(RenderFault::Wait(waited.get()));
+                }
                 Self::Practice { asked_at, let_go } => {
                     !let_go.load(Ordering::Relaxed) && asked_at.elapsed() < PRACTICE_LIMIT
                 }
@@ -1153,12 +1181,11 @@ fn run_worker(
     while let Ok(command) = rx.recv() {
         match command {
             Command::Composite(mut request, reply) => {
-                let result = draw(&mut state, &mut request, ChipWait::Shown).map_err(|fault| {
-                    WorkerFailure {
-                        reason: fault.reason(),
-                        recycled: request.output_i420,
-                        loss: fault.into_loss(),
-                    }
+                let wait = ChipWait::shown(request.may_wait);
+                let result = draw(&mut state, &mut request, wait).map_err(|fault| WorkerFailure {
+                    reason: fault.reason(),
+                    recycled: request.output_i420,
+                    loss: fault.into_loss(),
                 });
                 let lost = matches!(&result, Err(failure) if failure.loss.is_some());
                 let _ = reply.send(result);
@@ -3337,6 +3364,7 @@ mod tests {
             preview_size: preview,
             cpu_scene_sampling: false,
             privacy_generation: generation,
+            may_wait: COMMAND_TIMEOUT,
             output_i420: vec![0xee; 23],
             output_preview_bgra: Some(vec![0xee; 17]),
         }
@@ -3663,7 +3691,8 @@ mod tests {
             }
         };
         let mut slices = Vec::new();
-        let shown = ChipWait::Shown.run(|slice| done_in_the_eighth(&mut slices, slice));
+        let shown =
+            ChipWait::shown(COMMAND_TIMEOUT).run(|slice| done_in_the_eighth(&mut slices, slice));
         assert!(matches!(shown, Err(RenderFault::Wait(_))));
         assert_eq!(slices, [FENCE_TIMEOUT]);
         slices.clear();
@@ -3694,6 +3723,36 @@ mod tests {
         });
         assert!(matches!(refused, Err(RenderFault::Driver(_))));
         assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn the_waits_of_a_shown_picture_share_one_limit() {
+        let limit = Duration::from_millis(150);
+        let wait = ChipWait::shown(limit);
+        wait.run(|slice| {
+            assert_eq!(slice, limit);
+            thread::sleep(Duration::from_millis(40));
+            glow::CONDITION_SATISFIED
+        })
+        .unwrap();
+        // The thread gets no core for a while: that is not the chip's.
+        thread::sleep(Duration::from_millis(60));
+        let late = wait.run(|slice| {
+            assert!(slice <= Duration::from_millis(110), "{slice:?}");
+            thread::sleep(slice);
+            glow::TIMEOUT_EXPIRED
+        });
+        let Err(RenderFault::Wait(waited)) = late else {
+            panic!("over the limit: {late:?}");
+        };
+        // Both waits, not the last one alone.
+        assert!(waited >= limit, "{waited:?}");
+        // The limit is used up, and the chip is done: no loss.
+        wait.run(|slice| {
+            assert_eq!(slice, Duration::ZERO);
+            glow::ALREADY_SIGNALED
+        })
+        .unwrap();
     }
 
     #[test]
