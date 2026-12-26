@@ -18,7 +18,7 @@ export const RECORDING_DEGRADED_CODE = 'recording-degraded'
 export const SOUND_MISSING_CODE = 'sound-missing'
 /**
  * Windows (plan 065): the capture worker could not open the microphone, so the
- * session records it directly and it can't be swapped until the session ends.
+ * session opened it another way and it can't be swapped until the session ends.
  */
 export const MICROPHONE_CAPTURE_WORKER_FALLBACK_CODE = 'microphone-capture-worker-fallback'
 /** The selected microphone could not be opened at all; the session records silence. */

@@ -535,7 +535,7 @@ fn pin_direct_pulse_microphone(command: &mut Command, microphone: Option<&Microp
 
 fn worker_microphone_fallback_message(reason: &str) -> String {
     format!(
-        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it ({reason}), so Videorc is recording it directly."
+        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it ({reason}), so Videorc opened it another way."
     )
 }
 

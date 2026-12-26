@@ -38,6 +38,12 @@ fn length(frames: u64) -> Duration {
     Duration::from_nanos((u128::from(frames) * 1_000_000_000 / 48_000) as u64)
 }
 
+/// `by` before `at`, or `at` itself where the system's clock does not go back
+/// that far (it began with the computer).
+fn before(at: Instant, by: Duration) -> Instant {
+    at.checked_sub(by).unwrap_or(at)
+}
+
 fn frames_in(time: Duration) -> u64 {
     (time.as_nanos() * 48_000 / 1_000_000_000) as u64
 }
@@ -112,16 +118,17 @@ impl ArrivalClock {
         // Sooner than ever: the origin was late. Later: a device clock may be
         // slow, by as much as the mix follows.
         let step = length(frames as u64) / 1_000;
-        origin -= end.saturating_duration_since(arrival);
+        origin = before(origin, end.saturating_duration_since(arrival));
         origin += lag.min(step);
         if self.mix_origin.saturating_duration_since(origin) > OFF_TIME {
             // The arrivals so far were late and the count runs ahead of them.
             // Without this piece, what follows was captured later by its length.
             self.count = start;
             self.origin = Some(origin + length(frames as u64));
+            self.late = None;
             return None;
         }
-        self.mix_origin = origin.clamp(self.mix_origin - step, self.mix_origin + step);
+        self.mix_origin = origin.clamp(before(self.mix_origin, step), self.mix_origin + step);
         self.origin = Some(origin);
         if self.held.is_some_and(|(_, until)| arrival > until) {
             self.held = None;
@@ -138,7 +145,7 @@ impl ArrivalClock {
             timestamp_micros: (start + self.moved) * 1_000_000 / 48_000,
             captured_at: (origin + length(self.count)).min(arrival),
             within: (
-                (oldest + length(start)).min(arrival) - TRANSIT_AT_MOST,
+                before((oldest + length(start)).min(arrival), TRANSIT_AT_MOST),
                 arrival,
             ),
         })
@@ -156,7 +163,7 @@ impl ArrivalClock {
         if arrival.saturating_duration_since(first) < SETTLING {
             return;
         }
-        let of = |&(count, arrival): &(u64, Instant)| arrival - length(count);
+        let of = |&(count, arrival): &(u64, Instant)| before(arrival, length(count));
         let origin = self.settling.iter().map(of).min().expect("just pushed");
         self.age = self
             .settling

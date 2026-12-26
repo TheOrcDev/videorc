@@ -2286,7 +2286,10 @@ pub async fn prepare_initial_backup(
     failed: &anyhow::Error,
     spent: Duration,
 ) -> anyhow::Result<InitialAudioSource> {
-    if failed.is::<PreparationCleanupPending>() {
+    if failed
+        .chain()
+        .any(|error| error.is::<PreparationCleanupPending>())
+    {
         anyhow::bail!("The capture worker still holds the microphone.");
     }
     let budget = backup_readiness_budget(&device_id, spent)
@@ -4191,7 +4194,7 @@ fn ingest_pending(
                 // However long it now waits: a mute goes by when it was captured.
                 let without_times = frame.captured_within.is_some();
                 if settings.silence_muted(&mut frame) && without_times {
-                    timeline.silenced_to = start + frames;
+                    timeline.silenced_to = timeline.silenced_to.max(start + frames as u64);
                 }
                 match timeline.push_outcome_at(
                     generation,
@@ -11366,7 +11369,8 @@ mod tests {
     #[tokio::test]
     async fn the_backup_never_starts_while_the_worker_is_still_there() {
         let id = crate::linux_pulse_audio::linux_pulse_microphone_id("lab_mic");
-        let failed = anyhow::Error::from(PreparationCleanupPending("It failed.".into()));
+        let failed = anyhow::Error::from(PreparationCleanupPending("It failed.".into()))
+            .context("Microphone opening failed");
         let refused = prepare_initial_backup(id, "/no/ffmpeg".into(), &failed, Duration::ZERO)
             .await
             .err()
