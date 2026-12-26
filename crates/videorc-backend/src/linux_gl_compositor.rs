@@ -367,6 +367,60 @@ impl Drop for WorkerLease {
 
 static COMPOSITOR_CLEANUP: LazyLock<Arc<CleanupTracker>> = LazyLock::new(Default::default);
 
+/// How many workers have a probe sentinel armed: from before the driver is
+/// opened until the first picture, or until the worker is gone.
+#[derive(Debug, Default)]
+struct ArmedProbes {
+    state: Mutex<ArmedState>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ArmedState {
+    armed: usize,
+    ending: bool,
+}
+
+impl ArmedProbes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ArmedState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `None` once the engine is ending: no sentinel is armed any more.
+    fn arm(self: &Arc<Self>) -> Option<Armed> {
+        let mut state = self.lock();
+        if state.ending {
+            return None;
+        }
+        state.armed += 1;
+        Some(Armed(Arc::clone(self)))
+    }
+
+    /// Refuse new ones and wait for the others. False when one is left.
+    fn end(&self, limit: Duration) -> bool {
+        let mut state = self.lock();
+        state.ending = true;
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, limit, |state| state.armed > 0)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.armed == 0
+    }
+}
+
+struct Armed(Arc<ArmedProbes>);
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        self.0.lock().armed -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+static ARMED_PROBES: LazyLock<Arc<ArmedProbes>> = LazyLock::new(Default::default);
+
 /// How often the user got a chip back that was locked out.
 static RELEASES: AtomicU64 = AtomicU64::new(0);
 
@@ -421,6 +475,17 @@ pub(crate) fn try_again() -> std::io::Result<bool> {
     }
 }
 
+/// The last thing the engine does with the chip, after every run has ended. A
+/// probe sentinel that outlives the engine locks the chip out at the next
+/// start, so a worker that is opening or closing gets the time to clear its
+/// own. The end of a run does not wait for that: a run that takes 2 s to end
+/// has the next recording refused.
+pub(crate) fn leave_no_probe_behind() {
+    if !ARMED_PROBES.end(STARTUP_TIMEOUT + TEARDOWN_TIMEOUT) {
+        tracing::warn!("The graphics chip did not answer before the engine ended");
+    }
+}
+
 type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
     Composite(GpuCompositeRequest, mpsc::Sender<CompositeResult>),
@@ -454,14 +519,8 @@ impl LinuxGlCompositor {
         let scene =
             GpuCompositeRequest::scene((1280, 720), Vec::new(), 0, largest, &mut Vec::new())
                 .ok_or(GpuFallbackReason::NoHardware)?;
-        let (reply, rx) = mpsc::channel();
-        let answer = worker
-            .round_trip(STARTUP_TIMEOUT, Command::Composite(scene, reply), rx)
-            .map_err(|_| GpuFallbackReason::ContextLost)?;
-        answer.map(drop).map_err(|(reason, _)| {
-            worker.healthy = false;
-            reason
-        })
+        let answer = worker.composite_within(STARTUP_TIMEOUT, scene);
+        answer.map(drop).map_err(|(reason, _)| reason)
     }
 
     fn start() -> Result<Self, GpuFallbackReason> {
@@ -540,9 +599,17 @@ impl LinuxGlCompositor {
     }
 
     pub(crate) fn composite(&mut self, request: GpuCompositeRequest) -> CompositeResult {
+        self.composite_within(COMMAND_TIMEOUT, request)
+    }
+
+    fn composite_within(
+        &mut self,
+        limit: Duration,
+        request: GpuCompositeRequest,
+    ) -> CompositeResult {
         let (reply, rx) = mpsc::channel();
         let result = self
-            .round_trip(COMMAND_TIMEOUT, Command::Composite(request, reply), rx)
+            .round_trip(limit, Command::Composite(request, reply), rx)
             .map_err(|bytes| (GpuFallbackReason::ContextLost, bytes))?;
         if matches!(result, Err((GpuFallbackReason::ContextLost, _))) {
             self.healthy = false;
@@ -566,13 +633,17 @@ fn run_worker(
         _ => GpuFallbackReason::NoHardware,
     })?;
     let quarantine = compositor_quarantine();
+    let Some(armed) = ARMED_PROBES.arm() else {
+        return Err(GpuFallbackReason::ContextLost); // The engine is ending.
+    };
     let probe = quarantine
         .begin_probe(&node, "linux-gpu-compositor-gles")
         .map_err(|error| {
             tracing::warn!(%error, "Could not arm the compositor probe sentinel");
             GpuFallbackReason::ContextLost
         })?;
-    let mut startup_probe = Some(probe);
+    // In this order: the sentinel is gone before it is said to be.
+    let mut startup_probe = Some((probe, armed));
     let context = HeadlessGlesContext::open(&node.path).map_err(|detail| {
         tracing::warn!(%detail, "Could not open compositor EGL context");
         GpuFallbackReason::NoHardware
@@ -592,10 +663,12 @@ fn run_worker(
             Command::Composite(mut request, reply) => {
                 let result = state.render(&mut request);
                 if result.is_ok()
-                    && let Some(probe) = startup_probe.take()
-                    && let Err(error) = probe.finish()
+                    && let Some((probe, armed)) = startup_probe.take()
                 {
-                    tracing::warn!(%error, "Could not clear the compositor probe sentinel");
+                    if let Err(error) = probe.finish() {
+                        tracing::warn!(%error, "Could not clear the compositor probe sentinel");
+                    }
+                    drop(armed);
                 }
                 let lost = matches!(result, Err(GpuFallbackReason::ContextLost));
                 let result = result.map_err(|reason| (reason, Some(request.output_i420)));
@@ -2343,6 +2416,7 @@ mod tests {
     use crate::color::rgb_to_yuv_video_range_bt709;
     use crate::linux_vaapi::{QuarantineEntry, RenderNodeCandidate};
     use crate::live_background::gl::choose_compositor_node;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn mode_and_preflight() {
@@ -2665,6 +2739,85 @@ mod tests {
             .acquire(Duration::from_secs(1))
             .expect("reopen should succeed after teardown finishes");
         drop(replacement);
+    }
+
+    #[test]
+    fn the_engine_ends_only_once_no_probe_is_armed() {
+        let probes = Arc::new(ArmedProbes::default());
+        // One worker clears its sentinel after 700 ms, one never does.
+        let (slow, stuck) = (probes.arm().unwrap(), probes.arm().unwrap());
+        let cleared = Arc::new(AtomicBool::new(false));
+        let clearing = {
+            let cleared = cleared.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(700));
+                cleared.store(true, Ordering::SeqCst);
+                drop(slow);
+            })
+        };
+        assert!(!probes.end(Duration::from_millis(20)), "both are armed");
+        assert!(probes.arm().is_none(), "an engine that ends arms no more");
+        drop(stuck);
+        assert!(probes.end(Duration::from_secs(20)));
+        assert!(cleared.load(Ordering::SeqCst), "it did not wait");
+        clearing.join().unwrap();
+        // Nothing armed, nothing to wait for.
+        assert!(ArmedProbes::default().end(Duration::ZERO));
+    }
+
+    #[test]
+    fn the_first_picture_of_a_try_may_take_longer_and_an_error_loses_no_worker() {
+        let (commands, rx) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            while let Ok(Command::Composite(request, reply)) = rx.recv() {
+                thread::sleep(COMMAND_TIMEOUT + Duration::from_millis(200));
+                let answer = (GpuFallbackReason::InvalidInput, Some(request.output_i420));
+                let _ = reply.send(Err(answer));
+            }
+        });
+        let mut compositor = LinuxGlCompositor {
+            commands: Some(commands),
+            done: None,
+            worker: Some(worker),
+            teardown_timeout: TEARDOWN_TIMEOUT,
+            max_texture_size: 8,
+            healthy: true,
+        };
+        let frame = || request((1, 1), layer((1, 1), vec![0; 4]), None, 0);
+        assert!(matches!(
+            compositor.composite_within(STARTUP_TIMEOUT, frame()),
+            Err((GpuFallbackReason::InvalidInput, Some(_)))
+        ));
+        // Its end is waited for, and with it the end of its sentinel.
+        assert!(compositor.healthy);
+        assert!(matches!(
+            compositor.composite(frame()),
+            Err((GpuFallbackReason::ContextLost, None))
+        ));
+        assert!(!compositor.healthy);
+    }
+
+    #[test]
+    fn a_worker_is_armed_until_its_first_picture() {
+        let Some(_guard) = hardware_test_guard() else {
+            return;
+        };
+        let armed = || ARMED_PROBES.lock().armed;
+        for draws in [true, false] {
+            assert_eq!(armed(), 0);
+            let mut worker = LinuxGlCompositor::start().unwrap();
+            assert_eq!(armed(), 1);
+            if draws {
+                let picture = request((2, 2), layer((2, 2), vec![0; 16]), None, 0);
+                worker.composite(picture).unwrap();
+                assert_eq!(armed(), 0);
+            }
+            worker.healthy = false; // Nobody waits for its end.
+            drop(worker);
+            let end = COMPOSITOR_CLEANUP.acquire(Duration::from_secs(20));
+            assert!(end.is_some());
+            assert_eq!(armed(), 0);
+        }
     }
 
     fn parity(worker: &mut LinuxGlCompositor, size: Size) {

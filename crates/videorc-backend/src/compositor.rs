@@ -24033,7 +24033,9 @@ mod tests {
             assert!(slot.worker.is_none());
 
             // One press is one try: the next picture opens the chip and counts.
-            let _hardware = crate::linux_gl_compositor::hardware_test_guard();
+            // Without the pin no chip is opened, so there is nothing to guard.
+            let _hardware = std::env::var_os(crate::live_background::gl::COMPOSITOR_DEVICE_PIN)
+                .map(|_| crate::linux_gl_compositor::hardware_test_guard());
             let scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
             let screen = screen_frame(Instant::now());
             let inputs = screen_crop_inputs(&scene, &screen, 16, 8);
