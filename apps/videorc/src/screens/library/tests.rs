@@ -679,7 +679,15 @@ fn an_import_empties_the_search_field(cx: &mut TestAppContext) {
         assert_eq!(page.ui.query, "");
         assert_eq!(page.search.read(cx).value().to_string(), "");
     });
-    assert!(drawn(window, 120), "and the list goes to it");
+    // The row is the selected one, which is drawn out of view too.
+    let imported = row(window, 120).expect("the row is drawn");
+    page.read_with(window, |page, _| {
+        let view = page.scroll.bounds();
+        assert!(
+            imported.top() >= view.top() && imported.bottom() <= view.bottom(),
+            "{imported:?} is not in {view:?}"
+        );
+    });
 }
 
 /// Space on the row at the foot of the view brings in the selection bar, which
