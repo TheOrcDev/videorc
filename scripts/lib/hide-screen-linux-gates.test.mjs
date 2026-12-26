@@ -282,7 +282,11 @@ test('a picture that was gone at the show stays a leak, whatever the window says
     { drawnMs: kept, tick: 3, seenMs: kept + 15 },
     { drawnMs: kept + 60, tick: 4, seenMs: T0 + seen }
   ]
-  assert.match(judgeOutput({ ...leak, shown: said(6990) }).failures.join(), /while it was hidden/)
+  assert.match(
+    judgeOutput({ ...leak, shown: said(6990) }).failures.join(),
+    /1 of 1 .* PROVABLY GONE/
+  )
+  assert.match(judgeOutput(leak).failures.join(), /0 of 1 .* PROVABLY GONE/)
   assert.deepEqual(judgeOutput({ ...leak, shown: said(7010) }).failures, [])
 })
 

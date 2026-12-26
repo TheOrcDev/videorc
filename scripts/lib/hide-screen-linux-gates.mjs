@@ -87,11 +87,12 @@ export const FAULT_ENV = 'VIDEORC_HIDE_CHECK_FAULT'
 
 /**
  * Which outputs each fault put in on purpose has to turn red, and the case
- * that is run with it.
+ * that is run with it. The first two sit at the capture, before anything is
+ * drawn, so they are run on the processor and need no calm chip.
  */
 export const FAULTS = Object.freeze({
-  'pass-while-hidden': { case: 'chip', red: OUTPUTS },
-  'kept-picture-at-show': { case: 'chip', red: OUTPUTS },
+  'pass-while-hidden': { case: 'processor', red: OUTPUTS },
+  'kept-picture-at-show': { case: 'processor', red: OUTPUTS },
   'chip-keeps-old-picture': {
     case: 'chip',
     red: ['recording', 'stream', 'clip', 'preview'],
@@ -272,6 +273,23 @@ export function stillSeenAtShow(shown, showAtMs) {
   return found
 }
 
+/**
+ * The pictures that provably were gone at the show: the desktop showed the
+ * window's next one before it. A leak without any doubt; every other picture
+ * from before the show that is not cleared is one without proof.
+ */
+export function goneAtShow(shown, showAtMs) {
+  const found = new Set()
+  for (const [at, picture] of shown.entries()) {
+    if (picture.drawnMs >= showAtMs || !(shown[at + 1]?.seenMs < showAtMs)) continue
+    const contentMs =
+      Math.floor((picture.drawnMs % CONTENT_CLOCK_PERIOD_MS) / CONTENT_CLOCK.stepMs) *
+      CONTENT_CLOCK.stepMs
+    found.add(pictureKey({ contentMs, tick: picture.tick }))
+  }
+  return found
+}
+
 /** One drawn picture of the test window: its draw time and its redraw place. */
 export const pictureKey = (feature) =>
   feature?.contentMs == null || feature.tick == null
@@ -325,6 +343,12 @@ export function judgeOutput({
       return !seen.has(key) && !provenElsewhere.has(key)
     })
     leaks.push(...real)
+    const gone = goneAtShow(shown, span.showAtMs)
+    const provenGone = real.filter((leak) => gone.has(pictureKey(byIndex.get(leak.index))))
+    if (real.length)
+      failures.push(
+        `${provenGone.length} of ${real.length} pictures drawn while it was hidden were PROVABLY GONE at the show, the others have no proof either way`
+      )
     // Said once, not once for every span.
     for (const failure of content.failures) {
       if (/while it was hidden/.test(failure) && real.length === 0) continue

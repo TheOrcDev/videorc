@@ -22,6 +22,7 @@
 //   --out <dir>         default a new folder in the temporary one
 //   --cases a,b         default all (see HIDE_CASES)
 //   --takes N           takes that have to count, per case (3)
+//   --side <chip|processor>   with --fault: only this one of its takes
 //   --wait-for-chip S   before each take, wait up to S seconds for a graphics chip
 //                       that nobody else uses (0): on a busy one takes miss their moment
 //   --chip-does-not-return   this version stays on the processor after a loss:
@@ -85,6 +86,7 @@ const { values: args } = parseArgs({
     cases: { type: 'string' },
     takes: { type: 'string', default: '3' },
     fault: { type: 'string' },
+    side: { type: 'string' },
     'wait-for-chip': { type: 'string', default: '0' },
     'chip-does-not-return': { type: 'boolean', default: false }
   }
@@ -185,10 +187,13 @@ async function wholeRun() {
 async function faultRun() {
   const plan = FAULTS[args.fault]
   let ok = true
-  for (const processor of plan.greenOnProcessor ? [false, true] : [false]) {
+  const sides = plan.greenOnProcessor ? ['chip', 'processor'] : [plan.case]
+  for (const side of sides.filter((one) => !args.side || one === args.side)) {
+    // Here a fault of the chip has to leave the processor's take green.
+    const processor = plan.greenOnProcessor && side === 'processor'
     let take
     for (let run = 0; run < TRIES; run += 1) {
-      take = await oneTake(processor ? 'processor' : plan.case, run, TRIES)
+      take = await oneTake(side, run, TRIES)
       if (take.moment.hit) break
     }
     const verdict = take.moment.hit
@@ -196,7 +201,7 @@ async function faultRun() {
       : { ok: false, failures: [`the take never counted: ${take.moment.why}`] }
     ok &&= verdict.ok
     console.log(
-      `FAULT ${args.fault}, ${processor ? 'processor' : 'chip'}: ${verdict.ok ? 'as planned' : `NOT AS PLANNED: ${verdict.failures.join('; ')}`}`
+      `FAULT ${args.fault}, ${side}: ${verdict.ok ? 'as planned' : `NOT AS PLANNED: ${verdict.failures.join('; ')}`}`
     )
   }
   console.log('This was the engine with faults in it: no result about a real version.')
