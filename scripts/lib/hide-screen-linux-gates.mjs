@@ -354,6 +354,15 @@ export function stillSeenAtShow(shown, showAtMs) {
 }
 
 /**
+ * Whether the desktop said, for every show, which picture was on the glass at
+ * it, with the window's own numbers, so that a left-out picture is noticed.
+ */
+export const glassKnown = (shown, spans) => {
+  const numbered = shown.filter((picture) => picture.seq != null)
+  return spans.every((span) => stillSeenAtShow(numbered, span.showAtMs).size > 0)
+}
+
+/**
  * The pictures that provably were gone at the show: the desktop showed a later
  * one before it. A leak without any doubt; every other picture from before the
  * show that is not cleared is one without proof.
@@ -552,10 +561,13 @@ function endedEarly(output, failure) {
  * One take: `counts` (its moment was hit and every output was judged clean),
  * or it has to be repeated. A sign of a leak, and an output nobody could
  * judge, is red whatever else happened to the take.
+ * @param {{moment:object, outputs:object, shedAtMs?:number|null, knowsGlass?:boolean}} take
+ *   knowsGlass: see glassKnown; without it no take counts
  */
-export function takeVerdict({ moment, outputs, shedAtMs = null }) {
+export function takeVerdict({ moment, outputs, shedAtMs = null, knowsGlass = false }) {
   const failures = []
   let repeat = moment.hit ? null : moment.why
+  if (!knowsGlass) repeat ??= 'the desktop did not say what was on the screen at the show'
   for (const name of OUTPUTS) {
     const output = outputs[name]
     if (!output) {
@@ -600,6 +612,10 @@ export function runVerdict({ wanted, takesPerCase, takes, without = [] }) {
     const { needs } = HIDE_CASES[name]
     const cannot = needs != null && own.some((take) => take.verdict.lacks === needs)
     const row = {
+      /** Counted takes in which a picture from before the show came on air, proven. */
+      proven: good.filter((take) =>
+        Object.values(take.outputs).some((output) => output.provenAtShow?.length)
+      ).length,
       takes: own.length,
       counted: good.length,
       repeated: own.length - good.length - red.length
@@ -665,13 +681,13 @@ export function resultLines({ verdict, desktop, engine, dated = null }) {
   if (dated) lines.push(dated)
   for (const [name, row] of Object.entries(verdict.cases))
     lines.push(
-      `${row.state.toUpperCase().padEnd(12)} ${HIDE_CASES[name].title}: ${row.counted} takes count, ${row.repeated} repeated`
+      `${row.state.toUpperCase().padEnd(12)} ${HIDE_CASES[name].title}: ${row.counted} takes count, ${row.repeated} repeated. ${row.proven} of them with a picture from before the show on air, each one proven`
     )
   for (const [name, row] of Object.entries(verdict.outputs))
     lines.push(`${name}: ${row.judged} pictures judged, ${row.hiddenPictures} of them hidden`)
   for (const name of verdict.notPossible)
     lines.push(
-      `NOT POSSIBLE, so not tested: ${HIDE_CASES[name].title} (this engine stays on the processor after a loss)`
+      `NOT POSSIBLE, so not tested: ${HIDE_CASES[name].title} (this engine does not ${ABILITIES[HIDE_CASES[name].needs]})`
     )
   for (const gap of NOT_COVERED) lines.push(`Not covered: ${gap}`)
   for (const failure of verdict.failures) lines.push(`FAIL ${failure}`)

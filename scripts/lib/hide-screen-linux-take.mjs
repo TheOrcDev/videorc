@@ -12,6 +12,7 @@ import {
   HIDE_CASES,
   JUDGED_REGION,
   clockOffsetMs,
+  glassKnown,
   judgeOutput,
   momentHit,
   shownPictures,
@@ -141,6 +142,11 @@ export async function judgeTake(dir, tools) {
         untilMs: take.untilMs,
         processorPictures: take.processorPictures
       })
-  const verdict = takeVerdict({ moment, outputs, shedAtMs: take.shedAtMs })
+  const verdict = takeVerdict({
+    moment,
+    outputs,
+    shedAtMs: take.shedAtMs,
+    knowsGlass: glassKnown(shown, take.spans)
+  })
   return { ...take, preview: undefined, moment, verdict, outputs }
 }

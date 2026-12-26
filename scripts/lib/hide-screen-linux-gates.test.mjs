@@ -16,6 +16,7 @@ import {
   clockOffsetMs,
   engineProblem,
   faultVerdict,
+  glassKnown,
   isolatedDesktopProblem,
   judgeOutput,
   momentHit,
@@ -304,7 +305,7 @@ test('the picture from before the hide that stays on air is a leak, in any take'
   assert.equal(late.leaks, 0, 'nothing in it was drawn while hidden')
   assert.match(late.failures.join(), /first frosted frame/)
   const missed = { hit: false, why: 'the chip was lost to something else' }
-  const verdict = takeVerdict({ moment: missed, outputs: { ...all(), recording: late } })
+  const verdict = verdictOf({ moment: missed, outputs: { ...all(), recording: late } })
   assert.equal(verdict.red, true)
   assert.equal(faultVerdict({ fault: 'pass-while-hidden', outputs: all(late) }).ok, true)
   assert.match(late.failures.join(), /on air while the screen was hidden/)
@@ -441,6 +442,7 @@ test('quick presses are judged span by span', () => {
 const good = { ok: true, failures: [], judged: 300, hiddenPictures: 120 }
 const all = (row = good) => Object.fromEntries(OUTPUTS.map((name) => [name, row]))
 const hitMoment = { hit: true, why: 'hit' }
+const verdictOf = (take) => takeVerdict({ knowsGlass: true, ...take })
 
 test('a leak is red even when the take missed its moment', () => {
   const leak = {
@@ -449,9 +451,9 @@ test('a leak is red even when the take missed its moment', () => {
     failures: ['1 frame(s) show the screen while it was hidden (…)']
   }
   const missed = { hit: false, why: 'the chip was lost to something else' }
-  const verdict = takeVerdict({ moment: missed, outputs: { ...all(), clip: leak } })
+  const verdict = verdictOf({ moment: missed, outputs: { ...all(), clip: leak } })
   assert.deepEqual([verdict.ok, verdict.red], [false, true])
-  const only = takeVerdict({ moment: missed, outputs: all() })
+  const only = verdictOf({ moment: missed, outputs: all() })
   assert.deepEqual([only.ok, only.red, only.repeat], [false, false, missed.why])
 })
 
@@ -462,7 +464,7 @@ const cutAt = (end, make = {}) => {
   return judgeOutput({ ...whole, features, ptsMs: whole.ptsMs.slice(0, features.length) })
 }
 const shedTake = (screenFile, moment = hitMoment) =>
-  takeVerdict({ moment, outputs: { ...all(), screenFile }, shedAtMs: T0 + 5000 })
+  verdictOf({ moment, outputs: { ...all(), screenFile }, shedAtMs: T0 + 5000 })
 
 test('a Screen file that ended early is repeated only when its own end explains it', () => {
   for (const end of [2500, 5000]) {
@@ -470,7 +472,7 @@ test('a Screen file that ended early is repeated only when its own end explains 
     assert.deepEqual([verdict.ok, verdict.red], [false, false], `ended at ${end}`)
     assert.equal(verdict.repeat, 'the Screen file ended early under load')
     // Without the engine's own word that it ended the file, it stays red.
-    const unsaid = takeVerdict({ moment: hitMoment, outputs: { ...all(), screenFile: cutAt(end) } })
+    const unsaid = verdictOf({ moment: hitMoment, outputs: { ...all(), screenFile: cutAt(end) } })
     assert.equal(unsaid.red, true, `ended at ${end}, not said`)
   }
   // The still is there, then the picture from before the hide until the file ends.
@@ -485,9 +487,9 @@ test('a Screen file that ended early is repeated only when its own end explains 
 
 test('an output that nobody could judge is red, also in a take without the way back', () => {
   const { preview: _gone, ...missing } = all()
-  assert.equal(takeVerdict({ moment: hitMoment, outputs: missing }).red, true)
+  assert.equal(verdictOf({ moment: hitMoment, outputs: missing }).red, true)
   const noReturn = { hit: false, lacks: 'return', why: 'the engine did not go back to the chip' }
-  assert.equal(takeVerdict({ moment: noReturn, outputs: all() }).lacks, 'return')
+  assert.equal(verdictOf({ moment: noReturn, outputs: all() }).lacks, 'return')
   for (const failure of [
     'the file is missing',
     'no readable clock in it',
@@ -496,7 +498,7 @@ test('an output that nobody could judge is red, also in a take without the way b
     'no picture of the hidden time was judged'
   ]) {
     const outputs = { ...all(), stream: { ...good, ok: false, failures: [failure] } }
-    const verdict = takeVerdict({ moment: noReturn, outputs })
+    const verdict = verdictOf({ moment: noReturn, outputs })
     assert.deepEqual([verdict.red, verdict.lacks], [true, null], failure)
   }
 })
@@ -509,7 +511,7 @@ test('an old picture that comes back after the show is a leak in any take', () =
   )
   assert.match(back.failures.join(), /ran backwards/)
   const missed = { hit: false, why: 'the chip was lost to something else' }
-  assert.equal(takeVerdict({ moment: missed, outputs: { ...all(), clip: back } }).red, true)
+  assert.equal(verdictOf({ moment: missed, outputs: { ...all(), clip: back } }).red, true)
 })
 
 test('the screen at the show is cleared only when it came on air with the show', () => {
@@ -550,6 +552,26 @@ test('pictures the desktop said nothing about are not taken for none', () => {
   // Without numbers the time in between decides.
   assert.equal(cleared({}, {}).size, 0)
   assert.equal(cleared({ drawnMs: T0 + 6900 }, {}).size, 1)
+})
+
+test('a take counts only when the desktop said what was on the screen at every show', () => {
+  const said = [6950, 6985, 7020, 7055].map((at, n) => ({
+    seq: n + 5,
+    drawnMs: T0 + at,
+    tick: n + 5,
+    seenMs: T0 + at + 10
+  }))
+  const at = (...shows) => shows.map((ms) => ({ showAtMs: T0 + ms }))
+  assert.equal(glassKnown(said, at(7000)), true)
+  assert.equal(glassKnown(said, at(7000, 7040)), true)
+  assert.equal(glassKnown(said, at(7000, 9000)), false, 'nothing said about the second')
+  const gap = said.filter((picture) => picture.seq !== 7)
+  assert.equal(glassKnown(gap, at(7000)), false, 'one is missing just there')
+  const old = said.map((picture) => ({ ...picture, seq: null }))
+  assert.equal(glassKnown(old, at(7000)), false, 'a log without numbers')
+  const verdict = takeVerdict({ moment: hitMoment, outputs: all() })
+  assert.deepEqual([verdict.ok, verdict.red], [false, false])
+  assert.match(verdict.repeat, /did not say/)
 })
 
 test('the log says when the Screen file ended early', () => {
