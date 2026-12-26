@@ -270,6 +270,23 @@ impl Loop {
         assert_eq!(practised, PRACTICES);
     }
 
+    /// The same after a loss: it has to be quick for a while.
+    fn opens_and_comes_back(&mut self) {
+        let before = self.bench.chip().practices.len();
+        let since = self.now;
+        self.bench.answer_opening(Ok(()));
+        while self.tick() == Drawn::Fallback {
+            assert!(self.now - since < PROOF * 2, "the chip never took over");
+        }
+        assert!(self.now - since >= PROOF);
+        assert!(self.now - since < PROOF + PROOF_EVERY + FRAME * 3);
+        let practised = self.bench.chip().practices.len() - before;
+        assert!(
+            (PRACTICES + 5..=PRACTICES + 10).contains(&practised),
+            "{practised}"
+        );
+    }
+
     fn tick(&mut self) -> Drawn {
         self.tick_drawn_in(ms(1))
     }
@@ -372,7 +389,7 @@ fn a_slow_first_picture_is_the_processors_until_the_chip_has_proved_itself() {
 }
 
 #[test]
-fn a_lost_chip_rests_and_comes_back_after_three_quick_practice_pictures() {
+fn a_lost_chip_rests_and_comes_back_after_two_quick_seconds() {
     for limit in [ChipLimit::Wait, ChipLimit::Picture, ChipLimit::Error] {
         let mut run = Loop::on_the_chip();
         for _ in 0..10 {
@@ -382,8 +399,46 @@ fn a_lost_chip_rests_and_comes_back_after_three_quick_practice_pictures() {
         assert_eq!(run.tick(), Drawn::Fallback);
         assert_eq!(run.bench.chip().abandoned, 1);
         assert_about(run.pause(), PAUSES[0]);
-        run.opens_and_takes_over();
+        run.opens_and_comes_back();
         assert_eq!(run.bench.opened(), 2);
+    }
+}
+
+/// Another program keeps the chip busy and leaves a gap of 50 ms.
+#[test]
+fn a_chip_that_was_slow_is_not_used_for_one_quick_moment() {
+    // Until the chip draws, and how many practice pictures that took.
+    let until_used = |takes: &[u64], processor: Duration| {
+        let mut run = Loop::new();
+        run.tick();
+        run.bench.chip().takes = takes.iter().copied().map(ms).collect();
+        run.bench.chip().practice_takes = ms(4);
+        run.bench.answer_opening(Ok(()));
+        let since = run.now;
+        while run.tick_drawn_in(processor) != Drawn::Chip {
+            assert!(run.now - since < ms(9_000), "the chip never took over");
+        }
+        assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 0));
+        (run.now - since, run.bench.chip().practices.len())
+    };
+    // One to wake it, then the slow one, and quick ones from there on.
+    for slow in [120, 357] {
+        let (time, pictures) = until_used(&[4, slow], ms(1));
+        assert!(time >= PROOF + ms(slow), "{time:?}");
+        assert!(time < PROOF + ms(slow) + PROOF_EVERY * 2, "{time:?}");
+        assert!(pictures <= 16, "{pictures}");
+    }
+    // Slow again after a second: the two seconds start again.
+    let mut takes = vec![4, 357];
+    takes.extend([4; 8]);
+    takes.push(150);
+    let (time, _) = until_used(&takes, ms(1));
+    assert!(time > PROOF + ms(1_300), "{time:?}");
+    // One that was only a little slower than the processor was not slow, and
+    // where the processor cannot keep up either, waiting helps nobody.
+    for (takes, processor) in [([4, 25], ms(1)), ([4, 120], ms(80)), ([4, 357], ms(80))] {
+        let (time, _) = until_used(&takes, processor);
+        assert!(time < ms(600), "{takes:?} {processor:?}: {time:?}");
     }
 }
 
@@ -413,7 +468,7 @@ fn a_chip_that_stays_slow_is_never_used_and_its_pauses_grow() {
     for (good_for, next) in [(ms(200_000), PAUSES[5]), (GOOD_FOR + ms(100), PAUSES[0])] {
         run.pause();
         run.bench.chip().practice_takes = ms(4);
-        run.opens_and_takes_over();
+        run.opens_and_comes_back();
         let until = run.now + good_for;
         while run.now < until {
             assert_eq!(run.tick(), Drawn::Chip);
@@ -657,6 +712,34 @@ fn a_slow_processor_does_not_hold_the_chip_back() {
     assert_eq!(run.tick_drawn_in(ms(270)), Drawn::Chip);
 }
 
+/// A look at the chip ends the two seconds, never the clock alone.
+#[test]
+fn time_without_practice_pictures_proves_nothing() {
+    for (last, comes_back) in [(ms(4), true), (ms(150), false)] {
+        let mut run = Loop::new();
+        run.tick();
+        run.bench.chip().takes = [4, 357].map(ms).into();
+        run.bench.chip().practice_takes = ms(4);
+        run.bench.answer_opening(Ok(()));
+        // Slow for 0.4 s, then quick for more than a second.
+        let until = run.now + ms(1_900);
+        while run.now < until {
+            assert_eq!(run.tick(), Drawn::Processor);
+        }
+        // Something is on top, and the chip is not looked at meanwhile.
+        run.chrome = something_on_top();
+        let until = run.now + ms(600);
+        while run.now < until {
+            assert_eq!(run.tick(), Drawn::Processor);
+        }
+        run.chrome.clear();
+        run.bench.chip().takes = [last].into();
+        assert_eq!(run.tick(), Drawn::Processor, "not before another look");
+        let used = (0..10).any(|_| run.tick() == Drawn::Chip);
+        assert_eq!(used, comes_back, "{last:?}");
+    }
+}
+
 /// A camera with a green screen, all of the picture.
 fn green_screen() -> Loop {
     let mut run = Loop::new();
@@ -772,6 +855,30 @@ fn hide_screen_voids_the_round_of_a_run_that_starts() {
         let chip = run.bench.chip();
         assert_eq!(chip.clearings, ["told"]);
         assert!(chip.pictures.iter().all(|generation| *generation > old));
+    }
+}
+
+/// How long the processor needs for a green screen is only assumed at first:
+/// no reason to trust a chip that was slow.
+#[test]
+fn a_green_screen_that_starts_on_a_slow_chip_begins_on_the_processor() {
+    for (processor, soon) in [(ms(20), false), (ms(110), true)] {
+        let mut run = green_screen();
+        run.bench.chip().takes = [4, 250].map(ms).into();
+        run.bench.chip().practice_takes = ms(4);
+        assert_eq!(run.tick_drawn_in(processor), Drawn::Nothing);
+        run.bench.answer_opening(Ok(()));
+        let since = run.now;
+        while run.tick_drawn_in(processor) == Drawn::Nothing {}
+        assert!(
+            run.now - since < FIRST_ROUND,
+            "no longer than it takes to see"
+        );
+        while run.tick_drawn_in(processor) == Drawn::Processor {
+            assert!(run.now - since < PROOF * 2, "the chip never took over");
+        }
+        let took = run.now - since;
+        assert_eq!(took < PROOF, soon, "{processor:?}: {took:?}");
     }
 }
 
@@ -952,7 +1059,7 @@ fn slow_practice_pictures_of_an_earlier_round_do_not_count() {
     run.chrome.clear();
     run.bench.chip().takes = [ms(700)].into();
     run.bench.chip().practice_takes = ms(4);
-    let used = (0..60).any(|_| run.tick() == Drawn::Chip);
+    let used = (0..120).any(|_| run.tick() == Drawn::Chip);
     assert!(used, "the chip never took over");
     assert_eq!((run.bench.opened(), run.bench.chip().abandoned), (1, 0));
 }
