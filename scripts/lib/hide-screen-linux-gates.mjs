@@ -495,9 +495,17 @@ export function judgeOutput({
       span.gateAtMs + HIDE_EDGE_MS,
       still ? onAirAt(still) : Number.POSITIVE_INFINITY
     )
+    // A picture that shows a time after the show was not on air before it: there
+    // the file's timeline is early (it can be, just after a loss), not the picture.
+    const drawnAfterShow = (feature) =>
+      feature.contentMs != null &&
+      unwrapContentClockMs(feature.contentMs, span.showAtMs) >= span.showAtMs
     const early = features.filter(
       (feature) =>
-        isLive(feature) && onAirAt(feature) >= from && onAirAt(feature) < span.showAtMs - showEdgeMs
+        isLive(feature) &&
+        !drawnAfterShow(feature) &&
+        onAirAt(feature) >= from &&
+        onAirAt(feature) < span.showAtMs - showEdgeMs
     )
     if (early.length)
       say(

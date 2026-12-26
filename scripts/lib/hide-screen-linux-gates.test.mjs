@@ -593,6 +593,22 @@ test('a hide that ends 90 ms early is a leak once the file is lined up', () => {
   assert.match(judgeOutput(early).failures.join(), /on air while the screen was hidden/)
 })
 
+test('a picture that shows a time after the show was not on air before it', () => {
+  const own = (ms) => (Math.floor(ms / 8) * 8) % CONTENT_CLOCK_PERIOD_MS
+  // Lined up by the pictures before the hide; from the show on it reads 100 ms early.
+  const judge = (contentMs, until) => {
+    const shot = pictures({
+      change: ({ at, live }) =>
+        at >= 6900 && at < until ? { ...live, contentMs: contentMs(T0 + at + 104) } : null
+    })
+    return judgeOutput({ ...shot, offsetMs: T0 }).failures
+  }
+  assert.deepEqual(judge(own, 99_999), [])
+  // One without a readable clock, or drawn before the show, gets no such excuse.
+  for (const contentMs of [() => null, () => own(T0 + 2900)])
+    assert.match(judge(contentMs, 7000).join(), /on air while the screen/)
+})
+
 test('a take counts only when the desktop said what was on the screen at every show', () => {
   const said = [6950, 6985, 7020, 7055].map((at, n) => ({
     seq: n + 5,
