@@ -221,6 +221,7 @@ mod live_render;
 mod live_scene;
 mod live_source_switch;
 mod live_status;
+mod machine_facts;
 mod marker_voice;
 mod metal_compositor;
 mod metrics_journal;
@@ -254,6 +255,7 @@ mod playback;
 mod playback_avf;
 mod playback_cpu_ring;
 mod posters;
+mod power_throttling;
 mod preflight;
 mod preview_bmp;
 mod preview_buddy_layer;
@@ -584,6 +586,8 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     mark_inherited_descriptors_close_on_exec();
     publish_backend_process_ownership()?;
+    // A take is work the user watches: full CPU speed while hidden (#3113).
+    let _ = power_throttling::opt_out_current_process();
     // Live-control handlers are third-party/platform integration boundaries.
     // Keep at least one runtime worker available for the process-owned shutdown
     // and recording-finalization path even if a handler accidentally blocks its
@@ -22353,6 +22357,7 @@ async fn export_support_bundle_for_state(
         metrics_journal: metrics_journal::support_bundle_lines(),
         account,
         live_chat,
+        machine: machine_facts::sample_within(Duration::from_secs(2)).await,
     })
 }
 

@@ -323,7 +323,10 @@ mod windows_job {
         let process = HANDLE(raw_handle);
         unsafe { AssignProcessToJobObject(job, process) }.map_err(|error| {
             io::Error::other(format!("Could not assign child to Job Object: {error}"))
-        })
+        })?;
+        // The child does the backend's work, at the backend's speed (#3113).
+        crate::power_throttling::opt_out_child(raw_handle);
+        Ok(())
     }
 
     fn backend_job_handle() -> io::Result<HANDLE> {
