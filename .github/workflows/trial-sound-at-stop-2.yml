@@ -1,0 +1,153 @@
+# Trial, never merged: the test of the sound up to Stop (#3540). On a busy hosted Mac before and after its change,
+# and on Linux with three faults put into the mix, which it has to find.
+name: Trial sound at Stop 2
+on:
+  push:
+    branches: [trial/late-sound-2]
+permissions:
+  contents: read
+env:
+  K: session_audio::mix_tests::the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first
+jobs:
+  sound:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {
+              name: mac-after,
+              os: macos-15,
+              cache: rust,
+              ref: 66ce89608088f4edb3e8e4e1bfef2649506810f1
+            }
+          - {
+              name: mac-before,
+              os: macos-15,
+              cache: rust,
+              ref: c04cc7300aa7cdde1158e9387cdd570134212d24
+            }
+          - {
+              name: linux-faults,
+              os: ubuntu-latest,
+              cache: gates,
+              ref: 66ce89608088f4edb3e8e4e1bfef2649506810f1
+            }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+      - name: Headers the backend needs on Linux
+        if: ${{ matrix.name == 'linux-faults' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
+            libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libglib2.0-dev
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        # The same as in ci.yml and linux.yml, so the build cache of main fits.
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+          cat "$HOME/.cargo/config.toml"
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.cache }}
+          save-if: false
+      - name: Three faults to choose from when the test program starts
+        if: ${{ matrix.name == 'linux-faults' }}
+        run: |
+          python3 - <<'PY'
+          p = 'crates/videorc-backend/src/session_audio.rs'
+          s = open(p).read()
+          for old, new in [
+              ('if !stop.load(Ordering::Acquire) {',
+               'if !stop.load(Ordering::Acquire) || trial_fault("ends-with-main") {'),
+              ('flush_at: stop_at + STOP_DRAIN_ARRIVAL.min(playout_delay),',
+               'flush_at: stop_at + if trial_fault("waits-too-short") { Duration::ZERO } else { STOP_DRAIN_ARRIVAL.min(playout_delay) },'),
+              ('let health = slot.ingest_health(epoch);',
+               'let health = if separate_rest.is_some() && trial_fault("takes-no-more") { SlotHealth::Healthy } else { slot.ingest_health(epoch) };'),
+          ]:
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          s += '\nfn trial_fault(name: &str) -> bool {\n    std::env::var("TRIAL_FAULT").is_ok_and(|fault| fault == name)\n}\n'
+          open(p, 'w').write(s)
+          PY
+          git diff
+      - name: Build the test program
+        timeout-minutes: 100
+        run: |
+          set -euo pipefail
+          cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json > build.json
+          python3 - <<'PY'
+          import json, shutil
+          found = [m['executable'] for m in map(json.loads, open('build.json')) if m.get('executable') and m['profile']['test']]
+          assert len(found) == 1, found
+          shutil.copy(found[0], 'test-program')
+          PY
+          ./test-program --list --exact "$K" > list.txt
+          grep -x "$K: test" list.txt
+      # Runs only when the build is there: a missing program is never a failed test.
+      - name: Run it
+        timeout-minutes: 40
+        env:
+          JOB: ${{ matrix.name }}
+        run: |
+          set +e -uo pipefail
+          mkdir -p "$RUNNER_TEMP/evidence"
+          LOG="$RUNNER_TEMP/evidence/runs.txt"
+          runs() { # label, times, fault or -
+            red=0; none=0; i=0
+            while [ "$i" -lt "$2" ]; do
+              i=$((i + 1))
+              TRIAL_FAULT="$3" ./test-program --nocapture --exact "$K" > out.txt 2>&1
+              { echo "--- $1 $i"; cat out.txt; } >> "$LOG"
+              if grep -q "test result: FAILED. 0 passed; 1 failed" out.txt; then red=$((red + 1)); cp out.txt red.txt
+              elif ! grep -q "test result: ok. 1 passed" out.txt; then
+                echo "=== RESULT none: run $i of '$1' never got to a result"; tail -5 out.txt; exit 2
+              fi
+              none=$((none + $(grep -c 'shows nothing' out.txt)))
+            done
+            echo "=== $1: $red of $2 failed, $none attempts showed nothing"
+            [ "$red" = 0 ] || grep -E -A2 "panicked at" red.txt | head -4
+          }
+          load() { n=$(($(getconf _NPROCESSORS_ONLN) * 3)); while [ "$n" -gt 0 ]; do yes > /dev/null & n=$((n - 1)); done; }
+          trap 'kill $(jobs -p) 2> /dev/null' EXIT
+          bad=0
+          if [ "$JOB" = linux-faults ]; then
+            runs "no fault" 5 -; [ "$red" = 0 ] || bad=1
+            for f in ends-with-main waits-too-short takes-no-more; do
+              runs "fault $f" 5 "$f"; [ "$red" = 5 ] || { echo "!!! not always found: $f"; bad=1; }
+            done
+          else
+            runs "$JOB calm" 10 -; calm=$red
+            load; runs "$JOB busy" 40 -; busy=$red
+            # The old test may fail when busy: its number is what the change is compared with.
+            [ "$JOB" = mac-before ] || [ "$calm$busy" = 00 ] || bad=1
+          fi
+          verdict="as expected"
+          [ "$bad" = 0 ] || verdict="NOT as expected"
+          [ "$JOB" != mac-before ] || verdict="every run got to a result, its failures are only counted"
+          echo "=== RESULT $JOB: $verdict"
+          exit "$bad"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sound-at-stop-${{ matrix.name }}
+          path: ${{ runner.temp }}/evidence/runs.txt
+          if-no-files-found: warn
+          retention-days: 14
