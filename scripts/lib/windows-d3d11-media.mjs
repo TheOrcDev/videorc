@@ -86,12 +86,13 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'recording::tests::windows_d3d11_monitor_updates_only_its_session_and_generation',
     'recording::tests::windows_d3d11_preflight_bypasses_only_the_dxgi_screen_store',
     'recording::tests::windows_d3d11_preview_monitor_closes_and_reopens_cleanly',
-    'recording::tests::windows_d3d11_recovery_allows_one_immediate_successor_then_fails_closed',
     'recording::tests::windows_d3d11_recovery_rejects_stale_and_skipped_generations',
     'recording::tests::windows_d3d11_stop_request_cuts_the_monitor_tick_short',
     'recording::windows_d3d11_media_stage_timing_tests::media_stage_timings_convert_to_milliseconds_stage_by_stage',
     'tests::windows_d3d11_main_owned_preview_bounds_are_admin_only',
-    'windows_d3d11_device::tests::a_generation_clears_the_preview_ring_only_if_it_fed_it',
+    // That a generation clears only its own picture in the CPU preview ring is
+    // `preview_cpu_readback::tests::a_generation_that_ended_neither_publishes_nor_clears_its_successors_frame`
+    // now, which every platform runs.
     'windows_d3d11_device::tests::a_hold_keeps_the_media_thread_across_a_session_hand_over',
     'windows_d3d11_device::tests::a_private_read_back_never_feeds_the_preview_ring',
     'windows_d3d11_device::tests::cancelled_capture_and_pointer_failure_wait_for_gpu_completion_before_reuse',
@@ -115,6 +116,19 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::windows_d3d11_pool_never_reuses_an_active_lease',
     'windows_d3d11_device::tests::windows_d3d11_pool_reserves_capture_preview_and_encoded_targets',
     'windows_d3d11_device::tests::windows_d3d11_texture_descriptor_validates_format_and_dimensions',
+    // When a take may restart its session. These replace
+    // `windows_d3d11_recovery_allows_one_immediate_successor_then_fails_closed`:
+    // a take may restart more than once.
+    'windows_d3d11_restart::tests::a_dead_encoder_is_a_chip_failure_while_the_chip_still_draws',
+    'windows_d3d11_restart::tests::a_failure_that_was_asked_for_comes_once_and_in_order',
+    'windows_d3d11_restart::tests::a_restart_asks_again_only_while_no_encoder_is_free',
+    'windows_d3d11_restart::tests::a_successor_that_works_is_waited_for_and_one_that_failed_is_not',
+    'windows_d3d11_restart::tests::a_take_restarts_five_times_and_no_more',
+    'windows_d3d11_restart::tests::a_thread_that_hangs_is_left_behind',
+    'windows_d3d11_restart::tests::a_writer_that_gave_up_gets_no_restart_any_more',
+    'windows_d3d11_restart::tests::a_writers_slow_moment_decides_nothing',
+    'windows_d3d11_restart::tests::another_restart_needs_sixty_good_seconds',
+    'windows_d3d11_restart::tests::the_first_failure_may_restart_whenever_it_comes',
     'windows_d3d11_session::tests::windows_d3d11_record_encoder_pipelines_and_live_keeps_low_latency',
     'windows_d3d11_session::tests::windows_d3d11_record_start_falls_back_to_the_shipped_depth_when_the_deeper_pool_fails',
     'windows_d3d11_stage_timing::tests::encoder_timers_split_submit_from_the_transform_calls',
@@ -181,6 +195,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_nv12_converter::tests::the_shader_converts_unless_the_video_processor_is_asked_for'
   ]),
   encoder: Object.freeze([
+    'windows_d3d11_device::runtime::encoder_worker_progress_tests::a_dead_encoder_says_so_and_a_busy_one_does_not',
     'encoder_bridge::tests::windows_d3d11_primary_sequence_newer_only_for_unseen_publications',
     'encoder_bridge::tests::windows_d3d11_writer_carries_accepted_inputs_across_a_generation_replacement',
     'encoder_bridge::tests::windows_d3d11_writer_counts_the_inputs_media_foundation_took',
@@ -201,6 +216,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_media_foundation_encoder::tests::windows_d3d11_encoder_tracked_callback_keys_and_roles_are_unambiguous'
   ]),
   preview: Object.freeze([
+    'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_window_of_a_hung_thread_leaves_the_screen',
     'windows_d3d11_cpu_readback::tests::a_frame_comes_back_at_a_later_step_as_tight_bgra_rows',
     'windows_d3d11_cpu_readback::tests::a_slow_gpu_maps_the_newest_finished_copy_and_never_overwrites_an_unread_one',
     'windows_d3d11_cpu_readback::tests::copies_are_paced_to_the_previews_rate',
