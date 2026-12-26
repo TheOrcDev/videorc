@@ -57,10 +57,10 @@ const GREEN_SCREEN: Duration = Duration::from_millis(100);
 /// before another scene is a reason to compare it with the processor again.
 const SLOW_PICTURES: u32 = 3;
 /// A chip that others keep busy is left before a recording shows it: when one
-/// picture has to wait this long, or at the third one within a second that
-/// took longer than two frames last. A chip that needs 100 ms for every
+/// picture has to wait this long for it, or at the third one within a second
+/// that waited longer than two frames last. A chip that needs 100 ms for every
 /// picture stayed under all other limits: ten pictures a second, for as long
-/// as the other program ran (26 Dec 2026).
+/// as the other program ran (26 Dec 2026). See [`Patience`].
 const MAY_WAIT: Duration = Duration::from_millis(150);
 const LATE_WITHIN: Duration = Duration::from_secs(1);
 /// The pauses after one loss, a second, and so on, if the chip comes back.
@@ -252,6 +252,88 @@ impl<W> Warming<W> {
     }
 }
 
+/// When to leave a chip that is late, for the scene drawn now: only if the
+/// processor is seen to keep up with that scene. It draws the picture after
+/// each late one, so a chip that is in time never makes room for it.
+#[derive(Default)]
+struct Patience {
+    /// What the processor took when it last drew this scene, if it ever did.
+    processor_took: Option<Duration>,
+    /// The last two late pictures, the older one first.
+    late: [Option<LatePicture>; 2],
+    /// The processor is to draw the next picture.
+    processor_next: bool,
+    /// The tick of the last picture it drew for that.
+    processor_at: Option<Instant>,
+    /// It does not keep up either: until then nothing is held against the chip.
+    patient_until: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct LatePicture {
+    at: Instant,
+    /// What the processor took for the picture after it.
+    processor_took: Option<Duration>,
+}
+
+impl Patience {
+    fn may_wait(&self, frame: Duration) -> Duration {
+        match self.processor_took {
+            Some(took) if took <= frame => MAY_WAIT,
+            _ => COMMAND_TIMEOUT,
+        }
+    }
+
+    /// The chip was waited for that long, and its picture is shown. Whether
+    /// that was the last one.
+    fn ends_after(&mut self, now: Instant, waited: Duration, frame: Duration) -> bool {
+        if waited <= frame * 2 || self.patient_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        let [older, newer] = self.late;
+        if let (Some(older), Some(newer)) = (older, newer)
+            && now.saturating_duration_since(older.at) <= LATE_WITHIN
+        {
+            self.late = [None; 2];
+            // The quicker one: a single slow picture can be anybody's fault.
+            let processor_took = [older.processor_took, newer.processor_took]
+                .into_iter()
+                .flatten()
+                .min();
+            if processor_took.is_some_and(|took| took <= frame) {
+                return true;
+            }
+            self.patient_until = Some(now + OUTDONE_FOR);
+            return false;
+        }
+        let this = LatePicture {
+            at: now,
+            processor_took: None,
+        };
+        self.late = [newer, Some(this)];
+        self.processor_next = true;
+        false
+    }
+
+    /// Whether the picture of this tick is the processor's.
+    fn is_the_processors(&mut self, now: Instant) -> bool {
+        let its = std::mem::take(&mut self.processor_next);
+        if its {
+            self.processor_at = Some(now);
+        }
+        its
+    }
+
+    fn processor_drew(&mut self, now: Instant, took: Duration) {
+        if self.processor_at == Some(now) {
+            self.processor_took = Some(took);
+            if let [_, Some(late)] = &mut self.late {
+                late.processor_took = Some(took);
+            }
+        }
+    }
+}
+
 /// The processor is quicker for this scene. No loss: the chip is well.
 struct Outdone {
     until: Instant,
@@ -313,11 +395,7 @@ enum ChipState<W> {
         /// The scene it draws, and how many pictures of it in a row were slow.
         scene: SceneShape,
         slow: u32,
-        /// The processor was seen to need longer than a frame here, without a
-        /// green screen: leaving the chip early would help nobody.
-        processor_slow: bool,
-        /// When the last two late pictures were shown, the older one first.
-        late: [Option<Instant>; 2],
+        patience: Patience,
         owes_clear: bool,
     },
     /// Lost. Tried again then, if it comes back at all.
@@ -661,10 +739,13 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 "Linux compositor using hardware EGL/GLES"
             ),
         }
-        let green_screen = warming.scene.1.iter().any(|layer| layer.3.is_some());
+        let took = warming.processor_took;
+        let seen = !took.assumed && !took.time.is_zero();
         self.state = ChipState::On {
-            processor_slow: !green_screen && warming.processor_took.time > self.good_under * 2,
-            late: [None; 2],
+            patience: Patience {
+                processor_took: seen.then_some(took.time),
+                ..Patience::default()
+            },
             worker: warming.worker,
             since: now,
             pictures: 0,
@@ -739,6 +820,10 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 return;
             }
             ChipState::Warming(warming) => warming,
+            ChipState::On { patience, .. } => {
+                patience.processor_drew(now, took);
+                return;
+            }
             _ => return,
         };
         if warming.scene_at != Some(now) {
@@ -918,23 +1003,30 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
     slot.compare_again(now, canvas, &layers);
     let green_screen = has_green_screen(&layers);
     let privacy_generation = slot.privacy_generation;
-    let (worker, pictures, slow, scene, processor_slow, late) = match &mut slot.state {
+    let (worker, pictures, slow, scene, patience) = match &mut slot.state {
         ChipState::On {
             worker,
             pictures,
             slow,
             scene,
-            processor_slow,
-            late,
+            patience,
             ..
-        } => (worker, pictures, slow, scene, *processor_slow, late),
+        } => (worker, pictures, slow, scene, patience),
         ChipState::Warming(_) => {
             slot.practise(now, canvas, layers);
             return slot.meanwhile(now, green_screen);
         }
         _ => return slot.meanwhile(now, green_screen),
     };
-    *scene = scene_shape(canvas, &layers);
+    let shape = scene_shape(canvas, &layers);
+    if *scene != shape {
+        // Nothing is known of the processor with this one.
+        *patience = Patience::default();
+        *scene = shape;
+    }
+    if patience.is_the_processors(now) {
+        return LinuxGlComposeOutcome::UseCpu;
+    }
     let Some(mut request) = GpuCompositeRequest::scene(
         canvas,
         layers,
@@ -945,12 +1037,9 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         return LinuxGlComposeOutcome::UseCpu;
     };
     // A green screen takes the processor longer than most late pictures.
-    let leaves_early = !green_screen && !processor_slow;
-    request.may_wait = if leaves_early {
-        MAY_WAIT
-    } else {
-        COMMAND_TIMEOUT
-    };
+    if !green_screen {
+        request.may_wait = patience.may_wait(frame_interval);
+    }
     match worker.composite(request) {
         Ok(output) => {
             *pictures += 1;
@@ -960,14 +1049,9 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
                 true => *slow + 1,
                 false => 0,
             };
-            let took = Duration::from_micros(took);
-            if leaves_early && took > frame_interval * 2 {
-                let [older, newer] = *late;
-                *late = [newer, Some(now)];
-                if older.is_some_and(|at| now.saturating_duration_since(at) <= LATE_WITHIN) {
-                    // This one is there and is shown. The next is the processor's.
-                    slot.lose(now, ChipLoss::new(ChipLimit::Late, took));
-                }
+            if !green_screen && patience.ends_after(now, output.waited, frame_interval) {
+                // This one is there and is shown. The next is the processor's.
+                slot.lose(now, ChipLoss::new(ChipLimit::Late, output.waited));
             }
             LinuxGlComposeOutcome::Composed(output)
         }

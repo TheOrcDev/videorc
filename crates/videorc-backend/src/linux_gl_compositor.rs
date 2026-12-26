@@ -267,6 +267,9 @@ pub(crate) struct GpuCompositeOutput {
     pub(crate) upload_us: u64,
     pub(crate) render_us: u64,
     pub(crate) readback_us: u64,
+    /// Of that, how long the chip was waited for. The rest is the thread's own
+    /// work, which takes longer when it gets no core.
+    pub(crate) waited: Duration,
     pub(crate) cache_hits: usize,
     pub(crate) cache_misses: usize,
 }
@@ -614,7 +617,7 @@ fn practice_outcome(drawn: Result<(), RenderFault>, took: Duration) -> PracticeO
 }
 
 /// How long a picture may wait for the chip.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum ChipWait {
     /// One that is shown: [`FENCE_TIMEOUT`] for a wait, and a limit for all of
     /// them, as a recording cannot wait for it. Only waiting counts: a thread
@@ -637,6 +640,14 @@ impl ChipWait {
         Self::Shown {
             may_wait,
             waited: Cell::default(),
+        }
+    }
+
+    /// Counted for a picture that is shown.
+    fn waited(&self) -> Duration {
+        match self {
+            Self::Shown { waited, .. } => waited.get(),
+            Self::Practice { .. } => Duration::ZERO,
         }
     }
 
@@ -3101,6 +3112,7 @@ impl<'g> Renderer<'g> {
             upload_us: upload.as_micros() as u64,
             render_us: render.as_micros() as u64,
             readback_us: readback.as_micros() as u64,
+            waited: wait.waited(),
             cache_hits: hits,
             cache_misses: misses,
         })
@@ -3727,7 +3739,7 @@ mod tests {
 
     #[test]
     fn the_waits_of_a_shown_picture_share_one_limit() {
-        let limit = Duration::from_millis(150);
+        let limit = Duration::from_millis(240);
         let wait = ChipWait::shown(limit);
         wait.run(|slice| {
             assert_eq!(slice, limit);
@@ -3735,10 +3747,16 @@ mod tests {
             glow::CONDITION_SATISFIED
         })
         .unwrap();
-        // The thread gets no core for a while: that is not the chip's.
-        thread::sleep(Duration::from_millis(60));
+        // The thread gets no core for longer than the limit: that is not the
+        // chip's.
+        thread::sleep(limit);
+        let first = wait.waited();
+        assert!(
+            first >= Duration::from_millis(40) && first < limit,
+            "{first:?}"
+        );
         let late = wait.run(|slice| {
-            assert!(slice <= Duration::from_millis(110), "{slice:?}");
+            assert_eq!(slice, limit - first);
             thread::sleep(slice);
             glow::TIMEOUT_EXPIRED
         });
