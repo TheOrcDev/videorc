@@ -522,12 +522,28 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The popover and the toggle: keep `prefs` now, before the next click
-    /// can. Whoever follows the snapshot hands them over
-    /// ([`Self::hand_over_point`]); the caller saves them
+    /// can, and ask for them to be handed over ([`Self::hand_over_point`]
+    /// waits on `hand_over`). Every click asks itself: whoever follows the
+    /// snapshot may never see an On that an Off took back, while the
+    /// hand-over read it and sent it. The caller saves them
     /// ([`Self::flush_settings`]), and a save that is slow or fails never
     /// keeps the backend listening.
-    pub fn keep_point_prefs(&self, prefs: PointPrefs) -> Result<(), RpcError> {
-        self.keep_studio_settings(|settings| prefs.write(settings))
+    pub fn keep_point_prefs(&self, prefs: PointPrefs, hand_over: &Notify) -> Result<(), RpcError> {
+        let kept = self.keep_studio_settings(|settings| prefs.write(settings));
+        // After it is kept, so whoever this wakes reads it.
+        hand_over.notify_one();
+        kept
+    }
+
+    /// Whether the backend has Point on or off as the switch was left. An
+    /// older request can land after a newer one; then the settings are
+    /// handed over again. Before the settings are in there is nothing to
+    /// hold it to.
+    pub fn point_is_as_left(&self, status: &PointStatus) -> bool {
+        let snapshots = self.watch();
+        let snapshot = snapshots.borrow();
+        let settings = &snapshot.settings;
+        !settings.hydrated || status.enabled == PointPrefs::from_studio(&settings.studio).enabled
     }
 
     /// [`Self::sync_point`] until the backend has the settings. One failed
@@ -535,6 +551,8 @@ impl<B: StudioBackend> Studio<B> {
     /// microphone went on to the service, in the next recording too.
     /// `changed` cuts the wait short; each try reads the newest settings.
     /// Without a backend it only waits for `changed`: a connection is one.
+    /// A backend that answers with Point the other way round doesn't have
+    /// them either.
     pub async fn hand_over_point(&self, changed: &Notify) -> PointStatus {
         let mut said = false;
         loop {
@@ -542,8 +560,17 @@ impl<B: StudioBackend> Studio<B> {
                 changed.notified().await;
                 continue;
             }
+            let asked = self.point_prefs().enabled;
             match self.sync_point().await {
-                Ok(status) => return status,
+                Ok(status) if self.point_is_as_left(&status) => return status,
+                // Clicked since: the newest settings go out at once.
+                Ok(_) if self.point_prefs().enabled != asked => continue,
+                // It took them and does something else. Its own word on that
+                // is a `changed` too, so the pause here never gives way.
+                Ok(_) => {
+                    tokio::time::sleep(HAND_OVER_RETRY).await;
+                    continue;
+                }
                 Err(_) if !self.is_connected() => continue,
                 Err(error) if !said => {
                     said = true;

@@ -5521,15 +5521,16 @@ mod tests {
             enabled: true,
             ..point::PointPrefs::default()
         };
-        studio.keep_point_prefs(prefs).unwrap();
+        let asked = tokio::sync::Notify::new();
+        studio.keep_point_prefs(prefs, &asked).unwrap();
         let older = studio.take_snapshot();
         prefs.enabled = false;
-        studio.keep_point_prefs(prefs).unwrap();
+        studio.keep_point_prefs(prefs, &asked).unwrap();
         studio.send_snapshot(older);
         assert!(!studio.point_prefs().enabled);
         // The next one goes out again.
         prefs.enabled = true;
-        studio.keep_point_prefs(prefs).unwrap();
+        studio.keep_point_prefs(prefs, &asked).unwrap();
         assert!(studio.point_prefs().enabled);
     }
 
