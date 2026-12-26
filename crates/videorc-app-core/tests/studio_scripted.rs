@@ -3638,7 +3638,7 @@ async fn a_second_record_joins_the_start_in_flight_and_the_click_is_timed() {
 #[tokio::test]
 async fn a_pressed_record_carries_the_time_of_the_press() {
     let backend = Scripted::new();
-    let studio = studio_on(&backend);
+    let studio = new_studio(&backend);
     studio.handle_event(ready()).await;
     studio.set_test_pattern(true).await.unwrap();
 
