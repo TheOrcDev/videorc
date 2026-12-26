@@ -110,6 +110,11 @@ export const FAULT_ENV = 'VIDEORC_HIDE_CHECK_FAULT'
 export const FAULTS = Object.freeze({
   'pass-while-hidden': { case: 'processor', red: OUTPUTS },
   'kept-picture-at-show': { case: 'processor', red: OUTPUTS },
+  // The Preview's samples may all miss the last moment of a quick hide.
+  'old-picture-back-early': {
+    case: 'toggles',
+    red: ['recording', 'stream', 'screenFile', 'clip']
+  },
   'chip-keeps-old-picture': {
     case: 'chip',
     red: ['recording', 'stream', 'clip', 'preview'],
