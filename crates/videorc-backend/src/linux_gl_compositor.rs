@@ -3675,7 +3675,21 @@ mod tests {
             let mut worker = LinuxGlCompositor::start().unwrap();
             assert_eq!(armed(), 1);
             if draws {
-                worker.composite(small_request(1)).unwrap();
+                // Practice, as in a run: on a full chip a shown one can be too
+                // late when it is the first.
+                assert!(worker.practise(small_request(1), 1));
+                let news = soon(|| match worker.practice_news() {
+                    PracticeNews::Waiting => None,
+                    news => Some(news),
+                });
+                // A worker that was lost is not armed either.
+                assert!(matches!(
+                    news,
+                    PracticeNews::Answer(PracticeAnswer {
+                        outcome: PracticeOutcome::Drawn,
+                        ..
+                    })
+                ));
                 assert_eq!(armed(), 0);
             }
             worker.abandon();
