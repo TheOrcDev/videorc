@@ -21,7 +21,8 @@ for (const name of ['recording', 'stream', 'screenFile', 'clip']) {
   )
   for (const line of output?.failures ?? []) console.log(`      ${line}`)
   if (output?.skipped) console.log(`      ${output.reason}`)
-  if (want === 'clean' && !output?.ok) problems.push(`${name} is not green`)
+  if (want === 'clean' && (!output?.ok || output.skipped || output.shed))
+    problems.push(`${name} is not green and judged`)
   if (want !== 'clean' && !leak) problems.push(`${name} does not name the leak`)
   // Fault b leaks at the Show only: the hidden span itself must hold.
   if (want === 'b' && output?.hidden?.leaks?.length !== 0)
