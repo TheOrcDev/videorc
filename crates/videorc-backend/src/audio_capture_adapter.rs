@@ -2392,8 +2392,6 @@ struct CaptureDiagnostics {
     /// the PCM count except as the gap they leave.
     worker_rtbuffer_dropped_packets: u64,
     last_drop_logged: Option<Instant>,
-    /// A packet reached the queue since the last drop line.
-    delivered_since_drop_logged: bool,
 }
 /// Why the worker dropped a packet it had assembled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2418,17 +2416,14 @@ impl CaptureDrop {
 }
 impl CaptureDiagnostics {
     /// Counts a dropped packet and logs it, at most once a second; the
-    /// interval line carries the totals. Info, not a warning: a microphone
-    /// that stays open between sessions fills its queue while the next
-    /// session starts, before the bus reads it (laptop run 11: 0.3 to 0.9 s
-    /// at each start, none of it in a take). A take that loses audio says so
-    /// in the bus and microphone end-of-capture lines.
+    /// interval line carries the totals.
     ///
-    /// A queue-full drop is logged again only once a packet has got through
-    /// since the last line. The idle meter holds a worker whose queue nothing
-    /// reads for as long as Studio is open with a microphone; that logged
-    /// once a second, all hour. Its drops are still counted, and the interval
-    /// line carries the totals.
+    /// A queue-full drop is counted without a line of its own (#3322). The
+    /// queue fills whenever nothing reads it: under the idle meter, and at
+    /// every take's start, before the take's first sample. That sound belongs
+    /// to no take, but the line read as half a second of lost voice. When a
+    /// take does lose audio this way, its bus warns at the end
+    /// (`producer-queue-full`).
     fn dropped(&mut self, cause: CaptureDrop, frames: u64, age: Duration, now: Instant) {
         match cause {
             CaptureDrop::Stale => self.stale_dropped_frames += frames,
@@ -2436,20 +2431,14 @@ impl CaptureDiagnostics {
             CaptureDrop::AfterStall => self.after_stall_dropped_frames += frames,
             CaptureDrop::Realign => self.realign_dropped_frames += frames,
         }
-        if self
-            .last_drop_logged
-            .is_some_and(|logged| now.saturating_duration_since(logged) < Duration::from_secs(1))
-        {
-            return;
-        }
         if cause == CaptureDrop::QueueFull
-            && self.last_drop_logged.is_some()
-            && !self.delivered_since_drop_logged
+            || self.last_drop_logged.is_some_and(|logged| {
+                now.saturating_duration_since(logged) < Duration::from_secs(1)
+            })
         {
             return;
         }
         self.last_drop_logged = Some(now);
-        self.delivered_since_drop_logged = false;
         tracing::info!(
             cause = cause.label(),
             frames,
@@ -2466,10 +2455,6 @@ impl CaptureDiagnostics {
         let dropped = record == WORKER_RTBUFFER_DROP;
         self.worker_rtbuffer_dropped_packets += u64::from(dropped);
         dropped
-    }
-    /// A packet reached the queue to the session bus.
-    fn delivered(&mut self) {
-        self.delivered_since_drop_logged = true;
     }
     fn input(&mut self, line: &str, anchor: CaptureAnchor) -> Result<()> {
         let frames = u64::try_from(integer(line, "frames=")?)?;
@@ -2843,7 +2828,7 @@ fn assemble_pcm_with(
             channels: 2,
             samples,
         }) {
-            Ok(()) => diagnostics.delivered(),
+            Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
                 stats.record_dropped_frames(packet.frames as u64);
                 diagnostics.dropped(
@@ -3564,37 +3549,27 @@ pub(crate) mod tests {
     #[test]
     fn a_dropped_packet_is_counted_by_its_cause_and_logged_once_a_second() {
         let start = Instant::now();
+        let late = Duration::from_millis(260);
         let mut diagnostics = CaptureDiagnostics::default();
-        diagnostics.dropped(CaptureDrop::Stale, 960, Duration::from_millis(260), start);
+        diagnostics.dropped(CaptureDrop::Stale, 960, late, start);
         assert_eq!(diagnostics.last_drop_logged, Some(start));
-        let later = start + Duration::from_millis(400);
-        diagnostics.dropped(
-            CaptureDrop::QueueFull,
-            480,
-            Duration::from_millis(30),
-            later,
-        );
         // Inside the second: counted, not logged again.
+        let soon = start + Duration::from_millis(400);
+        diagnostics.dropped(CaptureDrop::Realign, 480, Duration::ZERO, soon);
         assert_eq!(diagnostics.last_drop_logged, Some(start));
-        // The bus reads the queue again.
-        diagnostics.delivered();
         let next = start + Duration::from_millis(1_100);
-        diagnostics.dropped(CaptureDrop::QueueFull, 480, Duration::from_millis(30), next);
+        diagnostics.dropped(CaptureDrop::Stale, 960, late, next);
         assert_eq!(diagnostics.last_drop_logged, Some(next));
-        assert_eq!(diagnostics.stale_dropped_frames, 960);
-        assert_eq!(diagnostics.queue_full_dropped_frames, 960);
+        assert_eq!(diagnostics.stale_dropped_frames, 1_920);
+        assert_eq!(diagnostics.realign_dropped_frames, 480);
     }
 
+    /// #3322: every record start logged about half a second of dropped
+    /// microphone, all of it from before the take.
     #[test]
-    fn an_idle_meter_worker_logs_a_full_queue_once() {
-        // The idle meter's worker: 16 packets fill the queue, then nothing
-        // reads it. A minute of 20 ms packets is counted, not logged each
-        // second.
+    fn a_full_queue_nothing_reads_is_counted_without_a_line() {
         let start = Instant::now();
         let mut diagnostics = CaptureDiagnostics::default();
-        for _ in 0..16 {
-            diagnostics.delivered();
-        }
         for packet in 0..3_000 {
             diagnostics.dropped(
                 CaptureDrop::QueueFull,
@@ -3603,17 +3578,11 @@ pub(crate) mod tests {
                 start + Duration::from_millis(packet * 20),
             );
         }
-        assert_eq!(diagnostics.last_drop_logged, Some(start));
+        assert_eq!(diagnostics.last_drop_logged, None);
         assert_eq!(diagnostics.queue_full_dropped_frames, 3_000 * 960);
 
-        // A session reads it again: the next full queue is logged.
-        diagnostics.delivered();
-        let read = start + Duration::from_secs(61);
-        diagnostics.dropped(CaptureDrop::QueueFull, 960, Duration::from_millis(2), read);
-        assert_eq!(diagnostics.last_drop_logged, Some(read));
-
-        // A stale drop is always worth a line, read or not.
-        let stale = read + Duration::from_secs(2);
+        // It never holds back the line of a drop that matters.
+        let stale = start + Duration::from_millis(60_000);
         diagnostics.dropped(CaptureDrop::Stale, 960, Duration::from_millis(260), stale);
         assert_eq!(diagnostics.last_drop_logged, Some(stale));
     }
