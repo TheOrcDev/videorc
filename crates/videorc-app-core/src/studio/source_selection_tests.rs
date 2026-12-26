@@ -2099,6 +2099,7 @@ async fn studio_scene_switch_and_reconcile_keep_camera_background_and_look_acros
         on_stream_id: "scene-leg".into(),
         pending_shortcuts: None,
         vertical_layouts_repaired: true,
+        kept: Default::default(),
     };
     initial.insert(
         keys::SCENES.to_string(),

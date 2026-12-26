@@ -7,6 +7,7 @@
 use serde_json::{Map, Value, json};
 
 use super::cameras::{SceneCamera, normalize_scene_cameras};
+use super::kept::Kept;
 use super::model::{
     NamedScene, hydrate_working_scene, normalize_saved_scene_cloud, normalize_scene_app,
     normalize_scene_audio, normalize_scene_visual, scene_name_error,
@@ -22,7 +23,7 @@ use crate::studio::js_value::{canonical_eq, get, string};
 /// `SCENES_UNKNOWN_VERSION_ERROR`.
 pub const SCENES_UNKNOWN_VERSION_ERROR: &str =
     "Update Videorc to open these scenes. Your saved data is preserved.";
-/// `hydrateScenes`' error when an entry was dropped.
+/// `hydrateScenes`' error when an entry could not be read.
 pub const SCENES_INVALID_ERROR: &str = "Some invalid scenes couldn't be loaded.";
 
 /// Why a stored scene was rejected whole.
@@ -145,9 +146,14 @@ pub struct HydratedScenes {
     /// over.
     pub read_only: bool,
     pub error: Option<&'static str>,
+    /// The stored scenes this build can't read when no other one is usable:
+    /// the library made in their place writes them back too. With a
+    /// [`library`](Self::library) they are in it.
+    pub kept: Kept,
 }
 
-/// `hydrateScenes`: the stored v2 library.
+/// `hydrateScenes`: the stored v2 library. An entry that doesn't read is not
+/// listed, and stays in the library's [`Kept`].
 pub fn hydrate_scenes(raw: Option<&Value>) -> HydratedScenes {
     let Some(raw) = raw.filter(|raw| !raw.is_null()) else {
         return HydratedScenes::default();
@@ -157,6 +163,7 @@ pub fn hydrate_scenes(raw: Option<&Value>) -> HydratedScenes {
             library: None,
             read_only: true,
             error: Some(SCENES_UNKNOWN_VERSION_ERROR),
+            kept: Kept::default(),
         };
     }
     let entries: &[Value] = match raw.get("scenes") {
@@ -164,24 +171,30 @@ pub fn hydrate_scenes(raw: Option<&Value>) -> HydratedScenes {
         _ => &[],
     };
     let mut scenes: Vec<Scene> = Vec::new();
+    let mut kept = Kept::default();
     for entry in entries {
-        // Reject only the malformed entry.
-        let Ok(scene) = normalize_scene(entry) else {
-            continue;
-        };
-        if scenes.iter().any(|other| other.id == scene.id)
-            || scene_name_error(&scene.name, &scenes, None).is_some()
-        {
+        let listed = |id: &str| scenes.iter().any(|other| other.id == id);
+        // A second entry with an id already listed is a copy, not a scene.
+        if string(entry.get("id")).is_some_and(listed) {
             continue;
         }
-        scenes.push(scene);
+        // Reject only the malformed entry.
+        match normalize_scene(entry) {
+            Ok(scene) if scene_name_error(&scene.name, &scenes, None).is_none() => {
+                kept.listed(entry, &scene);
+                scenes.push(scene);
+            }
+            _ => kept.unread(scenes.len(), entry),
+        }
     }
     let error = (scenes.len() != entries.len()).then_some(SCENES_INVALID_ERROR);
     if scenes.is_empty() {
+        kept.library(raw, Map::new());
         return HydratedScenes {
             library: None,
             read_only: false,
             error,
+            kept,
         };
     }
     let stored_on = string(raw.get("onStreamId"));
@@ -193,17 +206,21 @@ pub fn hydrate_scenes(raw: Option<&Value>) -> HydratedScenes {
     let pending_shortcuts = raw
         .get("pendingShortcuts")
         .filter(|pending| pending.is_object());
+    let mut library = SceneLibrary {
+        on_stream_id,
+        scenes,
+        pending_shortcuts: pending_shortcuts.cloned(),
+        vertical_layouts_repaired: raw.get("verticalLayoutsRepaired") == Some(&Value::Bool(true)),
+        camera: raw.get("camera").and_then(SceneCamera::from_json),
+        kept: Kept::default(),
+    };
+    kept.library(raw, library.own_fields());
+    library.kept = kept;
     HydratedScenes {
-        library: Some(SceneLibrary {
-            on_stream_id,
-            scenes,
-            pending_shortcuts: pending_shortcuts.cloned(),
-            vertical_layouts_repaired: raw.get("verticalLayoutsRepaired")
-                == Some(&Value::Bool(true)),
-            camera: raw.get("camera").and_then(SceneCamera::from_json),
-        }),
+        library: Some(library),
         read_only: false,
         error,
+        kept: Kept::default(),
     }
 }
 
@@ -378,8 +395,11 @@ pub fn repair_stored_scene_verticals(
             entries
                 .into_iter()
                 .map(|entry| match string(entry.get("id")).and_then(find) {
-                    Some(scene) => scene.to_json(),
-                    None => entry,
+                    // Not an unread scene that has the same id.
+                    Some(scene) if normalize_scene(&entry).is_ok() => {
+                        library.kept.scene_json(scene)
+                    }
+                    _ => entry,
                 })
                 .collect(),
         ),

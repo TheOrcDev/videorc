@@ -7,6 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::kept::Kept;
 use super::model::{SavedScene, WorkingScene, normalize_scene_visual};
 use super::store::{
     Invalid, default_scene_id, display_shows, on_preset, presets_show_same_sources,
@@ -54,6 +55,11 @@ fn unique_name(base: &str, scenes: &[Scene]) -> String {
         .iter()
         .map(|scene| scene.name.to_lowercase())
         .collect();
+    free_name(base, &taken)
+}
+
+/// `base`, numbered while `taken` (lower-case names) has it.
+fn free_name(base: &str, taken: &[String]) -> String {
     let trimmed = match slice_utf16(base.trim(), 80) {
         "" => "Scene",
         text => text,
@@ -452,6 +458,7 @@ pub fn migrate_to_scenes(
             pending_shortcuts: None,
             vertical_layouts_repaired: true,
             camera: None,
+            kept: Kept::default(),
         },
         global_shortcuts: Value::Object(shortcuts),
     })
@@ -625,6 +632,39 @@ pub fn default_scenes(main: Option<&MainDisplay>, now: &str) -> Vec<Scene> {
     migrate_to_scenes(None, None, &config, None, now, None)
         .map(|migrated| migrated.library.scenes)
         .unwrap_or_default()
+}
+
+/// `library` with an id and a name of its own for every scene that shares one
+/// with a stored scene that didn't load. A version that reads both lists both;
+/// with the same id, only the first would be. A shortcut stays with the
+/// stored scene: it was set for that one. The library keeps them all.
+pub(super) fn beside_unread(mut library: SceneLibrary, kept: Kept) -> SceneLibrary {
+    for index in 0..library.scenes.len() {
+        let id = library.scenes[index].id.clone();
+        if kept.is_unread(&id) {
+            let free = |id: &String| {
+                !kept.is_unread(id) && !library.scenes.iter().any(|scene| scene.id == *id)
+            };
+            let own = (2..).map(|n| format!("{id}-{n}")).find(free);
+            let own = own.expect("the numbers don't run out");
+            if library.on_stream_id == id {
+                library.on_stream_id = own.clone();
+            }
+            library.scenes[index].id = own;
+        }
+        let taken: Vec<String> = library
+            .scenes
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, scene)| scene.name.as_str())
+            .chain(kept.unread_names().map(str::trim))
+            .map(str::to_lowercase)
+            .collect();
+        library.scenes[index].name = free_name(&library.scenes[index].name, &taken);
+    }
+    library.kept = kept;
+    library
 }
 
 /// `migrateStoredScenes`: the migration of what this profile has stored,
