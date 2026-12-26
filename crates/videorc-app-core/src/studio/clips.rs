@@ -328,14 +328,11 @@ pub fn reconcile_action(input: &ReconcileInput) -> Option<ReconcileAction> {
 }
 
 /// `replayShouldRearmAfterError`: never past a refusal (the software
-/// encoder guard keeps its own reason on the Output page).
-pub fn should_rearm_after_error(
-    armed: bool,
-    replay_state: ReplayBufferState,
-    switch_on: bool,
-    blocked: bool,
-) -> bool {
-    !armed && replay_state == ReplayBufferState::Error && switch_on && !blocked
+/// encoder guard keeps its own reason on the Output page). `died` stays true
+/// whatever the ring's state reads since: a recording that carried a ring of
+/// its own leaves `off`, not `error`.
+pub fn should_rearm_after_error(armed: bool, died: bool, switch_on: bool, blocked: bool) -> bool {
+    !armed && died && switch_on && !blocked
 }
 
 /// `replayBufferShouldRestartForSources`: a source change while only the

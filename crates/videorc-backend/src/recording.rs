@@ -2699,7 +2699,7 @@ pub struct ActiveRecording {
     /// Signals the process monitor at the exact user-stop edge. The monitor
     /// orders this against FFmpeg exit readiness before it touches the shared
     /// recording slot, so a late Stop cannot legitimize an earlier clean exit.
-    stop_intent_sender: Option<oneshot::Sender<()>>,
+    stop_intent_sender: Option<oneshot::Sender<StopIntent>>,
     /// Renderer/status hint only. Successful finalization uses the ordered
     /// monitor result above rather than sampling this flag after process exit.
     pub stop_requested: bool,
@@ -9747,7 +9747,7 @@ async fn stop_recording_serialized(state: AppState) -> Result<RecordingStatus> {
         // process exit priority over this signal, closing the old wait -> lock
         // window where a late Stop changed an unsolicited exit into success.
         if let Some(stop_intent_sender) = active.stop_intent_sender.take() {
-            let _ = stop_intent_sender.send(());
+            let _ = stop_intent_sender.send(StopIntent::of(active.replay_only));
         }
         active.stop_requested = true;
         state.invalidate_layout_source_work();
@@ -13728,22 +13728,49 @@ fn persist_finalization_or_recovery_with_fault(
     Ok(())
 }
 
+/// What a planned Stop ends, told to the session's monitor before anything
+/// touches FFmpeg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopIntent {
+    /// A session with a file or a stream of its own.
+    Recording,
+    /// Plan 181: the Clips buffer alone, which keeps nothing.
+    ClipsBuffer,
+}
+
+impl StopIntent {
+    const fn of(replay_only: bool) -> Self {
+        if replay_only {
+            Self::ClipsBuffer
+        } else {
+            Self::Recording
+        }
+    }
+}
+
 async fn wait_for_process_exit_ordered<F>(
     process_exit: F,
-    stop_intent: oneshot::Receiver<()>,
+    mut stop_intent: oneshot::Receiver<StopIntent>,
 ) -> (F::Output, bool)
 where
     F: std::future::Future,
 {
     tokio::pin!(process_exit);
-    tokio::pin!(stop_intent);
 
     tokio::select! {
         // Fail closed when both are ready in the same scheduler turn. This also
         // covers a monitor that was descheduled after FFmpeg exited and resumed
         // only after the user clicked Stop.
         biased;
-        status = &mut process_exit => (status, false),
+        status = &mut process_exit => {
+            // The Clips buffer has no file such an exit could cut short, and
+            // Record ends its FFmpeg at once: the exit is often there before
+            // this task runs again. The stop is told before FFmpeg is touched,
+            // so a planned end always finds it waiting here. A crash in that
+            // same instant reads as planned too: the buffer was ending anyway.
+            let planned = stop_intent.try_recv() == Ok(StopIntent::ClipsBuffer);
+            (status, planned)
+        }
         intent = &mut stop_intent => {
             let stop_intent_preceded_exit = intent.is_ok();
             let status = process_exit.await;
@@ -13782,7 +13809,7 @@ async fn abort_ffmpeg_preview_monitor(monitor: Option<tokio::task::JoinHandle<()
 async fn monitor_session(
     state: AppState,
     mut child: tokio::process::Child,
-    stop_intent: oneshot::Receiver<()>,
+    stop_intent: oneshot::Receiver<StopIntent>,
     session_id: String,
     context: SessionMonitorContext,
 ) {
@@ -41316,6 +41343,168 @@ mod tests {
         assert!(!claim_unflushed_handover(&state, "handover-none").await);
     }
 
+    /// A buffer-only session whose FFmpeg is a stand-in process, with its ring.
+    async fn running_clips_buffer(
+        state: &AppState,
+        session_id: &str,
+    ) -> (
+        crate::replay_buffer::RingGuard,
+        tokio::process::Child,
+        oneshot::Receiver<StopIntent>,
+    ) {
+        let recordings =
+            std::env::temp_dir().join(format!("videorc-clips-handover-test-{}", Uuid::new_v4()));
+        let ring = crate::replay_buffer::prepare(
+            state,
+            crate::replay_buffer::RingRequest {
+                session_id,
+                params: &crate::replay_buffer::replay_only_test_params(),
+                replay_only: true,
+                recordings_dir: &recordings,
+                ffmpeg_path: "ffmpeg",
+            },
+        )
+        .expect("a ring");
+        let (child, stdin) = spawn_test_stdin_sink().await;
+        let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
+        let mut active = test_active_recording_stub(session_id);
+        active.pid = child.id().expect("owned stdin-sink pid");
+        active.stdin = Some(stdin);
+        active.replay_only = true;
+        active.stop_intent_sender = Some(stop_intent_sender);
+        active._capture_permit = Some(state.ffmpeg_work.begin_capture_when_available().await);
+        *state.recording.lock().await = Some(active);
+        (ring, child, stop_intent_receiver)
+    }
+
+    fn monitor_clips_buffer(
+        state: &AppState,
+        session_id: &str,
+        child: tokio::process::Child,
+        stop_intent: oneshot::Receiver<StopIntent>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(monitor_session(
+            state.clone(),
+            child,
+            stop_intent,
+            session_id.to_string(),
+            SessionMonitorContext {
+                display_read: None,
+                ffmpeg_live_audio_session: None,
+                ffmpeg_stderr_monitor: None,
+                output_path: None,
+                post_recording_gate: PostRecordingGate {
+                    intended_fps: None,
+                    expect_audio: false,
+                    still_by_design: false,
+                },
+            },
+        ))
+    }
+
+    async fn wait_until_exited(child: &mut tokio::process::Child) {
+        timeout(Duration::from_secs(5), async {
+            while child.try_wait().expect("child status").is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the process ends");
+    }
+
+    /// The state the session ended with, as the app hears it.
+    fn end_of_session(
+        events: &mut tokio::sync::broadcast::Receiver<crate::protocol::ServerEvent>,
+        session_id: &str,
+    ) -> String {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == "recording.status")
+            .filter(|event| event.payload["sessionId"] == session_id)
+            .filter_map(|event| event.payload["state"].as_str().map(str::to_string))
+            .find(|state| state == "idle" || state == "failed")
+            .expect("a terminal status")
+    }
+
+    /// Record takes over from Clips and kills its FFmpeg at once. The
+    /// session's monitor can come round only after both the stop and the exit
+    /// are there: that end is still the planned one, or the app reads "Clips
+    /// stopped" and leaves Clips off after the recording.
+    #[tokio::test]
+    async fn a_handover_whose_kill_lands_before_the_monitor_looks_is_not_a_crash() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-handover-tie";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+        let mut events = state.events.subscribe();
+        let handing_over = state.clone();
+        let handover =
+            tokio::spawn(
+                async move { hand_over_replay_only_session(&handing_over, None, None).await },
+            );
+        // The monitor is not running yet, so stop and exit are both ready the
+        // first time it looks.
+        wait_until_exited(&mut child).await;
+        let monitor = monitor_clips_buffer(&state, session_id, child, stop_intent);
+
+        timeout(Duration::from_secs(10), handover)
+            .await
+            .expect("the hand-over settles")
+            .expect("hand-over task")
+            .expect("Record may start");
+        monitor.await.expect("monitor task");
+        assert_eq!(end_of_session(&mut events, session_id), "idle");
+        let ring = crate::replay_buffer::snapshot(&state);
+        assert_eq!(ring.state, crate::protocol::ReplayBufferState::Off);
+        assert_eq!(ring.reason, None);
+    }
+
+    /// The other side: Clips' FFmpeg died by itself just before Record. The
+    /// monitor saw that exit with no stop asked for, so it is a failure, and
+    /// Record still starts.
+    #[tokio::test]
+    async fn a_clips_buffer_that_crashed_just_before_record_is_still_a_crash() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-crash-before-record";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+        let mut events = state.events.subscribe();
+        child.start_kill().expect("end the stand-in FFmpeg");
+        wait_until_exited(&mut child).await;
+        // Hold the slot: the monitor has seen the exit and waits here, while
+        // Record's hand-over comes in behind it.
+        let slot = state.recording.clone().lock_owned().await;
+        let monitor = monitor_clips_buffer(&state, session_id, child, stop_intent);
+        let intent = slot
+            .as_ref()
+            .and_then(|active| active.stop_intent_sender.as_ref())
+            .expect("no stop was asked for");
+        timeout(Duration::from_secs(5), async {
+            while !intent.is_closed() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor saw the exit");
+        let handing_over = state.clone();
+        let handover =
+            tokio::spawn(
+                async move { hand_over_replay_only_session(&handing_over, None, None).await },
+            );
+        tokio::task::yield_now().await;
+        drop(slot);
+
+        timeout(Duration::from_secs(10), handover)
+            .await
+            .expect("the hand-over settles")
+            .expect("hand-over task")
+            .expect("Record may start");
+        monitor.await.expect("monitor task");
+        assert_eq!(end_of_session(&mut events, session_id), "failed");
+        let ring = crate::replay_buffer::snapshot(&state);
+        assert_eq!(ring.state, crate::protocol::ReplayBufferState::Error);
+        assert!(ring.reason.is_some());
+    }
+
     #[tokio::test]
     async fn a_refused_request_is_refused_before_the_clip_buffer_hands_over() {
         // Retest 152: separate files refused on Linux, but only after Record
@@ -58452,7 +58641,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     #[tokio::test]
     async fn ready_process_exit_wins_a_tie_with_late_stop_intent() {
         let (stop_intent_sender, stop_intent) = oneshot::channel();
-        stop_intent_sender.send(()).unwrap();
+        stop_intent_sender.send(StopIntent::Recording).unwrap();
 
         let (status, stop_intent_preceded_exit) =
             wait_for_process_exit_ordered(std::future::ready("clean exit"), stop_intent).await;
@@ -58472,9 +58661,40 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     #[tokio::test]
+    async fn a_planned_stop_of_the_clips_buffer_wins_a_tie_with_its_exit() {
+        let (stop_intent_sender, stop_intent) = oneshot::channel();
+        stop_intent_sender.send(StopIntent::ClipsBuffer).unwrap();
+
+        let (status, stop_intent_preceded_exit) =
+            wait_for_process_exit_ordered(std::future::ready("killed"), stop_intent).await;
+
+        assert_eq!(status, "killed");
+        assert!(
+            stop_intent_preceded_exit,
+            "the stop was asked for before FFmpeg was touched"
+        );
+    }
+
+    /// The Clips buffer's FFmpeg died by itself: no stop was asked for when the
+    /// monitor saw it, however soon Record comes after.
+    #[tokio::test]
+    async fn a_clips_buffer_that_died_before_any_stop_is_a_failure() {
+        let (stop_intent_sender, stop_intent) = oneshot::channel::<StopIntent>();
+
+        let (_, stop_intent_preceded_exit) =
+            wait_for_process_exit_ordered(std::future::ready("crashed"), stop_intent).await;
+
+        assert!(!stop_intent_preceded_exit);
+        assert!(
+            stop_intent_sender.send(StopIntent::ClipsBuffer).is_err(),
+            "a later stop no longer reaches the monitor"
+        );
+    }
+
+    #[tokio::test]
     async fn stop_intent_observed_before_process_exit_allows_clean_finalization() {
         let (stop_intent_sender, stop_intent) = oneshot::channel();
-        stop_intent_sender.send(()).unwrap();
+        stop_intent_sender.send(StopIntent::Recording).unwrap();
         let mut first_exit_poll = true;
         let process_exit = std::future::poll_fn(move |context| {
             if first_exit_poll {
