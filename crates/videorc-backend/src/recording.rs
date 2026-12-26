@@ -3754,6 +3754,36 @@ pub async fn active_session_accepts_banners(state: &AppState) -> Option<bool> {
     recording.as_ref().map(ActiveRecording::accepts_banners)
 }
 
+/// Do `job` on a thread of its own while nothing is recorded or streamed,
+/// here or through a talk show's room; `None` otherwise, and then `job` is
+/// never begun. A session that starts or stops holds the fence, for minutes
+/// when a long file is written, so this gives up after a second: the command
+/// that asked has a deadline. One that wants to start meanwhile waits for
+/// `job`, which keeps the fence even when nobody waits for its answer. The
+/// Clips ring alone is none.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn while_nothing_records<T: Send + 'static>(
+    state: &AppState,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let fence = state.session_start_publication_fence.clone();
+    let no_start = tokio::time::timeout(Duration::from_secs(1), fence.lock_owned())
+        .await
+        .ok()?;
+    let runs = {
+        let recording = state.recording.lock().await;
+        recording.as_ref().is_some_and(|active| !active.replay_only)
+    };
+    if runs || state.process_shutdown_requested() || crate::cloud_talk_show_open(state) {
+        return None;
+    }
+    let done = tokio::task::spawn_blocking(move || {
+        let _no_start = no_start;
+        job()
+    });
+    Some(done.await)
+}
+
 /// Plan 232 D9: `Some(accepts)` for the recording or livestream that runs,
 /// `None` when nothing runs or only the replay-only Clips ring does (the
 /// user is idle then, and the Preview is what they watch). An HTML overlay
@@ -35405,6 +35435,49 @@ mod tests {
         active.replay_only = false;
         active.performance_check = true;
         assert_eq!(sound_missing_message(&active, 2_000, false), None);
+    }
+
+    /// The job may freeze the computer: during a take it is not even begun.
+    #[tokio::test]
+    async fn a_job_for_idle_times_never_begins_during_a_take() {
+        let state = test_state();
+        let begun = Arc::new(AtomicU64::new(0));
+        let job = || {
+            let begun = begun.clone();
+            move || begun.fetch_add(1, Ordering::SeqCst)
+        };
+        let take = test_active_recording_stub("take");
+        *state.recording.lock().await = Some(take);
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(begun.load(Ordering::SeqCst), 0);
+
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
+        assert!(while_nothing_records(&state, job()).await.is_some());
+
+        // A session that starts or stops holds the fence.
+        let starts = state
+            .session_start_publication_fence
+            .clone()
+            .lock_owned()
+            .await;
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        drop(starts);
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+        // A talk show's room records and streams with nothing running here.
+        *state.recording.lock().await = None;
+        let _runner =
+            crate::cloud_talk::open_talk_show_for_tests(&state.cloud_show, "sh_idle", true);
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+        let state = test_state();
+        state.request_process_shutdown();
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
     }
 
     #[test]

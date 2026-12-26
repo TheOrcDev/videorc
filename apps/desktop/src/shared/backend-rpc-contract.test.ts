@@ -5167,6 +5167,15 @@ describe('diagnostics.linuxDesktop (plan 257 S18)', () => {
       groups: []
     }
     expect(validateBackendRpcResult('diagnostics.linuxDesktop', bare)).toStrictEqual(bare)
+    const lockedOut = { ...answer, graphicsCardLockedOut: true }
+    expect(validateBackendRpcResult('diagnostics.linuxDesktop', lockedOut)).toStrictEqual(lockedOut)
+  })
+
+  it('answers whether the graphics card works again', () => {
+    expect(validateBackendRpcResult('graphicsCard.tryAgain', { works: false })).toEqual({
+      works: false
+    })
+    expect(() => validateBackendRpcResult('graphicsCard.tryAgain', {})).toThrow()
   })
 
   it('refuses unknown states, nulls and extra fields', () => {

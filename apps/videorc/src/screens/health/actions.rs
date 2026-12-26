@@ -101,6 +101,41 @@ impl HealthScreen {
         })
         .detach();
     }
+    pub(super) fn try_graphics_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.trying_graphics_card || !self.studio.is_connected() {
+            return;
+        }
+        self.confirm_graphics_card.close(window, cx);
+        self.trying_graphics_card = true;
+        let client = self.studio.backend().clone();
+        let job = self.runtime.spawn(async move {
+            client
+                .request("graphicsCard.tryAgain", Value::Null)
+                .await
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |entity, cx| {
+            let result = job.await;
+            let _ = entity.update(cx, |this, cx| {
+                this.trying_graphics_card = false;
+                this.error = Some(
+                    match result {
+                        Ok(Ok(answer)) if answer["works"] == true => graphics_card_copy::WORKS,
+                        Ok(Ok(_)) => graphics_card_copy::STILL_OUT,
+                        Ok(Err(error)) if error.contains(graphics_card_copy::SESSION_RUNS) => {
+                            graphics_card_copy::SESSION_RUNS
+                        }
+                        _ => graphics_card_copy::FAILED,
+                    }
+                    .into(),
+                );
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        self.rebuild(cx);
+    }
     pub(super) fn remove_camera(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.removing || !self.studio.is_connected() {
             return;

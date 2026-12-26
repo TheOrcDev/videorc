@@ -27,9 +27,10 @@ use videorc_app_core::protocol::{
 };
 use videorc_app_core::studio::cloud_program_health::{self as cloud_health, ProgramHealthRow};
 use videorc_app_core::studio::health_page::{
-    self as h, CameraGroupInputs, Fields, PageInputs, RecordingLog,
+    self as h, CameraGroupInputs, Fields, GroupActionKind, PageInputs, RecordingLog,
 };
-use videorc_app_core::studio::linux_desktop::LinuxKeyringStatus;
+use videorc_app_core::studio::linux_desktop::{LinuxKeyringStatus, graphics_card_copy};
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::{
     AppPaths, BackendClient, BackendEvent, Logger, Studio,
     crash_log::{self, CrashRecord},
@@ -112,6 +113,8 @@ pub struct HealthScreen {
     pub(super) risk_copied: bool,
     removing: bool,
     confirm: DialogHandle,
+    confirm_graphics_card: DialogHandle,
+    trying_graphics_card: bool,
     /// Plan 257 / P1489: Linux desktop diagnostics + keyring probe.
     linux_keyring: Option<LinuxKeyringStatus>,
     linux_desktop: Option<Value>,
@@ -142,6 +145,7 @@ impl HealthScreen {
             false,
             None,
             None,
+            false,
         );
         let mut snapshots = studio.watch();
         let mut telemetry = studio.telemetry();
@@ -296,6 +300,8 @@ impl HealthScreen {
             risk_copied: false,
             removing: false,
             confirm: DialogHandle::new(false),
+            confirm_graphics_card: DialogHandle::new(false),
+            trying_graphics_card: false,
             linux_keyring: None,
             linux_desktop: None,
             cloud_room: None,
@@ -394,6 +400,7 @@ impl HealthScreen {
             self.removing,
             self.linux_keyring.as_ref(),
             self.linux_desktop.as_ref(),
+            self.trying_graphics_card,
         );
         let warning_events: Vec<_> = self
             .studio
@@ -658,6 +665,7 @@ fn page_view(
     removing: bool,
     linux_keyring: Option<&LinuxKeyringStatus>,
     linux_desktop: Option<&Value>,
+    trying_graphics_card: bool,
 ) -> h::HealthPageView {
     let snapshot = studio.snapshot();
     let telemetry = studio.telemetry_now();
@@ -684,6 +692,9 @@ fn page_view(
         },
         linux_keyring,
         linux_desktop,
+        session_runs: snapshot.session.is_session_active()
+            || talk_show_room(studio.cloud_now().status.as_ref()).open,
+        trying_graphics_card,
         now: Instant::now(),
     })
 }

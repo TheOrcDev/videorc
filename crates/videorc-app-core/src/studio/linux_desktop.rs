@@ -234,6 +234,28 @@ pub fn device_groups_issue(value: &Value) -> Option<LinuxSetupIssue> {
     })
 }
 
+/// A probe of the graphics card never came back, so the compositor leaves it
+/// alone. Preview's button gives it one new try ([`graphics_card_copy`]).
+pub fn graphics_card_locked_out(desktop: Option<&Value>) -> bool {
+    desktop
+        .and_then(|desktop| desktop.get("graphicsCardLockedOut"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub mod graphics_card_copy {
+    pub const LOCKED_OUT_TITLE: &str = "Videorc isn't using your graphics card";
+    pub const LOCKED_OUT: &str = "It stopped responding once, so Videorc leaves it alone and draws without it. You can try it again under Preview, but not while you record or stream.";
+    pub const TRY_AGAIN: &str = "Try the graphics card again";
+    pub const CONFIRM_TITLE: &str = "Try the graphics card again?";
+    pub const CONFIRM: &str = "Your computer may freeze. Save your work in other apps first.";
+    pub const WORKS: &str = "Your graphics card works again.";
+    pub const STILL_OUT: &str =
+        "Your graphics card still isn't responding, so Videorc keeps drawing without it.";
+    pub const SESSION_RUNS: &str = "Stop the recording or stream first.";
+    pub const FAILED: &str = "Couldn't try the graphics card again";
+}
+
 /// `portalBackendPackage`: the portal backend for this desktop, from
 /// `XDG_CURRENT_DESKTOP`.
 pub fn portal_backend_package(current_desktop: Option<&str>) -> Option<&'static str> {
@@ -388,6 +410,11 @@ pub fn linux_desktop_issues(
                 desktop.get("currentDesktop").and_then(Value::as_str),
             )
         }),
+        graphics_card_locked_out(desktop).then(|| LinuxSetupIssue {
+            id: "graphics-card",
+            title: graphics_card_copy::LOCKED_OUT_TITLE.to_string(),
+            description: graphics_card_copy::LOCKED_OUT.to_string(),
+        }),
     ]
     .into_iter()
     .flatten()
@@ -525,5 +552,20 @@ mod tests {
         let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
         assert_eq!(labels, ["Keyring", "Device groups", "Screen portal"]);
         assert!(linux_desktop_issues(Some(&keyring(true, None)), Some(&desktop)).is_empty());
+    }
+
+    #[test]
+    fn a_graphics_card_left_alone_is_said_once() {
+        let desktop = |out: Value| json!({"groups": [], "portal": {"frontend": "unknown"}, "graphicsCardLockedOut": out});
+        let issues = linux_desktop_issues(None, Some(&desktop(json!(true))));
+        assert_eq!(issues.len(), 1);
+        assert_eq!(
+            (issues[0].id, issues[0].title.as_str()),
+            ("graphics-card", graphics_card_copy::LOCKED_OUT_TITLE)
+        );
+        for not_out in [json!(false), json!(null), json!("yes")] {
+            assert!(!graphics_card_locked_out(Some(&desktop(not_out))));
+        }
+        assert!(!graphics_card_locked_out(None));
     }
 }

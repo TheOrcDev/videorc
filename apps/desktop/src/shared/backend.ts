@@ -5282,6 +5282,8 @@ export interface LinuxDesktopCheck {
   groups: LinuxDeviceGroupCheck[]
   /** `XDG_CURRENT_DESKTOP`. */
   currentDesktop?: string
+  /** Left alone since a probe of it never came back; absent when it is not. */
+  graphicsCardLockedOut?: boolean
 }
 
 export interface RuntimeInfo {

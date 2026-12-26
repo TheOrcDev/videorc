@@ -1308,6 +1308,33 @@ async fn cleanup_process_owners_after_finalization(state: AppState) {
     }
 }
 
+/// Health's "Try the graphics card again". The computer may freeze on it, so
+/// never while a recording or stream could go with it.
+async fn try_graphics_card_again(state: &AppState) -> Result<bool, (&'static str, String)> {
+    #[cfg(target_os = "linux")]
+    {
+        let tried = recording::while_nothing_records(state, linux_gl_compositor::try_again);
+        tried
+            .await
+            .ok_or_else(|| {
+                (
+                    "session-running",
+                    "Stop the recording or stream first.".to_string(),
+                )
+            })?
+            .map_err(|error| ("graphics-card", error.to_string()))?
+            .map_err(|error| ("graphics-card", error.to_string()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        Err((
+            "unsupported-platform",
+            "Only Linux leaves a graphics card alone.".to_string(),
+        ))
+    }
+}
+
 async fn shutdown_signal(state: AppState) {
     #[cfg(unix)]
     {
@@ -6775,6 +6802,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "screen.protectedWindows.set"
         | "virtualCamera.set"
         | "virtualCamera.platform.report"
+        | "graphicsCard.tryAgain"
         | "srtInput.set"
         | "srtInput.renewPassphrase"
         // Plan 278 F3b: `ensure` only starts the download.
@@ -14441,6 +14469,22 @@ async fn handle_text_message_with_role(
                 "The Linux desktop check runs only on Linux.",
             ),
         },
+        "graphicsCard.tryAgain" => {
+            if !rpc_params_are_empty(&command.params) {
+                ServerResponse::error(
+                    command.id,
+                    "invalid-params",
+                    "graphicsCard.tryAgain does not accept parameters",
+                )
+            } else {
+                match try_graphics_card_again(state).await {
+                    Ok(works) => {
+                        ServerResponse::ok(command.id, serde_json::json!({ "works": works }))
+                    }
+                    Err((code, message)) => ServerResponse::error(command.id, code, message),
+                }
+            }
+        }
         "diagnostics.metricsJournal.get" => {
             ServerResponse::ok(command.id, metrics_journal::current_state())
         }
@@ -21370,7 +21414,7 @@ fn cloud_talk_show_room_show_id(state: &AppState) -> Option<String> {
 }
 
 /// Plan 224: this desktop holds a talk show's room.
-fn cloud_talk_show_open(state: &AppState) -> bool {
+pub(crate) fn cloud_talk_show_open(state: &AppState) -> bool {
     state
         .cloud_show
         .lock()

@@ -449,6 +449,7 @@ pub(crate) fn compositor_quarantine() -> ProbeQuarantine {
     ProbeQuarantine::new(
         ProbeQuarantine::default_directory().with_file_name(COMPOSITOR_QUARANTINE_DIRECTORY_NAME),
     )
+    .with_a_new_try(crate::linux_vaapi::ComputerStart::current())
 }
 
 fn pick_node() -> Result<RenderNodeCandidate, Failure> {
@@ -1741,6 +1742,7 @@ mod tests {
             probe_started_at_unix_secs: 0,
             quarantined_at_unix_secs: 0,
             timed_out_after_secs: None,
+            boot_id: None,
         }
     }
 

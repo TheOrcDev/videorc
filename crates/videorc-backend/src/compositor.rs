@@ -32,7 +32,7 @@ use crate::color::{
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
     GpuCameraLook, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
-    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor, releases,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -15205,6 +15205,8 @@ struct LinuxGlCompositorSlot {
     devices: [Option<SourceKey>; 2],
     present: [bool; 2],
     privacy_generation: u64,
+    /// [`releases`] when the worker was opened.
+    releases: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -15236,6 +15238,12 @@ impl LinuxGlCompositorSlot {
             {
                 self.disable(reason);
             }
+        }
+        // The user asked for the chip that was locked out.
+        if matches!(self.worker, Some(Err(GpuFallbackReason::Quarantined)))
+            && self.releases != releases()
+        {
+            self.worker = None;
         }
     }
 
@@ -15466,6 +15474,7 @@ fn try_linux_gl_compose(
         return LinuxGlComposeOutcome::UseCpu;
     };
     let worker = match slot.worker.get_or_insert_with(|| {
+        slot.releases = releases();
         let worker = LinuxGlCompositor::open();
         match &worker {
             Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
@@ -24001,6 +24010,37 @@ mod tests {
                     LinuxGlComposeOutcome::UseCpu
                 ));
             }
+        }
+
+        #[test]
+        fn a_locked_out_chip_is_opened_again_only_when_the_user_asks() {
+            let off = |reason, pressed| {
+                let mut slot = LinuxGlCompositorSlot::default();
+                slot.disable(reason);
+                // What the button does to a slot: the count it opened at is behind.
+                slot.releases = releases().wrapping_sub(u64::from(pressed));
+                slot.observe_sources([None, None], None, None);
+                slot
+            };
+            assert!(off(GpuFallbackReason::Quarantined, false).worker.is_some());
+            assert!(
+                off(GpuFallbackReason::SoftwareRenderer, true)
+                    .worker
+                    .is_some()
+            );
+            assert!(off(GpuFallbackReason::ContextLost, true).worker.is_some());
+            let mut slot = off(GpuFallbackReason::Quarantined, true);
+            assert!(slot.worker.is_none());
+
+            // One press is one try: the next picture opens the chip and counts.
+            let _hardware = crate::linux_gl_compositor::hardware_test_guard();
+            let scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            let screen = screen_frame(Instant::now());
+            let inputs = screen_crop_inputs(&scene, &screen, 16, 8);
+            let mut bytes = vec![0; raw_yuv420p_len(16, 8)];
+            let _ = try_linux_gl_compose(&mut slot, inputs, &[], &mut bytes);
+            assert!(slot.worker.is_some());
+            assert_eq!(slot.releases, releases());
         }
 
         #[test]

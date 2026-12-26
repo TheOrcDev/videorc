@@ -2,12 +2,15 @@
 //! one thread. Row zero in every texture represents the top of the picture,
 //! including in clip space (logical top maps to GL's bottom at every pass).
 use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use glow::HasContext;
 
+use crate::linux_vaapi::{ProbeQuarantine, render_node_candidates};
 use crate::live_background::gl::{
     HeadlessGlesContext, UnmapBuffer, compositor_quarantine, is_software_renderer, link_program,
     pick_compositor_node,
@@ -364,6 +367,60 @@ impl Drop for WorkerLease {
 
 static COMPOSITOR_CLEANUP: LazyLock<Arc<CleanupTracker>> = LazyLock::new(Default::default);
 
+/// How often the user got a chip back that was locked out.
+static RELEASES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn releases() -> u64 {
+    RELEASES.load(Ordering::Relaxed)
+}
+
+/// With the Preview closed nobody has asked for the chip since the engine
+/// started, so what the last one left behind is still to be judged.
+fn adopt_what_was_left(quarantine: &ProbeQuarantine) {
+    if let Err(error) = quarantine.adopt_stale_sentinel() {
+        tracing::warn!(%error, "Could not adopt the compositor probe sentinel");
+    }
+}
+
+/// Whether a chip of this computer is left alone because a probe of it never
+/// came back, and asking for it again can change that: only the compositor's
+/// own list counts, not what a hardware encoder's probe found.
+pub(crate) fn locked_out() -> bool {
+    let quarantine = compositor_quarantine();
+    adopt_what_was_left(&quarantine);
+    let entries = quarantine.quarantined();
+    !entries.is_empty()
+        && render_node_candidates(Path::new("/dev/dri"), Path::new("/sys/class/drm"))
+            .iter()
+            .any(|node| entries.iter().any(|entry| entry.matches(node)))
+}
+
+/// The user asks for the chip again: open it, draw one picture and close it,
+/// here and now. With the Preview closed the next picture is the first one of
+/// a recording, which a computer that freezes would take with it. True when
+/// the chip drew it; otherwise it is locked out as before.
+pub(crate) fn try_again() -> std::io::Result<bool> {
+    let quarantine = compositor_quarantine();
+    adopt_what_was_left(&quarantine);
+    let entries = quarantine.release_all()?;
+    if entries.is_empty() {
+        return Ok(true); // Nothing keeps it away.
+    }
+    tracing::info!("The user asked for the graphics chip again");
+    match LinuxGlCompositor::draw_one_picture() {
+        Ok(()) => {
+            RELEASES.fetch_add(1, Ordering::Relaxed);
+            tracing::info!("The graphics chip works again");
+            Ok(true)
+        }
+        Err(failure) => {
+            tracing::warn!(?failure, "The graphics chip stays locked out");
+            quarantine.put_back(entries)?;
+            Ok(false)
+        }
+    }
+}
+
 type CompositeResult = Result<GpuCompositeOutput, (GpuFallbackReason, Option<Vec<u8>>)>;
 enum Command {
     Composite(GpuCompositeRequest, mpsc::Sender<CompositeResult>),
@@ -387,6 +444,24 @@ impl LinuxGlCompositor {
             return Err(GpuFallbackReason::Disabled);
         }
         Self::start()
+    }
+
+    /// Whether the chip draws at all: the try of [`try_again`]. A chip that was
+    /// asleep may take longer for its first picture than a recording can wait.
+    fn draw_one_picture() -> Result<(), GpuFallbackReason> {
+        let mut worker = Self::open()?;
+        let largest = worker.max_texture_size();
+        let scene =
+            GpuCompositeRequest::scene((1280, 720), Vec::new(), 0, largest, &mut Vec::new())
+                .ok_or(GpuFallbackReason::NoHardware)?;
+        let (reply, rx) = mpsc::channel();
+        let answer = worker
+            .round_trip(STARTUP_TIMEOUT, Command::Composite(scene, reply), rx)
+            .map_err(|_| GpuFallbackReason::ContextLost)?;
+        answer.map(drop).map_err(|(reason, _)| {
+            worker.healthy = false;
+            reason
+        })
     }
 
     fn start() -> Result<Self, GpuFallbackReason> {
@@ -433,10 +508,11 @@ impl LinuxGlCompositor {
 
     fn round_trip<T>(
         &mut self,
+        limit: Duration,
         command: Command,
         reply: mpsc::Receiver<T>,
     ) -> Result<T, Option<Vec<u8>>> {
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + limit;
         let unsent = if self.healthy
             && let Some(commands) = self.commands.as_ref()
         {
@@ -466,7 +542,7 @@ impl LinuxGlCompositor {
     pub(crate) fn composite(&mut self, request: GpuCompositeRequest) -> CompositeResult {
         let (reply, rx) = mpsc::channel();
         let result = self
-            .round_trip(Command::Composite(request, reply), rx)
+            .round_trip(COMMAND_TIMEOUT, Command::Composite(request, reply), rx)
             .map_err(|bytes| (GpuFallbackReason::ContextLost, bytes))?;
         if matches!(result, Err((GpuFallbackReason::ContextLost, _))) {
             self.healthy = false;
@@ -476,7 +552,7 @@ impl LinuxGlCompositor {
 
     pub(crate) fn invalidate_sources(&mut self) -> Result<(), GpuFallbackReason> {
         let (reply, rx) = mpsc::channel();
-        self.round_trip(Command::Invalidate(reply), rx)
+        self.round_trip(COMMAND_TIMEOUT, Command::Invalidate(reply), rx)
             .map_err(|_| GpuFallbackReason::ContextLost)
     }
 }
@@ -2429,6 +2505,7 @@ mod tests {
             probe_started_at_unix_secs: 0,
             quarantined_at_unix_secs: 1,
             timed_out_after_secs: None,
+            boot_id: None,
         }];
         for (vaapi, compositor) in [(entry.as_slice(), &[][..]), (&[][..], entry.as_slice())] {
             assert_eq!(

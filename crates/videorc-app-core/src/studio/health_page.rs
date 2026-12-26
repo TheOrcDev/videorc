@@ -29,7 +29,8 @@ use videorc_protocol::{
 use super::camera_frame_rate::{CameraLowFrameRate, camera_low_frame_rate_line};
 use super::health::{HealthSummary, HealthTelemetry};
 use super::linux_desktop::{
-    LinuxKeyringStatus, LinuxSetupIssue, linux_desktop_checks, linux_desktop_issues,
+    LinuxKeyringStatus, LinuxSetupIssue, graphics_card_copy, graphics_card_locked_out,
+    linux_desktop_checks, linux_desktop_issues,
 };
 use super::virtual_camera::{VIDEORC_CAMERA, camera_copy, camera_hidden};
 use crate::crash_log::CrashRecord;
@@ -1798,8 +1799,16 @@ impl MetricGroupView {
 /// A group's one button (Videorc Camera's Remove), and whether it waits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupAction {
+    pub kind: GroupActionKind,
     pub label: String,
     pub disabled: bool,
+}
+
+/// What a group's button asks before it does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupActionKind {
+    RemoveCamera,
+    TryGraphicsCard,
 }
 
 /// Plan 220 S3.6a: what Health's Videorc Camera group reads (plan 214 E3).
@@ -1856,6 +1865,7 @@ pub fn camera_group(camera: &CameraGroupInputs, platform: &str) -> Option<Metric
     ];
     if platform == "darwin" && status.available {
         group.action = Some(GroupAction {
+            kind: GroupActionKind::RemoveCamera,
             label: camera_copy::REMOVE.to_string(),
             disabled: !camera.connected || camera.removing,
         });
@@ -2035,6 +2045,10 @@ pub struct PageInputs<'a> {
     /// Plan 257 S18, Linux only: the backend's `diagnostics.linuxDesktop`
     /// answer, `None` until it arrives.
     pub linux_desktop: Option<&'a Value>,
+    /// A recording or stream runs, so the graphics card stays as it is.
+    pub session_runs: bool,
+    /// Try the graphics card again runs.
+    pub trying_graphics_card: bool,
     pub now: Instant,
 }
 
@@ -2271,6 +2285,14 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
         "preview-path",
     ]);
     preview_group.metrics = preview_metrics(&preview, mac, linux);
+    if linux && graphics_card_locked_out(inputs.linux_desktop) {
+        preview_group.attention = true;
+        preview_group.action = Some(GroupAction {
+            kind: GroupActionKind::TryGraphicsCard,
+            label: graphics_card_copy::TRY_AGAIN.to_string(),
+            disabled: inputs.session_runs || inputs.trying_graphics_card,
+        });
+    }
     groups.push(preview_group);
 
     let mut encoder = MetricGroupView::new("recording-and-encoder", "Recording and encoder");

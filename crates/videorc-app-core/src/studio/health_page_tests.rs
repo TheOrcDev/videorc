@@ -739,6 +739,8 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
         camera: Default::default(),
         linux_keyring: None,
         linux_desktop: None,
+        session_runs: false,
+        trying_graphics_card: false,
         now,
     });
     assert_eq!(view.checks.len(), 14);
@@ -878,6 +880,8 @@ fn windows_without_preview_yet_is_neutral_and_not_counted_by_health() {
             camera: Default::default(),
             linux_keyring: None,
             linux_desktop: None,
+            session_runs: false,
+            trying_graphics_card: false,
             now,
         });
         let attention: Vec<(&str, &str)> = view
@@ -937,6 +941,8 @@ fn a_missing_recorder_says_so_and_opens_its_group() {
         camera: Default::default(),
         linux_keyring: None,
         linux_desktop: None,
+        session_runs: false,
+        trying_graphics_card: false,
         now,
     });
     assert_eq!(view.ffmpeg_missing, Some(copy::FFMPEG_MISSING_PACKAGED));
@@ -1271,6 +1277,8 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         camera: Default::default(),
         linux_keyring: Some(&keyring),
         linux_desktop: Some(&desktop),
+        session_runs: false,
+        trying_graphics_card: false,
         now,
     };
     let view = health_page(&inputs("linux"));
@@ -1294,6 +1302,33 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         .iter()
         .find(|group| group.id == "preview")
         .unwrap();
+    assert_eq!(preview.action, None);
+    // The way back to a graphics card that was left alone: Linux only, and
+    // never while a recording or stream runs or a try is on its way.
+    let locked_out = json!({
+        "groups": [],
+        "portal": {"frontend": "running", "screenCastVersion": 5},
+        "graphicsCardLockedOut": true
+    });
+    let button = |platform, session_runs, trying_graphics_card| {
+        health_page(&PageInputs {
+            linux_desktop: Some(&locked_out),
+            session_runs,
+            trying_graphics_card,
+            ..inputs(platform)
+        })
+        .groups
+        .into_iter()
+        .find(|group| group.id == "preview")
+        .unwrap()
+        .action
+        .map(|action| (action.kind, action.disabled))
+    };
+    let card = GroupActionKind::TryGraphicsCard;
+    assert_eq!(button("linux", false, false), Some((card, false)));
+    assert_eq!(button("linux", true, false), Some((card, true)));
+    assert_eq!(button("linux", false, true), Some((card, true)));
+    assert_eq!(button("darwin", false, false), None);
     let first: Vec<(&str, &str)> = preview.metrics[..3]
         .iter()
         .map(|m| (m.label.as_str(), m.value.as_str()))
@@ -1704,6 +1739,8 @@ fn the_verdict_follows_the_recorder() {
             camera: Default::default(),
             linux_keyring: None,
             linux_desktop: None,
+            session_runs: false,
+            trying_graphics_card: false,
             now,
         })
     };

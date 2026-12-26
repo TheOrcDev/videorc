@@ -348,12 +348,23 @@ impl HealthScreen {
             ));
         }
         if let Some(action) = &group.action {
+            let kind = action.kind;
             section = section.child(
-                Button::new("health-remove-camera")
-                    .label(action.label.clone())
-                    .variant(ButtonVariant::Outline)
-                    .disabled(action.disabled)
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm.open(window, cx))),
+                Button::new(match kind {
+                    GroupActionKind::RemoveCamera => "health-remove-camera",
+                    GroupActionKind::TryGraphicsCard => "health-try-graphics-card",
+                })
+                .label(action.label.clone())
+                .variant(ButtonVariant::Outline)
+                .disabled(action.disabled)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    match kind {
+                        GroupActionKind::RemoveCamera => &this.confirm,
+                        GroupActionKind::TryGraphicsCard => &this.confirm_graphics_card,
+                    }
+                    .clone()
+                    .open(window, cx)
+                })),
             );
         }
         // U7: the raw reasons behind the plain sentence, for a problem
@@ -654,6 +665,30 @@ impl Render for HealthScreen {
                         .disabled(self.removing || !self.studio.is_connected())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.remove_camera(window, cx)),
+                        ),
+                ),
+            )
+            .child(
+                Dialog::new(
+                    "try-graphics-card",
+                    &self.confirm_graphics_card,
+                    graphics_card_copy::CONFIRM_TITLE,
+                )
+                .description(graphics_card_copy::CONFIRM)
+                .footer(
+                    Button::new("cancel-graphics-card")
+                        .label("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_graphics_card.close(window, cx)
+                        })),
+                )
+                .footer(
+                    Button::new("confirm-graphics-card")
+                        .label(graphics_card_copy::TRY_AGAIN)
+                        .disabled(self.trying_graphics_card || !self.studio.is_connected())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.try_graphics_card(window, cx)),
                         ),
                 ),
             )
