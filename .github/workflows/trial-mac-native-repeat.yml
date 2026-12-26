@@ -1,4 +1,5 @@
-# Trial, never merged: the stop-hang trap (#3559) on a hosted Mac, against a real FFmpeg hung on a pipe. No build, no app.
+# Trial, never merged: which way does the FIRST thread sample on a fresh hosted Mac survive FFmpeg being killed 4.5 s later? (#3559)
+# Five fresh Macs, one way each. No checkout, no build, no app. Green when every measurement ran.
 name: Trial Mac native repeat
 on:
   push:
@@ -6,23 +7,45 @@ on:
 permissions:
   contents: read
 jobs:
-  trap:
+  look:
     runs-on: macos-15
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        way:
+          [
+            maydie-killed,
+            plain-killed,
+            plain-timed,
+            own-idle-ffmpeg-first,
+            own-idle-ffmpeg-first-bundled-style
+          ]
     steps:
-      - uses: actions/checkout@v4
-        with: { ref: eeea2bb891c4da747273fbc52883b570e41d9601 }
-      - uses: actions/setup-node@v4
-        with: { node-version: '24.6.0' }
       - run: brew list ffmpeg@8 >/dev/null 2>&1 || brew install --quiet ffmpeg@8
-      - name: The trap's tests, five times, none skipped
+      - name: Measure
         run: |
-          set +e -uo pipefail
-          bad=0
-          for i in 1 2 3 4 5; do
-            node --test --test-reporter=spec scripts/lib/stop-hang-trap.test.mjs > out.txt 2>&1 || bad=1
-            grep -qE 'skipped 0$' out.txt || { echo "a test was skipped"; bad=1; }
-            grep -E '^ℹ (pass|fail|skipped)|real FFmpeg|AssertionError|"began":' out.txt
-          done
-          [ "$bad" = 0 ] || cat out.txt
-          exit "$bad"
+          set +e -u
+          W="${{ matrix.way }}"; F="$(brew --prefix ffmpeg@8)/bin/ffmpeg"; T="$(mktemp -d)"; cd "$T"; mkfifo a.pcm idle.pcm
+          now() { python3 -c 'import time;print(int(time.time()*1000))'; }
+          start() { exec 7<>a.pcm; "$F" -v error -f f32le -ar 48000 -ac 2 -i "$T/a.pcm" -y take.mkv 7>&- < /dev/null & P=$!; head -c 384000 /dev/zero >&7; sleep 1; }
+          # name, seconds until the kill (0 = none), sample's arguments
+          look() {
+            local name="$1" kill_after="$2" t; shift 2; t=$(now)
+            [ "$kill_after" = 0 ] || ( sleep "$kill_after"; kill -KILL $P; echo "   killed at $(( $(now) - t )) ms" ) &
+            sudo -n sample $P 1 10 "$@" -file "$T/$name.txt" 2>&1 | while IFS= read -r line; do echo "   $(( $(now) - t )) ms: $(echo "$line" | cut -c1-110)"; done
+            echo "## $W/$name: $(( $(now) - t )) ms, $(sudo cat "$T/$name.txt" 2>/dev/null | wc -c) bytes, lines naming the waiting read: $(sudo cat "$T/$name.txt" 2>/dev/null | grep -cE '\bread  \(in libsystem_kernel'), unnamed frames: $(sudo cat "$T/$name.txt" 2>/dev/null | grep -c '???')"
+            sudo head -45 "$T/$name.txt" 2>/dev/null | tail -20 | cut -c1-140
+          }
+          case "$W" in
+            maydie-killed) start; look first 4.5 -mayDie;;
+            plain-killed) start; look first 4.5;;
+            plain-timed) start; look first 0;;
+            own-idle-ffmpeg-first*)
+              # An FFmpeg of our own, waiting on its own pipe, takes the slow first look; then the hung one.
+              exec 8<>idle.pcm; "$F" -v error -f f32le -ar 48000 -ac 2 -i "$T/idle.pcm" -f null - 8>&- < /dev/null & I=$!; sleep 1
+              P=$I; look own-idle 0 -mayDie; kill -KILL $I
+              [ "$W" = own-idle-ffmpeg-first ] || { cp "$F" "$T/ffmpeg"; F="$T/ffmpeg"; }  # the same program at another path
+              start; look first 4.5 -mayDie;;
+          esac
+          sleep 5; exit 0
