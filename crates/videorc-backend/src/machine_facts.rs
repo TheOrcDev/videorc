@@ -14,6 +14,8 @@
 //! Each fact that could not be read is named under `unread` rather than
 //! guessed.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -105,7 +107,9 @@ pub struct MachinePower {
     /// `best-performance` (else the overlay's GUID).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_mode: Option<String>,
-    /// The Control Panel power plan's name.
+    /// The Control Panel power plan: one of Windows' own (`balanced`,
+    /// `high-performance`, `power-saver`, `ultimate-performance`) or
+    /// `custom`. Never its name, which a person or a company can write.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub power_plan: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,14 +150,36 @@ pub fn sample() -> MachineFacts {
 
 /// Everything, or `None` once `limit` is over: a graphics driver that does
 /// not answer costs the bundle this section, never the bundle (#3200).
+/// While that read is still stuck, a later bundle goes without the section
+/// at once: only one read ever holds a blocking thread.
 pub async fn sample_within(limit: std::time::Duration) -> Option<MachineFacts> {
-    within(limit, sample).await
+    static READING: AtomicBool = AtomicBool::new(false);
+    within(limit, &READING, sample).await
+}
+
+/// Frees the read's place when the read itself ends, a panic included, and
+/// never because its caller gave up.
+struct Reading(&'static AtomicBool);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 async fn within<T: Send + 'static>(
     limit: std::time::Duration,
+    reading: &'static AtomicBool,
     read: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
+    if reading.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let place = Reading(reading);
+    let read = move || {
+        let _place = place;
+        read()
+    };
     tokio::time::timeout(limit, tokio::task::spawn_blocking(read))
         .await
         .ok()?
@@ -192,7 +218,7 @@ pub fn power_summary(context: &str, power: &MachinePower) -> String {
         parts.push(format!("power mode {mode}"));
     }
     if let Some(plan) = &power.power_plan {
-        parts.push(format!("plan \"{plan}\""));
+        parts.push(format!("plan {plan}"));
     }
     if let Some(clock) = power.cpu_clock {
         parts.push(format!(
@@ -228,6 +254,19 @@ fn power_mode_name(overlay: u128) -> String {
     }
 }
 
+/// Windows' own power plan a scheme GUID stands for; any other is `custom`,
+/// so a name someone typed never leaves the computer.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn power_plan_name(scheme: u128) -> &'static str {
+    match scheme {
+        0x381b4222_f694_41f0_9685_ff5bb260df2e => "balanced",
+        0x8c5e7fda_e8bf_4a96_9a85_a6e23a8c635c => "high-performance",
+        0xa1841308_3541_4fab_bc81_f71556f20b4a => "power-saver",
+        0xe9a42b02_d5df_448d_aa00_03f14749eb61 => "ultimate-performance",
+        _ => "custom",
+    }
+}
+
 /// A DXGI user-mode driver version as Device Manager prints it.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn driver_version_text(version: u64) -> String {
@@ -240,8 +279,8 @@ fn driver_version_text(version: u64) -> String {
     )
 }
 
-/// `SYSTEM_POWER_STATUS` read as facts: the AC line, the battery flag (128:
-/// no battery) and percent (255: unknown), and the status flag (1: battery
+/// `SYSTEM_POWER_STATUS` read as facts: the AC line, the battery flag (its 128
+/// bit: no battery, or unknown at 255) and percent (255: unknown), and the status flag (1: battery
 /// saver on).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn power_status_facts(
@@ -255,7 +294,7 @@ fn power_status_facts(
         1 => PowerSource::Charger,
         _ => PowerSource::Unknown,
     };
-    let has_battery = battery_flag != 128 && battery_flag != 255;
+    let has_battery = battery_flag & 128 == 0;
     let percent = (has_battery && battery_percent <= 100).then_some(battery_percent);
     (source, percent, Some(status_flag == 1))
 }
@@ -293,10 +332,12 @@ mod platform {
         IDXGIDevice, IDXGIFactory1,
     };
     use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
     use windows::Win32::System::Power::{
         CallNtPowerInformation, GetSystemPowerStatus, PROCESSOR_POWER_INFORMATION,
-        PowerGetActiveScheme, PowerReadFriendlyName, ProcessorInformation, SYSTEM_POWER_STATUS,
+        PowerGetActiveScheme, ProcessorInformation, SYSTEM_POWER_STATUS,
     };
     use windows::Win32::System::Registry::{
         HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
@@ -307,7 +348,7 @@ mod platform {
 
     use super::{
         CpuClock, MachineDisplay, MachineFacts, MachineGpu, MachineOs, MachinePower,
-        driver_version_text, fold_cpu_clock, power_mode_name, power_status_facts,
+        driver_version_text, fold_cpu_clock, power_mode_name, power_plan_name, power_status_facts,
     };
 
     const ALL_PROCESSOR_GROUPS: u16 = 0xffff;
@@ -362,7 +403,7 @@ mod platform {
             power.battery_saver = saver;
         }
         power.power_mode = read_overlay_scheme().map(|guid| power_mode_name(guid.to_u128()));
-        power.power_plan = read_power_plan_name();
+        power.power_plan = read_power_plan();
         power.cpu_clock = read_cpu_clock();
         power
     }
@@ -482,57 +523,43 @@ mod platform {
 
     /// `PowerGetEffectiveOverlayScheme` is exported by powrprof.dll since
     /// Windows 10 1709 but missing from the `windows` crate's metadata, so
-    /// it is looked up by name; an older Windows reads no power mode.
+    /// it is looked up by name, once; an older Windows reads no power mode.
     fn read_overlay_scheme() -> Option<GUID> {
         type EffectiveOverlay = unsafe extern "system" fn(*mut GUID) -> u32;
-        // SAFETY: powrprof.dll is a system library, already loaded by the
-        // power calls; the handle is never freed, so the function stays.
-        let library = unsafe { LoadLibraryW(w!("powrprof.dll")) }.ok()?;
-        // SAFETY: the library handle is live and the name NUL-terminated.
-        let address = unsafe { GetProcAddress(library, s!("PowerGetEffectiveOverlayScheme")) }?;
-        // SAFETY: the export has this signature (powersetting.h).
-        let effective: EffectiveOverlay = unsafe { std::mem::transmute(address) };
+        static EFFECTIVE: std::sync::OnceLock<Option<EffectiveOverlay>> =
+            std::sync::OnceLock::new();
+        let effective = (*EFFECTIVE.get_or_init(|| {
+            // SAFETY: a system library, from System32 only; the handle is
+            // never freed, so the function stays.
+            let library =
+                unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                    .ok()?;
+            // SAFETY: the library handle is live and the name NUL-terminated.
+            let address = unsafe { GetProcAddress(library, s!("PowerGetEffectiveOverlayScheme")) }?;
+            // SAFETY: the export has this signature (powersetting.h).
+            Some(unsafe {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, EffectiveOverlay>(
+                    address,
+                )
+            })
+        }))?;
         let mut guid = GUID::zeroed();
         // SAFETY: `guid` is a live GUID for the call to fill.
         (unsafe { effective(&mut guid) } == ERROR_SUCCESS.0).then_some(guid)
     }
 
-    fn read_power_plan_name() -> Option<String> {
+    fn read_power_plan() -> Option<String> {
         let mut scheme: *mut GUID = std::ptr::null_mut();
         // SAFETY: Windows allocates the GUID; it is freed below.
         if unsafe { PowerGetActiveScheme(None, &mut scheme) } != ERROR_SUCCESS || scheme.is_null() {
             return None;
         }
-        let name = friendly_name(scheme);
+        // SAFETY: the call succeeded, so `scheme` points at a live GUID.
+        let name = power_plan_name(unsafe { *scheme }.to_u128());
         // SAFETY: `scheme` came from PowerGetActiveScheme, which asks for
         // LocalFree.
         unsafe { LocalFree(Some(HLOCAL(scheme.cast()))) };
-        name
-    }
-
-    fn friendly_name(scheme: *const GUID) -> Option<String> {
-        let mut size = 0u32;
-        // SAFETY: a null buffer asks for the size only.
-        let sized =
-            unsafe { PowerReadFriendlyName(None, Some(scheme), None, None, None, &mut size) };
-        if sized != ERROR_SUCCESS || size < 2 {
-            return None;
-        }
-        let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
-        // SAFETY: the buffer holds `size` bytes.
-        let read = unsafe {
-            PowerReadFriendlyName(
-                None,
-                Some(scheme),
-                None,
-                None,
-                Some(buffer.as_mut_ptr().cast()),
-                &mut size,
-            )
-        };
-        (read == ERROR_SUCCESS)
-            .then(|| utf16_until_nul(&buffer))
-            .filter(|name| !name.is_empty())
+        Some(name.to_string())
     }
 
     fn read_cpu_clock() -> Option<CpuClock> {
@@ -646,6 +673,18 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_someone_named_reads_as_custom() {
+        assert_eq!(
+            power_plan_name(0x381b4222_f694_41f0_9685_ff5bb260df2e),
+            "balanced"
+        );
+        assert_eq!(
+            power_plan_name(0x12345678_9abc_def0_1234_56789abcdef0),
+            "custom"
+        );
+    }
+
+    #[test]
     fn a_driver_version_reads_as_device_manager_prints_it() {
         let version = (31u64 << 48) | (101u64 << 16) | 4502;
         assert_eq!(driver_version_text(version), "31.0.101.4502");
@@ -703,7 +742,7 @@ mod tests {
             battery_percent: Some(64),
             battery_saver: Some(false),
             power_mode: Some("best-power-efficiency".to_string()),
-            power_plan: Some("Balanced".to_string()),
+            power_plan: Some("balanced".to_string()),
             cpu_clock: Some(CpuClock {
                 current_mhz: 1190,
                 max_mhz: 2419,
@@ -713,7 +752,7 @@ mod tests {
         };
         assert_eq!(
             power_summary("session start", &power),
-            "Machine power at session start: on battery (64%), battery saver off, power mode best-power-efficiency, plan \"Balanced\", CPU 1190 of 2419 MHz (limit 100%), high QoS opted out (speed and timer)."
+            "Machine power at session start: on battery (64%), battery saver off, power mode best-power-efficiency, plan balanced, CPU 1190 of 2419 MHz (limit 100%), high QoS opted out (speed and timer)."
         );
         assert_eq!(
             power_summary("check start", &MachinePower::default()),
@@ -723,15 +762,32 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_that_never_answers_costs_the_section_only() {
+        static READING: AtomicBool = AtomicBool::new(false);
+        let long = std::time::Duration::from_secs(30);
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let stuck = within(std::time::Duration::from_millis(20), move || {
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let stuck = within(std::time::Duration::from_millis(20), &READING, move || {
+            let _ended = ended;
             let _ = held.recv();
         })
         .await;
         assert_eq!(stuck, None);
+        // Still stuck: the next one is turned away and never starts a read.
+        let second = within(long, &READING, || panic!("a second read started")).await;
+        assert_eq!(second, None::<()>);
         drop(release);
-        let answered = within(std::time::Duration::from_secs(30), || 7).await;
-        assert_eq!(answered, Some(7));
+        let _ = end.await;
+        // `ended` drops just before the place does.
+        while READING.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(within(long, &READING, || 7).await, Some(7));
+        // A read that panics gives its place back too.
+        assert_eq!(
+            within(long, &READING, || panic!("read failed")).await,
+            None::<()>
+        );
+        assert_eq!(within(long, &READING, || 8).await, Some(8));
     }
 
     /// The facts this machine reports, read for real (`-- --nocapture`

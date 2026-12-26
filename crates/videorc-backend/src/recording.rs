@@ -4976,7 +4976,11 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
     let snapshot = timeline.snapshot(outcome);
     let summary = timeline.summary_line(outcome);
     let publish_state = state.clone();
-    let started = result.is_ok();
+    // Every session the user's app starts, the Replay buffer's own included;
+    // a check's rungs share the line the check logged.
+    if result.is_ok() && !performance_check {
+        crate::performance_check::log_machine_power(&state, "session start");
+    }
     tokio::spawn(async move {
         publish_recording_timeline(
             &publish_state,
@@ -4985,11 +4989,6 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
             "recording-start-timeline",
         )
         .await;
-        // Every session the user's app starts, the Replay buffer's own
-        // included; a check's rungs share the line the check logged.
-        if started && !performance_check {
-            crate::performance_check::log_machine_power(&publish_state, "session start").await;
-        }
     });
     result
 }

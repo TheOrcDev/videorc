@@ -152,7 +152,8 @@ mod tests {
     fn the_process_opts_out_on_windows_only() {
         let outcome = opt_out_current_process();
         if cfg!(target_os = "windows") {
-            assert_eq!(outcome, &Ok(OptOut::SpeedAndTimer));
+            // Windows 10 before 21H2 takes the speed bit alone.
+            assert!(outcome.is_ok(), "{outcome:?}");
         } else {
             assert!(outcome.is_err());
         }
@@ -202,8 +203,12 @@ mod tests {
                     std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
                 )
             };
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill().expect("kill the child");
+            crate::process_job::reap_killed_child(
+                &mut child,
+                crate::process_job::KILLED_CHILD_REAP_LIMIT,
+            )
+            .expect("reap the child");
             read.expect("read the child's throttling state");
             (
                 state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED,

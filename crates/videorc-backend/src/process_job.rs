@@ -116,9 +116,9 @@ pub fn output_owned_std_with_timeout(
 }
 
 /// How long a killed child may take to be reaped before the caller moves on.
-const KILLED_CHILD_REAP_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const KILLED_CHILD_REAP_LIMIT: Duration = Duration::from_secs(2);
 
-fn reap_killed_child(child: &mut StdChild, limit: Duration) -> io::Result<()> {
+pub(crate) fn reap_killed_child(child: &mut StdChild, limit: Duration) -> io::Result<()> {
     let deadline = Instant::now() + limit;
     loop {
         match child.try_wait()? {

@@ -586,8 +586,6 @@ fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     mark_inherited_descriptors_close_on_exec();
     publish_backend_process_ownership()?;
-    // A take is work the user watches: full CPU speed while hidden (#3113).
-    let _ = power_throttling::opt_out_current_process();
     // Live-control handlers are third-party/platform integration boundaries.
     // Keep at least one runtime worker available for the process-owned shutdown
     // and recording-finalization path even if a handler accidentally blocks its
@@ -714,6 +712,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         // The support bundle's capture lines (plan 213 F3).
         .with(capture_log::layer())
         .init();
+    // A take is work the user watches: full CPU speed while hidden (#3113).
+    // After the log is up, so a refusal is in it; before any child starts.
+    let _ = power_throttling::opt_out_current_process();
     // Must run before any capture/encoder/audio thread joins the MTA: keeps
     // COM from unloading GraphicsCapture.dll (and the rest of the WinRT
     // stack) under a live capture-internal thread when the last worker
