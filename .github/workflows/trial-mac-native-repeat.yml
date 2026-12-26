@@ -1,5 +1,5 @@
-# Trial, never merged: the checks that were red only on main in run 51899036014, and the editor check that never got past
-# its build. Main (new) and 0.40.1 (old) by turns on one hosted Mac, with the native app and test sources only.
+# Trial, never merged: start and stop times, and closing the Preview, of main (new) and 0.40.1 (old) by turns on one hosted
+# Mac. Each version is built once on a Mac of its own. Native app and test sources only.
 name: Trial Mac native repeat
 on:
   push:
@@ -7,26 +7,55 @@ on:
 permissions:
   contents: read
 jobs:
-  repeat:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { tree: new, ref: 4bfefd437301e6f0c319bbaf62234658e3e59e71 }
+          - { tree: old, ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0 }
     runs-on: macos-15
-    timeout-minutes: 300
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}', path: '${{ matrix.tree }}' }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: The app with its engine, as the smokes build it
+        working-directory: ${{ matrix.tree }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+          cargo build --locked -p videorc-backend -p videorc-app
+          # Everything the program may look for beside itself, links followed.
+          tar -cLf - --exclude 'target/debug/deps' --exclude 'target/debug/incremental' --exclude 'target/debug/.fingerprint' \
+            --exclude '*.rlib' --exclude '*.rmeta' --exclude '*.o' --exclude '*.a' target/debug | gzip -1 > "$RUNNER_TEMP/${{ matrix.tree }}.tgz"
+          ls -la "$RUNNER_TEMP/${{ matrix.tree }}.tgz" target/debug | head -30
+      - uses: actions/upload-artifact@v4
+        with:
+          {
+            name: 'app-${{ matrix.tree }}',
+            path: '${{ runner.temp }}/${{ matrix.tree }}.tgz',
+            compression-level: 0,
+            retention-days: 14
+          }
+  repeat:
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 100
     env:
       VIDEORC_APP: gpui
-      RUST_MIN_STACK: '8388608'
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
       VIDEORC_SMOKE_BUILD_SLOTS: '0'
-      VIDEORC_SMOKE_PREBUILD_TIMEOUT_MS: '3000000'
+      VIDEORC_PREVIEW_LIFECYCLE_CYCLES: '40'
+      VIDEORC_PREVIEW_AWAY_MS: '3000'
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 65e1a57a537a4509d10dda0c58d317348a668eb7, path: new }
+        with: { ref: 4bfefd437301e6f0c319bbaf62234658e3e59e71, path: new }
       - uses: actions/checkout@v4
         with: { ref: a57ee5dbe982738c91f7ed59581f97a3c01d00a0, path: old }
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: CI-only fast backend build profile
-        run: |
-          mkdir -p "$HOME/.cargo"
-          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: actions/download-artifact@v4
+        with: { path: '${{ runner.temp }}/apps', merge-multiple: true }
       - uses: pnpm/action-setup@v4
         with: { version: 11.0.9, run_install: false }
       - uses: actions/setup-node@v4
@@ -50,19 +79,24 @@ jobs:
             echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/new/vendor/ffmpeg/current/bin/ffmpeg"
             echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/new/vendor/ffmpeg/current/bin/ffprobe"
           } >> "$GITHUB_ENV"
-      - name: Both versions, built once each before anything is timed
-        timeout-minutes: 170
+      - name: Both apps in place; a picture after closing is counted, not a stop (trial only)
         run: |
           set -euo pipefail
           for t in new old; do
-            ( cd $t && pnpm install --frozen-lockfile >/dev/null
-              cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
-              # As the smokes themselves ask for it: both packages in one call.
-              cargo build --locked -p videorc-backend -p videorc-app
-              pnpm build:native-preview-addon )
+            tar -xzf "$RUNNER_TEMP/apps/$t.tgz" -C $t
+            test -x $t/target/debug/Videorc && test -x $t/target/debug/videorc-backend
+            ( cd $t && pnpm install --frozen-lockfile >/dev/null )
+            python3 - $t/scripts/gpui-preview-lifecycle-probe.mjs <<'PY'
+          import re, sys
+          p = sys.argv[1]; s = open(p).read()
+          n = len(re.findall(r"if \(shownWhileClosed > 0\) \{\s+throw new Error\(", s)); assert n == 1, n
+          s = re.sub(r"(if \(shownWhileClosed > 0\) \{\s+)throw new Error\(", r"\1console.log('CLOSED-PICTURE', ", s)
+          open(p, 'w').write(s)
+          PY
+            node --check $t/scripts/gpui-preview-lifecycle-probe.mjs
           done
       - name: By turns
-        timeout-minutes: 110
+        timeout-minutes: 70
         run: |
           mkdir -p "$RUNNER_TEMP/evidence"
           cat > "$RUNNER_TEMP/turns.mjs" <<'JS'
@@ -70,12 +104,8 @@ jobs:
           import { mkdirSync } from 'node:fs'
           import { loadavg } from 'node:os'
           const plan = [
-            ...Array(4).fill(['smoke:record-latency', '--', '--enforce']),
-            ...Array(3).fill(['probe:preview-lifecycle']),
-            ...Array(3).fill(['smoke:preview-check-invisible']),
-            ...Array(2).fill(['smoke:banners']),
-            ['smoke:captions-contract'],
-            ['smoke:freeform-editor']
+            ...Array(4).fill(['smoke:record-latency:gate']),
+            ...Array(4).fill(['probe:preview-lifecycle'])
           ]
           const rows = []
           for (const [i, args] of plan.entries()) {
@@ -91,7 +121,7 @@ jobs:
                   cwd: `${process.env.GITHUB_WORKSPACE}/${tree}`,
                   stdio: 'inherit',
                   detached: true,
-                  env: { ...process.env, VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }
+                  env: { ...process.env, VIDEORC_GPUI_APP_BINARY: `${process.env.GITHUB_WORKSPACE}/${tree}/target/debug/Videorc`, VIDEORC_SMOKE_OUTPUT_DIR: dir, VIDEORC_SMOKE_STATE_DIR: dir }
                 })
                 const late = setTimeout(() => { console.log('OVER 12 MINUTES'); try { process.kill(-child.pid, 'SIGKILL') } catch {} }, 12 * 60_000)
                 child.on('error', (e) => { clearTimeout(late); console.log(String(e)); done(-1) })
@@ -109,7 +139,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mac-native-repeat
+          name: mac-native-repeat2
           path: |
             ${{ runner.temp }}/evidence/**/*.json
             ${{ runner.temp }}/evidence/**/*.md
