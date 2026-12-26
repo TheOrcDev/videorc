@@ -19921,6 +19921,14 @@ mod tests {
     ) -> CompositorSceneSnapshot {
         let mut layout = crate::protocol::default_layout_settings();
         layout.layout_preset = layout_preset;
+        test_scene_snapshot_of(sources, layout)
+    }
+
+    /// The scene the app makes of that layout: a camera's zoom is a crop there.
+    pub(super) fn test_scene_snapshot_of(
+        sources: SourceSelection,
+        layout: LayoutSettings,
+    ) -> CompositorSceneSnapshot {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: sources.clone(),

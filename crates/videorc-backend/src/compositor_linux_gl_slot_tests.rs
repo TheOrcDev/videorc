@@ -2,9 +2,9 @@
 //! no waiting.
 
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use super::super::tests::{screen_crop_inputs, test_scene_snapshot};
+use super::super::tests::{screen_crop_inputs, test_scene_snapshot, test_scene_snapshot_of};
 use super::super::{CompositorSceneSnapshot, FrameStore};
 use super::*;
 use crate::linux_gl_compositor::PracticeAnswer;
@@ -66,8 +66,10 @@ struct Bench {
 struct FakeWorker(Arc<Mutex<Chip>>);
 
 impl FakeWorker {
+    /// Also after a failed assertion that held it: the slot's drop comes
+    /// here, and a second panic there would end every other test as well.
     fn chip(&self) -> MutexGuard<'_, Chip> {
-        self.0.lock().unwrap()
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1239,15 +1241,19 @@ fn a_camera_that_is_drawn_in_another_way_is_another_scene_to_the_processor() {
         (mirrored, closer),
     ] {
         let mut run = green_screen();
-        run.scene.layout.camera_chroma_key_enabled = false;
-        before(&mut run.scene.layout);
+        let camera = run.scene.selected_sources.clone().expect("the camera");
+        let mut layout = run.scene.layout.clone();
+        layout.camera_chroma_key_enabled = false;
+        before(&mut layout);
+        run.scene = test_scene_snapshot_of(camera.clone(), layout.clone());
         run.bench.chip().practice_takes = ms(4);
         assert_eq!(run.tick(), Drawn::Processor);
         run.opens_and_takes_over();
         assert_eq!(drawn(&mut run, &[4], ms(5)), (1, 0));
         assert_eq!(run.bench.chip().may_wait, MAY_WAIT);
 
-        change(&mut run.scene.layout);
+        change(&mut layout);
+        run.scene = test_scene_snapshot_of(camera, layout);
         assert_eq!(drawn(&mut run, &[4], ms(50)), (1, 0));
         assert_eq!(run.bench.chip().may_wait, COMMAND_TIMEOUT);
         assert_eq!(drawn(&mut run, &[190; 60], ms(50)), (59, 1));
