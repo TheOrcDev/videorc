@@ -148,7 +148,7 @@ impl FfmpegWorkCoordinator {
             let _ = notified.as_mut().enable();
             {
                 let state = self.state.lock().expect("ffmpeg work state poisoned");
-                if !state.capture_active && state.capture_waiting == 0 {
+                if state.captures == 0 && state.capture_waiting == 0 {
                     return;
                 }
             }

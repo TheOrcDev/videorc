@@ -4412,6 +4412,7 @@ mod tests {
             screen_id: None,
             window_id: None,
             camera_id: None,
+            cameras: Vec::new(),
             microphone_id: None,
             test_pattern: true,
         };
