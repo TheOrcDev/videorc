@@ -17427,6 +17427,8 @@ mod mix_tests {
         camera: Vec<f32>,
         screen: Vec<f32>,
         taps: Arc<crate::source_audio_tap::SourceAudioTaps>,
+        /// When the bus had been asked to stop.
+        asked: Instant,
         /// From Stop until the bus was gone.
         took: Duration,
         /// When the first and the second source had handed over the sound of the
@@ -17536,6 +17538,7 @@ mod mix_tests {
 
         fn stop_at(self, stop: Instant) -> SeparateFiles {
             self.bus.session.request_stop_at(stop);
+            let asked = Instant::now();
             drop(self.bus.session);
             let took = stop.elapsed();
             println!("the bus was gone {took:?} after Stop");
@@ -17549,6 +17552,7 @@ mod mix_tests {
                 camera: decode(&self.camera.join().unwrap()),
                 screen: decode(&self.screen.join().unwrap()),
                 taps: self.taps,
+                asked,
                 took,
                 delivered,
                 main_left,
@@ -17613,13 +17617,15 @@ mod mix_tests {
 
     /// The main FFmpeg has its last picture's sound and leaves 20 ms after Stop.
     /// The buffer that covers Stop arrives 20 ms later still, 20 ms before the
-    /// mix stops waiting for it. On a busy computer the sound can come later than
-    /// that and be missing, or the mix can see only after it that the main FFmpeg
-    /// left. Such a run shows nothing, so it is made again, never passed.
+    /// mix stops waiting for it. On a busy computer Stop itself can come after the
+    /// main FFmpeg left, which rightly ends the mix. The sound can come too late
+    /// and be missing, or the mix can see only after it that the main FFmpeg left.
+    /// Such a run shows nothing, so it is made again, never passed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_separate_files_get_the_sound_up_to_stop_when_the_main_recording_leaves_first() {
         const PACKET: usize = 2_400;
-        const ATTEMPTS: usize = 5;
+        const ATTEMPTS: usize = 10;
+        const LEAVES_AFTER: Duration = Duration::from_millis(20);
         let stop_sample = 40 * PACKET + 480;
         let left_at = stop_sample + 960 - SEPARATE_FILES_DELAY_FRAMES;
         for attempt in 1..=ATTEMPTS {
@@ -17636,6 +17642,11 @@ mod mix_tests {
             run.until(stop).await;
             let written = run.bus.session.switch_handle();
             let files = run.stop_at(stop);
+            if files.asked >= stop + LEAVES_AFTER {
+                let late = files.asked.duration_since(stop);
+                println!("attempt {attempt} shows nothing: Stop came {late:?} late");
+                continue;
+            }
             // Whenever the sound came: the mix must not give up on it sooner.
             assert!(files.took >= STOP_DRAIN_ARRIVAL, "{:?}", files.took);
             let (first, last) = files.delivered.unzip();
