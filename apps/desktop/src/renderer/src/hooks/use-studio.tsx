@@ -3069,6 +3069,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const replayStateRef = useRef<ReplayStateEvent>(REPLAY_STATE_OFF)
   const [replayArmed, setReplayArmedState] = useState(false)
   const replayArmedRef = useRef(false)
+  // An 'error' disarmed the ring, not the user: it is armed again later.
+  const replayDiedRef = useRef(false)
   // The backend refused the default start here (a software encoder path).
   const [replayBlockedReason, setReplayBlockedReasonState] = useState<string | null>(null)
   const replayBlockedReasonRef = useRef<string | null>(null)
@@ -9602,6 +9604,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           // The ring died with its session: it stays off and says why; the
           // next session's end re-arms it (the switch is still on).
           replayArmedRef.current = false
+          replayDiedRef.current = true
           setReplayArmedState(false)
           void import('@/lib/replay-buffer').then((replay) => replay.showClipsStopped(next.reason))
         } else if (next.state === 'on') {
@@ -20237,6 +20240,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const setReplayArmed = useCallback(
     (armed: boolean): void => {
       replayArmedRef.current = armed
+      replayDiedRef.current = false
       replayFailedStartsRef.current = 0
       replayWaitingForCameraRef.current = false
       replayCameraWaitRef.current = REPLAY_CAMERA_WAIT_NONE
@@ -20254,13 +20258,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       if (
         !replayShouldRearmAfterError({
           armed: replayArmedRef.current,
-          replayState: replayStateRef.current.state,
+          died: replayDiedRef.current,
           switchOn: captureConfigRef.current.replayBuffer.enabled,
           blocked: replayBlockedReasonRef.current !== null
         })
       )
         return
       replayArmedRef.current = true
+      replayDiedRef.current = false
       setReplayArmedState(true)
       scheduleReplayReconcile()
     })

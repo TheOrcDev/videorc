@@ -150,10 +150,10 @@ describe('replayBufferReconcileAction (plan 181 S4)', () => {
   })
 
   it('re-arms after an error only while the switch is on and nothing refused it', () => {
-    const dead = { armed: false, replayState: 'error' as const, switchOn: true, blocked: false }
+    const dead = { armed: false, died: true, switchOn: true, blocked: false }
     expect(replayShouldRearmAfterError(dead)).toBe(true)
     expect(replayShouldRearmAfterError({ ...dead, armed: true })).toBe(false)
-    expect(replayShouldRearmAfterError({ ...dead, replayState: 'off' })).toBe(false)
+    expect(replayShouldRearmAfterError({ ...dead, died: false })).toBe(false)
     expect(replayShouldRearmAfterError({ ...dead, switchOn: false })).toBe(false)
     expect(replayShouldRearmAfterError({ ...dead, blocked: true })).toBe(false)
   })

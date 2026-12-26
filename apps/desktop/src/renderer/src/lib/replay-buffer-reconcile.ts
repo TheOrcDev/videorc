@@ -105,14 +105,16 @@ export function replayBufferReconcileAction(input: ReplayReconcileInput): Replay
  * failing session is not retried in a loop. The switch stays on, and the
  * user's next move arms it again: a recording or livestream that ends, a
  * source change, or the switch itself. Never past a refusal (the software
- * encoder guard), which keeps its own reason on the Output page. */
+ * encoder guard), which keeps its own reason on the Output page. `died`
+ * stays true whatever the ring's state reads since: a recording that carried
+ * a ring of its own leaves 'off', not 'error'. */
 export function replayShouldRearmAfterError(input: {
   armed: boolean
-  replayState: ReplayBufferState
+  died: boolean
   switchOn: boolean
   blocked: boolean
 }): boolean {
-  return !input.armed && input.replayState === 'error' && input.switchOn && !input.blocked
+  return !input.armed && input.died && input.switchOn && !input.blocked
 }
 
 /** A source change while only the buffer-only session runs is an idle

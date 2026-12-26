@@ -136,30 +136,10 @@ fn retries_back_off_and_errors_rearm_only_when_allowed() {
     assert_eq!(silent_camera_retry_delay(1), Duration::from_secs(1));
     assert_eq!(silent_camera_retry_delay(4), Duration::from_secs(8));
     assert_eq!(silent_camera_retry_delay(9), Duration::from_secs(8));
-    assert!(should_rearm_after_error(
-        false,
-        ReplayBufferState::Error,
-        true,
-        false
-    ));
-    assert!(!should_rearm_after_error(
-        false,
-        ReplayBufferState::Error,
-        true,
-        true
-    ));
-    assert!(!should_rearm_after_error(
-        true,
-        ReplayBufferState::Error,
-        true,
-        false
-    ));
-    assert!(!should_rearm_after_error(
-        false,
-        ReplayBufferState::Off,
-        true,
-        false
-    ));
+    assert!(should_rearm_after_error(false, true, true, false));
+    assert!(!should_rearm_after_error(false, true, true, true));
+    assert!(!should_rearm_after_error(true, true, true, false));
+    assert!(!should_rearm_after_error(false, false, true, false));
     assert!(should_restart_for_sources(true, &RecordingState::Recording));
     assert!(!should_restart_for_sources(
         false,
