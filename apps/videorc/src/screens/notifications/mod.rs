@@ -1137,7 +1137,10 @@ mod tests {
         use std::{cell::RefCell, rc::Rc};
         use videorc_app_core::StartOutcome;
         use videorc_app_core::notices::Effect;
+        use videorc_app_core::studio::session::SESSION_START_FAILED_TOAST_ID as REFUSED;
 
+        // The backend answers on threads of its own.
+        cx.executor().allow_parking();
         // Refuses `session.start`, as everything else.
         let backend = crate::test_backend::Counting::start("session.start", "none");
         let hub = {
@@ -1150,8 +1153,12 @@ mod tests {
         let counted = toasts.clone();
         cx.update(|cx| {
             cx.subscribe(&hub, move |_, delivery: &Delivery, _| match delivery {
-                Delivery::Press(_) => counted.borrow_mut().0 += 1,
-                Delivery::Store(Effect::Show { .. }) => counted.borrow_mut().1 += 1,
+                Delivery::Press(notice) if notice.id.as_deref() == Some(REFUSED) => {
+                    counted.borrow_mut().0 += 1;
+                }
+                Delivery::Store(Effect::Show { entry, .. }) if entry.key == REFUSED => {
+                    counted.borrow_mut().1 += 1;
+                }
                 _ => {}
             })
             .detach();
