@@ -1,5 +1,4 @@
-# Trial, never merged: how `sample` and `lsof` behave on a fresh hosted Mac with a real FFmpeg hung on a pipe (#3559).
-# No checkout, no build, no app. It only measures; it is green when every measurement ran.
+# Trial, never merged: the stop-hang trap (#3559) on a hosted Mac, against a real FFmpeg hung on a pipe. No build, no app.
 name: Trial Mac native repeat
 on:
   push:
@@ -7,36 +6,23 @@ on:
 permissions:
   contents: read
 jobs:
-  look:
+  trap:
     runs-on: macos-15
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        first: [cold, warmed-on-own-shell]
     steps:
+      - uses: actions/checkout@v4
+        with: { ref: eeea2bb891c4da747273fbc52883b570e41d9601 }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.6.0' }
       - run: brew list ffmpeg@8 >/dev/null 2>&1 || brew install --quiet ffmpeg@8
-      - name: Measure
+      - name: The trap's tests, five times, none skipped
         run: |
-          set +e -u
-          F="$(brew --prefix ffmpeg@8)/bin/ffmpeg"; T="$(mktemp -d)"; echo "folder $T"; cd "$T"; mkfifo a.pcm
-          now() { python3 -c 'import time;print(int(time.time()*1000))'; }
-          timed() { local name="$1" t; shift; t=$(now); "$@" > "$name.txt" 2> "$name.err"; local c=$?; echo "## $name: exit $c, $(( $(now) - t )) ms, $(wc -c < "$name.txt") bytes, errors: $(head -c 200 "$name.err" | tr '\n' ' ')"; }
-          start() { exec 7<>a.pcm; "$F" -v error -f f32le -ar 48000 -ac 2 -i "$T/a.pcm" -y take.mkv 7>&- < /dev/null & P=$!; head -c 384000 /dev/zero >&7; sleep 1; }
-          if [ "${{ matrix.first }}" = warmed-on-own-shell ]; then timed warm-up sudo -n sample $$ 1 10 -mayDie -file /dev/stdout; fi
-          start
-          timed sample-first sudo -n sample $P 1 10 -mayDie -file /dev/stdout
-          timed sample-second sudo -n sample $P 1 10 -mayDie -file /dev/stdout
-          timed sample-without-sudo sample $P 1 10 -mayDie -file /dev/stdout
-          grep -nE '\bread\b|dmx' sample-second.txt | head -5
-          echo "-- a sample whose program is killed 1.5 s after the sample starts"
-          ( sleep 1.5; kill -KILL $P ) & timed sample-killed sudo -n sample $P 1 10 -mayDie -file /dev/stdout
-          grep -cE '\bread\b' sample-killed.txt; wait $P 2>/dev/null; exec 7>&-
-          start
-          timed lsof-two-pids lsof -n -P -F pcfatn -p "$$,$P"; grep -B3 'a\.pcm' lsof-two-pids.txt
-          N="$(sed -n 's/^n\(.*a\.pcm\)$/\1/p' lsof-two-pids.txt | head -1)"; echo "name as printed: [$N]"
-          timed lsof-name-as-printed lsof -n -P -F pcfatn -- "$N"; cat lsof-name-as-printed.txt
-          timed lsof-name-as-opened lsof -n -P -F pcfatn -- "$T/a.pcm"; cat lsof-name-as-opened.txt
-          timed lsof-own-user lsof -n -P -w -F pcfatn -u "$(id -u)"; grep -B3 'a\.pcm' lsof-own-user.txt
-          timed lsof-everything-as-root sudo -n lsof -n -P -w -F pcfatn; grep -B3 'a\.pcm' lsof-everything-as-root.txt
-          ls -la /dev/fd/7 a.pcm; kill -KILL $P; exec 7>&-
+          set +e -uo pipefail
+          bad=0
+          for i in 1 2 3 4 5; do
+            node --test --test-reporter=spec scripts/lib/stop-hang-trap.test.mjs > out.txt 2>&1 || bad=1
+            grep -qE 'skipped 0$' out.txt || { echo "a test was skipped"; bad=1; }
+            grep -E '^ℹ (pass|fail|skipped)|real FFmpeg|AssertionError|"began":' out.txt
+          done
+          [ "$bad" = 0 ] || cat out.txt
+          exit "$bad"
