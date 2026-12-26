@@ -1,10 +1,13 @@
-//! Bounded, leased snapshots for the three local outputs of an ISO take.
+//! Bounded, leased snapshots for the local outputs of an ISO take: Combined,
+//! the Screen file and one file per camera (plan 279 M7).
 //! Compositor publication never waits for readers. Readers latch a completed
 //! compositor tick by CFR index; a slow reader cannot pin unbounded history.
 //!
-//! Plan 200 D1: Combined is never the output that fails. When any member
-//! falls behind, the Screen and Camera members shed first (each ends at its
-//! own last latched tick) and Combined continues alone.
+//! Plan 200 D1: Combined is never the output that fails. When a member falls
+//! too far behind, the separate files shed first, one at a time: the last
+//! camera, then the one before it, then the Screen. Each ends at its own last
+//! latched tick. One pause of an encoder is not that: the late member catches
+//! up (W135).
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,11 +18,30 @@ use crate::frame_store::FrameHandle;
 type Handle = FrameHandle<CompositorPixelFormat, CompositorFrameExportHandle>;
 pub(crate) const COMBINED: usize = 0;
 pub(crate) const SCREEN: usize = 1;
+/// The take's first camera; the others follow it.
 pub(crate) const CAMERA: usize = 2;
-const MEMBERS: usize = 3;
+/// Camera files in one take.
+pub(crate) const MAX_CAMERA_FILES: usize = 4;
+pub(crate) const MEMBERS: usize = CAMERA + MAX_CAMERA_FILES;
 const INDEXED_BATCHES: u64 = 2;
-/// The separate files, which shed before Combined (plan 200 D1).
-const SEPARATE_MEMBERS: [usize; 2] = [SCREEN, CAMERA];
+/// W135: how far one member may trail the others before the separate files
+/// shed. Two ticks once: a single pause of one encoder, 100 ms at 30 fps or
+/// 50 ms at 60 fps, ended both files for the rest of the take. The same 250 ms
+/// as the writers' own lag limit (`ISO_SHED_LAG`).
+const LATE_LIMIT_MS: u64 = 250;
+/// The encoders come up one after another, so a separate file may be this late
+/// in the first `START_MS` of a take. Combined never gets more than
+/// `LATE_LIMIT_MS`: beyond it a separate file makes way.
+const START_LATE_LIMIT_MS: u64 = 1_000;
+const START_MS: u64 = 2_000;
+/// Stop gives a file 250 ms to encode what it still owes
+/// (`ISO_TERMINAL_VIDEO_DRAIN`), and one that misses that fails and is not
+/// published. A separate file later than half of that ends at its own last
+/// tick instead: a clean, slightly shorter file.
+const STOP_LATE_LIMIT_MS: u64 = 125;
+/// Between two sheds: the encoder a file gave back needs a moment to show, and
+/// every writer of the take sees the same lag at once.
+const SHED_SPACING: Duration = Duration::from_millis(500);
 pub(crate) const FELL_BEHIND: &str = "ISO output fell behind the bounded completed-frame history";
 pub(crate) const LEFT_BATCH: &str = "ISO output left the completed-frame batch";
 
@@ -88,50 +110,109 @@ struct BatchState {
     last_index: [Option<u64>; MEMBERS],
     /// Frames a shed member's file keeps: its last latched index plus one.
     shed_frames: [Option<u64>; MEMBERS],
-    /// The take's one shed notice has been claimed.
-    shed_reported: bool,
+    /// Left before the take started: the computer had no encoder for it.
+    refused: [bool; MEMBERS],
+    /// The member that fell too far behind when this file shed, and by how many
+    /// ticks, for the log.
+    shed_by: [Option<(usize, u64)>; MEMBERS],
+    /// [`SourceIsoBatchStore::shed_late_files_at_stop`] has judged the files.
+    judged_at_stop: bool,
+    /// Turns the late limits into ticks. Zero: nobody may be late.
+    fps: u64,
+    last_shed_at: Option<Instant>,
+    /// The newest tick Combined was given out of turn, while it was behind.
+    combined_reached: u64,
 }
 
 impl BatchState {
-    /// Plan 200 D1: retire every still-active separate member at its own last
-    /// latched tick and rebase the history on Combined, which continues alone
-    /// (or as the only member left). Leases move into `retired` so the caller
-    /// drops them outside the lock. False when no separate member was active.
-    fn shed_separate_members(&mut self, retired: &mut Vec<Arc<SourceIsoLeasedFrame>>) -> bool {
-        let mut shed = false;
-        for role in SEPARATE_MEMBERS {
-            if self.membership.active[role] {
-                self.membership.active[role] = false;
-                self.shed_frames[role] = Some(self.last_index[role].map_or(0, |index| index + 1));
-                shed = true;
+    /// The file to give up next under pressure: the last camera, then the one
+    /// before it, then the Screen. `None` when only Combined is left.
+    fn next_to_shed(&self) -> Option<usize> {
+        (SCREEN..MEMBERS)
+            .rev()
+            .find(|&role| self.membership.active[role])
+    }
+
+    /// Shed that file, unless one went less than [`SHED_SPACING`] ago.
+    fn shed_next(
+        &mut self,
+        now: Instant,
+        retired: &mut Vec<Arc<SourceIsoLeasedFrame>>,
+    ) -> Option<usize> {
+        let too_soon = self
+            .last_shed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < SHED_SPACING);
+        let file = self.next_to_shed().filter(|_| !too_soon)?;
+        self.last_shed_at = Some(now);
+        self.shed(file, retired);
+        Some(file)
+    }
+
+    /// Plan 200 D1: end one separate file at its own last latched tick. Leases
+    /// move into `retired` so the caller drops them outside the lock.
+    fn shed(&mut self, role: usize, retired: &mut Vec<Arc<SourceIsoLeasedFrame>>) {
+        self.shed_frames[role] = Some(self.last_index[role].map_or(0, |index| index + 1));
+        self.take_out(role, retired);
+        // The history goes on from the slowest pace that is left. A tick only
+        // the shed file had read must not come back for the others, or their
+        // picture would step backwards.
+        self.highest_index = (0..MEMBERS)
+            .filter(|&role| self.membership.active[role])
+            .filter_map(|role| self.last_index[role])
+            .max();
+        let highest = self.highest_index;
+        self.indexed.retain_mut(|(at, batch)| {
+            let kept = Some(*at) <= highest;
+            if !kept {
+                retired.extend(batch.frames.iter_mut().filter_map(Option::take));
             }
-        }
-        if !shed {
-            return false;
-        }
+            kept
+        });
+    }
+
+    /// Membership is terminal for the take.
+    fn take_out(&mut self, role: usize, retired: &mut Vec<Arc<SourceIsoLeasedFrame>>) {
+        self.membership.active[role] = false;
         self.membership.generation += 1;
         let generation = self.membership.generation;
-        if let Some(batch) = self.latest.as_mut() {
-            for role in SEPARATE_MEMBERS {
-                retired.extend(batch.frames[role].take());
-            }
+        let latest = self.latest.iter_mut();
+        for batch in latest.chain(self.indexed.iter_mut().map(|(_, batch)| batch)) {
+            retired.extend(batch.frames[role].take());
             batch.generation = generation;
         }
-        // Older latched ticks were fixed for the slowest member; Combined's
-        // later indices read the newest completed tick instead of an older
-        // latched one, so its content never steps backwards.
-        retired.extend(
-            self.indexed
-                .drain(..)
-                .flat_map(|(_, batch)| batch.frames.into_iter().flatten()),
-        );
-        self.highest_index = self.last_index[COMBINED];
-        true
     }
 
     fn behind(&self, index: u64) -> bool {
         self.highest_index
             .is_some_and(|highest| index < highest.saturating_sub(INDEXED_BATCHES - 1))
+    }
+
+    fn late_by(&self, index: u64) -> u64 {
+        self.highest_index
+            .map_or(0, |highest| highest.saturating_sub(index))
+    }
+
+    /// Whether a member behind the history is close enough to catch up.
+    fn may_catch_up(&self, index: u64, role: usize) -> bool {
+        let starting = role != COMBINED && index * 1_000 < START_MS * self.fps;
+        let limit_ms = if starting {
+            START_LATE_LIMIT_MS
+        } else {
+            LATE_LIMIT_MS
+        };
+        self.late_by(index) * 1_000 <= limit_ms * self.fps
+    }
+
+    /// What a late member takes: the oldest tick kept, a picture a little newer
+    /// than the others had for that index, so no older one stays in memory for
+    /// it. The oldest tick only moves forward, so the file's pictures never
+    /// step back. `None`: read the newest completed tick instead, because
+    /// Combined has shown a newer one already or a shed emptied the history.
+    fn oldest_kept(&self, role: usize) -> Option<Arc<SourceIsoLeasedFrame>> {
+        self.indexed
+            .front()
+            .and_then(|(_, batch)| batch.frames[role].clone())
+            .filter(|frame| role != COMBINED || frame.frame.sequence >= self.combined_reached)
     }
 }
 
@@ -140,26 +221,47 @@ pub(crate) struct SourceIsoBatchStore {
     state: Mutex<BatchState>,
 }
 
+/// A screen and one camera.
 impl Default for SourceIsoBatchStore {
     fn default() -> Self {
+        Self::new(true, 1)
+    }
+}
+
+impl SourceIsoBatchStore {
+    /// Combined, the Screen file when the take has one, and a file for each of
+    /// `cameras`.
+    pub fn new(screen: bool, cameras: usize) -> Self {
         Self {
             state: Mutex::new(BatchState {
                 membership: SourceIsoBatchMembership {
                     generation: 0,
-                    active: [true; MEMBERS],
+                    active: std::array::from_fn(|role| match role {
+                        COMBINED => true,
+                        SCREEN => screen,
+                        _ => role < CAMERA + cameras,
+                    }),
                 },
                 latest: None,
                 indexed: VecDeque::new(),
                 highest_index: None,
                 last_index: [None; MEMBERS],
                 shed_frames: [None; MEMBERS],
-                shed_reported: false,
+                refused: [false; MEMBERS],
+                shed_by: [None; MEMBERS],
+                judged_at_stop: false,
+                fps: 0,
+                last_shed_at: None,
+                combined_reached: 0,
             }),
         }
     }
-}
 
-impl SourceIsoBatchStore {
+    /// The take's frame rate, set before its writers start.
+    pub fn set_fps(&self, fps: u32) {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).fps = u64::from(fps);
+    }
+
     pub fn membership(&self) -> SourceIsoBatchMembership {
         self.state
             .lock()
@@ -223,22 +325,42 @@ impl SourceIsoBatchStore {
                 return Err(LEFT_BATCH);
             }
             if state.behind(index) {
-                // Plan 200 D1: the separate files shed first. A lagging
-                // separate member ends here; a lagging Combined continues on
-                // the rebased history. Only a Combined with no separate
-                // member left to shed reports the lag.
-                if !state.shed_separate_members(&mut shed_leases) {
-                    return Err(FELL_BEHIND);
-                }
-                if role != COMBINED {
-                    return Err(LEFT_BATCH);
+                let late = state.late_by(index);
+                if !state.may_catch_up(index, role) {
+                    // Plan 200 D1: a separate file this late ends here, alone.
+                    // For Combined one file goes, and it reads the newest
+                    // completed tick until it has caught up.
+                    if role != COMBINED {
+                        state.shed(role, &mut shed_leases);
+                        state.shed_by[role] = Some((role, late));
+                        return Err(LEFT_BATCH);
+                    }
+                    if state.next_to_shed().is_none() {
+                        return Err(FELL_BEHIND);
+                    }
+                    if let Some(file) = state.shed_next(Instant::now(), &mut shed_leases) {
+                        state.shed_by[file] = Some((COMBINED, late));
+                    }
+                } else if let Some(frame) = state.oldest_kept(role) {
+                    state.last_index[role] =
+                        Some(state.last_index[role].map_or(index, |at| at.max(index)));
+                    return Ok(Some(frame));
                 }
             }
+            let out_of_turn = state.behind(index);
+            let combined_reached = state.combined_reached;
             if let Some(selected) = state
                 .indexed
                 .iter()
                 .find(|(at, _)| *at == index)
                 .map(|(_, batch)| batch.frames[role].clone())
+                // Never back to a tick before one Combined has shown.
+                .filter(|frame| {
+                    role != COMBINED
+                        || frame
+                            .as_ref()
+                            .is_none_or(|frame| frame.frame.sequence >= combined_reached)
+                })
             {
                 state.last_index[role] =
                     Some(state.last_index[role].map_or(index, |at| at.max(index)));
@@ -264,6 +386,18 @@ impl SourceIsoBatchStore {
             }
             let candidate = candidate.clone();
             let selected = candidate.frames[role].clone();
+            let latched = state.indexed.iter().any(|(at, _)| *at == index);
+            if out_of_turn || latched {
+                // The others keep the ticks they fixed for these indices.
+                if role == COMBINED {
+                    state.combined_reached = selected
+                        .as_ref()
+                        .map_or(combined_reached, |frame| frame.frame.sequence);
+                }
+                state.last_index[role] =
+                    Some(state.last_index[role].map_or(index, |at| at.max(index)));
+                return Ok(selected);
+            }
             let highest = state
                 .highest_index
                 .map_or(index, |previous| previous.max(index));
@@ -287,17 +421,54 @@ impl SourceIsoBatchStore {
     }
 
     /// Plan 200 D1: an encoder fell behind real time (the bridge's lag
-    /// trigger). Shed the separate files so Combined keeps up. True when this
-    /// call shed at least one member.
-    pub fn shed_separate_files(&self) -> bool {
+    /// trigger). Shed one separate file so Combined keeps up; the next one goes
+    /// only if the lag outlives [`SHED_SPACING`]. Answers the file it shed.
+    pub fn shed_for_lag(&self, now: Instant) -> Option<usize> {
         let mut retired = Vec::new();
         let shed = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .shed_separate_members(&mut retired);
+            .shed_next(now, &mut retired);
         drop(retired);
         shed
+    }
+
+    /// W135: Stop reached a separate file that is still catching up, further
+    /// behind than the Stop drain can encode. It ends at its own last latched
+    /// tick; the other files are not touched. All files are judged at once and
+    /// only once: every encoder and supervisor asks, and they act on the same
+    /// answer.
+    pub fn shed_late_files_at_stop(&self) {
+        let mut retired = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if std::mem::replace(&mut state.judged_at_stop, true) {
+                return;
+            }
+            for role in SCREEN..MEMBERS {
+                let Some(last) = state.last_index[role].filter(|_| state.membership.active[role])
+                else {
+                    continue;
+                };
+                let late = state.late_by(last);
+                if late * 1_000 > STOP_LATE_LIMIT_MS * state.fps {
+                    state.shed_frames[role] = Some(last + 1);
+                    state.shed_by[role] = Some((role, late));
+                    state.take_out(role, &mut retired);
+                }
+            }
+        }
+        drop(retired);
+    }
+
+    /// A separate file whose encoder was still behind when its Stop drain ran
+    /// out ends like a shed one, at the `frames` it encoded. A file that shed
+    /// before keeps the shorter of the two.
+    pub fn end_short_at_stop(&self, role: usize, frames: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = &mut state.shed_frames[role];
+        *kept = Some(kept.map_or(frames, |shed| shed.min(frames)));
     }
 
     /// Frames a shed member's file keeps, or `None` while it records (or
@@ -309,12 +480,26 @@ impl SourceIsoBatchStore {
             .shed_frames[role]
     }
 
-    /// The take's one shed notice: true for exactly one caller after a shed.
-    pub fn claim_shed_report(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let claim = !state.shed_reported && state.shed_frames.iter().any(Option::is_some);
-        state.shed_reported |= claim;
-        claim
+    /// Take out a file that has no encoder, before the take starts.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub fn refuse(&self, role: usize) {
+        let mut retired = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.refused[role] = true;
+            state.take_out(role, &mut retired);
+        }
+        drop(retired);
+    }
+
+    pub fn refused(&self, role: usize) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).refused[role]
+    }
+
+    /// Which member fell too far behind when this file shed, and by how many
+    /// ticks. `None` when the writers' own lag limit shed it: that logs itself.
+    pub fn shed_by(&self, role: usize) -> Option<(usize, u64)> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).shed_by[role]
     }
 
     /// Membership is terminal for this take: re-adding a source does not
@@ -341,17 +526,7 @@ impl SourceIsoBatchStore {
                     .max_by_key(|frame| frame.frame.sequence)
                     .cloned()
             });
-            state.membership.active[role] = false;
-            state.membership.generation += 1;
-            let generation = state.membership.generation;
-            if let Some(batch) = state.latest.as_mut() {
-                retired.extend(batch.frames[role].take());
-                batch.generation = generation;
-            }
-            for (_, batch) in &mut state.indexed {
-                retired.extend(batch.frames[role].take());
-                batch.generation = generation;
-            }
+            state.take_out(role, &mut retired);
             eligible
         };
         drop(retired);
@@ -418,8 +593,8 @@ mod tests {
             store.publish(store.membership(), index + 10, frames(index + 10, at));
             store.select(index, COMBINED, |_| true).unwrap();
         }
-        // A member that falls behind this history sheds the separate files
-        // (plan 200 D1, covered below); here every member keeps up.
+        // What a member that falls behind this history does is covered below;
+        // here every member keeps up.
         assert_eq!(store.state.lock().unwrap().indexed.len(), 2);
         let stale_membership = store.membership();
         assert!(store.retire(CAMERA, Some(at)).is_some());
@@ -456,107 +631,340 @@ mod tests {
                 .all(|(_, batch)| batch.frames.iter().all(Option::is_none))
         );
     }
-    /// Screen and Camera latch indices 0..=3 while Combined stays at 0.
-    fn separate_files_ahead_of_combined(store: &SourceIsoBatchStore, at: Instant) {
+    /// The tick with only the members still recording in it.
+    fn of_active(
+        store: &SourceIsoBatchStore,
+        sequence: u64,
+        at: Instant,
+    ) -> [Option<Handle>; MEMBERS] {
+        let active = store.membership().active;
+        let mut frames = frames(sequence, at);
+        for role in 0..MEMBERS {
+            frames[role] = frames[role].take().filter(|_| active[role]);
+        }
+        frames
+    }
+
+    fn separate_files(store: &SourceIsoBatchStore) -> Vec<usize> {
+        let active = store.membership().active;
+        (SCREEN..MEMBERS).filter(|&role| active[role]).collect()
+    }
+
+    /// Lets the next shed through without waiting for it.
+    fn after_the_spacing(store: &SourceIsoBatchStore) {
+        store.state.lock().unwrap().last_shed_at = None;
+    }
+
+    /// A take with a screen and two cameras.
+    const ALL: [usize; 4] = [COMBINED, SCREEN, CAMERA, CAMERA + 1];
+
+    /// Every member latches 0..=`from`, then all but `late` go on to `to`.
+    fn one_member_pauses(fps: u32, late: usize, from: u64, to: u64) -> SourceIsoBatchStore {
+        let store = SourceIsoBatchStore::new(true, 2);
+        store.set_fps(fps);
+        let at = Instant::now();
+        for index in 0..=to {
+            assert!(store.publish(store.membership(), index + 10, frames(index + 10, at)));
+            for role in ALL {
+                if role != late || index <= from {
+                    store.select(index, role, |_| true).unwrap();
+                }
+            }
+        }
+        store
+    }
+
+    #[test]
+    fn one_pause_of_any_encoder_is_caught_up_and_ends_no_file() {
+        // The pauses that ended both files: 100 ms at 30 fps, 50 ms at 60 fps,
+        // up to the 250 ms limit; at the start of a take and well into it.
+        for (fps, pauses) in [(30, [3, 7]), (60, [3, 15])] {
+            for late in ALL {
+                for (from, pause) in [(0, pauses[0]), (0, pauses[1]), (300, pauses[1])] {
+                    let to = from + 1 + pause;
+                    let store = one_member_pauses(fps, late, from, to);
+                    let mut shown = from + 10;
+                    for index in from + 1..=to {
+                        let sequence = store
+                            .select(index, late, |_| true)
+                            .unwrap_or_else(|error| panic!("{fps} fps, member {late}: {error}"))
+                            .expect("a late member always has a picture")
+                            .frame
+                            .sequence;
+                        assert!(sequence >= shown, "a picture stepped back");
+                        assert!(sequence >= index + 10, "a picture from before its tick");
+                        shown = sequence;
+                    }
+                    assert_eq!(shown, to + 10, "caught up with the others");
+                    assert_eq!(separate_files(&store), ALL[1..]);
+                    // Nothing extra was kept for it.
+                    assert!(store.state.lock().unwrap().indexed.len() <= 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_too_far_behind_still_costs_one_file() {
+        let ends = |late: usize, from: u64, ticks: u64| {
+            let store = one_member_pauses(30, late, from, from + 1 + ticks);
+            let result = store.select(from + 1, late, |_| true);
+            // A separate file goes itself; for Combined the last camera does.
+            let file = if late == COMBINED { ALL[3] } else { late };
+            let gone = !store.membership().active[file];
+            assert_eq!(result.is_err(), late != COMBINED && gone);
+            assert_eq!(store.shed_by(file), gone.then_some((late, ticks)));
+            let others = ALL[1..].iter().filter(|&&role| role != file);
+            assert!(others.into_iter().all(|&role| {
+                store.membership().active[role] && store.shed_frames(role).is_none()
+            }));
+            gone
+        };
+        // Combined gets 250 ms, also at the start: it never waits for the others.
+        assert!(!ends(COMBINED, 0, 7));
+        assert!(ends(COMBINED, 0, 8));
+        assert!(ends(COMBINED, 300, 8));
+        // A separate file gets 1 s in the first 2 s of a take, 250 ms after.
+        for role in ALL[1..].iter().copied() {
+            assert!(!ends(role, 0, 30));
+            assert!(ends(role, 0, 31));
+            assert!(!ends(role, 58, 30));
+            assert!(ends(role, 59, 30));
+            assert!(!ends(role, 300, 7));
+            assert!(ends(role, 300, 8));
+        }
+    }
+
+    /// Combined shows the newest tick after a shed. Close enough to catch up
+    /// again, it must not take the history's older one.
+    #[test]
+    fn a_combined_that_took_the_newest_tick_never_catches_up_backwards() {
+        let store = one_member_pauses(30, COMBINED, 0, 9);
+        let at = Instant::now();
+        assert!(store.publish(store.membership(), 30, frames(30, at)));
+        let mut reached = 0;
+        for index in 1..=9 {
+            let frame = store.select(index, COMBINED, |_| true).unwrap().unwrap();
+            assert!(frame.frame.sequence >= reached, "a picture stepped back");
+            reached = frame.frame.sequence;
+        }
+        assert_eq!(reached, 30);
+        assert_eq!(
+            separate_files(&store),
+            [SCREEN, CAMERA],
+            "one file made way"
+        );
+    }
+
+    /// Two files may be late at once: a shed can empty the history the other
+    /// one was catching up on.
+    #[test]
+    fn a_late_file_goes_on_when_a_shed_empties_the_history() {
+        let store = SourceIsoBatchStore::new(true, 2);
+        store.set_fps(30);
+        let at = Instant::now();
+        for index in 0..=8 {
+            assert!(store.publish(store.membership(), index + 10, frames(index + 10, at)));
+            store.select(index, CAMERA + 1, |_| true).unwrap();
+            if index <= 6 {
+                store.select(index, COMBINED, |_| true).unwrap();
+            }
+            if index == 0 {
+                store.select(index, SCREEN, |_| true).unwrap();
+                store.select(index, CAMERA, |_| true).unwrap();
+            }
+        }
+        assert_eq!(store.shed_for_lag(at), Some(CAMERA + 1));
+        assert!(store.state.lock().unwrap().indexed.is_empty());
+        let frame = store.select(1, SCREEN, |_| true).unwrap().unwrap();
+        assert_eq!(frame.frame.sequence, 18, "the newest completed tick");
+        assert_eq!(separate_files(&store), [SCREEN, CAMERA]);
+    }
+
+    #[test]
+    fn stop_ends_a_file_that_is_still_catching_up_at_its_own_last_tick() {
+        for (fps, fits) in [(30, 3), (60, 7)] {
+            for late in ALL[1..].iter().copied() {
+                // Late, but the Stop drain has time for it: it ends with the take.
+                let store = one_member_pauses(fps, late, 5, 5 + fits);
+                store.shed_late_files_at_stop();
+                assert_eq!(store.shed_frames(late), None);
+                assert_eq!(separate_files(&store), ALL[1..]);
+
+                // One tick more is too late, up to the whole second a start allows.
+                for ticks in [fits + 1, u64::from(fps) - 1] {
+                    let store = one_member_pauses(fps, late, 5, 5 + ticks);
+                    store.shed_late_files_at_stop();
+                    assert_eq!(store.shed_frames(late), Some(6), "what it encoded");
+                    assert_eq!(store.shed_by(late), Some((late, ticks)));
+                    let others = ALL[1..].iter().copied().filter(|&role| role != late);
+                    let others: Vec<_> = others.collect();
+                    assert_eq!(separate_files(&store), others, "the others are whole");
+                    assert!(others.iter().all(|&role| store.shed_frames(role).is_none()));
+                    assert_eq!(store.select(6, late, |_| true).unwrap_err(), LEFT_BATCH);
+                }
+
+                // Judged once: an answer already acted on never changes.
+                let store = one_member_pauses(fps, late, 5, 5 + fits);
+                store.shed_late_files_at_stop();
+                let at = Instant::now();
+                let next = 6 + fits;
+                assert!(store.publish(store.membership(), next + 10, frames(next + 10, at)));
+                store.select(next, COMBINED, |_| true).unwrap();
+                store.shed_late_files_at_stop();
+                assert_eq!(store.shed_frames(late), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_that_ran_out_of_time_at_stop_keeps_what_it_encoded() {
+        let store = SourceIsoBatchStore::default();
+        store.end_short_at_stop(CAMERA, 124);
+        assert_eq!(store.shed_frames(CAMERA), Some(124));
+        assert_eq!(store.shed_frames(SCREEN), None, "the other file is whole");
+        // Shed before, and then even its own last tick was too slow.
+        store.end_short_at_stop(CAMERA, 120);
+        store.end_short_at_stop(CAMERA, 122);
+        assert_eq!(store.shed_frames(CAMERA), Some(120));
+    }
+
+    #[test]
+    fn a_lagging_combined_sheds_the_last_camera_first_and_one_at_a_time() {
+        let store = SourceIsoBatchStore::new(true, 3);
+        let at = Instant::now();
+        let read = |index: u64| {
+            for role in separate_files(&store) {
+                store.select(index, role, |_| true).unwrap();
+            }
+        };
         for index in 0..4 {
             assert!(store.publish(store.membership(), index + 10, frames(index + 10, at)));
             if index == 0 {
                 store.select(0, COMBINED, |_| true).unwrap();
             }
-            store.select(index, SCREEN, |_| true).unwrap();
-            store.select(index, CAMERA, |_| true).unwrap();
+            read(index);
         }
-    }
-
-    #[test]
-    fn a_lagging_combined_sheds_the_separate_files_and_keeps_recording() {
-        let store = SourceIsoBatchStore::default();
-        let at = Instant::now();
-        separate_files_ahead_of_combined(&store, at);
-        assert!(!store.claim_shed_report(), "nothing shed yet");
         // Index 1 is past the two-tick history the separate files fixed.
-        // Before plan 200 this was Combined's terminal error.
-        let combined = store
-            .select(1, COMBINED, |_| true)
-            .expect("Combined never fails while separate files can shed")
-            .expect("the newest completed tick");
-        assert_eq!(combined.frame.sequence, 13);
-        assert_eq!(store.membership().active, [true, false, false]);
-        // Each separate file ends at its own last latched tick.
-        assert_eq!(store.shed_frames(SCREEN), Some(4));
-        assert_eq!(store.shed_frames(CAMERA), Some(4));
-        assert_eq!(store.shed_frames(COMBINED), None);
-        assert_eq!(store.select(4, SCREEN, |_| true).unwrap_err(), LEFT_BATCH);
-        assert_eq!(store.select(4, CAMERA, |_| true).unwrap_err(), LEFT_BATCH);
-        // No separate lease outlives the shed.
+        let mut reached = 0;
+        let mut combined = |index: u64| {
+            let frame = store
+                .select(index, COMBINED, |_| true)
+                .expect("Combined never fails while a separate file can go")
+                .expect("a completed tick");
+            assert!(frame.frame.sequence >= reached, "its picture stepped back");
+            reached = frame.frame.sequence;
+            reached
+        };
+        assert_eq!(combined(1), 13, "the newest completed tick");
+        assert_eq!(separate_files(&store), [SCREEN, CAMERA, CAMERA + 1]);
+        assert_eq!(store.shed_frames(CAMERA + 2), Some(4), "its last tick");
+        assert_eq!(
+            store.select(4, CAMERA + 2, |_| true).unwrap_err(),
+            LEFT_BATCH
+        );
         {
             let state = store.state.lock().unwrap();
-            assert!(state.indexed.iter().all(|(_, batch)| {
-                batch.frames[SCREEN].is_none() && batch.frames[CAMERA].is_none()
-            }));
-            let latest = state.latest.as_ref().unwrap();
-            assert!(latest.frames[SCREEN].is_none() && latest.frames[CAMERA].is_none());
+            let kept = state
+                .latest
+                .iter()
+                .chain(state.indexed.iter().map(|(_, b)| b));
+            assert!(
+                kept.into_iter()
+                    .all(|batch| batch.frames[CAMERA + 2].is_none())
+            );
         }
-        // Combined continues alone on the rebased history.
-        let mut alone = frames(14, at);
-        alone[SCREEN] = None;
-        alone[CAMERA] = None;
-        assert!(store.publish(store.membership(), 14, alone));
-        for index in 2..6 {
-            let frame = store.select(index, COMBINED, |_| true).unwrap().unwrap();
-            assert_eq!(frame.frame.sequence, 14);
+
+        // Still behind: the next one waits for the encoder to show relief.
+        assert!(store.publish(store.membership(), 14, of_active(&store, 14, at)));
+        read(4);
+        assert_eq!(combined(2), 14);
+        assert_eq!(separate_files(&store), [SCREEN, CAMERA, CAMERA + 1]);
+        for left in [vec![SCREEN, CAMERA], vec![SCREEN], vec![]] {
+            after_the_spacing(&store);
+            combined(2);
+            assert_eq!(separate_files(&store), left);
         }
-        // One notice per take.
-        assert!(store.claim_shed_report());
-        assert!(!store.claim_shed_report());
-        assert!(!store.shed_separate_files(), "nothing left to shed");
+        // Alone it goes on in its own time.
+        assert!(store.publish(store.membership(), 15, of_active(&store, 15, at)));
+        for index in 3..7 {
+            assert_eq!(combined(index), 15);
+        }
+        assert_eq!(store.shed_frames(COMBINED), None);
+        assert_eq!(store.shed_frames(SCREEN), Some(5));
+        after_the_spacing(&store);
+        assert_eq!(store.shed_for_lag(Instant::now()), None, "nothing left");
     }
 
     #[test]
-    fn a_lagging_separate_file_sheds_both_and_combined_never_sees_the_lag() {
-        let store = SourceIsoBatchStore::default();
+    fn a_combined_that_catches_up_costs_one_file_and_never_steps_back() {
+        let store = SourceIsoBatchStore::new(true, 2);
         let at = Instant::now();
         for index in 0..4 {
             assert!(store.publish(store.membership(), index + 10, frames(index + 10, at)));
-            store.select(index, COMBINED, |_| true).unwrap();
-            store.select(index, CAMERA, |_| true).unwrap();
+            for role in [SCREEN, CAMERA, CAMERA + 1] {
+                store.select(index, role, |_| true).unwrap();
+            }
+        }
+        assert!(store.publish(store.membership(), 14, frames(14, at)));
+        let combined = |index| {
+            let frame = store.select(index, COMBINED, |_| true).unwrap().unwrap();
+            frame.frame.sequence
+        };
+        // Indices 2 and 3 are in the history, at ticks 12 and 13, which are
+        // older than the one Combined has just shown.
+        assert_eq!([1, 2, 3].map(combined), [14, 14, 14]);
+        assert_eq!(separate_files(&store), [SCREEN, CAMERA]);
+        // From the next index on they share their ticks again.
+        assert!(store.publish(store.membership(), 15, of_active(&store, 15, at)));
+        let screen = store.select(4, SCREEN, |_| true).unwrap().unwrap();
+        assert!(store.publish(store.membership(), 16, of_active(&store, 16, at)));
+        assert_eq!((screen.frame.sequence, combined(4)), (15, 15));
+    }
+
+    #[test]
+    fn a_separate_file_that_falls_behind_ends_alone() {
+        let store = SourceIsoBatchStore::new(true, 2);
+        let at = Instant::now();
+        for index in 0..4 {
+            assert!(store.publish(store.membership(), index + 10, frames(index + 10, at)));
+            for role in [COMBINED, CAMERA, CAMERA + 1] {
+                store.select(index, role, |_| true).unwrap();
+            }
             if index == 0 {
                 store.select(0, SCREEN, |_| true).unwrap();
             }
         }
         assert_eq!(store.select(1, SCREEN, |_| true).unwrap_err(), LEFT_BATCH);
         assert_eq!(store.shed_frames(SCREEN), Some(1));
-        assert_eq!(store.shed_frames(CAMERA), Some(4));
-        let mut alone = frames(14, at);
-        alone[SCREEN] = None;
-        alone[CAMERA] = None;
-        assert!(store.publish(store.membership(), 14, alone));
-        assert_eq!(
-            store
-                .select(4, COMBINED, |_| true)
-                .unwrap()
-                .unwrap()
-                .frame
-                .sequence,
-            14
-        );
+        assert_eq!(separate_files(&store), [CAMERA, CAMERA + 1]);
+        assert!(store.publish(store.membership(), 14, of_active(&store, 14, at)));
+        for role in [COMBINED, CAMERA, CAMERA + 1] {
+            let frame = store.select(4, role, |_| true).unwrap().unwrap();
+            assert_eq!(frame.frame.sequence, 14);
+        }
     }
 
     #[test]
-    fn the_lag_trigger_sheds_once_and_a_retired_member_is_not_shed() {
-        let store = SourceIsoBatchStore::default();
+    fn encoder_lag_sheds_one_file_and_waits_before_the_next() {
+        let store = SourceIsoBatchStore::new(true, 3);
         let at = Instant::now();
         assert!(store.publish(store.membership(), 10, frames(10, at)));
-        for role in [COMBINED, SCREEN, CAMERA] {
+        for role in 0..CAMERA + 3 {
             store.select(0, role, |_| true).unwrap();
         }
-        // A source removal retires Camera first; it never reads as shed.
-        store.retire(CAMERA, Some(at));
-        assert!(store.shed_separate_files());
-        assert_eq!(store.shed_frames(SCREEN), Some(1));
-        assert_eq!(store.shed_frames(CAMERA), None);
-        assert!(!store.shed_separate_files());
-        assert!(store.claim_shed_report());
+        // A camera whose source went retired first; it never reads as shed.
+        store.retire(CAMERA + 1, Some(at));
+        assert_eq!(store.shed_for_lag(at), Some(CAMERA + 2));
+        // Every writer of the take sees the lag in the same moment.
+        assert_eq!(store.shed_for_lag(at + Duration::from_millis(1)), None);
+        assert_eq!(store.shed_for_lag(at + SHED_SPACING), Some(CAMERA));
+        assert_eq!(store.shed_for_lag(at + SHED_SPACING * 2), Some(SCREEN));
+        assert_eq!(store.shed_for_lag(at + SHED_SPACING * 3), None);
+        assert_eq!(store.shed_frames(CAMERA + 1), None);
+        assert_eq!(store.shed_frames(CAMERA), Some(1));
+        // The writers' own lag limit logs itself.
+        assert_eq!(store.shed_by(CAMERA), None);
     }
 
     #[test]
@@ -574,7 +982,6 @@ mod tests {
             store.select(2, COMBINED, |_| true).unwrap_err(),
             FELL_BEHIND
         );
-        assert!(!store.claim_shed_report());
     }
 
     #[test]
@@ -627,7 +1034,7 @@ mod tests {
                 assert!(batches.publish(
                     batches.membership(),
                     sequence,
-                    [frames.latest(), None, None]
+                    std::array::from_fn(|role| frames.latest().filter(|_| role == COMBINED))
                 ));
                 if sequence < 5 {
                     batches.select(sequence - 3, COMBINED, |_| true).unwrap();

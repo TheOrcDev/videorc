@@ -289,6 +289,21 @@ describe('userErrorMessage', () => {
         'This scene needs a camera. Turn one on in Sources, or choose a scene without a camera.',
       tone: 'warning'
     })
+    // W132: a recording that keeps the picture it started with refuses a
+    // change of scene, and a takeover it can't draw.
+    expect(
+      userErrorMessage(backendError('scene-change-refused', 'fixed picture'), SWITCH)
+    ).toMatchObject({
+      kind: 'known',
+      description: "Changing the scene isn't available on this recording. Stop and record again.",
+      tone: 'warning'
+    })
+    expect(
+      userErrorMessage(backendError('takeover-refused', 'fixed picture'), SWITCH)
+    ).toMatchObject({
+      description: "Takeovers aren't available on this recording. Stop and record again.",
+      tone: 'warning'
+    })
     // The route's own code stays generic: that is the toast the streamer got
     // on 0.18.0, which named no cause.
     expect(

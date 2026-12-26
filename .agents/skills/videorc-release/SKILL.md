@@ -296,6 +296,16 @@ curl -s -o /dev/null -w '%{http_code}\n' -L \
   https://www.videorc.com/api/updates/Videorc-<version>-mac-arm64.zip
 ```
 
+Then check that both websites serve the same updates. The app updates from
+`www.videorc.app` and falls back to `www.videorc.com`, and every install up to
+0.39.13 asks only `www.videorc.com`, so both must keep serving the feed:
+
+```sh
+pnpm release:check:update-hosts
+```
+
+Right after a publish, wait a minute first: the redirects are cached for 60 s.
+
 Also verify the signed-in macOS download page shows the exact new version and
 checksum. The stable manifest must remain
 `releases/macos/latest/release.json`; never pin the web environment to one

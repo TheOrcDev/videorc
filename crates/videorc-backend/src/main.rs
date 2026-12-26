@@ -44,11 +44,18 @@ mod buddy_pet_store;
 mod buddy_sprite;
 mod camera_background;
 mod camera_capture;
+mod camera_clap;
+mod camera_close_up;
+mod camera_cut;
 #[cfg(target_os = "macos")]
 mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
+mod camera_pool;
+mod camera_sync;
+mod camera_sync_check;
 mod camera_system_effect;
+mod camera_topology;
 #[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod camera_yuyv;
 mod canvas_pace;
@@ -61,6 +68,7 @@ mod capture_recovery;
 mod capture_resize;
 mod chat_commands;
 mod chat_images;
+mod chat_moments;
 mod chat_overlay;
 mod chat_spam_rule;
 mod clean_cut;
@@ -183,11 +191,15 @@ mod buddy_pet_create;
 mod h264_profile;
 mod host_pressure;
 mod incident_tone;
+#[cfg(any(test, target_os = "windows"))]
+mod key_frame_limit;
 mod kick;
 mod kick_chat;
 mod linux_desktop_check;
 #[cfg(target_os = "linux")]
 mod linux_gl_compositor;
+#[cfg(target_os = "linux")]
+mod linux_memory;
 mod linux_pipewire_shim;
 #[cfg(any(test, target_os = "linux"))]
 mod linux_pipewire_stream;
@@ -250,6 +262,7 @@ mod preview_camera;
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod preview_cpu_readback;
 mod preview_cpu_ring;
+mod preview_cpu_unchanged;
 mod preview_handover;
 mod preview_screen;
 mod preview_surface;
@@ -261,6 +274,7 @@ mod recording_finalization;
 mod recording_timeline;
 mod remote_control;
 mod remote_lan;
+mod remote_lan_firewall;
 mod remote_lan_server;
 mod repair;
 mod repair_service;
@@ -297,6 +311,8 @@ mod sound_player;
 mod sound_store;
 mod source_audio_tap;
 mod source_iso;
+#[cfg(target_os = "linux")]
+mod source_iso_linux;
 mod source_mask;
 mod source_registry;
 mod source_status;
@@ -340,6 +356,9 @@ mod virtual_camera_macos;
 mod virtual_camera_service;
 mod warm_microphone;
 mod watchdog;
+mod web_host;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod window_size_follow;
 #[cfg(target_os = "windows")]
 mod windows_capture_outline;
 #[allow(dead_code)]
@@ -348,6 +367,8 @@ mod windows_capture_owner;
 mod windows_com_lifetime;
 #[cfg(target_os = "windows")]
 mod windows_crash_dump;
+#[cfg(any(target_os = "windows", test))]
+mod windows_d3d11_cameras;
 #[allow(dead_code)]
 mod windows_d3d11_capture;
 #[allow(dead_code)]
@@ -369,6 +390,9 @@ mod windows_d3d11_session;
 mod windows_d3d11_stage_timing;
 #[allow(dead_code)]
 mod windows_d3d11_test_pattern;
+mod windows_displays;
+#[cfg(any(test, target_os = "windows"))]
+mod windows_encoder_recheck;
 #[cfg(target_os = "windows")]
 mod windows_graphics_capture;
 #[cfg(target_os = "windows")]
@@ -378,6 +402,8 @@ mod windows_mf_probe;
 mod windows_mf_rejections;
 #[cfg(target_os = "windows")]
 mod windows_mf_standby;
+#[cfg(target_os = "windows")]
+mod windows_mmcss;
 mod windows_sound_output;
 mod x_chat;
 mod x_live;
@@ -408,8 +434,8 @@ use encoder_bridge::run_synthetic_encoder_bridge;
 use futures_util::stream;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use preview_camera::{
-    latest_preview_camera_bmp, latest_preview_camera_png, preview_camera_status,
-    start_preview_camera, stop_preview_camera_from_client,
+    latest_camera_picture, latest_preview_camera_bmp, latest_preview_camera_png,
+    preview_camera_status, start_preview_camera, stop_preview_camera_from_client,
 };
 use preview_screen::{
     latest_preview_screen_bmp, latest_preview_screen_png, preview_screen_status,
@@ -728,7 +754,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     let token = Uuid::new_v4().to_string();
     let (events, _) = broadcast::channel(256);
     boot.mark("listeners");
-    let database = Database::open_default()?;
+    let database = Database::open_default(|| boot.mark("database file"))?;
     boot.mark("database");
     database.recover_scheduled_operations_after_restart()?;
     // Plan 254 S7: what each CoreAudio microphone id named before this
@@ -884,6 +910,11 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         .route("/preview/screen/live.png", get(live_screen_frame_handler))
         .route("/preview/camera/latest.bmp", get(live_camera_bmp_handler))
         .route("/preview/screen/latest.bmp", get(live_screen_bmp_handler))
+        // Plan 279: one open camera's small picture for the Cameras strip.
+        .route(
+            videorc_protocol::cameras::CAMERA_PICTURE_ROUTE,
+            get(camera_picture_handler),
+        )
         // Plan 205 S9: the Buddy's layer for the Electron proof surface.
         .route(
             "/preview/buddy/latest.bmp",
@@ -986,6 +1017,8 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     // already failed: the launch replay ring's encoder probes, off the lane.
     #[cfg(target_os = "windows")]
     recording::spawn_windows_replay_ring_prewarm(&state);
+    #[cfg(target_os = "windows")]
+    recording::spawn_windows_encoder_rechecks(&state);
     // Plan 166 S1: the metrics journal, off unless the setting or
     // VIDEORC_METRICS_JOURNAL=1 turns it on. Nothing is running yet, so there
     // is no state to seed.
@@ -1036,6 +1069,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let entitlement_state = state.clone();
         tokio::spawn(async move {
+            web_host::ready().await;
             refresh_account_entitlements(&entitlement_state).await;
             let history_state = entitlement_state.clone();
             tokio::spawn(async move {
@@ -1048,6 +1082,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     {
         let discovery_state = state.clone();
         tokio::spawn(async move {
+            web_host::ready().await;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
             loop {
                 tick.tick().await;
@@ -1057,6 +1092,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
     }
     // Plan 094 (S7): remote service flags at startup and every 30 minutes;
     // fails open to compiled defaults.
+    tokio::spawn(web_host::tell_app(state.clone()));
     tokio::spawn(service_flags::run_service_flags_refresher(state.clone()));
     // Anonymous usage stats: one event per session start and stop, off the
     // recording path; on unless Settings → General → Privacy turned it off.
@@ -1514,6 +1550,9 @@ struct WsQuery {
     /// Plan 257 S3: `i420` for the Linux Preview's planar frames; BMP otherwise.
     #[serde(default)]
     format: Option<String>,
+    /// Plan 279: whose picture `CAMERA_PICTURE_ROUTE` answers.
+    #[serde(default)]
+    camera_id: Option<String>,
     /// PNG endpoints are retained only as an explicit developer/debug fallback.
     #[serde(default)]
     debug: bool,
@@ -2023,6 +2062,25 @@ async fn live_camera_bmp_handler(
     })
     .await;
     match poll {
+        Some(poll) => latest_preview_bmp_response(poll),
+        None => preview_bmp_not_found_response(),
+    }
+}
+
+/// Not counted as a Preview poll: the strip asks whether or not a Preview is
+/// open.
+async fn camera_picture_handler(
+    State(state): State<AppState>,
+    Query(query): Query<WsQuery>,
+) -> Response {
+    if http_backend_role(&state, &query.token).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(camera_id) = query.camera_id.as_deref() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let cursor = query.preview_bmp_cursor();
+    match latest_camera_picture(&state, camera_id, query.max_width, cursor).await {
         Some(poll) => latest_preview_bmp_response(poll),
         None => preview_bmp_not_found_response(),
     }
@@ -5612,6 +5670,9 @@ const CAMERA_BACKGROUND_STALL_SMOKE_METHOD: &str = "test.cameraBackground.segmen
 /// P396: ring the join chime as a guest's join request does, so the lab and
 /// the smokes can hear (read) it without a real room's guest poll.
 const JOIN_CHIME_SMOKE_RING_METHOD: &str = "test.joinChime.ring";
+/// Plan 279 M2b: make `cameras.status` say a camera is in a state, so the
+/// app's lines can be pictured without breaking a camera (debug builds only).
+const CAMERAS_FORCE_STATE_SMOKE_METHOD: &str = "test.cameras.forceState";
 const CAPTURE_RECOVERY_SMOKE_INJECT_METHOD: &str =
     "test.captureRecovery.injectCameraDeliveryDegradation";
 const CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD: &str =
@@ -6119,6 +6180,7 @@ fn websocket_event_is_coalescible(event: &str) -> bool {
             | "diagnostics.stats"
             | "preview.surface.status"
             | "preview.camera.status"
+            | "cameras.status.changed"
             | "preview.screen.status"
             | "preview.live.status"
             | "stream.health"
@@ -6617,6 +6679,13 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "compositor.scene.update"
         | "preview.camera.start"
         | "preview.camera.stop"
+        // Plan 279 M2b: admits the ready cameras' opens, never waits for them.
+        | "cameras.ready.set"
+        // Plan 279 M8: starts or ends the Sync check, never waits for it.
+        | "cameras.syncCheck.start"
+        | "cameras.syncCheck.cancel"
+        // Plan 279 M3: the hot cut.
+        | "compositor.cameraCut"
         | "preview.screen.start"
         | "preview.screen.stop"
         | "audio.meter.sample"
@@ -6646,6 +6715,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "test.point.utterance"
         // Plan 278 F1's screen side: the debug one-frame probe.
         | "test.screenFrames.probe"
+        // Plan 278 F1's camera side: the debug reader probe.
+        | "test.cameraFrames.probe"
         // Plan 278 F3a: the debug ONNX Runtime probe.
         | "test.mlRuntime.probe"
         | "sessions.rename"
@@ -6713,6 +6784,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "camera.lowLight.set"
         // Plan 258 S3: the smoke's segmentation stall (debug builds only).
         | CAMERA_BACKGROUND_STALL_SMOKE_METHOD
+        | CAMERAS_FORCE_STATE_SMOKE_METHOD
         // P396: the join chime rung as a join request rings it (debug builds
         // only).
         | JOIN_CHIME_SMOKE_RING_METHOD => Some(DEFAULT_MUTATION_POLICY),
@@ -6943,6 +7015,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "scheduledStreams.candidates"
         | "time.localOffsets"
         | "account.get"
+        | "webHost.get"
         | "entitlements.get"
         | "cloud.clips.status"
         | "cloud.clips.jobs"
@@ -7011,6 +7084,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "point.get"
         | "preview.debug.sample"
         | "preview.camera.status"
+        | "cameras.status"
+        | "cameras.syncCheck.get"
         | "preview.screen.status"
         | "audio.meter.probeNative"
         | "scene.get"
@@ -11309,6 +11384,7 @@ async fn start_countdown(
     state: &AppState,
     params: countdown::CountdownStartParams,
 ) -> Result<countdown::CountdownStatus> {
+    recording::ensure_countdown_can_show(state).await?;
     let title = countdown::validate_start(&params)?;
     let (width, height) = {
         let compositor = state.compositor.lock().await;
@@ -12376,6 +12452,28 @@ async fn handle_text_message_with_role(
             let played = join_chime::ring(state);
             ServerResponse::ok(command.id, serde_json::json!({ "played": played }))
         }
+        #[cfg(debug_assertions)]
+        CAMERAS_FORCE_STATE_SMOKE_METHOD => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Params {
+                camera_id: String,
+                #[serde(default)]
+                state: Option<videorc_protocol::cameras::PoolCameraState>,
+                #[serde(default)]
+                reason: Option<videorc_protocol::cameras::PoolCameraReason>,
+            }
+            match serde_json::from_value::<Params>(command.params) {
+                Ok(params) => {
+                    let forced = params.state.map(|camera| (camera, params.reason));
+                    let status = camera_pool::force_state(state, params.camera_id, forced).await;
+                    ServerResponse::ok(command.id, status)
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
         CAMERA_BACKGROUND_STALL_SMOKE_METHOD => {
             let stalled = command
                 .params
@@ -12667,12 +12765,20 @@ async fn handle_text_message_with_role(
             let session = state.account_session.lock().await;
             ServerResponse::ok(command.id, account::current_account(session.as_ref()))
         }
+        "webHost.get" => ServerResponse::ok(command.id, web_host::status()),
         "account.auth.begin_intent" => {
+            // The browser page and the code exchange use the same host.
+            web_host::confirm().await;
+            let web_origin =
+                (!cfg!(debug_assertions)).then(|| web_host::active_origin().to_string());
             let _account_transition = state.account_auth_transition.lock().await;
             match account::advance_sign_in_intent_generation() {
                 Ok(intent_generation) => ServerResponse::ok(
                     command.id,
-                    protocol::AccountAuthIntent { intent_generation },
+                    protocol::AccountAuthIntent {
+                        intent_generation,
+                        web_origin,
+                    },
                 ),
                 Err(error) => ServerResponse::error(
                     command.id,
@@ -12794,6 +12900,7 @@ async fn handle_text_message_with_role(
             }
         }
         "account.windows_pilot_update_token" => {
+            web_host::ready().await;
             // Main's updater asks for a short-lived token that reads only the
             // Windows pilot feed. The account session never leaves the backend;
             // `null` means signed out, pilot closed, or the web was unreachable
@@ -14658,6 +14765,9 @@ async fn handle_text_message_with_role(
             Err(error) => ServerResponse::error(command.id, "remote-control", error.to_string()),
         },
         "remote.lan.status" => {
+            // Settings asks each time its window comes to the front, so also
+            // right after Windows' firewall question was answered.
+            crate::remote_lan_server::check_firewall(state);
             ServerResponse::ok(command.id, crate::remote_lan_server::status(state))
         }
         "remote.lan.enable" => {
@@ -16217,6 +16327,69 @@ async fn handle_text_message_with_role(
             let status = preview_camera_status(state).await;
             ServerResponse::ok(command.id, status)
         }
+        "cameras.ready.set" => {
+            match serde_json::from_value::<videorc_protocol::cameras::CamerasReadySetParams>(
+                command.params,
+            ) {
+                Ok(params) => match camera_pool::set_ready_cameras(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err((code, message)) => ServerResponse::error(command.id, code, message),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "compositor.cameraCut" => {
+            match serde_json::from_value::<videorc_protocol::cameras::CameraCutParams>(
+                command.params,
+            ) {
+                Ok(params) => {
+                    if let Err(refused) = recording::ensure_scene_can_change(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::SCENE_CHANGE_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
+                    match camera_cut::cut_to(state, &params.camera_id, params.close_up).await {
+                        Ok(result) => ServerResponse::ok(command.id, result),
+                        Err(refusal) => ServerResponse::error(
+                            command.id,
+                            refusal.code(),
+                            format!(
+                                "The cut to {} was refused: {}.",
+                                params.camera_id,
+                                refusal.code()
+                            ),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "cameras.status" => {
+            ServerResponse::ok(command.id, camera_pool::cameras_status(state).await)
+        }
+        "cameras.syncCheck.start" => {
+            match serde_json::from_value::<videorc_protocol::cameras::CameraSyncCheckParams>(
+                command.params,
+            ) {
+                Ok(params) => match camera_sync_check::start(state, params).await {
+                    Ok(status) => ServerResponse::ok(command.id, status),
+                    Err((code, message)) => ServerResponse::error(command.id, code, message),
+                },
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        "cameras.syncCheck.cancel" => {
+            ServerResponse::ok(command.id, camera_sync_check::cancel(state))
+        }
+        "cameras.syncCheck.get" => ServerResponse::ok(command.id, camera_sync_check::status(state)),
         "preview.screen.start" => {
             match serde_json::from_value::<protocol::PreviewScreenStartParams>(command.params) {
                 Ok(params) => {
@@ -16412,7 +16585,11 @@ async fn handle_text_message_with_role(
                 );
             }
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
-                Ok(params) => ServerResponse::ok(command.id, scene_from_capture_config(params)),
+                Ok(mut params) => {
+                    // A room borrows one camera (plan 279).
+                    params.sources.cameras.clear();
+                    ServerResponse::ok(command.id, scene_from_capture_config(params))
+                }
                 Err(error) => {
                     ServerResponse::error(command.id, "invalid-params", error.to_string())
                 }
@@ -16420,7 +16597,10 @@ async fn handle_text_message_with_role(
         }
         "scene.load_from_capture_config" => {
             match serde_json::from_value::<protocol::SceneConfigParams>(command.params) {
-                Ok(params) => {
+                Ok(mut params) => {
+                    camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout)
+                        .await
+                        .in_layout(&mut params.layout);
                     let scene = scene_from_capture_config(params.clone());
                     match live_layout::commit_idle_scene_with_layout(
                         state,
@@ -16698,6 +16878,18 @@ async fn handle_text_message_with_role(
             }
         }
         // Debug builds with the smoke switch only (`smoke_or_test_method`).
+        "test.cameraFrames.probe" => {
+            match serde_json::from_value::<protocol::CameraFramesProbeParams>(command.params) {
+                Ok(params) => ServerResponse::ok(
+                    command.id,
+                    preview_camera::camera_frames::probe(state, params).await,
+                ),
+                Err(error) => {
+                    ServerResponse::error(command.id, "invalid-params", error.to_string())
+                }
+            }
+        }
+        // Debug builds with the smoke switch only (`smoke_or_test_method`).
         "test.focusZoom.pointer" => {
             match serde_json::from_value::<protocol::FocusZoomPointerParams>(command.params) {
                 Ok(params) => ServerResponse::ok(
@@ -16762,6 +16954,13 @@ async fn handle_text_message_with_role(
         "scene.source.visibility.update" => {
             match serde_json::from_value::<protocol::SceneSourceVisibilityParams>(command.params) {
                 Ok(params) => {
+                    if let Err(refused) = recording::ensure_scene_can_change(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::SCENE_CHANGE_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
                     let result = {
                         let mut guard = state.scene.lock().await;
                         update_source_visibility(&mut guard, params)
@@ -16836,6 +17035,13 @@ async fn handle_text_message_with_role(
         "scene.sources.reorder" => {
             match serde_json::from_value::<protocol::SceneSourceOrderParams>(command.params) {
                 Ok(params) => {
+                    if let Err(refused) = recording::ensure_scene_can_change(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::SCENE_CHANGE_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
                     let result = {
                         let mut guard = state.scene.lock().await;
                         reorder_sources(&mut guard, params)
@@ -19207,7 +19413,11 @@ async fn handle_text_message_with_role(
                     Ok(status) => ServerResponse::ok(command.id, status),
                     Err(error) => ServerResponse::error(
                         command.id,
-                        "countdown-start-failed",
+                        if error.is::<recording::TakeoverRefused>() {
+                            recording::TAKEOVER_REFUSED_CODE
+                        } else {
+                            "countdown-start-failed"
+                        },
                         error.to_string(),
                     ),
                 },
@@ -19349,6 +19559,13 @@ async fn handle_text_message_with_role(
         "screens.activate" => {
             match serde_json::from_value::<protocol::ScreenIdParams>(command.params) {
                 Ok(params) => {
+                    if let Err(refused) = recording::ensure_takeover_can_show(state).await {
+                        return ServerResponse::error(
+                            command.id,
+                            recording::TAKEOVER_REFUSED_CODE,
+                            refused.to_string(),
+                        );
+                    }
                     let screen = match state.database.stream_screen_by_id(&params.screen_id) {
                         Ok(screen) if screen.status == protocol::StreamScreenStatus::Ready => {
                             screen
@@ -21104,6 +21321,9 @@ fn cloud_hooks(state: &AppState) -> cloud_show::CloudHooks {
                             .take();
                         room_camera_source::set_kept_for_room(false);
                         preview_camera::return_camera_from_talk_show(&state).await;
+                        captions::sync_point_after_room(&state).await;
+                        #[cfg(target_os = "linux")]
+                        linux_memory::give_back_soon(&state);
                         Ok(())
                     }
                 }
@@ -22395,6 +22615,7 @@ mod tests {
                     Some(CAMERA_BACKGROUND_STALL_SMOKE_METHOD)
                 }
                 "JOIN_CHIME_SMOKE_RING_METHOD" => Some(JOIN_CHIME_SMOKE_RING_METHOD),
+                "CAMERAS_FORCE_STATE_SMOKE_METHOD" => Some(CAMERAS_FORCE_STATE_SMOKE_METHOD),
                 "CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD" => {
                     Some(CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD)
                 }
@@ -25228,6 +25449,7 @@ mod tests {
         let config = protocol::SceneConfigParams {
             transition_ms: None,
             sources: protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
@@ -25319,6 +25541,212 @@ mod tests {
         assert_eq!(response.payload.unwrap()["mode"], "idle");
     }
 
+    /// A recording whose picture FFmpeg fixed at its start (4K at 60 fps on
+    /// a Mac) keeps the whole screen whatever the Preview shows. So every
+    /// change of what is on stream is refused with words, before the scene,
+    /// the takeover or the layout intent moves.
+    #[tokio::test]
+    async fn a_scene_change_is_refused_while_the_recordings_picture_is_fixed() {
+        const REFUSED: &str =
+            "Changing the scene isn't available on this recording. Stop and record again.";
+        let state = test_state();
+        let mut layout = protocol::default_layout_settings();
+        layout.layout_preset = protocol::LayoutPreset::ScreenCamera;
+        let sources = protocol::SourceSelection {
+            cameras: Vec::new(),
+            screen_id: Some("screen:screencapturekit:1".to_string()),
+            window_id: None,
+            camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
+            microphone_id: None,
+            test_pattern: false,
+        };
+        let scene = scene_from_capture_config(protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: sources.clone(),
+            layout: layout.clone(),
+            video: None,
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        live_layout::commit_scene_with_layout(&state, &scene, layout.clone(), None)
+            .await
+            .expect("the idle scene commits");
+        let mut session = recording::test_active_recording_stub("legacy");
+        session.set_accepts_live_scene_edits_for_test(false);
+        *state.recording.lock().await = Some(session);
+
+        let layout_json = serde_json::to_value(&layout).unwrap();
+        let mut camera_only = layout_json.clone();
+        camera_only["layoutPreset"] = json!("camera-only");
+        let sources_json = serde_json::to_value(&sources).unwrap();
+        // Screen Off, and a shared window in place of the screen.
+        let mut screen_off = sources_json.clone();
+        screen_off["screenId"] = serde_json::Value::Null;
+        let mut window = screen_off.clone();
+        window["windowId"] = json!("window:screencapturekit:7");
+        // A second camera, in a two-camera layout and added in Freeform, and
+        // the close-up of the one on stream.
+        let mut two_cameras = sources_json.clone();
+        two_cameras["cameras"] = json!(["camera:avfoundation-native:camera-2"]);
+        let mut dual_split = layout_json.clone();
+        dual_split["layoutPreset"] = json!("dual-split");
+        let mut freeform = layout_json.clone();
+        freeform["arrangementMode"] = json!("freeform");
+        let framing = json!({ "zoomPct": 160, "offsetX": 55, "offsetY": 0 });
+        let mut close_up = layout_json.clone();
+        close_up["cameraCloseUp"] = framing.clone();
+        let order: Vec<String> = scene.sources.iter().rev().map(|s| s.id.clone()).collect();
+        let changes = [
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 91, "sources": sources_json, "layout": camera_only }),
+            ),
+            (
+                "scene.layout.apply_preview",
+                json!({ "intentId": 92, "sources": sources_json, "layout": camera_only }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 93, "sources": screen_off, "layout": camera_only }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 94, "sources": window, "layout": layout_json }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 95, "sources": two_cameras, "layout": dual_split }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 96, "sources": two_cameras, "layout": freeform }),
+            ),
+            (
+                "scene.layout.apply_live",
+                json!({ "intentId": 97, "sources": sources_json, "layout": close_up }),
+            ),
+            (
+                "compositor.cameraCut",
+                json!({ "cameraId": "camera:avfoundation-native:camera-1", "closeUp": framing }),
+            ),
+            (
+                "compositor.cameraCut",
+                json!({ "cameraId": "camera:avfoundation-native:camera-2" }),
+            ),
+            (
+                "scene.source.visibility.update",
+                json!({ "sourceId": "source:camera", "visible": false }),
+            ),
+            ("scene.sources.reorder", json!({ "sourceIds": order })),
+        ];
+        let before = serde_json::to_value(&*state.scene.lock().await).unwrap();
+        for (method, params) in &changes {
+            let text = json!({ "id": method, "method": method, "params": params }).to_string();
+            let response =
+                handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;
+            let error = response
+                .error
+                .unwrap_or_else(|| panic!("{method} must be refused on a fixed picture"));
+            assert_eq!(error.code, "scene-change-refused", "{method} {params}");
+            assert_eq!(error.message, REFUSED, "{method} {params}");
+        }
+        assert_eq!(
+            serde_json::to_value(&*state.scene.lock().await).unwrap(),
+            before,
+            "a refusal changes nothing"
+        );
+        assert_eq!(
+            state
+                .compositor
+                .lock()
+                .await
+                .status
+                .scene_layout
+                .as_ref()
+                .map(|layout| layout.layout_preset.clone()),
+            Some(protocol::LayoutPreset::ScreenCamera),
+            "the Preview keeps the picture the file has"
+        );
+
+        // A Clips ring on the same picture: the user is idle, and their
+        // change of scene lands in the Preview as always.
+        for ring in [true, false] {
+            let mut session = recording::test_active_recording_stub("open");
+            session.replay_only = ring;
+            session.set_accepts_live_scene_edits_for_test(!ring);
+            *state.recording.lock().await = Some(session);
+            for (method, params) in &changes[9..] {
+                let text = json!({ "id": method, "method": method, "params": params }).to_string();
+                let response =
+                    handle_text_message_with_role(&state, &text, BackendRole::Renderer).await;
+                assert!(response.ok, "{method} (ring {ring}): {:?}", response.error);
+            }
+        }
+    }
+
+    /// A takeover covers the screen, so one that never reaches the file is
+    /// the same lie: a recording that can't draw one (nothing on air at its
+    /// start) refuses it, the countdown's too. One that carries the overlay
+    /// layer, a Clips ring and an open picture take it.
+    #[tokio::test]
+    async fn a_takeover_the_recording_cannot_draw_is_refused() {
+        const REFUSED: &str =
+            "Takeovers aren't available on this recording. Stop and record again.";
+        let state = test_state();
+        let dir = crate::test_temp_dir::TestTempDir::new("takeover-fixed-picture");
+        let source = dir.join("brb.png");
+        std::fs::write(&source, b"source").unwrap();
+        let screen = state
+            .database
+            .import_screen_image_with_optimizer(source.to_str().unwrap(), |_, destination| {
+                image::RgbaImage::from_pixel(160, 90, image::Rgba([0, 200, 80, 255]))
+                    .save_with_format(destination, image::ImageFormat::Png)
+                    .map_err(anyhow::Error::from)
+            })
+            .unwrap();
+        let activate = json!({
+            "id": "takeover", "method": "screens.activate", "params": { "screenId": screen.id }
+        })
+        .to_string();
+        let countdown = json!({
+            "id": "countdown", "method": "countdown.start", "params": { "durationMs": 60_000 }
+        })
+        .to_string();
+
+        let mut session = recording::test_active_recording_stub("legacy");
+        session.set_accepts_live_scene_edits_for_test(false);
+        session.set_accepts_banners_for_test(false);
+        *state.recording.lock().await = Some(session);
+        for (text, code) in [
+            (&activate, "takeover-refused"),
+            (&countdown, "takeover-refused"),
+        ] {
+            let response = handle_text_message_with_role(&state, text, BackendRole::Renderer).await;
+            let error = response.error.expect("refused");
+            assert_eq!(
+                (error.code.as_str(), error.message.as_str()),
+                (code, REFUSED)
+            );
+        }
+        assert!(state.database.active_stream_screen().unwrap().is_none());
+        assert!(state.compositor.lock().await.active_screen().is_none());
+
+        for ring in [true, false] {
+            let mut session = recording::test_active_recording_stub("open");
+            session.replay_only = ring;
+            session.set_accepts_live_scene_edits_for_test(false);
+            // The legacy graph with its overlay layer draws a takeover.
+            session.set_accepts_banners_for_test(!ring);
+            *state.recording.lock().await = Some(session);
+            let response =
+                handle_text_message_with_role(&state, &activate, BackendRole::Renderer).await;
+            assert!(response.ok, "ring {ring}: {:?}", response.error);
+            // The overlay layer has no clock: a countdown stays refused.
+            let recording_refuses = recording::ensure_countdown_can_show(&state).await;
+            assert_eq!(recording_refuses.is_ok(), ring);
+        }
+    }
+
     /// Plan 215 D1, review fix: the replay-only Clips ring (plan 181) runs
     /// while the user is idle, and on a profile outside the bridge envelope
     /// it runs on the legacy graph. An idle edit must keep landing in the
@@ -25332,6 +25760,7 @@ mod tests {
         let config = protocol::SceneConfigParams {
             transition_ms: None,
             sources: protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
@@ -33001,6 +33430,7 @@ mod tests {
         let config = protocol::SceneConfigParams {
             transition_ms: None,
             sources: protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:camera-1".to_string()),
@@ -33131,7 +33561,7 @@ mod tests {
     async fn websocket_newer_preview_layout_supersedes_older_warmup_promptly() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
@@ -33247,7 +33677,7 @@ mod tests {
     async fn preview_layout_public_api_is_zero_settle_last_intent_wins_with_one_revision_truth() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
@@ -33332,7 +33762,7 @@ mod tests {
     async fn preview_layout_public_api_keeps_previous_scene_until_required_source_is_ready() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);
@@ -33403,7 +33833,7 @@ mod tests {
     async fn preview_layout_public_api_cancels_an_older_in_flight_warmup() {
         let state = test_state();
         {
-            let mut camera = state.preview_camera.lock().await;
+            let mut camera = state.cameras.lock_main().await;
             camera.status.state = protocol::PreviewCameraState::Live;
             camera.status.camera_id = Some("camera:avfoundation-native:camera-1".to_string());
             camera.status.frame_age_ms = Some(0);

@@ -4,7 +4,9 @@
 //! display, or nothing) plus how it is arranged in each orientation. The
 //! built-in layouts are a scene's Layout choice, never something to switch
 //! to (D2), and one scene works in 16:9 and in 9:16 (D4). The camera device
-//! is one for every scene and lives in `captureConfig.sources` only (D9).
+//! is one for every scene and lives in `captureConfig.sources` (D9), until two
+//! or more cameras are ready: then each scene remembers its own
+//! ([`super::cameras`], plan 279).
 //!
 //! As in [`super::model`], a layout and a background are the renderer's
 //! normalized JSON; the scene and the library around them are typed, and
@@ -13,6 +15,8 @@
 
 use serde_json::{Map, Value, json};
 
+use super::cameras::SceneCamera;
+use super::kept::Kept;
 use super::model::{NamedScene, SceneAudio, normalize_scene_app};
 use crate::studio::capture_config::{layout_preset_is_vertical, parse_preset};
 use crate::studio::js_value::{get, string, truthy};
@@ -356,6 +360,9 @@ pub struct Scene {
     pub audio: Option<SceneAudio>,
     /// Plan 249 S12: the room's guest roles, kept as saved.
     pub cloud: Option<Value>,
+    /// Plan 279: the cameras this scene remembers, the main one first. Empty
+    /// for a scene that shows the camera every scene shares.
+    pub cameras: Vec<SceneCamera>,
 }
 
 impl NamedScene for Scene {
@@ -404,6 +411,10 @@ impl Scene {
         if let Some(cloud) = &self.cloud {
             out.insert("cloud".into(), cloud.clone());
         }
+        if !self.cameras.is_empty() {
+            let cameras = self.cameras.iter().map(SceneCamera::to_json).collect();
+            out.insert("cameras".into(), Value::Array(cameras));
+        }
         Value::Object(out)
     }
 }
@@ -419,6 +430,12 @@ pub struct SceneLibrary {
     /// #1706: every default scene's 9:16 layout shows what its 16:9 layout
     /// shows; from then on a 9:16 layout the streamer picks is theirs.
     pub vertical_layouts_repaired: bool,
+    /// Plan 279: the camera of the scenes that don't remember one, kept from
+    /// before the first change that one scene remembered.
+    pub camera: Option<SceneCamera>,
+    /// The scenes and fields of the stored library this build can't read:
+    /// not listed, and never lost to a save.
+    pub kept: Kept,
 }
 
 impl SceneLibrary {
@@ -428,16 +445,34 @@ impl SceneLibrary {
         out.insert("version".into(), json!(2));
         out.insert(
             "scenes".into(),
-            Value::Array(self.scenes.iter().map(Scene::to_json).collect()),
+            Value::Array(self.kept.scenes_json(&self.scenes)),
         );
         out.insert("onStreamId".into(), json!(self.on_stream_id));
+        out.extend(self.own_fields());
+        self.kept.put_back_fields(&mut out);
+        Value::Object(out)
+    }
+
+    /// The fields beside the scenes and the one on stream.
+    pub(super) fn own_fields(&self) -> Map<String, Value> {
+        let mut out = Map::new();
         if let Some(pending) = &self.pending_shortcuts {
             out.insert("pendingShortcuts".into(), pending.clone());
         }
         if self.vertical_layouts_repaired {
             out.insert("verticalLayoutsRepaired".into(), json!(true));
         }
-        Value::Object(out)
+        if let Some(camera) = &self.camera {
+            out.insert("camera".into(), camera.to_json());
+        }
+        out
+    }
+
+    /// The library as stored now ([`Kept::written`]).
+    pub(super) fn written(mut self) -> Self {
+        let fields = self.own_fields();
+        self.kept.written(&self.scenes, fields);
+        self
     }
 
     /// `sceneOnStream`.
@@ -476,6 +511,31 @@ pub fn layout_shows_screen(layout: &Value) -> bool {
     layout_is_freeform(layout) || preset_needs_screen(layout_preset(layout))
 }
 
+/// W162: the layout has a place for the screen, but the streamer hid it there
+/// ("Visible in scene" is off). Its capture stays closed, unlike a layout
+/// with no screen at all, which keeps a running one for the switch back
+/// (plan 231 D18).
+pub fn layout_hides_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout)
+        && layout.pointer("/sourceVisibility/capture") == Some(&Value::Bool(false))
+}
+
+/// The layout puts the screen on the picture.
+pub fn layout_draws_screen(layout: &Value) -> bool {
+    layout_shows_screen(layout) && !layout_hides_screen(layout)
+}
+
+/// The sources a layout has to wait for: a screen it hides counts as Off.
+pub fn sources_in_use(sources: &Value, layout: &Value) -> Value {
+    let mut sources = sources.clone();
+    if layout_hides_screen(layout)
+        && let Value::Object(map) = &mut sources
+    {
+        map.insert("captureOff".into(), Value::Bool(true));
+    }
+    sources
+}
+
 /// `firstSceneWithLayout` (D14: where a remote's legacy `layoutPreset`
 /// goes). A Freeform arrangement is not its underlying layout.
 pub fn first_scene_with_layout<'a>(
@@ -492,7 +552,7 @@ pub fn first_scene_with_layout<'a>(
 /// `LAYOUT_PRESET_LABELS` (`lib/layout-labels.ts`, plan 174 S1.4): one name
 /// per built-in layout everywhere. A vertical layout reads like its
 /// horizontal twin.
-pub const LAYOUT_PRESET_LABELS: [(&str, &str); 10] = [
+pub const LAYOUT_PRESET_LABELS: [(&str, &str); 14] = [
     ("screen-camera", "Screen + camera"),
     ("screen-only", "Screen only"),
     ("camera-only", "Camera only"),
@@ -503,6 +563,10 @@ pub const LAYOUT_PRESET_LABELS: [(&str, &str); 10] = [
     ("vertical-screen-camera", "Screen + camera"),
     ("vertical-screen-only", "Screen only"),
     ("vertical-camera-only", "Camera only"),
+    ("dual-split", "Dual split"),
+    ("camera-pip", "Picture in picture"),
+    ("vertical-dual-split", "Dual split"),
+    ("vertical-camera-pip", "Picture in picture"),
 ];
 
 fn preset_label(preset: &str) -> Option<&'static str> {

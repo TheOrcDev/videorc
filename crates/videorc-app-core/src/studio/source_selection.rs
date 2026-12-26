@@ -56,6 +56,19 @@ pub fn is_native_screen_source_id(id: &str) -> bool {
         || id == "screen:gdigrab:desktop"
 }
 
+/// `isWindowsScreenSourceId`: a screen the Windows backend captures by its
+/// monitor. Such a pick is that one monitor: never another one with its name
+/// or its place in the list, and nothing stands in for it.
+pub fn is_windows_screen_source_id(id: &str) -> bool {
+    id.starts_with("screen:dxgi:")
+}
+
+/// `isOldWindowsScreenSourceId`: saved before 0.39.14, by the place in the
+/// list instead of the monitor.
+pub fn is_old_windows_screen_source_id(id: &str) -> bool {
+    is_windows_screen_source_id(id) && !id.starts_with("screen:dxgi:monitor:")
+}
+
 /// `isNativeWindowSourceId`.
 pub fn is_native_window_source_id(id: &str) -> bool {
     id.starts_with("window:screencapturekit:")
@@ -322,6 +335,8 @@ pub fn build_camera_sources(
     let mut next = object(current);
     next.remove("wantedCameraId");
     next.remove("wantedCameraName");
+    // A picked camera comes whole.
+    next.remove("cameraCloseUp");
     match camera_id {
         Some(id) => {
             let name = cameras
@@ -388,6 +403,7 @@ pub fn source_kind_fields(kind: SourceKind) -> &'static [&'static str] {
             "cameraId",
             "cameraName",
             "cameraOff",
+            "cameraCloseUp",
             "wantedCameraId",
             "wantedCameraName",
         ],
@@ -603,7 +619,13 @@ pub fn reconcile_source_selection(
     } else {
         let pick = wanted_capture(&sources_value);
         let using_id = field("windowId").or_else(|| field("screenId"));
-        let holding = options.hold_stand_ins && pick.stand_in;
+        let windows_screen = pick.kind == DeviceKind::Screen
+            && pick.id.as_deref().is_some_and(is_windows_screen_source_id);
+        let default_capture = default_capture.filter(|_| !windows_screen);
+        // A missing Windows screen has no stand-in to hold: it comes back
+        // where it was, in a session too.
+        let holding =
+            options.hold_stand_ins && pick.stand_in && !(windows_screen && using_id.is_none());
         let held = holding
             .then(|| {
                 selectable
@@ -881,6 +903,9 @@ pub struct SourceStandIn {
     pub wanted_name: Option<String>,
     pub using_name: Option<String>,
     pub available: bool,
+    /// The pick is an old Windows screen ID that more than one monitor could
+    /// mean: only the streamer can say which.
+    pub pick_again: bool,
 }
 
 /// `sourceStandIn`.
@@ -915,14 +940,26 @@ pub fn source_stand_in(
     .is_some();
     Some(SourceStandIn {
         kind: pick.kind,
+        pick_again: !available
+            && pick
+                .id
+                .as_deref()
+                .is_some_and(is_old_windows_screen_source_id),
         wanted_name: pick.name,
         using_name,
         available,
     })
 }
 
+/// `PICK_SCREEN_AGAIN`.
+pub const PICK_SCREEN_AGAIN: &str =
+    "Choose your screen again. Videorc can't tell which one you used before.";
+
 /// `standInLine`: "Studio Display isn't connected · using Built-in Display".
 pub fn stand_in_line(stand_in: &SourceStandIn) -> String {
+    if stand_in.pick_again {
+        return PICK_SCREEN_AGAIN.to_string();
+    }
     let noun = match stand_in.kind {
         DeviceKind::Camera => "camera",
         DeviceKind::Window => "window",
@@ -1137,6 +1174,42 @@ pub fn scene_source_off_blocked_reason(screen: bool, camera: bool) -> Option<&'s
     }
 }
 
+/// `WINDOWS_SCREEN_GONE`.
+pub const WINDOWS_SCREEN_GONE: &str =
+    "Your screen isn't connected. Reconnect it or choose another.";
+
+/// `missingWindowsScreenReason`: why a start waits when the chosen Windows
+/// screen is not there. Nothing stands in for it, so the take would have no
+/// screen at all. Only where Screen set to None would wait too: a scene that
+/// shows a screen, with nothing else in its place (`scene_source_gaps`).
+pub fn missing_windows_screen_reason(
+    layout: &Value,
+    sources: &Value,
+    devices: &[Device],
+) -> Option<&'static str> {
+    let visual = json!({ "layout": layout, "sources": sources });
+    if get(Some(sources), "captureOff") == Some(&Value::Bool(true))
+        || !scene_source_gaps(&visual, devices)
+            .iter()
+            .any(|gap| gap.source == GapSource::Screen)
+    {
+        return None;
+    }
+    if !text_of(sources, "wantedScreenId").is_some_and(|id| is_windows_screen_source_id(&id))
+        || text_of(sources, "screenId").is_some()
+        || text_of(sources, "windowId").is_some()
+    {
+        return None;
+    }
+    let again = source_stand_in(sources, SourceKind::Capture, devices)
+        .is_some_and(|stand_in| stand_in.pick_again);
+    Some(if again {
+        PICK_SCREEN_AGAIN
+    } else {
+        WINDOWS_SCREEN_GONE
+    })
+}
+
 // ── The device picker's words (`lib/source-select-state.ts`) ────────────
 
 /// `DevicePickerCopy`.
@@ -1260,6 +1333,13 @@ fn unlisted(input: &PickerInput<'_>) -> Option<(String, String, Option<&'static 
 /// `devicePickerListStatus` (no search: the Studio's pickers have none).
 pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
     let copy = picker_copy(input.kind);
+    let labels = picker_device_labels(input.kind, &input.devices);
+    let label_for = |device: &Device| {
+        labels
+            .get(device.id.as_str())
+            .cloned()
+            .unwrap_or_else(|| device.name.clone())
+    };
     let (label, status, placeholder) = if let Some(selection) = input.selection_label {
         (selection.to_string(), None, false)
     } else if let Some(device) = input
@@ -1268,7 +1348,7 @@ pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
         .and_then(|value| input.devices.iter().find(|device| device.id == value))
     {
         (
-            device.name.clone(),
+            label_for(device),
             device_status_label(Some(&device.status)),
             false,
         )
@@ -1304,7 +1384,7 @@ pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
     }
     let item = |device: &&Device| PickerItem {
         value: device.id.clone(),
-        label: device.name.clone(),
+        label: label_for(device),
         status: device_status_label(Some(&device.status))
             .unwrap_or_default()
             .to_string(),
@@ -1348,6 +1428,36 @@ pub fn picker_view(input: &PickerInput<'_>) -> PickerView {
         items,
         list_status: list_status.to_string(),
     }
+}
+
+/// Ensures two cameras with the same raw name never render identical labels in
+/// the camera picker (plan 279 M1). Already-distinct names (including backend
+/// `"USB Camera (1) · USB …"` labels) are kept verbatim.
+fn picker_device_labels<'a>(
+    kind: SourceKind,
+    devices: &[&'a Device],
+) -> std::collections::HashMap<&'a str, String> {
+    if kind != SourceKind::Camera {
+        return std::collections::HashMap::new();
+    }
+    let mut groups: std::collections::HashMap<&str, Vec<&'a Device>> =
+        std::collections::HashMap::new();
+    for &device in devices {
+        let trimmed = device.name.trim();
+        if !trimmed.is_empty() {
+            groups.entry(trimmed).or_default().push(device);
+        }
+    }
+    let mut labels = std::collections::HashMap::new();
+    for (base, group) in groups {
+        if group.len() < 2 {
+            continue;
+        }
+        for (ordinal, device) in group.into_iter().enumerate() {
+            labels.insert(device.id.as_str(), format!("{base} ({})", ordinal + 1));
+        }
+    }
+    labels
 }
 
 #[cfg(test)]

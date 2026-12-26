@@ -512,7 +512,7 @@ struct FollowSubscription<'a> {
 impl FollowSubscription<'_> {
     /// Creates or extends the subscription and tells the audience whether X
     /// follows are named from now on. A failure is logged (at most once per
-    /// refresh interval) and leaves X follows as counts.
+    /// refresh interval) and leaves X follows to the follower total.
     async fn refresh(&self, state: &AppState, session_id: &str, follows_live: &mut bool) {
         let expires_at = chrono::Utc::now() + crate::x_live::X_FOLLOW_SUBSCRIPTION_TTL;
         let live = match crate::x_live::ensure_follow_subscription(
@@ -529,7 +529,7 @@ impl FollowSubscription<'_> {
                 state.emit_log(
                     "warn",
                     format!(
-                        "X follows will show as a count: the follow subscription failed ({error})."
+                        "X follows only move the follower total: the follow subscription failed ({error})."
                     ),
                 );
                 false
@@ -902,7 +902,8 @@ fn relay_event_to_message(
     })
 }
 
-/// A new X follower as an Activity row; it never shows in the chat list.
+/// A new X follower as an Activity row; it never shows in the chat list. A
+/// follow that names nobody makes no row.
 fn follow_event_to_message(
     author: RelayAuthor,
     provider_message_id: String,
@@ -912,9 +913,7 @@ fn follow_event_to_message(
 ) -> Option<LiveChatMessage> {
     let author_id = non_empty(author.id)?;
     let username = non_empty(author.username);
-    let author_name = non_empty(author.name)
-        .or_else(|| username.clone())
-        .unwrap_or_else(|| "X user".to_string());
+    let author_name = non_empty(author.name).or_else(|| username.clone())?;
     let now = chrono::Utc::now().to_rfc3339();
     let provider_message_id = format!("follow:{provider_message_id}");
     Some(LiveChatMessage {
@@ -1366,12 +1365,17 @@ pub(crate) mod tests {
         coordinator.session_generation()
     }
 
+    /// How long a helper waits for something that must happen. It only ends a
+    /// test that would hang, so a slow computer gets time: on a busy hosted
+    /// Mac eight refused connections once took longer than the old 5 s.
+    const WAIT_LIMIT: Duration = Duration::from_secs(30);
+
     async fn wait_until<F, Fut>(label: &str, mut condition: F)
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
         while !condition().await {
             assert!(
                 std::time::Instant::now() <= deadline,
@@ -1382,7 +1386,7 @@ pub(crate) mod tests {
     }
 
     async fn wait_for_message(state: &AppState, provider_message_id: &str) -> LiveChatMessage {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
         loop {
             if let Some(message) = current_status(state)
                 .await
@@ -1406,7 +1410,7 @@ pub(crate) mod tests {
         state: &AppState,
         provider_message_id: &str,
     ) -> LiveChatMessage {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
         loop {
             if let Some(message) = state
                 .database
@@ -1429,7 +1433,7 @@ pub(crate) mod tests {
         state: &AppState,
         expected: LiveChatProviderConnectionState,
     ) -> LiveChatProviderState {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + WAIT_LIMIT;
         loop {
             if let Some(provider) =
                 current_status(state)
@@ -1984,6 +1988,18 @@ pub(crate) mod tests {
                 X_USER_ID,
             )
             .is_none()
+        );
+        let mut nameless = follow_relay_event("-4", "558");
+        nameless["author"] = json!({ "id": "558" });
+        assert!(
+            relay_event_to_message(
+                serde_json::from_value(nameless).unwrap(),
+                "session-1",
+                None,
+                X_USER_ID,
+            )
+            .is_none(),
+            "a follow that names nobody makes no row"
         );
         let mystery: RelayEvent =
             serde_json::from_value(json!({ "kind": "mystery", "messageId": "m" })).unwrap();

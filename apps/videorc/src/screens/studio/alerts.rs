@@ -585,9 +585,10 @@ impl Render for CloudResumeSlot {
             return div().id("cloud-resume-slot").into_any_element();
         };
         let theme = theme::resolve(None, window, cx);
+        // The card's first button wears what the alert cards' does.
         let resume = Button::new("cloud-resume")
             .label(card.resume_label)
-            .variant(ButtonVariant::Default)
+            .variant(PRIMARY_FIX_VARIANT)
             .size(ButtonSize::Xs)
             .disabled(!card.resume_enabled)
             .when_some(card.resume_hover.clone(), |button, reason| {
@@ -609,11 +610,13 @@ impl Render for CloudResumeSlot {
             // streamer can copy it (`cloud-resume-notice.tsx:54`,
             // `select-text`).
             .when_some(card.notice.pointer, |body, pointer| {
+                // The site this network can reach, as every link does.
+                let pointer = crate::app::accounts::videorc_words(pointer, cx);
                 body.child(
                     div()
                         .id("cloud-continue-pointer")
                         .role(gpui::Role::Status)
-                        .aria_label(pointer)
+                        .aria_label(pointer.clone())
                         .child(SelectableText::new("cloud-continue-pointer-text", pointer)),
                 )
             })

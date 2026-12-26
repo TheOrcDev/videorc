@@ -5,9 +5,11 @@
 //! and zero RPCs. When on, edits are debounced (~120 ms) and teleprompter
 //! playback ticks are throttled (~250 ms) while state transitions and jumps
 //! publish immediately. Publishes run strictly in order through one latest-wins
-//! worker, and teleprompter ticks omit unchanged note text so playback sends
-//! only the current reading offset. Note text is never written to logs.
+//! worker, teleprompter ticks omit unchanged note text so playback sends only
+//! the current reading offset, and a failed publish retries briefly with full
+//! text so the phone never stays behind. Note text is never written to logs.
 
+use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,8 @@ use super::frame::NotesFrame;
 
 const EDIT_DEBOUNCE: Duration = Duration::from_millis(120);
 const PROMPTER_THROTTLE: Duration = Duration::from_millis(250);
+const RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_CONSECUTIVE_RETRIES: u32 = 3;
 
 /// Snapshot of the desktop teleprompter sent to the phone so it follows along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +36,7 @@ pub struct PrompterUpdate {
     pub count: Option<u32>,
 }
 
+#[derive(Clone)]
 struct PublishJob {
     /// `Some` when text or font scale changed (or on initial/reconnect sync);
     /// `None` for position-only teleprompter ticks.
@@ -54,15 +59,33 @@ impl PublishJob {
     }
 }
 
+#[derive(Default)]
+struct PublishQueueState {
+    pending: Option<PublishJob>,
+    /// Latest full `(text, scale)` queued since enable/clear. Attached inside
+    /// `take()` after a publish failure so neither a delayed retry nor a
+    /// subsequent position-only tick can omit unsent text.
+    last_full: Option<(String, FontScale)>,
+    /// Set under this lock when a publish fails; consumed atomically in
+    /// `take()` so there is no gap between checking error state and pushing.
+    needs_full_resync: bool,
+    /// Bumped on `clear()` so an in-flight RPC that fails after Notes turns off
+    /// never requeues stale text.
+    generation: u64,
+    /// Bumped on every `push()` (not on retry requeue) so new work always gets
+    /// a fresh retry budget after earlier failures exhausted retries.
+    work_seq: u64,
+}
+
 struct PublishQueue {
-    pending: StdMutex<Option<PublishJob>>,
+    state: StdMutex<PublishQueueState>,
     notify: tokio::sync::Notify,
 }
 
 impl PublishQueue {
     fn new() -> Self {
         Self {
-            pending: StdMutex::new(None),
+            state: StdMutex::new(PublishQueueState::default()),
             notify: tokio::sync::Notify::new(),
         }
     }
@@ -71,35 +94,112 @@ impl PublishQueue {
     /// full-text change if a position-only prompter tick arrives before the
     /// worker dispatches it.
     fn push(&self, job: PublishJob) {
-        let mut slot = self
-            .pending
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(full) = &job.full {
+            state.last_full = Some(full.clone());
+        }
         let merged_full = job
             .full
-            .or_else(|| slot.as_mut().and_then(|prev| prev.full.take()));
-        *slot = Some(PublishJob {
+            .or_else(|| state.pending.as_mut().and_then(|prev| prev.full.take()));
+        state.pending = Some(PublishJob {
             full: merged_full,
             prompter_wire: job.prompter_wire,
         });
-        drop(slot);
+        state.work_seq = state.work_seq.wrapping_add(1);
+        drop(state);
         self.notify.notify_one();
     }
 
-    fn clear(&self) {
-        let mut slot = self
-            .pending
+    /// Record a failed publish RPC. If `clear()` ran while the RPC was in
+    /// flight, drops the failure. Otherwise ensures the next dispatched job
+    /// carries full text, requeues `failed_job` when nothing newer is waiting
+    /// and `retry_last` is true, and reports whether the worker should sleep
+    /// before its next attempt.
+    fn record_error(
+        &self,
+        job_generation: u64,
+        mut failed_job: PublishJob,
+        retry_last: bool,
+    ) -> bool {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *slot = None;
+        if state.generation != job_generation {
+            return false;
+        }
+        state.needs_full_resync = true;
+        if state.pending.is_none() && retry_last {
+            if failed_job.full.is_none() {
+                failed_job.full = state.last_full.clone();
+            }
+            state.pending = Some(failed_job);
+        }
+        state.pending.is_some()
     }
 
-    fn take(&self) -> Option<PublishJob> {
-        let mut slot = self
-            .pending
+    fn clear(&self) {
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        slot.take()
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = None;
+        state.last_full = None;
+        state.needs_full_resync = false;
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Option<(u64, u64, PublishJob)> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut job = state.pending.take()?;
+        if job.full.is_some() {
+            state.needs_full_resync = false;
+        } else if state.needs_full_resync {
+            job.full = state.last_full.clone();
+            state.needs_full_resync = false;
+        }
+        Some((state.generation, state.work_seq, job))
+    }
+}
+
+async fn run_publish_worker<F, Fut>(queue: Arc<PublishQueue>, retry_delay: Duration, mut send: F)
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: Future<Output = Result<(), ()>>,
+{
+    let mut consecutive_failures: u32 = 0;
+    let mut last_work_seq: Option<u64> = None;
+    loop {
+        let Some((generation, work_seq, job)) = queue.take() else {
+            queue.notify.notified().await;
+            continue;
+        };
+        if last_work_seq != Some(work_seq) {
+            consecutive_failures = 0;
+            last_work_seq = Some(work_seq);
+        }
+        let retry_job = job.clone();
+        // Never log `payload` or `text`: Notes stay off disk logs.
+        if send(job.into_payload()).await.is_ok() {
+            consecutive_failures = 0;
+            continue;
+        }
+        consecutive_failures = consecutive_failures.saturating_add(1);
+        let retry_last = consecutive_failures <= MAX_CONSECUTIVE_RETRIES;
+        if queue.record_error(generation, retry_job, retry_last) {
+            tokio::select! {
+                _ = tokio::time::sleep(retry_delay) => {}
+                _ = queue.notify.notified() => {}
+            }
+        }
     }
 }
 
@@ -111,7 +211,10 @@ enum PublishSink {
         queue: Arc<PublishQueue>,
     },
     #[cfg(test)]
-    TestRecorder(Arc<StdMutex<Vec<serde_json::Value>>>),
+    TestRecorder {
+        queue: Arc<PublishQueue>,
+        recorded: Arc<StdMutex<Vec<serde_json::Value>>>,
+    },
 }
 
 impl PublishSink {
@@ -121,7 +224,7 @@ impl PublishSink {
                 studio, runtime, ..
             } => Some((studio.backend().clone(), runtime.clone())),
             #[cfg(test)]
-            Self::TestRecorder(_) => None,
+            Self::TestRecorder { .. } => None,
         }
     }
 
@@ -129,7 +232,7 @@ impl PublishSink {
         match self {
             Self::Backend { frame, .. } => Some(frame.clone()),
             #[cfg(test)]
-            Self::TestRecorder(_) => None,
+            Self::TestRecorder { .. } => None,
         }
     }
 
@@ -137,7 +240,7 @@ impl PublishSink {
         match self {
             Self::Backend { queue, .. } => queue.clear(),
             #[cfg(test)]
-            Self::TestRecorder(_) => {}
+            Self::TestRecorder { queue, .. } => queue.clear(),
         }
     }
 }
@@ -167,17 +270,17 @@ pub fn install(
     let worker_queue = queue.clone();
     let worker_client = studio.backend().clone();
     runtime.spawn(async move {
-        loop {
-            let Some(job) = worker_queue.take() else {
-                worker_queue.notify.notified().await;
-                continue;
-            };
-            let payload = job.into_payload();
-            // Never log `payload` or `text`: Notes stay off disk logs.
-            let _ = worker_client
-                .request("remote.lan.notes.publish", payload)
-                .await;
-        }
+        run_publish_worker(worker_queue, RETRY_DELAY, move |payload| {
+            let client = worker_client.clone();
+            async move {
+                client
+                    .request("remote.lan.notes.publish", payload)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| ())
+            }
+        })
+        .await;
     });
 
     cx.set_global(PhoneNotes {
@@ -237,7 +340,10 @@ pub fn install(
 pub(super) fn install_test_recorder(cx: &mut App) -> Arc<StdMutex<Vec<serde_json::Value>>> {
     let recorded = Arc::new(StdMutex::new(Vec::new()));
     cx.set_global(PhoneNotes {
-        sink: PublishSink::TestRecorder(recorded.clone()),
+        sink: PublishSink::TestRecorder {
+            queue: Arc::new(PublishQueue::new()),
+            recorded: recorded.clone(),
+        },
         enabled: true,
         pending_edit: None,
         last_prompter_at: None,
@@ -444,11 +550,14 @@ fn send_now(
     match &state.sink {
         PublishSink::Backend { queue, .. } => queue.push(job),
         #[cfg(test)]
-        PublishSink::TestRecorder(recorded) => {
-            recorded
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(job.into_payload());
+        PublishSink::TestRecorder { queue, recorded } => {
+            queue.push(job);
+            if let Some((_, _, taken)) = queue.take() {
+                recorded
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(taken.into_payload());
+            }
         }
     }
 }
@@ -501,6 +610,7 @@ fn build_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn utf16_offset_matches_javascript_indices_for_ascii_and_emoji() {
@@ -549,10 +659,292 @@ mod tests {
             full: None,
             prompter_wire: Some(json!({ "state": "playing", "placeChars": 12 })),
         });
-        let payload = queue.take().expect("coalesced job").into_payload();
+        let (_, _, job) = queue.take().expect("coalesced job");
+        let payload = job.into_payload();
         assert_eq!(payload["text"], "Updated script");
         assert_eq!(payload["fontScale"], "xl");
         assert_eq!(payload["prompter"]["placeChars"], 12);
+    }
+
+    #[test]
+    fn publish_worker_retries_failed_last_update_and_upgrades_subsequent_deltas() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = Arc::new(PublishQueue::new());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let delivered = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+            let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+            let done_notify = Arc::new(tokio::sync::Notify::new());
+
+            let w_queue = queue.clone();
+            let w_attempts = attempts.clone();
+            let w_delivered = delivered.clone();
+            let w_done = done_notify.clone();
+            let worker = tokio::spawn(async move {
+                run_publish_worker(w_queue, Duration::from_millis(1), move |payload| {
+                    let attempts = w_attempts.clone();
+                    let delivered = w_delivered.clone();
+                    let attempt_tx = attempt_tx.clone();
+                    let done = w_done.clone();
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = attempt_tx.send(n);
+                        // Fail attempt 1 (last edit) and attempt 3 (new edit while playing).
+                        if n == 1 || n == 3 {
+                            return Err(());
+                        }
+                        delivered.lock().unwrap().push(payload);
+                        done.notify_one();
+                        Ok(())
+                    }
+                })
+                .await;
+            });
+
+            // 1. A failed last update (with no later user action) is retried
+            // automatically after RETRY_DELAY and delivers full text.
+            queue.push(PublishJob {
+                full: Some(("Final edit before pause".into(), FontScale::Lg)),
+                prompter_wire: Some(json!({ "state": "paused", "placeChars": 5 })),
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("attempt 1 in time"),
+                Some(1)
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("retry attempt 2 in time"),
+                Some(2)
+            );
+            tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
+                .await
+                .expect("failed last update should retry and succeed");
+            {
+                let got = delivered.lock().unwrap();
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0]["text"], "Final edit before pause");
+                assert_eq!(got[0]["prompter"]["state"], "paused");
+            }
+
+            // 2. A failed full-text publish followed by a position-only tick
+            // upgrades the position-only tick with full text automatically.
+            queue.push(PublishJob {
+                full: Some(("Edited during playback".into(), FontScale::Xl)),
+                prompter_wire: Some(json!({ "state": "playing", "placeChars": 0 })),
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("attempt 3 should run and fail"),
+                Some(3)
+            );
+            queue.push(PublishJob {
+                full: None,
+                prompter_wire: Some(json!({ "state": "playing", "placeChars": 20 })),
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("upgraded attempt 4 in time"),
+                Some(4)
+            );
+            tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
+                .await
+                .expect("upgraded delta should deliver");
+            {
+                let got = delivered.lock().unwrap();
+                assert_eq!(got.len(), 2);
+                assert_eq!(got[1]["text"], "Edited during playback");
+                assert_eq!(got[1]["fontScale"], "xl");
+                assert_eq!(got[1]["prompter"]["placeChars"], 20);
+            }
+
+            // 3. Clearing while Notes turns off leaves no queued job and
+            // triggers no further sends.
+            queue.clear();
+            assert!(queue.state.lock().unwrap().pending.is_none());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), attempt_rx.recv())
+                    .await
+                    .is_err(),
+                "no attempt should fire after clear"
+            );
+
+            worker.abort();
+        });
+    }
+
+    #[test]
+    fn publish_worker_stops_after_bounded_retries_and_drops_retry_on_clear() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = Arc::new(PublishQueue::new());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+            let w_queue = queue.clone();
+            let w_attempts = attempts.clone();
+            let worker = tokio::spawn(async move {
+                run_publish_worker(w_queue, Duration::from_millis(1), move |_payload| {
+                    let attempts = w_attempts.clone();
+                    let attempt_tx = attempt_tx.clone();
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = attempt_tx.send(n);
+                        Err(())
+                    }
+                })
+                .await;
+            });
+
+            queue.push(PublishJob {
+                full: Some(("Dead backend".into(), FontScale::Md)),
+                prompter_wire: None,
+            });
+            // Wait explicitly for 1 initial attempt + MAX_CONSECUTIVE_RETRIES retries.
+            let expected = (MAX_CONSECUTIVE_RETRIES + 1) as usize;
+            for step in 1..=expected {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                        .await
+                        .expect("expected retry attempt in time"),
+                    Some(step)
+                );
+            }
+            // Let the worker finish record_error for the final attempt, then
+            // verify it stops with no pending job and no further attempts.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(queue.state.lock().unwrap().pending.is_none());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), attempt_rx.recv())
+                    .await
+                    .is_err(),
+                "worker must stop after MAX_CONSECUTIVE_RETRIES"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), expected);
+
+            // Clearing after an in-flight failure drops the retry completely.
+            let generation = { queue.state.lock().unwrap().generation };
+            queue.clear();
+            assert!(!queue.record_error(
+                generation,
+                PublishJob {
+                    full: Some(("Stale after off".into(), FontScale::Lg)),
+                    prompter_wire: None,
+                },
+                true,
+            ));
+            assert!(queue.take().is_none());
+
+            worker.abort();
+        });
+    }
+
+    #[test]
+    fn publish_worker_resets_retry_budget_when_new_work_arrives() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let queue = Arc::new(PublishQueue::new());
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let delivered = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+            let (attempt_tx, mut attempt_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+            let done_notify = Arc::new(tokio::sync::Notify::new());
+
+            let w_queue = queue.clone();
+            let w_attempts = attempts.clone();
+            let w_delivered = delivered.clone();
+            let w_done = done_notify.clone();
+            let worker = tokio::spawn(async move {
+                run_publish_worker(w_queue, Duration::from_millis(1), move |payload| {
+                    let attempts = w_attempts.clone();
+                    let delivered = w_delivered.clone();
+                    let attempt_tx = attempt_tx.clone();
+                    let done = w_done.clone();
+                    async move {
+                        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = attempt_tx.send(n);
+                        // Fail all 4 attempts for Edit 1 (1..=4) AND the first
+                        // attempt for Edit 2 (5); succeed on Edit 2's retry (6).
+                        if n <= 5 {
+                            return Err(());
+                        }
+                        delivered.lock().unwrap().push(payload);
+                        done.notify_one();
+                        Ok(())
+                    }
+                })
+                .await;
+            });
+
+            queue.push(PublishJob {
+                full: Some(("First edit during outage".into(), FontScale::Md)),
+                prompter_wire: None,
+            });
+            let expected_first = (MAX_CONSECUTIVE_RETRIES + 1) as usize;
+            for step in 1..=expected_first {
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                        .await
+                        .expect("first edit attempt in time"),
+                    Some(step)
+                );
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                queue.state.lock().unwrap().pending.is_none(),
+                "first edit should exhaust its retry budget and stop"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), attempt_rx.recv())
+                    .await
+                    .is_err(),
+                "first edit must not exceed its retry budget"
+            );
+
+            // New edit arrives after retries were exhausted: its failure count
+            // must reset so attempt 5 failing still triggers retry attempt 6.
+            queue.push(PublishJob {
+                full: Some(("New edit after outage".into(), FontScale::Lg)),
+                prompter_wire: None,
+            });
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("new edit attempt 5 in time"),
+                Some(5)
+            );
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), attempt_rx.recv())
+                    .await
+                    .expect("new edit retry attempt 6 in time"),
+                Some(6)
+            );
+            tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
+                .await
+                .expect("new edit must get a fresh retry budget and succeed on retry");
+            let got = delivered.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0]["text"], "New edit after outage");
+            assert_eq!(got[0]["fontScale"], "lg");
+            assert_eq!(attempts.load(Ordering::SeqCst), 6);
+
+            worker.abort();
+        });
     }
 
     #[gpui::test]

@@ -392,12 +392,9 @@ mod capture {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-    use windows::Win32::System::Threading::{
-        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-        WaitForSingleObject,
-    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::Win32::System::Variant::VT_BLOB;
-    use windows::core::{HRESULT, Interface, Ref, w};
+    use windows::core::{HRESULT, Interface, Ref};
 
     use super::*;
     use crate::audio::{AudioCaptureStats, AudioFrame};
@@ -714,27 +711,6 @@ mod capture {
         }
     }
 
-    /// MMCSS "Audio" scheduling for the capture thread, best effort.
-    struct MmcssTask(Option<HANDLE>);
-
-    impl MmcssTask {
-        fn join() -> Self {
-            let mut task_index = 0u32;
-            // SAFETY: a static task name and a valid out pointer.
-            let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Audio"), &mut task_index) };
-            Self(handle.ok())
-        }
-    }
-
-    impl Drop for MmcssTask {
-        fn drop(&mut self) {
-            if let Some(handle) = self.0.take() {
-                // SAFETY: reverts the registration made by `join` on this thread.
-                let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
-            }
-        }
-    }
-
     #[windows::core::implement(IActivateAudioInterfaceCompletionHandler)]
     struct ActivationCompletion {
         done: mpsc::SyncSender<()>,
@@ -855,7 +831,7 @@ mod capture {
                 return;
             }
         };
-        let _mmcss = MmcssTask::join();
+        let _mmcss = crate::windows_mmcss::MmcssTask::join();
         let mut discontinuities = 0u64;
         match warm_up(&session, shared, &mut discontinuities) {
             Ok(waited) => info.warm_up = waited,

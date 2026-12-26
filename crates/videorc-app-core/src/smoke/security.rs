@@ -189,6 +189,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "notes-window-set-minimized",
     // Debug-only parity seed for Notes window unreachable states (capture exposed, load/save failure, pin error)
     // and close-flush observation. Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    // Debug-only seed for the Ready cameras list and the Cameras strip (plan 279).
+    #[cfg(debug_assertions)]
+    "cameras-parity-seed",
     #[cfg(debug_assertions)]
     "notes-window-parity-seed",
     // Debug-only parity seed for Global Dialogs (What's New, End livestream, ConfirmDialog, Root/Page error panels,
@@ -599,6 +602,8 @@ pub const SMOKE_BACKEND_RPC_METHOD_NAMES: &[&str] = &[
     "diagnostics.stats",
     "encoder_bridge.synthetic_record",
     "recording.start_test",
+    // Plan 274 S9: where `smoke:point` says the pointer is (debug backend).
+    "test.focusZoom.pointer",
     // P396: the join chime, rung as a join request rings it.
     "test.joinChime.ring",
 ];
@@ -2001,6 +2006,7 @@ mod tests {
                 "diagnostics.stats",
                 "encoder_bridge.synthetic_record",
                 "recording.start_test",
+                "test.focusZoom.pointer",
                 "test.joinChime.ring",
             ])
         );

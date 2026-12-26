@@ -3,11 +3,8 @@
 //
 // On the GPUI app (VIDEORC_APP=gpui, C8) the renderer seams become smoke
 // commands: the consent through studio-ai-consent (the Studio reads it live,
-// so no reload) and the Listen settings read back from the backend. The run
-// then stops at a named gap: the GPUI Stream Manager has no record-only
-// composer (marker context), parity P973, so /marker can't be typed. The later
-// renderer steps (the theme captures, the Library markers dialog, P1352/P1360)
-// wait on it.
+// so no reload), the Listen settings read back from the backend, and the
+// record-only composer (parity P973) counted in the Stream Manager.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
@@ -179,15 +176,15 @@ try {
   assert.ok(sessionId)
   await command('comments-window-open')
   if (gpuiApp) {
-    // A named gap, never a silent pass: GPUI has no marker context, so its
-    // Stream Manager shows no composer for a record-only session.
+    // GPUI has no marker context to ask: its Stream Manager shows the
+    // composer for a record-only session (P973), or /marker can't be typed.
     await waitFor(
       () => command('comments-window-reader-state'),
       (view) => view?.composerCount === 1,
       'Record-only composer did not become available'
     ).catch((error) => {
       throw new Error(
-        `session markers FAIL: KNOWN GAP P973: the GPUI Stream Manager has no record-only composer (Electron's marker context), so /marker can't be typed. ${error.message}`
+        `session markers FAIL: the Stream Manager shows no composer for a record-only session, so /marker can't be typed. ${error.message}`
       )
     })
   } else {
@@ -302,7 +299,17 @@ try {
   // Explicit captions exercise the other actual provider callback.
   await ask('session.marker.voice.configure', { sessionId, consent: false })
   fake.state.realtimeAvailable = true
-  await ask('captions.start', {})
+  // While its own captions setting is off the app turns captions off again,
+  // and with nobody else on it the stream closes. So the setting starts them,
+  // as a person does.
+  if (gpuiApp) {
+    await command('studio-capture-configure', { config: { captions: { enabled: true } } })
+    await waitFor(
+      () => ask('captions.status.get', {}),
+      (status) => status?.desiredEnabled === true,
+      'The captions setting did not start captions'
+    )
+  } else await ask('captions.start', {})
   await ask('session.marker.voice.configure', { sessionId, consent: true })
   console.log('session markers: realtime voice and consent cancellation')
   fake.state.realtimePartialProgress = true
@@ -318,7 +325,13 @@ try {
   await ask('captions.test.inject-audio', { durationMs: 1000 })
   const timingHold = fake.holdNextRealtimeFinal()
   const timedFinal = fake.emitRealtimeFinal('Sidekick make a marker here for Realtime topic')
-  await timingHold.arrived
+  // Nobody on the stream: say so instead of waiting for ever.
+  await Promise.race([
+    timingHold.arrived,
+    timedFinal.then((reached) => {
+      if (reached === 0) throw new Error('No caption stream is open for the realtime sentence')
+    })
+  ])
   // Deliberate transcription latency, after the provider stamped speech time.
   await pause(3500)
   timingHold.release()
@@ -469,6 +482,9 @@ try {
   assert.equal(edited.marker.atSeconds, selected.atSeconds)
   assert.equal(edited.marker.revision, 2)
   console.log('session markers: real Library viewer repeated original-video seek and rename')
+  // The setting off too, or the next session starts captions by itself.
+  if (gpuiApp)
+    await command('studio-capture-configure', { config: { captions: { enabled: false } } })
   await ask('captions.stop')
   // Livestream with Record off: same local command and durable metadata, no media file.
   const port = Number(process.env.VIDEORC_MARKERS_RTMP_PORT ?? 19889)

@@ -31,6 +31,11 @@ use videorc_kit::tokens::{Theme, radius, size, text};
 use videorc_kit::tooltip::tooltip;
 
 use super::DestinationsPanel;
+use crate::app::thumbnails::thumbnail;
+
+/// A row's thumbnail is drawn at 80×45: the copy the app keeps still fills
+/// that at 2x when the picture is upright.
+const THUMB_EDGE: u32 = 320;
 
 /// Upcoming and Past are two views of one list (plan 174 S3.5b, D-34).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -376,7 +381,12 @@ impl DestinationsPanel {
                 .overflow_hidden()
                 .rounded(px(radius::CHIP))
                 .bg(hsla(with_alpha(t.foreground, 0.05)))
-                .child(img(path).w(px(80.)).h(px(45.)).object_fit(ObjectFit::Cover))
+                .child(
+                    img(thumbnail(path, THUMB_EDGE))
+                        .w(px(80.))
+                        .h(px(45.))
+                        .object_fit(ObjectFit::Cover),
+                )
         } else {
             div()
                 .id(SharedString::from(format!("event-thumb-{}", event.id)))

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { isWindowsMonitorScreenId } from './windows-screen-id.mjs'
 
 export const WINDOWS_D3D11_MEDIA_SCHEMA = 'videorc.windows-d3d11-media-stage'
 export const WINDOWS_D3D11_MEDIA_SCHEMA_VERSION = 1
@@ -94,7 +95,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::a_hold_keeps_the_media_thread_across_a_session_hand_over',
     'windows_d3d11_device::tests::a_private_read_back_never_feeds_the_preview_ring',
     'windows_d3d11_device::tests::cancelled_capture_and_pointer_failure_wait_for_gpu_completion_before_reuse',
-    'windows_d3d11_device::tests::canonical_dxgi_screen_id_round_trips_adapter_and_output',
+    'windows_d3d11_device::tests::a_screen_id_that_names_no_monitor_is_refused',
     'windows_d3d11_device::tests::cloned_export_ticket_releases_role_exactly_once_on_last_drop',
     'windows_d3d11_device::tests::device_loss_retires_each_generation_once_without_touching_replacement',
     'windows_d3d11_device::tests::exhaustion_names_the_bucket_holders_and_role_holds',
@@ -106,7 +107,6 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_device::tests::retire_held_closes_only_a_thread_that_holds_alone_keep',
     'windows_d3d11_device::tests::retired_encoder_counters_preserve_final_drain_and_flush_timeouts',
     'windows_d3d11_device::tests::the_last_hold_retires_an_unused_thread_and_stale_holds_are_no_ops',
-    'windows_d3d11_device::tests::windows_d3d11_adapter_selection_rejects_invalid_screen_ids',
     'windows_d3d11_device::tests::windows_d3d11_coordinator_rejects_cross_adapter_reuse',
     'windows_d3d11_device::tests::windows_d3d11_latency_samples_are_bounded_and_report_p95_and_max',
     'windows_d3d11_device::tests::windows_d3d11_media_authority_orders_capture_and_compositor_commands',
@@ -132,6 +132,9 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
   ]),
   capture: Object.freeze([
     'windows_d3d11_capture::tests::windows_d3d11_capture_copies_before_releasing_duplication_frame',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_draws_a_returning_pointer_on_the_latest_desktop',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_draws_no_pointer_before_its_shape_arrives',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_keeps_drawing_a_pointer_that_does_not_move',
     'windows_d3d11_capture::tests::windows_d3d11_capture_keeps_recording_when_windows_masks_protected_content',
     'windows_d3d11_capture::tests::windows_d3d11_capture_latest_wins_is_bounded',
     'windows_d3d11_capture::tests::windows_d3d11_capture_names_cross_adapter_duplication_only_on_multi_gpu_hosts',
@@ -139,14 +142,19 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_capture::tests::windows_d3d11_capture_pointer_ownership_is_exactly_once',
     'windows_d3d11_capture::tests::windows_d3d11_capture_qpc_timestamps_are_monotonic',
     'windows_d3d11_capture::tests::windows_d3d11_capture_recovers_duplication_access_loss',
-    'windows_d3d11_capture::tests::windows_d3d11_capture_rotation_crop_scale_is_deterministic',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_refuses_a_rotated_desktop',
     'windows_d3d11_capture::tests::windows_d3d11_capture_routes_cross_adapter_duplication_through_wgc',
     'windows_d3d11_capture::tests::windows_d3d11_capture_selects_cursor_safe_backend',
     'windows_d3d11_capture::tests::windows_d3d11_capture_validates_pointer_shape_layouts',
     'windows_d3d11_capture::tests::windows_d3d11_capture_wgc_cursor_exclusion_fails_closed',
-    'windows_d3d11_capture::tests::windows_d3d11_capture_worker_opens_wgc_when_duplication_is_cross_adapter'
+    'windows_d3d11_capture::tests::windows_d3d11_capture_worker_opens_wgc_when_duplication_is_cross_adapter',
+    'windows_d3d11_device::runtime::tests::duplication_pointer_is_drawn_at_its_corner_and_never_fails_the_capture'
   ]),
   compositor: Object.freeze([
+    'windows_d3d11_cameras::tests::a_closed_camera_leaves_no_picture_behind',
+    'windows_d3d11_cameras::tests::a_revision_names_one_frame_also_when_two_cameras_swap_places',
+    'windows_d3d11_cameras::tests::an_other_cameras_box_never_draws_the_main_camera_in_its_place',
+    'windows_d3d11_cameras::tests::only_the_cameras_a_scene_shows_are_uploaded',
     'windows_d3d11_compositor::runtime::sprite_shader_tests::windows_d3d11_shaders_compile_with_the_buddy_sprite_turn',
     'windows_d3d11_compositor::tests::windows_d3d11_chroma_key_carries_the_reference_floor_and_hide_edges',
     'windows_d3d11_compositor::tests::windows_d3d11_compositor_bt709_video_range_matches_reference_fixtures',
@@ -241,11 +249,14 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_preview_handover::tests::preview_handover_writer_never_picks_the_latest_slot',
     'windows_d3d11_session::benchmark::tests::a_refused_frame_stays_for_the_retry',
     'windows_d3d11_session::runtime::windows_buddy_legs_of_one_tick_share_the_animator_step',
+    'windows_d3d11_session::runtime::windows_camera_close_up_narrows_the_camera_on_each_leg',
     'windows_d3d11_session::runtime::windows_html_banner_draws_its_latest_frame_on_each_leg',
     'windows_d3d11_session::runtime::windows_live_plan_draws_the_live_background_on_the_stream_target',
     'windows_d3d11_session::runtime::windows_live_scene_mapping_keeps_slots_auxiliary_geometry_and_takeover',
     'windows_d3d11_session::runtime::windows_live_snapshot_fences_precommit_same_id_generations_and_recovery_bootstrap',
     'windows_d3d11_session::runtime::windows_live_startup_scene_holds_the_committed_scene_before_the_coordinator',
+    'windows_d3d11_session::runtime::a_camera_cut_changes_the_camera_the_d3d11_session_draws',
+    'windows_d3d11_session::runtime::every_camera_of_a_scene_is_drawn_in_its_own_box',
     'windows_d3d11_session::runtime::windows_overlay_frames_stack_the_buddy_between_captions_and_the_card',
     'windows_d3d11_session::runtime::windows_point_mark_draws_on_each_leg_between_scene_and_banners',
     'windows_d3d11_session::runtime::windows_preview_composition_draws_the_program_while_each_leg_keeps_its_plan',
@@ -1499,7 +1510,7 @@ function validatePathHost(value, failures) {
     ) {
       failures.push('host canonical Windows OS identity was invalid')
     }
-    if (!/^screen:dxgi:[a-f0-9]{16}:\d+$/.test(value.canonicalInputs.selectedScreenId ?? '')) {
+    if (!isWindowsMonitorScreenId(value.canonicalInputs.selectedScreenId ?? '')) {
       failures.push('host canonical selectedScreenId was invalid')
     }
     if (!/^[a-f0-9]{16}$/.test(value.canonicalInputs.adapterLuid ?? '')) {

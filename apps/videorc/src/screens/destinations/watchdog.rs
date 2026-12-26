@@ -136,14 +136,24 @@ impl DestinationsPanel {
                         Button::new("watchdog-view-premium")
                             .label(page_copy::VIEW_PREMIUM)
                             .variant(ButtonVariant::Outline)
-                            .on_click(|_, _, cx| cx.open_url("https://videorc.com/premium")),
+                            .on_click(|_, _, cx| {
+                                crate::app::accounts::open_videorc_page(
+                                    "https://videorc.com/premium",
+                                    cx,
+                                )
+                            }),
                     ),
             );
         }
 
+        // The address the phone opens: the host this network can reach.
+        let live = crate::app::accounts::videorc_page(LIVE_URL, cx);
         let mut phone_group = SettingsGroup::new().row(
             SettingsRow::new("watchdog-phone", PHONE)
-                .description(view.phone_description.clone())
+                .description(crate::app::accounts::videorc_words(
+                    &view.phone_description,
+                    cx,
+                ))
                 .child(
                     Switch::new("watchdog-phone-push")
                         .accessibility_label(PHONE)
@@ -162,9 +172,12 @@ impl DestinationsPanel {
             phone_group = phone_group.row(
                 SettingsRow::new("watchdog-phone-code", "Phone alerts")
                     .description(if view.show_code {
-                        LIVE_URL
+                        live.clone()
                     } else {
-                        "Show a link for videorc.com/live on your phone."
+                        format!(
+                            "Show a link for {} on your phone.",
+                            live.trim_start_matches("https://www.")
+                        )
                     })
                     .child(
                         // `PhoneCode` beside the buttons: dark on light in
@@ -175,7 +188,7 @@ impl DestinationsPanel {
                             .gap(px(12.))
                             .when(view.show_code, |row| {
                                 row.child(
-                                    QrCode::new("watchdog-phone-qr", LIVE_URL)
+                                    QrCode::new("watchdog-phone-qr", live.clone())
                                         .size(112.)
                                         .accessibility_label(QR_CODE_LABEL),
                                 )
@@ -205,11 +218,10 @@ impl DestinationsPanel {
                                             .variant(ButtonVariant::Outline)
                                             .on_click({
                                                 let entity = entity.clone();
+                                                let live = live.clone();
                                                 move |_, _, cx| {
                                                     cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            LIVE_URL.to_string(),
-                                                        ),
+                                                        ClipboardItem::new_string(live.clone()),
                                                     );
                                                     entity.update(cx, |this, _| {
                                                         this.note_watchdog_link_copied()

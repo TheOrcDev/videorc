@@ -505,10 +505,11 @@ mod tests {
         assert!(!library_work_answer(""));
     }
 
-    use super::super::{Delivery, Hub};
+    use super::super::{Delivery, Hub, Navigate};
     use gpui::AppContext as _;
     use std::{cell::RefCell, rc::Rc, sync::Arc};
-    use videorc_app_core::notices::NoticeCommand;
+    use videorc_app_core::notices::types::ActionKind;
+    use videorc_app_core::notices::{Effect, NoticeCommand};
     use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
 
     /// The real Hub over a Studio whose backend never starts, and what it
@@ -561,6 +562,23 @@ mod tests {
                 .collect()
         }
 
+        /// Everything that pops up. The bell's number and the screen
+        /// reader's line come with every new entry and are not toasts.
+        fn toasts(&self) -> usize {
+            self.delivered
+                .borrow()
+                .iter()
+                .filter(|delivery| {
+                    matches!(
+                        delivery,
+                        Delivery::Store(Effect::Show { .. } | Effect::Recovered { .. })
+                            | Delivery::Press(_)
+                            | Delivery::PressToast { .. }
+                    )
+                })
+                .count()
+        }
+
         fn behind_the_bell(&self, cx: &mut gpui::TestAppContext) -> usize {
             self.hub.read_with(cx, |hub, _| hub.store.snapshot().len())
         }
@@ -605,6 +623,45 @@ mod tests {
             0,
             "the answer is not filed behind the bell"
         );
+    }
+
+    /// W118: an update that did not install is one bell entry and no toast,
+    /// and its Try again opens Settings at About when no update waits.
+    #[gpui::test]
+    fn an_update_that_did_not_install_is_said_behind_the_bell(cx: &mut gpui::TestAppContext) {
+        use videorc_app_core::updater::rules::windows_install::failed_update;
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let rig = HubRig::new(&runtime, cx);
+        let opened: Rc<RefCell<Vec<Navigate>>> = Rc::default();
+        let sink = opened.clone();
+        let _pages = cx.update(|cx| {
+            cx.subscribe(&rig.hub, move |_, page: &Navigate, _| {
+                sink.borrow_mut().push(page.clone());
+            })
+        });
+
+        let failed = failed_update(Some(4), Some("0.40.2"), "0.40.1").unwrap();
+        rig.hub
+            .update(cx, |hub, cx| hub.update_not_installed(&failed, cx));
+        cx.run_until_parked();
+        assert_eq!(rig.behind_the_bell(cx), 1);
+        assert_eq!(rig.toasts(), 0, "nothing pops up");
+        let count = rig.hub.read_with(cx, |hub, _| hub.store.count());
+        assert_eq!(count.unread, 1, "the bell counts it");
+
+        let key = videorc_app_core::notices::sources::app::UPDATE_FAILED_KEY;
+        let ran = rig
+            .hub
+            .update(cx, |hub, cx| hub.run(key, "try-update-again", cx));
+        cx.run_until_parked();
+        assert_eq!(ran, Some(ActionKind::Door));
+        assert!(matches!(
+            opened.borrow().as_slice(),
+            [Navigate::Settings(
+                videorc_app_core::settings_page::SettingsTab::About
+            )]
+        ));
     }
 
     /// B8: Windows ends the engine about 100 ms before it asks Videorc

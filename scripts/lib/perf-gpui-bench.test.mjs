@@ -38,6 +38,17 @@ test('only the sources the scene draws are reported, by kind and rate', () => {
     { kind: 'camera', state: 'starting', sourceFps: null }
   ])
   assert.deepEqual(drawnSources(status(false, false)), [])
+  // They move too, and are not in `sources`. A live background can be a still.
+  const pattern = (visible, rendering) => ({
+    sources: [],
+    sceneSources: [{ kind: 'test-pattern', visible }],
+    liveBackground: rendering && { rendering }
+  })
+  const kinds = (status) => drawnSources(status).map(({ kind }) => kind)
+  assert.deepEqual(kinds(pattern(true)), ['test-pattern'])
+  assert.deepEqual(kinds(pattern(false)), [])
+  assert.deepEqual(kinds(pattern(false, 'shader')), ['live-background'])
+  assert.deepEqual(kinds(pattern(false, 'still')), [])
   // No answer is unknown, never "nothing drawn".
   assert.equal(drawnSources(null), null)
   assert.equal(drawnSources({ sources: [screen] }), null)

@@ -112,7 +112,12 @@
   has settled the show already, its run goes on (`claim_ended`). The
   app assumes the backend it ships with; `--backend` with an older build
   ignores these names, as it would any newer parameter.
-- **D5. SF Symbols, red only while recording or on air.** A stream-only
+- **D5. SF Symbols, red only while recording or on air.** (2026-12-23, the
+  owner: "can we put Videorc logo in the menu bar". The symbols below are
+  replaced by Videorc's mark, `assets/brand/menu-bar/videorc-mark.svg`: a
+  template at idle, the same shape with a red dot beside it while recording
+  and with red waves around it on air. The app draws it itself, so the text
+  title below is gone too. The rest of D5 stands.) A stream-only
   start or stop writes no file, so it shows the idle picture beside its
   words ("Starting…", "Stopping…"), never the recording one. Idle is
   `record.circle` as a template image (no colour at idle: colour is
@@ -254,7 +259,8 @@ item (D6), and the open questions below.
   in a recording or stream of the screen. Videorc's ScreenCaptureKit
   filter could leave the status item's window out, as it does Notes
   (`app/hide.rs`). Default built: it shows, like any app's menu bar item.
-- **The on-air glyph.** `dot.radiowaves.left.and.right` tells On air from
+- **The on-air glyph.** (Since 2026-12-23: the logo with red waves, D5.)
+  `dot.radiowaves.left.and.right` tells On air from
   Recording at a glance; the same red dot would be quieter. Default built:
   its own glyph.
 - **A clock beside the icon.** The status line in the menu has the clock;

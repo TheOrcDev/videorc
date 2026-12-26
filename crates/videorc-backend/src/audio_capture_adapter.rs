@@ -91,6 +91,113 @@ fn max_capture_age(protocol: CaptureProtocol) -> Duration {
         CaptureProtocol::AvFoundation => MAX_CAPTURE_AGE,
     }
 }
+/// How old a Pulse microphone's packets steadily are when they arrive (their
+/// first sample, by its own stamp). The demuxer stamps back what PulseAudio
+/// reports, and past the mix's wait such a microphone was silent: the mix
+/// places it later by what is missing ([`AudioCaptureStats::hand_over_age`]).
+///
+/// A busy computer is late too, but rarely evenly, so only an even stretch
+/// counts, and the first one decides. The first packets are left out: Pulse's
+/// latency is still settling. The stamps can't tell the two apart (what Pulse
+/// reports holds the sound nobody has read yet), so an even busy half second
+/// does pass for a slow microphone. That is taken back once the packets have
+/// been younger for a while, and never the other way round.
+#[derive(Debug, Default)]
+struct SteadyAge {
+    /// Sound heard while Pulse's latency settles, and of the stretch being
+    /// judged.
+    settling: Duration,
+    stretch: Duration,
+    least: Duration,
+    most: Duration,
+    /// The oldest packet of the even stretch.
+    found: Option<Duration>,
+    /// The part of the stretch that is as old as `found` says.
+    as_old: Duration,
+}
+
+const STEADY_AGE_SETTLING: Duration = Duration::from_millis(100);
+/// Half a second: a change to such a microphone during a take must fit
+/// the second the change may last.
+const STEADY_AGE_STRETCH: Duration = Duration::from_millis(500);
+const STEADY_AGE_SPREAD: Duration = Duration::from_millis(40);
+/// A source that says more than this is not believed.
+const STEADY_AGE_MAX: Duration = Duration::from_millis(500);
+/// How long the packets must have been younger before the age goes down.
+const STEADY_AGE_BACK_STRETCH: Duration = Duration::from_secs(5);
+/// How much of that may still be as old: a hiccup, not the microphone.
+const STEADY_AGE_BACK_HICCUPS: Duration = Duration::from_millis(100);
+/// What a packet of a slow microphone may be late beyond its steady age.
+const STEADY_AGE_ALLOWANCE: Duration = Duration::from_millis(100);
+
+impl SteadyAge {
+    /// The steady age, when it is found and when it goes down. `length` is the
+    /// packet's own.
+    fn observe(&mut self, age: Duration, length: Duration) -> Option<Duration> {
+        if let Some(found) = self.found {
+            return self.observe_younger(age, length, found);
+        }
+        if self.settling < STEADY_AGE_SETTLING {
+            self.settling += length;
+            return None;
+        }
+        if self.stretch.is_zero() {
+            (self.least, self.most) = (age, age);
+        }
+        self.least = self.least.min(age);
+        self.most = self.most.max(age);
+        self.stretch += length;
+        if self.most - self.least > STEADY_AGE_SPREAD || self.most > STEADY_AGE_MAX {
+            self.stretch = Duration::ZERO;
+            return None;
+        }
+        if self.stretch < STEADY_AGE_STRETCH {
+            return None;
+        }
+        self.settle(self.most)
+    }
+
+    fn settle(&mut self, age: Duration) -> Option<Duration> {
+        *self = Self {
+            found: Some(age),
+            ..Self::default()
+        };
+        self.found
+    }
+
+    /// The oldest packet of a whole stretch in which all but a few were younger
+    /// than `found` by more than a steady microphone varies.
+    fn observe_younger(
+        &mut self,
+        age: Duration,
+        length: Duration,
+        found: Duration,
+    ) -> Option<Duration> {
+        self.stretch += length;
+        if age + STEADY_AGE_SPREAD >= found {
+            self.as_old += length;
+        } else {
+            self.most = self.most.max(age);
+        }
+        if self.as_old > STEADY_AGE_BACK_HICCUPS {
+            // Still that old: the next stretch is judged afresh.
+            self.settle(found);
+            return None;
+        }
+        if self.stretch < STEADY_AGE_BACK_STRETCH {
+            return None;
+        }
+        self.settle(self.most)
+    }
+
+    /// The age past which a packet is stale.
+    fn stale_after(&self, protocol: CaptureProtocol) -> Duration {
+        let limit = max_capture_age(protocol);
+        self.found
+            .map_or(limit, |steady| limit.max(steady + STEADY_AGE_ALLOWANCE))
+    }
+}
+
 /// The largest PCM record the worker may describe: one second at 48 kHz.
 /// Big-buffer DirectShow drivers deliver 500 ms packets (plan 195 W2); the
 /// 20 ms the worker asks for is a request, not a contract.
@@ -150,7 +257,10 @@ fn metadata_records(line: &str) -> Vec<String> {
             continue;
         }
         let tail = &line[index..];
-        if tail.starts_with("VIDEORC_AVF_CLOCK") || tail.starts_with("VIDEORC_DSHOW_CLOCK") {
+        if tail.starts_with("VIDEORC_AVF_CLOCK")
+            || tail.starts_with("VIDEORC_DSHOW_CLOCK")
+            || tail.starts_with(DSHOW_BUFFERS)
+        {
             starts.push((index, false));
         } else if tail.starts_with("n:") && line.contains("fmt:") && line.contains("nb_samples:") {
             starts.push((index, true));
@@ -269,6 +379,11 @@ const DSHOW_SLEW_BACK_FRAMES: i64 = 2;
 /// FFmpeg writes those as its demuxer thread reads each packet, so only this
 /// line tells a full buffer in the worker from audio the driver lost.
 const WORKER_RTBUFFER_DROP: &str = "VIDEORC_WORKER_NOTE rtbuffer-drop";
+/// What the patched worker prints when the DirectShow capture filter has chosen
+/// its allocator: how many buffers it fills in turn, and their size. Audio is
+/// lost, and nothing reports it, once a held-off capture thread leaves all of
+/// them full (#3214).
+const DSHOW_BUFFERS: &str = "VIDEORC_DSHOW_BUFFERS";
 
 /// The worker names the check a refused packet failed (`reason=wall-bracket
 /// sample_100ns=...`). A field stop 32 s into an idle session carried no
@@ -1144,12 +1259,26 @@ pub(crate) fn capture_command_snapshots() -> Vec<(String, Vec<String>)> {
     .collect()
 }
 
+/// No console window, and above-normal priority for the DirectShow worker.
+/// Windows gives a microphone's audio to threads inside the worker, and drops
+/// it unreported when they run late. On the #3214 laptop, with the GPU at
+/// 86 %, the worker lost 3.2 s of a 5 min take at normal priority, even with
+/// 16 capture buffers, and nothing at this priority with the GPU at 91 %.
+#[cfg(windows)]
+fn capture_creation_flags(protocol: CaptureProtocol) -> u32 {
+    use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
+    match protocol {
+        CaptureProtocol::DirectShow => (CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS).0,
+        _ => CREATE_NO_WINDOW.0,
+    }
+}
+
 fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Command {
     let mut command = Command::new(ffmpeg);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
+        command.creation_flags(capture_creation_flags(protocol));
     }
     command.env("TZ", "UTC0").args([
         "-hide_banner",
@@ -1188,8 +1317,11 @@ fn capture_command(ffmpeg: &str, device: &str, protocol: CaptureProtocol) -> Com
             "1",
             "-audio_buffer_size",
             "20",
+            // FFmpeg drops from 62 % full. That must hold all 16 capture
+            // buffers of 20 ms that the worker asks for, up to 48 kHz float
+            // stereo (123 KB), or a burst they saved is lost here.
             "-rtbufsize",
-            "65536",
+            "262144",
             "-i",
             &format!("audio={device}"),
         ]);
@@ -1555,10 +1687,103 @@ fn resolve_dshow_name(inventory: &str, selected: &str) -> Result<String> {
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn resolve_dshow_video_name(inventory: &str, selected: &str) -> Result<String> {
-    resolve_dshow_kind(inventory, selected, "(video)")
+    let identity = crate::camera_capture::WindowsDshowCameraIdentity {
+        friendly_name: selected.to_string(),
+        instance_hash: None,
+    };
+    resolve_dshow_video_identity(inventory, &identity)
 }
 
-fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<String> {
+/// Resolves a parsed Windows DirectShow camera identity against FFmpeg's
+/// `-list_devices true -f dshow -i dummy` stderr output (plan 279 M1).
+///
+/// - Twin ids (`instance_hash == Some(...)`) match only by the `@device_pnp_...`
+///   moniker's normalized PnP device instance path hash, never by friendly name.
+/// - Legacy hex-of-name ids (`instance_hash == None`) match by friendly name
+///   only when unique; when two or more cameras share the name, resolution
+///   refuses with a plain reason instead of guessing.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn resolve_dshow_video_identity(
+    inventory: &str,
+    identity: &crate::camera_capture::WindowsDshowCameraIdentity,
+) -> Result<String> {
+    let devices = parse_dshow_inventory(inventory, "(video)");
+    if let Some(wanted_hash) = identity.instance_hash.as_deref() {
+        let mut matched_devices: Vec<&str> = Vec::new();
+        for (_, alternates) in &devices {
+            let matching_moniker = alternates.iter().find(|alternate| {
+                alternate
+                    .get(..12)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("@device_pnp_"))
+                    && crate::camera_capture::windows_pnp_device_instance_path(alternate)
+                        .map(|inst| crate::camera_capture::windows_pnp_instance_hash(&inst))
+                        .as_deref()
+                        == Some(wanted_hash)
+            });
+            if let Some(moniker) = matching_moniker {
+                matched_devices.push(moniker.as_str());
+            }
+        }
+        if matched_devices.is_empty() {
+            let same_name_present = devices
+                .iter()
+                .any(|(name, _)| name == &identity.friendly_name);
+            let reason = if same_name_present {
+                format!(
+                    "Could not find `{}` on its saved USB port. Plug it back into the port it used, or choose it again in Sources.",
+                    identity.friendly_name
+                )
+            } else {
+                format!(
+                    "`{}` isn't connected. Plug it back into the port it used, or choose another camera in Sources.",
+                    identity.friendly_name
+                )
+            };
+            return Err(WorkerStartError::new(
+                WorkerStartFailureKind::DeviceNotInInventory,
+                reason,
+            )
+            .into());
+        }
+        if matched_devices.len() > 1 {
+            return Err(WorkerStartError::new(
+                WorkerStartFailureKind::DeviceNotInInventory,
+                format!(
+                    "More than one `{}` matched the same USB port, so Videorc can't tell them apart. Plug it back into the port it used, or choose it again in Sources.",
+                    identity.friendly_name
+                ),
+            )
+            .into());
+        }
+        return validate_dshow_moniker(&devices, matched_devices[0]);
+    }
+
+    let matching: Vec<_> = devices
+        .iter()
+        .filter(|(name, _)| name == &identity.friendly_name)
+        .collect();
+    if matching.is_empty() {
+        return Err(WorkerStartError::new(
+            WorkerStartFailureKind::DeviceNotInInventory,
+            "The selected DirectShow device is missing or its friendly name is ambiguous",
+        )
+        .into());
+    }
+    if matching.len() > 1 {
+        return Err(WorkerStartError::new(
+            WorkerStartFailureKind::DeviceNotInInventory,
+            format!(
+                "More than one `{}` is connected, so Videorc can't tell which one this scene used. Plug it back into the port it used, or choose it again in Sources.",
+                identity.friendly_name
+            ),
+        )
+        .into());
+    }
+    let target = preferred_dshow_moniker(&matching[0].1).unwrap_or(&identity.friendly_name);
+    validate_dshow_moniker(&devices, target)
+}
+
+fn parse_dshow_inventory(inventory: &str, kind: &str) -> Vec<(String, Vec<String>)> {
     // Every alternative name a device lists, in FFmpeg's order. One device can
     // list several: a USB camera behind the Windows Camera Frame Server has its
     // own `@device_pnp_` moniker and a `@device_sw_` proxy after it.
@@ -1579,6 +1804,25 @@ fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<Str
             }
         }
     }
+    devices
+}
+
+fn validate_dshow_moniker(devices: &[(String, Vec<String>)], target: &str) -> Result<String> {
+    if target.is_empty()
+        || target.contains(['\0', '\r', '\n', ':', '='])
+        || devices
+            .iter()
+            .filter(|(_, alternates)| alternates.iter().any(|alternate| alternate == target))
+            .count()
+            > 1
+    {
+        bail!("The selected DirectShow alternative name is ambiguous");
+    }
+    Ok(target.into())
+}
+
+fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<String> {
+    let devices = parse_dshow_inventory(inventory, kind);
     let matching: Vec<_> = devices
         .iter()
         .filter(|(name, _)| name == selected)
@@ -1591,17 +1835,7 @@ fn resolve_dshow_kind(inventory: &str, selected: &str, kind: &str) -> Result<Str
         .into());
     }
     let target = preferred_dshow_moniker(&matching[0].1).unwrap_or(selected);
-    if target.is_empty()
-        || target.contains(['\0', '\r', '\n', ':', '='])
-        || devices
-            .iter()
-            .filter(|(_, alternates)| alternates.iter().any(|alternate| alternate == target))
-            .count()
-            > 1
-    {
-        bail!("The selected DirectShow alternative name is ambiguous");
-    }
-    Ok(target.into())
+    validate_dshow_moniker(&devices, target)
 }
 
 /// The moniker to open a device by: its own `@device_pnp_` interface when it
@@ -2001,6 +2235,9 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-pcm-read".into())
             .spawn(move || {
+                // The worker blocks on its pipes once these threads run late.
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 let mut stdout = stdout;
                 let mut bytes = [0u8; 8192];
                 while !read_stop.load(Ordering::Acquire) {
@@ -2039,6 +2276,8 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-read".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 let mut stderr = BufReader::new(stderr);
                 let mut bytes = [0u8; 1024];
                 let mut line = Vec::new();
@@ -2085,6 +2324,8 @@ pub(crate) fn open(ffmpeg: &str, device_id: &str) -> Result<CapturedInput> {
         thread::Builder::new()
             .name("capture-clock-pcm".into())
             .spawn(move || {
+                #[cfg(windows)]
+                let _mmcss = crate::windows_mmcss::MmcssTask::join();
                 // The session reads a closed queue as the stop and the
                 // failure slot as its reason: the queue stays open until the
                 // reason is recorded.
@@ -2367,6 +2608,7 @@ fn assemble_pcm_with(
     // Pulse and DirectShow: the sample count and capture clock (see
     // `PulseTimeline`).
     let mut pulse = PulseTimeline::default();
+    let mut steady_age = SteadyAge::default();
     let mut last_diagnostic = time.now();
     let mut wall_watch = WallStepWatch::default();
     let mut logged_dshow_format = false;
@@ -2384,6 +2626,16 @@ fn assemble_pcm_with(
         };
         if diagnostics.worker_note(&line) {
             pulse.worker_drops += 1;
+            continue;
+        }
+        if line.starts_with(DSHOW_BUFFERS) {
+            // Once per open. The worker asks for 16 buffers; a driver may
+            // settle on fewer, and then a shorter stall loses audio (#3214).
+            tracing::info!(
+                count = integer(&line, "count=").unwrap_or_default(),
+                bytes = integer(&line, "bytes=").unwrap_or_default(),
+                "DirectShow microphone buffers"
+            );
             continue;
         }
         if line.contains("VIDEORC_DSHOW_CLOCK_INVALID") {
@@ -2557,7 +2809,17 @@ fn assemble_pcm_with(
             thread::sleep(captured_at.saturating_duration_since(time.now()));
         }
         let age = time.now().saturating_duration_since(captured_at);
-        if age > max_capture_age(protocol) {
+        let length = Duration::from_micros(packet.frames as u64 * 1_000_000 / 48_000);
+        if protocol == CaptureProtocol::Pulse
+            && let Some(steady) = steady_age.observe(age + length, length)
+        {
+            stats.settle_hand_over_age(steady);
+            tracing::info!(
+                steady_age_ms = steady.as_millis() as u64,
+                "Pulse microphone age when it arrives"
+            );
+        }
+        if age > steady_age.stale_after(protocol) {
             stats.record_dropped_frames(packet.frames as u64);
             diagnostics.dropped(CaptureDrop::Stale, packet.frames as u64, age, time.now());
             continue;
@@ -2598,7 +2860,7 @@ fn assemble_pcm_with(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -4221,6 +4483,46 @@ mod tests {
     }
 
     #[test]
+    fn the_granted_buffer_count_is_logged_and_never_stops_the_worker() {
+        // #3214: the worker says what the capture filter settled on, before
+        // the first packet. It is a record, not a diagnostic for the tail.
+        let line = "[dshow @ 0x1] VIDEORC_DSHOW_BUFFERS count=16 bytes=3528";
+        let records = metadata_records(line);
+        assert_eq!(records, ["VIDEORC_DSHOW_BUFFERS count=16 bytes=3528"]);
+        assert_eq!(integer(&records[0], "count=").unwrap(), 16);
+        assert_eq!(stderr_line_failure(line), None);
+        let mut tail = WorkerStderrTail::new(Vec::new());
+        tail.push(line);
+        assert_eq!(tail.render(), None);
+
+        let (meta_tx, meta_rx) = mpsc::channel();
+        for record in [records[0].as_str(), "VIDEORC_DSHOW_BUFFERS count=?"] {
+            meta_tx.send(record.to_string()).unwrap();
+        }
+        drop(meta_tx);
+        let (raw_tx, raw_rx) = raw_pcm_queue();
+        drop(raw_tx);
+        let (out_tx, _out_rx) = mpsc::sync_channel(1);
+        let error = assemble_pcm(
+            CaptureProtocol::DirectShow,
+            pair(Instant::now()),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &AudioCaptureStats::default(),
+        )
+        .unwrap_err();
+        // Both records passed; only the closed channel ended it.
+        assert!(
+            error
+                .to_string()
+                .contains("stopped producing timestamped PCM"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_full_worker_rtbuffer_is_counted_and_never_stops_the_worker() {
         // FFmpeg 8.1's DirectShow callback, its real-time buffer full (#3214).
         let line = "2026-12-21 13:45:05.605 [dshow @ 000001eb148234c0] real-time buffer [Digital Microphone (2- Cirrus Logic High Definition Audio)] [audio input] too full or near too full (75% of size: 65536 [rtbufsize parameter])! frame dropped!";
@@ -4650,6 +4952,203 @@ mod tests {
             }
             Err(mpsc::TryRecvError::Empty)
         }
+    }
+
+    /// [`steady_pulse_microphone`]'s time: packet `n` is all there at
+    /// `arrivals[n]`, and only reading it moves the clock.
+    struct ArrivalTime<'a> {
+        start: Instant,
+        now: std::cell::Cell<Instant>,
+        arrivals: std::cell::RefCell<VecDeque<Instant>>,
+        stats: &'a AudioCaptureStats,
+        /// The age the worker told by the time it asked for each packet.
+        told: std::cell::RefCell<Vec<Duration>>,
+    }
+
+    impl CaptureTime for ArrivalTime<'_> {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+        fn wall_now(&self) -> Option<(Instant, i128)> {
+            let now = self.now.get();
+            Some((
+                now,
+                1_000_000_000 + now.duration_since(self.start).as_nanos() as i128,
+            ))
+        }
+        fn recv_pcm(
+            &self,
+            _raw: &RawPcmReceiver,
+            _poll: Duration,
+        ) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
+            self.told.borrow_mut().push(self.stats.hand_over_age());
+            let arrival = self.arrivals.borrow_mut().pop_front();
+            let arrival = arrival.ok_or(mpsc::RecvTimeoutError::Disconnected)?;
+            self.now.set(arrival);
+            Ok((0..960).flat_map(|_| 0.25f32.to_le_bytes()).collect())
+        }
+        fn try_recv_pcm(&self, _raw: &RawPcmReceiver) -> Result<Vec<u8>, mpsc::TryRecvError> {
+            Err(mpsc::TryRecvError::Empty)
+        }
+    }
+
+    /// What a Linux microphone hands to the session: 10 ms packets, one each
+    /// 10 ms, that PulseAudio says are `latency_ms(n)` old when they arrive.
+    /// Each frame comes with when it arrived and the age the worker had told.
+    pub(crate) fn steady_pulse_microphone(
+        start: Instant,
+        packets: u64,
+        latency_ms: impl Fn(u64) -> u64,
+    ) -> (Vec<(Instant, AudioFrame, Duration)>, AudioCaptureStats) {
+        // The wall clock reads 1 s at `start`; the first packet comes a
+        // second later.
+        let due_ms = |n: u64| 1_000 + (n + 1) * 10 + latency_ms(n) - latency_ms(0);
+        // One held up holds up those behind it.
+        let arrivals: Vec<Instant> = (0..packets)
+            .scan(0, |last, n| {
+                *last = due_ms(n).max(*last);
+                Some(start + Duration::from_millis(*last))
+            })
+            .collect();
+        let (meta_tx, meta_rx) = mpsc::channel();
+        for n in 0..packets {
+            let captured_ms = 1_000 + due_ms(n) - latency_ms(n) - 10;
+            meta_tx.send(pcm(n, captured_ms as i64 * 48, 480)).unwrap();
+        }
+        drop(meta_tx);
+        let stats = AudioCaptureStats::default();
+        let time = ArrivalTime {
+            stats: &stats,
+            told: Default::default(),
+            start,
+            now: std::cell::Cell::new(start + Duration::from_millis(1_000)),
+            arrivals: std::cell::RefCell::new(arrivals.iter().copied().collect()),
+        };
+        let (_raw_tx, raw_rx) = raw_pcm_queue();
+        let (out_tx, out_rx) = mpsc::sync_channel(packets as usize);
+        let result = assemble_pcm_with(
+            &time,
+            CaptureProtocol::Pulse,
+            pair(start),
+            meta_rx,
+            raw_rx,
+            out_tx,
+            &AtomicBool::new(false),
+            &stats,
+        );
+        let ended = result.unwrap_err().to_string();
+        assert!(ended.contains("stopped producing"), "{ended}");
+        // Told before packet `n` is handed over: read when `n + 1` is asked for.
+        let told = time.told.take();
+        let frames = out_rx
+            .try_iter()
+            .map(|frame| {
+                let n = frame.timestamp_micros as usize / 10_000;
+                let age = told.get(n + 1).copied();
+                (arrivals[n], frame, age.unwrap_or(stats.hand_over_age()))
+            })
+            .collect();
+        (frames, stats)
+    }
+
+    #[test]
+    fn a_steady_pulse_latency_is_told_apart_from_a_busy_computer() {
+        let age_ms = |latency_ms: &dyn Fn(u64) -> u64| {
+            let (_, stats) = steady_pulse_microphone(Instant::now(), 300, latency_ms);
+            stats.hand_over_age().as_millis()
+        };
+        assert_eq!(age_ms(&|_| 20), 30);
+        assert_eq!(age_ms(&|_| 200), 210);
+        // Uneven, but always slow: the oldest packet has to fit.
+        assert_eq!(age_ms(&|n| 160 + n % 4 * 10), 200);
+        // A busy start, and a busy stretch later on, are not the microphone.
+        assert_eq!(age_ms(&|n| if n < 40 { 200 } else { 20 }), 30);
+        assert_eq!(age_ms(&|n| if n % 30 < 10 { 200 } else { 20 }), 0);
+        assert_eq!(
+            age_ms(&|n| if (100..200).contains(&n) { 200 } else { 20 }),
+            30
+        );
+        // Not believed.
+        assert_eq!(age_ms(&|_| 1_500), 0);
+    }
+
+    #[test]
+    fn a_pulse_age_near_the_limit_is_found_whatever_came_before_it() {
+        let ms = Duration::from_millis;
+        // The packet that settles it and the age, for packets of `length_ms`.
+        let found = |length_ms: u64, age_ms: &dyn Fn(u32) -> u64| {
+            let mut steady = SteadyAge::default();
+            (1..=300_u32).find_map(|n| {
+                let age = steady.observe(ms(age_ms(n)), ms(length_ms))?;
+                Some((n, age.as_millis()))
+            })
+        };
+        assert_eq!(found(10, &|_| 480), Some((60, 480)));
+        // One packet past the limit, or a start there, only delays it.
+        let one_late = |n| if n == 20 { 505 } else { 480 };
+        assert_eq!(found(10, &one_late), Some((70, 480)));
+        let late_start = |n| if n <= 30 { 515 } else { 480 };
+        assert_eq!(found(10, &late_start), Some((80, 480)));
+        assert_eq!(found(10, &|_| 510), None);
+        // Longer packets take the same time, not the same number.
+        assert_eq!(found(20, &|_| 210), Some((30, 210)));
+        assert_eq!(found(100, &|_| 300), Some((6, 300)));
+    }
+
+    #[test]
+    fn a_pulse_age_goes_down_once_the_packets_are_younger_for_a_while() {
+        let ms = Duration::from_millis;
+        // What is told after the first even half second at 210 ms, and when.
+        let told = |age_ms: &dyn Fn(u32) -> u64| -> Vec<(u32, u128)> {
+            let mut steady = SteadyAge::default();
+            for _ in 0..60 {
+                steady.observe(ms(210), ms(10));
+            }
+            assert_eq!(steady.found, Some(ms(210)));
+            (1..=3_000)
+                .filter_map(|n| {
+                    let told = steady.observe(ms(age_ms(n)), ms(10))?;
+                    Some((n, told.as_millis()))
+                })
+                .collect()
+        };
+        assert_eq!(told(&|_| 30), [(500, 30)], "down, once");
+        // A few late packets are a hiccup.
+        assert_eq!(told(&|n| if n % 100 == 0 { 210 } else { 30 }), [(500, 30)]);
+        // A slow microphone stays one, also when it wavers.
+        assert_eq!(told(&|_| 210), []);
+        assert_eq!(told(&|n| 171 + u64::from(n % 5) * 10), []);
+        assert_eq!(told(&|n| if n % 20 == 0 { 210 } else { 30 }), []);
+        // Shorter than 5 s is not enough.
+        assert_eq!(told(&|n| if n % 500 < 450 { 30 } else { 210 }), []);
+        // Never up again.
+        let late = |n| if n <= 500 { 30 } else { 210 };
+        assert_eq!(told(&late), [(500, 30)]);
+    }
+
+    #[test]
+    fn a_stale_pulse_packet_is_judged_by_the_microphone_it_comes_from() {
+        let mut steady = SteadyAge::default();
+        assert_eq!(
+            steady.stale_after(CaptureProtocol::Pulse),
+            BUS_DEADLINE_MAX_CAPTURE_AGE
+        );
+        for _ in 0..200 {
+            steady.observe(Duration::from_millis(30), Duration::from_millis(10));
+        }
+        assert_eq!(
+            steady.stale_after(CaptureProtocol::Pulse),
+            BUS_DEADLINE_MAX_CAPTURE_AGE
+        );
+        let mut slow = SteadyAge::default();
+        let found: Vec<_> = (0..200)
+            .filter_map(|_| slow.observe(Duration::from_millis(400), Duration::from_millis(10)))
+            .collect();
+        assert_eq!(found, [Duration::from_millis(400)], "found once");
+        assert_eq!(
+            slow.stale_after(CaptureProtocol::Pulse),
+            Duration::from_millis(500)
+        );
     }
 
     /// Runs `assemble_pcm_with` on `ScriptedTime`: the records are read at
@@ -5125,6 +5624,28 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_directshow_worker_runs_above_normal_priority() {
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetPriorityClass};
+
+        // It waits on its open stdin until it is killed below.
+        let mut command = Command::new("cmd.exe");
+        command
+            .creation_flags(capture_creation_flags(CaptureProtocol::DirectShow))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = spawn_owned_std(&mut command).unwrap();
+        // SAFETY: the child's own process handle, open while `child` lives.
+        let class = unsafe { GetPriorityClass(HANDLE(child.as_raw_handle())) };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(class, ABOVE_NORMAL_PRIORITY_CLASS.0);
+    }
+
     #[test]
     fn a_pulse_microphone_id_resolves_to_its_source_name_on_linux_only() {
         let id = crate::linux_pulse_audio::linux_pulse_microphone_id("videorc_test_tone");
@@ -5331,6 +5852,94 @@ mod tests {
         let shared =
             format!("{inventory}\n[dshow] \"Other\" (video)\n[dshow] Alternative name \"{pnp}\"\n");
         assert!(resolve_dshow_video_name(&shared, "HD Pro Webcam C920").is_err());
+    }
+
+    #[test]
+    fn dshow_twin_cameras_each_resolve_to_their_own_moniker_and_never_guess() {
+        use crate::camera_capture::{
+            MediaFoundationCameraEntry, parse_windows_dshow_camera_identity,
+            windows_cameras_from_media_foundation, windows_dshow_camera_device_id,
+        };
+
+        let mf_link_1 = r"\\?\USB#VID_046D&PID_0892&MI_00#6&2800B706&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        let mf_link_2 = r"\\?\USB#VID_046D&PID_0892&MI_00#6&3A11C902&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL";
+        let dshow_pnp_1 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let dshow_pnp_2 = r"@device_pnp_\\?\usb#vid_046d&pid_0892&mi_00#6&3a11c902&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global";
+        let proxy_1 = r"@device_sw_{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-1111}";
+        let proxy_2 = r"@device_sw_{860BB310-5D01-11D0-BD3B-00A0C911CE86}\{A3FCE0F5-2222}";
+
+        let devices = windows_cameras_from_media_foundation(vec![
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(mf_link_1.to_string()),
+            },
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(mf_link_2.to_string()),
+            },
+        ]);
+        let id_1 = parse_windows_dshow_camera_identity(&devices[0].id).unwrap();
+        let id_2 = parse_windows_dshow_camera_identity(&devices[1].id).unwrap();
+
+        let two_cam_inventory = format!(
+            r#"[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{dshow_pnp_1}"
+[dshow]   Alternative name "{proxy_1}"
+[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{dshow_pnp_2}"
+[dshow]   Alternative name "{proxy_2}""#
+        );
+        assert_eq!(
+            resolve_dshow_video_identity(&two_cam_inventory, &id_1).unwrap(),
+            dshow_pnp_1
+        );
+        assert_eq!(
+            resolve_dshow_video_identity(&two_cam_inventory, &id_2).unwrap(),
+            dshow_pnp_2
+        );
+
+        // Old hex-of-name id resolves while unambiguous (only one "USB Camera")...
+        let one_cam_inventory = format!(
+            r#"[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{dshow_pnp_1}"
+[dshow]   Alternative name "{proxy_1}""#
+        );
+        let legacy =
+            parse_windows_dshow_camera_identity(&windows_dshow_camera_device_id("USB Camera"))
+                .unwrap();
+        assert_eq!(
+            resolve_dshow_video_identity(&one_cam_inventory, &legacy).unwrap(),
+            dshow_pnp_1
+        );
+
+        // ...and refuses with the named reason when two twins are present.
+        let ambiguous_error = resolve_dshow_video_identity(&two_cam_inventory, &legacy)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ambiguous_error
+                .to_ascii_lowercase()
+                .contains("plug it back into the port it used"),
+            "{ambiguous_error}"
+        );
+
+        // A twin id never falls back to another twin or another USB port.
+        let moved_error = resolve_dshow_video_identity(&one_cam_inventory, &id_2)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            moved_error
+                .to_ascii_lowercase()
+                .contains("plug it back into the port it used"),
+            "{moved_error}"
+        );
+
+        // A twin id never matches a `@device_sw_` proxy with no PnP instance path.
+        let proxy_only = format!(
+            r#"[dshow] "USB Camera" (video)
+[dshow]   Alternative name "{proxy_1}""#
+        );
+        assert!(resolve_dshow_video_identity(&proxy_only, &id_1).is_err());
     }
 
     #[test]

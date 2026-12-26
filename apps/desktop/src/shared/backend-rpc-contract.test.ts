@@ -893,6 +893,11 @@ describe('backend RPC contract', () => {
         items: [{ ...item, interruptionRecovery: 'pending' }]
       })
     ).toThrow()
+    // A separate file the computer couldn't keep up with (W135).
+    const endedEarly = { ...item, endedEarly: { mainRecordingComplete: true } }
+    expect(validateBackendRpcResult('sessions.list', { items: [endedEarly] })).toEqual({
+      items: [endedEarly]
+    })
     const finalized = {
       sessionId: 'session-1',
       state: 'finalized',
@@ -3766,6 +3771,27 @@ describe('session source backend wire results', () => {
     expect(() =>
       validateBackendRpcParams('session.start', { sources: { cameraId: null } })
     ).toThrow(/cameraId/)
+  })
+
+  it('takes the picked camera’s own background with a source switch (plan 279)', () => {
+    const params = {
+      sessionId: 'session',
+      requestId: 'request',
+      expectedSourceRevision: 1,
+      kind: 'camera',
+      deviceId: 'camera:b'
+    }
+    const blur = { mode: 'blur', blurPct: 60, edges: 'balanced' }
+    for (const camera of [{}, { background: blur }]) {
+      const withCamera = { ...params, camera }
+      expect(validateBackendRpcParams('session.source.switch', withCamera)).toEqual(withCamera)
+    }
+    expect(() =>
+      validateBackendRpcParams('session.source.switch', {
+        ...params,
+        camera: { background: { ...blur, cameraName: 'Desk' } }
+      })
+    ).toThrow()
   })
 })
 

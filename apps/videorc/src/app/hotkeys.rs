@@ -80,7 +80,10 @@ pub fn supported(action: &str) -> bool {
             | "layout-next"
             | "layout-previous"
             | videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE
-    ) || action.starts_with("scene:")
+    )
+        // Plan 279 M3: a cut to the camera at that place on the strip.
+        || videorc_app_core::desktop::global_shortcuts::camera_cut_position(action).is_some()
+        || action.starts_with("scene:")
         // Plan 269 S1/S6: only where the backend can read the pointer, so
         // the key is never taken from every app for nothing. Point here
         // (plan 274 S1) reads it the same way.
@@ -121,6 +124,13 @@ impl ShortcutActions for StudioActions {
         // hops there (`ring_light::request_toggle`).
         if action == videorc_app_core::desktop::global_shortcuts::RING_LIGHT_TOGGLE {
             crate::ring_light::request_toggle();
+            return;
+        }
+        // Plan 279 M3: the strip's order lives on GPUI's thread.
+        if let Some(position) =
+            videorc_app_core::desktop::global_shortcuts::camera_cut_position(action)
+        {
+            crate::cameras::request_cut(position);
             return;
         }
         // Plan 283: the outline lives on GPUI's thread, as the ring light.

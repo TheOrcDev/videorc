@@ -14,6 +14,8 @@ use videorc_kit::{
     tokens::{Theme, text},
 };
 
+use crate::screens::stream_manager::stats::PRIMARY_FIX_VARIANT;
+
 impl Centre {
     fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = current(window, cx).theme();
@@ -81,6 +83,7 @@ impl Centre {
                 .id("notification-list")
                 .role(gpui::Role::List)
                 .aria_label("Notifications")
+                .debug_selector(|| "notification-list".into())
                 .flex()
                 .flex_col();
             let mut earlier = false;
@@ -99,13 +102,20 @@ impl Centre {
                 }
                 list = list.child(self.row(entry, index, &entries, t, cx));
             }
-            let height = (entries.len() as f32 * 124. + 48.)
-                .min(448.)
-                .min((f32::from(window.viewport_size().height) - 176.).max(100.));
+            // As tall as its entries, up to this; then it scrolls.
+            let most = 448_f32.min((f32::from(window.viewport_size().height) - 176.).max(100.));
             body = body.child(
                 div()
-                    .h(px(height))
-                    .child(ScrollArea::new("notification-scroll").child(list)),
+                    .debug_selector(|| "notification-pane".into())
+                    .flex()
+                    .flex_col()
+                    .max_h(px(most))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .child(ScrollArea::new("notification-scroll").child(list)),
+                    ),
             );
         }
         body.into_any_element()
@@ -169,11 +179,13 @@ impl Centre {
             .border_color(hsla(t.border))
             .child(title);
         if let Some(detail) = &entry.detail {
+            // All of it: what to do comes last, and there is nowhere else to
+            // read the rest (W235).
             row = row.child(
                 div()
+                    .debug_selector(|| "notification-detail".into())
                     .type_scale(text::META)
                     .text_color(hsla(t.muted_foreground))
-                    .line_clamp(2)
                     .child(videorc_kit::label::static_text_with_id(
                         SharedString::from(format!("{}/detail", entry.key)),
                         detail.clone(),
@@ -191,8 +203,9 @@ impl Centre {
                 Button::new(SharedString::from(format!("{key}/{id}")))
                     .label(action.label.clone())
                     .size(ButtonSize::Xs)
+                    // The same alert's card wears the same button.
                     .variant(if index == 0 {
-                        ButtonVariant::Default
+                        PRIMARY_FIX_VARIANT
                     } else {
                         ButtonVariant::Outline
                     })

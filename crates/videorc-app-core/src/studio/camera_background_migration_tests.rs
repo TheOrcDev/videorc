@@ -65,6 +65,8 @@ fn migrate(scenes: &[Owned], on: &str, options: Options) -> Option<Migration> {
         camera_backgrounds: options.backgrounds.as_ref(),
         version: options.version,
         camera_id: (!options.no_camera).then_some("camera-a"),
+        camera_name: None,
+        devices: &[],
         scenes: &views,
         on_stream_id: Some(on),
         settle: options.settle,
@@ -361,6 +363,7 @@ fn follows_the_scenes_on_runs_that_do_not_settle() {
     );
     let mut off = green.clone();
     off["mode"] = json!("off");
+    off["coversIds"] = json!(["camera-a"]);
     assert_eq!(
         migrate(
             &[scene("live")],
@@ -388,7 +391,8 @@ fn the_settings_get_the_migration_merged_and_nothing_once_settled() {
             vertical: &scene.vertical,
         })
         .collect();
-    let merged = migrated_settings(&base, Some("camera-a"), &views, Some("live")).unwrap();
+    let merged =
+        migrated_settings(&base, Some("camera-a"), None, &[], &views, Some("live")).unwrap();
     assert_eq!(merged.get("cameraBackgroundMigration"), Some(&json!(1)));
     assert_eq!(
         merged.get("cameraBackgrounds").unwrap()["camera-a"]["mode"],
@@ -396,7 +400,7 @@ fn the_settings_get_the_migration_merged_and_nothing_once_settled() {
     );
     assert!(merged.camera_background_migrated());
     assert_eq!(
-        migrated_settings(&merged, Some("camera-a"), &[], Some("live")),
+        migrated_settings(&merged, Some("camera-a"), None, &[], &[], Some("live")),
         None
     );
 }

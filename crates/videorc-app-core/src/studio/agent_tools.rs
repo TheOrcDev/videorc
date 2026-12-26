@@ -859,7 +859,9 @@ impl<B: StudioBackend> Studio<B> {
                 Ok(()) => {
                     AgentIntentOutcome::ok("The background is off.", json!({ "liveId": null }))
                 }
-                Err(_) => AgentIntentOutcome::refused(copy::BACKGROUND_FAILED),
+                Err(_) => {
+                    AgentIntentOutcome::refused(self.scene_change_failure(copy::BACKGROUND_FAILED))
+                }
             };
         }
         let Some(live_id) = raw.as_str().filter(|id| LIVE_BACKGROUND_IDS.contains(id)) else {
@@ -885,7 +887,9 @@ impl<B: StudioBackend> Studio<B> {
                 format!("{name} is on the scene."),
                 json!({ "liveId": live_id, "name": name }),
             ),
-            Err(_) => AgentIntentOutcome::refused(copy::BACKGROUND_FAILED),
+            Err(_) => {
+                AgentIntentOutcome::refused(self.scene_change_failure(copy::BACKGROUND_FAILED))
+            }
         }
     }
 

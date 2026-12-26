@@ -2,16 +2,14 @@
 //! `SessionView::is_session_active` (Electron's `isSessionActive`) or
 //! `owns_transport` (`sessionOwnsTransport`), never `phase.is_active()`:
 //! the Clips ring runs at launch with an active phase, and a page that
-//! counts it is locked while nothing records. Only the captions feed,
-//! which follows the capture itself (`captionsCaptureActive`), reads it.
+//! counts it is locked while nothing records. The captions feed once
+//! counted it too, and sent the microphone out for as long as Videorc was
+//! open.
 
 use std::path::Path;
 
 /// Files allowed to read `session.phase.is_active()`, and how often.
 const ALLOWED: &[(&str, usize)] = &[
-    // Captions follow the capture, the ring included (`captionsCaptureActive`).
-    ("screens/captions/burn.rs", 1),
-    ("screens/captions/feed.rs", 2),
     // #2938 already keeps the Takeovers lock off the ring there (`&& !replay_only`).
     ("screens/images_sounds/images.rs", 1),
 ];
@@ -41,7 +39,7 @@ fn visit(dir: &Path, root: &Path, found: &mut Vec<(String, usize)>) {
 }
 
 #[test]
-fn only_the_captions_feed_counts_the_clips_ring_as_a_session() {
+fn no_page_counts_the_clips_ring_as_a_session() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
     visit(&root, &root, &mut found);

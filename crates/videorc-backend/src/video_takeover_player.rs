@@ -725,11 +725,9 @@ mod tests {
     /// frames land, each with a new revision, and the play reports its end.
     #[test]
     fn a_short_video_plays_to_its_end() {
-        let ffmpeg = crate::ffmpeg::resolve_ffmpeg_path(None);
-        if Command::new(&ffmpeg).arg("-version").output().is_err() {
-            eprintln!("skipping: no FFmpeg at {ffmpeg}");
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let dir = crate::test_temp_dir::TestTempDir::new("video-takeover-play");
         let file = dir.join("one-second.mov");
         let made = Command::new(&ffmpeg)
@@ -893,11 +891,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_refused_hardware_decode_plays_in_software() {
-        let real = crate::ffmpeg::resolve_ffmpeg_path(None);
-        if Command::new(&real).arg("-version").output().is_err() {
-            eprintln!("skipping: no FFmpeg at {real}");
+        let Some(real) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let dir = crate::test_temp_dir::TestTempDir::new("video-takeover-vt");
         let file = dir.join("half-second.mov");
         assert!(

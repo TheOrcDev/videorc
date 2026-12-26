@@ -1721,19 +1721,23 @@ pub fn background_stage_margin(background: Option<&Value>) -> f64 {
     (visibility / 200.0).clamp(0.0, 0.2)
 }
 
-const VERTICAL_FILL_PRESETS: [&str; 6] = [
+const VERTICAL_FILL_PRESETS: [&str; 8] = [
     "vertical-camera-top",
     "vertical-camera-bottom",
     "vertical-split",
     "vertical-screen-camera",
     "vertical-screen-only",
     "vertical-camera-only",
+    "vertical-dual-split",
+    "vertical-camera-pip",
 ];
-const VERTICAL_FILLED_CAMERA_PRESETS: [&str; 4] = [
+const VERTICAL_FILLED_CAMERA_PRESETS: [&str; 6] = [
     "vertical-camera-top",
     "vertical-camera-bottom",
     "vertical-split",
     "vertical-camera-only",
+    "vertical-dual-split",
+    "vertical-camera-pip",
 ];
 
 /// `previewProofLayerFit` on the capture config's layout.
@@ -1791,6 +1795,12 @@ pub fn effective_camera_mask_shape(layout: &Value) -> String {
     } else {
         "rectangle".to_string()
     }
+}
+
+/// `cameraAspectLocked`: a shaped camera's aspect is law.
+pub fn camera_aspect_locked(layout: &Value) -> bool {
+    effective_camera_mask_shape(layout) == "circle"
+        || layout.get("cameraAspect").and_then(Value::as_str) != Some("source")
 }
 
 // --- overlay-stage.ts (the pure helpers) ---

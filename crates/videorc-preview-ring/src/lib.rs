@@ -209,6 +209,9 @@ const AT_TOTAL_BYTES: usize = 112;
 /// before `wl_buffer.release` or X11 server before `ShmCompletion`). Bit `s`
 /// set means `RingWriter::begin` must not overwrite slot `s`.
 const AT_PINNED_SLOTS: usize = 120;
+/// The newest source sequence whose picture is the latest frame's, and so was
+/// not written again; 0 for none, as an older writer leaves it.
+const AT_HELD_SEQUENCE: usize = 128;
 // Slot descriptor offsets (bytes, from the descriptor's start).
 const SLOT_STATE: usize = 0;
 const SLOT_FRAME_ID: usize = 8;
@@ -220,9 +223,9 @@ const SLOT_SCENE_REVISION: usize = 32;
 /// Optional D3D11 source evidence in reserved slot bytes. Older writers
 /// leave it zero (unknown); older readers ignore it.
 const SLOT_SOURCE_LIVE: usize = 40;
-/// How long the picture before this one was held on purpose, in ms. Also in
-/// reserved slot bytes: an older writer leaves it zero.
-const SLOT_HELD_BEFORE_MS: usize = 44;
+/// How long the writer had held pictures on purpose, in ms, plus one: 0
+/// is unknown, as an older writer leaves these reserved slot bytes.
+const SLOT_HELD_TOTAL_MS: usize = 44;
 const SLOT_STATE_FREE: u32 = 0;
 const SLOT_STATE_WRITING: u32 = 1;
 const SLOT_STATE_READY: u32 = 2;
@@ -300,7 +303,7 @@ impl<R: Region> Layout<R> {
                 .store(0, Ordering::Relaxed);
             self.slot_u32(slot, SLOT_SOURCE_LIVE)
                 .store(0, Ordering::Relaxed);
-            self.slot_u32(slot, SLOT_HELD_BEFORE_MS)
+            self.slot_u32(slot, SLOT_HELD_TOTAL_MS)
                 .store(0, Ordering::Relaxed);
         }
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -437,6 +440,14 @@ impl RingWriter {
         self.layout.u64_at(AT_PINNED_SLOTS).load(Ordering::SeqCst)
     }
 
+    /// The source drew `source_sequence` and it looks like the latest frame,
+    /// so it is not written: the reader already shows it.
+    pub fn note_held(&self, source_sequence: u64) {
+        self.layout
+            .u64_at(AT_HELD_SEQUENCE)
+            .store(source_sequence, Ordering::SeqCst);
+    }
+
     /// Picks a slot that is neither the latest, leased, nor display-pinned and
     /// marks it writing. `None` when every other slot is busy (counted as
     /// skipped); with three slots (or four when a zero-copy presenter pins up
@@ -473,7 +484,7 @@ impl RingWriter {
                 writer: self,
                 slot,
                 frame_id: frame_id_value,
-                held_before_ms: 0,
+                held_total_ms: None,
             });
         }
         self.layout
@@ -502,7 +513,7 @@ pub struct SlotWrite<'a> {
     writer: &'a mut RingWriter,
     slot: u32,
     frame_id: u64,
-    held_before_ms: u32,
+    held_total_ms: Option<u32>,
 }
 
 impl SlotWrite<'_> {
@@ -523,10 +534,12 @@ impl SlotWrite<'_> {
         }
     }
 
-    /// How long the picture before this one was held on purpose: no part of
-    /// the reader's own gap between the two.
-    pub fn set_held_before_ms(&mut self, held_before_ms: u32) {
-        self.held_before_ms = held_before_ms;
+    /// How long the writer had held pictures on purpose, in all, when
+    /// this one was drawn. What it grew by since the last picture a reader
+    /// showed is no part of that reader's own gap. A total, because a reader
+    /// may skip any frame. A frame of another source leaves it unset.
+    pub fn set_held_total_ms(&mut self, held_total_ms: u32) {
+        self.held_total_ms = Some(held_total_ms);
     }
 
     /// Publishes the slot as the latest frame and wakes the reader.
@@ -561,9 +574,10 @@ impl SlotWrite<'_> {
             source_live.map_or(0, |live| if live { 1 } else { 2 }),
             Ordering::Relaxed,
         );
-        layout
-            .slot_u32(self.slot, SLOT_HELD_BEFORE_MS)
-            .store(self.held_before_ms, Ordering::Relaxed);
+        layout.slot_u32(self.slot, SLOT_HELD_TOTAL_MS).store(
+            self.held_total_ms.map_or(0, |ms| ms.saturating_add(1)),
+            Ordering::Relaxed,
+        );
         layout
             .slot_u64(self.slot, SLOT_SCENE_REVISION)
             .store(scene_revision.unwrap_or(0), Ordering::Relaxed);
@@ -579,6 +593,8 @@ impl SlotWrite<'_> {
         layout
             .slot_u32(self.slot, SLOT_STATE)
             .store(SLOT_STATE_READY, Ordering::SeqCst);
+        // Before the new latest frame, which nothing was held for yet.
+        layout.u64_at(AT_HELD_SEQUENCE).store(0, Ordering::SeqCst);
         layout
             .u32_at(AT_LATEST_SLOT)
             .store(self.slot, Ordering::SeqCst);
@@ -635,6 +651,16 @@ impl RingReader {
         self.layout
             .u64_at(AT_FRAMES_WRITTEN)
             .load(Ordering::Relaxed)
+    }
+
+    /// The newest source sequence that frame `frame_id` still stands for: the
+    /// writer left out every one since, as they looked the same. `None` when
+    /// it left out none, or when a newer frame is there to show.
+    pub fn held_sequence(&self, frame_id: u64) -> Option<u64> {
+        // Read before the latest frame's id: a value of the next frame's then
+        // comes with its id too, and is refused.
+        let held = self.layout.u64_at(AT_HELD_SEQUENCE).load(Ordering::SeqCst);
+        (held != 0 && self.latest_frame_id() == frame_id).then_some(held)
     }
 
     /// Linux: the memory file's descriptor, for a consumer that hands the
@@ -786,10 +812,11 @@ impl RingReader {
                     captured_at_micros,
                     scene_revision,
                     source_live,
-                    held_before_ms: self
+                    held_total_ms: self
                         .layout
-                        .slot_u32(slot, SLOT_HELD_BEFORE_MS)
-                        .load(Ordering::Relaxed),
+                        .slot_u32(slot, SLOT_HELD_TOTAL_MS)
+                        .load(Ordering::Relaxed)
+                        .checked_sub(1),
                 });
             }
             lease.store(0, Ordering::SeqCst);
@@ -899,8 +926,8 @@ pub struct LeasedFrame<'a> {
     pub scene_revision: Option<u64>,
     /// Source evidence for this D3D11 frame, absent for compositor frames.
     pub source_live: Option<bool>,
-    /// See [`SlotWrite::set_held_before_ms`].
-    pub held_before_ms: u32,
+    /// See [`SlotWrite::set_held_total_ms`].
+    pub held_total_ms: Option<u32>,
 }
 
 impl LeasedFrame<'_> {
@@ -996,6 +1023,37 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
+        /// The backend stamps a frame and the app takes its age, so both have
+        /// to read one clock. On Windows each once counted from its own start.
+        #[test]
+        fn another_process_reads_the_same_clock() {
+            // As far into this process's life as it gets.
+            let before = now_micros();
+            std::thread::sleep(Duration::from_millis(50));
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--ignored", "--nocapture"])
+                .arg("tests::live::prints_the_clock")
+                .output()
+                .unwrap();
+            let after = now_micros();
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let theirs: u64 = printed
+                .split_once("clock=")
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .and_then(|clock| clock.parse().ok())
+                .unwrap_or_else(|| panic!("no clock: {printed}"));
+            assert!(
+                (before + 50_000..=after).contains(&theirs),
+                "{before} to {after}, not {theirs}"
+            );
+        }
+
+        #[test]
+        #[ignore = "the other process of another_process_reads_the_same_clock"]
+        fn prints_the_clock() {
+            println!("clock={}", now_micros());
+        }
+
         #[test]
         fn a_reader_maps_the_writers_ring_and_sees_the_latest_frame() {
             let mut writer = RingWriter::create(3, 64, 8, 3).unwrap();
@@ -1033,17 +1091,33 @@ mod tests {
         }
 
         #[test]
+        fn a_held_sequence_belongs_to_the_latest_frame_only() {
+            let mut writer = RingWriter::create(41, 4, 4, 3).unwrap();
+            let reader = RingReader::open(writer.handle()).unwrap();
+            let first = writer.begin().unwrap().publish(900, 0);
+            assert_eq!(reader.held_sequence(first), None);
+            writer.note_held(927);
+            assert_eq!(reader.held_sequence(first), Some(927));
+            let second = writer.begin().unwrap().publish(928, 0);
+            assert_eq!(reader.held_sequence(first), None, "a newer one is there");
+            assert_eq!(reader.held_sequence(second), None);
+            writer.note_held(929);
+            assert_eq!(reader.held_sequence(first), None);
+            assert_eq!(reader.held_sequence(second), Some(929));
+        }
+
+        #[test]
         fn a_frame_carries_the_scene_revision_it_was_drawn_from() {
             let mut writer = RingWriter::create(4, 64, 8, 3).unwrap();
             let reader = RingReader::open(writer.handle()).unwrap();
             let mut slot = writer.begin().unwrap();
             slot.pixels_mut().fill(0x22);
-            slot.set_held_before_ms(967);
+            slot.set_held_total_ms(967);
             slot.publish_with_evidence(901, 10, Some(1_795_900_000_123), Some(true));
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.scene_revision, Some(1_795_900_000_123));
             assert_eq!(leased.source_live, Some(true));
-            assert_eq!(leased.held_before_ms, 967);
+            assert_eq!(leased.held_total_ms, Some(967));
             drop(leased);
             // The next frame in the same slot set, with no revision known,
             // reads None rather than the previous frame's.
@@ -1053,7 +1127,14 @@ mod tests {
             let leased = reader.lease_latest().unwrap();
             assert_eq!(leased.scene_revision, None);
             assert_eq!(leased.source_live, None);
-            assert_eq!(leased.held_before_ms, 0);
+            assert_eq!(leased.held_total_ms, None);
+            drop(leased);
+            // Nothing held yet is known, and not the same as unknown.
+            let mut slot = writer.begin().unwrap();
+            slot.pixels_mut().fill(0x44);
+            slot.set_held_total_ms(0);
+            slot.publish(903, 30);
+            assert_eq!(reader.lease_latest().unwrap().held_total_ms, Some(0));
         }
 
         #[test]

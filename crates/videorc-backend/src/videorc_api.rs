@@ -1,11 +1,12 @@
 //! HTTP client for the Videorc web API (videorc.com) — the desktop account auth
 //! bridge.
 //!
-//! Base URL: release/packaged builds are pinned to `https://www.videorc.com` so a
+//! Base URL: release/packaged builds are pinned to Videorc's own two hosts
+//! (`videorc_protocol::web_hosts`; `web_host` says which is used now), so a
 //! stray environment variable can never redirect the user's Bearer token at
 //! another host. Dev/debug builds default to a local `videorc-web` at
-//! `http://localhost:3000` and may override via `VIDEORC_API_BASE_URL`, so local
-//! sign-in testing works out of the box.
+//! `http://localhost:3000` and may override via `VIDEORC_API_BASE_URL`, so
+//! local sign-in testing works out of the box.
 
 use anyhow::{Context, Result, bail};
 use reqwest::multipart;
@@ -221,10 +222,6 @@ use crate::streaming::StreamPlatform;
 
 use crate::protocol::{AiCapabilities, AiQuotaStatus};
 
-// WWW is load-bearing: the apex 307-redirects every path to www.videorc.com,
-// and reqwest strips Authorization on cross-host redirects — Bearer calls to
-// the apex would arrive unauthenticated.
-const PRODUCTION_API_BASE_URL: &str = "https://www.videorc.com";
 const DEV_API_BASE_URL: &str = "http://localhost:3000";
 const API_BASE_URL_ENV: &str = "VIDEORC_API_BASE_URL";
 
@@ -239,7 +236,7 @@ pub fn api_base_url() -> String {
 fn resolve_api_base_url(dev_build: bool, env_override: Option<&str>) -> String {
     if !dev_build {
         // Packaged builds are pinned — never honor the override in production.
-        return PRODUCTION_API_BASE_URL.to_string();
+        return crate::web_host::active_origin().to_string();
     }
     match env_override
         .map(str::trim)
@@ -1866,6 +1863,15 @@ impl VideorcApiClient {
         })
     }
 
+    /// The client over a service a test runs itself.
+    #[cfg(test)]
+    pub(crate) fn at_for_test(base_url: String) -> Result<Self> {
+        Ok(Self {
+            base_url,
+            http: shared_http()?,
+        })
+    }
+
     pub(crate) async fn clips_bytes(
         &self,
         token: &str,
@@ -2119,8 +2125,14 @@ impl VideorcApiClient {
         state: &str,
         verifier: &str,
     ) -> Result<VerifiedSession> {
-        let response = self
-            .http
+        // The code and verifier are in the body, which a 307 would carry to
+        // whatever host it names: no redirect is followed.
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(crate::performance_check::desktop_user_agent())
+            .build()
+            .context("Could not build the sign-in HTTP client.")?;
+        let response = http
             .post(self.endpoint("/api/desktop/session/verify"))
             .timeout(DESKTOP_AUTH_EXCHANGE_TIMEOUT)
             .json(&serde_json::json!({
@@ -4694,9 +4706,9 @@ mod tests {
     fn release_builds_pin_the_production_base_url() {
         assert_eq!(
             resolve_api_base_url(false, Some("http://localhost:3000")),
-            PRODUCTION_API_BASE_URL
+            "https://www.videorc.com"
         );
-        assert_eq!(resolve_api_base_url(false, None), PRODUCTION_API_BASE_URL);
+        assert_eq!(resolve_api_base_url(false, None), "https://www.videorc.com");
     }
 
     #[test]

@@ -282,7 +282,7 @@ class NativePreviewHelperProcessDriver implements NativePreviewRealSurfaceDriver
     const gapMs = this.ownGaps.record(
       {
         frameId: request.handoff.frameId,
-        heldBeforeMs: request.heldBeforeMs,
+        heldTotalMs: request.heldTotalMs,
         targetFps: request.targetFps
       },
       nowMs

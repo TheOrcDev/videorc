@@ -301,12 +301,12 @@ impl CaptionsPanel {
             capture,
             status: &status,
             session_active: snapshot.session.is_session_active(),
-            capture_active: feed.capture_active(&snapshot),
             room_open: feed.room_open(),
             gate: &gate,
             platform: feed::platform(),
             microphone_device: microphone.as_deref(),
             placement_bottom: placement,
+            stop_overdue: feed.stop_overdue(),
         });
         let upgrade = match gate {
             EntitlementGate::Locked {
@@ -503,7 +503,9 @@ impl CaptionsPanel {
                         .label(VIEW_PREMIUM)
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                        .on_click(move |_, _, cx| {
+                            crate::app::accounts::open_videorc_page(&url, cx)
+                        }),
                 );
             }
             fields.push(alert.into_any_element());
@@ -563,6 +565,18 @@ impl CaptionsPanel {
         switch_row = switch_row.child(trailing);
         fields.push(SettingsGroup::new().row(switch_row).into_any_element());
 
+        if view.still_on {
+            fields.push(
+                Alert::new("captions-still-on")
+                    .variant(AlertVariant::Warning)
+                    .title(c::STILL_ON_TITLE)
+                    .description(static_text_with_id(
+                        "captions-still-on-detail",
+                        c::STILL_ON_DETAIL,
+                    ))
+                    .into_any_element(),
+            );
+        }
         if let Some(error) = start_error {
             fields.push(
                 Alert::new("captions-start-error")

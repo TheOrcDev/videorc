@@ -394,6 +394,26 @@ pub enum FeedCommand {
     Stop,
 }
 
+/// A frame of the CPU ring. Weak: the ring's reader decides how long the ring
+/// stays mapped.
+#[derive(Clone)]
+pub(crate) struct CpuRingFrame {
+    pub(crate) ring: std::sync::Weak<videorc_preview_ring::RingReader>,
+    pub(crate) frame_id: u64,
+}
+
+impl CpuRingFrame {
+    fn held_sequence(&self) -> Option<u64> {
+        self.ring.upgrade()?.held_sequence(self.frame_id)
+    }
+}
+
+impl std::fmt::Debug for CpuRingFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ring frame {}", self.frame_id)
+    }
+}
+
 /// What the contracts' watchdog and the UI read each tick.
 #[derive(Debug, Clone, Default)]
 pub struct Telemetry {
@@ -439,6 +459,9 @@ pub struct Telemetry {
     pub cpu_ring_generation: u64,
     /// The producer's sequence of the frame presented last.
     pub cpu_last_source_sequence: Option<u64>,
+    /// The ring's id of that frame, and the ring: it says how many later
+    /// pictures were left out because they look the same.
+    pub(crate) cpu_ring_frame: Option<CpuRingFrame>,
     /// Source evidence for the last shown D3D11 read-back frame.
     pub cpu_source_live: Option<bool>,
     /// The most recent frame ID known by the surface before our next CPU report.
@@ -479,11 +502,16 @@ pub struct Telemetry {
     /// When the presenter last committed a frame (S2.3b: the placement
     /// authority decays without presents, as Electron's does).
     pub last_commit_at: Option<Instant>,
-    /// When each picture was shown, and how long the compositor held the one
-    /// before it on purpose, ms.
-    commits: VecDeque<(Instant, f64)>,
-    /// The picture on screen, and when it was first shown.
-    picture_shown: Option<(u64, Instant)>,
+    /// Every present, a picture shown again too.
+    commits: VecDeque<Instant>,
+    /// The gaps this presenter answers for, ms: from the first time a picture
+    /// was shown to the first time the next one was, less the time the
+    /// compositor held the first on purpose. A still screen gets one picture a
+    /// second, and Health read that second as "Slow frames". The time comes with
+    /// each picture, so a presenter that stalls still shows it.
+    own_gaps: VecDeque<f64>,
+    /// The picture on screen.
+    picture_shown: Option<ShownPicture>,
     /// The pictures of the last [`PRESENT_RATE_WINDOW`].
     rated: VecDeque<RatedPicture>,
     /// The compositor's rate, as its latest frame says.
@@ -659,6 +687,16 @@ pub struct MeasureReport {
     pub frame_height: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ShownPicture {
+    picture: u64,
+    /// When it was first shown.
+    since: Instant,
+    /// What the compositor had held by then ([`Telemetry::note_picture`]), as far as
+    /// the pictures shown said.
+    held_total_ms: Option<u32>,
+}
+
 /// A picture for the rate: from the first time the one before it was shown to
 /// the first time this one was. The same picture shown again (a resize) is no
 /// new one.
@@ -672,33 +710,39 @@ struct RatedPicture {
 }
 
 impl Telemetry {
-    /// `picture` was shown at `at`, and the one before it was held for
-    /// `held_before_ms` on purpose.
-    pub(crate) fn note_picture(&mut self, at: Instant, picture: u64, held_before_ms: u32) {
-        let held_ms = match self.picture_shown {
-            // The same picture again, after a resize say.
-            Some((shown, _)) if shown == picture => 0.0,
-            // What showing the last one again already covered is spent.
-            Some((_, since)) => {
-                let last = self.last_commit_at.unwrap_or(since);
-                let spent = last.saturating_duration_since(since).as_secs_f64() * 1000.0;
-                self.picture_shown = Some((picture, at));
-                self.rate_picture(at, since, held_before_ms);
-                (f64::from(held_before_ms) - spent).max(0.0)
+    /// `picture` was shown at `at`. The compositor had held pictures for
+    /// `held_total_ms` on purpose when it drew this one. A picture of another
+    /// source (a Windows recording's own) says nothing, and leaves the total
+    /// known so far.
+    pub(crate) fn note_picture(&mut self, at: Instant, picture: u64, held_total_ms: Option<u32>) {
+        let last = self.picture_shown;
+        let last_total_ms = last.and_then(|last| last.held_total_ms);
+        let held_total_ms = held_total_ms.or(last_total_ms);
+        // The same picture again, after a resize say: no gap ends here.
+        if last.is_none_or(|last| last.picture != picture) {
+            self.picture_shown = Some(ShownPicture {
+                picture,
+                since: at,
+                held_total_ms,
+            });
+            if let Some(last) = last {
+                // What came on top since the last picture shown, whatever was
+                // skipped in between. A lower total is a new backend's, all of it
+                // held since then.
+                let held_ms = last_total_ms
+                    .zip(held_total_ms)
+                    .map_or(0, |(before, now)| now.checked_sub(before).unwrap_or(now));
+                self.rate_picture(at, last.since, held_ms);
             }
-            None => {
-                self.picture_shown = Some((picture, at));
-                0.0
-            }
-        };
-        self.note_shown(at, held_ms);
+        }
+        self.note_shown(at);
     }
 
     /// A new picture, nothing held.
     #[cfg(test)]
     pub(crate) fn note_commit(&mut self, at: Instant) {
-        let picture = self.picture_shown.map_or(0, |(shown, _)| shown + 1);
-        self.note_picture(at, picture, 0);
+        let picture = self.picture_shown.map_or(0, |last| last.picture + 1);
+        self.note_picture(at, picture, None);
     }
 
     /// What a `preview.frameReady` says of the compositor.
@@ -710,13 +754,18 @@ impl Telemetry {
         self.metal_target_present = frame.metal_target_iosurface_id.is_some() || self.cpu_ring_open;
     }
 
-    fn rate_picture(&mut self, at: Instant, since: Instant, held_before_ms: u32) {
+    fn rate_picture(&mut self, at: Instant, since: Instant, held_ms: u32) {
         let gap_ms = at.saturating_duration_since(since).as_secs_f64() * 1000.0;
-        let held_ms = f64::from(held_before_ms).min(gap_ms);
+        let held_ms = f64::from(held_ms).min(gap_ms);
+        let own_ms = gap_ms - held_ms;
+        if self.own_gaps.len() >= COMMIT_WINDOW {
+            self.own_gaps.pop_front();
+        }
+        self.own_gaps.push_back(own_ms);
         self.rated.push_back(RatedPicture {
             at,
             held_ms,
-            own_ms: gap_ms - held_ms,
+            own_ms,
         });
         while self
             .rated
@@ -727,12 +776,12 @@ impl Telemetry {
         }
     }
 
-    fn note_shown(&mut self, at: Instant, held_ms: f64) {
+    fn note_shown(&mut self, at: Instant) {
         self.last_commit_at = Some(at);
         if self.commits.len() >= COMMIT_WINDOW {
             self.commits.pop_front();
         }
-        self.commits.push_back((at, held_ms));
+        self.commits.push_back(at);
         if let Some(measurement) = self.measurement.as_mut() {
             measurement.commits.push(at);
         }
@@ -745,6 +794,7 @@ impl Telemetry {
     /// (#3113).
     pub(crate) fn restart_commit_window(&mut self) {
         self.commits.clear();
+        self.own_gaps.clear();
         self.rated.clear();
         self.picture_shown = None;
     }
@@ -897,21 +947,7 @@ impl Telemetry {
         self.commits
             .iter()
             .zip(self.commits.iter().skip(1))
-            .map(|((a, _), (b, _))| b.duration_since(*a).as_secs_f64() * 1000.0)
-            .collect()
-    }
-
-    /// The gaps this presenter answers for: between two pictures, less the
-    /// time the compositor held the first on purpose. A still screen gets one
-    /// picture a second, and Health read that second as "Slow frames". The time
-    /// comes with each picture, so a presenter that stalls still shows it.
-    fn own_gaps_ms(&self) -> Vec<f64> {
-        self.commits
-            .iter()
-            .zip(self.commits.iter().skip(1))
-            .map(|((a, _), (b, held))| {
-                (b.duration_since(*a).as_secs_f64() * 1000.0 - held).max(0.0)
-            })
+            .map(|(a, b)| b.duration_since(*a).as_secs_f64() * 1000.0)
             .collect()
     }
 
@@ -932,7 +968,7 @@ impl Telemetry {
 
     /// Frames per second over the last commits.
     pub fn present_fps(&self) -> Option<f64> {
-        let ((first, _), (last, _)) = (self.commits.front()?, self.commits.back()?);
+        let (first, last) = (self.commits.front()?, self.commits.back()?);
         let span = last.duration_since(*first).as_secs_f64();
         (span > 0.0 && self.commits.len() > 1).then(|| (self.commits.len() - 1) as f64 / span)
     }
@@ -976,8 +1012,15 @@ impl Telemetry {
             if self.cpu_source_live.is_some() {
                 return None;
             }
+            // A picture the ring's writer left out is on screen already: it
+            // looks like this one.
+            let held = self
+                .cpu_ring_frame
+                .as_ref()
+                .and_then(CpuRingFrame::held_sequence);
             return self
                 .cpu_last_source_sequence
+                .map(|sequence| sequence.max(held.unwrap_or(0)))
                 .map(|sequence| self.frames_rendered.saturating_sub(sequence));
         }
         Some(self.frames_rendered.saturating_sub(self.presented_frame_id))
@@ -993,7 +1036,7 @@ impl Telemetry {
 
     /// `preview.surface.present`'s params from the telemetry.
     pub fn present_params(&self) -> PreviewSurfacePresentParams {
-        let gaps = self.own_gaps_ms();
+        let gaps: Vec<f64> = self.own_gaps.iter().copied().collect();
         let interval = Series::of(&gaps);
         let latency = self.input_to_present();
         let whole = |value: Option<f64>| value.map(|ms| ms.round().max(0.0) as u64);
@@ -1701,7 +1744,7 @@ impl<S: LeaseSocket> Lease<S> {
             acquired_at: Instant::now(),
             frame_scene_revision: frame.frame_scene_revision.or(frame.scene_revision),
             frame_age_ms: frame.frame_age_ms,
-            held_before_ms: frame.held_before_ms.unwrap_or(0),
+            held_total_ms: frame.held_total_ms,
         }))
     }
 
@@ -1768,8 +1811,8 @@ struct Leased {
     frame_scene_revision: Option<u64>,
     /// S3.1b: how old the frame was when it was leased.
     frame_age_ms: Option<u64>,
-    /// How long the compositor held the picture before this one on purpose.
-    held_before_ms: u32,
+    /// How long the compositor had held pictures on purpose.
+    held_total_ms: Option<u32>,
 }
 
 /// The measurement's raw material.
@@ -2248,8 +2291,8 @@ struct ScenePolicy {
     held: bool,
     /// The change's 250 ms run out at.
     due: Option<tokio::time::Instant>,
-    /// S3.1e: the Studio's transaction commit last adopted (each is
-    /// adopted once).
+    /// S3.1e: the Studio's transaction commit last held against a scene
+    /// (each is adopted at most once).
     adopted: Option<u64>,
     /// #1639: the commits the engine refused in a row because a session
     /// still held its slot (`scene-reload-superseded`): each is tried again
@@ -2272,7 +2315,9 @@ impl ScenePolicy {
 
     /// The wait ran out with `request` the Studio's scene: what to commit.
     /// S3.1e: a scene the Studio's own transaction committed (`adopted`) is
-    /// taken as committed, never sent again.
+    /// taken as committed, never sent again. Any other scene goes out: the
+    /// backend shows the transaction's now, so the scene this feed sent last
+    /// is no reason to skip it (W128).
     fn due(
         &mut self,
         request: Option<SceneConfigParams>,
@@ -2282,9 +2327,14 @@ impl ScenePolicy {
         let request = request?;
         if let Some((commit, params)) = adopted
             && self.adopted != Some(*commit)
-            && *params == request
         {
             self.adopted = Some(*commit);
+            if *params != request {
+                // What this feed sent last is off the backend, so a refused
+                // try goes out again too.
+                self.committed = None;
+                return Some(request);
+            }
             self.committed(request);
             return None;
         }
@@ -2635,7 +2685,11 @@ async fn session_body(
     carried.stats.target_fps = config.target_fps;
     let mut scene_rx = config.scene.rx.clone();
     let mut scene_open = true;
-    let mut policy = ScenePolicy::default();
+    // A commit from before this connection says nothing about its scene.
+    let mut policy = ScenePolicy {
+        adopted: config.scene.adopted_now().map(|(commit, _)| commit),
+        ..ScenePolicy::default()
+    };
 
     // S3.1b: the Studio's scene first (its settings load on this same
     // engine connection, so it may take a moment to be there); the surface
@@ -3484,7 +3538,7 @@ fn finish_present(
             t.presented_frame_id = leased.frame_id;
             t.frame_width = leased.width;
             t.frame_height = leased.height;
-            t.note_picture(committed_at, leased.frame_id, leased.held_before_ms);
+            t.note_picture(committed_at, leased.frame_id, leased.held_total_ms);
             // S3.1b: source to present: the frame's age at the lease, then
             // the lease to the commit.
             if let Some(age) = leased.frame_age_ms {
@@ -3623,7 +3677,7 @@ mod tests {
             metal_target_iosurface_id: Some(7),
             metal_target_width: Some(64),
             metal_target_height: Some(36),
-            held_before_ms: None,
+            held_total_ms: None,
             updated_at: "now".to_string(),
         }
     }
@@ -3912,10 +3966,12 @@ mod tests {
         let report = |shown: &mut dyn Iterator<Item = (u64, u32)>| {
             let mut t = Telemetry::default();
             let mut at = Instant::now();
-            t.note_picture(at, 0, 0);
+            let mut held_total_ms = 0;
+            t.note_picture(at, 0, Some(held_total_ms));
             for (picture, (gap_ms, held_ms)) in (1..).zip(shown) {
                 at += Duration::from_millis(gap_ms);
-                t.note_picture(at, picture, held_ms);
+                held_total_ms += held_ms;
+                t.note_picture(at, picture, Some(held_total_ms));
             }
             let params = t.present_params();
             (params.interval_p95_ms.unwrap(), params.present_fps.unwrap())
@@ -3959,6 +4015,10 @@ mod tests {
         // It stalls right after a long hold.
         let after = report(&mut (0..60).map(|n| if n < 20 { (1_000, 967) } else { (183, 0) }));
         assert!(!quiet(after), "{after:?}");
+        // The app shows one in four of a still screen's pictures: the held time
+        // of the three it missed comes off, the frames it missed do not.
+        let misses = report(&mut (0..60).map(|_| (4_000, 3_868)));
+        assert!(!quiet(misses), "{misses:?}");
         // The compositor stalls: no picture comes, and none was held.
         let stalled = report(&mut (0..60).map(|_| (1_000, 0)));
         assert!(!quiet(stalled), "{stalled:?}");
@@ -3968,16 +4028,114 @@ mod tests {
         let mut t = Telemetry::default();
         let mut at = Instant::now();
         for picture in 0..4 {
-            t.note_picture(at, picture, 967);
+            let held_total_ms = picture as u32 * 967;
+            t.note_picture(at, picture, Some(held_total_ms));
             for _ in 0..9 {
                 at += Duration::from_millis(33);
-                t.note_picture(at, picture, 967);
+                t.note_picture(at, picture, Some(held_total_ms));
             }
             at += Duration::from_millis(703 + 150);
         }
-        let stalls = t.own_gaps_ms();
+        let stalls = t.own_gaps;
         let slow = stalls.iter().filter(|gap| **gap > 50.0).count();
         assert_eq!(slow, 3, "{stalls:?}");
+    }
+
+    /// A Preview opened on a still screen and resized 800 ms into a held second:
+    /// the same picture is shown again, and that wait was no slow frame. The same
+    /// steps are in `native-preview-present-metrics.test.ts`.
+    #[test]
+    fn a_held_picture_shown_again_is_no_slow_frame() {
+        for pictures in 1..=30 {
+            let mut t = Telemetry::default();
+            let mut at = Instant::now();
+            t.note_picture(at, 0, Some(0));
+            for picture in 1..=pictures {
+                let held_total_ms = picture as u32 * 967;
+                t.note_picture(
+                    at + Duration::from_millis(800),
+                    picture - 1,
+                    Some(held_total_ms - 967),
+                );
+                let resized = t.present_params().interval_p95_ms;
+                assert!(
+                    resized.is_none_or(|p95| p95 <= 50.0),
+                    "{pictures}: {resized:?}"
+                );
+                at += Duration::from_millis(1_000);
+                t.note_picture(at, picture, Some(held_total_ms));
+                let next = t.present_params().interval_p95_ms.unwrap();
+                assert!(next <= 50.0, "{pictures}: {next}");
+            }
+        }
+    }
+
+    /// A still scene starts to move, and the first moving picture is replaced
+    /// before the app shows it. That picture says how long the still one was
+    /// held; lost with it, that second read "Slow display" for eight more. The
+    /// same steps are in `native-preview-present-metrics.test.ts`.
+    #[test]
+    fn a_skipped_picture_takes_no_held_time_with_it() {
+        for still in [2, 8, 30] {
+            let mut t = Telemetry::default();
+            let mut at = Instant::now();
+            let mut held_total_ms = 0;
+            t.note_picture(at, 0, Some(held_total_ms));
+            for picture in 1..=still {
+                at += Duration::from_millis(1_000);
+                held_total_ms += 967;
+                t.note_picture(at, picture, Some(held_total_ms));
+            }
+            // It moves after most of a second. Nobody shows that picture.
+            at += Duration::from_millis(900);
+            held_total_ms += 867;
+            for picture in still + 2..still + 200 {
+                at += Duration::from_millis(33);
+                t.note_picture(at, picture, Some(held_total_ms));
+                let fps = t.present_params().present_fps.unwrap();
+                assert!(fps >= 27.0, "{still} s still, picture {picture}: {fps}");
+            }
+            // One skipped picture is one late frame, no more.
+            let longest = t.own_gaps.iter().copied().fold(0.0, f64::max);
+            assert!((longest - 66.0).abs() < 1.0, "{still} s still: {longest}");
+        }
+    }
+
+    /// The backend starts again and counts from nothing: all its total was held
+    /// since the last picture shown.
+    #[test]
+    fn a_new_backend_counts_its_held_time_from_nothing() {
+        let mut t = Telemetry::default();
+        let at = Instant::now();
+        t.note_picture(at, 900, Some(60_000));
+        t.note_picture(at + Duration::from_millis(500), 1, Some(467));
+        t.note_picture(at + Duration::from_millis(1_500), 2, Some(467 + 967));
+        assert_eq!(t.own_gaps, [33.0, 33.0]);
+    }
+
+    /// A Windows recording shows its own pictures, which say nothing of a hold.
+    /// After Stop the compositor's last one is back, with the total it had: a
+    /// stall right then still shows, and so it does when the app opened during
+    /// the recording. The same steps are in
+    /// `native-preview-present-metrics.test.ts`.
+    #[test]
+    fn a_picture_that_says_no_hold_hides_no_stall_after_it() {
+        for before in [Some(60_000), None] {
+            let mut t = Telemetry::default();
+            let mut at = Instant::now();
+            let mut show = |picture, gap_ms, held_total_ms| {
+                at += Duration::from_millis(gap_ms);
+                t.note_picture(at, picture, held_total_ms);
+            };
+            show(1, 0, before);
+            show(2, 33, None);
+            show(3, 33, None);
+            show(4, 5_000, Some(60_000));
+            // Held again, and then a new backend.
+            show(5, 1_000, Some(60_967));
+            show(6, 33, Some(0));
+            assert_eq!(t.own_gaps, [33.0, 33.0, 5_000.0, 33.0, 33.0], "{before:?}");
+        }
     }
 
     /// A window closed for 15 s and then a still one: Health said "App busy" for
@@ -4052,15 +4210,21 @@ mod tests {
             });
             let mut at = Instant::now();
             let mut picture = 0;
-            t.note_picture(at, picture, 0);
+            let mut held_total_ms = 0;
+            t.note_picture(at, picture, Some(held_total_ms));
             for (count, held_ms, own_ms) in runs {
                 for _ in 0..*count {
                     if redrawn {
-                        t.note_picture(at + Duration::from_millis(10), picture, 0);
+                        t.note_picture(
+                            at + Duration::from_millis(10),
+                            picture,
+                            Some(held_total_ms),
+                        );
                     }
                     at += Duration::from_millis(u64::from(*held_ms) + own_ms);
                     picture += 1;
-                    t.note_picture(at, picture, *held_ms);
+                    held_total_ms += held_ms;
+                    t.note_picture(at, picture, Some(held_total_ms));
                 }
             }
             t.present_params().present_fps.unwrap()
@@ -4135,6 +4299,45 @@ mod tests {
         let wire = serde_json::to_value(&params).unwrap();
         let back: PreviewSurfacePresentParams = serde_json::from_value(wire).unwrap();
         assert_eq!(back, params);
+    }
+
+    /// Plan 272: on a still screen the ring's writer leaves out the pictures
+    /// that look like the one before. The app is not behind by those, or
+    /// Health would call it busy (from 3 frames); it is by a picture that
+    /// waits to be shown.
+    #[test]
+    fn pictures_left_out_because_nothing_changed_are_no_lag() {
+        let mut writer = videorc_preview_ring::RingWriter::create(961, 2, 2, 3).expect("ring");
+        let reader = videorc_preview_ring::RingReader::open(writer.handle()).unwrap();
+        let ring = Arc::new(reader);
+        let mut t = Telemetry {
+            cpu_route: true,
+            ..Telemetry::default()
+        };
+        let mut show = |t: &mut Telemetry, sequence| {
+            let frame_id = writer.begin().unwrap().publish(sequence, 0);
+            t.note_cpu_frame(sequence, None, None, true);
+            t.cpu_ring_frame = Some(CpuRingFrame {
+                ring: Arc::downgrade(&ring),
+                frame_id,
+            });
+        };
+        let lag = |t: &Telemetry| t.present_params().compositor_frame_lag;
+        show(&mut t, 100);
+        t.frames_rendered = 127;
+        assert_eq!(lag(&t), Some(27), "nobody said these look the same");
+        writer.note_held(127);
+        assert_eq!(lag(&t), Some(0));
+        t.frames_rendered = 132;
+        assert_eq!(lag(&t), Some(5), "the writer itself is behind");
+
+        // A changed picture is there and the app has not shown it.
+        writer.begin().unwrap().publish(133, 0);
+        writer.note_held(140);
+        t.frames_rendered = 140;
+        assert_eq!(lag(&t), Some(40));
+        drop(ring);
+        assert_eq!(lag(&t), Some(40), "the ring is gone");
     }
 
     #[test]
@@ -4724,9 +4927,28 @@ mod tests {
         );
         policy.committed(only.clone());
         assert_eq!(
-            policy.due(Some(camera.clone()), Some(&(2, only))),
-            Some(camera)
+            policy.due(Some(camera.clone()), Some(&(2, only.clone()))),
+            Some(camera.clone())
         );
+        // W128: a transaction put the camera on and an Off brings back the
+        // scene this feed sent last: the backend shows the camera, so it goes.
+        policy.committed(only.clone());
+        policy.changed(Some(&only));
+        assert_eq!(
+            policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+            Some(only.clone())
+        );
+        // The backend refuses it for now: every try sends it again, until it
+        // lands.
+        for _ in 0..2 {
+            policy.superseded();
+            assert_eq!(
+                policy.due(Some(only.clone()), Some(&(3, camera.clone()))),
+                Some(only.clone())
+            );
+        }
+        policy.committed(only.clone());
+        assert_eq!(policy.due(Some(only), Some(&(3, camera))), None);
     }
 
     /// S3.1b: a scene the backend commits on its own is the app's when it is

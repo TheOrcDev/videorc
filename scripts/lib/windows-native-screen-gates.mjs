@@ -1,9 +1,11 @@
+import { isWindowsMonitorScreenId } from './windows-screen-id.mjs'
+
 export function selectNativeWindowsScreen(devices) {
   const available = devices.filter(
     (device) => device.kind === 'screen' && device.status === 'available'
   )
   return (
-    available.find((device) => /^screen:dxgi:[0-9a-f]+:\d+$/i.test(device.id)) ??
+    available.find((device) => isWindowsMonitorScreenId(device.id)) ??
     available.find((device) => device.id === 'screen:gdigrab:desktop') ??
     null
   )

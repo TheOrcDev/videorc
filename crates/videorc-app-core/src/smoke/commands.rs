@@ -153,6 +153,8 @@ pub const APP_WINDOW_COMMANDS: &[&str] = &[
     "blind-spots-set",
     "blind-spots-state",
     "camera-extension-request",
+    #[cfg(debug_assertions)]
+    "cameras-parity-seed",
     "captions-state",
     "captions-window-close",
     "captions-window-open",

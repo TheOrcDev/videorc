@@ -84,6 +84,7 @@ pub struct DirectD3D11CameraOverlay {
     pub destination: PixelRect,
     pub crop: SceneCrop,
     pub contain: bool,
+    pub pan: (f64, f64),
     pub mirror_x: bool,
     pub mask: SceneMask,
 }
@@ -1429,14 +1430,18 @@ pub struct EncoderBridgeOutputProfile {
 
 /// A record-only session has no stream to reassure the user about, and the
 /// only fix within their reach is a smaller output, so say that.
-fn recording_degraded_message(streaming: bool, produced_fps: f64, target_fps: u32) -> String {
+pub(crate) fn recording_degraded_message(
+    streaming: bool,
+    produced_fps: f64,
+    target_fps: u32,
+) -> String {
     if streaming {
         format!(
             "Recording quality is degraded while streaming: the recording leg is producing {produced_fps:.0} fps against the selected {target_fps} fps. The saved file may be choppy. Check each destination for stream health."
         )
     } else {
         format!(
-            "This PC can't keep up with the selected output: the recording is producing {produced_fps:.0} fps against the selected {target_fps} fps, so the saved file will be choppy. Choose a lower resolution in Output settings."
+            "This computer can't keep up with the selected output: the recording is producing {produced_fps:.0} fps against the selected {target_fps} fps, so the saved file will be choppy. Choose a lower resolution in Output settings."
         )
     }
 }
@@ -2487,6 +2492,20 @@ impl IsoBatchMember {
     }
 }
 
+/// W135: a separate file still catching up when Stop arrives may owe more than
+/// `ISO_TERMINAL_VIDEO_DRAIN` can encode. Such a file ends at its own last tick, before
+/// anyone reads the Stop boundary, instead of failing the drain.
+fn shed_late_iso_member_at_stop(
+    member: Option<&IsoBatchMember>,
+    stop_at: Option<&IsoVideoStopBoundary>,
+) {
+    if let (Some(member), Some(stop_at)) = (member, stop_at)
+        && stop_at.global.get().is_some()
+    {
+        member.store.shed_late_files_at_stop();
+    }
+}
+
 /// Only the recording leg (or the shared leg) feeds the session's frame
 /// accounting: a dedicated stream writer must not double-count it, and
 /// neither may the Screen and Camera files' writers (#1631), which encode
@@ -2505,12 +2524,7 @@ fn bridge_accounts_session_frames(
 /// shutdown report) lands after the Combined bridge has finished and before
 /// the frame-accounting line at Stop reads the snapshot.
 fn bridge_feeds_session_diagnostics(iso_member: Option<&IsoBatchMember>) -> bool {
-    !iso_member.is_some_and(|member| {
-        matches!(
-            member.role,
-            source_iso_batch::SCREEN | source_iso_batch::CAMERA
-        )
-    })
+    !iso_member.is_some_and(|member| member.role != source_iso_batch::COMBINED)
 }
 
 /// Plan 200 D1: a bridge lag above this, held for `ISO_SHED_LAG_HOLD`, sheds
@@ -2524,18 +2538,29 @@ const ISO_SHED_LAG_HOLD: Duration = Duration::from_millis(500);
 /// Watches one writer's schedule lag for the shed trigger.
 #[derive(Debug, Default)]
 struct IsoShedLagWatch {
-    over_since: Option<Instant>,
+    /// Since when the lag is over the line, and how long it was then.
+    over: Option<(Instant, Duration)>,
+    /// A file went for this lag already.
+    asked: bool,
 }
 
 impl IsoShedLagWatch {
-    /// True once the lag stayed above `ISO_SHED_LAG` for `ISO_SHED_LAG_HOLD`.
+    /// True once the lag stayed above `ISO_SHED_LAG` for `ISO_SHED_LAG_HOLD`,
+    /// and again after each further hold. A lag that shrinks after a shed is an
+    /// encoder that is catching up: that file was enough.
     fn observe(&mut self, lag: Duration, now: Instant) -> bool {
         if lag <= ISO_SHED_LAG {
-            self.over_since = None;
+            *self = Self::default();
             return false;
         }
-        let since = *self.over_since.get_or_insert(now);
-        now.saturating_duration_since(since) >= ISO_SHED_LAG_HOLD
+        let (since, before) = *self.over.get_or_insert((now, lag));
+        if now.saturating_duration_since(since) < ISO_SHED_LAG_HOLD {
+            return false;
+        }
+        self.over = Some((now, lag));
+        let enough = self.asked && lag <= before.mul_f64(0.9);
+        self.asked |= !enough;
+        !enough
     }
 }
 
@@ -2600,6 +2625,55 @@ fn iso_terminal_video_tick(
     } else {
         IsoTerminalVideoTick::Continue
     }
+}
+
+/// More than this missing at the end is an encoder that stopped, not one that
+/// was slow at Stop.
+const ISO_STOP_SHORTFALL_LIMIT: Duration = Duration::from_secs(2);
+
+/// Ends a writer whose Stop drain did not reach the boundary, and answers the
+/// failure, if it is one. A file that only ran out of time ends at its last
+/// picture: one slow picture at Stop must not mark it as failed. FFmpeg's
+/// `-shortest` ends its sound there too. The main recording (Combined) ends as
+/// a recording without separate files does. A separate file ends like a shed
+/// one: its supervisor reads the frames it kept, tells the user and records the
+/// shorter length. Both still fail when no picture arrived, when more than
+/// [`ISO_STOP_SHORTFALL_LIMIT`] is missing, or when the encoder reported an
+/// error.
+fn end_iso_video_short_of_stop(
+    tick: IsoTerminalVideoTick,
+    member: Option<&IsoBatchMember>,
+    terminal_failure: &Arc<StdMutex<Option<String>>>,
+    boundary: Instant,
+    epoch: Instant,
+    fps: u32,
+    submitted: u64,
+) -> Option<String> {
+    let missing = boundary.saturating_duration_since(source_iso_batch::source_iso_frame_boundary(
+        epoch, fps, submitted,
+    ));
+    if tick == IsoTerminalVideoTick::TimedOut
+        && let Some(member) = member
+        && submitted > 0
+        && missing <= ISO_STOP_SHORTFALL_LIMIT
+        && read_encoder_bridge_terminal_failure(terminal_failure).is_none()
+    {
+        if member.role != source_iso_batch::COMBINED {
+            // Before the FIFO closes, so whoever sees FFmpeg leave sees this.
+            member.store.end_short_at_stop(member.role, submitted);
+        }
+        tracing::warn!(
+            role = member.role,
+            missing_ms = missing.as_millis() as u64,
+            drain_ms = ISO_TERMINAL_VIDEO_DRAIN.as_millis() as u64,
+            "a file's encoder was still behind after Stop; the file ends at its last picture"
+        );
+        return None;
+    }
+    Some(record_encoder_bridge_terminal_failure(
+        terminal_failure,
+        "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
+    ))
 }
 
 struct HeldIsoCompositorFrame {
@@ -3032,6 +3106,7 @@ pub struct EncoderBridgeRecordingSession {
     iso_member: Option<IsoBatchMember>,
     terminal_failure: Arc<StdMutex<Option<String>>>,
     startup_ready: Option<oneshot::Receiver<std::result::Result<(), String>>>,
+    preparation_deadline: Duration,
     /// The writer thread's start-step stamps (#1267), folded into the
     /// session's start timeline once the bridge is ready.
     startup_trace: Arc<BridgeStartupTrace>,
@@ -3092,11 +3167,31 @@ impl EncoderBridgeRecordingSession {
             .and_then(IsoBatchMember::shed_frames)
     }
 
-    /// Plan 200 D1: true for exactly one caller per take after a shed.
-    pub(crate) fn claim_source_iso_shed_report(&self) -> bool {
+    /// Reads [`Self::source_iso_shed_frames`] also after the bridge is reaped.
+    pub(crate) fn source_iso_shed_reader(&self) -> impl Fn() -> Option<u64> + use<> {
+        let member = self.iso_member.clone();
+        move || member.as_ref().and_then(IsoBatchMember::shed_frames)
+    }
+
+    /// W135: once Stop has its boundary, end a separate file that is too far
+    /// behind to reach it ([`shed_late_iso_member_at_stop`]).
+    pub(crate) fn shed_source_iso_if_late_at_stop(&self) {
+        shed_late_iso_member_at_stop(self.iso_member.as_ref(), self.graceful_stop_at.as_deref());
+    }
+
+    /// The computer had no encoder left for this file; the take starts without
+    /// it (plan 279 M7).
+    pub(crate) fn refused_for_encoder_limit(&self) -> bool {
         self.iso_member
             .as_ref()
-            .is_some_and(|member| member.store.claim_shed_report())
+            .is_some_and(|member| member.store.refused(member.role))
+    }
+
+    /// Which member fell too far behind when this file shed, and by how many
+    /// ticks (W135), for the log.
+    pub(crate) fn source_iso_shed_by(&self) -> Option<(usize, u64)> {
+        let member = self.iso_member.as_ref()?;
+        member.store.shed_by(member.role)
     }
 
     /// ISO local output closes on the shared content-clock boundary. Abort and
@@ -3227,7 +3322,7 @@ impl EncoderBridgeRecordingSession {
         read_encoder_bridge_terminal_failure(&self.terminal_failure)
     }
 
-    pub fn startup_trace(&self) -> &BridgeStartupTrace {
+    pub fn startup_trace(&self) -> &Arc<BridgeStartupTrace> {
         &self.startup_trace
     }
 
@@ -3235,7 +3330,7 @@ impl EncoderBridgeRecordingSession {
         let Some(startup_ready) = self.startup_ready.take() else {
             return Ok(());
         };
-        match tokio::time::timeout(Duration::from_secs(4), startup_ready).await {
+        match tokio::time::timeout(self.preparation_deadline, startup_ready).await {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(message))) => bail!(message),
             Ok(Err(_)) => bail!("Encoder bridge stopped before its first frame was ready"),
@@ -3271,6 +3366,7 @@ impl EncoderBridgeRecordingSession {
                 iso_member: None,
                 terminal_failure: Arc::new(StdMutex::new(None)),
                 startup_ready: None,
+                preparation_deadline: PREPARATION_DEADLINE,
                 startup_trace: Arc::default(),
                 bootstrap_reader: StdMutex::new(None),
                 fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -3717,6 +3813,36 @@ struct RecordingStartBarrierState {
     stores: Vec<Option<CompositorFrameStore>>,
     frames: Vec<Option<FedCompositorFrame>>,
     released_at: Option<Instant>,
+    /// Further cameras' files the computer has no encoder for.
+    withdrawn: usize,
+    /// Why a leg could not start. The take has no start then, so the others
+    /// stop waiting and say the same.
+    failed: Option<String>,
+    /// The take's epoch, set when the last leg is ready.
+    epoch: Option<Arc<OnceLock<Instant>>>,
+}
+
+impl RecordingStartBarrierState {
+    fn ensure_none_failed(&self) -> Result<()> {
+        match &self.failed {
+            Some(error) => bail!("{error}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Preparing the take's encoders, and what each further camera's adds: they
+/// open one after the other.
+const PREPARATION_DEADLINE: Duration = Duration::from_secs(4);
+const FURTHER_ENCODER_DEADLINE: Duration = Duration::from_millis(1500);
+
+/// The computer runs no more video encoders at once: `MF_E_UNSUPPORTED_D3D_TYPE`,
+/// which NVIDIA's encoder answers past its session limit, and VideoToolbox's
+/// `kVTVideoEncoderNotAvailableNowErr`.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn is_encoder_session_limit(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_uppercase();
+    text.contains("0XC00D6D76") || text.contains("-12915")
 }
 
 impl RecordingStartBarrier {
@@ -3727,6 +3853,9 @@ impl RecordingStartBarrier {
         track_shift_ms: i32,
         iso_stores: Option<CompositorSourceIsoFrameStores>,
     ) -> Arc<Self> {
+        if let Some(iso) = iso_stores.as_ref() {
+            iso.batches.set_fps(fps);
+        }
         Arc::new(Self {
             participants,
             origin_store,
@@ -3750,11 +3879,14 @@ impl RecordingStartBarrier {
             source_iso_batch::COMBINED
         } else if Arc::ptr_eq(store, &iso.screen) {
             source_iso_batch::SCREEN
-        } else if Arc::ptr_eq(store, &iso.camera) {
-            source_iso_batch::CAMERA
         } else {
-            return None;
-        }; // Dedicated stream encoder is not a local ISO member.
+            // Dedicated stream encoder is not a local ISO member.
+            let place = iso
+                .cameras
+                .iter()
+                .position(|camera| Arc::ptr_eq(store, &camera.store))?;
+            source_iso_batch::CAMERA + place
+        };
         Some(IsoBatchMember {
             store: iso.batches.clone(),
             role,
@@ -3765,13 +3897,146 @@ impl RecordingStartBarrier {
         self.stop_at.clone()
     }
 
+    fn further_cameras(&self) -> usize {
+        let cameras = self.iso_stores.as_ref().map_or(0, |iso| iso.cameras.len());
+        cameras.saturating_sub(1)
+    }
+
+    fn preparation_deadline(&self) -> Duration {
+        PREPARATION_DEADLINE + FURTHER_ENCODER_DEADLINE * self.further_cameras() as u32
+    }
+
+    /// Opens a leg's encoder (plan 279 M7). Where the computer limits how many
+    /// run at once, a further camera's file is the one to go without: it opens
+    /// after every other leg and the cameras before it. Refused for the limit,
+    /// it leaves the take, which starts without it. Any other failure, or any
+    /// other leg's, fails the start.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn open_encoder<T>(
+        &self,
+        member: Option<&IsoBatchMember>,
+        stop: &AtomicBool,
+        open: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let further = member
+            .and_then(|member| member.role.checked_sub(source_iso_batch::CAMERA + 1))
+            .zip(member);
+        let Some((place, member)) = further else {
+            return open().inspect_err(|error| self.fail(error));
+        };
+        let first = self.participants - self.further_cameras() + place;
+        let deadline = Instant::now() + self.preparation_deadline();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            while state.stores.len() + state.withdrawn < first {
+                state.ensure_none_failed()?;
+                anyhow::ensure!(
+                    !stop.load(Ordering::Acquire),
+                    "Recording start barrier was cancelled"
+                );
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "Recording encoder preparation barrier timed out"
+                );
+                (state, _) = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        open().inspect_err(|error| {
+            if is_encoder_session_limit(error) {
+                member.store.refuse(member.role);
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.withdrawn += 1;
+                self.changed.notify_all();
+                if let Err(error) = self.release_when_complete(&mut state) {
+                    tracing::warn!(%error, "the take's other encoders could not start");
+                    state.failed.get_or_insert(format!("{error:#}"));
+                }
+            } else {
+                self.fail(error);
+            }
+        })
+    }
+
+    /// A leg can't start: the others must not wait for it.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    fn fail(&self, error: &anyhow::Error) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.failed.get_or_insert(format!("{error:#}"));
+        self.changed.notify_all();
+    }
+
+    /// Hands every leg its first frame once all of them are ready.
+    fn release_when_complete(&self, state: &mut RecordingStartBarrierState) -> Result<()> {
+        if state.stores.len() + state.withdrawn != self.participants {
+            return Ok(());
+        }
+        state.frames = state
+            .stores
+            .iter()
+            .map(|store| {
+                if let Some(member) = self.member_for(store.as_ref()) {
+                    member
+                        .store
+                        .select(0, member.role, |_| true)
+                        .ok()
+                        .flatten()
+                        .map(fed_iso_frame)
+                } else {
+                    latest_compositor_frame(store.as_ref())
+                }
+            })
+            .collect();
+        tracing::debug!(
+            frames = ?state.frames.iter().map(Option::is_some).collect::<Vec<_>>(),
+            "ISO start barrier full"
+        );
+        anyhow::ensure!(
+            state.frames.iter().all(Option::is_some),
+            "A separate recording encoder has no initial compositor frame"
+        );
+        let released_at = Instant::now();
+        // Retained content comes from the most recent compositor tick.
+        // Every leg uses this same audio origin, even a delayed muxer.
+        let primary = self
+            .origin_store
+            .as_ref()
+            .and_then(|origin| {
+                state.stores.iter().position(|store| {
+                    store
+                        .as_ref()
+                        .is_some_and(|store| Arc::ptr_eq(store, origin))
+                })
+            })
+            .and_then(|index| state.frames[index].as_ref());
+        let origin = primary.map_or(released_at, |frame| {
+            recording_epoch(
+                frame.captured_at,
+                frame
+                    .frame
+                    .metadata
+                    .presentation_at()
+                    .unwrap_or(released_at),
+                Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1))),
+            )
+        });
+        if let Some(epoch) = state.epoch.as_ref() {
+            let _ = epoch.set(origin);
+        }
+        state.released_at = Some(released_at);
+        self.changed.notify_all();
+        Ok(())
+    }
+
     fn prepared(
         &self,
         store: Option<CompositorFrameStore>,
-        epoch: &OnceLock<Instant>,
+        epoch: &Arc<OnceLock<Instant>>,
         stop: &AtomicBool,
     ) -> Result<(Instant, Option<FedCompositorFrame>)> {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + self.preparation_deadline();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let index = state.stores.len();
         tracing::debug!(
@@ -3781,64 +4046,18 @@ impl RecordingStartBarrier {
             "ISO start barrier arrival"
         );
         state.stores.push(store);
-        if state.stores.len() == self.participants {
-            state.frames = state
-                .stores
-                .iter()
-                .map(|store| {
-                    if let Some(member) = self.member_for(store.as_ref()) {
-                        member
-                            .store
-                            .select(0, member.role, |_| true)
-                            .ok()
-                            .flatten()
-                            .map(fed_iso_frame)
-                    } else {
-                        latest_compositor_frame(store.as_ref())
-                    }
-                })
-                .collect();
-            tracing::debug!(
-                frames = ?state.frames.iter().map(Option::is_some).collect::<Vec<_>>(),
-                "ISO start barrier full"
-            );
-            anyhow::ensure!(
-                state.frames.iter().all(Option::is_some),
-                "A separate recording encoder has no initial compositor frame"
-            );
-            let released_at = Instant::now();
-            // Retained content comes from the most recent compositor tick.
-            // Every leg uses this same audio origin, even a delayed muxer.
-            let primary = self
-                .origin_store
-                .as_ref()
-                .and_then(|origin| {
-                    state.stores.iter().position(|store| {
-                        store
-                            .as_ref()
-                            .is_some_and(|store| Arc::ptr_eq(store, origin))
-                    })
-                })
-                .and_then(|index| state.frames[index].as_ref());
-            let origin = primary.map_or(released_at, |frame| {
-                recording_epoch(
-                    frame.captured_at,
-                    frame
-                        .frame
-                        .metadata
-                        .presentation_at()
-                        .unwrap_or(released_at),
-                    Duration::from_secs_f64(1.0 / f64::from(self.fps.max(1))),
-                )
-            });
-            let _ = epoch.set(origin);
-            state.released_at = Some(released_at);
+        state.epoch.get_or_insert_with(|| epoch.clone());
+        self.changed.notify_all();
+        if let Err(error) = self.release_when_complete(&mut state) {
+            state.failed.get_or_insert(format!("{error:#}"));
             self.changed.notify_all();
+            return Err(error);
         }
         loop {
             if let Some(at) = state.released_at {
                 return Ok((at, state.frames[index].take()));
             }
+            state.ensure_none_failed()?;
             anyhow::ensure!(
                 !stop.load(Ordering::Acquire),
                 "Recording start barrier was cancelled"
@@ -3933,6 +4152,11 @@ pub fn start_synthetic_recording_bridge(
         .as_ref()
         .and_then(|barrier| barrier.member_for(frame_store.as_ref()));
     let writer_iso_member = iso_member.clone();
+    let preparation_deadline = start_barrier
+        .as_ref()
+        .map_or(PREPARATION_DEADLINE, |barrier| {
+            barrier.preparation_deadline()
+        });
     let terminal_failure = Arc::new(StdMutex::new(None));
     let (startup_ready_tx, startup_ready_rx) = oneshot::channel();
     let startup_trace = Arc::new(BridgeStartupTrace::default());
@@ -4021,6 +4245,7 @@ pub fn start_synthetic_recording_bridge(
         terminal_failure,
         bootstrap_reader: StdMutex::new(bootstrap_reader),
         startup_ready: Some(startup_ready_rx),
+        preparation_deadline,
         startup_trace,
         fifo_path,
         writer: Some(writer),
@@ -4388,7 +4613,12 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                     }
                 }
             }
-            None => MediaFoundationH264Encoder::new(config),
+            None => match start_barrier.as_ref() {
+                Some(barrier) => barrier.open_encoder(iso_member.as_ref(), &stop, || {
+                    MediaFoundationH264Encoder::new(config)
+                }),
+                None => MediaFoundationH264Encoder::new(config),
+            },
         };
         let encoder = match encoder_result {
             Ok(mut encoder) => {
@@ -4755,7 +4985,12 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         .then(|| stream_uplink_overflow_counter(&session_id));
     #[cfg(target_os = "macos")]
     if video_output.uses_video_toolbox()
-        && let Err(error) = video_toolbox_probe.prepare_session()
+        && let Err(error) = match start_barrier.as_ref() {
+            Some(barrier) => barrier.open_encoder(iso_member.as_ref(), &stop, || {
+                video_toolbox_probe.prepare_session()
+            }),
+            None => video_toolbox_probe.prepare_session(),
+        }
     {
         let error = record_encoder_bridge_terminal_failure(
             &terminal_failure,
@@ -4819,6 +5054,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
     let mut window_started_at = clock_start;
     let mut next_frame_at = clock_start;
     let mut last_fed_sequence: Option<u64> = None;
+    let mut repeats_prime_frame = false;
     let mut last_iso_frame: Option<HeldIsoCompositorFrame> = None;
     #[allow(unused_mut)]
     let mut last_submitted_video_end = 0_u64;
@@ -4953,13 +5189,16 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         let prime_wait_started_at = Instant::now();
         let prime_frame = next_raw_compositor_frame(
             frame_store.as_ref(),
-            first_frame_wait_sequence,
+            // The next one from now: opening the FIFO took a while, and its
+            // timing below counts on a frame that was only just published.
+            initial_bridge_wait_sequence(video_output, frame_store.as_ref()),
             frame_interval + frame_interval,
             byte_len,
         );
         compositor_wait_times_ms.push(prime_wait_started_at.elapsed().as_secs_f64() * 1000.0);
         let submitted_at = Instant::now();
-        let queued_prime = match prime_frame.as_ref() {
+        let clock = RawVideoClock::new(target_fps);
+        let mut queued_prime = match prime_frame.as_ref() {
             Some(frame) => QueuedRawVideoFrame::compositor(frame),
             None => {
                 synthetic_fallback_frames = synthetic_fallback_frames.saturating_add(1);
@@ -4970,6 +5209,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 QueuedRawVideoFrame::synthetic(bytes)
             }
         };
+        queued_prime.ends_on = Some(clock.clone());
         let prime_enqueue = raw_fifo_writer
             .as_ref()
             .expect("raw encoder bridge FIFO writer must be running")
@@ -5063,20 +5303,42 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             return;
         }
         last_output_progress_at = Instant::now();
-        if let Some(frame) = prime_frame {
+        if let Some(frame) = prime_frame.as_ref() {
             last_fed_sequence = Some(frame.sequence);
             let source_age_ms = frame.captured_at.elapsed().as_millis() as u64;
             max_source_to_encode_age_ms = Some(source_age_ms);
             source_to_encode_age_times_ms.push(source_age_ms as f64);
         }
-        // Audio captured while FFmpeg was initialising is pre-roll. Start its
-        // shared epoch only after the complete video prime reached the reader.
-        let _ = video_epoch.set(Instant::now());
+        // Audio captured while FFmpeg was initialising is pre-roll: the shared
+        // epoch waits for the complete video prime to reach the reader, and
+        // counts back by how old the pictures are when FFmpeg takes them.
+        let accepted_at = Instant::now();
+        let stamped_at = clock.stamped_at.get().copied().unwrap_or(accepted_at);
+        let content = prime_frame.as_ref().map(|frame| {
+            let presented_at = frame.frame.metadata.presentation_at();
+            (frame.captured_at, presented_at.unwrap_or(submitted_at))
+        });
+        if let Some((captured_at, presented_at)) = content {
+            let starts = recording_epoch(captured_at, presented_at, frame_interval);
+            startup_trace.set_first_picture_age(presented_at.saturating_duration_since(starts));
+        }
+        let (epoch, first_tick_at, repeats) = raw_prime_timing(content, stamped_at, frame_interval);
+        if video_epoch.set(epoch).is_ok() {
+            tracing::info!(
+                accept_ms = accepted_at.duration_since(submitted_at).as_millis() as u64,
+                epoch_age_ms = stamped_at.saturating_duration_since(epoch).as_millis() as u64,
+                first_tick_ms = first_tick_at
+                    .saturating_duration_since(stamped_at)
+                    .as_millis() as u64,
+                "Recording audio epoch established from the first raw video frame"
+            );
+        }
         sequence = 1;
         frames_in_window = 1;
         window_started_at = Instant::now();
         window_started_bytes = video_toolbox_output_bytes;
-        next_frame_at = window_started_at + frame_interval;
+        next_frame_at = first_tick_at;
+        repeats_prime_frame = repeats;
         first_frame_wait_sequence = None;
         signal_encoder_bridge_startup(&mut startup_ready_tx, Ok(()));
     } else if !video_output.uses_encoded_h264() {
@@ -5133,6 +5395,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 }
             }
         }
+        shed_late_iso_member_at_stop(iso_member.as_ref(), graceful_stop_at.as_deref());
         // Plan 200 D1: a shed separate file drains to its own last tick, even
         // while output pressure keeps it from selecting another frame.
         install_iso_shed_boundary(
@@ -5154,12 +5417,19 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
             ) {
                 IsoTerminalVideoTick::Complete => break,
                 IsoTerminalVideoTick::Continue => {}
-                IsoTerminalVideoTick::TimedOut | IsoTerminalVideoTick::MissingFinalFrame => {
-                    let error = record_encoder_bridge_terminal_failure(
+                tick @ (IsoTerminalVideoTick::TimedOut
+                | IsoTerminalVideoTick::MissingFinalFrame) => {
+                    if let Some(error) = end_iso_video_short_of_stop(
+                        tick,
+                        iso_member.as_ref(),
                         &terminal_failure,
-                        "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
-                    );
-                    terminal_writer_error.get_or_insert(error);
+                        boundary,
+                        epoch,
+                        target_fps,
+                        last_submitted_video_end,
+                    ) {
+                        terminal_writer_error.get_or_insert(error);
+                    }
                     break;
                 }
             }
@@ -5178,20 +5448,21 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 Some(max_deadline_lag_ms.map_or(lag_ms, |current| current.max(lag_ms)));
             late_deadline_ticks = late_deadline_ticks.saturating_add(1);
         }
-        // Plan 200 D1: any batch member falling behind real time sheds the
-        // separate files (never after Stop, which owns its own drain).
+        // Plan 200 D1: any batch member falling behind real time sheds a
+        // separate file (never after Stop, which owns its own drain).
         if let Some(member) = iso_member.as_ref()
             && graceful_stop_at
                 .as_ref()
                 .and_then(|at| at.boundary())
                 .is_none()
             && iso_shed_lag.observe(tick_lag, now)
-            && member.store.shed_separate_files()
+            && let Some(shed) = member.store.shed_for_lag(now)
         {
             tracing::warn!(
+                shed,
                 role = member.role,
                 lag_ms = tick_lag.as_millis() as u64,
-                "separate source files shed so the Combined recording keeps up"
+                "a separate source file was shed so the Combined recording keeps up"
             );
         }
         let tick_plan = plan_bridge_tick(tick_lag, frame_interval);
@@ -5469,6 +5740,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 output_pressure_active = true;
                 output_queue_capacity_pressure_events =
                     output_queue_capacity_pressure_events.saturating_add(1);
+                startup_trace.miss_tick();
                 if recording_pause {
                     output_pre_encode_skipped_frames =
                         output_pre_encode_skipped_frames.saturating_add(1);
@@ -5538,10 +5810,13 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
         };
         let wait_budget = if startup_wait_sequence.is_some() {
             frame_interval + frame_interval
-        } else if tick_plan.skip_fresh_wait {
+        } else if std::mem::take(&mut repeats_prime_frame) || tick_plan.skip_fresh_wait {
             // Behind schedule: feed the latest available frame immediately (a
             // repeat if unchanged) so the absolute schedule converges by
             // emitting honest repeats instead of compressing the timeline.
+            // The tick after the raw prime can be due before the compositor's
+            // next frame: waiting would put every picture a frame ahead of the
+            // sound (`raw_prime_timing`).
             Duration::ZERO
         } else {
             compositor_frame_wait_budget(video_output, consecutive_repeated_frames, frame_interval)
@@ -5668,12 +5943,19 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 ) {
                     IsoTerminalVideoTick::Complete => break,
                     IsoTerminalVideoTick::Continue => {}
-                    IsoTerminalVideoTick::TimedOut | IsoTerminalVideoTick::MissingFinalFrame => {
-                        let error = record_encoder_bridge_terminal_failure(
+                    tick @ (IsoTerminalVideoTick::TimedOut
+                    | IsoTerminalVideoTick::MissingFinalFrame) => {
+                        if let Some(error) = end_iso_video_short_of_stop(
+                            tick,
+                            iso_member.as_ref(),
                             &terminal_failure,
-                            "ISO video did not reach the committed source-clock Stop boundary within its drain deadline",
-                        );
-                        terminal_writer_error.get_or_insert(error);
+                            boundary,
+                            epoch,
+                            target_fps,
+                            last_submitted_video_end,
+                        ) {
+                            terminal_writer_error.get_or_insert(error);
+                        }
                         break;
                     }
                 }
@@ -5835,6 +6117,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                 if consecutive_repeated_frames == 0 {
                     repeated_frame_bursts = repeated_frame_bursts.saturating_add(1);
                 }
+                startup_trace.miss_tick();
                 repeated_fed_frames = repeated_fed_frames.saturating_add(1);
                 consecutive_repeated_frames = consecutive_repeated_frames.saturating_add(1);
                 max_repeated_frame_run = max_repeated_frame_run.max(consecutive_repeated_frames);
@@ -6091,6 +6374,7 @@ fn write_synthetic_recording_frames(params: SyntheticRecordingWriterParams) {
                                                 config.destination.height,
                                                 config.crop,
                                                 config.contain,
+                                                config.pan,
                                                 config.mirror_x,
                                                 config.mask,
                                                 look,
@@ -7332,6 +7616,61 @@ struct QueuedRawVideoFrame {
     payload: RawVideoFramePayload,
     had_metal_target: bool,
     had_metal_export_handle: bool,
+    /// The first frame of a take ends at a boundary of FFmpeg's clock.
+    ends_on: Option<RawVideoClock>,
+}
+
+/// FFmpeg stamps a raw frame as its last byte arrives, by the system clock and
+/// in whole frames: it rounds to the nearest boundary of a grid of `1/fps`. A
+/// first frame that ends halfway between two of them puts every later one a
+/// whole frame off, or now on one and now on the other.
+#[derive(Clone)]
+struct RawVideoClock {
+    fps: u32,
+    /// The boundary the frame ended at.
+    stamped_at: Arc<OnceLock<Instant>>,
+}
+
+impl RawVideoClock {
+    fn new(fps: u32) -> Self {
+        Self {
+            fps: fps.max(1),
+            stamped_at: Arc::default(),
+        }
+    }
+
+    /// How long ago the last boundary was, when the system clock reads `wall`.
+    /// Counted in whole frames of a second: a rounded frame length would be
+    /// seconds off after all the frames since 1970.
+    fn since_boundary(&self, wall: Duration) -> Duration {
+        let parts = wall.as_nanos() * u128::from(self.fps) % 1_000_000_000;
+        Duration::from_nanos((parts / u128::from(self.fps)) as u64)
+    }
+
+    fn since_boundary_now(&self) -> Duration {
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        self.since_boundary(wall.unwrap_or_default())
+    }
+
+    fn frame(&self) -> Duration {
+        Duration::from_secs_f64(1.0 / f64::from(self.fps))
+    }
+
+    fn wait_for_boundary(&self) {
+        thread::sleep(self.frame().saturating_sub(self.since_boundary_now()));
+    }
+
+    /// The frame has just ended.
+    fn stamp(&self) {
+        let (now, since) = (Instant::now(), self.since_boundary_now());
+        let next = self.frame().saturating_sub(since);
+        let boundary = if since <= next {
+            now.checked_sub(since).unwrap_or(now)
+        } else {
+            now + next
+        };
+        let _ = self.stamped_at.set(boundary);
+    }
 }
 
 impl QueuedRawVideoFrame {
@@ -7340,6 +7679,7 @@ impl QueuedRawVideoFrame {
             payload: RawVideoFramePayload::Compositor(frame.frame.clone()),
             had_metal_target: frame.has_metal_iosurface_target,
             had_metal_export_handle: frame.has_metal_export_handle,
+            ends_on: None,
         }
     }
 
@@ -7348,6 +7688,7 @@ impl QueuedRawVideoFrame {
             payload: RawVideoFramePayload::Synthetic(bytes),
             had_metal_target: false,
             had_metal_export_handle: false,
+            ends_on: None,
         }
     }
 
@@ -7638,15 +7979,30 @@ fn run_raw_video_fifo_writer_loop_with_receiver_and_progress<W, F>(
         // misalign every following YUV plane and can corrupt the final file.
         // Finish the in-flight frame; closing the queue prevents any new work
         // from being admitted during stop.
-        match write_all_until(
-            &mut sink,
-            frame.bytes(),
-            &stop,
-            deadline,
-            budget.stall_tolerance,
-            budget.hard_timeout,
-            false,
-        ) {
+        let mut write = |bytes: &[u8], deadline| {
+            write_all_until(
+                &mut sink,
+                bytes,
+                &stop,
+                deadline,
+                budget.stall_tolerance,
+                budget.hard_timeout,
+                false,
+            )
+        };
+        let written = match (&frame.ends_on, frame.bytes().split_last()) {
+            (Some(clock), Some((last, bytes))) => write(bytes, deadline).and_then(|()| {
+                clock.wait_for_boundary();
+                write(
+                    std::slice::from_ref(last),
+                    Instant::now() + budget.stall_tolerance,
+                )?;
+                clock.stamp();
+                Ok(())
+            }),
+            _ => write(frame.bytes(), deadline),
+        };
+        match written {
             Ok(()) => {
                 let had_metal_target = frame.had_metal_target;
                 let had_metal_export_handle = frame.had_metal_export_handle;
@@ -9632,6 +9988,51 @@ pub(crate) fn recording_epoch(
         .unwrap_or(presented_at)
 }
 
+/// Audio sample zero for raw frames, and when the frame after the first is due.
+///
+/// `stamped_at` is when the first frame ended, on a boundary of FFmpeg's clock
+/// ([`RawVideoClock`]): PTS zero. The frame after it gets the next boundary's
+/// time if it arrives less than half a frame before or after that. So its tick
+/// comes as early as it may, which leaves a slow write the most time, and a
+/// quarter of a frame or more from the compositor's frames on both sides:
+/// nearer to one, a little jitter would decide which picture is shown.
+///
+/// `content` is when the first picture was captured and presented (see
+/// `recording_epoch`). The compositor goes on from there, so it says how old the
+/// picture of that next tick is, and the sound starts one frame before it. The
+/// last value says that the next tick shows the first picture again: it comes
+/// before the compositor's next one and must not wait for it.
+fn raw_prime_timing(
+    content: Option<(Instant, Instant)>,
+    stamped_at: Instant,
+    frame_interval: Duration,
+) -> (Instant, Instant, bool) {
+    let next_stamp = stamped_at + frame_interval;
+    let Some((captured_at, presented_at)) = content else {
+        return (stamped_at, next_stamp, false);
+    };
+    let quarter = frame_interval / 4;
+    let earliest = next_stamp - quarter * 3 / 2;
+    let frame = frame_interval.as_nanos().max(1);
+    let past = |at: Instant| at.saturating_duration_since(presented_at).as_nanos();
+    let after = Duration::from_nanos((past(earliest) % frame) as u64);
+    let wait = if after < quarter {
+        quarter - after
+    } else if after > quarter * 3 {
+        frame_interval + quarter - after
+    } else {
+        Duration::ZERO
+    };
+    let first_tick_at = earliest + wait;
+    let pictures = Duration::from_nanos((past(first_tick_at) / frame * frame) as u64);
+    let shown = recording_epoch(captured_at, presented_at, frame_interval) + pictures;
+    (
+        shown.checked_sub(frame_interval).unwrap_or(shown),
+        first_tick_at,
+        pictures.is_zero(),
+    )
+}
+
 fn latest_compositor_frame(
     frame_store: Option<&CompositorFrameStore>,
 ) -> Option<FedCompositorFrame> {
@@ -9954,7 +10355,7 @@ fn is_ffmpeg_error_line(line: &str) -> bool {
 // stream): say so while there is still time to act, like the mic-silent
 // warning. Pure decision core; the diagnostics consumer drives it.
 
-const RECORDING_DEGRADED_FPS_RATIO: f64 = 0.8;
+pub(crate) const RECORDING_DEGRADED_FPS_RATIO: f64 = 0.8;
 const RECORDING_DEGRADED_HOLD_MS: u128 = 5_000;
 
 #[derive(Default)]
@@ -11501,6 +11902,7 @@ mod tests {
             iso_member: None,
             terminal_failure: Arc::new(StdMutex::new(None)),
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -11806,6 +12208,7 @@ mod tests {
             iso_member: None,
             terminal_failure,
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -12028,6 +12431,7 @@ mod tests {
             iso_member: None,
             terminal_failure,
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: PathBuf::from("/nonexistent-test-fifo"),
@@ -14093,6 +14497,114 @@ mod tests {
         }
     }
 
+    /// Runs the drain's end as the writer does and answers the file's failure,
+    /// and the frames its supervisor reads when it ends early.
+    fn end_file_short_of_stop(
+        role: usize,
+        attempted: u64,
+        submitted: u64,
+        stop_ms: u64,
+        encoder_error: Option<&str>,
+    ) -> (Option<String>, Option<u64>) {
+        let epoch = Instant::now();
+        let boundary = epoch + Duration::from_millis(stop_ms);
+        let member = IsoBatchMember {
+            store: Arc::new(SourceIsoBatchStore::default()),
+            role,
+        };
+        let terminal_failure = Arc::new(StdMutex::new(encoder_error.map(str::to_owned)));
+        let tick = iso_terminal_video_tick(
+            boundary,
+            epoch,
+            30,
+            attempted,
+            submitted,
+            boundary + ISO_TERMINAL_VIDEO_DRAIN,
+        );
+        let answered = end_iso_video_short_of_stop(
+            tick,
+            Some(&member),
+            &terminal_failure,
+            boundary,
+            epoch,
+            30,
+            submitted,
+        );
+        let recorded = read_encoder_bridge_terminal_failure(&terminal_failure);
+        assert_eq!(answered, recorded, "the session reads the recorded failure");
+        (recorded, member.shed_frames())
+    }
+
+    fn end_short_of_stop(
+        role: usize,
+        attempted: u64,
+        submitted: u64,
+        stop_ms: u64,
+        encoder_error: Option<&str>,
+    ) -> Option<String> {
+        end_file_short_of_stop(role, attempted, submitted, stop_ms, encoder_error).0
+    }
+
+    #[test]
+    fn a_main_recording_that_is_slow_at_stop_ends_at_its_last_picture() {
+        let combined = source_iso_batch::COMBINED;
+        // Hosted Mac takes: one picture of 125 missing, and 0.37 s missing.
+        assert_eq!(end_short_of_stop(combined, 124, 124, 4_137, None), None);
+        assert_eq!(end_short_of_stop(combined, 48, 48, 1_967, None), None);
+        // Up to the limit, at the end of a longer take.
+        assert_eq!(end_short_of_stop(combined, 240, 240, 10_000, None), None);
+    }
+
+    #[test]
+    fn a_main_recording_that_is_really_short_still_fails() {
+        let combined = source_iso_batch::COMBINED;
+        // More than 2 s missing: the encoder stopped long before Stop.
+        assert!(end_short_of_stop(combined, 239, 239, 10_000, None).is_some());
+        // No picture at all, however short the take.
+        assert!(end_short_of_stop(combined, 0, 0, 300, None).is_some());
+        // The encoder's own error is the take's error.
+        assert_eq!(
+            end_short_of_stop(combined, 124, 124, 4_137, Some("encoder error")).as_deref(),
+            Some("encoder error")
+        );
+        // The last picture was tried and refused.
+        assert!(end_short_of_stop(combined, 125, 124, 4_137, None).is_some());
+    }
+
+    #[test]
+    fn a_separate_file_that_is_slow_at_stop_ends_early_at_its_last_picture() {
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            for (kept, stop_ms) in [(124, 4_137), (48, 1_967), (240, 10_000)] {
+                assert_eq!(
+                    end_file_short_of_stop(role, kept, kept, stop_ms, None),
+                    (None, Some(kept))
+                );
+            }
+        }
+        // The main recording ends short too, but it is never a shed file.
+        assert_eq!(
+            end_file_short_of_stop(source_iso_batch::COMBINED, 124, 124, 4_137, None),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_separate_file_that_is_really_short_still_fails() {
+        for role in [source_iso_batch::SCREEN, source_iso_batch::CAMERA] {
+            for (attempted, submitted, stop_ms, error) in [
+                (239, 239, 10_000, None),
+                (0, 0, 300, None),
+                (124, 124, 4_137, Some("encoder error")),
+                (125, 124, 4_137, None),
+            ] {
+                let (failure, kept) =
+                    end_file_short_of_stop(role, attempted, submitted, stop_ms, error);
+                assert!(failure.is_some());
+                assert_eq!(kept, None, "a failed file is no shed one");
+            }
+        }
+    }
+
     #[test]
     fn source_iso_stop_boundary_is_shared_and_preserves_earlier_removal() {
         let global = Arc::new(OnceLock::new());
@@ -14143,6 +14655,15 @@ mod tests {
             Duration::from_millis(900),
             start + Duration::from_millis(800) + ISO_SHED_LAG_HOLD
         ));
+        // The file it cost was enough: the lag shrinks and no other one goes.
+        let shed_at = start + Duration::from_millis(800) + ISO_SHED_LAG_HOLD;
+        assert!(!watch.observe(Duration::from_millis(600), shed_at + ISO_SHED_LAG_HOLD));
+        // It was not: the lag stays where it is.
+        assert!(watch.observe(Duration::from_millis(600), shed_at + ISO_SHED_LAG_HOLD * 2));
+        // A spike that settles above the line is pressure from the start.
+        let mut settles = IsoShedLagWatch::default();
+        assert!(!settles.observe(Duration::from_millis(500), start));
+        assert!(settles.observe(Duration::from_millis(440), start + ISO_SHED_LAG_HOLD));
         // Exactly 250 ms is not over the line.
         let mut edge = IsoShedLagWatch::default();
         assert!(!edge.observe(ISO_SHED_LAG, start));
@@ -14164,7 +14685,11 @@ mod tests {
             vec![0; 6],
         );
         let frame = frames.latest();
-        assert!(store.publish(store.membership(), 7, [frame.clone(), frame.clone(), frame]));
+        assert!(store.publish(
+            store.membership(),
+            7,
+            std::array::from_fn(|_| frame.clone())
+        ));
         for role in [
             source_iso_batch::COMBINED,
             source_iso_batch::SCREEN,
@@ -14189,7 +14714,10 @@ mod tests {
             30
         ));
         assert_eq!(stop_at.boundary(), None);
-        assert!(store.shed_separate_files());
+        assert_eq!(
+            store.shed_for_lag(Instant::now()),
+            Some(source_iso_batch::CAMERA)
+        );
         assert!(!camera.active());
         // No epoch yet, or no graceful boundary: never a shed install.
         assert!(!install_iso_shed_boundary(
@@ -14215,6 +14743,71 @@ mod tests {
         // terminal check completes once that frame was submitted.
         assert_eq!(
             iso_terminal_video_tick(boundary, epoch, 30, 1, 1, Instant::now()),
+            IsoTerminalVideoTick::Complete
+        );
+        // W135: Stop with Camera 20 ticks late, more than the drain can encode.
+        // It ends at its own last tick, and that is a complete file.
+        let store = Arc::new(SourceIsoBatchStore::default());
+        store.set_fps(30);
+        let camera = IsoBatchMember {
+            store: store.clone(),
+            role: source_iso_batch::CAMERA,
+        };
+        for index in 0..=20 {
+            frames.publish_with_metadata(
+                index + 8,
+                2,
+                2,
+                CompositorPixelFormat::yuv420p_cpu_buffer(),
+                CompositorFrameExportHandle::default().with_presentation_time(at),
+                at,
+                vec![0; 6],
+            );
+            let frame = frames.latest();
+            assert!(store.publish(
+                store.membership(),
+                index + 8,
+                std::array::from_fn(|_| frame.clone())
+            ));
+            for role in [
+                source_iso_batch::COMBINED,
+                source_iso_batch::SCREEN,
+                source_iso_batch::CAMERA,
+            ] {
+                if role != source_iso_batch::CAMERA || index == 0 {
+                    store.select(index, role, |_| true).unwrap();
+                }
+            }
+        }
+        let stop_at = IsoVideoStopBoundary {
+            local: StdMutex::new(None),
+            global: Arc::new(OnceLock::new()),
+        };
+        shed_late_iso_member_at_stop(Some(&camera), Some(&stop_at));
+        assert!(camera.active(), "no Stop yet");
+        let stop = epoch + Duration::from_millis(700);
+        stop_at.global.set(stop).unwrap();
+        // Before the fix this was the drain: one frame of 21 after 250 ms.
+        assert_eq!(
+            iso_terminal_video_tick(stop, epoch, 30, 1, 1, stop + ISO_TERMINAL_VIDEO_DRAIN),
+            IsoTerminalVideoTick::TimedOut
+        );
+        shed_late_iso_member_at_stop(Some(&camera), Some(&stop_at));
+        assert!(install_iso_shed_boundary(
+            Some(&camera),
+            Some(&stop_at),
+            Some(epoch),
+            30
+        ));
+        assert_eq!(
+            iso_terminal_video_tick(
+                stop_at.boundary().unwrap(),
+                epoch,
+                30,
+                1,
+                1,
+                stop + ISO_TERMINAL_VIDEO_DRAIN
+            ),
             IsoTerminalVideoTick::Complete
         );
         // Combined never installs a shed boundary.
@@ -14245,6 +14838,7 @@ mod tests {
             iso_member: None,
             terminal_failure: terminal_failure.clone(),
             startup_ready: None,
+            preparation_deadline: PREPARATION_DEADLINE,
             startup_trace: Arc::default(),
             bootstrap_reader: StdMutex::new(None),
             fifo_path: std::env::temp_dir().join(format!(
@@ -15653,6 +16247,174 @@ mod tests {
         assert_eq!(primary_frame.unwrap().sequence, 7);
     }
 
+    /// W135: on every busy Mac the Screen and Camera files ended after 1 to 8
+    /// pictures, because one encoder paused for about 100 ms at the start. The
+    /// take's own start barrier must let it catch up.
+    #[test]
+    fn source_iso_take_survives_one_encoder_pausing_at_its_start() {
+        let primary = Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = crate::compositor::SourceIsoCameraLeg {
+            camera_id: "camera:1".into(),
+            size: (4, 4),
+        };
+        let iso = CompositorSourceIsoFrameStores::new(true, vec![leg]);
+        let (screen, camera) = (iso.screen.clone(), iso.cameras[0].store.clone());
+        let batches = iso.batches.clone();
+        let _barrier = RecordingStartBarrier::new(3, Some(primary.clone()), 30, 0, Some(iso));
+        let at = Instant::now();
+        let clock = |index: u64, now: Instant| {
+            IsoCompositorContentClock::for_tick(at, index + 1, 30, now, true, now)
+        };
+        let read = |role: usize, index: u64| {
+            let now = Instant::now();
+            let member = IsoBatchMember {
+                store: batches.clone(),
+                role,
+            };
+            poll_iso_completed_batch(
+                &member,
+                index,
+                clock(index, now),
+                &AtomicBool::new(false),
+                |_| now,
+            )
+            .map(|frame| frame.map(|frame| frame.sequence))
+        };
+        let roles = [
+            source_iso_batch::COMBINED,
+            source_iso_batch::SCREEN,
+            source_iso_batch::CAMERA,
+        ];
+        for index in 0..=4 {
+            let frames = [&primary, &screen, &camera].map(|store| {
+                publish_test_compositor_frame(store, index + 1, 4, 4, &[0; 24]);
+                store.lock().unwrap().latest()
+            });
+            let frames = std::array::from_fn(|role| frames.get(role).cloned().flatten());
+            assert!(batches.publish(batches.membership(), index + 1, frames));
+            for role in roles {
+                // The Camera encoder stands still after its first picture.
+                if role != source_iso_batch::CAMERA || index == 0 {
+                    assert_eq!(read(role, index), Ok(Some(index + 1)));
+                }
+            }
+        }
+        for index in 1..=4 {
+            let sequence = read(source_iso_batch::CAMERA, index);
+            assert!(
+                matches!(sequence, Ok(Some(4 | 5))),
+                "the Camera file ended at picture {index}: {sequence:?}"
+            );
+        }
+        assert_eq!(batches.membership().active[..3], [true; 3]);
+        assert_eq!(batches.shed_frames(source_iso_batch::SCREEN), None);
+    }
+
+    /// Plan 279 M7: a computer that runs three encoders at once keeps the
+    /// Screen file and the first camera's; the take starts without the others.
+    #[test]
+    fn only_a_further_cameras_file_goes_without_an_encoder() {
+        const LIMIT: &str = "no encoder: The type is unsupported. (0xC00D6D76)";
+        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = |number| crate::compositor::SourceIsoCameraLeg {
+            camera_id: format!("camera:{number}"),
+            size: (4, 4),
+        };
+        let combined = make_store();
+        let iso = CompositorSourceIsoFrameStores::new(true, vec![leg(1), leg(2), leg(3)]);
+        let stores = [combined.clone(), iso.screen.clone()]
+            .into_iter()
+            .chain(iso.cameras.iter().map(|camera| camera.store.clone()))
+            .collect::<Vec<_>>();
+        for store in &stores {
+            publish_test_compositor_frame(store, 7, 4, 4, &[42; 24]);
+        }
+        let membership = iso.batches.membership();
+        assert!(iso.batches.publish(
+            membership,
+            7,
+            std::array::from_fn(|role| stores.get(role)?.lock().unwrap().latest()),
+        ));
+        let barrier = RecordingStartBarrier::new(5, Some(combined), 30, 0, Some(iso.clone()));
+        let epoch = Arc::new(OnceLock::new());
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The cameras' threads first: the order they start in must not matter.
+        let workers: Vec<_> = stores
+            .iter()
+            .rev()
+            .map(|store| {
+                let (barrier, epoch) = (barrier.clone(), epoch.clone());
+                let (running, store) = (running.clone(), store.clone());
+                std::thread::spawn(move || -> Result<u64> {
+                    let stop = AtomicBool::new(false);
+                    let member = barrier.member_for(Some(&store));
+                    barrier.open_encoder(member.as_ref(), &stop, || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        let before = running.fetch_add(1, Ordering::SeqCst);
+                        anyhow::ensure!(before < 3, LIMIT);
+                        Ok(())
+                    })?;
+                    let (_, frame) = barrier.prepared(Some(store), &epoch, &stop)?;
+                    Ok(frame.context("a first frame")?.sequence)
+                })
+            })
+            .collect();
+        let mut started: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap().ok())
+            .collect();
+        started.reverse();
+        assert_eq!(started, [Some(7), Some(7), Some(7), None, None]);
+        assert!(epoch.get().is_some());
+        let active = iso.batches.membership().active;
+        assert_eq!(active, [true, true, true, false, false, false]);
+        assert!(iso.batches.refused(source_iso_batch::CAMERA + 1));
+        assert!(!iso.batches.refused(source_iso_batch::CAMERA));
+        // It never recorded, so it is no shed.
+        assert_eq!(iso.batches.shed_frames(source_iso_batch::CAMERA + 1), None);
+    }
+
+    /// A leg that can't start ends the wait of the others at once, with its own
+    /// words, wherever it is in the order.
+    #[test]
+    fn a_leg_that_cannot_start_ends_the_wait_of_the_others() {
+        let make_store = || Arc::new(StdMutex::new(crate::frame_store::FrameStore::new(2)));
+        let leg = |number| crate::compositor::SourceIsoCameraLeg {
+            camera_id: format!("camera:{number}"),
+            size: (4, 4),
+        };
+        for failing in 0..4 {
+            let combined = make_store();
+            let iso = CompositorSourceIsoFrameStores::new(true, vec![leg(1), leg(2)]);
+            let stores = [combined.clone(), iso.screen.clone()]
+                .into_iter()
+                .chain(iso.cameras.iter().map(|camera| camera.store.clone()));
+            let barrier = RecordingStartBarrier::new(4, Some(combined), 30, 0, Some(iso.clone()));
+            let started_at = Instant::now();
+            let workers: Vec<_> = stores
+                .enumerate()
+                .map(|(place, store)| {
+                    let barrier = barrier.clone();
+                    std::thread::spawn(move || -> Result<()> {
+                        let stop = AtomicBool::new(false);
+                        let member = barrier.member_for(Some(&store));
+                        barrier.open_encoder(member.as_ref(), &stop, || {
+                            anyhow::ensure!(place != failing, "the driver is gone");
+                            Ok(())
+                        })?;
+                        barrier.prepared(Some(store), &Arc::new(OnceLock::new()), &stop)?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            for worker in workers {
+                let error = worker.join().unwrap().expect_err("the take cannot start");
+                assert_eq!(error.to_string(), "the driver is gone");
+            }
+            assert!(started_at.elapsed() < Duration::from_secs(2));
+        }
+    }
+
     #[test]
     fn compositor_presentation_time_survives_encoder_frame_handoff() {
         let store = Arc::new(std::sync::Mutex::new(crate::frame_store::FrameStore::new(
@@ -15872,6 +16634,98 @@ mod tests {
         // A frame stamped after its composition start is not moved earlier.
         let later = presented + Duration::from_millis(3);
         assert_eq!(recording_epoch(later, presented, tick), later);
+    }
+
+    #[test]
+    fn a_raw_recordings_sound_starts_with_its_first_picture() {
+        let ms = Duration::from_millis;
+        let tick = ms(40);
+        let start = Instant::now() + ms(1_000);
+        // However long FFmpeg took to open, and wherever its clock's frames are
+        // between the compositor's: from the moment the first one is shown.
+        for stamped in (0..400).map(|step| start + ms(step)) {
+            let (epoch, first_tick_at, repeats) =
+                raw_prime_timing(Some((start - ms(30), start)), stamped, tick);
+            let mut fed = 0;
+            for n in 1..=100_u32 {
+                // Every write a little late, the compositor early or late.
+                let (late, jitter) = (ms(u64::from(n % 5)), ms(u64::from(n * 7 % 11)));
+                let mut ticked = first_tick_at + tick * (n - 1) + late;
+                // Its frames come up to 5 ms early or late.
+                let shown = (ticked + ms(5)).saturating_duration_since(start + jitter);
+                let mut picture = (shown.as_nanos() / tick.as_nanos()) as u32;
+                // `next_compositor_frame` waits for one it has not fed yet.
+                if picture == fed && !(n == 1 && repeats) {
+                    picture += 1;
+                    ticked = start + tick * picture;
+                }
+                fed = picture;
+                let stamp = ((ticked + tick / 2).duration_since(stamped).as_nanos()
+                    / tick.as_nanos()) as u32;
+                assert_eq!(stamp, n, "FFmpeg's time, in frames");
+                let captured = start - ms(30) + tick * picture;
+                assert_eq!(captured.duration_since(epoch), tick * n, "its sound");
+            }
+        }
+        // A screen still for seconds is current when the compositor shows it.
+        let still = Some((start - ms(9_000), start));
+        assert_eq!(
+            raw_prime_timing(still, start, tick),
+            (start - ms(60), start + ms(25), true)
+        );
+        // A synthetic frame has no age.
+        assert_eq!(
+            raw_prime_timing(None, start, tick),
+            (start, start + tick, false)
+        );
+    }
+
+    #[test]
+    fn a_takes_first_raw_frame_ends_on_ffmpegs_clock() {
+        let clock = RawVideoClock::new(30);
+        // As FFmpeg counts: microseconds since 1970, times 30.
+        let boundary = Duration::from_secs(1_798_000_000) + Duration::from_nanos(33_333_334);
+        assert_eq!(clock.since_boundary(boundary).as_micros(), 0);
+        let later = clock.since_boundary(boundary + Duration::from_millis(20));
+        assert_eq!(later.as_millis(), 20);
+
+        let written = Arc::new(StdMutex::new(Vec::new()));
+        struct Sink(Arc<StdMutex<Vec<(Instant, usize)>>>);
+        impl StdWrite for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().push((Instant::now(), bytes.len()));
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (frames, frame_rx) = std_mpsc::channel();
+        let (result_tx, results) = std_mpsc::sync_channel(2);
+        let mut first = QueuedRawVideoFrame::synthetic(vec![1; 8]);
+        first.ends_on = Some(clock.clone());
+        frames.send(first).unwrap();
+        frames
+            .send(QueuedRawVideoFrame::synthetic(vec![2; 8]))
+            .unwrap();
+        drop(frames);
+        run_raw_video_fifo_writer_loop(
+            Sink(written.clone()),
+            frame_rx,
+            result_tx,
+            Arc::default(),
+            Arc::default(),
+            EncoderBridgeOutputRole::Recording,
+        );
+        assert_eq!(results.iter().count(), 2);
+        let written = written.lock().unwrap();
+        let sizes: Vec<_> = written.iter().map(|(_, size)| *size).collect();
+        assert_eq!(sizes, [7, 1, 8], "only the first frame waits");
+        let stamped_at = *clock.stamped_at.get().unwrap();
+        let since = clock.since_boundary_now();
+        let whole = (stamped_at.elapsed().saturating_sub(since)).as_secs_f64() * 30.0;
+        assert!((whole - whole.round()).abs() < 0.1, "{whole} frames");
+        assert!(written[1].0 >= written[0].0);
     }
 
     #[test]

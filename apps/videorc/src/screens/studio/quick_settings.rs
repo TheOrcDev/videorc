@@ -13,7 +13,7 @@ use gpui::{
 };
 use tokio::sync::watch;
 use videorc_app_core::chat::LiveChat;
-use videorc_app_core::chat::store::DeliveryCursor;
+use videorc_app_core::chat::view::{ChatSeenMark, chat_new_since_seen};
 use videorc_app_core::desktop::permissions::PermissionPlatform;
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::HealthTelemetry;
@@ -24,7 +24,7 @@ use videorc_app_core::studio::camera_background_frames::{
 use videorc_app_core::studio::camera_background_view::{
     CHOOSE_IMAGE_DESCRIPTION, CHOOSE_IMAGE_EMPTY, CHOOSE_IMAGE_TITLE, ChoiceId, ChoicesInput,
     DONE_LABEL, LABEL as BACKGROUND_LABEL, OPEN_IMAGES_LABEL, POPOVER_IMAGES, background_for,
-    background_for_choice, choices, images_picked_first,
+    background_for_choice, choices, effects_lock, images_picked_first,
 };
 use videorc_app_core::studio::live_sources::{SwitchStatusLine, copy as live_copy};
 use videorc_app_core::studio::room_frames::{FrameCursor, FramePoll};
@@ -50,7 +50,9 @@ use videorc_kit::tokens::{Theme, size, text};
 
 use super::background::{image_tiles, picker_body, thumbnail};
 use super::transport::{AppStudio, OpenPage};
+use crate::app::shell::until_next_clock_tick;
 use crate::screens::chat_media::release_render_image;
+use crate::screens::stream_manager::window as stream_manager;
 
 /// Indent under the Camera row (`pl-9.5` ≈ 38 px).
 const FOOTER_INDENT_PX: f32 = 38.;
@@ -93,22 +95,44 @@ fn fill_select(id: &'static str, picker: &PickerView, disabled: bool) -> Select 
     select
 }
 
+/// What the Chat row reads of the chat. The chat itself is never kept here:
+/// a second holder makes every message copy the whole list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChatDoor {
+    has_chat: bool,
+    new_count: usize,
+}
+
+impl ChatDoor {
+    /// `useChatNewCount`: nothing is new while the Stream Manager shows it.
+    fn of(chat: &LiveChat, seen: Option<&ChatSeenMark>, showing: bool) -> Self {
+        Self {
+            has_chat: chat.session_id.is_some() && !chat.providers.is_empty(),
+            new_count: if showing {
+                0
+            } else {
+                chat_new_since_seen(chat, seen)
+            },
+        }
+    }
+
+    /// Only the number grew: that can wait for the clock.
+    fn only_more_than(self, before: Self) -> bool {
+        self.has_chat == before.has_chat && self.new_count > before.new_count
+    }
+}
+
 fn section_view(
     snapshot: &StudioSnapshot,
     telemetry: &HealthTelemetry,
-    chat: &LiveChat,
-    door_cursor: DeliveryCursor,
+    door: ChatDoor,
 ) -> SourcesSectionView {
-    let chat_on_air = session_is_live(&snapshot.session.status)
-        && chat.session_id.is_some()
-        && !chat.providers.is_empty();
-    let chat_new_count = chat.delivery.progress(Some(door_cursor)).count;
     SourcesSectionView::from_snapshot(
         snapshot,
         telemetry,
         &SourcesExtras {
-            chat_on_air,
-            chat_new_count,
+            chat_on_air: session_is_live(&snapshot.session.status) && door.has_chat,
+            chat_new_count: door.new_count,
             images: &camera_images(&snapshot.background_registry),
             platform: Some(runtime_platform()),
         },
@@ -172,7 +196,7 @@ struct ViewerFeed {
 }
 
 /// One poll, read off the main thread: a new frame is decoded there.
-pub(super) enum ViewerPoll {
+pub(crate) enum ViewerPoll {
     Frame(FrameCursor, Arc<RenderImage>),
     /// No camera frame: back to the pick's picture.
     Empty,
@@ -180,7 +204,7 @@ pub(super) enum ViewerPoll {
 }
 
 /// The poll's BMP as a picture GPUI draws (BGRA, mirrored like the outputs).
-pub(super) fn viewer_poll(poll: FramePoll, mirror: bool) -> ViewerPoll {
+pub(crate) fn viewer_poll(poll: FramePoll, mirror: bool) -> ViewerPoll {
     match poll {
         FramePoll::Frame { cursor, bmp } => bgra_from_bmp(&bmp, mirror)
             .and_then(|frame| image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels))
@@ -201,8 +225,12 @@ pub struct QuickSettingsSection {
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     view: SourcesSectionView,
-    chat: LiveChat,
-    door_cursor: DeliveryCursor,
+    door: ChatDoor,
+    /// The newest message when the Stream Manager last came or went; none
+    /// before that.
+    seen: Option<ChatSeenMark>,
+    /// The Stream Manager is on screen.
+    showing: bool,
     popover_open: bool,
     /// The popover's live picture: there only while the popover is drawn.
     viewer: Option<ViewerFeed>,
@@ -222,38 +250,64 @@ impl QuickSettingsSection {
         mut live_chat: watch::Receiver<LiveChat>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let chat = live_chat.borrow().clone();
         let health = telemetry.borrow().clone();
-        let door_cursor = DeliveryCursor {
-            generation: chat.delivery.generation,
-            sequence: 0,
-            loss: chat.delivery.loss,
-        };
+        let showing = stream_manager::showing(cx);
+        let door = ChatDoor::of(&live_chat.borrow_and_update(), None, showing);
+        stream_manager::on_showing(cx, |section, cx| {
+            let showing = stream_manager::showing(cx);
+            if section.showing != showing {
+                section.showing = showing;
+                section.mark_seen(cx);
+            }
+        });
         let snap = snapshot.borrow().clone();
-        let view = section_view(&snap, &health, &chat, door_cursor);
+        let view = section_view(&snap, &health, door);
+        crate::cameras::on_background_limits(cx, |_, cx| cx.notify());
         cx.spawn(async move |this, cx| {
+            // A number that grew moves with the on-air clock, which draws the
+            // window once a second anyway: moved with every message, a busy
+            // chat drew it ten times a second.
+            let mut clock: Option<Task<()>> = None;
             loop {
-                let (open, chat_changed) = tokio::select! {
-                    changed = snapshot.changed() => (changed.is_ok(), false),
-                    changed = telemetry.changed() => (changed.is_ok(), false),
-                    changed = live_chat.changed() => (changed.is_ok(), true),
+                let clock_turns = async {
+                    match clock.as_mut() {
+                        Some(turn) => turn.await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let (open, chat_changed, turned) = tokio::select! {
+                    changed = snapshot.changed() => (changed.is_ok(), false, false),
+                    changed = telemetry.changed() => (changed.is_ok(), false, false),
+                    changed = live_chat.changed() => (changed.is_ok(), true, false),
+                    () = clock_turns => (true, true, true),
                 };
                 if !open {
                     break;
                 }
+                if turned {
+                    clock = None;
+                }
                 // The telemetry wakes this ~12 times a second at idle: read
                 // the snapshot and the telemetry through borrows (no deep
-                // clones; nothing awaits while they are held), and copy the
+                // clones; nothing awaits while they are held), and count the
                 // chat only when it is what changed.
                 let alive = this.update(cx, |section, cx| {
                     if chat_changed {
-                        section.chat = live_chat.borrow_and_update().clone();
+                        let chat = live_chat.borrow_and_update();
+                        let door = ChatDoor::of(&chat, section.seen.as_ref(), section.showing);
+                        if turned || !door.only_more_than(section.door) {
+                            section.door = door;
+                        } else if clock.is_none() {
+                            let started_at = snapshot.borrow().session.status.started_at.clone();
+                            let wait =
+                                until_next_clock_tick(started_at.as_deref(), chrono::Utc::now());
+                            clock = Some(cx.background_executor().timer(wait));
+                        }
                     }
                     let next = section_view(
                         &snapshot.borrow_and_update(),
                         &telemetry.borrow_and_update(),
-                        &section.chat,
-                        section.door_cursor,
+                        section.door,
                     );
                     if section.view != next {
                         if next.camera.background.is_none() && section.popover_open {
@@ -278,8 +332,9 @@ impl QuickSettingsSection {
             studio,
             runtime,
             view,
-            chat,
-            door_cursor,
+            door,
+            seen: None,
+            showing,
             popover_open: false,
             viewer: None,
             viewer_seen: false,
@@ -418,6 +473,8 @@ impl QuickSettingsSection {
         let current = background_for(
             snapshot.settings.studio.get("cameraBackgrounds"),
             camera_id.as_deref(),
+            snapshot.settings.capture.camera_name.as_deref(),
+            &snapshot.sources.devices.devices,
         );
         let next = background_for_choice(&current, &choice);
         let studio = self.studio.clone();
@@ -428,11 +485,21 @@ impl QuickSettingsSection {
     }
 
     fn open_stream_manager(&mut self, cx: &mut Context<Self>) {
-        self.door_cursor = self.chat.delivery.cursor();
+        self.mark_seen(cx);
+        stream_manager::show(cx);
+    }
+
+    /// The Stream Manager came or went: what is in the chat now is seen.
+    fn mark_seen(&mut self, cx: &mut Context<Self>) {
+        {
+            let live_chat = self.studio.live_chat();
+            let chat = live_chat.borrow();
+            self.seen = Some(ChatSeenMark::of(&chat));
+            self.door = ChatDoor::of(&chat, self.seen.as_ref(), self.showing);
+        }
         let snap = self.studio.watch().borrow().clone();
         let telemetry = self.studio.telemetry_now();
-        self.view = section_view(&snap, &telemetry, &self.chat, self.door_cursor);
-        crate::screens::stream_manager::window::show(cx);
+        self.view = section_view(&snap, &telemetry, self.door);
         cx.notify();
     }
 
@@ -647,29 +714,17 @@ impl QuickSettingsSection {
             .as_ref()
             .and_then(|feed| feed.frame.as_ref())
             .map(|(_, frame)| frame.clone());
-        let camera_selected = self
-            .studio
-            .watch()
-            .borrow()
-            .settings
-            .capture
-            .sources
-            .camera_id
-            .is_some();
+        let (camera_selected, effects_lock) = self.background_state();
         let images = camera_images(&self.studio.background_registry());
         let picked = match selected {
             Some(ChoiceId::Image(id)) => Some(id.as_str()),
             _ => None,
         };
         let shown = images_picked_first(&images, picked);
-        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
-            self.studio.cloud_now().status.as_ref(),
-        )
-        .open;
         let tiles = choices(&ChoicesInput {
             images: &shown,
             camera_selected,
-            room_open,
+            effects_lock,
             platform: Some(runtime_platform()),
             image_limit: Some(POPOVER_IMAGES),
         });
@@ -708,12 +763,9 @@ impl QuickSettingsSection {
         )
     }
 
-    fn choose_image_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if !self.choose_image.is_open() {
-            return div().into_any_element();
-        }
-        let t = theme::resolve(None, window, cx);
-        let camera_selected = self
+    /// Whether a camera is selected, and why it can't get an effect now.
+    fn background_state(&self) -> (bool, Option<&'static str>) {
+        let camera = self
             .studio
             .watch()
             .borrow()
@@ -721,15 +773,24 @@ impl QuickSettingsSection {
             .capture
             .sources
             .camera_id
-            .is_some();
-        let room_open = videorc_app_core::studio::screen_views::talk_show_room(
+            .clone();
+        let room = videorc_app_core::studio::screen_views::talk_show_room(
             self.studio.cloud_now().status.as_ref(),
-        )
-        .open;
+        );
+        let limit = crate::cameras::background_limit(camera.as_deref());
+        (camera.is_some(), effects_lock(room.open, limit))
+    }
+
+    fn choose_image_dialog(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.choose_image.is_open() {
+            return div().into_any_element();
+        }
+        let t = theme::resolve(None, window, cx);
+        let (camera_selected, effects_lock) = self.background_state();
         let image_choices = choices(&ChoicesInput {
             images: &camera_images(&self.studio.background_registry()),
             camera_selected,
-            room_open,
+            effects_lock,
             platform: Some(runtime_platform()),
             image_limit: None,
         })
@@ -880,6 +941,126 @@ mod tests {
                 false
             )
         );
+    }
+
+    /// The row said "0 new" for a whole livestream, unless it was pressed
+    /// during it. It counts from the livestream's start, or from when the
+    /// Stream Manager last came or went, and moves once a second. It never
+    /// keeps the chat: a second holder made every message copy the list.
+    #[gpui::test]
+    fn the_chat_row_counts_the_livestream_once_a_second(cx: &mut TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use serde_json::json;
+        use videorc_app_core::BackendEvent;
+
+        use super::QuickSettingsSection;
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (_backend, studio) = test_backend::studio_alone();
+        studio.seed_chat_for_smoke(serde_json::from_value(json!({ "onAir": true })).unwrap());
+        let section = cx.new(|cx| {
+            QuickSettingsSection::new(
+                studio.clone(),
+                runtime.handle().clone(),
+                studio.watch(),
+                studio.telemetry(),
+                studio.live_chat(),
+                cx,
+            )
+        });
+        let redraws = Rc::new(Cell::new(0));
+        cx.update(|cx| {
+            let redraws = redraws.clone();
+            cx.observe(&section, move |_, _| redraws.set(redraws.get() + 1))
+                .detach();
+        });
+        let event = |event: &str, payload, cx: &mut TestAppContext| {
+            let event = BackendEvent::Untyped {
+                event: event.into(),
+                payload,
+            };
+            test_backend::land(&studio, event);
+            cx.run_until_parked();
+        };
+        let livestream = |id: &str, cx: &mut TestAppContext| {
+            let twitch = json!({ "id": "tw", "platform": "twitch" });
+            event(
+                "liveChat.snapshot",
+                json!({ "sessionId": id, "providers": [twitch], "messages": [] }),
+                cx,
+            );
+        };
+        let arrives = |id: usize, kind: &str, cx: &mut TestAppContext| {
+            event(
+                "liveChat.message",
+                json!({
+                    "id": format!("m{id}"),
+                    "platform": "twitch",
+                    "sessionId": "s",
+                    "authorName": "Ada",
+                    "messageText": "hello",
+                    "eventType": kind,
+                    "receivedAt": format!("2026-12-25T10:00:{id:02}Z"),
+                }),
+                cx,
+            );
+        };
+        let label = |cx: &mut TestAppContext| {
+            section.read_with(cx, |section, _| section.view.chat.new_label.clone())
+        };
+        let second = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+
+        livestream("s", cx);
+        assert_eq!(label(cx).as_deref(), Some("0 new"));
+        redraws.set(0);
+        for id in 0..10 {
+            arrives(id, "message", cx);
+        }
+        // A repeat and a follow are no new chat.
+        arrives(9, "message", cx);
+        arrives(10, "follow", cx);
+        assert_eq!(redraws.get(), 0, "the number waits for the clock");
+        second(cx);
+        assert_eq!(label(cx).as_deref(), Some("10 new"));
+        assert_eq!(redraws.get(), 1);
+        second(cx);
+        assert_eq!(redraws.get(), 1, "nothing new, nothing drawn");
+        let live = studio.live_chat();
+        assert_eq!(Arc::strong_count(&live.borrow().messages), 1);
+
+        // The Stream Manager shows it: nothing is new, then only what came
+        // after it went.
+        let shows = |showing: bool, cx: &mut TestAppContext| {
+            section.update(cx, |section, cx| {
+                section.showing = showing;
+                section.mark_seen(cx);
+            });
+        };
+        shows(true, cx);
+        assert_eq!(label(cx).as_deref(), Some("0 new"));
+        arrives(11, "message", cx);
+        second(cx);
+        assert_eq!(label(cx).as_deref(), Some("0 new"));
+        shows(false, cx);
+        arrives(12, "message", cx);
+        second(cx);
+        assert_eq!(label(cx).as_deref(), Some("1 new"));
+
+        // The next livestream starts at nothing, at once.
+        livestream("t", cx);
+        assert_eq!(label(cx).as_deref(), Some("0 new"));
+        arrives(13, "message", cx);
+        second(cx);
+        assert_eq!(label(cx).as_deref(), Some("1 new"));
     }
 
     /// The row in the inspector's 320 px column at the window's right edge.

@@ -42,6 +42,17 @@ pub enum UpdateStatus {
     Error {
         message: String,
     },
+    /// Neither of Videorc's web hosts could be reached, so this version may
+    /// be old without the app knowing (W105).
+    Unreachable,
+    /// A newer release is published, but it does not start on this Mac's
+    /// macOS. It is never downloaded: it would replace an app that works with
+    /// one that does not open. Rechecked.
+    NeedsNewerSystem {
+        version: String,
+        /// The oldest macOS it starts on, as people know it ("macOS 13").
+        needs: String,
+    },
     /// Linux only: a newer Linux release is published on videorc.com. Linux
     /// never downloads it; Settings links to the downloads page.
     DownloadAvailable {
@@ -57,10 +68,12 @@ pub enum UpdateStatus {
 pub enum UpdaterEvent {
     Checking,
     Available { version: String },
+    NeedsNewerSystem { version: String, needs: String },
     NotAvailable { current_version: String },
     Progress { percent: f64 },
     Downloaded { version: String },
     Error { message: String },
+    Unreachable,
     DownloadAvailable { version: String },
     Unsupported { reason: Option<UnsupportedReason> },
 }
@@ -78,6 +91,9 @@ pub fn update_status_from_event(event: UpdaterEvent) -> UpdateStatus {
     match event {
         UpdaterEvent::Checking => UpdateStatus::Checking,
         UpdaterEvent::Available { version } => UpdateStatus::Available { version },
+        UpdaterEvent::NeedsNewerSystem { version, needs } => {
+            UpdateStatus::NeedsNewerSystem { version, needs }
+        }
         UpdaterEvent::NotAvailable { current_version } => {
             UpdateStatus::NotAvailable { current_version }
         }
@@ -87,6 +103,7 @@ pub fn update_status_from_event(event: UpdaterEvent) -> UpdateStatus {
         },
         UpdaterEvent::Downloaded { version } => UpdateStatus::Downloaded { version },
         UpdaterEvent::Error { message } => UpdateStatus::Error { message },
+        UpdaterEvent::Unreachable => UpdateStatus::Unreachable,
         UpdaterEvent::DownloadAvailable { version } => UpdateStatus::DownloadAvailable { version },
         UpdaterEvent::Unsupported { reason } => UpdateStatus::Unsupported { reason },
     }
@@ -127,7 +144,9 @@ pub fn should_background_recheck(status: &UpdateStatus) -> bool {
         UpdateStatus::Idle
         | UpdateStatus::NotAvailable { .. }
         | UpdateStatus::Error { .. }
+        | UpdateStatus::Unreachable
         | UpdateStatus::Available { .. }
+        | UpdateStatus::NeedsNewerSystem { .. }
         | UpdateStatus::DownloadAvailable { .. } => true,
         UpdateStatus::Checking
         | UpdateStatus::Downloading { .. }
@@ -269,6 +288,7 @@ mod tests {
         assert!(should_background_recheck(&UpdateStatus::Idle));
         assert!(should_background_recheck(&not_available("1.0.0")));
         assert!(should_background_recheck(&error("offline")));
+        assert!(should_background_recheck(&UpdateStatus::Unreachable));
         // `Available` with no download in flight means the background
         // download failed: a re-check retries it.
         assert!(should_background_recheck(&available("1.2.3")));

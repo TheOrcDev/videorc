@@ -1,5 +1,13 @@
 import { windowsBridgeEnvelopeRefusal } from './bridge-envelope'
-import { normalizeCameraBackground } from './camera-background'
+import {
+  cameraAlternateIdMatches,
+  cameraBaseName,
+  isLinuxByPathCameraId,
+  normalizeCameraBackground,
+  type StoredCameraBackground
+} from './camera-background'
+
+export { cameraAlternateIdMatches, cameraBaseName, isLinuxByPathCameraId }
 import { normalizeCameraLook } from './camera-look'
 import type { GlobalShortcutsConfig } from '../../../shared/backend'
 import { formatBitrate, formatResolution, formatVideoQuality, resolutionName } from './format-video'
@@ -10,7 +18,6 @@ import type {
   CaptionStyleId,
   AutomaticSourceFallbackEvent,
   AutomaticSourceFallbackSourceKind,
-  CameraBackground,
   CameraKeyEdges,
   CameraLook,
   CameraTransform,
@@ -54,7 +61,7 @@ export type SettingsState = {
    * green or blue screen), kept in every scene. Absent for a camera that
    * never had one: Off.
    */
-  cameraBackgrounds?: Record<string, CameraBackground>
+  cameraBackgrounds?: Record<string, StoredCameraBackground>
   /** The D4 migration (scenes' keys to the camera) this profile has run. */
   cameraBackgroundMigration?: number
   /** Human-readable picker label only; never a filesystem path. */
@@ -244,7 +251,9 @@ export type SeparateSourceRecordingsIneligibility =
  * start before any Library row exists.
  */
 export function separateSourceRecordingsSupported(platform: string | undefined): boolean {
-  return platform === undefined || platform === 'darwin' || platform === 'win32'
+  return (
+    platform === undefined || platform === 'darwin' || platform === 'win32' || platform === 'linux'
+  )
 }
 
 /**
@@ -271,7 +280,7 @@ export function separateSourceRecordingsIneligibilityCopy(
 ): string {
   switch (reason) {
     case 'unsupported-platform':
-      return 'Works on Mac and Windows only for now. On this computer every recording is the Combined file.'
+      return "This computer can't save separate files. Every recording is the Combined file."
     case 'record-disabled':
       return 'Turn on local recording to save separate source files.'
     case 'missing-camera':
@@ -1623,7 +1632,17 @@ export function loadCaptureConfig(): CaptureConfig {
     STORAGE_KEYS.captureConfig,
     defaultCaptureConfig
   ) as Partial<CaptureConfig>
-  const { testPattern: _loadedTestPattern, ...loadedSources } = loaded.sources ?? {}
+  const {
+    testPattern: _loadedTestPattern,
+    // The GPUI app's second cameras and close-ups (plan 279). This app has one
+    // camera and shows it whole.
+    cameras: _loadedCameras,
+    cameraCloseUp: _loadedCloseUp,
+    ...loadedSources
+  } = (loaded.sources ?? {}) as Partial<CaptureConfig['sources']> & {
+    cameras?: unknown
+    cameraCloseUp?: unknown
+  }
   const layout = normalizeLayoutSettings(loaded.layout)
 
   return {
@@ -1909,9 +1928,19 @@ function isLayoutPreset(value: unknown): value is LayoutPreset {
  * Pre-split wire names for presets that were renamed. 'vertical' never
  * shipped in a release, but dev-era persisted configs carry it — mirror the
  * backend's serde alias instead of silently resetting those to the default.
+ * The GPUI app's two-camera layouts (plan 279) show their first camera here.
  */
-const LEGACY_LAYOUT_PRESET_ALIASES: Record<string, LayoutPreset> = {
-  vertical: 'vertical-camera-top'
+const LAYOUT_PRESET_ALIASES = new Map<unknown, LayoutPreset>([
+  ['vertical', 'vertical-camera-top'],
+  ['dual-split', 'camera-only'],
+  ['camera-pip', 'camera-only'],
+  ['vertical-dual-split', 'vertical-camera-only'],
+  ['vertical-camera-pip', 'vertical-camera-only']
+])
+
+/** A stored layout preset as this app draws it, or null for an unknown one. */
+export function storedLayoutPreset(value: unknown): LayoutPreset | null {
+  return isLayoutPreset(value) ? value : (LAYOUT_PRESET_ALIASES.get(value) ?? null)
 }
 
 /** A persisted per-mode scene memory must belong to its mode's class. */
@@ -1996,8 +2025,14 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     cameraBackground: storedBackground,
     cameraChromaKeyEdges: storedKeyEdges,
     verticalCameraFraming: storedCameraFraming,
+    // The other cameras' own settings (plan 279, the GPUI app only).
+    cameraOptions: _storedCameraOptions,
+    cameraCloseUp: _storedCloseUp,
     ...candidate
-  } = layout && typeof layout === 'object' ? (layout as Partial<LayoutSettings>) : {}
+  } = (layout && typeof layout === 'object' ? layout : {}) as Partial<LayoutSettings> & {
+    cameraOptions?: unknown
+    cameraCloseUp?: unknown
+  }
   const cameraLook = normalizeCameraLook(storedLook)
   const cameraBackground = normalizeCameraBackground(storedBackground)
   const cameraChromaKeyEdges = normalizeCameraKeyEdges(storedKeyEdges)
@@ -2014,11 +2049,8 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     // Portrait camera plan, Slice 2: kept only while Fit, like the backend
     // and the GPUI app, so a GPUI-saved scene keeps its framing here.
     ...(storedCameraFraming === 'fit' ? { verticalCameraFraming: 'fit' as const } : {}),
-    layoutPreset: isLayoutPreset(candidate.layoutPreset)
-      ? candidate.layoutPreset
-      : (typeof candidate.layoutPreset === 'string' &&
-          LEGACY_LAYOUT_PRESET_ALIASES[candidate.layoutPreset]) ||
-        defaultCaptureConfig.layout.layoutPreset,
+    layoutPreset:
+      storedLayoutPreset(candidate.layoutPreset) ?? defaultCaptureConfig.layout.layoutPreset,
     cameraTransformMode,
     cameraTransform: cameraTransformMode === 'custom' ? cameraTransform : null,
     cameraMargin: clampNumber(
@@ -2686,12 +2718,50 @@ export function preparedXCompletionTargets(streaming: StreamingSettings): Stream
   )
 }
 
+function isWindowsTwinCameraId(id: string): boolean {
+  const prefix = 'camera:windows-dshow:'
+  return id.startsWith(prefix) && id.slice(prefix.length).includes('~')
+}
+
+export function removableCameraAliasFor(
+  cameraId: string | undefined,
+  devices: readonly Device[]
+): string | undefined {
+  if (!cameraId) return undefined
+  const direct = devices.find((device) => device.kind === 'camera' && device.id === cameraId)
+  if (direct) {
+    return direct.alternateId &&
+      direct.alternateId !== cameraId &&
+      !isLinuxByPathCameraId(direct.alternateId)
+      ? direct.alternateId
+      : undefined
+  }
+  const byAlt = devices.filter(
+    (device) =>
+      device.kind === 'camera' &&
+      device.alternateId === cameraId &&
+      device.id.length > 0 &&
+      device.id !== cameraId
+  )
+  return byAlt.length === 1 ? byAlt[0].id : undefined
+}
+
 export function findRememberedSource(
   sourceId: string | undefined,
   sourceName: string | undefined,
   devices: readonly Device[],
   displayUuid?: string
 ): Device | undefined {
+  // A Windows screen is found by its id alone, which is its monitor's: names
+  // repeat, and "Display 1" is only a place in the list.
+  if (sourceId && isWindowsScreenSourceId(sourceId)) {
+    const old = isOldWindowsScreenSourceId(sourceId)
+    return devices.find(
+      (device) =>
+        device.id === sourceId ||
+        (old && isWindowsScreenSourceId(device.id) && device.onlyKnownDisplay === true)
+    )
+  }
   // Plan 213 F1: a display's UUID outlives the id macOS gives it, so it
   // decides first; a match under another id is the same display. A display
   // with another UUID is another display, whatever its id or name.
@@ -2707,6 +2777,18 @@ export function findRememberedSource(
     if (exact) {
       return exact
     }
+    // Plan 279 M1: when a single camera's twin is plugged in or unplugged,
+    // its listed id switches between its legacy/by-id id and its twin/by-path
+    // id while carrying the other as `alternateId`.
+    const alternateMatches = candidates.filter((device) =>
+      cameraAlternateIdMatches(device, sourceId, sourceName)
+    )
+    if (alternateMatches.length === 1) {
+      return alternateMatches[0]
+    }
+    if (isWindowsTwinCameraId(sourceId) || isLinuxByPathCameraId(sourceId)) {
+      return undefined
+    }
   }
 
   const normalizedName = sourceName?.trim()
@@ -2714,25 +2796,52 @@ export function findRememberedSource(
     return undefined
   }
 
-  return (
-    candidates.find((device) => device.name.trim() === normalizedName) ??
-    // 0.18.0 saved this tag even when the name already said iPhone. Keep
-    // those picks working after an id change, behind id and exact-name matches.
-    candidates.find(
-      (device) =>
-        device.kind === 'camera' && `${device.name.trim()} · iPhone camera` === normalizedName
-    )
+  const exactByName = candidates.filter(
+    (device) => !isWindowsScreenSourceId(device.id) && device.name.trim() === normalizedName
   )
+  if (exactByName.length === 1) {
+    return exactByName[0]
+  }
+  if (exactByName.length > 1) {
+    // Only refuse duplicate-name fallback for cameras (plan 279 M1); windows,
+    // screens, and microphones keep first-match behavior.
+    if (exactByName.some((device) => device.kind === 'camera')) {
+      return undefined
+    }
+    return exactByName[0]
+  }
+
+  // 0.18.0 saved this tag even when the name already said iPhone. Keep
+  // those picks working after an id change, behind id and exact-name matches.
+  const iphoneMatches = candidates.filter(
+    (device) =>
+      device.kind === 'camera' && `${device.name.trim()} · iPhone camera` === normalizedName
+  )
+  return iphoneMatches.length === 1 ? iphoneMatches[0] : undefined
 }
 
 function sourceIdentityFor(device: Device | undefined): { id?: string; name?: string } {
   return { id: device?.id, name: device?.name }
 }
 
+/**
+ * A screen the Windows backend captures by its monitor. Such a pick is that one
+ * monitor: never another one with its name or its place in the list, and
+ * nothing stands in for it.
+ */
+export function isWindowsScreenSourceId(sourceId: string | undefined): boolean {
+  return sourceId?.startsWith('screen:dxgi:') === true
+}
+
+/** Saved before 0.39.14, by the place in the list instead of the monitor. */
+export function isOldWindowsScreenSourceId(sourceId: string | undefined): boolean {
+  return isWindowsScreenSourceId(sourceId) && sourceId?.startsWith('screen:dxgi:monitor:') === false
+}
+
 export function isNativeScreenSourceId(sourceId: string | undefined): boolean {
   return (
     sourceId?.startsWith('screen:screencapturekit:') === true ||
-    sourceId?.startsWith('screen:dxgi:') === true ||
+    isWindowsScreenSourceId(sourceId) ||
     sourceId === 'screen:gdigrab:desktop'
   )
 }
@@ -2948,7 +3057,8 @@ export function buildMicrophoneSources(
     : { ...current, microphoneId: undefined, microphoneName: undefined, microphoneOff: true }
 }
 
-const SOURCE_KIND_FIELDS = {
+/** The fields one picker owns, with the pick a stand-in is holding for. */
+export const SOURCE_KIND_FIELDS = {
   capture: [
     'screenId',
     'screenName',
@@ -3093,6 +3203,7 @@ export function reconcileSourceSelection(
     // ever saved (`wantedSourceSelection`).
     const pick = wantedCapture(nextSources)
     const usingId = nextSources.windowId ?? nextSources.screenId
+    const windowsScreen = pick.kind === 'screen' && isWindowsScreenSourceId(pick.id)
     const heldStandIn =
       options.holdStandIns && pick.standIn
         ? selectableCaptureDevices.find((device) => device.id === usingId)
@@ -3105,10 +3216,13 @@ export function reconcileSourceSelection(
         selectableCaptureDevices.filter((device) => device.kind === pick.kind),
         pick.displayUuid
       )
-    const holdingCapture = options.holdStandIns && pick.standIn
+    // A missing Windows screen has no stand-in to hold: it comes back where it
+    // was, in a session too.
+    const holdingCapture =
+      options.holdStandIns && pick.standIn && !(windowsScreen && usingId === undefined)
     const selectedCapture = holdingCapture
       ? selectableCaptureDevices.find((device) => device.id === usingId)
-      : (rememberedCapture ?? defaultCaptureDevice)
+      : (rememberedCapture ?? (windowsScreen ? undefined : defaultCaptureDevice))
     const standIn = holdingCapture || (!rememberedCapture && Boolean(pick.id || pick.name))
     // Plan 213 F1: a display found by its UUID under a new id takes that id,
     // silently; it is the same display.
@@ -3298,6 +3412,11 @@ export interface SourceStandIn {
   /** The stand-in's name; absent when nothing stands in (the slot is empty). */
   usingName?: string
   available?: boolean
+  /**
+   * The pick is an old Windows screen ID that more than one monitor could mean:
+   * only the streamer can say which.
+   */
+  pickAgain?: boolean
 }
 
 export function sourceStandIn(
@@ -3317,8 +3436,19 @@ export function sourceStandIn(
       pick.displayUuid
     )
   )
-  return { kind: pick.kind, wantedName: pick.name, usingName, available }
+  return {
+    kind: pick.kind,
+    wantedName: pick.name,
+    usingName,
+    available,
+    ...(!available && isOldWindowsScreenSourceId(pick.id) ? { pickAgain: true } : {})
+  }
 }
+
+export const WINDOWS_SCREEN_GONE = "Your screen isn't connected. Reconnect it or choose another."
+
+export const PICK_SCREEN_AGAIN =
+  "Choose your screen again. Videorc can't tell which one you used before."
 
 export function sourceSelectionChangeEvents(
   previous: SourceSelection,

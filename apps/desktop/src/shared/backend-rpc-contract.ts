@@ -1457,8 +1457,12 @@ const deviceSchema = objectSchema(
     windowTitle: optionalText,
     // Plan 213 F1: a display's UUID, its identity across reconnects.
     displayUuid: optionalText,
+    // Plan 279 M1: a camera's alternate id across twin plug/unplug.
+    alternateId: optionalText,
     // Plan 263 R3: cameras only, the computer's built-in camera.
     builtin: optionalSchema(booleanSchema),
+    // Windows displays only: what an old position-based screen ID must mean.
+    onlyKnownDisplay: optionalSchema(booleanSchema),
     id: boundedString,
     name: boundedString,
     kind: enumSchema(['screen', 'window', 'camera', 'microphone', 'system-audio']),
@@ -2335,6 +2339,37 @@ const sourceTransformOverrideSchema = objectSchema(
   { allowUnknown: false }
 )
 
+const cameraBackgroundSchema = objectSchema(
+  {
+    mode: enumSchema(CAMERA_BACKGROUND_MODES),
+    blurPct: numberSchema({ integer: true, min: 0, max: 100 }),
+    edges: enumSchema(CAMERA_BACKGROUND_EDGES),
+    assetId: optionalSchema(stringSchema({ minLength: 1, maxLength: 256 })),
+    key: optionalSchema(
+      objectSchema(
+        {
+          similarityPct: numberSchema({ integer: true, min: 0, max: 100 }),
+          smoothnessPct: numberSchema({ integer: true, min: 0, max: 100 }),
+          spillPct: numberSchema({ integer: true, min: 0, max: 100 }),
+          hideEdges: optionalSchema(
+            objectSchema(
+              {
+                leftPct: numberSchema({ integer: true, min: 0, max: 25 }),
+                topPct: numberSchema({ integer: true, min: 0, max: 25 }),
+                rightPct: numberSchema({ integer: true, min: 0, max: 25 }),
+                bottomPct: numberSchema({ integer: true, min: 0, max: 25 })
+              },
+              { allowUnknown: false }
+            )
+          )
+        },
+        { allowUnknown: false }
+      )
+    )
+  },
+  { allowUnknown: false }
+)
+
 const layoutSchema = objectSchema(
   {
     layoutPreset: enumSchema(LAYOUT_PRESET_VALUES),
@@ -2355,38 +2390,7 @@ const layoutSchema = objectSchema(
         { allowUnknown: false }
       )
     ),
-    cameraBackground: optionalSchema(
-      objectSchema(
-        {
-          mode: enumSchema(CAMERA_BACKGROUND_MODES),
-          blurPct: numberSchema({ integer: true, min: 0, max: 100 }),
-          edges: enumSchema(CAMERA_BACKGROUND_EDGES),
-          assetId: optionalSchema(stringSchema({ minLength: 1, maxLength: 256 })),
-          key: optionalSchema(
-            objectSchema(
-              {
-                similarityPct: numberSchema({ integer: true, min: 0, max: 100 }),
-                smoothnessPct: numberSchema({ integer: true, min: 0, max: 100 }),
-                spillPct: numberSchema({ integer: true, min: 0, max: 100 }),
-                hideEdges: optionalSchema(
-                  objectSchema(
-                    {
-                      leftPct: numberSchema({ integer: true, min: 0, max: 25 }),
-                      topPct: numberSchema({ integer: true, min: 0, max: 25 }),
-                      rightPct: numberSchema({ integer: true, min: 0, max: 25 }),
-                      bottomPct: numberSchema({ integer: true, min: 0, max: 25 })
-                    },
-                    { allowUnknown: false }
-                  )
-                )
-              },
-              { allowUnknown: false }
-            )
-          )
-        },
-        { allowUnknown: false }
-      )
-    ),
+    cameraBackground: optionalSchema(cameraBackgroundSchema),
     cameraChromaKeyEnabled: booleanSchema,
     cameraChromaKeyColor: stringSchema({ minLength: 1, maxLength: 16 }),
     cameraChromaKeySimilarityPct: numberSchema({ min: 0, max: 100 }),
@@ -2632,7 +2636,7 @@ const compositorFrameReadySchema = boundedSemanticValue(
       height: nonNegativeInteger,
       framesRendered: nonNegativeInteger,
       frameAgeMs: optionalSchema(nonNegativeInteger),
-      heldBeforeMs: optionalSchema(numberSchema({ integer: true, min: 0 })),
+      heldTotalMs: optionalSchema(numberSchema({ integer: true, min: 0 })),
       updatedAt: timestamp
     },
     { allowUnknown: true }
@@ -3484,8 +3488,15 @@ const sessionSummarySchema = boundedSemanticValue(
       // Plan 157: separate-source take membership.
       takeId: optionalSchema(boundedString),
       recordingRole: optionalSchema(enumSchema(['combined', 'screen', 'camera'])),
+      sourceLabel: optionalSchema(boundedString),
       // A take that ended early, recovered as MP4 (or not).
-      interruptionRecovery: optionalSchema(interruptionRecoverySchema)
+      interruptionRecovery: optionalSchema(interruptionRecoverySchema),
+      // W135: a separate file the computer couldn't keep up with.
+      endedEarly: optionalSchema(
+        objectSchema({ mainRecordingComplete: booleanSchema }, { allowUnknown: false })
+      ),
+      // W50: a voice take.
+      voiceOnly: optionalSchema(booleanSchema)
     },
     { allowUnknown: false }
   )
@@ -7938,6 +7949,12 @@ const runtimeContracts = {
         deviceId: nullableSchema(boundedString),
         protectedOverlayWindowIds: optionalSchema(
           arraySchema(nonNegativeInteger, { maxLength: 128 })
+        ),
+        camera: optionalSchema(
+          objectSchema(
+            { background: optionalSchema(cameraBackgroundSchema) },
+            { allowUnknown: false }
+          )
         )
       },
       { allowUnknown: false }
@@ -9480,6 +9497,7 @@ export const cameraConnectionHistoryEntrySchema = objectSchema({
   deviceType: stringSchema(),
   transport: numberSchema({ integer: true }),
   uniqueId: stringSchema(),
+  alternateUniqueId: optionalSchema(stringSchema()),
   name: stringSchema(),
   connected: booleanSchema,
   timestamp

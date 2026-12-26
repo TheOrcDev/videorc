@@ -57,6 +57,7 @@ impl Database {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,

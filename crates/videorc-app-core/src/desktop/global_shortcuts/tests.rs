@@ -204,11 +204,21 @@ fn the_entries_put_scenes_first_then_hide_screen_the_actions_and_the_nine_positi
     assert_eq!(entries[1], entry("screen-hide-toggle", "Control+Alt+H"));
     assert_eq!(entries[2], entry("record-toggle", "Cmd+Shift+R"));
     assert_eq!(entries.len(), 1 + 9 + 9 + GPUI_ACTIONS.len());
-    // Plan 263 R5, plan 274 S1 and plan 283: the ring light's key, Point
-    // here and Show blind spots, all unset by default, come last.
+    // Plan 263 R5, plan 274 S1, plan 283 and plan 279: the ring light's key,
+    // Point here, Show blind spots and the camera cuts, all unset by default,
+    // come last.
     assert_eq!(
-        entries[entries.len() - 3..],
-        [RING_LIGHT_TOGGLE, POINT_HERE, BLIND_SPOTS_PEEK].map(|key| (key.to_string(), None))
+        entries[entries.len() - 7..],
+        [
+            RING_LIGHT_TOGGLE,
+            POINT_HERE,
+            BLIND_SPOTS_PEEK,
+            "camera-cut-1",
+            "camera-cut-2",
+            "camera-cut-3",
+            "camera-cut-4",
+        ]
+        .map(|key| (key.to_string(), None))
     );
     // Layout keys are migration input only: never registered.
     assert!(
@@ -513,10 +523,7 @@ fn show_blind_spots_is_a_gpui_action_unset_by_default() {
         global_shortcut_entries(&chosen, Some("darwin"))
             .contains(&(BLIND_SPOTS_PEEK.to_string(), Some("F16".to_string())))
     );
-    assert_eq!(
-        global_shortcut_rows(false, false).last(),
-        Some(&BLIND_SPOTS_PEEK)
-    );
+    assert!(global_shortcut_rows(false, false).contains(&BLIND_SPOTS_PEEK));
 }
 
 /// Plan 269 S1: Focus zoom's key is the GPUI app's own, on ⌃⌥Z unless the
@@ -547,4 +554,34 @@ fn focus_zoom_is_a_gpui_action_on_control_alt_z() {
             .contains(&(FOCUS_ZOOM_TOGGLE.to_string(), Some(String::new())))
     );
     assert!(global_shortcut_rows(false, false).contains(&FOCUS_ZOOM_TOGGLE));
+}
+
+#[test]
+fn the_camera_cuts_are_unset_and_leave_the_scene_keys_alone() {
+    let none = GlobalShortcutsConfig::default();
+    for (index, action) in CAMERA_CUT_ACTIONS.into_iter().enumerate() {
+        assert!(is_global_shortcut_action(action));
+        assert_eq!(camera_cut_position(action), Some(index + 1));
+        assert_eq!(
+            global_shortcut_label(action),
+            format!("Cut to camera {}", index + 1)
+        );
+        let chosen = with_global_shortcut(&none, action, "F17");
+        assert!(
+            global_shortcut_entries(&chosen, Some("darwin"))
+                .contains(&(action.to_string(), Some("F17".to_string())))
+        );
+    }
+    assert_eq!(camera_cut_position("camera-cut-5"), None);
+    // Out of the box no two actions want one key, on any platform.
+    for platform in ["darwin", "win32", "linux"] {
+        let mut keys: Vec<String> = global_shortcut_entries(&none, Some(platform))
+            .into_iter()
+            .filter_map(|(_, key)| key)
+            .collect();
+        let count = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), count, "{platform}");
+    }
 }

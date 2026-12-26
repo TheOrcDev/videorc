@@ -45,7 +45,13 @@ export const SCENARIOS = Object.freeze([
     name: 'locked',
     feed: 'signed',
     lock: true,
-    expect: { verdict: 'ready', installs: true, version: SMOKE_VERSIONS.from, runsAfter: true }
+    expect: {
+      verdict: 'ready',
+      installs: true,
+      version: SMOKE_VERSIONS.from,
+      runsAfter: true,
+      saysKept: true
+    }
   },
   {
     name: 'update',
@@ -219,9 +225,14 @@ export function installerPid(lines) {
  * Judges one scenario from what the feed saw, the app said, and the install
  * folder looks like afterwards. `install` is
  * `{ version, items, workFolder, displayVersion }` read after the installer
- * finished; `runsAfter` is whether the installed version ran for its full run.
+ * finished; `runsAfter` is whether the installed version ran for its full run,
+ * and `linesAfter` what it said then (W118: a kept version says why, and only
+ * then).
  */
-export function judgeScenario(scenario, { lines, feedRequests, install, runsAfter }) {
+export function judgeScenario(
+  scenario,
+  { lines, feedRequests, install, runsAfter, linesAfter = [] }
+) {
   const failures = []
   const verdict = updaterVerdict(lines)
   const { expect } = scenario
@@ -250,6 +261,14 @@ export function judgeScenario(scenario, { lines, feedRequests, install, runsAfte
   }
   if (expect.runsAfter && runsAfter === false)
     failures.push('the installed version did not run afterwards')
+  const saidKept = linesAfter.some((line) => /\[updater\] \S+ was not installed, /.test(line))
+  if (expect.runsAfter && saidKept !== Boolean(expect.saysKept)) {
+    failures.push(
+      saidKept
+        ? 'the new version says an update was not installed'
+        : 'the kept version does not say the update was not installed'
+    )
+  }
   return { verdict, installerPid: pid, failures }
 }
 

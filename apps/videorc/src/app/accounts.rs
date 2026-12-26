@@ -202,6 +202,30 @@ pub fn sign_out(cx: &mut App, live: bool) {
     });
 }
 
+/// A Videorc page's address as it should be opened, shown or copied now: on
+/// videorc.app while the backend can't reach videorc.com (W105). Any other
+/// address stays as it is.
+pub fn videorc_page(url: &str, cx: &App) -> String {
+    match cx.try_global::<Shared>() {
+        Some(shared) => shared.accounts.now().page(url),
+        None => url.to_string(),
+    }
+}
+
+/// The app's own words that name the site, naming the one its links open
+/// now ([`videorc_page`]).
+pub fn videorc_words(text: &str, cx: &App) -> String {
+    match cx.try_global::<Shared>() {
+        Some(shared) => shared.accounts.now().words(text),
+        None => text.to_string(),
+    }
+}
+
+/// Opens a Videorc page ([`videorc_page`]).
+pub fn open_videorc_page(url: &str, cx: &App) {
+    crate::app::menus::open_url_or_capture(&videorc_page(url, cx), cx);
+}
+
 /// Opens a web page from the account menu (Account, View Premium) or a
 /// Premium lock (the Library's Reduce noise). Through the debug URL capture,
 /// as every other link: a smoke that presses one opens no browser.
@@ -210,7 +234,7 @@ pub fn open_web(cx: &mut App, page: impl FnOnce(&WebLinks) -> String) {
         return;
     };
     let url = page(&shared.web);
-    crate::app::menus::open_url_or_capture(&url, cx);
+    open_videorc_page(&url, cx);
 }
 
 /// `connectPlatformAccount(platform, options, flow)`: the backend starts the

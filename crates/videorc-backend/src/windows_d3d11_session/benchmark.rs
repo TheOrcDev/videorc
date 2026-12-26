@@ -223,10 +223,12 @@ fn start(
         None,
     )
     .map_err(|error| error.to_string())?;
+    let selection =
+        WindowsDxgiOutputSelection::resolve(&plan.screen_id).map_err(|error| error.to_string())?;
     let mut roles = Vec::with_capacity(plan.roles.len());
     for role in &plan.roles {
         roles.push(
-            acquire_windows_d3d11_media(coordinator, &plan.screen_id, *role, pool)
+            acquire_windows_d3d11_media(coordinator, selection, *role, pool)
                 .map_err(|error| format!("could not acquire D3D11 {role:?} authority: {error}"))?,
         );
     }
@@ -235,8 +237,6 @@ fn start(
         .ok_or_else(|| "the D3D11 rung acquired no roles".to_string())?
         .client();
     let status = client.status().map_err(|error| error.to_string())?;
-    let selection =
-        WindowsDxgiOutputSelection::parse(&plan.screen_id).map_err(|error| error.to_string())?;
     if status.generation == 0
         || status.adapter_luid != selection.adapter_luid
         || !status.compositor_ready
@@ -265,8 +265,8 @@ fn start(
     // The capture a take opens (`WindowsD3d11SessionPump::start`). If it
     // cannot open, the rung does not start and the CPU rung's verdict
     // stands: a D3D11 verdict without it over-promised (#3117).
-    let capture = WindowsD3d11CapturePlan::resolve(
-        &plan.screen_id,
+    let capture = WindowsD3d11CapturePlan::for_selection(
+        selection,
         true,
         status.adapter_luid,
         status.generation,
@@ -525,7 +525,13 @@ fn compose_loop(
             plan.primary.width,
             plan.primary.height,
         );
-        let scene = match benchmark_scene_plan(plan, sequence, generation, (width, height)) {
+        let scene = match benchmark_scene_plan(
+            plan,
+            client.adapter_luid(),
+            sequence,
+            generation,
+            (width, height),
+        ) {
             Ok(scene) => scene,
             Err(error) => {
                 fail(

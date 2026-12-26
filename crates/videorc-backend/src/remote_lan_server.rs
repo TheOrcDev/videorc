@@ -26,8 +26,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend_authority::BackendRole;
 use crate::remote_lan::{
-    self, ClientHello, HandshakeError, LAN_PORT_SCAN, LAN_PREFERRED_PORT, LAN_PROTOCOL, LanCut,
-    LanSession, MAX_FRAME_BYTES, MAX_LAN_CLIENTS, MAX_PRE_AUTH_FRAME_BYTES, SessionVerifier,
+    self, ClientHello, FirewallCheck, HandshakeError, LAN_PORT_SCAN, LAN_PREFERRED_PORT,
+    LAN_PROTOCOL, LanCut, LanSession, MAX_FRAME_BYTES, MAX_LAN_CLIENTS, MAX_PRE_AUTH_FRAME_BYTES,
+    SessionVerifier,
 };
 use crate::state::AppState;
 
@@ -99,6 +100,10 @@ pub struct RemoteLanStatus {
     pub devices: Vec<RemoteLanDeviceStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bind_error: Option<String>,
+    /// Windows' firewall blocks this program, so no phone gets through. Left
+    /// out when nothing says so, which is no promise that one does.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub firewall_blocks: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_expires_at: Option<String>,
     /// Off until the user enables read-only Notes on paired phones.
@@ -199,6 +204,7 @@ pub fn status(state: &AppState) -> RemoteLanStatus {
             })
             .collect(),
         bind_error: runtime.bind_error.clone(),
+        firewall_blocks: runtime.firewall_blocks,
         pairing_expires_at,
         notes_enabled: runtime.persisted.notes_enabled,
     }
@@ -208,6 +214,72 @@ fn publish_status(state: &AppState) -> RemoteLanStatus {
     let status = status(state);
     state.emit_event("remote.lan.status", status.clone());
     status
+}
+
+/// Reads Windows' firewall rules beside everything else and says so when the
+/// answer changed. Nobody waits for it. Elsewhere there is nothing to read.
+pub fn check_firewall(state: &AppState) {
+    if cfg!(target_os = "windows") {
+        check_firewall_with(state, crate::remote_lan_firewall::blocks_this_program);
+    }
+}
+
+fn check_firewall_with(state: &AppState, blocks: fn(u16) -> bool) {
+    {
+        let Ok(mut runtime) = state.remote_lan.runtime.lock() else {
+            return;
+        };
+        if runtime.bound_port.is_none() {
+            return;
+        }
+        if runtime.firewall_check != FirewallCheck::Idle {
+            runtime.firewall_check = FirewallCheck::RunningThenAgain;
+            return;
+        }
+        runtime.firewall_check = FirewallCheck::Running;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        loop {
+            let port = state
+                .remote_lan
+                .runtime
+                .lock()
+                .ok()
+                .and_then(|runtime| runtime.bound_port);
+            let blocked = match port {
+                Some(port) => tokio::task::spawn_blocking(move || blocks(port))
+                    .await
+                    .unwrap_or(false),
+                None => false,
+            };
+            let (changed, again) = {
+                let Ok(mut runtime) = state.remote_lan.runtime.lock() else {
+                    return;
+                };
+                // Turned off or moved meanwhile: that answer is for a port
+                // nobody listens on any more.
+                let current = runtime.bound_port == port;
+                let changed = current && runtime.firewall_blocks != blocked;
+                if changed {
+                    runtime.firewall_blocks = blocked;
+                }
+                let again = runtime.firewall_check == FirewallCheck::RunningThenAgain;
+                runtime.firewall_check = if again {
+                    FirewallCheck::Running
+                } else {
+                    FirewallCheck::Idle
+                };
+                (changed, again)
+            };
+            if changed {
+                publish_status(&state);
+            }
+            if !again {
+                return;
+            }
+        }
+    });
 }
 
 fn persist(state: &AppState) -> anyhow::Result<()> {
@@ -313,6 +385,7 @@ pub async fn start_if_enabled(state: &AppState) {
                 }
             });
             state.emit_log("info", format!("Phone remote listening on port {port}."));
+            check_firewall(state);
         }
         Err(message) => {
             state.emit_log("warn", format!("Phone remote could not start: {message}"));
@@ -333,6 +406,7 @@ pub fn stop(state: &AppState) {
     if let Ok(mut runtime) = state.remote_lan.runtime.lock() {
         runtime.bound_port = None;
         runtime.bind_error = None;
+        runtime.firewall_blocks = false;
         runtime.pairing = None;
     }
     let _ = state.remote_lan.cuts.send(LanCut::All);
@@ -360,10 +434,11 @@ pub fn disable(state: &AppState) -> anyhow::Result<RemoteLanStatus> {
             .lock()
             .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?;
         runtime.persisted.enabled = false;
+        // Fail closed under the `runtime` lock so a concurrent `publish_notes`
+        // cannot observe `enabled == true` and leave text in memory after clear.
+        // Lock order is strictly `runtime` -> `notes_tx` everywhere.
+        state.remote_lan.clear_notes();
     }
-    // Fail closed: clear Notes and cut phones before touching the secret store
-    // so a locked keyring cannot leave private Notes visible on screen.
-    state.remote_lan.clear_notes();
     stop(state);
     persist(state)?;
     Ok(publish_status(state))
@@ -465,10 +540,14 @@ pub fn set_notes_enabled(
             .map_err(|_| anyhow::anyhow!("Phone remote state unavailable."))?;
         let changed = runtime.persisted.notes_enabled != params.enabled;
         runtime.persisted.notes_enabled = params.enabled;
+        if !params.enabled {
+            // Clear under the `runtime` lock so a concurrent `publish_notes`
+            // cannot observe `notes_enabled == true` and store text after clear.
+            state.remote_lan.clear_notes();
+        }
         changed
     };
     if !params.enabled {
-        state.remote_lan.clear_notes();
         if changed {
             persist(state)?;
         }
@@ -508,16 +587,15 @@ pub fn set_device_notes(
 }
 
 /// Store the latest Notes snapshot for authorized paired phones. If Notes
-/// sharing is off, keeps the snapshot empty (defense in depth). Never logs
-/// note text and never emits on the global event bus.
+/// sharing is off, keeps the snapshot empty (defense in depth). Holds the
+/// `runtime` lock across the publish so a concurrent turn-off / disable can
+/// never clear before this write lands and leave note text in memory. Never
+/// logs note text and never emits on the global event bus.
 pub fn publish_notes(state: &AppState, params: PublishNotesParams) {
-    let enabled = state
-        .remote_lan
-        .runtime
-        .lock()
-        .map(|runtime| runtime.persisted.enabled && runtime.persisted.notes_enabled)
-        .unwrap_or(false);
-    if !enabled {
+    let Ok(runtime) = state.remote_lan.runtime.lock() else {
+        return;
+    };
+    if !(runtime.persisted.enabled && runtime.persisted.notes_enabled) {
         if !state.remote_lan.notes_tx.borrow().text.is_empty() {
             state.remote_lan.clear_notes();
         }
@@ -1316,6 +1394,71 @@ mod tests {
         .expect("client count returns to zero");
     }
 
+    /// Waits for the next pushed status and what it says about the firewall.
+    async fn pushed_firewall(state: &AppState, ask: fn(u16) -> bool) -> bool {
+        let mut events = state.events.subscribe();
+        check_firewall_with(state, ask);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.event == "remote.lan.status" {
+                    return event.payload["firewallBlocks"] == true;
+                }
+            }
+        })
+        .await
+        .expect("a changed answer is pushed")
+    }
+
+    /// W235: Windows writes its Block rule while our bind goes on working.
+    #[tokio::test]
+    async fn a_firewall_block_reaches_the_status_and_goes_with_it() {
+        let state = test_state();
+        let wire = |state: &AppState| serde_json::to_value(status(state)).unwrap();
+        // Off: nothing is read.
+        check_firewall_with(&state, |_| panic!("nobody listens"));
+        state.remote_lan.runtime.lock().unwrap().bound_port = Some(7420);
+        assert!(wire(&state).get("firewallBlocks").is_none());
+
+        assert!(pushed_firewall(&state, |port| port == 7420).await);
+        assert_eq!(wire(&state)["firewallBlocks"], true);
+        // Allowed in Windows meanwhile.
+        assert!(!pushed_firewall(&state, |_| false).await);
+        assert!(wire(&state).get("firewallBlocks").is_none());
+
+        assert!(pushed_firewall(&state, |_| true).await);
+        stop(&state);
+        assert!(wire(&state).get("firewallBlocks").is_none());
+    }
+
+    /// The question is answered while an earlier read still runs: that read
+    /// may have seen the old rules, so one more follows it.
+    #[tokio::test]
+    async fn asking_during_a_read_reads_once_more() {
+        use std::sync::atomic::AtomicUsize;
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        fn slow(_: u16) -> bool {
+            std::thread::sleep(Duration::from_millis(50));
+            READS.fetch_add(1, Ordering::SeqCst) == 1
+        }
+        let state = test_state();
+        state.remote_lan.runtime.lock().unwrap().bound_port = Some(7420);
+        for _ in 0..4 {
+            check_firewall_with(&state, slow);
+        }
+        let idle =
+            || state.remote_lan.runtime.lock().unwrap().firewall_check == FirewallCheck::Idle;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !idle() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reads end");
+        assert_eq!(READS.load(Ordering::SeqCst), 2, "four asks, two reads");
+        assert!(status(&state).firewall_blocks, "the second answer stands");
+    }
+
     #[test]
     fn status_never_serialises_key_material() {
         let state = test_state();
@@ -1680,6 +1823,76 @@ mod tests {
                 .lock()
                 .unwrap()
                 .revoke_device(&phone.device_id);
+        }
+    }
+
+    #[test]
+    fn turning_notes_off_during_concurrent_publishes_never_leaves_text_in_memory() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let state = test_state();
+        for round in 0..200 {
+            {
+                let mut runtime = state.remote_lan.runtime.lock().unwrap();
+                runtime.persisted.enabled = true;
+                runtime.persisted.notes_enabled = true;
+            }
+            let stop_publishing = Arc::new(AtomicBool::new(false));
+            let pub_state = state.clone();
+            let pub_stop = stop_publishing.clone();
+            let publisher = std::thread::spawn(move || {
+                let mut tick = 0u32;
+                while !pub_stop.load(Ordering::Relaxed) {
+                    tick = tick.wrapping_add(1);
+                    if tick.is_multiple_of(3) {
+                        publish_notes(
+                            &pub_state,
+                            PublishNotesParams {
+                                text: None,
+                                font_scale: None,
+                                prompter: Some(crate::remote_lan::LanNotesPrompter {
+                                    state: "playing".into(),
+                                    place_chars: tick as usize,
+                                    progress: 500,
+                                    words_per_minute: 150,
+                                    count: None,
+                                }),
+                            },
+                        );
+                    } else {
+                        publish_notes(
+                            &pub_state,
+                            PublishNotesParams {
+                                text: Some(format!("CONCURRENT_SECRET_{round}_{tick}")),
+                                font_scale: Some("lg".into()),
+                                prompter: None,
+                            },
+                        );
+                    }
+                }
+            });
+
+            // Let the publisher run a few iterations, then turn Notes or Phone
+            // remote off while publishes are actively racing.
+            std::thread::yield_now();
+            if round % 2 == 0 {
+                set_notes_enabled(&state, SetNotesEnabledParams { enabled: false }).unwrap();
+            } else {
+                disable(&state).unwrap();
+            }
+            assert!(
+                state.remote_lan.notes_tx.borrow().text.is_empty(),
+                "round {round}: Notes text stayed in backend memory right after turn-off"
+            );
+            // Keep publisher racing briefly after turn-off too: nothing may land.
+            std::thread::yield_now();
+            stop_publishing.store(true, Ordering::Relaxed);
+            publisher.join().unwrap();
+            assert!(
+                state.remote_lan.notes_tx.borrow().text.is_empty(),
+                "round {round}: a racing publish_notes left text in backend memory after turn-off"
+            );
         }
     }
 }

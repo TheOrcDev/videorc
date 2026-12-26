@@ -18,9 +18,9 @@ use crate::client::methods::{
     AgentConfirmAnswer, AgentConfirmAnswerParams, AgentIntentAck, AgentIntentAckParams,
     AgentIntentListen, AgentIntentListenParams, AgentSurfacePublish, AgentsStatusGet,
     AudioProcessingUpdate, CloudShowResume, DevicesList, HealthPing, PreviewScreenStart,
-    RecordingStatusGet, RemoteIntentAck, RemoteIntentAckParams, RemoteSurfacePublish, SceneGet,
-    SessionHealthEventsList, SessionLogsList, SessionStart, SessionStartReady, SessionStop,
-    SessionsList, SupportBundleExport,
+    PreviewScreenStop, RecordingStatusGet, RemoteIntentAck, RemoteIntentAckParams,
+    RemoteSurfacePublish, SceneGet, SessionHealthEventsList, SessionLogsList, SessionStart,
+    SessionStartReady, SessionStop, SessionsList, SupportBundleExport,
 };
 use crate::client::{BackendClient, RpcError};
 use videorc_protocol::ui_settings::{
@@ -160,6 +160,12 @@ pub trait StudioBackend: Send + Sync + 'static {
         &self,
         params: PreviewScreenStartParams,
     ) -> impl Future<Output = Result<PreviewScreenStatus, RpcError>> + Send;
+    /// Screen Off: the capture ends (`preview.screen.stop`).
+    fn preview_screen_stop(
+        &self,
+    ) -> impl Future<Output = Result<PreviewScreenStatus, RpcError>> + Send {
+        async { Err(RpcError::not_connected("preview.screen.stop")) }
+    }
     /// Plan 220 S3.0f: the Library's first page, for the recovery after a
     /// reconnect (`recoverSessionRuntime`). A backend without a Library (a
     /// test fake) answers nothing, and the recovery reads the status alone.
@@ -462,6 +468,10 @@ impl StudioBackend for BackendClient {
         params: PreviewScreenStartParams,
     ) -> Result<PreviewScreenStatus, RpcError> {
         self.call::<PreviewScreenStart>(&params).await
+    }
+
+    async fn preview_screen_stop(&self) -> Result<PreviewScreenStatus, RpcError> {
+        self.call::<PreviewScreenStop>(&()).await
     }
 
     async fn sessions_list(&self, params: SessionListParams) -> Result<SessionListPage, RpcError> {

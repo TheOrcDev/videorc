@@ -11,6 +11,7 @@ use gpui::{
 };
 use videorc_app_core::nav::PageId;
 use videorc_app_core::studio::countdown as countdown_view;
+use videorc_app_core::studio::fixed_picture;
 use videorc_app_core::studio::video_takeover;
 use videorc_app_core::studio::{StudioBackend, connection_blocked_reason};
 use videorc_app_core::{BackendClient, BackendEvent, StudioSnapshot};
@@ -380,6 +381,11 @@ impl TakeoverSection {
                 }
                 Err(error) => {
                     eprintln!("[videorc-app] Takeover: {error}");
+                    if error.code == fixed_picture::TAKEOVER_REFUSED_CODE {
+                        section
+                            .studio
+                            .post_notice(vec![fixed_picture::takeover_notice()]);
+                    }
                     section.refresh(cx);
                 }
             })

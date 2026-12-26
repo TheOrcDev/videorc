@@ -24,6 +24,7 @@ use super::stage::{
     MIN_SOURCE_POSITION, PixelSize, StageCrop, StageRect, clamp_overlay_rect,
     clamp_source_position, round_rect_for_commit, scene_frame_rect, scene_stage_rect,
 };
+use crate::cameras::options::{is_two_camera_layout, layout_for_source, other_camera_of};
 use crate::studio::families::{BUILT_IN_PASSWORD_MANAGERS, PrivacySettings};
 
 /// The inspector's words (`layout-tab.tsx` and the components it holds).
@@ -88,6 +89,10 @@ pub mod copy {
     pub const CAMERA_ONLY_PLACEMENT: &str = "Camera only fills the frame as a rectangle. Corner, size and shape don't apply; frame yourself under Lens.";
     pub const VERTICAL_CAMERA_ONLY_PLACEMENT: &str = "The camera takes the whole 9:16 canvas. Corner, size and shape don't apply; frame yourself under Lens.";
     pub const VERTICAL_STACK_PLACEMENT: &str = "The stacked vertical scenes give the camera and the screen fixed bands of the 9:16 canvas. Corner, size and shape don't apply; frame yourself under Lens.";
+    /// Two cameras (plan 279 M5).
+    pub const DUAL_SPLIT_PLACEMENT: &str = "Each camera fills one half. Frame it under Lens.";
+    pub const LARGE_CAMERA_PLACEMENT: &str =
+        "This camera fills the picture behind the small one. Frame it under Lens.";
     /// The vertical camera-only scene's Lens, over its Framing (portrait
     /// camera plan, Slice 2).
     pub const LENS_VERTICAL_CAMERA_ONLY: &str = "Fill covers the 9:16 canvas and crops what doesn't fit. Fit shows the whole camera picture, with the background above and below.";
@@ -1347,6 +1352,8 @@ pub fn layout_preset_label(preset: &str) -> &'static str {
         "vertical-camera-top" => "Camera top",
         "vertical-camera-bottom" => "Camera bottom",
         "vertical-split" => "Split",
+        "dual-split" | "vertical-dual-split" => "Dual split",
+        "camera-pip" | "vertical-camera-pip" => "Picture in picture",
         _ => "",
     }
 }
@@ -1362,6 +1369,10 @@ pub struct LayoutSectionView {
     pub preset_index: Option<usize>,
     /// A pointer gesture on the stage takes the presets out of play.
     pub presets_enabled: bool,
+    /// The layouts with two cameras (plan 279 M5), for this orientation, and
+    /// the checked one.
+    pub two_cameras: Vec<PresetOptionView>,
+    pub two_cameras_index: Option<usize>,
     pub freeform: bool,
     pub freeform_enabled: bool,
     pub freeform_label: &'static str,
@@ -1420,6 +1431,10 @@ fn needs_camera(preset: &str) -> bool {
             | "vertical-split"
             | "vertical-screen-camera"
             | "vertical-camera-only"
+            | "dual-split"
+            | "camera-pip"
+            | "vertical-dual-split"
+            | "vertical-camera-pip"
     )
 }
 
@@ -1453,26 +1468,34 @@ pub fn layout_section_view(input: &LayoutInput<'_>) -> LayoutSectionView {
     } else {
         &crate::studio::capture_config::HORIZONTAL_LAYOUT_PRESETS
     };
-    let presets: Vec<PresetOptionView> = all
-        .iter()
-        .map(|&id| {
-            let asks_for_screen = input.on_stream_shows_no_screen && needs_screen(id);
-            PresetOptionView {
-                id,
-                label: layout_preset_label(id).to_string(),
-                // A scene that shows no screen asks for one (D19) instead.
-                disabled: (needs_camera(id) && !camera)
-                    || (needs_screen(id) && !screen && !asks_for_screen),
-                pending: input
-                    .pending
-                    .is_some_and(|(pending, is_freeform)| !is_freeform && pending == id),
-                asks_for_screen,
-            }
-        })
-        .collect();
-    let preset_index = (!freeform)
-        .then(|| presets.iter().position(|option| option.id == preset))
-        .flatten();
+    let option = |id: &'static str| {
+        let asks_for_screen = input.on_stream_shows_no_screen && needs_screen(id);
+        PresetOptionView {
+            id,
+            label: layout_preset_label(id).to_string(),
+            // A scene that shows no screen asks for one (D19) instead.
+            disabled: (needs_camera(id) && !camera)
+                || (needs_screen(id) && !screen && !asks_for_screen),
+            pending: input
+                .pending
+                .is_some_and(|(pending, is_freeform)| !is_freeform && pending == id),
+            asks_for_screen,
+        }
+    };
+    let presets: Vec<PresetOptionView> = all.iter().map(|&id| option(id)).collect();
+    let two_cameras: Vec<PresetOptionView> =
+        crate::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS
+            .into_iter()
+            .filter(|id| id.starts_with("vertical-") == vertical)
+            .map(option)
+            .collect();
+    let index_in = |options: &[PresetOptionView]| {
+        (!freeform)
+            .then(|| options.iter().position(|option| option.id == preset))
+            .flatten()
+    };
+    let preset_index = index_in(&presets);
+    let two_cameras_index = index_in(&two_cameras);
     let hint = if input.session_active {
         Some((copy::LIVE_SWITCH_HINT, false))
     } else if !screen {
@@ -1489,7 +1512,10 @@ pub fn layout_section_view(input: &LayoutInput<'_>) -> LayoutSectionView {
     } else {
         None
     };
-    let framing = if vertical {
+    let framing = if is_two_camera_layout(input.layout) {
+        // Two cameras and no screen to frame.
+        None
+    } else if vertical {
         let fit = text(input.layout, "verticalScreenFraming") == "fit";
         Some((
             fit,
@@ -1522,6 +1548,8 @@ pub fn layout_section_view(input: &LayoutInput<'_>) -> LayoutSectionView {
         presets,
         preset_index,
         presets_enabled: !input.stage_busy,
+        two_cameras,
+        two_cameras_index,
         freeform,
         freeform_enabled: input.has_scene && !input.stage_busy,
         freeform_label: copy::FREEFORM,
@@ -1997,14 +2025,25 @@ pub fn inspector_view(input: &InspectorInput<'_>) -> InspectorView {
     let fields_enabled = !position_locked && !input.stage_dragging;
 
     if source.kind == SceneSourceKind::Camera {
+        // Another camera than the main one reads its own options, with the
+        // rules of the one-camera layout its box is like.
+        let own = layout_for_source(layout, source);
+        let layout = own.as_ref();
+        let main = other_camera_of(source).is_none();
+        let shared = text(input.layout, "layoutPreset");
+        let two_cameras = is_two_camera_layout(input.layout);
+        let halves = two_cameras && !shared.ends_with("camera-pip");
+        let large = two_cameras && !halves && main;
+        let fills_vertical = (halves || large) && shared.starts_with("vertical-");
+        let controls = scene_camera_controls(layout);
         let preset = text(layout, "layoutPreset");
         let camera_only = preset == "camera-only";
         let vertical_camera_only = preset == "vertical-camera-only";
-        let side_by_side = preset == "side-by-side";
+        let side_by_side = preset == "side-by-side" && !halves;
         let vertical_stack = matches!(
             preset,
             "vertical-camera-top" | "vertical-camera-bottom" | "vertical-split"
-        );
+        ) && !halves;
         let live_box =
             input.session_active && !position_locked && (controls.freeform || controls.bubble);
         let description = if live_box {
@@ -2015,6 +2054,10 @@ pub fn inspector_view(input: &InspectorInput<'_>) -> InspectorView {
                     .lock_reason
                     .unwrap_or(copy::CAMERA_FREEFORM_PLACEMENT),
             )
+        } else if halves {
+            Some(copy::DUAL_SPLIT_PLACEMENT)
+        } else if large {
+            Some(copy::LARGE_CAMERA_PLACEMENT)
         } else if camera_only {
             Some(copy::CAMERA_ONLY_PLACEMENT)
         } else if vertical_camera_only {
@@ -2091,7 +2134,7 @@ pub fn inspector_view(input: &InspectorInput<'_>) -> InspectorView {
             } else {
                 None
             },
-            fit: (!(vertical_stack || vertical_camera_only))
+            fit: (!(vertical_stack || vertical_camera_only || fills_vertical))
                 .then(|| usize::from(text(layout, "cameraFit") == "fit")),
             framing: vertical_camera_only
                 .then(|| usize::from(text(layout, "verticalCameraFraming") == "fit")),
@@ -2109,7 +2152,9 @@ pub fn inspector_view(input: &InspectorInput<'_>) -> InspectorView {
             source_id: Some(source.id.clone()),
             title: source.name.clone(),
             description: None,
-            visibility,
+            // The switch is for every camera at once, so only the main one
+            // shows it.
+            visibility: visibility.filter(|_| main),
             screen_size: None,
             placement: Some(PlacementView {
                 description: description.map(str::to_string),

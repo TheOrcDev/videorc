@@ -9697,8 +9697,8 @@ async function tryPresentNativePreviewRealSurfaceCompositor(
       },
       async (frame) => {
         if (!nativePreviewPresentationAllowedForGeneration(generation)) return null
-        // `heldBeforeMs` is the frame's own, not part of the status.
-        const { heldBeforeMs, ...frameStatus } = frame
+        // `heldTotalMs` is the frame's own, not part of the status.
+        const { heldTotalMs, ...frameStatus } = frame
         status = { ...status, ...frameStatus }
         const retainedHandoff = compositorStatusMetalTargetHandoff(status, {
           maxAgeMs: DEFAULT_NATIVE_PREVIEW_MAX_HANDOFF_AGE_MS
@@ -9712,7 +9712,7 @@ async function tryPresentNativePreviewRealSurfaceCompositor(
           suppressFramePolling:
             nativePreviewSurfaceFramePollingSuppressed || status.suppressFramePolling === true,
           frameAgeMs: status.frameAgeMs ?? undefined,
-          heldBeforeMs,
+          heldTotalMs,
           targetFps: status.targetFps,
           compositorUpdatedAt: status.updatedAt,
           frameSceneRevision: status.frameSceneRevision ?? status.sceneRevision ?? undefined
@@ -20082,11 +20082,19 @@ app.whenReady().then(async () => {
   )
 
   installApplicationMenu()
-  createWindow()
-  setDockIcon()
   // Logs only; never awaited so the backend starts at once (plan 203 S2).
   void primeScreenCapturePermission()
+  // Start the backend before creating the main BrowserWindow. Electron 39.8.10
+  // bundles Node 22.22.1 / libuv 1.51.0, whose Windows uv_spawn calls
+  // CreateProcessW(bInheritHandles=TRUE) without PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+  // (fixed in libuv 1.53.0 PR #5100). Starting the backend right after
+  // createWindow() raced Chromium's ProcessLauncherThread while the main
+  // renderer's Mojo IPC named-pipe endpoint handle was inheritable, letting
+  // videorc-backend.exe inherit that handle and prevent ERROR_BROKEN_PIPE /
+  // render-process-gone from firing if the renderer later died.
   startBackend()
+  createWindow()
+  setDockIcon()
   startSmokePreviewMotionServer()
 
   app.on('activate', () => {

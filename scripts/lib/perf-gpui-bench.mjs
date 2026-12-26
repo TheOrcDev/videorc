@@ -411,14 +411,19 @@ export function stopSpawnedChild(child, signal) {
 }
 
 /**
- * The live sources the scene draws, from `compositor.status` (kinds and rates,
+ * What the scene draws that moves, from `compositor.status` (kinds and rates,
  * no ids). `sources` also lists a capture the layout hides, so `sceneSources`
- * says which are visible. `null` when the status cannot say.
+ * says which are visible; only there is a test pattern named. A live background
+ * drawn as a still does not count. `null` when the status cannot say.
  */
 export function drawnSources(status) {
   if (!status?.sources || !status.sceneSources) return null
   const visible = new Set(status.sceneSources.filter((s) => s.visible).map((s) => s.kind))
-  return status.sources
+  const drawn = status.sources
     .filter(({ kind }) => visible.has(kind))
     .map(({ kind, state, sourceFps }) => ({ kind, state, sourceFps: sourceFps ?? null }))
+  const add = (kind) => drawn.push({ kind, state: 'live', sourceFps: null })
+  if (visible.has('test-pattern')) add('test-pattern')
+  if (status.liveBackground && status.liveBackground.rendering !== 'still') add('live-background')
+  return drawn
 }

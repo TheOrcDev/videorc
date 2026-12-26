@@ -45,7 +45,7 @@ use videorc_app_core::{Level, Logger};
 use videorc_preview_ring::{RingHandle, RingReader, Wait};
 use videorc_protocol::{PreviewCpuRing, PreviewSurfaceBacking};
 
-use crate::feed::{Telemetry, TextureFrame, TextureSink};
+use crate::feed::{CpuRingFrame, Telemetry, TextureFrame, TextureSink};
 
 /// The fallback wait for a presenter that has already missed its deadline;
 /// also the longest sleep on the ring's wake before the thread looks at its
@@ -665,6 +665,7 @@ impl Reader {
             t.cpu_ring_generation = generation;
             if !open {
                 t.cpu_last_source_sequence = None;
+                t.cpu_ring_frame = None;
                 t.cpu_source_live = None;
                 t.presented_scene_revision = None;
             }
@@ -675,7 +676,7 @@ impl Reader {
 
     /// Presents frames from `reader` until it retires, a new order arrives
     /// or the stop, and says which.
-    fn present_from(&mut self, reader: &RingReader, order: u64) -> PresentExit {
+    fn present_from(&mut self, reader: &Arc<RingReader>, order: u64) -> PresentExit {
         let mut last_id = 0_u64;
         let mut last_shown_id = None;
         loop {
@@ -713,7 +714,7 @@ impl Reader {
             let source_sequence = leased.source_sequence;
             let scene_revision = leased.scene_revision;
             let source_live = leased.source_live;
-            let held_before_ms = leased.held_before_ms;
+            let held_total_ms = leased.held_total_ms;
             // S4.2c: the presenter first (it only needs the slot's index and
             // answers when the server has read it), then the upload.
             // B1: GPUI's image presenter (Windows', and Linux's without a
@@ -845,6 +846,10 @@ impl Reader {
                 && t.covered
             {
                 t.note_covered_frame(source_sequence, source_live);
+                t.cpu_ring_frame = Some(CpuRingFrame {
+                    ring: Arc::downgrade(reader),
+                    frame_id: leased_id,
+                });
             }
             let mut scene_proof: Option<(u64, f64)> = None;
             if shown && let Ok(mut t) = self.telemetry.lock() {
@@ -859,10 +864,14 @@ impl Reader {
                     last_shown_id != Some(leased_id),
                 );
                 last_shown_id = Some(leased_id);
+                t.cpu_ring_frame = Some(CpuRingFrame {
+                    ring: Arc::downgrade(reader),
+                    frame_id: leased_id,
+                });
                 t.frame_width = width;
                 t.frame_height = height;
                 let committed_at = commit_at.unwrap_or_else(Instant::now);
-                t.note_picture(committed_at, source_sequence, held_before_ms);
+                t.note_picture(committed_at, source_sequence, held_total_ms);
                 t.note_latency(aged_at, age_ms);
                 // Only a frame with live (or unreported) sources can prove
                 // the layout reached the screen.

@@ -291,7 +291,9 @@ mod tests {
         }]);
         updater.check();
         match update_row_view(&updater.status(), false) {
-            UpdateRowView::Error { title, description } => {
+            UpdateRowView::Error {
+                title, description, ..
+            } => {
                 assert_eq!(title, "Couldn't check for updates");
                 assert!(!description.contains("503"));
             }

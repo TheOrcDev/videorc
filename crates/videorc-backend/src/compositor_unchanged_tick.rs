@@ -24,13 +24,16 @@
 //!
 //! Plan 272 adds Windows, where GPUI reads the picture from the CPU preview
 //! ring. The ring only shows frames, so its demand is counted apart from the
-//! cadence readers' (`DisplayDemand`). The first Windows rollout is narrow
-//! ([`HoldPlatform`]): a run the ring reads, whose scene draws no camera,
-//! screen or window. Elsewhere the hold is off (unmeasured there).
+//! cadence readers' (`DisplayDemand`), and only a run the ring reads holds
+//! ([`HoldPlatform`]). A display that shows the Preview would see every picture
+//! it presents as a change, so the Windows capture stores no picture that is
+//! pixel for pixel the one before (`preview_screen.rs`). Elsewhere the hold is
+//! off (unmeasured there).
 //!
 //! `VIDEORC_COMPOSITOR_ALWAYS_COMPOSE=1` turns the hold off (A/B, diagnosis).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -47,7 +50,7 @@ pub(super) const UNCHANGED_HEARTBEAT: Duration = Duration::from_secs(1);
 /// The environment switch that turns the hold off.
 pub(super) const ALWAYS_COMPOSE_ENV: &str = "VIDEORC_COMPOSITOR_ALWAYS_COMPOSE";
 
-fn always_compose() -> bool {
+pub(crate) fn always_compose() -> bool {
     static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ALWAYS.get_or_init(|| {
         std::env::var(ALWAYS_COMPOSE_ENV)
@@ -69,9 +72,6 @@ pub(super) struct HoldEligibility {
     pub picture_waiters: bool,
     /// The Preview reads its pixels from the CPU ring.
     pub display_demanded: bool,
-    /// The scene draws a camera, a screen or a window, whether or not it has
-    /// a frame yet.
-    pub live_source: bool,
 }
 
 /// Where the hold runs, and with what limits.
@@ -79,7 +79,7 @@ pub(super) struct HoldEligibility {
 pub(super) enum HoldPlatform {
     /// The native layer: any scene, never while the CPU ring reads.
     MacOs,
-    /// The CPU ring (plan 272): static scenes only.
+    /// The CPU ring (plan 272): any scene, only while the ring reads.
     Windows,
     Unmeasured,
 }
@@ -103,7 +103,7 @@ impl HoldEligibility {
             && !self.picture_waiters
             && match platform {
                 HoldPlatform::MacOs => !self.display_demanded,
-                HoldPlatform::Windows => self.display_demanded && !self.live_source,
+                HoldPlatform::Windows => self.display_demanded,
                 HoldPlatform::Unmeasured => false,
             }
     }
@@ -267,6 +267,9 @@ pub(super) struct UnchangedTickKey {
     pub canvas: (u32, u32),
     pub snapshot: Option<CompositorSceneSnapshot>,
     pub camera: Option<SourceFrameIdentity>,
+    /// Every other open camera the scene names (plan 279), by capture: a new
+    /// picture from any of them is a change.
+    pub other_cameras: Vec<(u64, SourceFrameIdentity)>,
     pub screen: Option<SourceFrameIdentity>,
     pub active_image: Option<ImageIdentity>,
     pub background_image: Option<ImageIdentity>,
@@ -294,6 +297,25 @@ pub(super) struct PublishedEcho {
     pub program_leg_source: ProgramLegSource,
 }
 
+/// How long this backend has held pictures on purpose, in all. Each picture
+/// carries it, and the presenter takes what came on top since the last picture
+/// it showed off its gap between the two: on a still screen that gap is a second
+/// by design, and says nothing about how it presents. A total, so that a picture
+/// nobody showed takes no held time with it, and one for all runs, so that a run
+/// that ends on a held picture doesn't either.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HeldTotal(Arc<AtomicU64>);
+
+impl HeldTotal {
+    pub(crate) fn add(&self, held: Duration) {
+        self.0.fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn get(&self) -> Duration {
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// The run's memory of its last published tick.
 #[derive(Debug, Clone, Default)]
 pub(super) struct UnchangedTicks {
@@ -307,9 +329,7 @@ pub(super) struct UnchangedTicks {
     held: u64,
     /// The last tick that published or held: where a held tick's time starts.
     last_tick_at: Option<Instant>,
-    /// Time held since the last picture the app could take
-    /// ([`Self::held_time`]).
-    held_time: Duration,
+    held_total: HeldTotal,
 }
 
 /// The most one held tick may account for. A longer wait for a tick is the
@@ -317,10 +337,11 @@ pub(super) struct UnchangedTicks {
 const HELD_TICK_MAX: Duration = Duration::from_millis(100);
 
 impl UnchangedTicks {
-    pub(super) fn for_run() -> Self {
+    pub(super) fn for_run(held_total: HeldTotal) -> Self {
         Self {
             enabled: !always_compose(),
             leased: cfg!(target_os = "macos"),
+            held_total,
             ..Self::default()
         }
     }
@@ -364,9 +385,10 @@ impl UnchangedTicks {
 
     /// The app stays on the picture it has this tick, on purpose.
     fn count_as_held(&mut self, now: Instant) {
-        self.held_time += self.last_tick_at.replace(now).map_or(Duration::ZERO, |at| {
-            now.saturating_duration_since(at).min(HELD_TICK_MAX)
-        });
+        if let Some(at) = self.last_tick_at.replace(now) {
+            let held = now.saturating_duration_since(at).min(HELD_TICK_MAX);
+            self.held_total.add(held);
+        }
     }
 
     /// The tick composed and published: remember what it drew.
@@ -383,27 +405,23 @@ impl UnchangedTicks {
         self.last_tick_at = Some(now);
     }
 
-    /// How long the picture before the one published now was held on purpose.
-    /// The presenter takes it off its gap between the two: on a still screen
-    /// that gap is a second by design, and says nothing about how it presents.
-    pub(super) fn held_time(&self) -> Duration {
-        self.held_time
+    /// See [`HeldTotal`].
+    pub(super) fn held_total(&self) -> Duration {
+        self.held_total.get()
     }
 
     #[cfg(test)]
-    pub(super) fn set_held_time_for_test(&mut self, held_time: Duration) {
-        self.held_time = held_time;
+    pub(super) fn set_held_total_for_test(&mut self, held_total: Duration) {
+        self.held_total = HeldTotal::default();
+        self.held_total.add(held_total);
     }
 
-    /// The picture that carries [`Self::held_time`] is out at `now`. One the
-    /// app is refused (`takeable` is false) leaves the time to the next: the app
-    /// stays on the picture it has. While a scene waits for its new capture
-    /// (`waiting`, bounded by `LEG_SCENE_HOLD_MAX`) every picture is refused,
-    /// and that wait is on purpose too.
+    /// A picture is out at `now`. While a scene waits for its new capture
+    /// (`waiting`, bounded by `LEG_SCENE_HOLD_MAX`) the app is refused every
+    /// picture (`takeable` is false) and stays on the one it has: that wait is
+    /// on purpose too.
     pub(super) fn picture_out(&mut self, now: Instant, takeable: bool, waiting: bool) {
-        if takeable || !self.leased {
-            self.held_time = Duration::ZERO;
-        } else if waiting {
+        if self.leased && !takeable && waiting {
             self.count_as_held(now);
         }
     }
@@ -442,7 +460,6 @@ mod tests {
             pixel_demanded: false,
             picture_waiters: false,
             display_demanded: false,
-            live_source: false,
         }
     }
 
@@ -481,6 +498,7 @@ mod tests {
                 synthetic_hard_content: false,
             }),
             camera: None,
+            other_cameras: Vec::new(),
             screen: None,
             active_image: None,
             background_image: None,
@@ -678,18 +696,14 @@ mod tests {
 
     #[test]
     fn each_platform_holds_only_for_its_own_preview_route() {
-        let live = |eligibility| HoldEligibility {
-            live_source: true,
-            ..eligibility
-        };
         // macOS draws the native layer: a CPU ring reads every frame there,
-        // as before plan 272, and a still camera or screen may hold.
+        // as before plan 272.
         assert!(!ring_read().allows_hold(HoldPlatform::MacOs));
-        assert!(live(eligible()).allows_hold(HoldPlatform::MacOs));
+        assert!(eligible().allows_hold(HoldPlatform::MacOs));
         // Windows holds for the ring only (Electron's proof surface draws
-        // from metadata frames), and never with a live source in the scene.
+        // from metadata frames).
         assert!(!eligible().allows_hold(HoldPlatform::Windows));
-        assert!(!live(ring_read()).allows_hold(HoldPlatform::Windows));
+        assert!(ring_read().allows_hold(HoldPlatform::Windows));
         for eligibility in [eligible(), ring_read()] {
             assert!(!eligibility.allows_hold(HoldPlatform::Unmeasured));
         }
@@ -718,7 +732,7 @@ mod tests {
     /// The time the presenter may take off its gap: the held second of a still
     /// picture, but not the compositor's own stall.
     #[test]
-    fn held_time_counts_the_held_ticks_but_no_stall() {
+    fn held_total_counts_the_held_ticks_but_no_stall() {
         let frame = Duration::from_millis(33);
         let t0 = Instant::now();
         let mut ticks = UnchangedTicks::enabled_for_test();
@@ -726,20 +740,20 @@ mod tests {
         for n in 1..=30 {
             assert!(ticks.hold(Some(&key(1)), t0 + frame * n).is_some());
         }
-        assert_eq!(ticks.held_time().as_millis(), 990);
+        assert_eq!(ticks.held_total().as_millis(), 990);
 
         // The compositor stalls for half a second between two held ticks.
         let mut ticks = UnchangedTicks::enabled_for_test();
         ticks.published(Some(key(1)), t0, echo());
         let late = t0 + Duration::from_millis(500);
         assert!(ticks.hold(Some(&key(1)), late).is_some());
-        assert_eq!(ticks.held_time(), HELD_TICK_MAX);
+        assert_eq!(ticks.held_total(), HELD_TICK_MAX);
     }
 
-    /// Only a picture the app can take spends the held time. The ones it is
+    /// No picture clears the held time, shown or not. The ones the app is
     /// refused while a new capture starts add their own.
     #[test]
-    fn a_refused_picture_leaves_the_held_time_to_the_next() {
+    fn no_picture_clears_the_held_time_and_a_refused_one_adds_its_wait() {
         let frame = Duration::from_millis(33);
         let t0 = Instant::now();
         let held_after = |leased, waiting| {
@@ -755,15 +769,37 @@ mod tests {
                 ticks.picture_out(t0 + frame * n, false, waiting);
                 ticks.published(None, t0 + frame * n, echo());
             }
-            let held_ms = ticks.held_time().as_millis();
+            let held_total = ticks.held_total();
             ticks.picture_out(t0 + frame * 16, true, false);
-            assert_eq!(ticks.held_time(), Duration::ZERO);
-            held_ms
+            assert_eq!(ticks.held_total(), held_total);
+            held_total.as_millis()
         };
         assert_eq!(held_after(true, true), 495);
         // A commit crossed one picture: the wait for the next is no hold.
         assert_eq!(held_after(true, false), 330);
-        // Without a lease the app shows every picture.
-        assert_eq!(held_after(false, true), 0);
+        // Without a lease the app is refused no picture.
+        assert_eq!(held_after(false, true), 330);
+    }
+
+    /// A run ends while it holds a picture, and the next one starts: what the
+    /// app was shown since is one gap, and the total covers all of it.
+    #[test]
+    fn a_new_run_goes_on_with_the_held_total() {
+        let frame = Duration::from_millis(33);
+        let mut at = Instant::now();
+        let total = HeldTotal::default();
+        for run in 1..=3 {
+            let mut ticks = UnchangedTicks {
+                enabled: true,
+                ..UnchangedTicks::for_run(total.clone())
+            };
+            ticks.published(Some(key(1)), at, echo());
+            for _ in 0..10 {
+                at += frame;
+                assert!(ticks.hold(Some(&key(1)), at).is_some());
+            }
+            assert_eq!(ticks.held_total().as_millis(), 330 * run);
+        }
+        assert_eq!(total.get().as_millis(), 990);
     }
 }

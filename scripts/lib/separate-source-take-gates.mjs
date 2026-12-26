@@ -15,6 +15,15 @@ import path from 'node:path'
 
 export const TAKE_ROLES = Object.freeze(['combined', 'screen', 'camera'])
 
+/** The files a take can have: plan 279 M7 gives each further camera its own,
+ * `SourceIsoFile::slug` in `source_iso.rs`. */
+export const TAKE_FILES = Object.freeze([...TAKE_ROLES, 'camera-2', 'camera-3', 'camera-4'])
+
+/** The role of one file: `camera-2` is a Camera file. */
+export function roleOfFile(file) {
+  return /^camera-[2-4]$/.test(file) ? 'camera' : file
+}
+
 /** Mirrors `RecordingRole::audio_track_title` in `source_iso.rs`. */
 export const ROLE_AUDIO_TITLES = Object.freeze({
   combined: 'Mix',
@@ -47,7 +56,7 @@ export function takeRoleExpectsSound(expectations, role) {
   const microphone =
     expectations?.microphoneSelected !== false && expectations?.audio?.microphoneMuted !== true
   const system = expectations?.systemAudio !== false
-  if (role === 'camera') return microphone
+  if (roleOfFile(role) === 'camera') return microphone
   if (role === 'screen') return system
   return microphone || system
 }
@@ -57,7 +66,7 @@ export function takeRoleExpectsSound(expectations, role) {
  * ISO files insert the role before the extension (`...-screen.mkv`), which is
  * `recording_role_mkv_path` in `source_iso.rs`. Works for `.mkv` and `.mp4`.
  */
-export function takeSiblingPaths(combinedPath) {
+export function takeSiblingPaths(combinedPath, files = TAKE_ROLES) {
   // Windows rules on every host: they split on `/` and `\` alike, so a
   // Windows path read on POSIX never takes `.dir\take` for an extension.
   const extension = path.win32.extname(combinedPath)
@@ -65,11 +74,9 @@ export function takeSiblingPaths(combinedPath) {
   // are left exactly as given (POSIX or Windows), so the result sits beside
   // the Combined file on either platform.
   const stem = extension ? combinedPath.slice(0, -extension.length) : combinedPath
-  return {
-    combined: combinedPath,
-    screen: `${stem}-screen${extension}`,
-    camera: `${stem}-camera${extension}`
-  }
+  return Object.fromEntries(
+    files.map((file) => [file, file === 'combined' ? combinedPath : `${stem}-${file}${extension}`])
+  )
 }
 
 /** Reads the role title ffprobe exposes for a stream (MKV `title`, MP4 `handler_name`). */
@@ -115,7 +122,8 @@ export function summarizeRoleProbe(ffprobeJson) {
  *   `summarizeRoleProbe` output per role; `null`/absent means the file is missing.
  * @param {{roles?: string[], video?: {width:number,height:number,fps:number}|null, cameraVideo?: {width:number,height:number}|null}} expectations
  *   `roles` are the roles the session armed (default: all three). `cameraVideo`
- *   pins the Camera file's size when the camera's format is known (a fixture);
+ *   pins the Camera file's size when the camera's format is known (a fixture),
+ *   and `cameraVideos` one per file (`{'camera-2': …}`, plan 279 M7);
  *   otherwise the Camera file must fit inside the canvas (plan 200 D2).
  * @returns {{pass:boolean, failures:string[], warnings:string[]}}
  */
@@ -127,7 +135,7 @@ export function evaluateTake(summaries, expectations = {}, gates = DEFAULT_TAKE_
   const warnings = []
 
   for (const role of roles) {
-    if (!TAKE_ROLES.includes(role)) {
+    if (!TAKE_FILES.includes(role)) {
       failures.push(`unknown recording role ${JSON.stringify(role)}`)
       continue
     }
@@ -150,7 +158,7 @@ export function evaluateTake(summaries, expectations = {}, gates = DEFAULT_TAKE_
           `${role} audio has ${summary.audioChannels} channels (expected ${settings.expectedAudioChannels})`
         )
       }
-      const expectedTitle = ROLE_AUDIO_TITLES[role]
+      const expectedTitle = ROLE_AUDIO_TITLES[roleOfFile(role)]
       if (summary.audioTitle == null) {
         ;(settings.requireAudioTitles ? failures : warnings).push(
           `${role} audio track carries no title (expected ${JSON.stringify(expectedTitle)})`
@@ -167,21 +175,22 @@ export function evaluateTake(summaries, expectations = {}, gates = DEFAULT_TAKE_
       }
     }
     if (canvas && settings.requireCanvasDimensions) {
-      const cameraVideo = expectations.cameraVideo ?? null
-      if (role === 'camera' && cameraVideo) {
+      const isCamera = roleOfFile(role) === 'camera'
+      const cameraVideo = expectations.cameraVideos?.[role] ?? expectations.cameraVideo ?? null
+      if (isCamera && cameraVideo) {
         if (summary.width !== cameraVideo.width || summary.height !== cameraVideo.height) {
           failures.push(
-            `camera video is ${summary.width}x${summary.height} (expected the camera's own ${cameraVideo.width}x${cameraVideo.height})`
+            `${role} video is ${summary.width}x${summary.height} (expected the camera's own ${cameraVideo.width}x${cameraVideo.height})`
           )
         }
-      } else if (role === 'camera') {
+      } else if (isCamera) {
         if (
           !(summary.width > 0 && summary.height > 0) ||
           summary.width > canvas.width ||
           summary.height > canvas.height
         ) {
           failures.push(
-            `camera video is ${summary.width}x${summary.height} (expected the camera's own size inside the ${canvas.width}x${canvas.height} recording canvas)`
+            `${role} video is ${summary.width}x${summary.height} (expected the camera's own size inside the ${canvas.width}x${canvas.height} recording canvas)`
           )
         }
       } else if (summary.width !== canvas.width || summary.height !== canvas.height) {
@@ -285,7 +294,7 @@ export function evaluateRoleAudioSources(levels, expected, gates = {}) {
       failures.push(`${role} audio was not measured`)
       continue
     }
-    const wanted = ROLE_AUDIO_SOURCES[role]
+    const wanted = ROLE_AUDIO_SOURCES[roleOfFile(role)]
     const missing = []
     const foreign = []
     for (const source of ['microphone', 'system']) {

@@ -190,7 +190,13 @@ impl<B: StudioBackend> Studio<B> {
                     "[remote-control] the takeover did not show: {} ({})",
                     error.message, error.code
                 ));
-                refused(copy::TAKEOVER_SHOW)
+                refused(
+                    if error.code == super::fixed_picture::TAKEOVER_REFUSED_CODE {
+                        super::fixed_picture::copy::TAKEOVER
+                    } else {
+                        copy::TAKEOVER_SHOW
+                    },
+                )
             }
         }
     }

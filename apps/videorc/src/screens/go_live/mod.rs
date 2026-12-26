@@ -151,12 +151,12 @@ impl GoLiveDialog {
         runtime: tokio::runtime::Handle,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
+        // Before the first look ([`Studio::watch`] says why).
+        let mut go_live_rx = studio.go_live();
+        let mut details_rx = studio.details();
+        let mut platforms_rx = studio.platforms();
+        let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
-            let mut go_live_rx = studio_watch.go_live();
-            let mut details_rx = studio_watch.details();
-            let mut platforms_rx = studio_watch.platforms();
-            let mut studio_rx = studio_watch.watch();
             loop {
                 tokio::select! {
                     changed = go_live_rx.changed() => if changed.is_err() { break },
@@ -1090,7 +1090,7 @@ impl Render for GoLiveDialog {
                     Button::new("go-live-view-premium")
                         .label(dest_copy::VIEW_PREMIUM)
                         .variant(ButtonVariant::Outline)
-                        .on_click(move |_, _, cx| crate::app::menus::open_url_or_capture(url, cx)),
+                        .on_click(move |_, _, cx| crate::app::accounts::open_videorc_page(url, cx)),
                 );
             }
             body = body.child(alert);
@@ -1651,7 +1651,8 @@ impl GoLiveDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::{Dismissal, dismissal};
+    use super::{Dismissal, GoLiveDialog, dismissal};
+    use gpui::AppContext as _;
 
     /// Bug hunt 2026-12-19 #3: Escape, the backdrop or × while Go Live
     /// prepares is ignored (the sheet stays up), never a cancel the Studio
@@ -1660,5 +1661,26 @@ mod tests {
     fn a_close_while_go_live_prepares_keeps_the_sheet() {
         assert_eq!(dismissal(true), Dismissal::KeepOpen);
         assert_eq!(dismissal(false), Dismissal::Cancel);
+    }
+
+    /// A change before the dialog's task had a turn, with nothing after it.
+    /// `through_cloud` is set by hand to what no read would give: it is gone
+    /// once the dialog has read again.
+    #[gpui::test]
+    fn a_change_before_the_dialog_listened_is_read(cx: &mut gpui::TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (_backend, studio) = test_backend::studio_alone();
+        let dialog = cx.new(|cx| {
+            let mut dialog = GoLiveDialog::new(studio.clone(), runtime.handle().clone(), cx);
+            dialog.through_cloud = true;
+            test_backend::land(&studio, test_backend::ready());
+            assert!(studio.is_connected());
+            dialog
+        });
+        cx.run_until_parked();
+        assert!(!dialog.read_with(cx, |dialog, _| dialog.through_cloud));
     }
 }

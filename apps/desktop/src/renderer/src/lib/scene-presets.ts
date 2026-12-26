@@ -7,16 +7,24 @@ import type {
   SourceSelection
 } from './backend'
 import {
+  cameraAlternateIdMatches,
   defaultCaptureConfig,
   findRememberedSource,
+  isOldWindowsScreenSourceId,
+  isWindowsScreenSourceId,
+  PICK_SCREEN_AGAIN,
+  sourceStandIn,
   layoutPresetNeedsCamera,
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
   normalizeSourceVisibility,
+  storedLayoutPreset,
+  WINDOWS_SCREEN_GONE,
   wantedSourceSelection
 } from './capture'
 import { BUILTIN_LAYOUTS } from './layout-framing-memory'
 import { canonicalJson } from './scene-visibility-identity'
+import { sceneSourceOffBlockedReason } from './start-blocked-copy'
 import { BUNDLED_BACKGROUND_MANIFEST } from '../../../shared/background-import'
 import { parseLivePosterAssetId } from '../../../shared/live-background-ids'
 
@@ -310,7 +318,7 @@ export function normalizeSceneVisual(raw: unknown): SceneVisual {
   const data = raw as SceneVisual
   if (
     !data.layout ||
-    !BUILTIN_LAYOUTS.some(({ id }) => id === data.layout.layoutPreset) ||
+    !BUILTIN_LAYOUTS.some(({ id }) => id === storedLayoutPreset(data.layout.layoutPreset)) ||
     !data.sources ||
     typeof data.sources !== 'object'
   )
@@ -501,7 +509,8 @@ export function sceneDisplayRefresh(
   if (!display) return null
   const same = sources.screenUuid
     ? display.displayUuid === sources.screenUuid
-    : display.id === sources.screenId
+    : // An old Windows id is only ever found as the monitor it must mean.
+      display.id === sources.screenId || isOldWindowsScreenSourceId(sources.screenId)
   if (
     !same ||
     (display.id === sources.screenId &&
@@ -543,8 +552,28 @@ export function sceneSourceGaps(visual: SceneVisual, devices: readonly Device[])
     visual.layout.arrangementMode === 'freeform'
       ? Boolean(visual.sources.cameraId)
       : layoutPresetNeedsCamera(visual.layout.layoutPreset)
-  )
-    check(visual.sources.cameraId, 'camera', 'camera')
+  ) {
+    const cameraId = visual.sources.cameraId
+    if (!cameraId) {
+      gaps.push({ source: 'camera', state: 'off' })
+    } else {
+      const exact = devices.some(
+        (device) =>
+          device.id === cameraId && device.kind === 'camera' && device.status === 'available'
+      )
+      const uniqueAlternate =
+        !exact &&
+        devices.filter(
+          (device) =>
+            device.kind === 'camera' &&
+            device.status === 'available' &&
+            cameraAlternateIdMatches(device, cameraId, visual.sources.cameraName)
+        ).length === 1
+      if (!exact && !uniqueAlternate) {
+        gaps.push({ source: 'camera', state: 'unavailable' })
+      }
+    }
+  }
   const baseId = visual.sources.windowId ?? visual.sources.screenId
   if (
     (visual.layout.arrangementMode === 'freeform' ||
@@ -578,6 +607,42 @@ export function sceneSourcesTurnedOff(
     screen: visual.sources.captureOff === true && off('screen'),
     camera: visual.sources.cameraOff === true && off('camera')
   }
+}
+
+/**
+ * Why a start waits when the chosen Windows screen is not there, or null.
+ * Nothing stands in for it, so the take would have no screen at all. Only where
+ * Screen set to None would wait too: a scene that shows a screen, with nothing
+ * else in its place.
+ */
+export function missingWindowsScreenReason(
+  layout: LayoutSettings,
+  sources: SourceSelection,
+  devices: readonly Device[]
+): string | null {
+  if (!isWindowsScreenSourceId(sources.wantedScreenId) || sources.captureOff === true) return null
+  if (sources.screenId || sources.windowId) return null
+  const gaps = sceneSourceGaps(
+    { layout, sources: usingVisualSources(sources), background: null },
+    devices
+  )
+  if (!gaps.some((gap) => gap.source === 'screen')) return null
+  return sourceStandIn(sources, 'capture', [...devices])?.pickAgain
+    ? PICK_SCREEN_AGAIN
+    : WINDOWS_SCREEN_GONE
+}
+
+/** The scene's own source problem that makes a start wait: the missing Windows
+ * screen first, as the native app says it, then what is turned off. */
+export function sceneSourceBlockedReason(
+  turnedOff: { screen: boolean; camera: boolean },
+  layout: LayoutSettings,
+  sources: SourceSelection,
+  devices: readonly Device[]
+): string | null {
+  return (
+    missingWindowsScreenReason(layout, sources, devices) ?? sceneSourceOffBlockedReason(turnedOff)
+  )
 }
 
 export function sceneSourceProblems(visual: SceneVisual, devices: readonly Device[]): string[] {

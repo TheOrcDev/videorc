@@ -911,7 +911,9 @@ fn unlock_button(id: &'static str, action: UnlockAction) -> Button {
         .label(label)
         .on_click(move |_, _, cx| match action {
             UnlockAction::SignIn => crate::app::accounts::sign_in(cx),
-            UnlockAction::ViewPremium => cx.open_url("https://videorc.com/premium"),
+            UnlockAction::ViewPremium => {
+                crate::app::accounts::open_videorc_page("https://videorc.com/premium", cx)
+            }
         })
 }
 

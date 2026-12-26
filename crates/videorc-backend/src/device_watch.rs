@@ -6,6 +6,12 @@ use tokio::sync::watch;
 #[serde(rename_all = "camelCase")]
 pub struct CameraConnectionEvent {
     pub unique_id: String,
+    /// Plan 279 M1: optional alternate device path for Linux cameras whose
+    /// running path is pinned to `/dev/v4l/by-path` while a lone camera is
+    /// listed under `/dev/v4l/by-id` (or vice versa), so disconnect and
+    /// reconnect edges match either path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_unique_id: Option<String>,
     pub name: String,
     pub connected: bool,
     pub timestamp: String,
@@ -49,6 +55,20 @@ pub(crate) fn recent_camera_connections() -> Vec<CameraConnectionEvent> {
 }
 
 static CAMERA_EVENT_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Monotonic counter bumped immediately (before `DEBOUNCE`) whenever macOS
+/// reports a display reconfiguration or a video/muxed capture device arrival
+/// or removal. Legacy FFmpeg starts compare it across lookup and spawn so a
+/// shifted screen or camera index never silently opens another display.
+static TOPOLOGY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn topology_generation() -> u64 {
+    TOPOLOGY_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn note_topology_change() {
+    TOPOLOGY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 /// Whether a connection edge is about the camera the preview runs. Windows
 /// edges name a device interface (`\\?\USB#VID_..#{class}\GLOBAL`) while the
@@ -63,6 +83,7 @@ pub(crate) fn camera_event_matches(
         return false;
     };
     active == event.unique_id
+        || event.alternate_unique_id.as_deref() == Some(active)
         || (is_windows_device_interface(event)
             && windows_device_instance(active).is_some_and(|instance| {
                 windows_device_instance(&event.unique_id).as_ref() == Some(&instance)
@@ -190,6 +211,7 @@ pub async fn run(mut changes: watch::Receiver<u64>, state: crate::state::AppStat
             crate::preview_screen::follow_windows_display_size(&state, &displays, &devices.devices)
                 .await;
             displays = devices.devices.clone();
+            crate::preview_screen::restore_returned_windows_screen(&state, &displays).await;
         }
     }
 }
@@ -245,6 +267,14 @@ mod windows_events {
         },
         /// The follow-up timer fired.
         FollowUp,
+    }
+
+    /// Whether a screen's place may have changed.
+    pub fn changes_displays(message: &Message<'_>) -> bool {
+        matches!(
+            message,
+            Message::DisplayChanged | Message::Interface { class: MONITOR, .. }
+        )
     }
 
     #[derive(Debug, Default, PartialEq)]
@@ -330,6 +360,7 @@ mod windows_events {
             let was = self.connected.insert(instance, connected);
             (was != Some(connected)).then(|| CameraConnectionEvent {
                 unique_id: name.to_string(),
+                alternate_unique_id: None,
                 // The device's name is not in the notification; the preview
                 // labels the edge with this, and the support bundle keeps it.
                 name: "Camera".to_string(),
@@ -529,6 +560,12 @@ mod win32 {
             _ => None,
         };
         if let Some(watched) = watched {
+            // Before the debounced listing: a running capture asks for its
+            // monitor again before its next picture.
+            if super::windows_events::changes_displays(&watched) {
+                super::note_topology_change();
+                crate::windows_displays::note_display_change();
+            }
             let timestamp = chrono::Utc::now().to_rfc3339();
             let reaction = CONTEXT.with_borrow_mut(|context| {
                 context.as_mut().map(|context| {
@@ -586,6 +623,10 @@ mod linux_cameras {
         /// The `/dev` node its path resolved to then (`video0`), so a node
         /// deleted and recreated between two listings is still seen to go.
         pub node: Option<String>,
+        /// Alternate V4L2 path (`by-path` when listed under `by-id`, or `by-id`
+        /// when listed under `by-path`) so edges match a running camera pinned
+        /// to its physical `by-path` (plan 279 M1).
+        pub alternate_unique_id: Option<String>,
     }
 
     /// Openable cameras by the unique id a running camera reports (the
@@ -599,6 +640,10 @@ mod linux_cameras {
             .map(|device| {
                 let path = crate::linux_v4l2_camera::parse_linux_v4l2_camera_id(&device.id)
                     .unwrap_or_else(|| device.id.clone());
+                let alternate_unique_id = device
+                    .alternate_id
+                    .as_deref()
+                    .and_then(crate::linux_v4l2_camera::parse_linux_v4l2_camera_id);
                 let node = std::fs::canonicalize(&path).ok().and_then(|resolved| {
                     resolved
                         .file_name()
@@ -609,15 +654,18 @@ mod linux_cameras {
                     SeenCamera {
                         name: device.name.clone(),
                         node,
+                        alternate_unique_id,
                     },
                 )
             })
             .collect()
     }
 
-    /// Disconnects, then connects. A camera in both listings whose node was
-    /// deleted in between (an unplug and replug inside one debounce) bounces:
-    /// its capture child died with the old node, so it must reconnect.
+    /// Disconnects, then connects. Compares by physical `/dev/videoN` node
+    /// when known so a running camera whose listed id transitions between
+    /// `by-id` and `by-path` when a twin is plugged in or out is never marked
+    /// disconnected (plan 279 M1). A camera whose node was deleted in between
+    /// (unplug and replug inside one debounce) still bounces.
     pub fn edges(
         before: &BTreeMap<String, SeenCamera>,
         after: &BTreeMap<String, SeenCamera>,
@@ -626,26 +674,36 @@ mod linux_cameras {
     ) -> Vec<CameraConnectionEvent> {
         let event = |unique_id: &String, camera: &SeenCamera, connected| CameraConnectionEvent {
             unique_id: unique_id.clone(),
+            alternate_unique_id: camera.alternate_unique_id.clone(),
             name: camera.name.clone(),
             connected,
             timestamp: timestamp.to_string(),
             device_type: "v4l2".to_string(),
             transport: 0,
         };
-        let bounced = |id: &String, camera: &SeenCamera| {
-            after.contains_key(id)
-                && camera
-                    .node
-                    .as_ref()
-                    .is_some_and(|node| removed_nodes.contains(node))
+        let before_nodes: BTreeSet<&str> = before
+            .values()
+            .filter_map(|camera| camera.node.as_deref())
+            .collect();
+        let after_nodes: BTreeSet<&str> = after
+            .values()
+            .filter_map(|camera| camera.node.as_deref())
+            .collect();
+        let still_present_after = |id: &String, camera: &SeenCamera| match camera.node.as_deref() {
+            Some(node) => after_nodes.contains(node) && !removed_nodes.contains(node),
+            None => after.contains_key(id),
+        };
+        let was_present_before = |id: &String, camera: &SeenCamera| match camera.node.as_deref() {
+            Some(node) => before_nodes.contains(node) && !removed_nodes.contains(node),
+            None => before.contains_key(id),
         };
         let gone = before
             .iter()
-            .filter(|(id, camera)| !after.contains_key(*id) || bounced(id, camera))
+            .filter(|(id, camera)| !still_present_after(id, camera))
             .map(|(id, camera)| event(id, camera, false));
         let came = after
             .iter()
-            .filter(|(id, _)| before.get(*id).is_none_or(|camera| bounced(id, camera)))
+            .filter(|(id, camera)| !was_present_before(id, camera))
             .map(|(id, camera)| event(id, camera, true));
         gone.chain(came).collect()
     }
@@ -720,7 +778,11 @@ mod linux {
             unsafe { libc::close(fd) };
             return Err(error);
         };
-        let links = [dev.join("v4l"), dev.join("v4l/by-id")];
+        let links = [
+            dev.join("v4l"),
+            dev.join("v4l/by-id"),
+            dev.join("v4l/by-path"),
+        ];
         for link_dir in &links {
             add_watch(fd, link_dir);
         }
@@ -826,6 +888,10 @@ mod macos {
         flags: CGDisplayChangeSummaryFlags,
         context: *mut c_void,
     ) {
+        // Bump immediately on both begin and settle edges (before the 500 ms
+        // debounce) so an in-flight legacy FFmpeg start notices a display
+        // change at once and never opens a shifted Capture screen index.
+        super::note_topology_change();
         // The begin callback precedes the new configuration; enumerate after it settles.
         if !flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
             // SAFETY: install owns this box until after callback removal in Drop.
@@ -850,11 +916,18 @@ mod macos {
                 if let Some(object) = unsafe { notification.as_ref() }.object() {
                     let camera: &objc2_av_foundation::AVCaptureDevice =
                         unsafe { &*objc2::rc::Retained::as_ptr(&object).cast() };
-                    if unsafe {
-                        camera.hasMediaType(objc2_av_foundation::AVMediaTypeVideo.unwrap())
-                    } {
+                    let is_video = unsafe {
+                        objc2_av_foundation::AVMediaTypeVideo
+                            .is_some_and(|media_type| camera.hasMediaType(media_type))
+                    };
+                    let is_muxed = unsafe {
+                        objc2_av_foundation::AVMediaTypeMuxed
+                            .is_some_and(|media_type| camera.hasMediaType(media_type))
+                    };
+                    if is_video {
                         super::camera_changed(super::CameraConnectionEvent {
                             unique_id: unsafe { camera.uniqueID() }.to_string(),
+                            alternate_unique_id: None,
                             name: unsafe { camera.localizedName() }.to_string(),
                             connected,
                             timestamp: chrono::Utc::now().to_rfc3339(),
@@ -862,6 +935,14 @@ mod macos {
                             transport: unsafe { camera.transportType() },
                         });
                     }
+                    // Audio-only devices (AirPods, USB mics) never change
+                    // FFmpeg's avfoundation video/screen indices; bump only for
+                    // video and muxed capture devices.
+                    if is_video || is_muxed {
+                        super::note_topology_change();
+                    }
+                } else {
+                    super::note_topology_change();
                 }
                 changed(&changes);
             });
@@ -919,6 +1000,7 @@ mod tests {
                 &mut history,
                 CameraConnectionEvent {
                     unique_id: "stable-iPhone-id".to_string(),
+                    alternate_unique_id: None,
                     name: "iPhone".to_string(),
                     device_type: "AVCaptureDeviceTypeContinuityCamera".to_string(),
                     transport: 0,
@@ -943,7 +1025,9 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
+            only_known_display: None,
             id: crate::linux_v4l2_camera::linux_v4l2_camera_id(path),
             name: name.to_string(),
             kind: crate::protocol::DeviceKind::Camera,
@@ -995,6 +1079,7 @@ mod tests {
                 SeenCamera {
                     name: "C920".to_string(),
                     node: Some(node.to_string()),
+                    alternate_unique_id: None,
                 },
             )])
         };
@@ -1083,6 +1168,7 @@ mod tests {
     fn windows_edge(unique_id: &str, connected: bool) -> CameraConnectionEvent {
         CameraConnectionEvent {
             unique_id: unique_id.to_string(),
+            alternate_unique_id: None,
             name: "Camera".to_string(),
             connected,
             timestamp: "t".to_string(),
@@ -1141,6 +1227,9 @@ mod tests {
             class: MONITOR,
             name: r"\\?\DISPLAY#DEL4321#5&1a2b&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}",
         };
+        assert!(windows_events::changes_displays(&Message::DisplayChanged));
+        assert!(windows_events::changes_displays(&monitor));
+        assert!(!windows_events::changes_displays(&Message::FollowUp));
         assert_eq!(watch.react(monitor, "t"), rescan);
         // An interface class this never asked for changes nothing.
         let other = Message::Interface {
@@ -1259,5 +1348,112 @@ mod tests {
         let mut receiver = task.await.unwrap();
         drop(sender);
         assert!(!next_change(&mut receiver).await);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[test]
+    fn linux_hotplug_keeps_running_camera_connected_when_twin_id_switches_between_by_id_and_by_path()
+     {
+        use linux_cameras::{SeenCamera, edges};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const BY_ID: &str = "/dev/v4l/by-id/usb-046d_USB_Camera-video-index0";
+        const BY_PATH_1: &str = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:2.1:1.0-video-index0";
+        const BY_PATH_2: &str = "/dev/v4l/by-path/pci-0000:00:14.0-usb-0:3:1.0-video-index0";
+
+        let mut before = BTreeMap::new();
+        before.insert(
+            BY_ID.to_string(),
+            SeenCamera {
+                name: "USB Camera".to_string(),
+                node: Some("video0".to_string()),
+                alternate_unique_id: Some(BY_PATH_1.to_string()),
+            },
+        );
+        // 0. If camera 1 unplugs while alone, its edge carries unique_id = BY_ID
+        // and alternate_unique_id = BY_PATH_1, matching a running camera pinned
+        // to BY_PATH_1 (or still holding BY_ID).
+        let lone_unplug = edges(
+            &before,
+            &BTreeMap::new(),
+            &BTreeSet::from(["video0".to_string()]),
+            "t0",
+        );
+        assert_eq!(lone_unplug.len(), 1);
+        assert!(!lone_unplug[0].connected);
+        assert!(camera_event_matches(Some(BY_PATH_1), &lone_unplug[0]));
+        assert!(camera_event_matches(Some(BY_ID), &lone_unplug[0]));
+
+        // 1. Twin 2 plugs in: camera 1 transitions to by-path (still video0),
+        // camera 2 arrives on video2. Zero disconnect event for camera 1.
+        let mut after_plug = BTreeMap::new();
+        after_plug.insert(
+            BY_PATH_1.to_string(),
+            SeenCamera {
+                name: "USB Camera (1) · USB 1-2.1".to_string(),
+                node: Some("video0".to_string()),
+                alternate_unique_id: Some(BY_ID.to_string()),
+            },
+        );
+        after_plug.insert(
+            BY_PATH_2.to_string(),
+            SeenCamera {
+                name: "USB Camera (2) · USB 1-3".to_string(),
+                node: Some("video2".to_string()),
+                alternate_unique_id: None,
+            },
+        );
+        let plug_events = edges(&before, &after_plug, &BTreeSet::new(), "t1");
+        assert_eq!(plug_events.len(), 1, "{plug_events:?}");
+        assert!(plug_events[0].connected);
+        assert_eq!(plug_events[0].unique_id, BY_PATH_2);
+
+        // 2. Unplug camera 1 (video0) while twin 2 stays: disconnect event
+        // matches the running camera pinned to BY_PATH_1 (and also BY_ID).
+        let mut after_unplug_1 = BTreeMap::new();
+        after_unplug_1.insert(
+            BY_PATH_2.to_string(),
+            SeenCamera {
+                name: "USB Camera".to_string(),
+                node: Some("video2".to_string()),
+                alternate_unique_id: None,
+            },
+        );
+        let unplug_events = edges(
+            &after_plug,
+            &after_unplug_1,
+            &BTreeSet::from(["video0".to_string()]),
+            "t2",
+        );
+        assert_eq!(unplug_events.len(), 1, "{unplug_events:?}");
+        assert!(!unplug_events[0].connected);
+        assert_eq!(unplug_events[0].unique_id, BY_PATH_1);
+        assert!(camera_event_matches(Some(BY_PATH_1), &unplug_events[0]));
+        assert!(camera_event_matches(Some(BY_ID), &unplug_events[0]));
+
+        // 3. Replug camera 1 on port 1 (new kernel node video4): connect event
+        // matches BY_PATH_1 so preview_camera reconnects it.
+        let mut after_replug_1 = after_unplug_1.clone();
+        after_replug_1.insert(
+            BY_PATH_1.to_string(),
+            SeenCamera {
+                name: "USB Camera (1) · USB 1-2.1".to_string(),
+                node: Some("video4".to_string()),
+                alternate_unique_id: Some(BY_ID.to_string()),
+            },
+        );
+        let replug_events = edges(&after_unplug_1, &after_replug_1, &BTreeSet::new(), "t3");
+        assert_eq!(replug_events.len(), 1, "{replug_events:?}");
+        assert!(replug_events[0].connected);
+        assert_eq!(replug_events[0].unique_id, BY_PATH_1);
+        assert!(camera_event_matches(Some(BY_PATH_1), &replug_events[0]));
+        assert!(camera_event_matches(Some(BY_ID), &replug_events[0]));
+    }
+
+    #[test]
+    fn topology_generation_advances_on_change() {
+        let before = topology_generation();
+        note_topology_change();
+        assert!(topology_generation() > before);
     }
 }
