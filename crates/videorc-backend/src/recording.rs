@@ -7601,6 +7601,7 @@ async fn start_session_with_timeline(
                 stream_fifo_path,
                 encoder_bridge_video_output,
                 stream_output,
+                use_windows_d3d11_media,
                 replay_output.as_ref(),
             )?
         } else {
@@ -25988,6 +25989,7 @@ fn bridge_compositor_split_output_ffmpeg_args(
         stream_fifo_path,
         recording_video_output,
         stream_output,
+        false,
         None,
     )
 }
@@ -26002,6 +26004,9 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
     stream_fifo_path: &Path,
     recording_video_output: EncoderBridgeVideoOutput,
     stream_output: CompositorAuxiliaryOutput,
+    // Both D3D11 writers count from audio sample zero; every other bridge
+    // writer counts from its own start.
+    legs_share_a_clock: bool,
     replay: Option<&ReplayOutput>,
 ) -> Result<Vec<String>> {
     validate_stream_targets_for_ffmpeg(stream_targets)?;
@@ -26050,6 +26055,17 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
         params.output.video.fps,
         ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
     )?;
+    if legs_share_a_clock {
+        // #3322: FFmpeg moves every input's first picture to zero. A Windows
+        // stream leg starts after the recording leg (its pipe opens only once
+        // FFmpeg probed the recording's), and both share one audio track:
+        // keep the distance their timestamps carry, or the stream's sound is
+        // late by it.
+        args.extend([
+            "-isync".to_string(),
+            recording_video_input_index.to_string(),
+        ]);
+    }
     let stream_video_input_index = append_bridge_encoded_video_input_args(
         &mut args,
         &mut next_input_index,
@@ -51447,6 +51463,7 @@ mod tests {
                 Path::new("/tmp/videorc-ring-stream.h264"),
                 EncoderBridgeVideoOutput::VideoToolboxH264AnnexB,
                 stream_output,
+                false,
                 Some(&ring()),
             )
             .unwrap();
@@ -53101,6 +53118,78 @@ mod tests {
         );
         assert_eq!(args.iter().filter(|arg| *arg == "-c:v").count(), 3);
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "copy").count(), 3);
+    }
+
+    /// #3322: a D3D11 stream leg starts after the recording leg and both
+    /// count from audio sample zero, so FFmpeg keeps the distance between
+    /// their timestamps. No other bridge's arguments change.
+    #[test]
+    fn split_output_stream_leg_keeps_its_distance_from_the_recording_only_on_d3d11() {
+        let mut params = base_params(true, true);
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k30,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let mut streaming = streaming_for(&[(
+            StreamPlatform::Youtube,
+            "rtmp://a.rtmp.youtube.com/live2",
+            "yt",
+        )]);
+        streaming.default_output_preset = VideoPreset::StreamSafe1080p30;
+        streaming.default_bitrate_kbps = 6000;
+        params.streaming = Some(streaming.clone());
+        let targets = stream_targets_from_streaming(&streaming).unwrap();
+        for (output, d3d11, isync) in [
+            (
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                true,
+                Some("1"),
+            ),
+            (
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+                false,
+                None,
+            ),
+            (
+                EncoderBridgeVideoOutput::VideoToolboxH264MpegTs,
+                false,
+                None,
+            ),
+        ] {
+            let stream_output = recording_compositor_stream_output(&params, output)
+                .unwrap()
+                .expect("split stream output");
+            let args = bridge_compositor_split_output_ffmpeg_args_with_replay(
+                &CaptureInputs {
+                    video: VideoInput::TestPattern,
+                    camera_device_name: None,
+                    microphone: None,
+                },
+                &params,
+                Some(Path::new("/tmp/videorc-isync.mkv")),
+                &targets,
+                Path::new("/tmp/videorc-isync-recording"),
+                Path::new("/tmp/videorc-isync-stream"),
+                output,
+                stream_output,
+                d3d11,
+                None,
+            )
+            .unwrap();
+            assert_eq!(ffmpeg_inputs(&args)[1], "/tmp/videorc-isync-recording");
+            assert_eq!(
+                input_arg_value(&args, "/tmp/videorc-isync-stream", "-isync"),
+                isync,
+                "{output:?}"
+            );
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "-isync").count(),
+                usize::from(isync.is_some())
+            );
+        }
     }
 
     #[test]
