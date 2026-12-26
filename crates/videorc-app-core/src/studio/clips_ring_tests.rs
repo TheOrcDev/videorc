@@ -366,6 +366,62 @@ fn a_ring_that_died_disarms_until_a_session_ends() {
     assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
 }
 
+/// Clips died, but Record was already on its way with a ring of its own, so
+/// the state went on and off again before the recording ended.
+fn record_after_a_ring_that_died(ring: &mut ClipsRing) {
+    ring.on_recording_status(&RecordingState::Recording, true, false, true);
+    ring.on_replay_state(state(ReplayBufferState::On, true));
+    ring.on_replay_state(state(ReplayBufferState::Error, false));
+    ring.on_recording_status(&RecordingState::Failed, true, false, true);
+    ring.on_replay_state(state(ReplayBufferState::Starting, false));
+    ring.on_recording_status(&RecordingState::Starting, false, false, true);
+    ring.on_replay_state(state(ReplayBufferState::On, false));
+    ring.on_recording_status(&RecordingState::Recording, false, false, true);
+}
+
+#[test]
+fn a_ring_that_died_comes_back_after_a_recording_that_carried_its_own() {
+    let mut ring = armed();
+    record_after_a_ring_that_died(&mut ring);
+    assert!(!ring.armed(), "not before the recording ends");
+    ring.on_replay_state(state(ReplayBufferState::Off, false));
+    ring.on_recording_status(&RecordingState::Idle, false, true, true);
+    assert!(ring.armed());
+    assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+}
+
+/// One start per recording: a ring that dies every time never starts itself
+/// again.
+#[test]
+fn a_ring_that_keeps_dying_starts_once_per_recording() {
+    let mut ring = armed();
+    for _ in 0..5 {
+        record_after_a_ring_that_died(&mut ring);
+        ring.on_replay_state(state(ReplayBufferState::Off, false));
+        ring.on_recording_status(&RecordingState::Idle, false, true, true);
+        assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+        ring.on_recording_status(&RecordingState::Recording, true, false, true);
+        ring.start_answered(StartOutcome::Started, &no_camera(), None);
+        ring.on_replay_state(state(ReplayBufferState::Error, false));
+        for _ in 0..3 {
+            ring.on_recording_status(&RecordingState::Failed, true, false, true);
+            assert!(!ring.armed());
+            assert_eq!(ring.pass(&facts()), None);
+        }
+    }
+}
+
+#[test]
+fn a_ring_switched_off_after_it_died_stays_off() {
+    let mut ring = armed();
+    record_after_a_ring_that_died(&mut ring);
+    ring.set_enabled(false);
+    ring.on_replay_state(state(ReplayBufferState::Off, false));
+    ring.on_recording_status(&RecordingState::Idle, false, true, false);
+    assert!(!ring.armed());
+    assert_eq!(ring.pass(&facts()), None);
+}
+
 #[test]
 fn a_source_change_restarts_a_buffer_only_ring_and_reloads_the_scene() {
     let mut ring = armed();
