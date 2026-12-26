@@ -172,7 +172,7 @@ const fn look_clock(
 /// Every look's clock (the engine's `live_background/looks.rs`), each
 /// background's first look first. A test pins it to the engine's export,
 /// `live-backgrounds.render.generated.json`.
-pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 45] = [
+pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 30] = [
     look_clock("silk", "satin", 0.5, 3.0),
     look_clock("silk", "champagne", 0.5, 3.0),
     look_clock("silk", "midnight", 0.35, 3.0),
@@ -203,21 +203,6 @@ pub const LIVE_LOOK_CLOCKS: [LiveLookClock; 45] = [
     look_clock("ghost-fibers", "violet", 0.5, 9.0),
     look_clock("ghost-fibers", "fiber", 0.5, 9.0),
     look_clock("ghost-fibers", "ember", 0.7, 9.0),
-    look_clock("horizon", "silver-line", 1.0, 6.0),
-    look_clock("horizon", "orbit", 1.0, 6.0),
-    look_clock("horizon", "coal-edge", 1.0, 6.0),
-    look_clock("smoke", "wisps", 1.0, 12.9),
-    look_clock("smoke", "low-fog", 1.0, 12.9),
-    look_clock("smoke", "incense", 1.0, 12.9),
-    look_clock("topography", "night-lines", 1.0, 10.0),
-    look_clock("topography", "guide-glow", 1.0, 10.0),
-    look_clock("topography", "graphite", 1.0, 10.0),
-    look_clock("dot-field", "night-relief", 1.0, 10.0),
-    look_clock("dot-field", "reeds", 1.0, 10.0),
-    look_clock("dot-field", "drum-skin", 1.0, 10.0),
-    look_clock("night-lights", "distant", 1.0, 5.0),
-    look_clock("night-lights", "anamorphic", 1.0, 5.0),
-    look_clock("night-lights", "city", 1.0, 5.0),
 ];
 
 /// The clock of `look`, or of the background's first look when this build
@@ -354,7 +339,8 @@ fn side_u32(value: Option<&Value>) -> Option<u32> {
 
 /// Prepare a working-scene background Value for a room commit.
 ///
-/// `picture_bytes`: optional already-encoded picture (tests / future encode).
+/// `picture_bytes`: the already-encoded picture, or for a live background the
+/// room page can't draw ([`room_draws_live`]), its still.
 /// When absent and the background is a picture, returns [`PICTURE_ENCODE_GAP`].
 pub fn prepare_room_background(
     background: &Value,
@@ -363,7 +349,9 @@ pub fn prepare_room_background(
     picture_bytes: Option<&[u8]>,
 ) -> Result<(PreparedBackground, Option<LiveClockMemory>), String> {
     let bg = Some(background);
-    if let Some(live) = get(bg, "live") {
+    // A live background with a picture is one the room page can't draw: the
+    // picture is its still, and it goes like any other.
+    if let Some(live) = get(bg, "live").filter(|_| picture_bytes.is_none()) {
         let id = string(get(Some(live), "id")).unwrap_or_default();
         let look = string(get(Some(live), "look")).unwrap_or("default");
         let Some(look_clock) =
@@ -541,6 +529,10 @@ mod tests {
         let mut wrong = Vec::new();
         for background in export["backgrounds"].as_array().expect("backgrounds") {
             let id = background["id"].as_str().expect("id");
+            // The page can't draw the others; they go as their still.
+            if !LIVE_BACKGROUND_IDS.contains(&id) {
+                continue;
+            }
             for look in background["looks"].as_array().expect("looks") {
                 looks += 1;
                 let name = look["id"].as_str().expect("look");
@@ -573,7 +565,7 @@ mod tests {
                 }
             }
         }
-        assert!(looks > 0, "the export has looks");
+        assert_eq!(looks, 3 * LIVE_BACKGROUND_IDS.len());
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -671,6 +663,31 @@ mod tests {
             SceneBackground::Picture { fit, .. } => assert_eq!(fit, SceneFit::Contain),
             other => panic!("expected picture, got {other:?}"),
         }
+    }
+
+    /// The page refuses a scene that names a live background it can't draw.
+    #[test]
+    fn a_live_background_the_page_cannot_draw_goes_as_the_picture_it_got() {
+        let background = json!({
+            "assetId": "live-horizon-orbit",
+            "width": 100,
+            "height": 50,
+            "mime": "image/webp",
+            "live": { "id": "horizon", "look": "orbit", "motion": "calm" }
+        });
+        assert!(!room_draws_live(&background));
+        assert!(room_draws_live(&json!({ "live": { "id": "silk" } })));
+        assert!(!room_draws_live(&json!({ "assetId": "builtin-bg-01" })));
+        let still = b"still";
+        let (prepared, memory) =
+            prepare_room_background(&background, 0, None, Some(still.as_slice())).expect("still");
+        assert!(matches!(
+            prepared.background,
+            SceneBackground::Picture { .. }
+        ));
+        assert_eq!(prepared.asset.expect("its bytes").bytes, still);
+        assert!(memory.is_none());
+        assert!(prepare_room_background(&background, 0, None, None).is_err());
     }
 
     #[test]
