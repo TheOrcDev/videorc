@@ -72,6 +72,9 @@ pub struct SupportBundleExportInput {
     pub account: SupportBundleAccount,
     /// The chat provider rows as they stand (plan 215 A6).
     pub live_chat: SupportBundleLiveChat,
+    /// The computer: OS, CPU, memory, GPUs and drivers, and its power state
+    /// when the bundle was made (#3113). `None` leaves the section out.
+    pub machine: Option<crate::machine_facts::MachineFacts>,
 }
 
 /// The Videorc account as the support bundle sees it (plan 215 A6): whether
@@ -213,6 +216,9 @@ pub struct SupportBundle {
     pub account: Value,
     /// Plan 215 A6: the chat provider rows.
     pub live_chat: Value,
+    /// #3113: the computer and its power state at export.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Value>,
     pub redaction_summary: SupportBundleRedactionSummary,
 }
 
@@ -308,6 +314,9 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
     if bundle.windows_mf_probe.is_some() {
         sections.push("windowsMfProbe".into());
     }
+    if bundle.machine.is_some() {
+        sections.push("machine".into());
+    }
     Ok(SupportBundleExportResult {
         path: path.display().to_string(),
         included_sections: sections,
@@ -343,6 +352,7 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
     let mut logs = serde_json::to_value(input.logs)?;
     let mut account = serde_json::to_value(input.account)?;
     let mut live_chat = serde_json::to_value(input.live_chat)?;
+    let mut machine = input.machine.map(serde_json::to_value).transpose()?;
     let mut windows_mf_probe = match crate::windows_mf_probe::load_report(&input.database_path) {
         Ok(report) => report.map(serde_json::to_value).transpose()?,
         Err(_) => Some(
@@ -366,6 +376,10 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
     // "token" key; a store error is a message like any other.
     redact_value(&mut account, &mut redaction_summary);
     redact_value(&mut live_chat, &mut redaction_summary);
+    // Device and plan names only, but every section passes the redactor.
+    if let Some(value) = machine.as_mut() {
+        redact_value(value, &mut redaction_summary);
+    }
     let mut metrics_journal = input.metrics_journal.map(Value::Array);
     if let Some(lines) = metrics_journal.as_mut() {
         redact_value(lines, &mut redaction_summary);
@@ -403,6 +417,7 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
         windows_mf_probe,
         account,
         live_chat,
+        machine,
         redaction_summary,
     })
 }
@@ -1087,6 +1102,7 @@ mod tests {
                 &SessionState::SignedOut,
             ),
             live_chat: SupportBundleLiveChat::default(),
+            machine: None,
         };
 
         let result = export_support_bundle(input).unwrap();
@@ -1415,6 +1431,7 @@ mod tests {
                 &SessionState::SignedOut,
             ),
             live_chat: SupportBundleLiveChat::default(),
+            machine: None,
         }
     }
 
@@ -1491,6 +1508,59 @@ mod tests {
     /// Plan 215 A6: the chat provider rows ride along, with the session they
     /// belong to and never the messages; a row parked on the Videorc sign-in
     /// is readable as such.
+    #[test]
+    fn the_machine_section_carries_power_and_gpus_and_is_left_out_without_one() {
+        use crate::machine_facts::{CpuClock, MachineFacts, MachineGpu, MachinePower, PowerSource};
+        let bundle = build_support_bundle(minimal_input(None)).unwrap();
+        assert!(bundle.machine.is_none());
+        assert!(
+            serde_json::to_value(&bundle)
+                .unwrap()
+                .get("machine")
+                .is_none()
+        );
+
+        let mut input = minimal_input(None);
+        input.machine = Some(MachineFacts {
+            gpus: vec![MachineGpu {
+                name: "Intel(R) Iris(R) Xe Graphics".to_string(),
+                vendor_id: "0x8086".to_string(),
+                driver_version: Some("31.0.101.4502".to_string()),
+                ..MachineGpu::default()
+            }],
+            power: MachinePower {
+                source: PowerSource::Battery,
+                battery_percent: Some(64),
+                power_mode: Some("best-power-efficiency".to_string()),
+                cpu_clock: Some(CpuClock {
+                    current_mhz: 1190,
+                    max_mhz: 2419,
+                    limit_percent: 45,
+                }),
+                high_qos: "opted out (speed and timer)".to_string(),
+                ..MachinePower::default()
+            },
+            ..MachineFacts::default()
+        });
+        let directory =
+            std::env::temp_dir().join(format!("videorc-machine-bundle-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let exported = export_support_bundle(input).unwrap();
+        assert!(exported.included_sections.contains(&"machine".to_string()));
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(&exported.path).unwrap()).unwrap();
+        let machine = &written["machine"];
+        assert_eq!(machine["gpus"][0]["driverVersion"], json!("31.0.101.4502"));
+        assert_eq!(machine["power"]["source"], json!("battery"));
+        assert_eq!(machine["power"]["batteryPercent"], json!(64));
+        assert_eq!(
+            machine["power"]["powerMode"],
+            json!("best-power-efficiency")
+        );
+        assert_eq!(machine["power"]["cpuClock"]["limitPercent"], json!(45));
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
     #[test]
     fn the_live_chat_section_carries_the_provider_rows_plan_215_a6() {
         use crate::live_chat::{
