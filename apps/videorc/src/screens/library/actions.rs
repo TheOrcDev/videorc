@@ -330,10 +330,26 @@ impl LibraryScreen {
             cx,
         );
     }
-    pub(super) fn import(&mut self, cx: &mut Context<Self>) {
+    /// Shows the recording an import added: in the whole list, so the search
+    /// field is emptied with the query.
+    pub(super) fn show_imported(
+        &mut self,
+        id: String,
+        window: gpui::AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.ui.focus_session(&id);
+        let search = self.search.clone();
+        let _ = window.update(cx, |_, window, cx| {
+            search.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+        self.show(Some(id));
+    }
+    pub(super) fn import(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.ui.importing || !self.core.data().online {
             return;
         }
+        let window = window.window_handle();
         self.ui.importing = true;
         cx.notify();
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -393,13 +409,10 @@ impl LibraryScreen {
                         .await
                         .map_err(|_| "Couldn't import the recording.".into())
                     },
-                    |this, result, _| {
+                    move |this, result, cx| {
                         this.ui.importing = false;
                         match result {
-                            Ok(Some(id)) => {
-                                this.ui.focus_session(&id);
-                                this.show(Some(id));
-                            }
+                            Ok(Some(id)) => this.show_imported(id, window, cx),
                             Ok(None) => {}
                             Err(_) => this.message = Some("Couldn't import the recording.".into()),
                         }
