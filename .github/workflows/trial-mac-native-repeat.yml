@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 1188ecbbde14fb06b90319cb68a2dfe7db30ee87 }
+        with: { ref: a636a1176dc578a9a080940a20e73e2547178088 }
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: CI-only fast backend build profile
         # Written to CARGO_HOME (not the repo) so it also covers the dev app's
