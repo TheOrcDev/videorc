@@ -1,0 +1,32 @@
+# Trial, never merged: the pipe module of the fix, alone in a small crate, on the oldest hosted Mac. No app, no engine build.
+# First without the flag: only the new test may fail. Then as it is: everything passes, twenty times.
+name: Trial Mac pipe flag
+on:
+  push:
+    branches: [trial/mac-pipe-flag]
+permissions:
+  contents: read
+jobs:
+  pipe:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: e588b68945f07ce31fecb2ccc1718799c7577de9 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: The new test fails without the flag and passes with it
+        run: |
+          set +e -u
+          C="$RUNNER_TEMP/crate"; mkdir -p "$C/src"; cd "$C"
+          printf '[package]\nname = "fifo-crate"\nversion = "0.0.0"\nedition = "2024"\n[dependencies]\nlibc = "0.2"\ntracing = "0.1"\n[workspace]\n' > Cargo.toml
+          printf '#![allow(dead_code)]\nmod fifo;\n' > src/lib.rs
+          N=fifo::tests::a_child_stuck_in_its_start_never_holds_the_fifo_open
+          F="$GITHUB_WORKSPACE/crates/videorc-backend/src/fifo.rs"
+          sed 's/= 0x0800_0000;/= 0;/' "$F" > src/fifo.rs; cmp -s "$F" src/fifo.rs && exit 1
+          cargo +1.100.1 test > red.txt 2>&1; red=$?
+          grep -E '^test |^test result' red.txt
+          [ "$red" != 0 ] && [ "$(grep -c '\.\.\. FAILED$' red.txt)" = 1 ] && grep -q "^test $N ... FAILED" red.txt && grep -q 'the reader never saw its end' red.txt || { echo "NOT RED AS EXPECTED"; tail -30 red.txt; exit 1; }
+          cp "$F" src/fifo.rs; touch src/fifo.rs; passed=0
+          for i in $(seq 20); do cargo +1.100.1 test > green.txt 2>&1 && grep -q "^test $N ... ok" green.txt && passed=$((passed + 1)) || tail -30 green.txt; done
+          grep -E '^test |^test result' green.txt; echo "rounds passed with the flag: $passed of 20"
+          [ "$passed" = 20 ]
