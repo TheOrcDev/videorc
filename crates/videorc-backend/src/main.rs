@@ -20339,7 +20339,16 @@ async fn handle_text_message_with_role(
         "recording.status" => ServerResponse::ok(command.id, current_recording_status(state).await),
         // Asked before a start, so it never waits in the start's own queue.
         "session.start.ready" => {
-            ServerResponse::ok(command.id, recording::session_start_readiness(state).await)
+            // An older app sends none: the question only reads then.
+            let params =
+                serde_json::from_value::<Option<protocol::SessionStartReadyParams>>(command.params)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+            ServerResponse::ok(
+                command.id,
+                recording::session_start_readiness(state, params).await,
+            )
         }
         "stream.targets.snapshot" => {
             if !rpc_params_are_empty(&command.params) {
