@@ -45,6 +45,7 @@ use super::sizes::{
     beams_field_size, dither_field_size, ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size,
     pixel_valley_field_size, plasma_sizes, silk_field_size,
 };
+use super::steps::{StepPlan, step_plan};
 use crate::linux_vaapi::{ProbeQuarantine, QuarantineEntry, RenderNodeCandidate};
 use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
@@ -957,6 +958,8 @@ struct GlState {
     readback: Option<(glow::Buffer, usize)>,
     float_targets: bool,
     target_id: Option<LiveBackgroundId>,
+    /// The look and the size the kept steps were drawn for (`steps`).
+    kept_for: Option<(&'static str, (u32, u32))>,
 }
 
 impl GlState {
@@ -974,6 +977,7 @@ impl GlState {
             readback: None,
             float_targets,
             target_id: None,
+            kept_for: None,
         })
     }
 
@@ -1150,15 +1154,20 @@ impl GlState {
             gl.viewport(0, 0, target.size.0 as i32, target.size.1 as i32);
             gl.use_program(Some(program));
             gl.uniform_4_f32_slice(u.as_ref(), &flat);
-            if let Some(name) = t0 {
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.targets[name].texture));
-                gl.uniform_1_i32(l0.as_ref(), 0);
-            }
-            if let Some(name) = t1 {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.targets[name].texture));
-                gl.uniform_1_i32(l1.as_ref(), 1);
+            // A unit this pass doesn't read is emptied: it could still hold
+            // the picture the pass draws into.
+            for (unit, name, location) in [
+                (glow::TEXTURE0, t0, l0.as_ref()),
+                (glow::TEXTURE1, t1, l1.as_ref()),
+            ] {
+                gl.active_texture(unit);
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    name.map(|name| self.targets[name].texture),
+                );
+                if name.is_some() {
+                    gl.uniform_1_i32(location, (unit - glow::TEXTURE0) as i32);
+                }
             }
             if clears {
                 gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -1186,6 +1195,59 @@ impl GlState {
             }
         }
         Ok(())
+    }
+
+    /// A background that is a list of steps: the kept ones only with the
+    /// first frame of a look and size.
+    unsafe fn steps(
+        &mut self,
+        gl: &glow::Context,
+        request: &Request,
+        plan: &StepPlan,
+    ) -> Result<(), Failure> {
+        const NAMES: [&str; 6] = ["step-0", "step-1", "step-2", "step-3", "step-4", "step-5"];
+        let (id, look, view) = (request.id, request.look, request.view);
+        let packed = |target: (u32, u32)| uniforms(look, target, view, request.phase, request.dim);
+        let fresh = self.kept_for != Some((look.id, view));
+        if fresh {
+            // Nothing counts as kept until every step is drawn: if one fails,
+            // the pictures made so far belong to no look and size.
+            self.kept_for = None;
+        }
+        for (step, name) in plan.steps.iter().zip(NAMES) {
+            let size = step.size.of(view);
+            unsafe { self.target(gl, name, size, TargetKind::FLOAT, id) }?;
+            if step.kept && !fresh {
+                continue;
+            }
+            let read = |index: usize| step.reads.get(index).map(|from| NAMES[*from]);
+            unsafe {
+                self.pass(
+                    gl,
+                    ProgramKey::Pass(step.pass),
+                    PassKind::FullScreen,
+                    id,
+                    name,
+                    &packed(size),
+                    read(0),
+                    read(1),
+                )
+            }?;
+        }
+        self.kept_for = Some((look.id, view));
+        let read = |index: usize| plan.reads.get(index).map(|from| NAMES[*from]);
+        unsafe {
+            self.pass(
+                gl,
+                ProgramKey::Pass(plan.last),
+                PassKind::FullScreen,
+                id,
+                "frame",
+                &packed(view),
+                read(0),
+                read(1),
+            )
+        }
     }
 
     /// Render one live frame and read it back as top-down BGRA.
@@ -1222,6 +1284,7 @@ impl GlState {
                 }
             }
             self.target_id = Some(id);
+            self.kept_for = None;
         }
         // Programs first: a background whose shader won't build allocates
         // nothing.
@@ -1570,9 +1633,12 @@ impl GlState {
                     Some(UP[0]),
                 )?;
             },
-            _ => unsafe {
-                let pass = ProgramKey::Pass(passes(id)[0]);
-                self.pass(gl, pass, FULL, id, "frame", &packed(view), None, None)?;
+            _ => match step_plan(id) {
+                Some(plan) => unsafe { self.steps(gl, request, plan) }?,
+                None => unsafe {
+                    let pass = ProgramKey::Pass(passes(id)[0]);
+                    self.pass(gl, pass, FULL, id, "frame", &packed(view), None, None)?;
+                },
             },
         }
         unsafe {

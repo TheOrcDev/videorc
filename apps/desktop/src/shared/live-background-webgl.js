@@ -64,7 +64,9 @@
     topography: true,
     'dot-field': true,
     'pixel-valley': true,
-    'rainy-window': true
+    'rainy-window': true,
+    canyon: true,
+    frost: true
   }
 
   function roundHalfUp(value) {
@@ -257,6 +259,8 @@
     var programs = {}
     var targets = {}
     var programsCompiled = 0
+    /** What the kept steps were drawn for (`steps.rs`). */
+    var keptFor = null
     var vao = gl.createVertexArray()
     var floatTargets = Boolean(gl.getExtension('EXT_color_buffer_float'))
 
@@ -368,16 +372,14 @@
       gl.viewport(0, 0, size[0], size[1])
       gl.useProgram(entry.program)
       gl.uniform4fv(entry.u, uniforms)
-      if (t0) {
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, t0.texture)
-        gl.uniform1i(entry.t0, 0)
-      }
-      if (t1) {
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, t1.texture)
-        gl.uniform1i(entry.t1, 1)
-      }
+      // A unit this pass doesn't read is emptied: it could still hold the
+      // picture the pass draws into.
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, t0 ? t0.texture : null)
+      if (t0) gl.uniform1i(entry.t0, 0)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, t1 ? t1.texture : null)
+      if (t1) gl.uniform1i(entry.t1, 1)
       if (!geometry) {
         gl.drawArrays(gl.TRIANGLES, 0, 3)
         return
@@ -635,6 +637,8 @@
           scene,
           risen[0]
         )
+      } else if (background.plan) {
+        drawSteps(background, look, frame, view, phase, dim)
       } else {
         pass(
           program(key + 'main', shaders.main),
@@ -653,6 +657,53 @@
       }
     }
 
+    /** Mirrors `StepSize::of`. */
+    function stepSize(size, view) {
+      if (size === 'view') return view
+      if (size === 'quarter') {
+        return [Math.max(1, roundHalfUp(view[0] / 4)), Math.max(1, roundHalfUp(view[1] / 4))]
+      }
+      return size
+    }
+
+    /**
+     * A background that is a list of steps: each into a half-float target of
+     * its own, the kept ones only with the first frame of a look and size.
+     */
+    function drawSteps(background, look, frame, view, phase, dim) {
+      var plan = background.plan
+      var wanted = [background.id, look.id, view[0], view[1]].join(' ')
+      var fresh = keptFor !== wanted
+      // Nothing counts as kept until every step is drawn: if one fails, the
+      // pictures made so far belong to no look and size.
+      if (fresh) keptFor = null
+      var drawn = []
+      plan.steps.forEach(function (step, index) {
+        var size = stepSize(step.size, view)
+        var key = background.id + '-step-' + index
+        if (!targets[key]) fresh = true
+        drawn.push(target(key, size, 'float'))
+        if (step.kept && !fresh) return
+        pass(
+          program(background.id + ':' + step.pass, background.shaders[step.pass]),
+          drawn[index],
+          size,
+          packUniforms(look, size, view, phase, dim),
+          drawn[step.reads[0]],
+          drawn[step.reads[1]]
+        )
+      })
+      keptFor = wanted
+      pass(
+        program(background.id + ':' + plan.last, background.shaders[plan.last]),
+        frame,
+        view,
+        packUniforms(look, view, view, phase, dim),
+        drawn[plan.reads[0]],
+        drawn[plan.reads[1]]
+      )
+    }
+
     /** Drop scratch targets another background used (keeps the active one's). */
     function releaseExcept(id) {
       Object.keys(targets).forEach(function (name) {
@@ -664,13 +715,15 @@
           (id === 'dither' && name.indexOf('dither-') === 0) ||
           (id === 'pixel-valley' && name.indexOf('valley-') === 0) ||
           (id === 'ferrofluid' && name.indexOf('ferrofluid-') === 0) ||
-          (id === 'ghost-fibers' && name.indexOf('ghost-') === 0)
+          (id === 'ghost-fibers' && name.indexOf('ghost-') === 0) ||
+          name.indexOf(id + '-step-') === 0
         if (!keep) releaseTarget(name)
       })
     }
 
     function dispose() {
       Object.keys(targets).forEach(releaseTarget)
+      keptFor = null
       Object.keys(programs).forEach(function (name) {
         gl.deleteProgram(programs[name].program)
       })

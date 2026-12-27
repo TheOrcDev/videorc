@@ -15,8 +15,12 @@ type Pass = {
   blend?: string
   vertexShader?: string
 }
+type Plan = {
+  steps: { pass: string; kept: boolean }[]
+}
 type Background = {
   id: string
+  plan?: Plan
   maxShortSide: number | null
   looks: Look[]
   passes: Pass[]
@@ -523,5 +527,97 @@ describe('live background WebGL runner (plan 194 S5)', () => {
     expect(viewports[0]).toStrictEqual([1920, 1080])
     expect(viewports[viewports.length - 1]).toStrictEqual([3840, 2160])
     live.dispose()
+  })
+})
+
+/** What each draw reads (the textures on both units) and draws into (null: the canvas). */
+function drawsOf(calls: Call[], constants: Record<string, number>) {
+  const units = new Map<number, unknown>()
+  const attached = new Map<unknown, unknown>()
+  let unit = constants.TEXTURE0
+  let framebuffer: unknown = null
+  const draws: { into: unknown; bound: unknown[] }[] = []
+  for (const { name, args } of calls) {
+    if (name === 'activeTexture') unit = args[0] as number
+    if (name === 'bindTexture') units.set(unit, args[1])
+    if (name === 'bindFramebuffer') framebuffer = args[1]
+    if (name === 'framebufferTexture2D') attached.set(framebuffer, args[3])
+    if (name === 'drawArrays' || name === 'drawArraysInstanced') {
+      const into = framebuffer ? attached.get(framebuffer) : null
+      draws.push({ into, bound: [...units.values()].filter(Boolean) })
+    }
+  }
+  return draws
+}
+
+describe('live backgrounds that keep pictures', () => {
+  const withPlan = render.backgrounds.filter((candidate) => candidate.plan)
+
+  it('has Canyon and Frost', () => {
+    expect(withPlan.map((candidate) => candidate.id)).toStrictEqual(['canyon', 'frost'])
+  })
+
+  for (const { id, plan } of withPlan) {
+    const all = plan!.steps.length
+    const moving = plan!.steps.filter((step) => !step.kept).length
+    const big = { width: 1920, height: 1080 }
+    const small = { width: 640, height: 360 }
+
+    it(`${id} draws its kept steps with the first frame of a size only`, () => {
+      const fake = fakeGl()
+      const live = runner.create(fake.gl, render)
+      const steps = (options: { width: number; height: number; level?: 'half' }) => {
+        const before = fake.named('viewport').length
+        live.draw({ id, phase: 3, ...options })
+        const view = runner.internalSize(
+          render,
+          id,
+          [options.width, options.height],
+          options.level ?? 'full'
+        )
+        // Not the live frame, nor the pass that draws it up.
+        const presented = view[1] !== options.height ? 1 : 0
+        return fake.named('viewport').length - before - 1 - presented
+      }
+      expect(steps(big)).toBe(all)
+      expect(steps(big)).toBe(moving)
+      expect(steps({ ...big, level: 'half' })).toBe(all)
+      expect(steps({ ...big, level: 'half' })).toBe(moving)
+      expect(steps(big)).toBe(all)
+      live.dispose()
+    })
+
+    it(`${id} draws every kept step again after a switch that failed half way`, () => {
+      const fake = fakeGl()
+      const live = runner.create(fake.gl, render)
+      live.draw({ id, phase: 3, ...big })
+      const draw = fake.gl.drawArrays as (...args: unknown[]) => void
+      let left = 1
+      fake.gl.drawArrays = (...args: unknown[]) => {
+        if (left === 0) throw new Error('lost')
+        left -= 1
+        draw(...args)
+      }
+      expect(() => live.draw({ id, phase: 3, ...small })).toThrow('lost')
+      fake.gl.drawArrays = draw
+      const before = fake.calls.length
+      live.draw({ id, phase: 3, ...big })
+      const drawn = fake.calls.slice(before).filter((call) => call.name === 'drawArrays')
+      // Every step, the live frame, and the pass that draws it up.
+      expect(drawn).toHaveLength(all + 2)
+      live.dispose()
+    })
+  }
+
+  it('never leaves the picture a pass draws into bound for reading', () => {
+    for (const { id } of render.backgrounds) {
+      const fake = fakeGl()
+      const live = runner.create(fake.gl, render)
+      for (const phase of [3, 4]) live.draw({ id, phase, width: 1920, height: 1080 })
+      for (const { into, bound } of drawsOf(fake.calls, fake.constants)) {
+        if (into) expect(bound, id).not.toContain(into)
+      }
+      live.dispose()
+    }
   })
 })
