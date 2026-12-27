@@ -13,17 +13,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        load: [calm, busy]
-        part: [stop, short]
+        load: [busy]
+        copy: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: FFmpeg
-        run: command -v ffmpeg || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg | tail -2
       - name: Probe
         run: |
-          sw_vers; sysctl -n hw.ncpu; ffmpeg -version | head -1
+          sw_vers; sysctl -n hw.ncpu
           if [ "${{ matrix.load }}" = busy ]; then for i in 1 2 3 4 5 6; do (while :; do :; done) & done; fi
-          bash scripts/check-fifo/two.sh ${{ matrix.part }} | sed 's/^/PROBE /'
+          bash scripts/check-fifo/three.sh | sed 's/^/PROBE /'
           uptime; kill $(jobs -p) 2>/dev/null || true
