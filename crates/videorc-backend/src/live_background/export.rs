@@ -27,7 +27,7 @@ use super::sizes::{
     BEAMS_FIELD_SCALE, BEAMS_MAX_FIELD_PIXELS, FERROFLUID_BOUND_CELL, FERROFLUID_CELL,
     PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size, dither_cell, dither_field_size,
     ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size, max_short_side, min_half_short_side,
-    plasma_sizes, silk_field_size,
+    pixel_valley_field_size, plasma_sizes, silk_field_size,
 };
 use crate::protocol::LiveBackgroundId;
 
@@ -70,6 +70,8 @@ fn size_cases() -> Value {
         LiveBackgroundId::Smoke,
         LiveBackgroundId::Topography,
         LiveBackgroundId::DotField,
+        LiveBackgroundId::PixelValley,
+        LiveBackgroundId::RainyWindow,
     ] {
         for output in outputs {
             for (level, name) in [(GuardLevel::Full, "full"), (GuardLevel::Half, "half")] {
@@ -134,6 +136,13 @@ fn size_cases() -> Value {
         })
     })
     .collect::<Vec<_>>();
+    let pixel_valley = [(1920, 1080), (1080, 1920), (1366, 768), (1440, 1080)]
+        .iter()
+        .map(|view| {
+            let field = pixel_valley_field_size(*view);
+            json!({ "view": [view.0, view.1], "field": [field.0, field.1] })
+        })
+        .collect::<Vec<_>>();
     let ferrofluid = views
         .iter()
         .flat_map(|view| {
@@ -166,6 +175,7 @@ fn size_cases() -> Value {
         "beamsField": beams,
         "dither": dither,
         "ferrofluid": ferrofluid,
+        "pixelValleyField": pixel_valley,
         "ghostFibersBloom": ghost_fibers,
     })
 }

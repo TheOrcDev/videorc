@@ -750,6 +750,296 @@ inline float4 dot_field(float2 frag, constant float4* u) {
   return present(light, frag, u);
 }
 
+// ---------------------------------------------------------------- Dice
+// Shared by Pixel Valley and Rainy Window.
+
+/** Mixes 32 bits (lowbias32 by Chris Wellons, public domain). */
+inline uint mixBits(uint h) {
+  h = (h ^ (h >> 16)) * 0x7feb352du;
+  h = (h ^ (h >> 15)) * 0x846ca68bu;
+  return h ^ (h >> 16);
+}
+
+/** 32 random bits for a cell; `throwing` tells its throws apart. */
+inline uint diceBits(int2 cell, int throwing) {
+  uint row = mixBits(uint(cell.y) * 0x85ebca77u + uint(throwing) * 0xc2b2ae3du);
+  return mixBits((uint(cell.x) * 0x9e3779b1u) ^ row);
+}
+
+/** 0 to 1 for a cell. */
+inline float dice(int2 cell, int throwing) { return random1(diceBits(cell, throwing)); }
+
+/** 0 to 1 for one whole number. */
+inline float dice(int cell, int throwing) { return dice(int2(cell, 17), throwing); }
+
+// ---------------------------------------------------------------- Pixel Valley
+
+/** Squares on the short side of the picture. */
+constant float SQUARES = 120.0;
+
+constant int SKY = 0;
+constant int STAR = 7;
+constant int SUN = 8;
+constant int SUN_HALO = 9;
+constant int CLOUD = 10;
+constant int CLOUD_TOP = 11;
+constant int CLOUD_FOOT = 12;
+constant int MOUNTAIN = 13;
+constant int SNOW = 14;
+constant int RIDGE = 15;
+constant int RIDGE_EDGE = 16;
+constant int HILL = 17;
+constant int HILL_EDGE = 18;
+constant int FAR_PINE = 19;
+constant int PINE = 20;
+constant int PINE_LIT = 21;
+constant int TRUNK = 22;
+constant int WATER_NEAR = 23;
+constant int WATER_FAR = 24;
+constant int WATER_SUN = 25;
+constant int WATER_GLINT = 26;
+constant int SHORE = 27;
+constant int BANK = 28;
+constant int BANK_EDGE = 29;
+constant int WALL = 30;
+constant int ROOF = 31;
+constant int WINDOW = 32;
+constant int WINDOW_DIM = 33;
+
+/** A colour of the look, in linear light. */
+inline float3 ink(int index, constant float4* u) {
+  uint bits = uint(u[3 + index / 4][index % 4]);
+  float3 color = float3(uint3(bits >> 16, bits >> 8, bits) & 255u) / 255.0;
+  return mix(color / 12.92, pow((color + 0.055) / 1.055, float3(2.4)), step(float3(0.04045), color));
+}
+
+/** A soft random line, 0 to 1. */
+inline float skyline(float x, int throwing) {
+  float cell = floor(x);
+  float f = x - cell;
+  return mix(dice(int(cell), throwing), dice(int(cell) + 1, throwing), f * f * (3.0 - 2.0 * f));
+}
+
+/** Half the width of a pine `up` squares above its foot. */
+inline float pineSide(float up, float height) {
+  return floor((height - up) * 0.3 * (1.15 - 0.1 * float(int(up) % 5)));
+}
+
+// Many of these numbers are whole. Where one is rounded down after a division,
+// it is taken half a square further, so that no chip lands on the wrong side.
+inline float4 valley_field(float2 frag, constant float4* u) {
+  float x = floor(frag.x);
+  float y = floor(frag.y);
+  int2 cell = int2(int(x), int(y));
+  float2 size = u[1].xy / min(u[1].x, u[1].y) * SQUARES;
+  float loop = u[0].z / u[2].x;
+  // A taller picture has more sky; the land stays as high as it is.
+  float tall = (size.y - 46.0) / 74.0;
+
+  float band = (y - 45.5) / (11.0 * tall);
+  int own = int(clamp(floor(band), 0.0, 6.0));
+  bool woven = own < 6 && band > 0.0 && fract(band) > 0.72 && ((cell.x + cell.y) & 1) == 0;
+  float3 light = ink(SKY + (woven ? own + 1 : own), u);
+
+  if (y > 46.5 + 42.0 * tall && dice(cell, 1) < 0.006) {
+    float twinkle = 0.5 + 0.5 * sin(TAU * (loop + dice(cell, 2)));
+    light = mix(light, ink(STAR, u), 0.25 + 0.6 * twinkle);
+  }
+
+  float sunX = floor(0.7045 * size.x);
+  float2 fromSun = float2(x - sunX, y - 60.0);
+  float sun = dot(fromSun, fromSun);
+  if (sun < 196.0) light = ink(SUN, u);
+  else if (sun < 289.0) light = mix(light, ink(SUN_HALO, u), 0.5);
+
+  // Five clouds drift by, each one again 160 squares behind itself.
+  for (int i = 0; i < 5; i++) {
+    float row = float(i);
+    float wide = 17.0 + 9.0 * dice(i, 3);
+    float drift = x - floor((loop + 2.0 * dice(i, 4)) * 160.0);
+    float across = drift - 160.0 * floor((drift + 0.5) / 160.0) - 80.0;
+    float up = y - floor(46.25 + (52.0 - 7.5 * row) * tall);
+    float edge = across / wide;
+    float top = floor((3.0 + 2.5 * sin(across * 0.23 + row * 2.0) + 1.5 * sin(across * 0.51 + row))
+      * (1.0 - edge * edge));
+    if (abs(across) < wide && up >= 0.0 && up <= top) {
+      light = ink(up < 1.0 ? CLOUD_FOOT : up >= top ? CLOUD_TOP : CLOUD, u);
+    }
+  }
+
+  float mountain = 52.0 + floor(26.0 * skyline(x * 0.022 + 4.0, 10) + 7.0 * skyline(x * 0.09, 11)
+    + 2.0 * dice(cell.x / 2, 12));
+  if (y < mountain) {
+    bool snow = mountain > 70.0 && y > mountain - 1.0 - 6.0 * skyline(x * 0.12, 13);
+    light = ink(snow ? SNOW : MOUNTAIN, u);
+  }
+  float ridge = 44.0 + floor(17.0 * skyline(x * 0.035 + 9.0, 14) + 4.0 * skyline(x * 0.14, 15));
+  if (y < ridge) light = ink(y >= ridge - 1.0 ? RIDGE_EDGE : RIDGE, u);
+  float hill = 36.0 + floor(10.0 * skyline(x * 0.03 + 21.0, 16) + 2.0 * skyline(x * 0.2, 17));
+  if (y < hill) light = ink(y >= hill - 1.0 ? HILL_EDGE : HILL, u);
+
+  int place = cell.x / 9;
+  if (dice(place, 22) < 0.75) {
+    float height = 11.0 + floor(8.0 * dice(place, 20));
+    float up = y - 31.0;
+    if (up >= 0.0 && up < height && abs(x - float(place) * 9.0 - 4.0) <= pineSide(up, height)) {
+      light = ink(FAR_PINE, u);
+    }
+  }
+
+  float shore = 26.0 + floor(2.0 * skyline(x * 0.05, 30));
+  if (y < shore) {
+    light = mix(ink(WATER_NEAR, u), ink(WATER_FAR, u), clamp((y - 4.0) / 24.0, 0.0, 1.0));
+    // Short strokes, thrown again eight times a loop, each row at its own moment.
+    int moment = int(floor(loop * 8.0 + dice(cell.y, 32)));
+    float stroke = dice(int2((cell.x + 3 * cell.y) / 5, cell.y), 33 + (moment & 7));
+    if (abs(x - sunX) < 3.0 + 0.45 * (shore - y) && stroke < 0.62) light = ink(WATER_SUN, u);
+    else if (stroke < 0.07) light = ink(WATER_GLINT, u);
+    if (y >= shore - 1.0) light = ink(SHORE, u);
+  }
+
+  // A cabin on the far shore, with its lamps lit.
+  float cabinX = floor(0.208 * size.x);
+  float2 cabin = float2(x - cabinX, y - 26.0);
+  if (cabin.y >= 0.0 && cabin.y < 7.0 && cabin.x >= 0.0 && cabin.x < 13.0) {
+    bool pane = cabin.y >= 2.0 && cabin.y < 5.0;
+    light = ink(WALL, u);
+    if (pane && cabin.x >= 3.0 && cabin.x < 6.0) light = ink(WINDOW, u);
+    if (pane && cabin.x >= 8.0 && cabin.x < 11.0) light = ink(WINDOW_DIM, u);
+  }
+  if (cabin.y >= 7.0 && cabin.y < 12.0 && abs(cabin.x - 6.0) <= 8.0 - 1.5 * (cabin.y - 7.0)) {
+    light = ink(ROOF, u);
+  }
+
+  // The near pines leave the middle open, and the view to the cabin.
+  place = cell.x / 14;
+  float middle = float(place) * 14.0 + 7.0;
+  float open = clamp(1.0 - abs(middle - 0.5 * size.x) / (0.328 * size.x), 0.0, 1.0);
+  if (dice(place + 50, 22) < mix(0.95, 0.1, open) && abs(middle - cabinX - 6.0) > 7.0) {
+    float height = 20.0 + floor(8.0 * dice(place + 50, 20));
+    float up = y - 12.0 - floor(5.0 * dice(place + 50, 21));
+    float side = pineSide(up, height);
+    float across = x - middle;
+    if (up >= 0.0 && up < height && abs(across) <= side) {
+      light = ink(across > 0.0 && across >= side ? PINE_LIT : PINE, u);
+    }
+    if (up < 0.0 && across == 0.0) light = ink(TRUNK, u);
+  }
+
+  float bank = 9.0 + floor(5.0 * skyline(x * 0.06 + 3.0, 40) + 2.0 * dice(cell.x, 41));
+  if (y < bank) light = ink(y >= bank - 1.0 ? BANK_EDGE : BANK, u);
+
+  float3 shown = mix(light * 12.92, 1.055 * pow(light, float3(1.0 / 2.4)) - 0.055, step(float3(0.0031308), light));
+  return float4(shown * (1.0 - u[1].z), 1.0);
+}
+
+// ---------------------------------------------------------------- Rainy Window
+
+/** What is behind the glass, out of focus. */
+inline float3 outside(float2 p, constant float4* u) {
+  float2 view = frame(u);
+  float2 warm = p - float2(0.3375, -0.16) * view;
+  float2 cool = p - float2(-0.405, 0.2) * view;
+  return mix(u[3].rgb, u[4].rgb, ramp(p.y / view.y, -0.6, 0.4))
+    + u[5].rgb * exp(-6.0 * dot(warm, warm))
+    + u[6].rgb * exp(-5.0 * dot(cool, cool));
+}
+
+/** Lays a round drop on the glass if it is thicker here than what is there. */
+inline void addDrop(float2 from, float radius, thread float2& bulge, thread float& cover, constant float4* u) {
+  float away = length(from) / radius;
+  if (away < 1.0) {
+    float own = ramp(away, 1.0, 1.0 - 2.2 * texel(u) / radius);
+    if (own > cover) {
+      cover = own;
+      bulge = from / radius;
+    }
+  }
+}
+
+inline float4 rainy_window(float2 frag, constant float4* u) {
+  float2 view = frame(u);
+  float2 p = (frag.xy / u[0].xy - 0.5) * view;
+  float loop = u[0].z / u[2].x;
+  float2 bulge = float2(0.0);
+  float cover = 0.0;
+
+  // Drops that sit: four sizes, each in its own turned grid. They grow,
+  // stay and dry up once a loop.
+  for (int i = 0; i < 4; i++) {
+    float grid = i == 0 ? 0.021 : i == 1 ? 0.047 : i == 2 ? 0.088 : 0.16;
+    float turn = 0.3 * float(i);
+    float2 q = float2(cos(turn) * p.x + sin(turn) * p.y, cos(turn) * p.y - sin(turn) * p.x) / grid
+      + float(i) * float2(3.3, 7.1);
+    int2 cell = int2(floor(q));
+    // One throw says if there is a drop; mixed on, it gives the rest.
+    uint first = diceBits(cell, i + 1);
+    if (random1(first) > (i == 3 ? 0.3 : 0.35)) continue;
+    uint second = mixBits(first + 0x9e3779b9u);
+    float2 kind = random2(second);
+    float2 lean = random2(mixBits(second + 0x9e3779b9u)) - 0.5;
+    float age = fract(loop + kind.x);
+    float radius = ((i == 0 ? 0.12 : 0.13) + 0.17 * kind.y)
+      * (0.45 + 0.55 * ramp(age, 0.04, 0.18) * ramp(age, 0.92, 0.78));
+    float2 from = q - floor(q) - 0.5 - lean * (1.0 - 2.4 * radius);
+    // None is quite round.
+    from += 0.32 * (float(first & 255u) / 255.0 - 0.5) * float2(from.y, -0.4 * from.x);
+    addDrop(from * grid, radius * grid, bulge, cover, u);
+  }
+
+  // Drops that run, two sets of columns half a column apart. Behind each one
+  // the glass is clear, with small drops left on it, and mists over again.
+  float wiped = 0.0;
+  const float COLUMN = 0.15;
+  for (int i = 0; i < 2; i++) {
+    float shift = 0.5 * float(i);
+    float place = floor(p.x / COLUMN + shift);
+    int column = int(place);
+    float kind = dice(column, 70 + i);
+    if (kind > 0.7) continue;
+    float3 own = random3(diceBits(int2(column, 17), 80 + i));
+    float age = fract(loop + own.x);
+    // It has left the picture when four fifths of the loop are over; what it
+    // wiped is gone when it starts again.
+    float fall = 0.5 * view.y + 0.08 - 1.25 * (view.y + 0.14) * (age + 0.022 * sin(TAU * 6.0 * age + 40.0 * kind));
+    float mist = ramp(age, 1.0, 0.8);
+    float radius = 0.016 + 0.01 * own.y;
+    float middle = (place + 0.5 + 0.35 * (own.z - 0.5) - shift) * COLUMN;
+    float sway = 0.01125 * sin(11.0 * p.y + 50.0 * kind) + 0.0045 * sin(27.0 * p.y + 20.0 * kind);
+    float ownSway = 0.01125 * sin(11.0 * fall + 50.0 * kind) + 0.0045 * sin(27.0 * fall + 20.0 * kind);
+    float since = (p.y - fall) / 1.36;
+    if (since > 0.0 && since < 0.6) {
+      float side = p.x - middle - sway;
+      float path = ramp(abs(side), 0.85 * radius, 0.55 * radius) * mist;
+      cover *= 1.0 - path * ramp(since, 0.5, 0.25);
+      wiped = max(wiped, path * ramp(since, 0.6, 0.0));
+      float strip = floor(p.y / 0.034);
+      float luck = dice(int2(column, int(strip)), 100 + i);
+      float left = 0.48 * radius * (0.35 + 0.65 * luck) * ramp(since, 0.55, 0.0) * mist;
+      if (luck > 0.35 && left > 0.002) {
+        addDrop(float2(side - 0.01 * (luck - 0.6), p.y - (strip + 0.5) * 0.034), left, bulge, cover, u);
+      }
+    }
+    float2 from = float2(p.x - middle - ownSway, p.y - fall);
+    from.y *= from.y > 0.0 ? 0.55 : 1.02;
+    from.x *= 1.0 + 0.9 * clamp(from.y / radius, 0.0, 1.0);
+    addDrop(from, radius, bulge, cover, u);
+  }
+
+  float3 light = mix(outside(0.8 * p, u), u[7].rgb, u[7].w);
+  if (wiped > 0.0) light = mix(light, 0.72 * outside(p, u), 0.75 * wiped);
+  if (cover > 0.0) {
+    // A drop is a small lens: the evening upside down in it.
+    float rim = dot(bulge, bulge);
+    float3 lens = outside(0.55 * p - bulge * (0.35 + 0.65 * rim) * float2(0.85, 0.95), u) * (1.25 - 0.75 * rim * rim);
+    float2 glint = bulge - float2(-0.36, 0.46);
+    lens += 0.65 * u[8].rgb * exp(-34.0 * dot(glint, glint));
+    lens += u[9].rgb * clamp(-bulge.y, 0.0, 1.0) * rim * (1.0 - rim) * clamp(0.4 + p.x, 0.0, 1.0);
+    light = mix(light, lens, cover);
+  }
+  return present(light, frag, u);
+}
+
 }  // namespace looped
 
 fragment float4 veils_main(LiveVOut in [[stage_in]], constant float4* u [[buffer(0)]]) {
@@ -766,4 +1056,25 @@ fragment float4 topography_main(LiveVOut in [[stage_in]], constant float4* u [[b
 
 fragment float4 dot_field_main(LiveVOut in [[stage_in]], constant float4* u [[buffer(0)]]) {
   return looped::dot_field(gl_frag(in.pos, u[0].y), u);
+}
+
+fragment float4 pixel_valley_field(LiveVOut in [[stage_in]], constant float4* u [[buffer(0)]]) {
+  return looped::valley_field(gl_frag(in.pos, u[0].y), u);
+}
+
+fragment float4 pixel_valley_composite(LiveVOut in [[stage_in]], constant float4* u [[buffer(0)]],
+                                       texture2d<float> t0 [[texture(0)]], sampler smp [[sampler(0)]]) {
+  float2 frag = gl_frag(in.pos, u[0].y);
+  // Between two squares their colours mix over one render pixel, no more.
+  float square = looped::shortSide(u) / looped::SQUARES;
+  float2 at = frag / square;
+  float2 corner = floor(at + 0.5);
+  at = corner + clamp((at - corner) * square, -0.5, 0.5);
+  float2 uv = at / float2(t0.get_width(), t0.get_height());
+  // The landscape was written top row first.
+  return float4(t0.sample(smp, float2(uv.x, 1.0 - uv.y)).rgb, 1.0);
+}
+
+fragment float4 rainy_window_main(LiveVOut in [[stage_in]], constant float4* u [[buffer(0)]]) {
+  return looped::rainy_window(gl_frag(in.pos, u[0].y), u);
 }

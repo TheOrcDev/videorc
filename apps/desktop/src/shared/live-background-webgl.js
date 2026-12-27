@@ -12,7 +12,8 @@
  * `drawArraysInstanced` of a triangle strip from the pass's own vertex shader,
  * blended additively into a cleared scene; the new scratch is Beams'
  * mipmapped half-float field, Dither's cell field (fetched by texel),
- * Ferrofluid's grid and bound, and Ghost Fibers' scene and bloom chain.
+ * Ferrofluid's grid and bound, Ghost Fibers' scene and bloom chain, and Pixel
+ * Valley's landscape, one texel for each of its squares.
  *
  * Silk to Ghost Fibers are ported from React Bits by David Haz
  * (https://reactbits.dev) and used in Videorc with the author's permission.
@@ -61,7 +62,9 @@
     veils: true,
     smoke: true,
     topography: true,
-    'dot-field': true
+    'dot-field': true,
+    'pixel-valley': true,
+    'rainy-window': true
   }
 
   function roundHalfUp(value) {
@@ -128,6 +131,15 @@
     return [
       Math.max(1, Math.ceil(Math.max(1, view[0]) / cell)),
       Math.max(1, Math.ceil(Math.max(1, view[1]) / cell))
+    ]
+  }
+
+  /** Mirrors `sizes::pixel_valley_field_size`: 120 squares on the short side. */
+  function pixelValleyFieldSize(view) {
+    var shortest = Math.max(1, Math.min(view[0], view[1]))
+    return [
+      Math.ceil((Math.max(1, view[0]) * 120) / shortest),
+      Math.ceil((Math.max(1, view[1]) * 120) / shortest)
     ]
   }
 
@@ -523,6 +535,22 @@
           packUniforms(look, view, view, phase, dim),
           wave
         )
+      } else if (background.id === 'pixel-valley') {
+        var squares = pixelValleyFieldSize(view)
+        var valley = target('valley-field', squares, 'byte')
+        pass(
+          program(key + 'field', shaders.field),
+          valley,
+          squares,
+          packUniforms(look, squares, view, phase, dim)
+        )
+        pass(
+          program(key + 'composite', shaders.composite),
+          frame,
+          view,
+          packUniforms(look, view, view, phase, dim),
+          valley
+        )
       } else if (background.id === 'ferrofluid') {
         var grid = ferrofluidGrid(render, look, view)
         var state = target('ferrofluid-field', grid.size, 'float')
@@ -634,6 +662,7 @@
           (id === 'plasma-wave' && name.indexOf('plasma-') === 0) ||
           (id === 'beams' && name.indexOf('beams-') === 0) ||
           (id === 'dither' && name.indexOf('dither-') === 0) ||
+          (id === 'pixel-valley' && name.indexOf('valley-') === 0) ||
           (id === 'ferrofluid' && name.indexOf('ferrofluid-') === 0) ||
           (id === 'ghost-fibers' && name.indexOf('ghost-') === 0)
         if (!keep) releaseTarget(name)
@@ -672,6 +701,7 @@
     beamsFieldSize: beamsFieldSize,
     ditherCell: ditherCell,
     ditherFieldSize: ditherFieldSize,
+    pixelValleyFieldSize: pixelValleyFieldSize,
     ferrofluidGrid: ferrofluidGrid,
     ghostFibersBloomSizes: ghostFibersBloomSizes,
     packUniforms: packUniforms,

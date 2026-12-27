@@ -34,7 +34,6 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
     const posterIds = LIVE_BACKGROUND_OFFERED.flatMap((entry) =>
       entry.looks.map((look) => livePosterAssetId(entry.id, look.id))
     )
-    expect(posterIds).toHaveLength(42)
     expect(Object.keys(LIVE_BACKGROUND_THUMBNAILS).sort()).toEqual([...posterIds].sort())
     for (const posterId of posterIds) {
       expect(LIVE_BACKGROUND_THUMBNAILS[posterId]).toContain(`live-thumbs/${posterId}.webp`)
@@ -60,7 +59,9 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'veils',
       'smoke',
       'topography',
-      'dot-field'
+      'dot-field',
+      'pixel-valley',
+      'rainy-window'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)
     expect(LIVE_BACKGROUND_SETUP.at(-1)?.id).toBe('ghost-fibers')

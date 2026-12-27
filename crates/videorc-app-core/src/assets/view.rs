@@ -136,13 +136,20 @@ pub fn live_background_name(id: &str) -> &'static str {
         "smoke" => "Smoke",
         "topography" => "Topography",
         "dot-field" => "Dot Field",
+        "pixel-valley" => "Pixel Valley",
+        "rainy-window" => "Rainy Window",
         _ => "Live",
     }
 }
 
-/// `liveBackgroundLabel`: "Silk · Satin".
+/// `liveBackgroundLabel`: "Silk · Satin", or only the name of a background
+/// with a single look.
 pub fn live_background_label(id: &str, look: &str) -> String {
-    format!("{} · {}", live_background_name(id), look_name(id, look))
+    let name = live_background_name(id);
+    if live_background_looks(id).len() == 1 {
+        return name.to_string();
+    }
+    format!("{name} · {}", look_name(id, look))
 }
 
 /// `LIVE_BACKGROUND_CATALOG[id].looks`: each look's id and name, in the
@@ -211,6 +218,8 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
             ("reeds", "Reeds"),
             ("drum-skin", "Drum Skin"),
         ],
+        "pixel-valley" => &[("dusk", "Dusk")],
+        "rainy-window" => &[("evening", "Evening")],
         _ => &[],
     }
 }
@@ -556,10 +565,9 @@ mod tests {
     }
 
     #[test]
-    fn every_live_background_has_three_looks_in_catalogue_order() {
+    fn every_live_background_starts_with_its_default_look() {
         for id in live_backgrounds_offered() {
             let looks = live_background_looks(id);
-            assert_eq!(looks.len(), 3, "{id}");
             // The first look is the default the registry falls back to.
             assert_eq!(
                 Some(looks[0].0),
@@ -570,6 +578,11 @@ mod tests {
         assert_eq!(
             live_background_label("ghost-fibers", "fiber"),
             "Ghost Fibers · Fiber Optic"
+        );
+        // A single look needs no name beside it.
+        assert_eq!(
+            live_background_label("pixel-valley", "dusk"),
+            "Pixel Valley"
         );
         assert_eq!(
             live_background_shown_look("silk", "midnight"),
@@ -727,7 +740,9 @@ mod tests {
     fn live_names() {
         assert_eq!(live_background_name("silk"), "Silk");
         assert_eq!(live_background_label("silk", "satin"), "Silk · Satin");
-        assert_eq!(live_backgrounds_offered().len(), 14);
+        for id in live_backgrounds_offered() {
+            assert_ne!(live_background_name(id), "Live", "{id}");
+        }
         assert_eq!(live_backgrounds_in_setup().last(), Some(&"ghost-fibers"));
     }
 }

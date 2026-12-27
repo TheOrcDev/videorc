@@ -1,11 +1,12 @@
 # Live backgrounds
 
 A live background is an animated background behind your screen and camera
-(plan 190). Fourteen ship. Ten are from React Bits by David Haz: **Silk**,
+(plan 190). Sixteen ship. Ten are from React Bits by David Haz: **Silk**,
 **Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
 190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
-Fibers** (plan 194). Four are looped designs: **Veils**, **Smoke**,
-**Topography** and **Dot Field**. Each has three looks. They are free for
+Fibers** (plan 194). Six are looped designs: **Veils**, **Smoke**,
+**Topography**, **Dot Field**, **Pixel Valley** and **Rainy Window**. The last
+two have one look each, the others three. They are free for
 everyone, on macOS, Windows and Linux.
 
 ## Using them
@@ -16,7 +17,7 @@ everyone, on macOS, Windows and Linux.
   a scene has one background.
 - **First-run setup** offers the first ten.
 - **Adjust style** on a live tile has four controls:
-  - **Look**: three per background.
+  - **Look**: three per background; not shown for one with a single look.
   - **Motion**: Calm (the default) or Normal. Calm is half speed:
     classier behind content and cheaper for a stream's encoder.
   - **Visibility**: how much of the frame the background shows around the
@@ -47,6 +48,8 @@ everyone, on macOS, Windows and Linux.
 | Smoke         | Wisps, Low Fog, Incense           |
 | Topography    | Night Lines, Guide Glow, Graphite |
 | Dot Field     | Night Relief, Reeds, Drum Skin    |
+| Pixel Valley  | Dusk                              |
+| Rainy Window  | Evening                           |
 
 ## Where it moves, and where it shows a still
 
@@ -69,7 +72,7 @@ already exists, and says why in `CompositorStatus.liveBackground.reason`.
 | A software GPU (llvmpipe, SwiftShader)                       | No, the poster      | `software-gpu`                                                                                                                                                 |
 | Windows on WARP (no D3D11 session)                           | No, the poster      | `cpu-fallback`                                                                                                                                                 |
 | Linux without EGL/GLES or a usable render node               | No, the poster      | `no-gpu`, `quarantined-node`                                                                                                                                   |
-| Cloud show, talk show: Veils to Dot Field                    | No, the poster      | The room page can't draw these four yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                      |
+| Cloud show, talk show: Veils to Rainy Window                 | No, the poster      | The room page can't draw these six yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                       |
 | Vertical simulcast leg, ISO legs, Clean cut                  | No, as for pictures | Windows' vertical leg draws the poster; the others draw no background                                                                                          |
 
 ### Welcome screen
@@ -257,9 +260,9 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `sizes.rs`: internal sizes and scratch:
   - `max_short_side`: the longest short side each background renders at, above
     which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
-    is the costliest; owner call, plan 194), 432 for Veils, 384 for Smoke, 1152
-    for Topography and Dot Field. Line Waves and Dither always render at full
-    size;
+    is the costliest; owner call, plan 194), 432 for Veils, 384 for Smoke, 960
+    for Rainy Window, 1152 for Topography and Dot Field. Line Waves, Dither
+    and Pixel Valley always render at full size;
   - `min_half_short_side`: where the guard's Half level stops. Veils stays at
     270, because half its size shows steps on its bright edges;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
@@ -274,11 +277,16 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   source of truth. Metal and D3D11 run hand ports that must match golden
   grids rendered from these
   (`crates/videorc-backend/tests/fixtures/live-background-golden.json`).
-- `glsl/field_kit.glsl`: what the four looped designs share (loop, noise,
+- `glsl/field_kit.glsl`: what the looped designs share (loop, noise,
   OKLab palette, sRGB). `glsl.rs` puts it before each of their files. Their
   ports are `looped.metal` and `looped.hlsl`, function by function in the same
   order.
 - `glsl/folded_sheet.glsl`: the thin folded sheet that Veils and Smoke draw.
+- `glsl/dice.glsl`: the random numbers of Pixel Valley and Rainy Window.
+- **Pixel Valley has two passes.** The first paints the landscape small, one
+  texel for each square (120 on the picture's short side); the second draws the
+  squares up with sharp edges. So it is cheap, and the same landscape at any
+  size. Its colours are numbers in `looks.rs`, four in a row of `u`.
 - `glsl.rs`: each background's passes. A pass is `FullScreen` (one triangle)
   or `Instanced { vertices, instances, blend }`: Ghost Fibers draws its dots
   and dust as instanced quads, additively blended into a cleared scene, then

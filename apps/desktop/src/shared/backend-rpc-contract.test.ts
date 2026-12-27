@@ -1497,7 +1497,6 @@ describe('backend RPC contract', () => {
     }
     // Every catalogue id passes, the plan 194 five included: the strict
     // contract once rejected a status by omission (plan 190 S11).
-    expect(LIVE_BACKGROUND_IDS).toHaveLength(14)
     for (const id of LIVE_BACKGROUND_IDS) {
       const liveBackground = { ...shader, id, look: LIVE_BACKGROUND_DEFAULT_LOOKS[id] }
       expect(validateBackendRpcResult('compositor.status', { ...status, liveBackground })).toEqual({

@@ -115,7 +115,11 @@ const CASES = (
     'smoke:1080p30',
     'topography:1080p30',
     'dot-field:1080p30',
-    'dot-field:2160p30+stream1080p30'
+    'dot-field:2160p30+stream1080p30',
+    // Pixel Valley draws its squares at full size, also in 4K.
+    'pixel-valley:1080p30',
+    'pixel-valley:2160p30+stream1080p30',
+    'rainy-window:1080p30'
   ].join(',')
 )
   .split(',')
@@ -141,7 +145,9 @@ const CASES = (
           veils: 'cold-veil',
           smoke: 'wisps',
           topography: 'night-lines',
-          'dot-field': 'night-relief'
+          'dot-field': 'night-relief',
+          'pixel-valley': 'dusk',
+          'rainy-window': 'evening'
         }[id] ?? null,
       width: widthFor(height),
       height,
