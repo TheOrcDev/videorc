@@ -4959,7 +4959,8 @@ async fn suspend_preview_compositor_then_reset_session_diagnostics(
 }
 
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
-    if !params.purpose.is_performance_check() {
+    let performance_check = params.purpose.is_performance_check();
+    if !performance_check {
         // The user's Record always wins over a background benchmark.
         crate::performance_check::yield_to_capture(&state).await;
     }
@@ -4998,6 +4999,11 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
     let snapshot = timeline.snapshot(outcome);
     let summary = timeline.summary_line(outcome);
     let publish_state = state.clone();
+    // Every session the user's app starts, the Replay buffer's own included;
+    // a check's rungs share the line the check logged.
+    if result.is_ok() && !performance_check {
+        crate::performance_check::log_machine_power(&state, "session start");
+    }
     tokio::spawn(async move {
         publish_recording_timeline(
             &publish_state,

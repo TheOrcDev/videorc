@@ -221,6 +221,7 @@ mod live_render;
 mod live_scene;
 mod live_source_switch;
 mod live_status;
+mod machine_facts;
 mod marker_voice;
 mod metal_compositor;
 mod metrics_journal;
@@ -254,6 +255,7 @@ mod playback;
 mod playback_avf;
 mod playback_cpu_ring;
 mod posters;
+mod power_throttling;
 mod preflight;
 mod preview_bmp;
 mod preview_buddy_layer;
@@ -713,6 +715,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         // The support bundle's capture lines (plan 213 F3).
         .with(capture_log::layer())
         .init();
+    // A take is work the user watches: full CPU speed while hidden (#3113).
+    // After the log is up, so a refusal is in it; before any child starts.
+    let _ = power_throttling::opt_out_current_process();
     // Must run before any capture/encoder/audio thread joins the MTA: keeps
     // COM from unloading GraphicsCapture.dll (and the rest of the WinRT
     // stack) under a live capture-internal thread when the last worker
@@ -22409,6 +22414,7 @@ async fn export_support_bundle_for_state(
         metrics_journal: metrics_journal::support_bundle_lines(),
         account,
         live_chat,
+        machine: machine_facts::sample_within(Duration::from_secs(2)).await,
     })
 }
 
