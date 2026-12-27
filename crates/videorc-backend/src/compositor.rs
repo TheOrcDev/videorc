@@ -16391,7 +16391,7 @@ struct SourceRenderOptions {
     camera_look: crate::protocol::CameraLook,
     /// Plan 200 D3: a scaled draw reads bilinear, like the Metal compositor's
     /// linear sampler for scaled draws; a 1:1 draw stays point-sampled. Only
-    /// the camera asks for it: the CPU compositor is the production path on
+    /// the camera and a live background's frame ask for it: the CPU compositor is the production path on
     /// Windows and Linux, and a full-frame bilinear screen would spend the
     /// per-pixel budget Linux plan 0014 won back (see `map_source_axis`).
     linear: bool,
@@ -16601,6 +16601,11 @@ fn render_scene_background_with_cache(
     };
     let crop = background_zoom_crop(Some(background));
     let contain = matches!(background.fit, BackgroundFit::Fit);
+    // A live frame is often drawn smaller than the canvas (`sizes.rs`, the
+    // guard's half size), so it scales up smoothly, as on Metal and D3D11.
+    // Point sampling shows its pixels as blocks. A 1:1 frame stays a copy.
+    let linear = background_image_source
+        .is_some_and(|source| source.image_path == LIVE_BACKGROUND_FRAME_IMAGE_PATH);
     let cache_key = background_image_source
         .and_then(|source| BackgroundYuvKey::new(source, width, height, crop, contain));
     if let Some(key) = cache_key.as_ref()
@@ -16627,7 +16632,10 @@ fn render_scene_background_with_cache(
             height,
         },
         true,
-        image_blit_options(crop, contain),
+        SourceRenderOptions {
+            linear,
+            ..image_blit_options(crop, contain)
+        },
     );
     if drawn && let Some(key) = cache_key {
         cache.store(key, bytes);
@@ -39666,7 +39674,7 @@ mod live_background_cpu_tests {
     fn a_cpu_live_frame_draws_through_the_picture_resample() {
         let blue = solid_frame([255, 0, 0, 255]);
         let live = draw(&live_frame_image_source(&blue));
-        // Exactly what a picture with the same pixels draws.
+        // One colour everywhere: exactly what a picture with it draws.
         let picture = CompositorImageSource {
             image_path: "poster".to_string(),
             ..live_frame_image_source(&blue)
@@ -39676,6 +39684,159 @@ mod live_background_cpu_tests {
             live,
             draw(&live_frame_image_source(&solid_frame([0, 0, 255, 255])))
         );
+    }
+
+    /// A frame smaller than the canvas is enlarged smoothly: a hard edge in
+    /// it becomes a ramp, never two flat blocks. A picture keeps its blocks.
+    #[test]
+    fn a_small_live_frame_scales_up_without_blocks() {
+        let mut edge = solid_frame([0, 0, 0, 255]);
+        let pixels: Vec<u8> = (0..32 * 18)
+            .flat_map(|index| {
+                let level = if index % 32 < 16 { 0 } else { 255 };
+                [level, level, level, 255]
+            })
+            .collect();
+        edge.bgra = Arc::new(pixels);
+        let levels = |bytes: &[u8]| {
+            let mut row = bytes[64 * 18..64 * 19].to_vec();
+            assert!(row.is_sorted(), "{row:?}");
+            row.dedup();
+            row.len()
+        };
+        let live = live_frame_image_source(&edge);
+        let picture = CompositorImageSource {
+            image_path: "poster".to_string(),
+            ..live.clone()
+        };
+        assert_eq!(levels(&draw(&picture)), 2);
+        assert_eq!(levels(&draw(&live)), 4);
+    }
+
+    /// Only a live frame is smoothed: a screen, a window, a picture and a
+    /// takeover keep their hard pixels when they are scaled, so text stays
+    /// as sharp as it was.
+    #[test]
+    fn screens_windows_and_pictures_stay_point_sampled() {
+        let layout = crate::protocol::default_layout_settings();
+        let none = SceneCrop::none();
+        let draws = [
+            (
+                "screen",
+                scene_blit_options(&SceneSourceKind::Screen, &layout, none),
+            ),
+            (
+                "window",
+                scene_blit_options(&SceneSourceKind::Window, &layout, none),
+            ),
+            ("picture", image_blit_options(none, false)),
+            ("takeover", takeover_blit_options()),
+        ];
+        // Text on a screen: black and white columns, enlarged and reduced.
+        let pixels: Vec<u8> = (0..32 * 18)
+            .flat_map(|index| {
+                let level = if index % 32 % 2 == 0 { 0 } else { 255 };
+                [level, level, level, 255]
+            })
+            .collect();
+        for (name, options) in draws {
+            for (width, height) in [(64_u32, 36_u32), (80, 46), (24, 14)] {
+                let mut bytes = vec![0; raw_yuv420p_len(width, height)];
+                assert!(blit_rgba_to_yuv420p(
+                    &RgbaSource {
+                        bytes: &pixels,
+                        width: 32,
+                        height: 18,
+                        format: SourcePixelFormat::Bgra,
+                    },
+                    &mut bytes,
+                    width,
+                    height,
+                    PixelRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    true,
+                    options,
+                ));
+                let mut luma = bytes[..(width * height) as usize].to_vec();
+                luma.sort_unstable();
+                luma.dedup();
+                assert!(luma.len() <= 2, "{name} at {width}x{height}: {luma:?}");
+            }
+        }
+    }
+
+    /// `cargo test -p videorc-backend --bin videorc-backend live_frame_scale_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn live_frame_scale_cost() {
+        let hd: &[(u32, u32)] = &[
+            (341, 192),
+            (683, 384),
+            (960, 540),
+            (1440, 810),
+            (1920, 1080),
+        ];
+        let uhd: &[(u32, u32)] = &[
+            (341, 192),
+            (683, 384),
+            (960, 540),
+            (1440, 810),
+            (1920, 1080),
+            (2048, 1152),
+        ];
+        for ((width, height), sizes) in [((1920_u32, 1080_u32), hd), ((3840, 2160), uhd)] {
+            let mut bytes = vec![0u8; raw_yuv420p_len(width, height)];
+            for &(w, h) in sizes {
+                let live = live_frame_image_source(&CpuLiveFrame {
+                    bgra: Arc::new((0..w * h * 4).map(|i| (i * 31 % 251) as u8).collect()),
+                    width: w,
+                    height: h,
+                    ..solid_frame([0; 4])
+                });
+                // Both ways in turn, so a load that passes hits both. The
+                // old way is the picture's; a new revision per frame keeps
+                // it out of the picture cache, as a live frame is.
+                let mut times = [Vec::new(), Vec::new()];
+                for revision in 0..100 {
+                    for (path, times) in ["poster", LIVE_BACKGROUND_FRAME_IMAGE_PATH]
+                        .into_iter()
+                        .zip(&mut times)
+                    {
+                        let source = CompositorImageSource {
+                            image_path: path.to_string(),
+                            content_revision: revision,
+                            ..live.clone()
+                        };
+                        let started = Instant::now();
+                        render_scene_background(
+                            Some(&background()),
+                            Some(&source),
+                            width,
+                            height,
+                            &mut bytes,
+                        );
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let [before, after] = times.map(|mut times| {
+                    times.sort_by(f64::total_cmp);
+                    (times[50], times[95])
+                });
+                eprintln!(
+                    "{w}x{h} to {width}x{height}: median {:.2} -> {:.2} ms, p95 {:.2} -> {:.2} ms, {:.1} % of a frame at 30, {:.1} % at 60",
+                    before.0,
+                    after.0,
+                    before.1,
+                    after.1,
+                    after.0 * 3.0,
+                    after.0 * 6.0,
+                );
+            }
+        }
     }
 
     #[test]

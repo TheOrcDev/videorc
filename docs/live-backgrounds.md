@@ -382,7 +382,9 @@ Windows CI compiles every entry point and runs the golden grids on WARP.
   and packs the frame flipped and swizzled to BGRA in one more pass. It
   reads that back through a pixel buffer and publishes it latest-wins. The
   CPU compositor never waits: it draws the newest frame like a picture, and
-  the poster until the first frame lands.
+  the poster until the first frame lands. A frame drawn smaller than the
+  canvas is enlarged smoothly, as on macOS and Windows; pictures, screens
+  and windows stay point sampled.
 - **Lifecycle.** The thread starts with the first composed frame (the idle
   Linux preview composes none; the proof surface draws it in WebGL2) and
   stops when composition stops or the live background leaves. Its status
