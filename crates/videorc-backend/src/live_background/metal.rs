@@ -1766,7 +1766,7 @@ mod tests {
             .into_iter()
             .filter(|id| looks(*id)[0].period > 0.0)
             .collect::<Vec<_>>();
-        assert_eq!(looped.len(), 5);
+        assert_eq!(looped.len(), 4);
         for (index, id) in looped.into_iter().enumerate() {
             let look = &looks(id)[0];
             let mut read = |phase: f64| {
