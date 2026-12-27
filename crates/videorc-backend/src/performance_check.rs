@@ -519,9 +519,6 @@ pub(crate) fn is_protected_rung(video: &VideoSettings, is_floor: bool) -> bool {
 }
 
 const RESULT_SETTING_KEY: &str = "performance_check_result";
-/// The run params of a check that made way for a recording, until one
-/// finishes ([`PerformanceCheckState::unfinished`]).
-const UNFINISHED_SETTING_KEY: &str = "performance_check_unfinished";
 const CAPABILITY_KEY_VERSION: &str = "performance-check-v3";
 /// The key shape before plan 212. It hashed the desktop app version and the
 /// crate version, so every update made the verdict stale and re-ran the
@@ -545,11 +542,16 @@ const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 const TOTAL_BUDGET: Duration = Duration::from_secs(45);
 const YIELD_TO_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 /// How long a rung that is still starting may finish that start once the
-/// check is cancelled. An ordinary computer is through in time, so its start
-/// is never cut in the middle of an encoder check that would then run on
-/// beside the recording's own. Well inside [`YIELD_TO_CAPTURE_TIMEOUT`]: the
+/// check is cancelled. An ordinary computer is through in time, and a start
+/// that ended by itself leaves less behind than one cut off. Well inside [`YIELD_TO_CAPTURE_TIMEOUT`]: the
 /// rung's clean-up has to fit there too.
 const CANCELLED_RUNG_START_GRACE: Duration = Duration::from_secs(3);
+/// How long the check waits for what a cut-off start leaves behind. Far more
+/// than it takes; it only keeps a wedged driver from holding the check up.
+const CUT_OFF_START_CLEANUP: Duration = Duration::from_secs(20);
+/// The cut-off start's failed status is held back where it is delivered, not
+/// where it is sent ([`SUPPRESSED_EVENTS`]): the check outlives the delivery.
+const CUT_OFF_STATUS_DELIVERY: Duration = Duration::from_millis(250);
 
 /// Events a benchmark session emits that must never reach a client: the
 /// renderer would flip to "Recording", toast health warnings and patch Library
@@ -567,18 +569,16 @@ const SUPPRESSED_EVENTS: [&str; 6] = [
 #[derive(Debug, Default)]
 pub struct PerformanceCheckRuntime {
     host_busy: AtomicBool,
-    /// [`CHECK_IDLE`], [`CHECK_RUNNING`], [`CHECK_CANCELLED`] or
-    /// [`CHECK_MAKES_WAY`]: one value, so a cancel that comes as a check ends
-    /// can never stay behind and end the next one.
+    /// [`CHECK_IDLE`], [`CHECK_RUNNING`] or [`CHECK_CANCELLED`]: one value,
+    /// so a cancel that comes as a check ends can never stay behind and end
+    /// the next one.
     phase: AtomicU8,
 }
 
 const CHECK_IDLE: u8 = 0;
 const CHECK_RUNNING: u8 = 1;
-/// Still running, and asked to end for good (`performance.check.cancel`).
+/// Still running, and asked to end.
 const CHECK_CANCELLED: u8 = 2;
-/// Still running, and asked to end for a recording: it runs again later.
-const CHECK_MAKES_WAY: u8 = 3;
 
 impl PerformanceCheckRuntime {
     /// False when a check runs already.
@@ -603,31 +603,23 @@ impl PerformanceCheckRuntime {
 
     /// Asks a running check to end. Nothing to do when none runs.
     pub fn request_cancel(&self) {
-        self.ask_to_end(CHECK_CANCELLED);
-    }
-
-    fn ask_to_end(&self, why: u8) {
-        let _ =
-            self.phase
-                .compare_exchange(CHECK_RUNNING, why, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.phase.compare_exchange(
+            CHECK_RUNNING,
+            CHECK_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// A recording is about to start: a running check is asked to end. True
     /// while it has not ended yet.
     pub(crate) fn makes_way(&self) -> bool {
-        self.ask_to_end(CHECK_MAKES_WAY);
+        self.request_cancel();
         self.is_running()
     }
 
-    fn made_way(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == CHECK_MAKES_WAY
-    }
-
     fn cancelled(&self) -> bool {
-        matches!(
-            self.phase.load(Ordering::Acquire),
-            CHECK_CANCELLED | CHECK_MAKES_WAY
-        )
+        self.phase.load(Ordering::Acquire) == CHECK_CANCELLED
     }
 }
 
@@ -863,11 +855,6 @@ pub async fn current_state(state: &AppState) -> PerformanceCheckState {
         running: state.performance_check.is_running(),
         result,
         stale,
-        unfinished: state
-            .database
-            .load_setting(UNFINISHED_SETTING_KEY)
-            .ok()
-            .flatten(),
     }
 }
 
@@ -885,13 +872,10 @@ pub async fn start(state: AppState, params: PerformanceCheckRunParams) -> Result
         .host_busy
         .store(false, Ordering::Release);
     tokio::spawn(async move {
-        let (outcome, made_way) = {
+        let outcome = {
             let _running = RunningGuard(&state.performance_check);
-            let outcome = run_ladder(&state, &params).await;
-            (outcome, state.performance_check.made_way())
+            run_ladder(&state, &params).await
         };
-        // After the guard: the recording never waits for this write.
-        note_unfinished(&state, &params, outcome.is_ok(), made_way);
         // Emitted after the guard dropped so `get` never reports running
         // alongside a completed event. The payload is always the `get` shape;
         // a cancelled or failed run simply carries the previous verdict.
@@ -904,28 +888,6 @@ pub async fn start(state: AppState, params: PerformanceCheckRunParams) -> Result
         state.emit_event("performance.check.completed", current_state(&state).await);
     });
     Ok(())
-}
-
-/// A check that made way for a recording has no verdict and is not
-/// forgotten: the app runs it again later. One that finished settles it. One
-/// that ended for another reason (a busy computer, somebody cancelled it)
-/// leaves an earlier note as it is.
-fn note_unfinished(
-    state: &AppState,
-    params: &PerformanceCheckRunParams,
-    finished: bool,
-    made_way: bool,
-) {
-    let noted = if finished {
-        state.database.delete_setting(UNFINISHED_SETTING_KEY)
-    } else if made_way {
-        state.database.save_setting(UNFINISHED_SETTING_KEY, params)
-    } else {
-        Ok(())
-    };
-    if let Err(error) = noted {
-        tracing::warn!("Could not note whether the performance check finished: {error:#}");
-    }
 }
 
 /// Plan 212 S2: the Preview holds its last program frame from before rung
@@ -947,10 +909,6 @@ async fn run_ladder_with(
     params: &PerformanceCheckRunParams,
     sample_pressure: impl Fn() -> Option<crate::host_pressure::HostPressureSample>,
 ) -> Result<PerformanceCheckResult> {
-    // Record pressed before the first rung: no hold, nothing on disk.
-    if state.performance_check.cancelled() {
-        bail!("cancelled");
-    }
     reject_host_pressure(state, sample_pressure())?;
     let hold = crate::compositor::PreviewHoldGuard::engage(state).await;
     let result = run_ladder_under_hold(state, params, sample_pressure).await;
@@ -1612,8 +1570,8 @@ async fn measure_rung(
 /// on a slow computer Record gave up with "A capture session is starting"
 /// while the rung was still starting (signed 0.40.3, Windows, 2026-12-27).
 ///
-/// `Err` says why the start was cut off. It is dropped by then, so what it
-/// held is on its way back (`StartingSessionCompositor`).
+/// `Err` says why the start was cut off. It is dropped by then, and what it
+/// left behind is gone ([`cut_off_start_is_gone`]).
 async fn rung_start_yielding_to_capture<T>(
     state: &AppState,
     start: impl std::future::Future<Output = T>,
@@ -1624,12 +1582,38 @@ async fn rung_start_yielding_to_capture<T>(
         }
         tokio::time::sleep(CANCELLED_RUNG_START_GRACE).await;
     };
-    tokio::select! {
+    let why = tokio::select! {
         biased;
-        started = start => Ok(started),
-        () = cancelled => Err("cancelled"),
-        () = tokio::time::sleep(RUNG_START_TIMEOUT) => Err("start timed out"),
+        started = start => return Ok(started),
+        () = cancelled => "cancelled",
+        () = tokio::time::sleep(RUNG_START_TIMEOUT) => "start timed out",
+    };
+    cut_off_start_is_gone(state).await;
+    Err(why)
+}
+
+/// A dropped start is not over yet. Its FFmpeg is reaped by a task that gives
+/// the capture admission back last (`UncommittedCaptureProcess`), after a
+/// failed `recording.status` that only a running check keeps from the app;
+/// and its encoder check still sits in the driver until its next frame. The
+/// check ends after them, so the recording that waits for it meets neither.
+async fn cut_off_start_is_gone(state: &AppState) {
+    let still_there = || {
+        state.capture_interruption.session_is_starting()
+            || crate::recording::cut_off_encoder_check_runs()
+    };
+    if !still_there() {
+        return;
     }
+    let deadline = tokio::time::Instant::now() + CUT_OFF_START_CLEANUP;
+    while still_there() {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!("A performance check's cut-off start is still not gone");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(CUT_OFF_STATUS_DELIVERY).await;
 }
 
 /// Graceful stop, measured as drain time — unless the user's Record cancels
@@ -1763,6 +1747,67 @@ mod tests {
         );
     }
 
+    /// A start cut off after its FFmpeg was spawned says it failed and gives
+    /// the admission back from a task of its own, once that process is gone.
+    /// The check used to end before that: Record met "A capture session is
+    /// starting", and the app got the failed status.
+    #[tokio::test(start_paused = true)]
+    async fn the_check_ends_only_after_a_cut_off_start_is_gone() {
+        struct ReapedLater {
+            state: AppState,
+            admission: Option<crate::capture_interruption::SessionStartAdmission>,
+        }
+        impl Drop for ReapedLater {
+            fn drop(&mut self) {
+                let state = self.state.clone();
+                let admission = self.admission.take();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1_500)).await;
+                    state.emit_event("recording.status", "failed");
+                    drop(admission);
+                });
+            }
+        }
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        // A client's relay, a moment behind.
+        let relay_state = state.clone();
+        let relay = tokio::spawn(async move {
+            loop {
+                let event = events.recv().await.expect("the failed status");
+                if event.event == "recording.status" {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    return relay_state.performance_check.suppresses_event(&event.event);
+                }
+            }
+        });
+        let start = ReapedLater {
+            state: state.clone(),
+            admission: Some(
+                state
+                    .capture_interruption
+                    .try_begin_session_start()
+                    .expect("idle admission"),
+            ),
+        };
+        assert!(state.performance_check.begin());
+        {
+            let _running = RunningGuard(&state.performance_check);
+            state.performance_check.request_cancel();
+            let cut_off = rung_start_yielding_to_capture(&state, async move {
+                let _start = start;
+                std::future::pending::<()>().await;
+            })
+            .await;
+            assert_eq!(cut_off, Err("cancelled"));
+        }
+        assert!(
+            state.capture_interruption.capture_admission_is_idle(),
+            "Record may start as soon as the check has ended"
+        );
+        assert!(relay.await.expect("relay"), "no failed status for the app");
+    }
+
     /// An ordinary computer's rung is through its start in a second or two:
     /// it is not cut in the middle, and the ladder ends right after it.
     #[tokio::test(start_paused = true)]
@@ -1800,52 +1845,36 @@ mod tests {
         assert!(!check.begin(), "one at a time");
         assert!(check.is_running() && !check.cancelled());
         assert!(check.makes_way(), "it is asked to end, and still runs");
-        assert!(check.cancelled() && check.made_way());
+        assert!(check.cancelled());
         drop(RunningGuard(&check));
-        assert!(!check.is_running() && !check.cancelled() && !check.made_way());
+        assert!(!check.is_running() && !check.cancelled());
     }
 
-    /// A check a recording ended leaves no verdict, keeps the one it had, and
-    /// is remembered until a check finishes, across restarts.
+    /// A check a recording ended says nothing about the computer: no verdict
+    /// of its own, and the one it had stays.
     #[tokio::test]
-    async fn a_check_that_made_way_keeps_the_last_verdict_and_is_remembered() {
+    async fn a_check_that_made_way_keeps_the_last_verdict() {
         let state = test_state();
         let previous = sample_result(&capability_key(), false, Vec::new());
         state
             .database
             .save_setting(RESULT_SETTING_KEY, &previous)
             .expect("save");
-        let params = PerformanceCheckRunParams {
-            ceiling_width: 1920,
-            ceiling_height: 1080,
-            ceiling_fps: 30,
-            separate_source_recordings: true,
-        };
-        assert_eq!(current_state(&state).await.unfinished, None);
-
         assert!(state.performance_check.begin());
-        assert!(state.performance_check.makes_way(), "Record was pressed");
-        let (outcome, made_way) = {
+        {
             let _running = RunningGuard(&state.performance_check);
-            let outcome = run_ladder_with(&state, &params, || None).await;
-            (outcome, state.performance_check.made_way())
-        };
-        assert!(outcome.is_err() && made_way);
-        note_unfinished(&state, &params, outcome.is_ok(), made_way);
+            assert!(state.performance_check.makes_way(), "Record was pressed");
+            let params = PerformanceCheckRunParams {
+                ceiling_width: 1920,
+                ceiling_height: 1080,
+                ceiling_fps: 30,
+                separate_source_recordings: false,
+            };
+            assert!(run_ladder_with(&state, &params, || None).await.is_err());
+        }
         let after = current_state(&state).await;
         assert!(!after.running);
-        assert_eq!(
-            after.result.map(|result| result.checked_at),
-            Some(previous.checked_at),
-            "no verdict from a check that did not finish"
-        );
-        assert_eq!(after.unfinished.as_ref(), Some(&params));
-
-        // The next try meets a busy computer: still not done.
-        note_unfinished(&state, &params, false, false);
-        assert_eq!(current_state(&state).await.unfinished, Some(params.clone()));
-        note_unfinished(&state, &params, true, false);
-        assert_eq!(current_state(&state).await.unfinished, None);
+        assert_eq!(after.result, Some(previous));
     }
 
     /// The owner's Mac on 2026-10-31 (a load of 27 on 10 cores): a check on
@@ -1922,7 +1951,6 @@ mod tests {
             result: None,
             stale: false,
             last_run_not_recorded: None,
-            unfinished: None,
         };
         assert!(
             serde_json::to_value(&state)

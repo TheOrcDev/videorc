@@ -1100,8 +1100,6 @@ struct Inner {
     banners_revision: u64,
     /// The Output page's performance check.
     performance: performance_check::PerformanceView,
-    /// The run again of a check that made way for a recording.
-    unfinished_check: performance_check::UnfinishedCheck,
     /// S1.6b part 4c-2: the vertical stream's live sends.
     vertical_leg: vertical_leg::VerticalLeg,
     /// The backend was last told that the camera is off.
@@ -1674,7 +1672,6 @@ impl<B: StudioBackend> Studio<B> {
             scene_edit_mode: false,
             banners_revision: 0,
             performance: Default::default(),
-            unfinished_check: Default::default(),
             vertical_leg: vertical_leg::VerticalLeg::default(),
             ready_cameras_off: false,
         };
@@ -1946,7 +1943,7 @@ impl<B: StudioBackend> Studio<B> {
         // way; a newer connection's attempt replaces (drops) the last one.
         let mut rejoin: Option<BoxFuture<'_, ()>> = None;
         loop {
-            let (due, live_due, low_light_due, clips_due, warm_due, ffmpeg_due, check_due) = {
+            let (due, live_due, low_light_due, clips_due, warm_due, ffmpeg_due) = {
                 let inner = self.lock();
                 (
                     inner.settings_retry_due,
@@ -1955,15 +1952,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.clips.due,
                     inner.warm_mic.due.as_ref().map(|due| due.at),
                     inner.health.ffmpeg_recheck_due,
-                    inner.unfinished_check.due,
                 )
-            };
-            // A performance check that made way for a recording.
-            let unfinished_check = async move {
-                match check_due {
-                    Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
-                    None => std::future::pending().await,
-                }
             };
             // B11: a timed-out FFmpeg probe asked again.
             let ffmpeg_recheck = async move {
@@ -2043,7 +2032,6 @@ impl<B: StudioBackend> Studio<B> {
                 () = warm_request => self.warm_microphone_due().await,
                 () = clips_pass => self.spawn_clips_pass(),
                 () = ffmpeg_recheck => self.spawn_ffmpeg_recheck(),
-                () = unfinished_check => self.spawn_unfinished_check(),
                 () = self.settings_retry.notified() => {}
             }
         }
@@ -3319,7 +3307,7 @@ impl<B: StudioBackend> Studio<B> {
         let ended = async {
             loop {
                 // This start is somebody's press: a performance check that
-                // runs makes way, and runs again later.
+                // runs makes way.
                 let pressed = videorc_protocol::SessionStartReadyParams {
                     start_pressed: true,
                 };
@@ -5030,14 +5018,7 @@ impl<B: StudioBackend> Studio<B> {
             };
             let warm_woke = inner.warm_mic.follow(&warm, Instant::now());
             snapshot.warm_microphone = inner.warm_mic.status.clone();
-            let facts = inner.clips_facts(start_in_flight, stop_in_flight);
-            let check_woke = inner.unfinished_check.follow(
-                &inner.performance,
-                &facts,
-                connected,
-                Instant::now(),
-            );
-            let clips_woke = clips_woke || warm_woke || check_woke;
+            let clips_woke = clips_woke || warm_woke;
             inner.snapshots += 1;
             let taken = TakenSnapshot {
                 order: inner.snapshots,

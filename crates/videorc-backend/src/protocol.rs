@@ -2408,7 +2408,6 @@ mod tests {
             running: false,
             result: Some(result.clone()),
             stale: false,
-            unfinished: None,
         };
         let text = serde_json::to_string(&state).unwrap();
         // serde null → contract trap: an Option without skip_serializing_if
@@ -2423,7 +2422,6 @@ mod tests {
             running: true,
             result: None,
             stale: false,
-            unfinished: None,
         })
         .unwrap();
         assert_eq!(idle, "{\"running\":true,\"stale\":false}");

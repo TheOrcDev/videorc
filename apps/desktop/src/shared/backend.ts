@@ -2587,8 +2587,6 @@ export interface PerformanceCheckState {
   result?: PerformanceCheckResult
   /** Measured on a different GPU, driver or app version. */
   stale: boolean
-  /** The last check made way for a recording. The native app runs it again. */
-  unfinished?: PerformanceCheckRunParams
 }
 
 export interface PerformanceCheckProgress {

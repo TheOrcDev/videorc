@@ -3148,11 +3148,6 @@ pub struct PerformanceCheckState {
     pub result: Option<PerformanceCheckResult>,
     /// The stored result was measured on a different adapter/driver/FFmpeg.
     pub stale: bool,
-    /// The last check made way for a Record or Go Live before it had a
-    /// result: what it was asked, so the app runs it again later. Kept across
-    /// restarts, until a check finishes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unfinished: Option<PerformanceCheckRunParams>,
 }
 
 /// Which compositor rendered the active shared-compositor frame.

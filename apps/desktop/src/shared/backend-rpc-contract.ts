@@ -1722,8 +1722,7 @@ const performanceCheckStateSchema = objectSchema({
       rungs: arraySchema(performanceCheckRungSchema, { maxLength: 16 })
     })
   ),
-  stale: booleanSchema,
-  unfinished: optionalSchema(performanceCheckRunParamsSchema)
+  stale: booleanSchema
 }) as RuntimeSchema<PerformanceCheckState>
 
 const performanceCheckProgressSchema = objectSchema({

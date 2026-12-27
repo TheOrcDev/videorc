@@ -22771,12 +22771,43 @@ impl MediaFoundationProbeRejections {
 #[cfg(target_os = "windows")]
 const WINDOWS_MF_HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Probe threads that outlived their deadline and are still inside the
-/// driver. They cannot be cancelled, so new probes are refused while one is
-/// stuck instead of stacking another blocked thread per click.
 #[cfg(target_os = "windows")]
-static WINDOWS_MF_WEDGED_PROBES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static WINDOWS_MF_PROBES: BlockingProbes = BlockingProbes::new();
+
+/// Probe threads nobody waits for any more.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug)]
+struct BlockingProbes {
+    /// Outlived their deadline and are still inside the driver. They cannot
+    /// be cancelled, so new probes are refused while one is stuck instead of
+    /// stacking another blocked thread per click.
+    wedged: std::sync::atomic::AtomicUsize,
+    /// Their caller was dropped (a performance check that makes way for a
+    /// recording). They were told to stop and end at their next frame.
+    cut_off: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl BlockingProbes {
+    const fn new() -> Self {
+        Self {
+            wedged: std::sync::atomic::AtomicUsize::new(0),
+            cut_off: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Whether an encoder check whose caller was dropped is still in the driver.
+pub(crate) fn cut_off_encoder_check_runs() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        WINDOWS_MF_PROBES.cut_off.load(Ordering::Acquire) > 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[cfg(any(test, target_os = "windows"))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -22790,43 +22821,103 @@ enum BlockingProbeOutcome<T> {
     Panicked(String),
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_RUNNING: u8 = 0;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_FINISHED: u8 = 1;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_ABANDONED: u8 = 2;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_CUT_OFF: u8 = 3;
+
+/// Tells the probe to stop, and counts its thread until it returns, when the
+/// caller is dropped before it has an answer.
+#[cfg(any(test, target_os = "windows"))]
+struct CutOffProbe {
+    probes: &'static BlockingProbes,
+    stop: Arc<AtomicBool>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    answered: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl Drop for CutOffProbe {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        self.stop.store(true, Ordering::Release);
+        self.probes.cut_off.fetch_add(1, Ordering::AcqRel);
+        if self
+            .phase
+            .compare_exchange(
+                PROBE_RUNNING,
+                PROBE_CUT_OFF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Runs a blocking probe on the blocking pool with a deadline it cannot
-/// overrun from the caller's point of view. `wedged` counts abandoned probes
-/// until their thread finally returns.
+/// overrun from the caller's point of view. `probes` counts the ones nobody
+/// waits for any more until their thread finally returns; `stop` is what
+/// `probe` looks at.
 #[cfg(any(test, target_os = "windows"))]
 async fn blocking_probe_with_deadline<T, Probe>(
-    wedged: &'static std::sync::atomic::AtomicUsize,
+    probes: &'static BlockingProbes,
     deadline: Duration,
+    stop: Arc<AtomicBool>,
     probe: Probe,
 ) -> BlockingProbeOutcome<T>
 where
     T: Send + 'static,
     Probe: FnOnce() -> T + Send + 'static,
 {
-    const RUNNING: u8 = 0;
-    const FINISHED: u8 = 1;
-    const ABANDONED: u8 = 2;
-    if wedged.load(Ordering::Acquire) > 0 {
+    if probes.wedged.load(Ordering::Acquire) > 0 {
         return BlockingProbeOutcome::Refused;
     }
-    let phase = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(PROBE_RUNNING));
     let probe_phase = phase.clone();
     let task = tokio::task::spawn_blocking(move || {
         let result = probe();
-        if probe_phase.swap(FINISHED, Ordering::AcqRel) == ABANDONED {
-            wedged.fetch_sub(1, Ordering::AcqRel);
+        match probe_phase.swap(PROBE_FINISHED, Ordering::AcqRel) {
+            PROBE_ABANDONED => {
+                probes.wedged.fetch_sub(1, Ordering::AcqRel);
+            }
+            PROBE_CUT_OFF => {
+                probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
         }
         result
     });
-    match timeout(deadline, task).await {
+    let mut cut_off = CutOffProbe {
+        probes,
+        stop,
+        phase: phase.clone(),
+        answered: false,
+    };
+    let answer = timeout(deadline, task).await;
+    cut_off.answered = true;
+    match answer {
         Ok(Ok(result)) => BlockingProbeOutcome::Finished(result),
         Ok(Err(error)) => BlockingProbeOutcome::Panicked(error.to_string()),
         Err(_) => {
             if phase
-                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    PROBE_RUNNING,
+                    PROBE_ABANDONED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                wedged.fetch_add(1, Ordering::AcqRel);
+                probes.wedged.fetch_add(1, Ordering::AcqRel);
             }
             BlockingProbeOutcome::TimedOut
         }
@@ -23435,8 +23526,9 @@ async fn run_windows_native_encoded_check(
     };
     let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
-        &WINDOWS_MF_WEDGED_PROBES,
+        &WINDOWS_MF_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
+        stop.clone(),
         move || probe_hardware_encoder(config, &stop),
     )
     .await
@@ -25699,6 +25791,9 @@ pub(crate) async fn session_start_readiness(
     } else if crate::replay_buffer::start_in_flight(state) {
         // The hand-over waits for that start to become its session.
         Some(CLIPS_STILL_STARTING)
+    } else if state.capture_interruption.session_is_starting() {
+        // A start that was cut off and is not gone yet.
+        Some(LAST_SESSION_STILL_FINISHING)
     } else {
         None
     };
@@ -39588,40 +39683,43 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_probe_deadline_abandons_a_stuck_probe_and_refuses_to_stack_another() {
-        static WEDGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let go_on = Arc::<AtomicBool>::default;
 
         let finished =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || 7_u32).await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || 7_u32).await;
         assert!(matches!(finished, BlockingProbeOutcome::Finished(7)));
-        assert_eq!(WEDGED.load(Ordering::Acquire), 0);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 0);
 
         // A probe stuck in the driver: the caller gets an answer at the
         // deadline while the thread stays blocked on the release channel.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered) = oneshot::channel::<()>();
-        let stuck = blocking_probe_with_deadline(&WEDGED, Duration::from_millis(100), move || {
-            let _ = entered_tx.send(());
-            let _ = blocked.recv();
-        })
-        .await;
+        let stuck =
+            blocking_probe_with_deadline(&PROBES, Duration::from_millis(100), go_on(), move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv();
+            })
+            .await;
         assert!(matches!(stuck, BlockingProbeOutcome::TimedOut));
         entered.await.expect("the stuck probe started");
-        assert_eq!(WEDGED.load(Ordering::Acquire), 1);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 1);
 
         // A second check while the first is still stuck never starts.
         let started = Arc::new(AtomicBool::new(false));
         let started_flag = started.clone();
-        let refused = blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), move || {
-            started_flag.store(true, Ordering::Release);
-        })
-        .await;
+        let refused =
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), move || {
+                started_flag.store(true, Ordering::Release);
+            })
+            .await;
         assert!(matches!(refused, BlockingProbeOutcome::Refused));
         assert!(!started.load(Ordering::Acquire));
 
         // Once the driver finally returns, probing is allowed again.
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while WEDGED.load(Ordering::Acquire) != 0 {
+        while PROBES.wedged.load(Ordering::Acquire) != 0 {
             assert!(
                 Instant::now() < deadline,
                 "the abandoned probe never returned"
@@ -39629,8 +39727,48 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let recovered =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || "ok").await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || "ok").await;
         assert!(matches!(recovered, BlockingProbeOutcome::Finished("ok")));
+    }
+
+    /// A performance check that makes way drops its start in the middle of an
+    /// encoder check: the thread is told to stop, and counted until it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_encoder_check_is_stopped_and_counted_until_it_ends() {
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let stop = Arc::<AtomicBool>::default();
+        let seen = stop.clone();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut check = Box::pin(blocking_probe_with_deadline(
+            &PROBES,
+            Duration::from_secs(30),
+            stop.clone(),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+                seen.load(Ordering::Acquire)
+            },
+        ));
+        tokio::select! {
+            _ = &mut check => panic!("the check waits for its release"),
+            entered = entered => entered.expect("the check started"),
+        }
+        assert!(!stop.load(Ordering::Acquire));
+        drop(check);
+        assert!(stop.load(Ordering::Acquire), "it is told to stop");
+        assert_eq!(PROBES.cut_off.load(Ordering::Acquire), 1);
+        assert_eq!(
+            PROBES.wedged.load(Ordering::Acquire),
+            0,
+            "not a stuck driver"
+        );
+        release.send(()).expect("the thread still runs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PROBES.cut_off.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "the check never returned");
+            tokio::task::yield_now().await;
+        }
     }
 
     /// A scripted stand-in for `run_linux_vaapi_probe`: the outcome per
@@ -45048,6 +45186,15 @@ mod tests {
         assert!(!waiting.ready);
         assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
         drop(clips_starting);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+
+        // A start that was cut off and has not given its admission back.
+        let cut_off = state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission");
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
+        drop(cut_off);
         assert!(session_start_readiness(&state, PRESSED).await.ready);
     }
 
@@ -66308,7 +66455,6 @@ mod low_end_windows_recording_tests {
             running: false,
             result,
             stale,
-            unfinished: None,
         };
         assert_eq!(performance_check_software_cap(&state(None, false)), None);
         // The tester's laptop: 1080p failed to start, 720p failed, 540p passed.

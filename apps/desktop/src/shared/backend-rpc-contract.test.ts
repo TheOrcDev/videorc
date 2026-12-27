@@ -4299,18 +4299,6 @@ describe('performance check non-recorded reason', () => {
       })
     ).toThrow()
   })
-
-  it('accepts a check that made way for a recording', () => {
-    const state = {
-      running: false,
-      stale: false,
-      unfinished: { ceilingWidth: 1920, ceilingHeight: 1080, ceilingFps: 30 }
-    }
-    expect(() => validateBackendEventPayload('performance.check.completed', state)).not.toThrow()
-    expect(() =>
-      validateBackendEventPayload('performance.check.completed', { ...state, unfinished: true })
-    ).toThrow()
-  })
 })
 
 it('accepts disconnected camera status and the support camera story', () => {
