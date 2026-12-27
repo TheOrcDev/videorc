@@ -171,6 +171,13 @@ struct Opening<W> {
     stale: bool,
 }
 
+fn log_held_in_vain(now: Instant, since: Instant) {
+    tracing::info!(
+        held_ms = now.saturating_duration_since(since).as_millis() as u64,
+        "Linux compositor kept the last picture, but the graphics chip was too slow"
+    );
+}
+
 /// What makes one scene cost more than another: the canvas, and each layer's
 /// source, size and green screen. Not where a layer is, which moves.
 type SceneShape = ((u32, u32), Vec<(u64, u32, u32, Option<[u32; 11]>)>);
@@ -591,7 +598,10 @@ pub(super) struct LinuxGlCompositorSlot<W: ChipWorker = LinuxGlCompositor> {
     asked_at: Option<Instant>,
     scene: SceneShape,
     framing: Framing,
+    /// The picture of the last tick, `None` if that tick drew none.
     shown: Option<Shown>,
+    /// This tick drew one.
+    drew: bool,
     /// The last picture stays since then, see [`Self::begin_hold`].
     hold: Option<Instant>,
     /// The scene of the last hold: it gets no second one.
@@ -664,6 +674,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             scene: SceneShape::default(),
             framing: Framing::default(),
             shown: None,
+            drew: false,
             hold: None,
             held: None,
             slow_processor: 0,
@@ -723,6 +734,9 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
             && self.releases != releases()
         {
             self.state = ChipState::Unopened;
+        }
+        if !std::mem::take(&mut self.drew) {
+            self.shown = None;
         }
         self.moment.tick(now, feeds_an_encoder);
         self.look(now, false);
@@ -890,8 +904,14 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                     .in_flight
                     .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
                 let spent = warming.spent + waiting;
-                let ends_the_hold =
-                    self.hold.is_some() && warming.quick && warming.in_flight.is_none();
+                let answered = self.hold.is_some() && warming.in_flight.is_none();
+                let ends_the_hold = answered && warming.quick;
+                if answered
+                    && !warming.quick
+                    && let Some(since) = self.hold.take()
+                {
+                    log_held_in_vain(now, since);
+                }
                 if spent >= PRACTICE_LIMIT {
                     self.lose(now, ChipLoss::new(ChipLimit::Practice, spent));
                 } else if (warming.is_trusted(frame) || ends_the_hold) && !self.too_late {
@@ -985,6 +1005,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     /// without waiting for it.
     fn lose(&mut self, now: Instant, loss: ChipLoss) {
         self.hold = None;
+        self.forget_the_need();
         let (pictures, on_for) = match std::mem::replace(&mut self.state, ChipState::Unopened) {
             ChipState::On {
                 worker,
@@ -1039,6 +1060,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
     /// only. It is what a practice picture of that tick is measured against.
     pub(super) fn processor_drew(&mut self, now: Instant, took: Duration) {
         self.begun = true;
+        self.drew = true;
         self.hold = None;
         self.shown = Some(Shown {
             privacy_generation: self.privacy_generation,
@@ -1049,7 +1071,9 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 true => self.slow_processor + 1,
                 false => 0,
             };
-            self.needs_the_chip |= self.slow_processor >= SLOW_PROCESSOR;
+            // Before the moment is over the chip may come in anyway, and a slow
+            // start says nothing about the pictures after it.
+            self.needs_the_chip |= self.too_late && self.slow_processor >= SLOW_PROCESSOR;
         }
         let warming = match &mut self.state {
             ChipState::Opening(opening) => {
@@ -1104,10 +1128,7 @@ impl<W: ChipWorker> LinuxGlCompositorSlot<W> {
                 return LinuxGlComposeOutcome::Held;
             }
             self.hold = None;
-            tracing::info!(
-                held_ms = now.saturating_duration_since(since).as_millis() as u64,
-                "Linux compositor kept the last picture, but the graphics chip was too slow"
-            );
+            log_held_in_vain(now, since);
         }
         let limit = match &self.state {
             ChipState::Warming(warming) if warming.drawn > 0 => FIRST_ROUND,
@@ -1359,6 +1380,7 @@ pub(super) fn try_linux_gl_compose<W: ChipWorker>(
         Ok(output) => {
             *pictures += 1;
             slot.begun = true;
+            slot.drew = true;
             slot.shown = Some(Shown {
                 privacy_generation,
                 of_the_scene: true,

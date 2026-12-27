@@ -1279,6 +1279,32 @@ fn a_processor_that_does_not_keep_up_brings_the_chip_into_a_recording() {
     let ticks = (0..10).take_while(|_| run.tick_drawn_in(slow) == Drawn::Processor);
     assert!(ticks.count() < 5, "the chip never took over");
 
+    // A slow start is over with the first moment: pictures that are quick after
+    // it need no chip, also if the Preview was slow before.
+    for preview in [false, true] {
+        let mut run = Loop::new();
+        run.records = !preview;
+        for _ in 0..4 {
+            assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+        }
+        assert!(run.now - run.started < FIRST_MOMENT);
+        stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+        run.records = true;
+        run.bench.answer_opening(Ok(()));
+        stays_on_the_processor(&mut run, ms(3_000));
+    }
+
+    // Nor does a need outlive the loss of the chip it was for.
+    let mut run = Loop::new();
+    run.records = true;
+    stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+    for _ in 0..3 {
+        assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
+    }
+    assert!(run.slot.needs_the_chip);
+    run.slot.lose_the_driver(run.now);
+    assert_eq!(run.rest(PAUSES[0] * 2), 0);
+
     // With no worker open yet, one is opened.
     let mut run = Loop::new();
     run.records = true;
@@ -1431,6 +1457,14 @@ fn no_held_picture_outlives_a_hide_screen_press() {
         assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor, "{name}");
         never_held_again(&mut run);
     }
+
+    // A tick drew nothing, as a Preview does between two recordings: what is
+    // there now is not the picture that would be held.
+    let mut run = a_plain_recording();
+    run.tick_without_a_picture();
+    run.scene.layout.camera_chroma_key_enabled = true;
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor);
+    never_held_again(&mut run);
 
     // Pressed in a tick that draws nothing: the last picture is from before it
     // when the green screen comes, and is not held.
