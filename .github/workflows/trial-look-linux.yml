@@ -1,0 +1,149 @@
+name: Trial look of the new backgrounds on Linux
+
+# TRIAL BRANCH ONLY, never merged. The native app at the commit below this
+# branch, drawn in software, with test sources and an isolated profile.
+on:
+  push:
+    branches: ['trial/linux-look-0404']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: trial-look-linux
+  cancel-in-progress: false
+
+env:
+  # A finished run of this workflow whose programs are used again: empty builds.
+  BUILT_BY_RUN: ''
+
+jobs:
+  display:
+    name: Software graphics and desktop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sway grim dbus mesa-vulkan-drivers mesa-utils-extra vulkan-tools libegl1 libgles2 libegl-mesa0
+      - name: What draws here
+        run: |
+          vulkaninfo --summary | grep -E 'deviceName|deviceType|driverInfo'
+          eglinfo -B -p device
+      - name: Desktop comes up
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/rt"; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          printf 'output * mode 1650x962@60Hz\noutput * bg #18232d solid_color\nxwayland disable\n' > "$RUNNER_TEMP/sway.conf"
+          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$RUNNER_TEMP/sway.conf" > "$RUNNER_TEMP/sway.log" 2>&1 &
+          sleep 4; ls "$XDG_RUNTIME_DIR"; WAYLAND_DISPLAY=wayland-1 grim "$RUNNER_TEMP/desk.png"; file "$RUNNER_TEMP/desk.png"
+
+  build:
+    name: Build app and engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_PROFILE_DEV_DEBUG: 0
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Take the programs of an earlier run
+        if: ${{ env.BUILT_BY_RUN != '' }}
+        run: gh run download "$BUILT_BY_RUN" --repo "$GITHUB_REPOSITORY" --name trial-look-programs --dir "$RUNNER_TEMP/programs"
+      - name: Install headers
+        if: ${{ env.BUILT_BY_RUN == '' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libasound2-dev libfontconfig1-dev libfreetype6-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
+            libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
+            libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev
+      - name: Set up Rust
+        if: ${{ env.BUILT_BY_RUN == '' }}
+        uses: dtolnay/rust-toolchain@1.100.1
+      - name: Cache
+        if: ${{ env.BUILT_BY_RUN == '' }}
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gpui-compile-linux
+          save-if: false
+      - name: Build
+        if: ${{ env.BUILT_BY_RUN == '' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/programs"
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          cp target/debug/videorc-backend "$RUNNER_TEMP/programs/"
+          cargo build --locked -p videorc-app
+          cp target/debug/Videorc "$RUNNER_TEMP/programs/"
+      - name: Pack
+        run: |
+          cd "$RUNNER_TEMP/programs"; [ -f programs.tar.zst ] || tar --zstd -cf programs.tar.zst Videorc videorc-backend
+          ls -la
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trial-look-programs
+          path: ${{ runner.temp }}/programs/programs.tar.zst
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  look:
+    name: Pictures from the running app
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: trial-look-programs
+          path: ${{ runner.temp }}/programs
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            sway grim dbus dbus-user-session ffmpeg zstd fonts-dejavu-core \
+            mesa-vulkan-drivers libvulkan1 libegl1 libgles2 libegl-mesa0 \
+            libasound2t64 libfontconfig1 libfreetype6 libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-6 libx11-xcb1 libxi6 libxrandr2 libxinerama1 libxcursor1 \
+            libpipewire-0.3-0t64 libglib2.0-0t64
+      - name: Fetch and verify pinned Linux FFmpeg
+        run: node scripts/fetch-ffmpeg-linux.mjs
+      - name: Look
+        run: |
+          mkdir -p target/debug "$RUNNER_TEMP/look" "$RUNNER_TEMP/work"
+          tar --zstd -xf "$RUNNER_TEMP/programs/programs.tar.zst" -C target/debug
+          ldd target/debug/Videorc target/debug/videorc-backend | grep 'not found' && exit 1
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/rt"; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          printf 'output * mode 1650x962@60Hz scale 1\noutput * bg #18232d solid_color\nseat * hide_cursor 1000\nxwayland disable\ndefault_border none\n' > "$RUNNER_TEMP/sway.conf"
+          export LOOK_WORK="$RUNNER_TEMP/work" LOOK_OUT="$RUNNER_TEMP/look" SWAY_CONF="$RUNNER_TEMP/sway.conf"
+          export VIDEORC_GPUI_APP_BINARY="$PWD/target/debug/Videorc" VIDEORC_SMOKE_SKIP_PREBUILD=1
+          export VIDEORC_SMOKE_HOST_LOCK=0 VIDEORC_SMOKE_MEMORY_CHECK=0 VIDEORC_SMOKE_BUILD_SLOTS=0
+          export VIDEORC_LINUX_H264_ENCODER=openh264 VIDEORC_BUNDLED_FFMPEG_PATH="$PWD/vendor/ffmpeg/linux-x64/bin/ffmpeg"
+          export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+          dbus-run-session -- bash -euo pipefail -c '
+            WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$SWAY_CONF" > "$LOOK_WORK/sway.log" 2>&1 &
+            for i in $(seq 1 60); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.25; done
+            [ -S "$XDG_RUNTIME_DIR/wayland-1" ]
+            export WAYLAND_DISPLAY=wayland-1
+            node scripts/trial-look/look.mjs "$LOOK_OUT"
+          '
+      - name: Overview
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/look"; ls -la
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trial-look-linux
+          path: ${{ runner.temp }}/look
+          if-no-files-found: error
+          retention-days: 3

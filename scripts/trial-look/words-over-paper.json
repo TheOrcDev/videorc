@@ -1,0 +1,171 @@
+{
+  "case": "words-over-paper",
+  "seconds": 8,
+  "lookFor": "captions, chat box and banner stay readable over the brightest background",
+  "insert": {
+    "scenes": [
+      {
+        "id": "look-words",
+        "name": "Look words",
+        "createdAt": "2026-12-20T12:00:00.000Z",
+        "updatedAt": "2026-12-20T12:00:00.000Z",
+        "shows": {
+          "kind": "test-pattern"
+        },
+        "layouts": {
+          "horizontal": {
+            "layoutPreset": "screen-only",
+            "cameraTransformMode": "preset",
+            "cameraTransform": null,
+            "cameraCorner": "bottom-right",
+            "cameraSize": "large",
+            "cameraShape": "rectangle",
+            "cameraCornerRadiusPct": 12,
+            "cameraAspect": "source",
+            "cameraChromaKeyEnabled": false,
+            "cameraChromaKeyColor": "#00FF00",
+            "cameraChromaKeySimilarityPct": 40,
+            "cameraChromaKeySmoothnessPct": 8,
+            "cameraChromaKeySpillPct": 10,
+            "cameraMargin": 0,
+            "cameraFit": "fill",
+            "cameraMirror": false,
+            "cameraZoom": 100,
+            "cameraOffsetX": 0,
+            "cameraOffsetY": 0,
+            "sideBySideSplit": "70-30",
+            "sideBySideCameraSide": "right",
+            "verticalScreenFraming": "fill",
+            "horizontalScreenFraming": "fit",
+            "arrangementMode": "preset",
+            "sourceTransformOverrides": {},
+            "sourceVisibility": {
+              "camera": false,
+              "capture": true
+            }
+          },
+          "vertical": {
+            "layoutPreset": "vertical-screen-only",
+            "cameraTransformMode": "preset",
+            "cameraTransform": null,
+            "cameraCorner": "bottom-right",
+            "cameraSize": "large",
+            "cameraShape": "rectangle",
+            "cameraCornerRadiusPct": 12,
+            "cameraAspect": "source",
+            "cameraChromaKeyEnabled": false,
+            "cameraChromaKeyColor": "#00FF00",
+            "cameraChromaKeySimilarityPct": 40,
+            "cameraChromaKeySmoothnessPct": 8,
+            "cameraChromaKeySpillPct": 10,
+            "cameraMargin": 0,
+            "cameraFit": "fill",
+            "cameraMirror": false,
+            "cameraZoom": 100,
+            "cameraOffsetX": 0,
+            "cameraOffsetY": 0,
+            "sideBySideSplit": "70-30",
+            "sideBySideCameraSide": "right",
+            "verticalScreenFraming": "fit",
+            "horizontalScreenFraming": "fit",
+            "arrangementMode": "preset",
+            "sourceTransformOverrides": {},
+            "sourceVisibility": {
+              "camera": false,
+              "capture": true
+            }
+          }
+        },
+        "background": {
+          "assetId": "live-veils-paper",
+          "fit": "fill",
+          "scale": 100,
+          "offsetX": 0,
+          "offsetY": 0,
+          "blurPx": 0,
+          "dimPercent": 0,
+          "saturationPercent": 100,
+          "vignettePercent": 0,
+          "visibilityPercent": 40,
+          "live": {
+            "id": "veils",
+            "look": "paper",
+            "motion": "normal"
+          }
+        }
+      }
+    ]
+  },
+  "apply": {
+    "id": "look-words"
+  },
+  "captureConfigCaptions": {
+    "enabled": true,
+    "burnTarget": "stream",
+    "styleId": "classic",
+    "language": "auto",
+    "styleRevision": 0,
+    "position": "bottom",
+    "textSize": "m"
+  },
+  "chatBox": {
+    "get": "overlays.layout.get",
+    "set": "overlays.layout.set",
+    "merge": {
+      "chat": {
+        "showOnStream": true,
+        "showInRecording": true
+      },
+      "captions": {
+        "showOnStream": true,
+        "showInRecording": true
+      }
+    }
+  },
+  "captionOverlay": [
+    {
+      "method": "captions.overlay.set",
+      "params": {
+        "text": "Welcome back to the show, good to see you.",
+        "textSize": "m",
+        "styleId": "classic",
+        "canvasWidth": 1920,
+        "canvasHeight": 1080,
+        "position": "bottom"
+      }
+    },
+    {
+      "method": "captions.overlay.set",
+      "params": {
+        "text": "Welcome back to the show, good to see you.",
+        "textSize": "m",
+        "styleId": "glass",
+        "canvasWidth": 1920,
+        "canvasHeight": 1080,
+        "position": "bottom"
+      }
+    },
+    {
+      "method": "captions.overlay.set",
+      "params": {
+        "text": "Welcome back to the show, good to see you.",
+        "textSize": "m",
+        "styleId": "lower-third",
+        "canvasWidth": 1920,
+        "canvasHeight": 1080,
+        "position": "bottom"
+      }
+    },
+    {
+      "method": "captions.overlay.set",
+      "params": {
+        "text": "Welcome back to the show, good to see you.",
+        "textSize": "m",
+        "styleId": "high-contrast",
+        "canvasWidth": 1920,
+        "canvasHeight": 1080,
+        "position": "bottom"
+      }
+    }
+  ]
+}

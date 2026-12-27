@@ -240,7 +240,7 @@ impl LiveBackgroundGlRenderer {
             ));
             return None;
         }
-        let level = self.guard.level();
+        let level = trial_level().unwrap_or_else(|| self.guard.level());
         if level == GuardLevel::Still {
             self.stop_worker();
             self.report_status(input.status(
@@ -453,7 +453,27 @@ pub(crate) fn compositor_quarantine() -> ProbeQuarantine {
     .with_a_new_try(crate::linux_vaapi::ComputerStart::current())
 }
 
+/// TRIAL BRANCH ONLY, never merged: a hosted machine has no graphics chip. With
+/// `VIDEORC_TRIAL_LOOK_LEVEL=full|half` the engine draws on Mesa's software
+/// device, always at that size, so the drawings can be looked at in the app.
+fn trial_level() -> Option<GuardLevel> {
+    match std::env::var("VIDEORC_TRIAL_LOOK_LEVEL").ok()?.as_str() {
+        "full" => Some(GuardLevel::Full),
+        "half" => Some(GuardLevel::Half),
+        _ => None,
+    }
+}
+
+const TRIAL_SOFTWARE_NODE: &str = "/trial/software";
+
 fn pick_node() -> Result<RenderNodeCandidate, Failure> {
+    if trial_level().is_some() {
+        return Ok(RenderNodeCandidate {
+            path: std::path::PathBuf::from(TRIAL_SOFTWARE_NODE),
+            driver: None,
+            device: None,
+        });
+    }
     let live = live_quarantine();
     if let Ok(Some(entry)) = live.adopt_stale_sentinel() {
         tracing::warn!(
@@ -764,6 +784,19 @@ unsafe fn egl_device_for_node(egl: &Egl, node: &Path) -> Result<*mut c_void, Str
     }
     devices.truncate(count.max(0) as usize);
     let wanted = node.to_string_lossy();
+    if wanted == TRIAL_SOFTWARE_NODE {
+        for device in devices {
+            let extensions = unsafe { query_string(device, 0x3055) };
+            if !extensions.is_null()
+                && unsafe { CStr::from_ptr(extensions) }
+                    .to_string_lossy()
+                    .contains("EGL_MESA_device_software")
+            {
+                return Ok(device);
+            }
+        }
+        return Err("EGL lists no software device".to_string());
+    }
     for device in devices {
         let name = unsafe { query_string(device, EGL_DRM_RENDER_NODE_FILE_EXT) };
         if name.is_null() {
@@ -873,6 +906,9 @@ fn run_worker(shared: &Arc<Shared>) -> Result<(), Failure> {
 
 /// Tests may run the golden check on Mesa's llvmpipe (CI has no GPU).
 fn allow_software_renderer() -> bool {
+    if trial_level().is_some() {
+        return true;
+    }
     cfg!(test)
         && std::env::var("VIDEORC_LIVE_BACKGROUND_GL_ALLOW_SOFTWARE")
             .map(|value| value == "1")
