@@ -1,4 +1,4 @@
-# Trial, never merged: the 15 new live background looks (#3561) on a hosted Mac's Metal: the golden pictures, then the cost of every look.
+# Trial, never merged: the 12 new live background looks (Night Lights out, lighter drawings) (#3561) on a hosted Mac's Metal: the golden pictures, then the cost of every look.
 name: Trial Mac native repeat
 on:
   push:
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 09be9312d1d44f24fbb0cf4ce647946669bd6bff }
+        with: { ref: 83de9f1ff126a845e5938998c07aedf25079bb58 }
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: CI-only fast backend build profile
         # Written to CARGO_HOME (not the repo) so it also covers the dev app's
