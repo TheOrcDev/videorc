@@ -199,15 +199,12 @@ float random(vec2 st, uint salt) {
   return unit(pcg(pcg(pcg(uint(st.x)) + uint(st.y)) + salt));
 }
 
-float grainNoise(vec2 st) {
-  vec2 i = floor(st);
-  vec2 f = fract(st);
-  float a = random(i, 0u);
-  float b = random(i + vec2(1.0, 0.0), 0u);
-  float c = random(i + vec2(0.0, 1.0), 0u);
-  float d = random(i + vec2(1.0, 1.0), 0u);
-  vec2 w = f * f * (3.0 - 2.0 * f);
-  return mix(a, b, w.x) + (c - a) * w.y * (1.0 - w.x) + (d - b) * w.x * w.y;
+// A pixel's grain is the mean of the four whole places around its middle, so
+// it is softer than noise per pixel. `pixel` is a pixel's middle.
+float grainNoise(vec2 pixel) {
+  float low = random(pixel, 0u) + random(pixel + vec2(1.0, 0.0), 0u);
+  float high = random(pixel + vec2(0.0, 1.0), 0u) + random(pixel + vec2(1.0, 1.0), 0u);
+  return 0.25 * (low + high);
 }
 
 vec3 acesFilmic(vec3 color) {
