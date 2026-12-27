@@ -545,10 +545,10 @@ const YIELD_TO_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 /// check is cancelled. An ordinary computer is through in time, and a start
 /// that ended by itself leaves less behind than one cut off. Well inside [`YIELD_TO_CAPTURE_TIMEOUT`]: the
 /// rung's clean-up has to fit there too.
-const CANCELLED_RUNG_START_GRACE: Duration = Duration::from_secs(3);
+const CANCELLED_RUNG_START_GRACE: Duration = Duration::from_secs(14);
 /// How long the check waits for what a cut-off start leaves behind. Far more
 /// than it takes; it only keeps a wedged driver from holding the check up.
-const CUT_OFF_START_CLEANUP: Duration = Duration::from_secs(20);
+const CUT_OFF_START_CLEANUP: Duration = Duration::ZERO;
 /// The cut-off start's failed status is held back where it is delivered, not
 /// where it is sent ([`SUPPRESSED_EVENTS`]): the check outlives the delivery.
 const CUT_OFF_STATUS_DELIVERY: Duration = Duration::from_millis(250);

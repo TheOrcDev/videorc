@@ -22846,7 +22846,7 @@ impl Drop for CutOffProbe {
         if self.answered {
             return;
         }
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(false, Ordering::Release);
         self.probes.cut_off.fetch_add(1, Ordering::AcqRel);
         if self
             .phase
@@ -25784,16 +25784,13 @@ pub(crate) async fn session_start_readiness(
     };
     // A start stores its Library row first, behind whatever holds the
     // database (the ended session's notes on a busy disk).
-    let message = if params.start_pressed && state.performance_check.makes_way() {
+    let message = if params.start_pressed && state.performance_check.is_running() {
         Some(PERFORMANCE_CHECK_STILL_ENDING)
     } else if ending || database_is_held(state).await {
         Some(LAST_SESSION_STILL_FINISHING)
     } else if crate::replay_buffer::start_in_flight(state) {
         // The hand-over waits for that start to become its session.
         Some(CLIPS_STILL_STARTING)
-    } else if state.capture_interruption.session_is_starting() {
-        // A start that was cut off and is not gone yet.
-        Some(LAST_SESSION_STILL_FINISHING)
     } else {
         None
     };
