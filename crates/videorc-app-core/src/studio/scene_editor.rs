@@ -1174,11 +1174,9 @@ impl<B: StudioBackend> Studio<B> {
                         .description(screen_gone_line(&stand_in))
                         .finish(),
                 )]);
-                // A Show before this one may be opening a capture; it has
-                // given way to this press.
-                if let Some(press) =
-                    press.filter(|_| self.lock().scenes.switch.screen_opening.is_some())
-                {
+                // A Show before this one may have opened a capture before it
+                // gave way to this press.
+                if let Some(press) = press {
                     self.end_capture_of_hidden_screen(press).await;
                 }
                 return false;
@@ -1283,6 +1281,18 @@ impl<B: StudioBackend> Studio<B> {
         };
         let mut running_since = None;
         loop {
+            let start_pending = {
+                let mut guard = self.lock();
+                let inner = &mut *guard;
+                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+                if inner.scenes.switch.screen_press != press
+                    || inner.scenes.on_stream != *scene_before
+                    || super::picked_screen_params(inner).is_none()
+                {
+                    return ScreenOpened::GaveWay;
+                }
+                inner.session.start_pending()
+            };
             match status.state {
                 PreviewScreenState::Starting => {}
                 PreviewScreenState::Live => {
@@ -1296,21 +1306,10 @@ impl<B: StudioBackend> Studio<B> {
                 }
                 _ => return ScreenOpened::Failed,
             }
-            tokio::time::sleep(SCREEN_FIRST_PICTURE_POLL).await;
-            {
-                let mut guard = self.lock();
-                let inner = &mut *guard;
-                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
-                if inner.scenes.switch.screen_press != press
-                    || inner.scenes.on_stream != *scene_before
-                    || super::picked_screen_params(inner).is_none()
-                {
-                    return ScreenOpened::GaveWay;
-                }
-                if inner.session.start_pending() {
-                    return ScreenOpened::Open;
-                }
+            if start_pending {
+                return ScreenOpened::Open;
             }
+            tokio::time::sleep(SCREEN_FIRST_PICTURE_POLL).await;
             let answer = self
                 .backend
                 .scene_request(SCREEN_STATUS_METHOD, Value::Null)

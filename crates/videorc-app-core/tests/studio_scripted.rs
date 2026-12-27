@@ -6221,6 +6221,24 @@ async fn another_scene_ends_a_show_behind_the_share_dialog() {
     assert_eq!(backend.count("scene.source.visibility.update"), 0);
 }
 
+/// W133: the same while the start itself is on its way, also when it answers
+/// with a picture at once.
+#[tokio::test]
+async fn another_scene_ends_a_show_whose_start_is_on_its_way() {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    let opened = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| script.screen_start_waits = Some(opened.clone()));
+    let showing = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, true).await }
+    });
+    until_count(&backend, "preview.screen.start", 1).await;
+    assert!(apply(&studio, "default-camera-only").await);
+    opened.notify_one();
+    assert!(!showing.await.unwrap());
+    assert_eq!(backend.count("scene.source.visibility.update"), 0);
+}
+
 /// W133: the screen shown or hidden while a Record still waits, which then
 /// ends without a recording: its capture follows the scene.
 #[tokio::test]
