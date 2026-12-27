@@ -484,15 +484,6 @@ pub(super) struct SwitchCore {
     /// `sceneVisibilityRequestIdRef`: the latest Show or Hide, so an older
     /// answer never lands over a newer one.
     pub(super) visibility_request: u64,
-    /// W133: the latest press of the screen's Show or Hide, counted before it
-    /// waits for anything, so a Show still opening its capture gives way.
-    pub(super) screen_press: u64,
-    /// The press of the Show that is opening the screen's capture, while the
-    /// scene still hides it.
-    pub(super) screen_opening: Option<u64>,
-    /// The screen was shown or hidden while a start waited, which takes care
-    /// of its capture only if it goes on.
-    pub(super) screen_changed_in_start: bool,
     /// The latest switch refusal in the streamer's words, by the intent it
     /// answered, so a caller that asked can say why (#2491: Images).
     last_refusal: Option<(u64, SwitchRefusal)>,
@@ -513,12 +504,6 @@ impl SwitchCore {
     /// `layoutIntentIdRef`: the latest layout intent.
     pub(super) fn intent(&self) -> u64 {
         self.intent_id
-    }
-
-    /// The latest press of Show or Hide is a Show that opens the capture of a
-    /// screen its scene still hides: nothing that finds it hidden ends it.
-    pub(super) fn opens_hidden_screen(&self) -> bool {
-        self.screen_opening == Some(self.screen_press)
     }
 
     /// `nativePreviewCommittedSceneRef.sceneRevision`: the newest committed

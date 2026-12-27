@@ -1469,9 +1469,6 @@ pub struct Studio<B: StudioBackend> {
     /// W162: held from a screen's Show or Hide until its scene landed, and
     /// while a start reads what it sends.
     screen_visibility_lock: tokio::sync::Mutex<()>,
-    /// W133: held while a Show opens the screen's capture, before
-    /// `screen_visibility_lock`. A start waits for it; a Hide never does.
-    screen_show_lock: tokio::sync::Mutex<()>,
     /// The same for [`PROTECTED_WINDOWS_METHOD`], which never waits for a
     /// filter.
     protected_windows_lock: tokio::sync::Mutex<()>,
@@ -1734,7 +1731,6 @@ impl<B: StudioBackend> Studio<B> {
             exclusion_lock: tokio::sync::Mutex::new(()),
             screen_stop_lock: tokio::sync::Mutex::new(()),
             screen_visibility_lock: tokio::sync::Mutex::new(()),
-            screen_show_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
             camera_cut_lock: tokio::sync::Mutex::new(()),
@@ -3298,7 +3294,6 @@ impl<B: StudioBackend> Studio<B> {
         drop(scene_hold);
         drop(clear);
         answer.send_replace(Some(outcome.clone()));
-        self.settle_screen_after_start(&outcome).await;
         outcome
     }
 
@@ -3430,7 +3425,6 @@ impl<B: StudioBackend> Studio<B> {
         }
         // W162: a Show or Hide on its way is in the request; a later one is
         // refused, so what the request says is what this start captures.
-        drop(self.screen_show_lock.lock().await);
         let screen_settled = self.screen_visibility_lock.lock().await;
         let (params, start_sources) = {
             let mut guard = self.lock();
@@ -3880,8 +3874,6 @@ impl<B: StudioBackend> Studio<B> {
             let inner = self.lock();
             matches!(inner.connection, Connection::Connected { .. })
                 && screen_is_put_away(&inner.capture.config)
-                && (inner.capture.config["sources"]["captureOff"] == Value::Bool(true)
-                    || !inner.scenes.switch.opens_hidden_screen())
         };
         if off && let Err(error) = self.backend.preview_screen_stop().await {
             self.config.logger.warn(format!(
@@ -3897,10 +3889,9 @@ impl<B: StudioBackend> Studio<B> {
         pid: u32,
         params: PreviewScreenStartParams,
         reason: &'static str,
-    ) -> Option<PreviewScreenStatus> {
+    ) {
         let ids = params.protected_overlay_window_ids.clone();
         let answer = self.backend.preview_screen_start(params).await;
-        let status = answer.as_ref().ok().cloned();
         {
             let mut inner = self.lock();
             let last = match answer {
@@ -3936,7 +3927,6 @@ impl<B: StudioBackend> Studio<B> {
             inner.exclusion.last = Some(last);
         }
         self.publish();
-        status
     }
 
     /// A start refused once it ran: back to Idle, and the "Couldn't start"
@@ -5317,18 +5307,9 @@ fn session_context(session: &SessionState) -> SessionContext<'_> {
 /// with the list), or `None` for Off, a source that is no screen and a
 /// layout that draws none or hides it.
 fn idle_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
-    if screen_is_put_away(&inner.capture.config) {
-        return None;
-    }
-    picked_screen_params(inner)
-}
-
-/// [`idle_screen_params`], also for a screen the scene hides: a Show opens its
-/// capture first (W133).
-fn picked_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
     let doc = &inner.capture.config;
     let config = &inner.capture.view.config;
-    if doc["sources"]["captureOff"] == Value::Bool(true)
+    if screen_is_put_away(doc)
         || !captures_screen(&config.sources)
         || !crate::scenes::v2::layout_shows_screen(&doc["layout"])
     {
