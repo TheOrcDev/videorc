@@ -124,6 +124,46 @@ pub fn create(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// macOS: a child that is still starting holds a copy of every open file, the
+/// O_CLOEXEC ones too, until its program has passed the system's checks. One
+/// stuck there keeps the write end open after we close it, and FFmpeg waits for
+/// an end that does not come. With O_CLOFORK the child never gets the copy.
+/// Apple's kernel source has the flag since macOS 12, its headers do not name
+/// it; measured on macOS 15: a reader waited 2 s for a held child, 0.02 ms with
+/// the flag.
+#[cfg(target_os = "macos")]
+const NOT_COPIED_TO_CHILDREN: libc::c_int = 0x0800_0000;
+#[cfg(all(unix, not(target_os = "macos")))]
+const NOT_COPIED_TO_CHILDREN: libc::c_int = 0;
+
+/// `open(flag)`, and without the flag on a system that refuses it.
+#[cfg(unix)]
+fn open_with_optional_flag(
+    flag: libc::c_int,
+    open: impl Fn(libc::c_int) -> io::Result<File>,
+) -> io::Result<File> {
+    match open(flag) {
+        Err(error) if flag != 0 && error.raw_os_error() == Some(libc::EINVAL) => open(0),
+        result => result,
+    }
+}
+
+/// Every write end of a media FIFO opens here, never blocking and never left to
+/// a child (std adds O_CLOEXEC). `read` opens both ends, which works without a
+/// reader and counts as a writer.
+#[cfg(unix)]
+pub(crate) fn open_write_end(path: &Path, read: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    open_with_optional_flag(NOT_COPIED_TO_CHILDREN, |flag| {
+        std::fs::OpenOptions::new()
+            .read(read)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | flag)
+            .open(path)
+    })
+}
+
 /// Opens the FIFO for writing without blocking on a reader, retrying every
 /// `retry` until one attaches or `stop` flips. `clear_nonblock` restores
 /// blocking writes once the reader is attached.
@@ -135,12 +175,8 @@ pub fn open_writer(
     clear_nonblock: bool,
     stopped_message: &str,
 ) -> io::Result<File> {
-    use std::ffi::CString;
-    use std::os::fd::FromRawFd;
+    use std::os::fd::AsRawFd;
     use std::sync::atomic::Ordering;
-
-    let c_path = CString::new(path.display().to_string())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid FIFO path"))?;
 
     while !stop.load(Ordering::Relaxed) {
         // O_CLOEXEC: every child the backend spawns while a session runs
@@ -149,27 +185,19 @@ pub fn open_writer(
         // bridge closes it. FFmpeg then never reads EOF, ignores the graceful
         // stop, and is SIGKILLed with an unfinalized file (Linux plans
         // 0017/0026: ogre's camera FFmpeg held a dead session's FIFO).
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd >= 0 {
-            if clear_nonblock {
-                let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, 0) };
+        match open_write_end(path, false) {
+            Ok(file) => {
+                if clear_nonblock {
+                    let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, 0) };
+                }
+                return Ok(file);
             }
-            return Ok(unsafe { File::from_raw_fd(fd) });
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => std::thread::sleep(retry),
+            Err(error) => return Err(error),
         }
-
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::ENXIO) {
-            return Err(error);
-        }
-        std::thread::sleep(retry);
     }
 
-    release_unattached_reader(&c_path, path);
+    release_unattached_reader(path);
     Err(io::Error::new(io::ErrorKind::Interrupted, stopped_message))
 }
 
@@ -188,21 +216,13 @@ pub fn open_writer(
 /// it reads EOF too. FFmpeg ends that input as an empty one and finishes the
 /// take normally instead of failing on a missing input.
 #[cfg(unix)]
-fn release_unattached_reader(c_path: &std::ffi::CStr, path: &Path) {
-    use std::os::fd::FromRawFd;
+fn release_unattached_reader(path: &Path) {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
+    let Ok(held) = open_write_end(path, true) else {
         // Teardown already removed it: no reader can open it any more.
         return;
-    }
-    let held = unsafe { File::from_raw_fd(fd) };
+    };
     let Ok(fifo) = held.metadata() else {
         return;
     };
@@ -780,6 +800,111 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_flag_the_system_refuses_is_left_out_and_other_errors_stay() {
+        let tried = std::cell::RefCell::new(Vec::new());
+        let open = |refusal: i32| {
+            tried.borrow_mut().clear();
+            open_with_optional_flag(8, |flag| {
+                tried.borrow_mut().push(flag);
+                if flag == 0 {
+                    File::open("/dev/null")
+                } else {
+                    Err(io::Error::from_raw_os_error(refusal))
+                }
+            })
+        };
+        assert!(open(libc::EINVAL).is_ok());
+        assert_eq!(*tried.borrow(), [8, 0]);
+        // No reader yet: the caller waits for one, with the flag.
+        let error = open(libc::ENXIO).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENXIO));
+        assert_eq!(*tried.borrow(), [8]);
+    }
+
+    /// The child is held in the middle of its start: it opens a gate that stays
+    /// shut until the reader has seen its end, or two seconds have passed.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_stuck_in_its_start_never_holds_the_fifo_open() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        for both_ends in [false, true] {
+            let [path, ready, gate] = ["stuck", "stuck-ready", "stuck-gate"].map(temp_fifo_path);
+            for fifo in [&path, &ready, &gate] {
+                let _ = std::fs::remove_file(fifo);
+                create(fifo).expect("create fifo");
+            }
+            let reader_path = path.clone();
+            let (attached_tx, attached_rx) = std::sync::mpsc::channel();
+            let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut file = std::fs::File::open(reader_path).expect("reader open");
+                attached_tx.send(()).unwrap();
+                file.read_to_end(&mut Vec::new()).expect("reader ends");
+                let _ = ended_tx.send(());
+            });
+            let writer = if both_ends {
+                open_write_end(&path, true).expect("both ends open")
+            } else {
+                let stop = AtomicBool::new(false);
+                open_writer(&path, &stop, Duration::from_millis(1), true, "stopped")
+                    .expect("writer opens")
+            };
+            attached_rx.recv().expect("the reader has the FIFO open");
+
+            let c_path = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+            let (child_ready, child_gate) = (c_path(&ready), c_path(&gate));
+            let child = std::thread::spawn(move || unsafe {
+                let program = c"/usr/bin/true".as_ptr();
+                let mut steps: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+                libc::posix_spawn_file_actions_init(&mut steps);
+                for (fd, fifo, mode) in [
+                    (1, &child_ready, libc::O_WRONLY),
+                    (0, &child_gate, libc::O_RDONLY),
+                ] {
+                    libc::posix_spawn_file_actions_addopen(&mut steps, fd, fifo.as_ptr(), mode, 0);
+                }
+                let arguments = [program.cast_mut(), std::ptr::null_mut()];
+                let environment = [std::ptr::null_mut()];
+                let mut pid = 0;
+                let started = libc::posix_spawn(
+                    &mut pid,
+                    program,
+                    &steps,
+                    std::ptr::null(),
+                    arguments.as_ptr(),
+                    environment.as_ptr(),
+                );
+                libc::posix_spawn_file_actions_destroy(&mut steps);
+                if started == 0 {
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                } else {
+                    // Take the child's steps, or the test waits for ever.
+                    libc::open(child_ready.as_ptr(), libc::O_WRONLY);
+                    libc::open(child_gate.as_ptr(), libc::O_RDONLY);
+                }
+                started
+            });
+            // Returns when the child opens its end: it exists, and has its copies.
+            let _ready = std::fs::File::open(&ready).expect("the child is starting");
+
+            drop(writer);
+            let ended = ended_rx.recv_timeout(Duration::from_secs(2));
+            let still_starting = !child.is_finished();
+            // Let the child go before any check can fail.
+            let _gate = std::fs::OpenOptions::new().write(true).open(&gate);
+            assert_eq!(child.join().unwrap(), 0, "the child starts in the end");
+            reader.join().unwrap();
+            for fifo in [&path, &ready, &gate] {
+                let _ = std::fs::remove_file(fifo);
+            }
+            assert!(still_starting, "the child was held while the reader waited");
+            ended.expect("the reader never saw its end while a child was starting");
+        }
     }
 }
 
