@@ -19,9 +19,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - run: command -v ffmpeg || brew install --quiet ffmpeg
       - name: Probe
         run: |
           sw_vers; sysctl -n hw.ncpu
           if [ "${{ matrix.load }}" = busy ]; then for i in 1 2 3 4 5 6; do (while :; do :; done) & done; fi
-          bash scripts/check-fifo/three.sh | sed 's/^/PROBE /'
+          bash scripts/check-fifo/four.sh | sed 's/^/PROBE /'
           uptime; kill $(jobs -p) 2>/dev/null || true
