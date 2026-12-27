@@ -28,6 +28,13 @@ const OFF_TIME: Duration = Duration::from_millis(40);
 /// faster than it was made, and is late by less and less.
 const GAP_HALF: Duration = Duration::from_millis(200);
 const GAP_SPREAD: Duration = Duration::from_millis(30);
+/// How much later than while the clock settled sound may come and still be waited
+/// for. The mix keeps next to no room beyond the age it is told, so without this
+/// a device that falls behind by less than [`OFF_TIME`] loses the start of every
+/// buffer. Longer is a hiccup: the voice must not stay that far behind.
+const LATER_AT_MOST: Duration = Duration::from_millis(80);
+/// How much sound in time, at least, takes the wait back.
+const LATER_HELD: Duration = Duration::from_secs(30);
 /// The most a hand-over age may say, as for Pulse ([`STEADY_AGE_MAX`]).
 const AGE_AT_MOST: Duration = STEADY_AGE_MAX;
 /// FFmpeg's DirectShow buffer, in bytes of the device's own format.
@@ -87,8 +94,14 @@ struct ArrivalClock {
     /// device that pauses again and again must not add up all its pauses.
     held: Vec<(Instant, u64)>,
     late: Option<Late>,
-    /// How old a piece's first sample is when it arrives, once settled.
+    /// How old a piece's first sample is when it arrives: as it settled, and
+    /// what the mix is to wait for now.
+    settled_age: Duration,
     age: Duration,
+    /// The oldest piece of the last stretch and of this one, which ends at a
+    /// sample.
+    oldest: [Duration; 2],
+    stretch_end: u64,
 }
 
 impl ArrivalClock {
@@ -102,7 +115,10 @@ impl ArrivalClock {
             moved: 0,
             held: Vec::new(),
             late: None,
+            settled_age: Duration::ZERO,
             age: Duration::ZERO,
+            oldest: [Duration::ZERO; 2],
+            stretch_end: 0,
         }
     }
 
@@ -140,6 +156,7 @@ impl ArrivalClock {
             self.origin = Some(origin);
             self.mix_origin += gap;
         }
+        self.follow_age(arrival.saturating_duration_since(self.mix_origin + length(start)));
         let held = self.held.iter().map(|(held, _)| *held);
         let oldest = held.fold(origin, Instant::min);
         Some(Placed {
@@ -150,6 +167,19 @@ impl ArrivalClock {
                 arrival,
             ),
         })
+    }
+
+    /// A piece of this `age` came: more than the settled age counts at once, and
+    /// until a whole stretch was younger.
+    fn follow_age(&mut self, age: Duration) {
+        if self.count >= self.stretch_end {
+            self.oldest = [self.oldest[1], Duration::ZERO];
+            self.stretch_end = self.count + frames_in(LATER_HELD);
+        }
+        self.oldest[1] = self.oldest[1].max(age);
+        let most = (self.settled_age + LATER_AT_MOST).min(AGE_AT_MOST);
+        self.age = self.oldest[0].max(self.oldest[1]);
+        self.age = self.age.clamp(self.settled_age, most);
     }
 
     /// Counts `origin` for the span too, until all that was on the way now is in.
@@ -165,7 +195,7 @@ impl ArrivalClock {
         }
         let of = |&(count, arrival): &(u64, Instant)| before(arrival, length(count));
         let origin = self.settling.iter().map(of).min().expect("just pushed");
-        self.age = self
+        self.settled_age = self
             .settling
             .windows(2)
             .filter(|pair| pair[1].1.saturating_duration_since(first) > FIRST_RUSH)
@@ -177,6 +207,7 @@ impl ArrivalClock {
             .max()
             .unwrap_or_default()
             .min(AGE_AT_MOST);
+        self.age = self.settled_age;
         self.origin = Some(origin);
         self.mix_origin = origin;
         // Nothing was captured before the start, and this alone is certain
@@ -354,8 +385,10 @@ fn relay_pcm(
         let settled = clock.origin.is_some();
         let frames = samples.len() / 2;
         let placed = clock.place(frames, arrival);
-        if !settled && clock.origin.is_some() {
+        if clock.origin.is_some() {
             stats.settle_hand_over_age(clock.age);
+        }
+        if !settled && clock.origin.is_some() {
             tracing::info!(
                 age_ms = clock.age.as_millis() as u64,
                 "Backup microphone settled"

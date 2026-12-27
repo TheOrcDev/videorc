@@ -228,6 +228,69 @@ fn the_pauses_of_a_device_do_not_add_up_in_the_span() {
 }
 
 /// A device hands over at the start what it held while FFmpeg got ready.
+/// How much of `pieces` comes after its moment in a mix that waits `wait` and
+/// the rest of the age it is told, and the last age told.
+fn too_late(
+    opened: Instant,
+    pieces: &[(u64, Instant)],
+    wait: Duration,
+) -> (Duration, Vec<Duration>) {
+    let mut clock = ArrivalClock::new(opened);
+    let (mut late, mut ages) = (Duration::ZERO, Vec::new());
+    for &(frames, arrival) in pieces {
+        let Some(placed) = clock.place(frames as usize, arrival) else {
+            continue;
+        };
+        let waits = wait.max(clock.age + ms(5));
+        let first = clock.mix_origin + length(clock.count - frames);
+        assert!(placed.captured_at <= arrival);
+        late += arrival
+            .saturating_duration_since(first + waits)
+            .min(length(frames));
+        ages.push(clock.age);
+    }
+    (late, ages)
+}
+
+/// A device that hands over 100 ms at a time, `late(n)` after buffer `n` ended.
+fn buffers(opened: Instant, count: u64, late: impl Fn(u64) -> u64) -> Vec<(u64, Instant)> {
+    (0..count)
+        .map(|n| (4_800, opened + ms((n + 1) * 100 + late(n))))
+        .collect()
+}
+
+#[test]
+fn a_device_that_falls_a_little_behind_loses_nothing() {
+    let opened = Instant::now();
+    // From 5 s on every buffer comes 35 ms later: too little for a gap.
+    let pieces = buffers(opened, 200, |n| if n < 50 { 5 } else { 40 });
+    let (late, ages) = too_late(opened, &pieces, ms(110));
+    assert_eq!(late, Duration::ZERO);
+    assert!(ages[0] <= ms(106), "{:?}", ages[0]);
+    let most = *ages.iter().max().unwrap();
+    assert!(most >= ms(134) && most <= ms(141), "{most:?}");
+}
+
+#[test]
+fn one_hiccup_does_not_keep_the_voice_late() {
+    let opened = Instant::now();
+    // One buffer is held up for 300 ms, and the next two come right behind it.
+    let pieces = buffers(opened, 1_000, |n| match n {
+        100 => 300,
+        101 => 201,
+        102 => 102,
+        _ => 5,
+    });
+    let (_, ages) = too_late(opened, &pieces, ms(110));
+    let first = ages[0];
+    let most = *ages.iter().max().unwrap();
+    assert_eq!(most, first + LATER_AT_MOST);
+    // Back after at most two stretches, and not before a whole one.
+    let raised = ages.iter().filter(|age| **age > first + ms(5)).count() as u64;
+    assert!((300..=605).contains(&raised), "{raised} buffers");
+    assert!(*ages.last().unwrap() <= first + ms(5));
+}
+
 #[test]
 fn a_device_that_starts_with_a_full_buffer_is_not_newer_than_it_is() {
     let opened = Instant::now();
@@ -381,10 +444,16 @@ impl Read for Reads {
     }
 }
 
-/// Relays `reads`, 20 ms apart, into a queue of `room` pieces nobody empties.
-fn relayed(reads: Vec<Vec<u8>>, room: usize) -> (Vec<AudioFrame>, AudioCaptureStats) {
+/// Relays `reads`, 20 ms apart and from 1.5 s on `late`, into a queue of `room`
+/// pieces nobody empties.
+fn relayed(
+    reads: Vec<Vec<u8>>,
+    room: usize,
+    late: Duration,
+) -> (Vec<AudioFrame>, AudioCaptureStats) {
     let opened = Instant::now();
-    let pieces = steady(opened, reads.len() as u64 + 1);
+    let mut pieces = steady(opened, reads.len() as u64 + 1);
+    late_from(&mut pieces, opened + ms(1_500), late);
     let mut arrivals = pieces.iter().map(|piece| piece.arrival);
     let (output, frames) = mpsc::sync_channel(room);
     let stats = AudioCaptureStats::default();
@@ -409,7 +478,7 @@ fn pcm_is_handed_on_with_its_span_until_it_ends() {
         .collect();
     // An odd number of bytes: a read seldom ends with a sample.
     let reads = sound.chunks(7_683).map(<[u8]>::to_vec).collect();
-    let (frames, stats) = relayed(reads, 200);
+    let (frames, stats) = relayed(reads, 200, Duration::ZERO);
     assert!(frames.len() > 40, "{}", frames.len());
     assert_eq!(stats.dropped_frames(), 0);
     assert!(!stats.hand_over_age().is_zero(), "the mix is told the age");
@@ -432,7 +501,21 @@ fn pcm_is_handed_on_with_its_span_until_it_ends() {
 #[test]
 fn a_mix_that_takes_nothing_never_holds_the_reader_up() {
     let piece = vec![0_u8; PIECE as usize * 8];
-    let (frames, stats) = relayed(vec![piece; 100], 16);
+    let (frames, stats) = relayed(vec![piece; 100], 16, Duration::ZERO);
     assert_eq!(frames.len(), 16);
     assert_eq!(stats.dropped_frames(), (100 - 51 - 16) * PIECE);
+}
+
+#[test]
+fn the_mix_is_told_when_the_sound_comes_later() {
+    let age = |late| {
+        let piece = vec![0_u8; PIECE as usize * 8];
+        relayed(vec![piece; 100], 200, late).1.hand_over_age()
+    };
+    let (usual, later) = (age(Duration::ZERO), age(ms(35)));
+    let more = later.saturating_sub(usual);
+    assert!(
+        more >= ms(34) && more <= ms(36),
+        "{usual:?}, then {later:?}"
+    );
 }
