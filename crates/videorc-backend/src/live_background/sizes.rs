@@ -319,6 +319,8 @@ mod tests {
             (LiveBackgroundId::Veils, (768, 432)),
             (LiveBackgroundId::Smoke, (683, 384)),
             (LiveBackgroundId::RainyWindow, (1707, 960)),
+            (LiveBackgroundId::Canyon, (1152, 648)),
+            (LiveBackgroundId::Frost, (1536, 864)),
         ] {
             assert_eq!(
                 internal_size(id, (3840, 2160), GuardLevel::Full),

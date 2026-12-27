@@ -278,7 +278,7 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `steps.rs`: Canyon and Frost draw a list of steps, each a
   full-screen pass into its own half-float picture, then the live frame. A
   **kept** step holds what never moves: the light in the canyon and the shape of
-  its walls, the body of the cloud and the light in it, the fibres of the paper.
+  its walls, and the fibres of the paper.
   It is drawn with the first frame and again only for another background, look or
   size. All four renderers run the same list (the desktop gets it as `plan` in the
   render JSON), so a new background of this kind needs no code of its own in them.

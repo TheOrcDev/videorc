@@ -162,7 +162,7 @@ vec3 stain(vec2 p, vec2 place, float drop, float age, vec3 sheet, vec3 core, vec
   float rWas = r;
   for (int i = 0; i <= STEPS; i++) {
     // Always the same places on the way back, so nothing boils as time goes on.
-    float at = 2.45 * pow(float(i) / float(STEPS), 1.3);
+    float at = i == 0 ? 0.0 : 2.45 * pow(float(i) / float(STEPS), 1.3);
     if (i > 0) {
       r *= exp(-(at - before) * pace_ / (1.0 + 9.0 * r * r));
       // In the wet middle all fibres carry alike, or one of them would cut the drop in two.

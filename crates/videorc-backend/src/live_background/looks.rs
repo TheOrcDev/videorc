@@ -2284,6 +2284,8 @@ mod tests {
             LiveBackgroundId::DotField,
             LiveBackgroundId::PixelValley,
             LiveBackgroundId::RainyWindow,
+            LiveBackgroundId::Canyon,
+            LiveBackgroundId::Frost,
         ] {
             for look in looks(id) {
                 assert_eq!(look.rate, 1.0, "{id:?} {}: seconds", look.id);

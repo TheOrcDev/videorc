@@ -525,7 +525,7 @@ inline float3 frostStain(float2 p, float2 place, float drop, float age, float3 s
   float rWas = r;
   for (int i = 0; i <= FROST_STEPS; i++) {
     // Always the same places on the way back, so nothing boils as time goes on.
-    float at = 2.45 * pow(float(i) / float(FROST_STEPS), 1.3);
+    float at = i == 0 ? 0.0 : 2.45 * pow(float(i) / float(FROST_STEPS), 1.3);
     if (i > 0) {
       r *= exp(-(at - before) * pace_ / (1.0 + 9.0 * r * r));
       // In the wet middle all fibres carry alike, or one of them would cut the drop in two.

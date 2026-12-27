@@ -1154,15 +1154,20 @@ impl GlState {
             gl.viewport(0, 0, target.size.0 as i32, target.size.1 as i32);
             gl.use_program(Some(program));
             gl.uniform_4_f32_slice(u.as_ref(), &flat);
-            if let Some(name) = t0 {
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.targets[name].texture));
-                gl.uniform_1_i32(l0.as_ref(), 0);
-            }
-            if let Some(name) = t1 {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.targets[name].texture));
-                gl.uniform_1_i32(l1.as_ref(), 1);
+            // A unit this pass doesn't read is emptied: it could still hold
+            // the picture the pass draws into.
+            for (unit, name, location) in [
+                (glow::TEXTURE0, t0, l0.as_ref()),
+                (glow::TEXTURE1, t1, l1.as_ref()),
+            ] {
+                gl.active_texture(unit);
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    name.map(|name| self.targets[name].texture),
+                );
+                if name.is_some() {
+                    gl.uniform_1_i32(location, (unit - glow::TEXTURE0) as i32);
+                }
             }
             if clears {
                 gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -1204,6 +1209,11 @@ impl GlState {
         let (id, look, view) = (request.id, request.look, request.view);
         let packed = |target: (u32, u32)| uniforms(look, target, view, request.phase, request.dim);
         let fresh = self.kept_for != Some((look.id, view));
+        if fresh {
+            // Nothing counts as kept until every step is drawn: if one fails,
+            // the pictures made so far belong to no look and size.
+            self.kept_for = None;
+        }
         for (step, name) in plan.steps.iter().zip(NAMES) {
             let size = step.size.of(view);
             unsafe { self.target(gl, name, size, TargetKind::FLOAT, id) }?;

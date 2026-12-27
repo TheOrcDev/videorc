@@ -372,16 +372,14 @@
       gl.viewport(0, 0, size[0], size[1])
       gl.useProgram(entry.program)
       gl.uniform4fv(entry.u, uniforms)
-      if (t0) {
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, t0.texture)
-        gl.uniform1i(entry.t0, 0)
-      }
-      if (t1) {
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, t1.texture)
-        gl.uniform1i(entry.t1, 1)
-      }
+      // A unit this pass doesn't read is emptied: it could still hold the
+      // picture the pass draws into.
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, t0 ? t0.texture : null)
+      if (t0) gl.uniform1i(entry.t0, 0)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, t1 ? t1.texture : null)
+      if (t1) gl.uniform1i(entry.t1, 1)
       if (!geometry) {
         gl.drawArrays(gl.TRIANGLES, 0, 3)
         return
@@ -676,6 +674,9 @@
       var plan = background.plan
       var wanted = [background.id, look.id, view[0], view[1]].join(' ')
       var fresh = keptFor !== wanted
+      // Nothing counts as kept until every step is drawn: if one fails, the
+      // pictures made so far belong to no look and size.
+      if (fresh) keptFor = null
       var drawn = []
       plan.steps.forEach(function (step, index) {
         var size = stepSize(step.size, view)
@@ -722,6 +723,7 @@
 
     function dispose() {
       Object.keys(targets).forEach(releaseTarget)
+      keptFor = null
       Object.keys(programs).forEach(function (name) {
         gl.deleteProgram(programs[name].program)
       })

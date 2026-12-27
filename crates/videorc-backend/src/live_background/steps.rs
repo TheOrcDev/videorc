@@ -2,10 +2,10 @@
 //!
 //! Each step is one full-screen pass into its own half-float picture, which
 //! later steps read, and the last one draws the live frame. A **kept** step
-//! never changes with time (the light in a canyon, the body of a cloud, the
-//! fibres of a paper), so it is drawn once, with the first frame, and again
-//! only when its pictures were made anew: another background, look or size.
-//! That is what makes these three affordable: a frame reads what would take
+//! never changes with time (the light in a canyon, the fibres of a paper), so
+//! it is drawn once, with the first frame, and again only when its pictures
+//! were made anew: another background, look or size.
+//! That is what makes these two affordable: a frame reads what would take
 //! many times its budget to work out.
 //!
 //! Every renderer runs this same list; the desktop gets it in the render JSON.
