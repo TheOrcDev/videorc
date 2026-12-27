@@ -23,14 +23,16 @@
 //! Never a viewer's name, a message or a link. YouTube's numbers are in it
 //! like every other platform's (owner, plan 237 D3, 2026-11-14): they pass
 //! through videorc.com for the email, which the privacy policy says and the
-//! next YouTube compliance report must tell Google.
+//! next YouTube compliance report must tell Google. Once YouTube is
+//! disconnected they are left out of every report made after it
+//! ([`finish_report`]).
 
 use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
 use crate::audience::{AudienceChange, AudienceMetric};
-use crate::chat_moments::{ReportChatMoments, busiest_moments, session_chat_lines};
+use crate::chat_moments::{ChatLine, ReportChatMoments, busiest_moments, session_chat_lines};
 use crate::protocol::CohostReportCommunity;
 use crate::storage::{Database, SessionChatTotals};
 use crate::streaming::{StreamPlatform, stream_platform_from_id};
@@ -823,7 +825,85 @@ fn previous_streamed_sessions(
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// The most recent earlier live session that has numbers (D8).
+const YOUTUBE: StreamPlatform = StreamPlatform::Youtube;
+
+/// Whether an author key (`<platform>:<id>`) is YouTube's.
+fn is_youtube_author(key: &str) -> bool {
+    key.split_once(':')
+        .is_some_and(|(platform, _)| stream_platform_from_id(platform) == Some(YOUTUBE))
+}
+
+fn has_youtube_counts(samples: &[ViewerSample], authors: &[(String, u64)]) -> bool {
+    let counted = |sample: &ViewerSample| {
+        sample
+            .platforms
+            .iter()
+            .any(|entry| entry.platform == YOUTUBE)
+    };
+    samples.iter().any(counted) || authors.iter().any(|(key, _)| is_youtube_author(key))
+}
+
+fn has_youtube_numbers(input: &ReportInput) -> bool {
+    has_youtube_counts(&input.samples, &input.authors)
+        || input.audience.iter().any(|entry| entry.platform == YOUTUBE)
+        || input.views.iter().any(|read| read.platform == YOUTUBE)
+        || matches!(
+            &input.totals,
+            Some(SessionChatTotals::Available { platforms, .. }) if platforms.contains(&YOUTUBE)
+        )
+}
+
+/// Takes YouTube's numbers out of what a report is built from. Every other
+/// platform keeps its own, and the combined numbers are theirs alone. What
+/// can't be split by platform goes: the distinct people, the community counts
+/// and the comparison with the last stream. The list of platforms stays: where
+/// the stream went is the streamer's own setting.
+fn remove_youtube_numbers(input: &mut ReportInput) {
+    for sample in &mut input.samples {
+        sample.platforms.retain(|entry| entry.platform != YOUTUBE);
+        sample.total = sample
+            .platforms
+            .iter()
+            .fold(0, |sum, entry| sum.saturating_add(entry.count));
+    }
+    input.samples.retain(|sample| !sample.platforms.is_empty());
+    input.authors.retain(|(key, _)| !is_youtube_author(key));
+    input.audience.retain(|entry| entry.platform != YOUTUBE);
+    input
+        .named_follows
+        .retain(|(platform, _)| *platform != YOUTUBE);
+    input.views.retain(|read| read.platform != YOUTUBE);
+    input.people = None;
+    input.community = None;
+    input.previous = None;
+}
+
+/// The last step of every report, right before it is sent: the numbers of a
+/// YouTube account that has been disconnected since `began` are left out (the
+/// privacy policy promises they go at once), then the report is built.
+/// `counted` is the session whose whole totals are in `input`.
+fn finish_report(
+    database: &Database,
+    mut input: ReportInput,
+    mut lines: Vec<ChatLine>,
+    recorded: bool,
+    began: DateTime<Utc>,
+    counted: Option<&str>,
+) -> anyhow::Result<StreamReport> {
+    if has_youtube_numbers(&input) && !database.youtube_numbers_allowed(began, input.ended_at)? {
+        if let (Some(session_id), Some(totals)) = (counted, input.totals.as_mut()) {
+            database.remove_youtube_support(session_id, totals)?;
+        }
+        remove_youtube_numbers(&mut input);
+        lines.retain(|line| !is_youtube_author(&line.author));
+    }
+    input.chat_moments = busiest_moments(&lines, input.started_at, input.ended_at, recorded);
+    Ok(build_report(input))
+}
+
+/// The most recent earlier live session that has numbers (D8). None when its
+/// numbers include a YouTube account disconnected since: without them the two
+/// streams can't be compared.
 fn previous_stream(
     database: &Database,
     facts: &SessionFacts,
@@ -841,6 +921,13 @@ fn previous_stream(
             crate::viewer_stats::session_viewer_history(database, &id).unwrap_or_default();
         let viewers = viewer_summary(&samples, previous.started_at, previous.end());
         let authors = session_chat_authors(database, &id).unwrap_or_default();
+        if has_youtube_counts(&samples, &authors)
+            && !database
+                .youtube_numbers_allowed(previous.started_at, previous.end())
+                .unwrap_or(false)
+        {
+            return None;
+        }
         let chatters = chat_summary(&authors, None).map(|chat| chat.chatters);
         if viewers.is_some() || chatters.is_some() {
             return Some(PreviousStream { viewers, chatters });
@@ -887,23 +974,17 @@ pub fn load_report(
     let views = crate::viewer_stats::session_view_counts(database, session_id)?;
     let previous = raw_started_at(database, session_id)
         .and_then(|raw| previous_stream(database, &facts, &raw));
-    let ended_at = facts.end();
-    let chat_moments = busiest_moments(
-        &session_chat_lines(database, &[session_id.to_string()])?,
-        facts.started_at,
-        ended_at,
-        facts.recorded,
-    );
-    Ok(Some(build_report(ReportInput {
+    let lines = session_chat_lines(database, &[session_id.to_string()])?;
+    let input = ReportInput {
         report_id,
         started_at: facts.started_at,
-        ended_at,
+        ended_at: facts.end(),
         utc_offset_minutes: local_utc_offset_minutes(facts.started_at),
         title: Some(facts.title.clone()),
         platforms,
         samples,
         authors,
-        chat_moments,
+        chat_moments: None,
         people,
         totals,
         audience,
@@ -911,7 +992,16 @@ pub fn load_report(
         community,
         previous,
         views,
-    })))
+    };
+    finish_report(
+        database,
+        input,
+        lines,
+        facts.recorded,
+        facts.started_at,
+        Some(session_id),
+    )
+    .map(Some)
 }
 
 /// Plan 249 S25: what one cloud live interval's report reads.
@@ -1003,12 +1093,13 @@ pub fn load_interval_report(
         && facts.as_ref().is_some_and(|facts| {
             facts.recorded && (facts.started_at - source.started_at).num_seconds().abs() <= 2
         });
-    let chat_moments = busiest_moments(
-        &session_chat_lines(database, &sources)?,
-        source.started_at,
-        source.ended_at,
-        recorded,
-    );
+    let lines = session_chat_lines(database, &sources)?;
+    // A feeding session's counts can start before the interval does.
+    let began = sources
+        .iter()
+        .filter_map(|id| session_facts(database, id).ok().flatten())
+        .map(|facts| facts.started_at)
+        .fold(source.started_at, std::cmp::min);
     let title = facts.map(|facts| facts.title);
     let (totals, audience, named_follows, community, people) = match single {
         Some(id) => (
@@ -1022,7 +1113,7 @@ pub fn load_interval_report(
         ),
         None => (None, Vec::new(), Vec::new(), None, None),
     };
-    Ok(Some(build_report(ReportInput {
+    let input = ReportInput {
         report_id,
         started_at: source.started_at,
         ended_at: source.ended_at,
@@ -1031,7 +1122,7 @@ pub fn load_interval_report(
         platforms,
         samples,
         authors,
-        chat_moments,
+        chat_moments: None,
         people,
         totals,
         audience,
@@ -1041,13 +1132,15 @@ pub fn load_interval_report(
         // not one, so it says nothing rather than compare unlike things.
         previous: None,
         views,
-    })))
+    };
+    finish_report(database, input, lines, recorded, began, single).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::SessionChatTipTotal;
+    use crate::stream_report_email::tests_support::connect_youtube;
     use crate::viewer_stats::ViewerPlatformCount;
 
     fn at(seconds: i64) -> DateTime<Utc> {
@@ -1288,6 +1381,7 @@ mod tests {
     #[test]
     fn the_support_line_is_the_sum_of_the_tables_new_followers() {
         let database = Database::open_in_memory_for_tests();
+        connect_youtube(&database, "channel-1", "2026-11-01T00:00:00Z");
         crate::stream_report_email::tests_support::seed_live_session(
             &database,
             "live-1",
@@ -1463,9 +1557,258 @@ mod tests {
         assert_eq!(report.platforms, vec![Kick, X]);
     }
 
+    fn log(database: &Database, id: &str, code: &str, message: &str) {
+        let info = crate::protocol::HealthLevel::Info;
+        database
+            .add_session_log(id, info, code, message, None)
+            .unwrap();
+    }
+
+    fn saved_sample(database: &Database, id: &str, sample: &ViewerSample) {
+        let code = crate::viewer_stats::VIEWER_SAMPLE_LOG_CODE;
+        log(database, id, code, &serde_json::to_string(sample).unwrap());
+    }
+
+    /// Every number a report can hold, from both platforms. After a
+    /// disconnect Twitch's own are left, and a reconnect, with another
+    /// channel too, brings nothing back.
+    #[test]
+    fn a_disconnected_youtube_leaves_only_the_other_platforms_numbers() {
+        let database = Database::open_in_memory_for_tests();
+        connect_youtube(&database, "channel-1", "2026-11-01T00:00:00Z");
+        crate::stream_report_email::tests_support::seed_live_session(
+            &database,
+            "live-1",
+            "2026-11-14T18:00:00Z",
+            "2026-11-14T19:00:00Z",
+        );
+        database
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO session_chat_totals (session_id, totals_json) VALUES (?1, ?2)",
+                params![
+                    "live-1",
+                    serde_json::to_string(&SessionChatTotals::empty("live-1")).unwrap()
+                ],
+            )
+            .unwrap();
+        for counts in [
+            sample(120, &[(Youtube, 30), (Twitch, 12)]),
+            sample(180, &[(Youtube, 10), (Twitch, 20)]),
+            sample(240, &[(Youtube, 5)]),
+        ] {
+            saved_sample(&database, "live-1", &counts);
+        }
+        log(
+            &database,
+            "live-1",
+            crate::viewer_stats::VIEW_COUNT_LOG_CODE,
+            &serde_json::to_string(&PlatformViewCount {
+                platform: Youtube,
+                views: 1203,
+                at: at(300).to_rfc3339(),
+            })
+            .unwrap(),
+        );
+        for (subscribers, followers) in [(500, 85), (507, 88)] {
+            let entry = |platform: &str, metric: &str, first: i64, total: i64| {
+                serde_json::json!({
+                    "platform": platform, "metric": metric, "capability": "available",
+                    "total": total, "baseline": first, "delta": total - first,
+                    "at": at(10).to_rfc3339(),
+                })
+            };
+            let snapshot = serde_json::json!({
+                "sessionId": "live-1",
+                "updatedAt": at(600).to_rfc3339(),
+                "platforms": [
+                    entry("youtube", "subscribers", 500, subscribers),
+                    entry("twitch", "followers", 85, followers),
+                ],
+            });
+            let code = crate::audience::AUDIENCE_LOG_CODE;
+            log(&database, "live-1", code, &snapshot.to_string());
+        }
+        let say = |platform: &str, id: &str, author: &str, sent: i64, event: serde_json::Value| {
+            let mut message = serde_json::json!({
+                "id": format!("live-1:{platform}:{id}"), "providerMessageId": id,
+                "platform": platform, "sessionId": "live-1",
+                "authorId": author, "authorName": author,
+                "publishedAt": at(sent).to_rfc3339(),
+                "receivedAt": at(sent).to_rfc3339(),
+                "messageText": "hello", "eventType": "message",
+            });
+            for (key, value) in event.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            let message: crate::live_chat::LiveChatMessage =
+                serde_json::from_value(message).unwrap();
+            database.save_live_chat_message(&message).unwrap();
+        };
+        // A busy minute only YouTube's chat had.
+        for index in 0..24 {
+            let author = format!("viewer-{}", index % 6);
+            say(
+                "youtube",
+                &format!("m{index}"),
+                &author,
+                1_200 + index,
+                serde_json::json!({}),
+            );
+        }
+        say("twitch", "m1", "tw-viewer", 600, serde_json::json!({}));
+        say(
+            "youtube",
+            "tip",
+            "yt-fan",
+            700,
+            serde_json::json!({ "eventType": "paid", "details": {
+                "kind": "super-chat", "amountMicros": 5_000_000, "currency": "USD",
+                "amountDisplay": "$5.00",
+            } }),
+        );
+        say(
+            "youtube",
+            "gift",
+            "yt-fan",
+            710,
+            serde_json::json!({ "eventType": "membership", "details": {
+                "kind": "membership", "membership": "gift", "giftCount": 5,
+            } }),
+        );
+        say(
+            "twitch",
+            "bits",
+            "tw-fan",
+            720,
+            serde_json::json!({ "eventType": "paid", "details": { "kind": "cheer", "bits": 100 } }),
+        );
+        say(
+            "twitch",
+            "sub",
+            "tw-fan",
+            730,
+            serde_json::json!({ "eventType": "membership", "details": {
+                "kind": "subscription", "subscription": "sub",
+            } }),
+        );
+        let load = || {
+            load_report(&database, "live-1", "r".to_string(), vec![Youtube, Twitch])
+                .unwrap()
+                .unwrap()
+        };
+
+        let before = load();
+        assert_eq!(before.viewers.as_ref().unwrap().peak, 42);
+        assert!(before.chat_moments.is_some());
+        let support = before.support.as_ref().unwrap();
+        assert_eq!((support.supporters, support.tips.len()), (6, 1));
+
+        database.disconnect_platform_account(Youtube).unwrap();
+        let after = load();
+        let viewers = after.viewers.as_ref().unwrap();
+        assert_eq!((viewers.peak, viewers.peak_at_seconds), (20, 180));
+        assert_eq!(viewers.average, 16);
+        assert_eq!(viewers.series, vec![Some(12), Some(20)]);
+        let chat = after.chat.as_ref().unwrap();
+        assert_eq!((chat.messages, chat.chatters), (2, 2));
+        let support = after.support.as_ref().unwrap();
+        assert_eq!((support.bits, support.supporters), (100, 1));
+        assert_eq!((support.follows, support.tips.len()), (3, 0));
+        assert_eq!(after.audience.len(), 1);
+        assert_eq!(after.chat_moments, None);
+        assert_eq!(after.platforms, vec![Youtube, Twitch]);
+        let mut wire = serde_json::to_value(&after).unwrap();
+        wire.as_object_mut().unwrap().remove("platforms");
+        assert!(!wire.to_string().contains("youtube"), "{wire}");
+
+        for channel in ["channel-1", "channel-2"] {
+            connect_youtube(&database, channel, &Utc::now().to_rfc3339());
+            assert_eq!(load(), after, "{channel}");
+            database.disconnect_platform_account(Youtube).unwrap();
+        }
+    }
+
+    /// What can't be split by platform goes with YouTube, and only then.
+    #[test]
+    fn combined_counts_go_with_youtubes_numbers() {
+        let filled = |platform: StreamPlatform| {
+            let mut data = input();
+            data.samples = vec![sample(60, &[(platform, 10)])];
+            data.people = Some(1);
+            data.community = Some(CohostReportCommunity {
+                regulars_back: 3,
+                ..Default::default()
+            });
+            data.previous = Some(PreviousStream::default());
+            data
+        };
+        let database = Database::open_in_memory_for_tests();
+        let finish = |data: ReportInput| {
+            finish_report(&database, data, Vec::new(), false, at(0), None).unwrap()
+        };
+        // No YouTube account at all: a stream without its numbers is as ever.
+        assert_eq!(finish(filled(Twitch)), build_report(filled(Twitch)));
+        assert!(finish(filled(Twitch)).community.is_some());
+        let mut stripped = filled(Youtube);
+        remove_youtube_numbers(&mut stripped);
+        assert!(stripped.people.is_none() && stripped.previous.is_none());
+        let report = finish(filled(Youtube));
+        assert!(report.community.is_none() && report.viewers.is_none());
+    }
+
+    #[test]
+    fn youtube_numbers_need_the_account_that_was_there_for_the_stream() {
+        let database = Database::open_in_memory_for_tests();
+        let allowed = |from: DateTime<Utc>, to: DateTime<Utc>| {
+            database.youtube_numbers_allowed(from, to).unwrap()
+        };
+        assert!(!allowed(at(0), at(3_600)), "never connected");
+        connect_youtube(&database, "channel-1", &at(-60).to_rfc3339());
+        assert!(allowed(at(0), at(3_600)));
+        connect_youtube(&database, "channel-1", &at(3_700).to_rfc3339());
+        assert!(!allowed(at(0), at(3_600)), "connected after it");
+        // Disconnected and connected again while live.
+        let now = Utc::now();
+        let minutes = chrono::TimeDelta::minutes;
+        connect_youtube(&database, "channel-1", &at(0).to_rfc3339());
+        assert!(allowed(now - minutes(60), now + minutes(1)));
+        database.disconnect_platform_account(Youtube).unwrap();
+        connect_youtube(&database, "channel-1", &Utc::now().to_rfc3339());
+        assert!(!allowed(now - minutes(60), now + minutes(1)));
+        assert!(allowed(now + minutes(2), now + minutes(60)), "the next one");
+    }
+
+    /// "Since your last stream" would otherwise tell how YouTube's part did.
+    #[test]
+    fn a_stream_is_not_compared_with_one_that_lost_youtubes_numbers() {
+        let database = Database::open_in_memory_for_tests();
+        connect_youtube(&database, "channel-1", "2026-11-01T00:00:00Z");
+        for (id, day, platform) in [("before", "13", Youtube), ("live-1", "14", Twitch)] {
+            crate::stream_report_email::tests_support::seed_live_session(
+                &database,
+                id,
+                &format!("2026-11-{day}T18:00:00Z"),
+                &format!("2026-11-{day}T19:00:00Z"),
+            );
+            saved_sample(&database, id, &sample(60, &[(platform, 10)]));
+        }
+        let since_last = || {
+            load_report(&database, "live-1", "r".to_string(), vec![Twitch])
+                .unwrap()
+                .unwrap()
+                .since_last
+        };
+        assert!(since_last().is_some());
+        database.disconnect_platform_account(Youtube).unwrap();
+        assert_eq!(since_last(), None);
+    }
+
     #[test]
     fn the_report_loads_from_a_saved_session() {
         let database = Database::open_in_memory_for_tests();
+        connect_youtube(&database, "channel-1", "2026-11-01T00:00:00Z");
         crate::stream_report_email::tests_support::seed_live_session(
             &database,
             "live-1",
