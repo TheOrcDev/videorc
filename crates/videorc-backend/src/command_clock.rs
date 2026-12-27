@@ -207,7 +207,10 @@ impl Forgiven {
         self.seen = self.seen.max(now.busy_for);
         self.seen_elapsed = self.seen_elapsed.max(now.elapsed);
         let more = match (now.captures, now.work) {
-            (true, CommandWork::OwnFiles) => passed,
+            (true, CommandWork::OwnFiles) => {
+                let _ = passed;
+                waited
+            }
             (true, CommandWork::Engine) => waited,
             (false, _) => {
                 let more = waited.min(IDLE_DATABASE_WAIT.saturating_sub(self.idle));

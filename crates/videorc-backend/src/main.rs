@@ -7283,7 +7283,6 @@ fn websocket_method_work(method: &str) -> CommandWork {
         | "cohost.community.import"
         | "diagnostics.supportBundle.export"
         // Whole recordings copied or written again.
-        | "sessions.duplicate"
         | "sessions.import"
         | "sessions.poster"
         | "session.remux_mp4"
