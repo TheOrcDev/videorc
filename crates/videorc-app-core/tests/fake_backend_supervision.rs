@@ -112,10 +112,12 @@ const WRAPPER: &str = r#"#!/bin/sh
 exit $?
 "#;
 
-/// A wrapper that dies on its own while its backend keeps running.
+/// A wrapper that dies on its own while its backend keeps running, once, when
+/// the test says so.
 const WRAPPER_DIES: &str = r#"#!/bin/sh
 /bin/sh "$FAKE_DIR/backend.sh" "$@" &
-sleep 1
+while [ ! -e "$FAKE_STATE/wrapper-exits" ]; do sleep 0.05; done
+rm "$FAKE_STATE/wrapper-exits"
 exit 4
 "#;
 
@@ -669,6 +671,7 @@ async fn a_backend_that_outlives_its_wrapper_is_killed_exactly() {
     assert_eq!(owned.len(), 2, "{owned:?}");
     // The wrapper exits with 4; the backend behind it is still running until
     // the supervisor kills it by its recorded identity.
+    std::fs::write(fake.dir.path().join("wrapper-exits"), b"").unwrap();
     let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the restart", |s| {
         matches!(s, BackendState::Restarting { .. })
     })
