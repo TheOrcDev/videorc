@@ -75,6 +75,18 @@ describe('S14 room background preparation', () => {
       12
     )
   })
+  it("a live background the page can't draw goes as its still", async () => {
+    const h = make()
+    const still = await h.backgrounds.prepare({
+      ...base,
+      assetId: 'live-horizon-orbit',
+      managedAssetPath: 'videorc-asset://background/live-horizon-orbit.webp',
+      live: { id: 'horizon', look: 'orbit', motion: 'calm' }
+    })
+    expect(still.background.kind).toBe('picture')
+    expect(still.asset?.hash).toBe('ab'.repeat(32))
+    expect(h.encodePicture).toHaveBeenCalledTimes(1)
+  })
   it('an unknown look is refused, not drawn as another', async () => {
     const h = make()
     await expect(

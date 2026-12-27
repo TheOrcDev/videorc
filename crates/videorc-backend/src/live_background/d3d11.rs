@@ -80,8 +80,9 @@ use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
 };
 
-/// The HLSL for every pass of the five backgrounds and the present pass.
-pub const LIVE_BACKGROUND_HLSL: &str = include_str!("d3d11.hlsl");
+/// The HLSL for every pass and the present pass.
+pub const LIVE_BACKGROUND_HLSL: &str =
+    concat!(include_str!("d3d11.hlsl"), include_str!("looped.hlsl"));
 
 /// The live frame's format: what the scene compose samples as a picture.
 pub const FRAME_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -119,7 +120,7 @@ const BEAMS_MIP_ENTRY: &str = "BeamsMipPs";
 /// goes unmeasured.
 const MAX_TIMERS: usize = 4;
 
-/// The backgrounds this renderer has an HLSL port for: all ten since plan
+/// The backgrounds this renderer has an HLSL port for: every one since plan
 /// 194 S4. The gate sits before any shader compiles, so a background this
 /// renderer couldn't draw would never fail the others.
 pub fn ported(_id: LiveBackgroundId) -> bool {
@@ -153,6 +154,10 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::GhostFibersDown => "GhostFibersDownPs",
         LivePass::GhostFibersUp => "GhostFibersUpPs",
         LivePass::GhostFibersComposite => "GhostFibersCompositePs",
+        LivePass::Horizon => "HorizonPs",
+        LivePass::Smoke => "SmokePs",
+        LivePass::Topography => "TopographyPs",
+        LivePass::DotField => "DotFieldPs",
     }
 }
 
@@ -766,12 +771,8 @@ impl LiveBackgroundD3d11Renderer {
                 )?;
             }
             Scratch::None => {
-                let pass = match draw.id {
-                    LiveBackgroundId::SideRays => LivePass::SideRays,
-                    LiveBackgroundId::LiquidChrome => LivePass::LiquidChrome,
-                    LiveBackgroundId::ColorBends => LivePass::ColorBends,
-                    _ => LivePass::LineWaves,
-                };
+                // A background without scratch is one pass.
+                let pass = super::glsl::passes(draw.id)[0];
                 self.encode(
                     pass,
                     look,
@@ -1157,7 +1158,11 @@ impl LiveBackgroundD3d11Renderer {
             LiveBackgroundId::SideRays
             | LiveBackgroundId::LiquidChrome
             | LiveBackgroundId::LineWaves
-            | LiveBackgroundId::ColorBends => Scratch::None,
+            | LiveBackgroundId::ColorBends
+            | LiveBackgroundId::Horizon
+            | LiveBackgroundId::Smoke
+            | LiveBackgroundId::Topography
+            | LiveBackgroundId::DotField => Scratch::None,
         };
         self.targets = Some(Targets {
             id,
@@ -1592,7 +1597,7 @@ mod tests {
         "/tests/fixtures/live-background-golden.json"
     );
 
-    /// Every entry point of all ten backgrounds compiles (D3DCompile needs no
+    /// Every entry point of every background compiles (D3DCompile needs no
     /// device), the instanced passes' vertex shaders included, and the
     /// constant buffer is the sixteen float4s the HLSL reads.
     #[test]
@@ -1741,7 +1746,7 @@ mod tests {
         out
     }
 
-    /// Plan 190 S4 and 194 S4: every golden grid of all ten backgrounds (the
+    /// Plan 190 S4 and 194 S4: every golden grid of every background (the
     /// GLSL in WebGL2, 640 × 360 box filtered to 64 × 36) matches the HLSL
     /// within a mean absolute error of 2.0, as the MSL does, and a maximum
     /// cell error of 16 (0–255 units). The cell bound is wider than Metal's
@@ -1988,8 +1993,8 @@ mod tests {
     /// it all. Ghost Fibers is the one instanced draw: a renderer that
     /// couldn't make its blend or rasterizer state would show the poster.
     #[test]
-    fn plan_194_backgrounds_render_with_their_own_scratch() {
-        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 5] = [
+    fn later_backgrounds_render_with_their_own_scratch() {
+        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 9] = [
             // 1440 × 810 × 8 bytes, with its mip chain (4/3). Three pixel
             // shaders: field, the 2×2 mip box, and composite.
             (
@@ -2021,6 +2026,11 @@ mod tests {
                 6,
                 (22_000_000, 22_200_000),
             ),
+            // The looped designs: one pass, nothing beside the live frame.
+            (LiveBackgroundId::Horizon, "silver-line", 1, (0, 0)),
+            (LiveBackgroundId::Smoke, "wisps", 1, (0, 0)),
+            (LiveBackgroundId::Topography, "night-lines", 1, (0, 0)),
+            (LiveBackgroundId::DotField, "night-relief", 1, (0, 0)),
         ];
         for (id, look, programs, (scratch_min, scratch_max)) in cases {
             let Some((mut renderer, board)) = renderer() else {
@@ -2037,7 +2047,7 @@ mod tests {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: the output is initialized local storage.
             unsafe { texture.GetDesc(&mut desc) };
-            // Ferrofluid renders at most 810 on its short side.
+            // Ferrofluid, Horizon and Smoke render smaller than 1080p.
             let size = internal_size(id, (1920, 1080), GuardLevel::Full);
             assert_eq!((desc.Width, desc.Height), size, "{id:?}");
             let frame_bytes = u64::from(size.0) * u64::from(size.1) * 4;

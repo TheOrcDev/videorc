@@ -320,7 +320,11 @@ describe('proof surface live background library script', () => {
       'color-bends',
       'dither',
       'ferrofluid',
-      'ghost-fibers'
+      'ghost-fibers',
+      'horizon',
+      'smoke',
+      'topography',
+      'dot-field'
     ])
     expect(renderJson).toBe(
       readFileSync(join(here, '../shared/live-backgrounds.render.generated.json'), 'utf8')

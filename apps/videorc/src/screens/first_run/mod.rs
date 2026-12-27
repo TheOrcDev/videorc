@@ -2530,7 +2530,7 @@ fn look_body(
     // to a row on media cards; the name is the tile's tooltip.
     let mut backgrounds = div().grid().grid_cols(4).gap(px(6.));
     let mut tiles: Vec<(Option<&'static str>, &'static str)> = vec![(None, "None")];
-    for id in assets::live_backgrounds_offered() {
+    for id in assets::live_backgrounds_in_setup() {
         tiles.push((Some(*id), assets::live_background_name(id)));
     }
     let faded = faded_theme(t);

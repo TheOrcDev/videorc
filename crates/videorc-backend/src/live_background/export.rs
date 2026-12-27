@@ -21,13 +21,13 @@ use super::glsl::{PassBlend, PassKind, VERTEX, fragment_source, passes, vertex_s
 use super::guard::GuardLevel;
 use super::looks::{
     ALL_LIVE_BACKGROUNDS, BASE_COLOR, UNIFORM_VEC4_COUNT, css_id, display_name,
-    ferrofluid_look_camera, ghost_fibers_instances, is_soft, looks, poster_asset_id,
+    ferrofluid_look_camera, ghost_fibers_instances, looks, poster_asset_id,
 };
 use super::sizes::{
     BEAMS_FIELD_SCALE, BEAMS_MAX_FIELD_PIXELS, FERROFLUID_BOUND_CELL, FERROFLUID_CELL,
-    FERROFLUID_MAX_SHORT_SIDE, PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size,
-    dither_cell, dither_field_size, ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size,
-    plasma_sizes, silk_field_size,
+    PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size, dither_cell, dither_field_size,
+    ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size, max_short_side, plasma_sizes,
+    silk_field_size,
 };
 use crate::protocol::LiveBackgroundId;
 
@@ -66,6 +66,10 @@ fn size_cases() -> Value {
         LiveBackgroundId::LineWaves,
         LiveBackgroundId::Dither,
         LiveBackgroundId::Ferrofluid,
+        LiveBackgroundId::Horizon,
+        LiveBackgroundId::Smoke,
+        LiveBackgroundId::Topography,
+        LiveBackgroundId::DotField,
     ] {
         for output in outputs {
             for (level, name) in [(GuardLevel::Full, "full"), (GuardLevel::Half, "half")] {
@@ -196,7 +200,6 @@ fn render() -> Value {
         "uniformVec4Count": UNIFORM_VEC4_COUNT,
         "baseColor": BASE_COLOR,
         "softMaxShortSide": SOFT_MAX_SHORT_SIDE,
-        "ferrofluidMaxShortSide": FERROFLUID_MAX_SHORT_SIDE,
         "plasmaMaxLightPixels": PLASMA_MAX_LIGHT_PIXELS,
         "beamsFieldScale": BEAMS_FIELD_SCALE,
         "beamsMaxFieldPixels": BEAMS_MAX_FIELD_PIXELS,
@@ -205,7 +208,7 @@ fn render() -> Value {
         "vertex": VERTEX,
         "backgrounds": ALL_LIVE_BACKGROUNDS.iter().map(|id| json!({
             "id": css_id(*id),
-            "soft": is_soft(*id),
+            "maxShortSide": max_short_side(*id),
             "shaders": passes(*id).iter().map(|pass| (
                 pass.key().to_string(),
                 Value::String(fragment_source(*pass).into_owned()),
@@ -218,6 +221,7 @@ fn render() -> Value {
                 let mut entry = json!({
                     "id": look.id,
                     "rate": look.rate,
+                    "period": look.period,
                     "posterPhase": look.poster_phase,
                     "statics": look.statics,
                 });
@@ -282,6 +286,15 @@ fn uniform_cases() -> Value {
             (1080, 1920),
             (1080, 1920),
             3.0,
+            0.0,
+        ),
+        // Two and a half loops in: the shader gets the half.
+        (
+            LiveBackgroundId::Horizon,
+            "orbit",
+            (1920, 1080),
+            (1920, 1080),
+            75.0,
             0.0,
         ),
     ];

@@ -2,7 +2,7 @@
 //! make the compositor miss frames. Each 2 s window it checks the background's
 //! own render time and the compositor's missed deadlines; over budget, it
 //! steps Full → Half → Still. A different background starts at Full, since
-//! the ten cost very different amounts.
+//! they cost very different amounts.
 //!
 //! What it judges is the background's typical cost: the median of the
 //! window's render times, and only when two windows in a row are over

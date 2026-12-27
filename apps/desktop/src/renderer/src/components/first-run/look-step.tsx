@@ -20,7 +20,7 @@ import type { CameraShape } from '@/lib/backend'
 import { liveBackgroundSettings } from '@/lib/background-assets'
 import type { LayoutOrientation } from '@/lib/capture'
 import {
-  LIVE_BACKGROUND_OFFERED,
+  LIVE_BACKGROUND_SETUP,
   liveBackgroundEntry,
   liveBackgroundThumbnail
 } from '@/lib/live-backgrounds'
@@ -198,7 +198,7 @@ export function LookStep(): ReactElement {
                   src={null}
                   onSelect={() => look.setBackground(null)}
                 />
-                {LIVE_BACKGROUND_OFFERED.map((entry) => (
+                {LIVE_BACKGROUND_SETUP.map((entry) => (
                   <BackgroundTile
                     key={entry.id}
                     disabled={disabled}
