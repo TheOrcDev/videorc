@@ -69,14 +69,16 @@ void main() {
     light = mix(ground, paletteEnd(), cover * calm);
   } else {
     // The guides are tubes of light; the rest of the curves are barely there.
-    light = paletteStart() + palette(0.3 + 0.7 * high) * 0.16 * calm * stripe(away, 0.8 * width, print) * room;
     float low = floor(land.x / every);
+    vec3 inkBelow = palette(0.3 + 0.7 * clamp(low * every / contours, 0.0, 1.0));
+    vec3 inkAbove = palette(0.3 + 0.7 * clamp((low + 1.0) * every / contours, 0.0, 1.0));
+    light = paletteStart() + mix(inkBelow, inkAbove, land.x / every - low) * 0.16 * calm * stripe(away, 0.8 * width, print) * room;
     float wide = width / PX * 6.0;
     for (int i = 0; i < 2; i++) {
       float guide = (low + float(i)) * every;
       float gap = curveAt(land.x - guide, steep, bend);
       float far = gap / PX;
-      vec3 ink = palette(0.3 + 0.7 * clamp(guide / contours, 0.0, 1.0));
+      vec3 ink = i == 0 ? inkBelow : inkAbove;
       // The light on the wall ends before the next tube, so no crease shows between two.
       float part = 1.0 - abs(land.x - guide) / every;
       float haze = part * part * (3.0 - 2.0 * part)

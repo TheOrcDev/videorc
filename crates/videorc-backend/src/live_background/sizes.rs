@@ -21,14 +21,14 @@ pub const FERROFLUID_MAX_SHORT_SIDE: f64 = 810.0;
 /// cost goes with their pixels, so each one's own limit holds it there: smoke and
 /// a glow show no detail that a smaller frame would lose. Line
 /// Waves' lines and Dither's per-pixel cells are always drawn at full size,
-/// Topography's lines and Dot Field's marks up to 1440.
+/// Topography's lines and Dot Field's marks up to 1152.
 pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
     match id {
         LiveBackgroundId::LineWaves | LiveBackgroundId::Dither => None,
-        LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1440.0),
+        LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1152.0),
         LiveBackgroundId::Ferrofluid => Some(FERROFLUID_MAX_SHORT_SIDE),
         LiveBackgroundId::Horizon => Some(810.0),
-        LiveBackgroundId::Smoke => Some(384.0),
+        LiveBackgroundId::Smoke => Some(405.0),
         _ => Some(SOFT_MAX_SHORT_SIDE),
     }
 }
@@ -289,10 +289,10 @@ mod tests {
     #[test]
     fn the_looped_designs_render_up_to_their_own_size() {
         for (id, size) in [
-            (LiveBackgroundId::Topography, (2560, 1440)),
-            (LiveBackgroundId::DotField, (2560, 1440)),
+            (LiveBackgroundId::Topography, (2048, 1152)),
+            (LiveBackgroundId::DotField, (2048, 1152)),
             (LiveBackgroundId::Horizon, (1440, 810)),
-            (LiveBackgroundId::Smoke, (682, 384)),
+            (LiveBackgroundId::Smoke, (720, 405)),
         ] {
             assert_eq!(
                 internal_size(id, (3840, 2160), GuardLevel::Full),

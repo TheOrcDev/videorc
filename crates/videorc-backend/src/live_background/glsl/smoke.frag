@@ -109,7 +109,9 @@ vec2 place(vec2 q, int i, vec3 a, vec3 b, vec3 way, float turn, Stirred whirls) 
  * is sharp at any size and has no noise.
  */
 vec2 foldedSheet(vec2 at, vec2 scale, vec4 tall, vec4 along, vec4 across, vec4 phase, float blur, float pixel, vec3 fibers) {
-  float ds = 2.0 / 15.0;
+  // Rising smoke is one sheet or a few and shows its threads; fog is many, and soft.
+  int nodes = u[2].z < 0.5 ? 28 : 14;
+  float ds = 2.0 / float(nodes - 1);
   phase += along * at.x - across;
   vec4 rise = sin(phase);
   vec4 run = cos(phase);
@@ -123,7 +125,7 @@ vec2 foldedSheet(vec2 at, vec2 scale, vec4 tall, vec4 along, vec4 across, vec4 p
   float q1 = 0.0;
   float sum = 0.0;
   float from = 0.0;
-  for (int j = 0; j < 16; j++) {
+  for (int j = 0; j < nodes; j++) {
     float q2 = s + dot(tall, rise) - at.y;
     if (j > 1) {
       // From one middle to the next, with the node as handle: lo + 2 B t + A t^2.
@@ -208,7 +210,7 @@ vec2 sheet(vec2 q, int i, float turn, vec2 spin) {
   vec2 above = place(q + vec2(0.0, print), i, a, b, way, turn, whirls) - at;
   vec2 scale = sqrt(aside * aside + above * above) / print;
   // Where they fold the air over itself a sheet would have no width at all.
-  scale = vec2(clamp(scale.x, 0.5, 2.0), max(scale.y, 1.2 / wide));
+  scale = vec2(clamp(scale.x, 0.5, 2.0), max(scale.y, (rising ? 0.6 : 1.2) / wide));
   float softness = u[4].x;
   float blur = (0.003 + 0.07 * softness * softness) * (1.0 + 2.0 * up) * min(scale.y, 1.5 / wide);
   vec2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, TAU * b + turn);

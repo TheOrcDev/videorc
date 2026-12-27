@@ -448,7 +448,9 @@ float2 place(float2 q, int i, float3 a, float3 b, float3 way, float turn, Stirre
  */
 float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 across, float4 phase, float blur, float pixel, float3 fibers)
 {
-    float ds = 2.0 / 15.0;
+    // Rising smoke is one sheet or a few and shows its threads; fog is many, and soft.
+    int nodes = u[2].z < 0.5 ? 28 : 14;
+    float ds = 2.0 / float(nodes - 1);
     phase += along * at.x - across;
     float4 rise = sin(phase);
     float4 run = cos(phase);
@@ -462,7 +464,7 @@ float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 ac
     float q1 = 0.0;
     float sum = 0.0;
     float from = 0.0;
-    [loop] for (int j = 0; j < 16; j++)
+    [loop] for (int j = 0; j < nodes; j++)
     {
         float q2 = s + dot(tall, rise) - at.y;
         if (j > 1)
@@ -554,7 +556,7 @@ float2 sheet(float2 q, int i, float turn, float2 spin)
     float2 above = place(q + float2(0.0, print), i, a, b, way, turn, whirls) - at;
     float2 scale = sqrt(aside * aside + above * above) / print;
     // Where they fold the air over itself a sheet would have no width at all.
-    scale = float2(clamp(scale.x, 0.5, 2.0), max(scale.y, 1.2 / wide));
+    scale = float2(clamp(scale.x, 0.5, 2.0), max(scale.y, (rising ? 0.6 : 1.2) / wide));
     float softness = u[4].x;
     float blur = (0.003 + 0.07 * softness * softness) * (1.0 + 2.0 * up) * min(scale.y, 1.5 / wide);
     float2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, TAU * b + turn);
@@ -663,15 +665,17 @@ float4 TopographyPs(LiveVsOutput input) : SV_Target
     else
     {
         // The guides are tubes of light; the rest of the curves are barely there.
-        light = paletteStart() + palette(0.3 + 0.7 * high, 4) * 0.16 * calm * stripe(away, 0.8 * width, print) * room;
         float low = floor(land.x / every);
+        float3 inkBelow = palette(0.3 + 0.7 * clamp(low * every / contours, 0.0, 1.0), 4);
+        float3 inkAbove = palette(0.3 + 0.7 * clamp((low + 1.0) * every / contours, 0.0, 1.0), 4);
+        light = paletteStart() + lerp(inkBelow, inkAbove, land.x / every - low) * 0.16 * calm * stripe(away, 0.8 * width, print) * room;
         float wide = width / PX * 6.0;
         for (int i = 0; i < 2; i++)
         {
             float guide = (low + float(i)) * every;
             float gap = curveAt(land.x - guide, steep, bend);
             float far = gap / PX;
-            float3 ink = palette(0.3 + 0.7 * clamp(guide / contours, 0.0, 1.0), 4);
+            float3 ink = i == 0 ? inkBelow : inkAbove;
             // The light on the wall ends before the next tube, so no crease shows between two.
             float part = 1.0 - abs(land.x - guide) / every;
             float haze = part * part * (3.0 - 2.0 * part)
@@ -834,6 +838,8 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
     float3 light = lerp(paletteStart(), palette(0.35, 4), 0.3 * toneOf(here.x, tall * here.yz));
     // A dot that stays inside its own column is looked for in that one only.
     bool one = u[2].w < 0.5 && 0.5 * space * u[3].w + 0.9 * print < 0.5 * grid.x;
+    // How far a dash gets from its middle.
+    float reach = 0.91 * space * u[3].w + print;
     float column = floor(p.x / grid.x + (one ? 0.5 : 0.0));
     for (int i = 0; i < (one ? 2 : 4); i++)
     {
@@ -841,6 +847,7 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
         float shift = 0.5 * (x - 2.0 * floor(x / 2.0));
         float y = floor(base.y / grid.y - shift) + float(one ? i : i >> 1) + shift;
         float2 own = float2(x, y) * grid;
+        if (!one && abs(p.x - own.x) > reach) continue;
         float3 spot = clothAt(own, cloth, drift);
         float2 bend = tall * spot.yz;
         float tone = toneOf(spot.x, bend);

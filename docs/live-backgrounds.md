@@ -252,7 +252,7 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `sizes.rs`: internal sizes and scratch:
   - `max_short_side`: the longest short side each background renders at, above
     which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
-    is the costliest; owner call, plan 194) and Horizon, 540 for Smoke, 1440
+    is the costliest; owner call, plan 194) and Horizon, 405 for Smoke, 1152
     for Topography and Dot Field. Line Waves and Dither always render at full
     size;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
