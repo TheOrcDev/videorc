@@ -5848,17 +5848,19 @@ fn arm_runtime_independent_mutation_deadline_with<Spawn>(
 where
     Spawn: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
 {
+    // Before `armed_at`: a pause between the two must not age the command.
+    let clock = std::sync::Arc::new(command_clock::CommandClock::start(&state));
     let armed_at = Instant::now();
     let (completion_tx, completion_rx) = std::sync::mpsc::channel::<Duration>();
-    let clock = std::sync::Arc::new(command_clock::CommandClock::start(&state));
     let deadline_state = state.clone();
     let deadline_clock = clock.clone();
     match spawn(Box::new(move || {
         use std::sync::mpsc::RecvTimeoutError;
 
-        let mut remaining = max_execution_age.saturating_sub(armed_at.elapsed());
+        let mut wait = command_clock::next_look(max_execution_age)
+            .min(max_execution_age.saturating_sub(armed_at.elapsed()));
         loop {
-            match completion_rx.recv_timeout(remaining) {
+            match completion_rx.recv_timeout(wait) {
                 Ok(age) if age < max_execution_age => return,
                 Ok(_) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
@@ -5866,7 +5868,7 @@ where
                     if age >= max_execution_age {
                         break;
                     }
-                    remaining = (max_execution_age - age).max(command_clock::COMMAND_CLOCK_RECHECK);
+                    wait = command_clock::next_look(max_execution_age - age);
                 }
             }
         }
@@ -5898,10 +5900,10 @@ async fn wait_for_mutation_limit(
     max_execution_age: Duration,
 ) {
     let started = tokio::time::Instant::now();
-    let mut remaining = max_execution_age;
+    let mut wait = command_clock::next_look(max_execution_age).min(max_execution_age);
     let mut said = false;
     loop {
-        tokio::time::sleep(remaining).await;
+        tokio::time::sleep(wait).await;
         let elapsed = started.elapsed();
         let age = clock.age(elapsed);
         if age >= max_execution_age {
@@ -5915,7 +5917,7 @@ async fn wait_for_mutation_limit(
                 elapsed.saturating_sub(age).as_millis()
             );
         }
-        remaining = (max_execution_age - age).max(command_clock::COMMAND_CLOCK_RECHECK);
+        wait = command_clock::next_look(max_execution_age - age);
     }
 }
 
@@ -8108,12 +8110,13 @@ async fn run_websocket_mutation_with_deadline(
                 }
                 Ok(WebSocketMutationExecutionOutcome::NotInvokedInTime) => {
                     WebSocketMutationDispatchResult {
-                        response_queued: try_queue_websocket_response(
+                        response_queued: queue_websocket_response(
                             &outgoing,
                             &reliable_metrics,
                             &slow_pressure,
                             mutation_not_invoked_in_time_error(command_id),
-                        ),
+                        )
+                        .await,
                         handler_terminal: true,
                     }
                 }
@@ -8734,12 +8737,13 @@ async fn run_websocket_command_lane_worker(
                                     );
                                 }
                                 Ok(WebSocketMutationExecutionOutcome::NotInvokedInTime) => {
-                                    let _ = try_queue_websocket_response(
+                                    let _ = queue_websocket_response(
                                         &response_tx,
                                         &response_metrics,
                                         &response_pressure,
                                         mutation_not_invoked_in_time_error(command_id),
-                                    );
+                                    )
+                                    .await;
                                 }
                                 Err(error) => {
                                     restart_state.request_process_shutdown();
