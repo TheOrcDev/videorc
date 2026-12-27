@@ -109,8 +109,11 @@ Gates and errors (step 4 and the library):
 - Active badge: "Active"
 - Actions: "Use", "Rename", "Edit personality", "Delete", "Make it Alive",
   "New avatar…" (it opens the onboarding)
-- Empty "Made by you": "Avatars you create show up here, on videorc.com and in
-  the app."
+- Empty "Made by you" (app): "Avatars you create show up here and in your
+  Videorc account." The app names no site here: it opens none, and some
+  networks block videorc.com.
+- Empty "Made by you" (website): "Avatars you create show up here, on
+  videorc.com and in the app."
 - Rename and Edit personality dialogs: action "Save"
 - A library change that failed without a message from the server: "Something
   went wrong. Try again."
@@ -118,7 +121,7 @@ Gates and errors (step 4 and the library):
   from your Videorc account."; actions "Delete" and "Cancel"
 - Signed out (app): "Sign in to see the avatars you made on videorc.com."
 - Chosen elsewhere (app, when sync will not overwrite an avatar made only on
-  this computer): "{name} was picked on videorc.com." Action "Use"
+  this computer): "{name} was picked in your Videorc account." Action "Use"
 - First-launch invitation (app, default avatar untouched): "Make this avatar
   your own, or pick another." Action "Start"
 

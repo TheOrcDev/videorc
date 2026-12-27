@@ -339,11 +339,11 @@ describe('BuddyLibrarySection: My avatars (plan 170 D16, plan 239)', () => {
     expect(byTestId('buddy-library-unavailable')?.textContent).toBe(BUDDY_LIBRARY_UNAVAILABLE)
   })
 
-  it('offers the avatar picked on videorc.com with Use', async () => {
+  it('offers the avatar picked elsewhere with Use', async () => {
     const backend = fakeBackend(library({ activeAvatarId: null, serverActiveAvatarId: PEBBLE }))
     await render(backend.client)
     expect(byTestId('buddy-library-picked-elsewhere')?.textContent).toContain(
-      'Pebble was picked on videorc.com.'
+      'Pebble was picked in your Videorc account.'
     )
     await click(byTestId('buddy-library-picked-elsewhere-use'))
     expect(backend.calls('cohost.library.use')).toEqual([{ avatarId: PEBBLE }])
