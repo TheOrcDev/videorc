@@ -554,6 +554,8 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "dot-field" => "night-relief",
         "pixel-valley" => "dusk",
         "rainy-window" => "evening",
+        "canyon" => "sandstone",
+        "frost" => "blue-ice",
         _ => return None,
     })
 }

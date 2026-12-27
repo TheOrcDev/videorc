@@ -4,6 +4,7 @@
 
 use std::sync::OnceLock;
 
+use super::steps::CANYON_LIGHT;
 use crate::protocol::{LiveBackgroundId, LiveBackgroundMotion};
 
 /// `uniform vec4 u[16]` in every shader. Plan 194 widened it from 9: Color
@@ -21,8 +22,9 @@ pub type Uniforms = [[f32; 4]; UNIFORM_VEC4_COUNT];
 pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
 /// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
-/// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window.
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 16] = [
+/// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window, then Canyon and
+/// Frost.
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 18] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -39,6 +41,8 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 16] = [
     LiveBackgroundId::DotField,
     LiveBackgroundId::PixelValley,
     LiveBackgroundId::RainyWindow,
+    LiveBackgroundId::Canyon,
+    LiveBackgroundId::Frost,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,6 +84,8 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::DotField => "dot-field",
         LiveBackgroundId::PixelValley => "pixel-valley",
         LiveBackgroundId::RainyWindow => "rainy-window",
+        LiveBackgroundId::Canyon => "canyon",
+        LiveBackgroundId::Frost => "frost",
     }
 }
 
@@ -102,6 +108,8 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::DotField => "Dot Field",
         LiveBackgroundId::PixelValley => "Pixel Valley",
         LiveBackgroundId::RainyWindow => "Rainy Window",
+        LiveBackgroundId::Canyon => "Canyon",
+        LiveBackgroundId::Frost => "Frost",
     }
 }
 
@@ -140,6 +148,8 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             dot_field_looks(),
             pixel_valley_looks(),
             rainy_window_looks(),
+            canyon_looks(),
+            frost_looks(),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -2023,6 +2033,57 @@ fn rainy_window_looks() -> Vec<LiveLook> {
             light("#ffd6a0", 0.88, 0.0),
         ]),
     }]
+}
+
+// ---------------------------------------------------------------- Canyon
+
+fn canyon_looks() -> Vec<LiveLook> {
+    vec![looped(
+        Looped {
+            id: "sandstone",
+            name: "Sandstone",
+            period: 48.0,
+            still: 6.0,
+            seed: 0.0,
+            variant: [0.0; 2],
+            colors: &[
+                (0.0, "#f0d9b8"),
+                (0.35, "#efb594"),
+                (0.7, "#a9bfe8"),
+                (1.0, "#fff0d8"),
+            ],
+        },
+        // Where the way leads, how long it is until it repeats, and the haze.
+        // The size of the map the light is worked out in.
+        [
+            [0.40, 0.36, 7.0, 0.10],
+            [CANYON_LIGHT.0 as f32, CANYON_LIGHT.1 as f32, 0.0, 0.0],
+        ],
+    )]
+}
+
+// ---------------------------------------------------------------- Frost
+
+fn frost_looks() -> Vec<LiveLook> {
+    vec![looped(
+        Looped {
+            id: "blue-ice",
+            name: "Blue Ice",
+            period: 40.0,
+            still: 7.6,
+            seed: 2.0,
+            variant: [0.0; 2],
+            colors: &[
+                (0.0, "#e6e1d6"),
+                (0.3, "#f3efe6"),
+                (0.7, "#16202c"),
+                (0.85, "#5a86a8"),
+                (1.0, "#2a2230"),
+            ],
+        },
+        // Where the two drops fall; their size, strength, uneven edge and softness.
+        [[0.88, 0.68, 0.60, 0.04], [0.18, 0.15, 0.5, 0.12]],
+    )]
 }
 
 #[cfg(test)]

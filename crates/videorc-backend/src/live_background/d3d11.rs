@@ -70,6 +70,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{Interface, PCSTR};
 
 use super::glsl::{LivePass, PassBlend, PassKind};
+use super::steps::step_plan;
 use super::{
     BASE_COLOR, GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard,
     LiveLook, UNIFORM_VEC4_COUNT, Uniforms, beams_field_size, dither_field_size, ferrofluid_grid,
@@ -81,8 +82,11 @@ use crate::protocol::{
 };
 
 /// The HLSL for every pass and the present pass.
-pub const LIVE_BACKGROUND_HLSL: &str =
-    concat!(include_str!("d3d11.hlsl"), include_str!("looped.hlsl"));
+pub const LIVE_BACKGROUND_HLSL: &str = concat!(
+    include_str!("d3d11.hlsl"),
+    include_str!("looped.hlsl"),
+    include_str!("kept.hlsl")
+);
 
 /// The live frame's format: what the scene compose samples as a picture.
 pub const FRAME_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -110,6 +114,9 @@ const FERROFLUID_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 /// takes Plasma's lighter format.
 const GHOST_SCENE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const GHOST_BLOOM_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
+
+/// The pictures of a background's steps: light and distances, half-float.
+const STEP_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 const VERTEX_ENTRY: &str = "LiveFullScreenVs";
 const PRESENT_ENTRY: &str = "LivePresentPs";
@@ -161,6 +168,14 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::PixelValleyField => "PixelValleyFieldPs",
         LivePass::PixelValleyComposite => "PixelValleyCompositePs",
         LivePass::RainyWindow => "RainyWindowPs",
+        LivePass::CanyonFirst => "CanyonFirstPs",
+        LivePass::CanyonBounce => "CanyonBouncePs",
+        LivePass::CanyonWalls => "CanyonWallsPs",
+        LivePass::CanyonShape => "CanyonShapePs",
+        LivePass::Canyon => "CanyonPs",
+        LivePass::FrostPaper => "FrostPaperPs",
+        LivePass::FrostFingers => "FrostFingersPs",
+        LivePass::Frost => "FrostPs",
     }
 }
 
@@ -268,6 +283,8 @@ enum Scratch {
         down: Vec<Target>,
         up: Vec<Target>,
     },
+    /// One picture for each step (`steps`).
+    Steps(Vec<Target>),
 }
 
 /// How one pass draws: its vertex shader, what it draws and whether its target
@@ -299,9 +316,12 @@ impl Geometry {
 /// level, the half-size frame its passes end in.
 struct Targets {
     id: LiveBackgroundId,
+    look: &'static str,
     view: (u32, u32),
     half: Option<Target>,
     scratch: Scratch,
+    /// The kept steps are in their pictures.
+    kept: bool,
     bytes: u64,
 }
 
@@ -581,6 +601,9 @@ impl LiveBackgroundD3d11Renderer {
         }
         self.unbind();
         result?;
+        if let Some(targets) = self.targets.as_mut() {
+            targets.kept = true;
+        }
         let frame = self.frame.as_ref().ok_or(DrawError::Resources)?;
         Ok(LiveFrame {
             texture: frame.texture.clone(),
@@ -791,6 +814,31 @@ impl LiveBackgroundD3d11Renderer {
                     output,
                     &uniforms(look, view, view, phase, dim),
                     &[&fine.srv, &up[2].srv],
+                )?;
+            }
+            Scratch::Steps(pictures) => {
+                let plan = step_plan(draw.id).ok_or(DrawError::Resources)?;
+                for (step, picture) in plan.steps.iter().zip(pictures) {
+                    if step.kept && targets.kept {
+                        continue;
+                    }
+                    let reads: Vec<_> =
+                        step.reads.iter().map(|from| &pictures[*from].srv).collect();
+                    self.encode(
+                        step.pass,
+                        look,
+                        picture,
+                        &uniforms(look, picture.size, view, phase, dim),
+                        &reads,
+                    )?;
+                }
+                let reads: Vec<_> = plan.reads.iter().map(|from| &pictures[*from].srv).collect();
+                self.encode(
+                    plan.last,
+                    look,
+                    output,
+                    &uniforms(look, view, view, phase, dim),
+                    &reads,
                 )?;
             }
             Scratch::None => {
@@ -1096,7 +1144,10 @@ impl LiveBackgroundD3d11Renderer {
         half: bool,
     ) -> Result<(), DrawError> {
         if self.targets.as_ref().is_some_and(|targets| {
-            targets.id == id && targets.view == view && targets.half.is_some() == half
+            targets.id == id
+                && targets.look == look.id
+                && targets.view == view
+                && targets.half.is_some() == half
         }) {
             return Ok(());
         }
@@ -1192,12 +1243,24 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField
             | LiveBackgroundId::RainyWindow => Scratch::None,
+            LiveBackgroundId::Canyon | LiveBackgroundId::Frost => {
+                let plan = step_plan(id).ok_or(DrawError::Resources)?;
+                let mut pictures = Vec::with_capacity(plan.steps.len());
+                for step in plan.steps {
+                    let picture = self.target(STEP_FORMAT, step.size.of(view), false)?;
+                    bytes += picture.bytes;
+                    pictures.push(picture);
+                }
+                Scratch::Steps(pictures)
+            }
         };
         self.targets = Some(Targets {
             id,
             view,
             half,
             scratch,
+            look: look.id,
+            kept: false,
             bytes,
         });
         self.report_resources();
@@ -2023,7 +2086,7 @@ mod tests {
     /// couldn't make its blend or rasterizer state would show the poster.
     #[test]
     fn later_backgrounds_render_with_their_own_scratch() {
-        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 11] = [
+        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 13] = [
             // 1440 × 810 × 8 bytes, with its mip chain (4/3). Three pixel
             // shaders: field, the 2×2 mip box, and composite.
             (
@@ -2063,6 +2126,21 @@ mod tests {
             (LiveBackgroundId::RainyWindow, "evening", 1, (0, 0)),
             // 214 × 120 squares × 4 bytes.
             (LiveBackgroundId::PixelValley, "dusk", 2, (102_720, 102_720)),
+            // Three maps of 192 x 96, one of 512 x 768 and a quarter of
+            // 1152 x 648, all x 8 bytes.
+            (
+                LiveBackgroundId::Canyon,
+                "sandstone",
+                5,
+                (3_961_344, 3_961_344),
+            ),
+            // The paper at 1536 x 864 and the fingers at 768 x 656, x 8 bytes.
+            (
+                LiveBackgroundId::Frost,
+                "blue-ice",
+                3,
+                (14_647_296, 14_647_296),
+            ),
         ];
         for (id, look, programs, (scratch_min, scratch_max)) in cases {
             let Some((mut renderer, board)) = renderer() else {

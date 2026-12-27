@@ -1,12 +1,12 @@
 # Live backgrounds
 
 A live background is an animated background behind your screen and camera
-(plan 190). Sixteen ship. Ten are from React Bits by David Haz: **Silk**,
+(plan 190). Eighteen ship. Ten are from React Bits by David Haz: **Silk**,
 **Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
 190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
-Fibers** (plan 194). Six are looped designs: **Veils**, **Smoke**,
-**Topography**, **Dot Field**, **Pixel Valley** and **Rainy Window**. The last
-two have one look each, the others three. They are free for
+Fibers** (plan 194). Eight are looped designs: **Veils**, **Smoke**,
+**Topography** and **Dot Field** with three looks each, and **Pixel Valley**,
+**Rainy Window**, **Canyon** and **Frost** with one. They are free for
 everyone, on macOS, Windows and Linux.
 
 ## Using them
@@ -50,6 +50,8 @@ everyone, on macOS, Windows and Linux.
 | Dot Field     | Night Relief, Reeds, Drum Skin    |
 | Pixel Valley  | Dusk                              |
 | Rainy Window  | Evening                           |
+| Canyon        | Sandstone                         |
+| Frost         | Blue Ice                          |
 
 ## Where it moves, and where it shows a still
 
@@ -72,7 +74,7 @@ already exists, and says why in `CompositorStatus.liveBackground.reason`.
 | A software GPU (llvmpipe, SwiftShader)                       | No, the poster      | `software-gpu`                                                                                                                                                 |
 | Windows on WARP (no D3D11 session)                           | No, the poster      | `cpu-fallback`                                                                                                                                                 |
 | Linux without EGL/GLES or a usable render node               | No, the poster      | `no-gpu`, `quarantined-node`                                                                                                                                   |
-| Cloud show, talk show: Veils to Rainy Window                 | No, the poster      | The room page can't draw these six yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                       |
+| Cloud show, talk show: Veils and all after it                | No, the poster      | The room page can't draw these yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                           |
 | Vertical simulcast leg, ISO legs, Clean cut                  | No, as for pictures | Windows' vertical leg draws the poster; the others draw no background                                                                                          |
 
 ### Welcome screen
@@ -218,7 +220,9 @@ With one on, measured on an Apple M4 (plan 190 "Measured cost", plan 194
 - **Memory**: scratch beside the live frame (8 MB at 1080p):
   - 0–2 MB for Silk, Side Rays, Liquid Chrome, Line Waves, Color Bends,
     Dither (at 1080p) and Ferrofluid;
-  - about 7 MB for Beams, 13 MB for Plasma Wave and 22 MB for Ghost Fibers.
+  - about 7 MB for Beams, 13 MB for Plasma Wave and 22 MB for Ghost Fibers;
+  - by their sizes 4 MB for Canyon and 15 MB for Frost, most of it pictures
+    that are drawn once and kept.
 
 ### The budget guard
 
@@ -260,9 +264,10 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `sizes.rs`: internal sizes and scratch:
   - `max_short_side`: the longest short side each background renders at, above
     which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
-    is the costliest; owner call, plan 194), 432 for Veils, 384 for Smoke, 960
-    for Rainy Window, 1152 for Topography and Dot Field. Line Waves, Dither
-    and Pixel Valley always render at full size;
+    is the costliest; owner call, plan 194), 432 for Veils, 384 for
+    Smoke, 648 for Canyon, 864 for Frost, 960 for Rainy Window, 1152 for
+    Topography and Dot Field. Line Waves, Dither and Pixel Valley always
+    render at full size;
   - `min_half_short_side`: where the guard's Half level stops. Veils stays at
     270, because half its size shows steps on its bright edges;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
@@ -270,6 +275,13 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `looks.rs` again, `period`: a looped design repeats after this many seconds
   without a seam, and its phase is wrapped into one loop before it becomes a
   32-bit float, so its fine steps stay even after a day. 0 never repeats.
+- `steps.rs`: Canyon and Frost draw a list of steps, each a
+  full-screen pass into its own half-float picture, then the live frame. A
+  **kept** step holds what never moves: the light in the canyon and the shape of
+  its walls, the body of the cloud and the light in it, the fibres of the paper.
+  It is drawn with the first frame and again only for another background, look or
+  size. All four renderers run the same list (the desktop gets it as `plan` in the
+  render JSON), so a new background of this kind needs no code of its own in them.
 - `clock.rs`: the phase clock. Re-based on every change, so a look or motion
   change never jumps; a new background starts at its poster phase.
 - `guard.rs`: the budget guard.
@@ -277,10 +289,10 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   source of truth. Metal and D3D11 run hand ports that must match golden
   grids rendered from these
   (`crates/videorc-backend/tests/fixtures/live-background-golden.json`).
-- `glsl/field_kit.glsl`: what the looped designs share (loop, noise,
-  OKLab palette, sRGB). `glsl.rs` puts it before each of their files. Their
-  ports are `looped.metal` and `looped.hlsl`, function by function in the same
-  order.
+- `glsl/field_kit.glsl`: what the looped designs share (loop, noise, OKLab
+  palette, sRGB). `glsl.rs` puts it before each of their files. Their ports are
+  `looped.metal` and `looped.hlsl`, and `kept.metal` and `kept.hlsl` for the ones
+  with steps, function by function in the same order.
 - `glsl/folded_sheet.glsl`: the thin folded sheet that Veils and Smoke draw.
 - `glsl/dice.glsl`: the random numbers of Pixel Valley and Rainy Window.
 - **Pixel Valley has two passes.** The first paints the landscape small, one
@@ -295,6 +307,10 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   target each frame; Videorc evaluates the settled target directly (a pure
   function of the phase), so every leg and every frame agree and nothing is
   carried between frames.
+- **Frost remembers nothing either.** Ink that runs into paper is usually worked
+  out from the frame before. Here it only ever moves straight away from its drop,
+  so a pixel walks back along that line to where its ink came from, and how much
+  the ink thinned out is the ratio of the speeds at both ends.
 - `export.rs`: writes `apps/desktop/src/shared/live-backgrounds.*.generated.json`
   for the desktop. Regenerate with
   `VIDEORC_UPDATE_LIVE_BACKGROUND_JSON=1 cargo test -p videorc-backend live_background::export`.
@@ -328,7 +344,7 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 
 `live_background/metal.rs` runs the MSL ports on the primary leg's device
 and queue. The MSL itself is `live_background/live_background.metal` and, for the
-looped designs, `looped.metal`. The first is a file of its own because the GPUI
+looped designs, `looped.metal` and `kept.metal`. The first is a file of its own because the GPUI
 app compiles it too: first-run setup's backdrop
 draws its Liquid Chrome pass in the app's own process
 (`apps/videorc/src/screens/first_run/backdrop.rs`, rules in
@@ -357,8 +373,8 @@ In the backend:
 
 ### Windows (D3D11)
 
-`live_background/d3d11.rs` runs `d3d11.hlsl` and `looped.hlsl`, the hand ports, on the D3D11
-media thread:
+`live_background/d3d11.rs` runs `d3d11.hlsl`, `looped.hlsl` and `kept.hlsl`, the hand
+ports, on the D3D11 media thread:
 
 - **Where.** The session pump sends the primary leg's live background as a
   `LiveBackground` composition source. The media thread renders the live

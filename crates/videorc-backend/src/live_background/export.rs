@@ -29,6 +29,7 @@ use super::sizes::{
     ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size, max_short_side, min_half_short_side,
     pixel_valley_field_size, plasma_sizes, silk_field_size,
 };
+use super::steps::{StepSize, step_plan};
 use crate::protocol::LiveBackgroundId;
 
 fn desktop_shared(file: &str) -> PathBuf {
@@ -72,6 +73,8 @@ fn size_cases() -> Value {
         LiveBackgroundId::DotField,
         LiveBackgroundId::PixelValley,
         LiveBackgroundId::RainyWindow,
+        LiveBackgroundId::Canyon,
+        LiveBackgroundId::Frost,
     ] {
         for output in outputs {
             for (level, name) in [(GuardLevel::Full, "full"), (GuardLevel::Half, "half")] {
@@ -204,6 +207,31 @@ fn pass_entry(pass: super::glsl::LivePass, look: &super::looks::LiveLook) -> Val
     entry
 }
 
+/// A step's size as the JS runner reads it: `[w, h]`, `"view"` or `"quarter"`.
+fn step_size(size: StepSize) -> Value {
+    match size {
+        StepSize::Fixed(width, height) => json!([width, height]),
+        StepSize::View => json!("view"),
+        StepSize::Quarter => json!("quarter"),
+    }
+}
+
+/// The steps of a background that keeps pictures between frames, else null.
+fn steps(id: LiveBackgroundId) -> Value {
+    step_plan(id).map_or(Value::Null, |plan| {
+        json!({
+            "steps": plan.steps.iter().map(|step| json!({
+                "pass": step.pass.key(),
+                "size": step_size(step.size),
+                "kept": step.kept,
+                "reads": step.reads,
+            })).collect::<Vec<_>>(),
+            "last": plan.last.key(),
+            "reads": plan.reads,
+        })
+    })
+}
+
 fn render() -> Value {
     json!({
         "_generated": "By crates/videorc-backend/src/live_background/export.rs. Do not edit.",
@@ -220,6 +248,7 @@ fn render() -> Value {
             "id": css_id(*id),
             "maxShortSide": max_short_side(*id),
             "minHalfShortSide": min_half_short_side(*id),
+            "plan": steps(*id),
             "shaders": passes(*id).iter().map(|pass| (
                 pass.key().to_string(),
                 Value::String(fragment_source(*pass).into_owned()),
