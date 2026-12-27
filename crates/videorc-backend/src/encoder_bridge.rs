@@ -4176,14 +4176,7 @@ pub fn start_synthetic_recording_bridge(
     let byte_len = raw_yuv420p_len(width, height)?;
     #[cfg(unix)]
     let bootstrap_reader = if start_barrier.is_some() {
-        use std::os::unix::fs::OpenOptionsExt;
-        Some(
-            std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&fifo_path)?,
-        )
+        Some(crate::fifo::open_write_end(&fifo_path, true)?)
     } else {
         None
     };
