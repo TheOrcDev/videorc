@@ -313,7 +313,7 @@ mod tests {
             .iter()
             .find(|entry| entry["id"] == "liquid-chrome")
             .expect("Liquid Chrome");
-        assert_eq!(background["soft"], true);
+        assert_eq!(background["maxShortSide"], SOFT_MAX_SHORT_SIDE);
         let passes = background["passes"].as_array().expect("passes");
         assert_eq!(passes.len(), 1, "the backdrop draws one full-screen pass");
         assert_eq!(passes[0]["kind"], "full-screen");
