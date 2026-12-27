@@ -49,6 +49,8 @@ pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
 // These two keep their colours in rows of their own and never read the palette.
 pub const PIXEL_VALLEY: &str = looped_source!(1, "glsl/dice.glsl", "glsl/pixel_valley.frag");
 pub const RAINY_WINDOW: &str = looped_source!(1, "glsl/dice.glsl", "glsl/rainy_window.frag");
+pub const CANYON: &str = looped_source!(4, "glsl/canyon.frag");
+pub const FROST: &str = looped_source!(5, "glsl/frost.frag");
 
 /// A full-screen triangle; every full-screen pass uses it.
 pub const VERTEX: &str = "#version 300 es
@@ -74,7 +76,8 @@ void main() {
 ///   level, as Plasma's does) → `GhostFibersComposite` (scene and up level 0).
 /// - Pixel Valley: `PixelValleyField` (one texel per square) →
 ///   `PixelValleyComposite`.
-/// - The rest, the looped designs included: one pass.
+/// - Canyon and Frost: their list in `steps.rs`.
+/// - The rest, the other looped designs included: one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LivePass {
     SilkField,
@@ -108,6 +111,14 @@ pub enum LivePass {
     PixelValleyField,
     PixelValleyComposite,
     RainyWindow,
+    CanyonFirst,
+    CanyonBounce,
+    CanyonWalls,
+    CanyonShape,
+    Canyon,
+    FrostPaper,
+    FrostFingers,
+    Frost,
 }
 
 /// How a pass's fragments land in its target.
@@ -166,6 +177,12 @@ impl LivePass {
             Self::DotField => LiveBackgroundId::DotField,
             Self::PixelValleyField | Self::PixelValleyComposite => LiveBackgroundId::PixelValley,
             Self::RainyWindow => LiveBackgroundId::RainyWindow,
+            Self::CanyonFirst
+            | Self::CanyonBounce
+            | Self::CanyonWalls
+            | Self::CanyonShape
+            | Self::Canyon => LiveBackgroundId::Canyon,
+            Self::FrostPaper | Self::FrostFingers | Self::Frost => LiveBackgroundId::Frost,
         }
     }
 
@@ -194,7 +211,15 @@ impl LivePass {
             | Self::Smoke
             | Self::Topography
             | Self::DotField
-            | Self::RainyWindow => "main",
+            | Self::RainyWindow
+            | Self::Canyon
+            | Self::Frost => "main",
+            Self::CanyonFirst => "first",
+            Self::CanyonBounce => "bounce",
+            Self::CanyonWalls => "walls",
+            Self::CanyonShape => "shape",
+            Self::FrostPaper => "paper",
+            Self::FrostFingers => "fingers",
             Self::DitherWave => "wave",
             Self::FerrofluidBound => "bound",
             Self::FerrofluidRender => "render",
@@ -243,6 +268,12 @@ impl LivePass {
             Self::GhostFibersDots => Some("VIDEORC_PASS_DOTS"),
             Self::GhostFibersDust => Some("VIDEORC_PASS_DUST"),
             Self::GhostFibersBright => Some("VIDEORC_PASS_BRIGHT"),
+            Self::CanyonFirst => Some("VIDEORC_PASS_FIRST"),
+            Self::CanyonBounce => Some("VIDEORC_PASS_BOUNCE"),
+            Self::CanyonWalls => Some("VIDEORC_PASS_WALLS"),
+            Self::CanyonShape => Some("VIDEORC_PASS_SHAPE"),
+            Self::FrostPaper => Some("VIDEORC_PASS_PAPER"),
+            Self::FrostFingers => Some("VIDEORC_PASS_FINGERS"),
             _ => None,
         }
     }
@@ -286,6 +317,18 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             &[LivePass::PixelValleyField, LivePass::PixelValleyComposite]
         }
         LiveBackgroundId::RainyWindow => &[LivePass::RainyWindow],
+        LiveBackgroundId::Canyon => &[
+            LivePass::CanyonFirst,
+            LivePass::CanyonBounce,
+            LivePass::CanyonWalls,
+            LivePass::CanyonShape,
+            LivePass::Canyon,
+        ],
+        LiveBackgroundId::Frost => &[
+            LivePass::FrostPaper,
+            LivePass::FrostFingers,
+            LivePass::Frost,
+        ],
     }
 }
 
@@ -307,6 +350,8 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::DotField => DOT_FIELD,
         LiveBackgroundId::PixelValley => PIXEL_VALLEY,
         LiveBackgroundId::RainyWindow => RAINY_WINDOW,
+        LiveBackgroundId::Canyon => CANYON,
+        LiveBackgroundId::Frost => FROST,
     }
 }
 
@@ -366,6 +411,7 @@ mod tests {
         for id in &ALL_LIVE_BACKGROUNDS[10..] {
             let source = background_source(*id);
             assert_eq!(source.matches("#version").count(), 1, "{id:?}");
+            // One for each pass, the others cut away by their `#if`.
             assert_eq!(
                 source.matches("void main()").count(),
                 passes(*id).len(),

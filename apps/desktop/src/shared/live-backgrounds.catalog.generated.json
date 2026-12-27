@@ -316,6 +316,28 @@
         }
       ],
       "name": "Rainy Window"
+    },
+    {
+      "id": "canyon",
+      "looks": [
+        {
+          "id": "sandstone",
+          "name": "Sandstone",
+          "posterAssetId": "live-canyon-sandstone"
+        }
+      ],
+      "name": "Canyon"
+    },
+    {
+      "id": "frost",
+      "looks": [
+        {
+          "id": "blue-ice",
+          "name": "Blue Ice",
+          "posterAssetId": "live-frost-blue-ice"
+        }
+      ],
+      "name": "Frost"
     }
   ]
 }

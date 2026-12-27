@@ -13,6 +13,8 @@ import colorBendsOcean from '../assets/backgrounds/live-thumbs/live-color-bends-
 import ditherAmber from '../assets/backgrounds/live-thumbs/live-dither-amber.webp'
 import ditherBlueprint from '../assets/backgrounds/live-thumbs/live-dither-blueprint.webp'
 import ditherClassic from '../assets/backgrounds/live-thumbs/live-dither-classic.webp'
+import canyonSandstone from '../assets/backgrounds/live-thumbs/live-canyon-sandstone.webp'
+import frostBlueIce from '../assets/backgrounds/live-thumbs/live-frost-blue-ice.webp'
 import dotFieldDrumSkin from '../assets/backgrounds/live-thumbs/live-dot-field-drum-skin.webp'
 import dotFieldNightRelief from '../assets/backgrounds/live-thumbs/live-dot-field-night-relief.webp'
 import dotFieldReeds from '../assets/backgrounds/live-thumbs/live-dot-field-reeds.webp'
@@ -113,7 +115,9 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-dot-field-reeds': dotFieldReeds,
   'live-dot-field-drum-skin': dotFieldDrumSkin,
   'live-pixel-valley-dusk': pixelValleyDusk,
-  'live-rainy-window-evening': rainyWindowEvening
+  'live-rainy-window-evening': rainyWindowEvening,
+  'live-canyon-sandstone': canyonSandstone,
+  'live-frost-blue-ice': frostBlueIce
 }
 
 /**

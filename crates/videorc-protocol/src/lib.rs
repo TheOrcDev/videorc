@@ -1161,6 +1161,8 @@ pub enum LiveBackgroundId {
     DotField,
     PixelValley,
     RainyWindow,
+    Canyon,
+    Frost,
 }
 
 /// Calm runs at half the React Bits speed, Normal at the React Bits speed.

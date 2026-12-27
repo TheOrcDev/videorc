@@ -21,7 +21,9 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   topography: 'night-lines',
   'dot-field': 'night-relief',
   'pixel-valley': 'dusk',
-  'rainy-window': 'evening'
+  'rainy-window': 'evening',
+  canyon: 'sandstone',
+  frost: 'blue-ice'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS
