@@ -1,5 +1,6 @@
 # Trial, never merged: the pipe module of the fix, alone in a small crate, on the oldest hosted Mac. No app, no engine build.
-# First without the flag: only the new test may fail. Then as it is: everything passes, twenty times.
+# Without the flag, one test at a time: only the new test may fail. Side by side the held child also copies the neighbour
+# test's pipe, so there the neighbour may fail too (counted, not judged). With the flag, side by side: all pass, 20 of 20.
 name: Trial Mac pipe flag
 on:
   push:
@@ -21,12 +22,27 @@ jobs:
           printf '[package]\nname = "fifo-crate"\nversion = "0.0.0"\nedition = "2024"\n[dependencies]\nlibc = "0.2"\ntracing = "0.1"\n[workspace]\n' > Cargo.toml
           printf '#![allow(dead_code)]\nmod fifo;\n' > src/lib.rs
           N=fifo::tests::a_child_stuck_in_its_start_never_holds_the_fifo_open
+          O=fifo::tests::a_child_spawned_while_writing_never_holds_the_fifo_open
           F="$GITHUB_WORKSPACE/crates/videorc-backend/src/fifo.rs"
           sed 's/= 0x0800_0000;/= 0;/' "$F" > src/fifo.rs; cmp -s "$F" src/fifo.rs && exit 1
-          cargo +1.100.1 test > red.txt 2>&1; red=$?
+          alone=0; beside=0; new=0; passed=0
+          echo "== without the flag, one test at a time, 5 rounds"
+          for i in $(seq 5); do
+            cargo +1.100.1 test -- --test-threads=1 > red.txt 2>&1
+            [ "$(grep -c '\.\.\. FAILED$' red.txt)" = 1 ] && grep -q "^test $N \.\.\. FAILED" red.txt && grep -q 'the reader never saw its end' red.txt && grep -q '^test result: FAILED. 11 passed; 1 failed' red.txt && alone=$((alone + 1)) || tail -40 red.txt
+          done
           grep -E '^test |^test result' red.txt
-          [ "$red" != 0 ] && [ "$(grep -c '\.\.\. FAILED$' red.txt)" = 1 ] && grep -q "^test $N ... FAILED" red.txt && grep -q 'the reader never saw its end' red.txt || { echo "NOT RED AS EXPECTED"; tail -30 red.txt; exit 1; }
-          cp "$F" src/fifo.rs; touch src/fifo.rs; passed=0
-          for i in $(seq 20); do cargo +1.100.1 test > green.txt 2>&1 && grep -q "^test $N ... ok" green.txt && passed=$((passed + 1)) || tail -30 green.txt; done
-          grep -E '^test |^test result' green.txt; echo "rounds passed with the flag: $passed of 20"
-          [ "$passed" = 20 ]
+          echo "== without the flag, side by side, 10 rounds"
+          for i in $(seq 10); do
+            cargo +1.100.1 test > side.txt 2>&1
+            grep -q "^test $N \.\.\. FAILED" side.txt && new=$((new + 1)); grep -q "^test $O \.\.\. FAILED" side.txt && beside=$((beside + 1))
+            grep '\.\.\. FAILED$' side.txt | grep -v -e "$N" -e "$O"
+          done
+          echo "== with the flag, side by side, 20 rounds"
+          cp "$F" src/fifo.rs; touch src/fifo.rs
+          for i in $(seq 20); do cargo +1.100.1 test > green.txt 2>&1 && grep -q "^test $N \.\.\. ok" green.txt && grep -q '^test result: ok. 12 passed; 0 failed' green.txt && passed=$((passed + 1)) || tail -40 green.txt; done
+          grep -E '^test |^test result' green.txt
+          echo "RESULT without the flag, one at a time: only the new test failed in $alone of 5"
+          echo "RESULT without the flag, side by side: new test failed in $new of 10, neighbour in $beside of 10"
+          echo "RESULT with the flag, side by side: all passed in $passed of 20"
+          [ "$alone" = 5 ] && [ "$passed" = 20 ]
