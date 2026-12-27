@@ -770,7 +770,8 @@ float3 clothAt(float2 p, Cloth cloth, Drift drift)
     {
         float big = drift.first.x + dot(from, drift.first.yz) * k * 0.2;
         float small = drift.second.x + dot(from, drift.second.yz) * k * 0.43;
-        float bump = tanh(1.5 * (2.5 * big + 0.8 * small + 0.1));
+        // The same as tanh of half of it.
+        float bump = 1.0 - 2.0 / (exp(3.0 * (2.5 * big + 0.8 * small + 0.1)) + 1.0);
         h = 0.5 + 0.5 * bump;
         slope = 0.75 * (1.0 - bump * bump) * k * (0.5 * drift.first.yz + 0.344 * drift.second.yz);
     }
