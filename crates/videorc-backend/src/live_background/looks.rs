@@ -486,8 +486,8 @@ fn plasma_wave(id: &'static str, name: &'static str, props: PlasmaWave) -> LiveL
             ],
             [props.dir2, props.bend1, props.bend2, props.thickness],
             // Exposure is React Bits' 2.4 × brightness ÷ range (range = 1 on
-            // float targets). Grain changes every frame, so Videorc sets it
-            // to 0 (a stream would spend bits on it).
+            // float targets). Its grain changes every frame, so the port
+            // leaves it out (a stream would spend bits on it).
             [props.core, 2.4 * props.brightness, props.glow, 0.0],
             with(linear(hex(props.color1)), 1.0),
             with(linear(hex(props.color2)), 0.0),
