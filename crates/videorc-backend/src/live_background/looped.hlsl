@@ -122,20 +122,21 @@ float3 noiseSlope(float2 p, uint seed, float2 spin)
     float2 cell = floor(p);
     float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    // How fast `w` itself changes.
+    float2 ease = f * (1.0 - f);
+    ease = 30.0 * ease * ease;
     Corners corners = cornersOf(cell, seed, spin);
-    float2 a = corners.a;
-    float2 b = corners.b;
-    float2 c = corners.c;
-    float2 d = corners.d;
-    float va = dot(a, f);
-    float vb = dot(b, f - float2(1.0, 0.0));
-    float vc = dot(c, f - float2(0.0, 1.0));
-    float vd = dot(d, f - float2(1.0, 1.0));
-    float twist = va - vb - vc + vd;
-    float2 slope = a + w.x * (b - a) + w.y * (c - a) + w.x * w.y * (a - b - c + d)
-        + dw * (w.yx * twist + float2(vb, vc) - va);
-    return float3(va + w.x * (vb - va) + w.y * (vc - va) + w.x * w.y * twist, slope);
+    float a = dot(corners.a, f);
+    float b = dot(corners.b, f - float2(1.0, 0.0));
+    float c = dot(corners.c, f - float2(0.0, 1.0));
+    float d = dot(corners.d, f - float2(1.0, 1.0));
+    float below = lerp(a, b, w.x);
+    float above = lerp(c, d, w.x);
+    // The product rule: the corners' slopes mixed as their heights are, and the
+    // heights as far as the mixing moves.
+    float2 slope = lerp(lerp(corners.a, corners.b, w.x), lerp(corners.c, corners.d, w.x), w.y);
+    slope += ease * float2(lerp(b - a, d - c, w.y), above - below);
+    return float3(lerp(below, above, w.y), slope);
 }
 
 /** OKLab (Bjorn Ottosson, https://bottosson.github.io/posts/oklab/) to linear light. */
@@ -385,27 +386,24 @@ Bend noiseBend(float2 p, uint seed, float2 spin)
     float2 cell = floor(p);
     float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-    float2 ddw = 60.0 * f * (f * (2.0 * f - 3.0) + 1.0);
+    // How fast `w` changes, and how fast that changes.
+    float2 ease = f * (1.0 - f);
+    float2 bow = 60.0 * ease * (1.0 - 2.0 * f);
+    ease = 30.0 * ease * ease;
     Corners corners = cornersOf(cell, seed, spin);
-    float2 a = corners.a;
-    float2 b = corners.b;
-    float2 c = corners.c;
-    float2 d = corners.d;
-    float va = dot(a, f);
-    float vb = dot(b, f - float2(1.0, 0.0));
-    float vc = dot(c, f - float2(0.0, 1.0));
-    float vd = dot(d, f - float2(1.0, 1.0));
-    float twist = va - vb - vc + vd;
-    float2 lean = a - b - c + d;
-    float2 rest = w.yx * twist + float2(vb, vc) - va;
-    float2 alongX = b - a + w.y * lean;
-    float2 alongY = c - a + w.x * lean;
+    float a = dot(corners.a, f);
+    float b = dot(corners.b, f - float2(1.0, 0.0));
+    float c = dot(corners.c, f - float2(0.0, 1.0));
+    float d = dot(corners.d, f - float2(1.0, 1.0));
+    // From the left corners to the right ones, and from the lower to the upper ones.
+    float2 climb = float2(lerp(b - a, d - c, w.y), lerp(c - a, d - b, w.x));
+    float2 toRight = lerp(corners.b - corners.a, corners.d - corners.c, w.y);
+    float2 toTop = lerp(corners.c - corners.a, corners.d - corners.b, w.x);
     Bend bend = (Bend)0;
-    bend.slope = a + w.x * (b - a) + w.y * alongY + dw * rest;
+    bend.slope = lerp(lerp(corners.a, corners.b, w.x), lerp(corners.c, corners.d, w.x), w.y) + ease * climb;
     bend.change = float3(
-        2.0 * dw * float2(alongX.x, alongY.y) + ddw * rest,
-        dw.y * alongY.x + dw.x * alongX.y + dw.x * dw.y * twist);
+        2.0 * ease * float2(toRight.x, toTop.y) + bow * climb,
+        ease.x * toRight.y + ease.y * toTop.x + ease.x * ease.y * ((d - c) - (b - a)));
     return bend;
 }
 

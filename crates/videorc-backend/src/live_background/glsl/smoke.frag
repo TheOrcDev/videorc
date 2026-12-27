@@ -14,27 +14,24 @@ Bend noiseBend(vec2 p, uint seed, vec2 spin) {
   vec2 cell = floor(p);
   vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  vec2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-  vec2 ddw = 60.0 * f * (f * (2.0 * f - 3.0) + 1.0);
+  // How fast `w` changes, and how fast that changes.
+  vec2 ease = f * (1.0 - f);
+  vec2 bow = 60.0 * ease * (1.0 - 2.0 * f);
+  ease = 30.0 * ease * ease;
   Corners corners = cornersOf(cell, seed, spin);
-  vec2 a = corners.a;
-  vec2 b = corners.b;
-  vec2 c = corners.c;
-  vec2 d = corners.d;
-  float va = dot(a, f);
-  float vb = dot(b, f - vec2(1.0, 0.0));
-  float vc = dot(c, f - vec2(0.0, 1.0));
-  float vd = dot(d, f - vec2(1.0, 1.0));
-  float twist = va - vb - vc + vd;
-  vec2 lean = a - b - c + d;
-  vec2 rest = w.yx * twist + vec2(vb, vc) - va;
-  vec2 alongX = b - a + w.y * lean;
-  vec2 alongY = c - a + w.x * lean;
+  float a = dot(corners.a, f);
+  float b = dot(corners.b, f - vec2(1.0, 0.0));
+  float c = dot(corners.c, f - vec2(0.0, 1.0));
+  float d = dot(corners.d, f - vec2(1.0, 1.0));
+  // From the left corners to the right ones, and from the lower to the upper ones.
+  vec2 climb = vec2(mix(b - a, d - c, w.y), mix(c - a, d - b, w.x));
+  vec2 toRight = mix(corners.b - corners.a, corners.d - corners.c, w.y);
+  vec2 toTop = mix(corners.c - corners.a, corners.d - corners.b, w.x);
   Bend bend;
-  bend.slope = a + w.x * (b - a) + w.y * alongY + dw * rest;
+  bend.slope = mix(mix(corners.a, corners.b, w.x), mix(corners.c, corners.d, w.x), w.y) + ease * climb;
   bend.change = vec3(
-    2.0 * dw * vec2(alongX.x, alongY.y) + ddw * rest,
-    dw.y * alongY.x + dw.x * alongX.y + dw.x * dw.y * twist);
+    2.0 * ease * vec2(toRight.x, toTop.y) + bow * climb,
+    ease.x * toRight.y + ease.y * toTop.x + ease.x * ease.y * ((d - c) - (b - a)));
   return bend;
 }
 
