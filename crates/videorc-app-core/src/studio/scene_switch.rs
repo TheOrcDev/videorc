@@ -490,6 +490,9 @@ pub(super) struct SwitchCore {
     /// The press of the Show that is opening the screen's capture, while the
     /// scene still hides it.
     pub(super) screen_opening: Option<u64>,
+    /// The screen was shown or hidden while a start waited, which takes care
+    /// of its capture only if it goes on.
+    pub(super) screen_changed_in_start: bool,
     /// The latest switch refusal in the streamer's words, by the intent it
     /// answered, so a caller that asked can say why (#2491: Images).
     last_refusal: Option<(u64, SwitchRefusal)>,

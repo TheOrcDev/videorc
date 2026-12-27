@@ -86,6 +86,9 @@ struct Script {
     /// W133: a capture that starts answers this many times without a picture
     /// (`preview.screen.status` after the start).
     screen_pictures_missing: usize,
+    /// What the screen's capture says it is, on Linux "starting" for as long
+    /// as the share dialog is open.
+    screen_state: Option<PreviewScreenState>,
     /// Every `screen.protectedWindows.set`, and whether it fails.
     protected_windows: Vec<Value>,
     protected_windows_fail: bool,
@@ -824,6 +827,9 @@ impl StudioBackend for Scripted {
             "preview.screen.status" => {
                 script.calls.push(method.to_string());
                 let mut status = screen_status(true);
+                if let Some(state) = &script.screen_state {
+                    status.state = state.clone();
+                }
                 script.screen_pictures_missing = script.screen_pictures_missing.saturating_sub(1);
                 if script.screen_pictures_missing > 0 {
                     status.frames_captured = 0;
@@ -939,6 +945,9 @@ impl StudioBackend for Scripted {
         let reused = !script.screen_starts.is_empty();
         script.screen_starts.push(params);
         let mut status = screen_status(reused);
+        if let Some(state) = &script.screen_state {
+            status.state = state.clone();
+        }
         if script.screen_pictures_missing > 0 {
             status.frames_captured = 0;
         }
@@ -6121,6 +6130,130 @@ async fn a_show_whose_capture_fails_asks_for_it_once() {
         screen_calls(&backend),
         ["preview.screen.start", "scene.source.visibility.update"]
     );
+}
+
+/// A Show whose capture waits for an answer in the Linux share dialog.
+async fn show_with_a_share_dialog_open() -> (
+    Arc<Scripted>,
+    Arc<Studio<Scripted>>,
+    tokio::task::JoinHandle<bool>,
+) {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    backend.with(|script| script.screen_state = Some(PreviewScreenState::Starting));
+    let showing = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, true).await }
+    });
+    until_count(&backend, "preview.screen.status", 2).await;
+    assert_eq!(backend.count("scene.source.visibility.update"), 0);
+    (backend, studio, showing)
+}
+
+/// W133: the share dialog answered, or closed without a choice, which is not
+/// asked again.
+#[tokio::test]
+async fn a_show_waits_for_the_share_dialog_and_asks_once() {
+    for (answer, starts) in [
+        (PreviewScreenState::Live, 2),
+        (PreviewScreenState::Failed, 1),
+    ] {
+        let (backend, _studio, showing) = show_with_a_share_dialog_open().await;
+        backend.with(|script| script.screen_state = Some(answer.clone()));
+        assert!(showing.await.unwrap());
+        assert_eq!(backend.count("scene.source.visibility.update"), 1);
+        assert_eq!(backend.count("preview.screen.start"), starts, "{answer:?}");
+    }
+}
+
+/// W133: Record never waits for the share dialog of a Show before it.
+#[tokio::test]
+async fn a_start_does_not_wait_for_the_share_dialog_of_a_show() {
+    let (backend, studio, showing) = show_with_a_share_dialog_open().await;
+    let started = tokio::time::timeout(std::time::Duration::from_secs(2), studio.start_recording())
+        .await
+        .expect("the start goes on");
+    assert_eq!(started, StartOutcome::Started);
+    assert!(showing.await.unwrap());
+    let script = backend.script.lock().unwrap();
+    let layout = serde_json::to_value(&script.started_with[0].layout).unwrap();
+    assert_eq!(layout["sourceVisibility"]["capture"], json!(true));
+}
+
+/// W133: a Hide, or Screen Off, while the share dialog is open ends the Show
+/// and its capture.
+#[tokio::test]
+async fn hide_and_screen_off_end_a_show_behind_the_share_dialog() {
+    use videorc_app_core::studio::source_selection::SourceKind;
+    for off in [false, true] {
+        let (backend, studio, showing) = show_with_a_share_dialog_open().await;
+        if off {
+            studio
+                .select_source_device(SourceKind::Capture, None)
+                .await
+                .expect("Off lands");
+        } else {
+            assert!(studio.set_source_visible(SCENE_SCREEN, false).await);
+        }
+        let shown = tokio::time::timeout(std::time::Duration::from_secs(2), showing)
+            .await
+            .expect("the Show ends")
+            .unwrap();
+        assert!(!shown, "off: {off}");
+        assert_eq!(backend.count("preview.screen.start"), 1, "off: {off}");
+        assert!(backend.count("preview.screen.stop") >= 1, "off: {off}");
+        assert_eq!(
+            backend.count("scene.source.visibility.update"),
+            usize::from(!off)
+        );
+    }
+}
+
+/// W133: another scene while the share dialog is open ends the Show.
+#[tokio::test]
+async fn another_scene_ends_a_show_behind_the_share_dialog() {
+    let (backend, studio, showing) = show_with_a_share_dialog_open().await;
+    assert!(apply(&studio, "default-camera-only").await);
+    let shown = tokio::time::timeout(std::time::Duration::from_secs(2), showing)
+        .await
+        .expect("the Show ends")
+        .unwrap();
+    assert!(!shown);
+    assert_eq!(backend.count("scene.source.visibility.update"), 0);
+}
+
+/// W133: the screen shown or hidden while a Record still waits, which then
+/// ends without a recording: its capture follows the scene.
+#[tokio::test]
+async fn a_start_that_ends_leaves_the_capture_the_scene_asks_for() {
+    for show in [true, false] {
+        let config = if show {
+            hidden_screen_config()
+        } else {
+            capture_config_with_camera()
+        };
+        let (backend, studio) = studio_with_a_screen(config).await;
+        backend.with(|script| script.last_session_finishing = true);
+        let starting = tokio::spawn({
+            let studio = studio.clone();
+            async move { studio.start_recording().await }
+        });
+        eventually("Record shows it is starting", || {
+            studio.snapshot().session.status.state == RecordingState::Starting
+        })
+        .await;
+        assert!(studio.set_source_visible(SCENE_SCREEN, show).await);
+        assert_eq!(screen_calls(&backend), ["scene.source.visibility.update"]);
+        studio.request_stop(StopOrigin::Button).await;
+        assert_eq!(starting.await.unwrap(), StartOutcome::Cancelled);
+        assert_eq!(
+            screen_calls(&backend).last().unwrap(),
+            if show {
+                "preview.screen.start"
+            } else {
+                "preview.screen.stop"
+            }
+        );
+    }
 }
 
 /// W162: Record pressed while a Hide is on its way starts with the screen

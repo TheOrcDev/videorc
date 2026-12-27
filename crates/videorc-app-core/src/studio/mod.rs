@@ -3298,6 +3298,7 @@ impl<B: StudioBackend> Studio<B> {
         drop(scene_hold);
         drop(clear);
         answer.send_replace(Some(outcome.clone()));
+        self.settle_screen_after_start(&outcome).await;
         outcome
     }
 

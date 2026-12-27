@@ -32,7 +32,7 @@ use super::settings::{SettingWrite, keys};
 use super::source_selection::{
     PICK_SCREEN_AGAIN, SourceKind, SourceStandIn, WINDOWS_SCREEN_GONE, source_stand_in,
 };
-use super::{Connection, Inner, Studio, StudioBackend};
+use super::{Connection, Inner, StartOutcome, Studio, StudioBackend};
 use crate::cameras::options::{box_id, camera_reset_patch, patch_for_camera, patch_for_main};
 use crate::client::RpcError;
 use crate::editor::inspector::copy::VISIBILITY_LOCK_REASON;
@@ -332,6 +332,8 @@ enum ScreenOpened {
     NotAsked,
     Open,
     Failed,
+    /// It was opened, and is not wanted any more.
+    GaveWay,
 }
 
 /// `screen_opening` for as long as its Show runs, also when it is dropped.
@@ -1172,6 +1174,13 @@ impl<B: StudioBackend> Studio<B> {
                         .description(screen_gone_line(&stand_in))
                         .finish(),
                 )]);
+                // A Show before this one may be opening a capture; it has
+                // given way to this press.
+                if let Some(press) =
+                    press.filter(|_| self.lock().scenes.switch.screen_opening.is_some())
+                {
+                    self.end_capture_of_hidden_screen(press).await;
+                }
                 return false;
             }
         }
@@ -1188,7 +1197,7 @@ impl<B: StudioBackend> Studio<B> {
                 .change_source_visible(source_id, visible, Some(turn))
                 .await;
             if !hidden {
-                self.end_capture_no_show_wants(press).await;
+                self.end_capture_of_hidden_screen(press).await;
             }
             return hidden;
         }
@@ -1202,8 +1211,8 @@ impl<B: StudioBackend> Studio<B> {
             studio: self,
             press,
         };
-        let opened = self.open_screen_to_show(press).await;
-        let shown = self.lock().scenes.on_stream == scene_before && {
+        let opened = self.open_screen_to_show(press, &scene_before).await;
+        let shown = opened != ScreenOpened::GaveWay && {
             let turn = ScreenTurn {
                 press,
                 showing: Some(showing),
@@ -1213,18 +1222,27 @@ impl<B: StudioBackend> Studio<B> {
                 .await
         };
         drop(opening);
-        if !shown && opened != ScreenOpened::NotAsked {
-            self.end_capture_no_show_wants(press).await;
+        if !shown {
+            self.end_capture_of_hidden_screen(press).await;
         }
         shown
     }
 
     /// After a Show or Hide that changed nothing: a capture opened for a
     /// screen that is still hidden ends. A newer press sees to its own.
-    async fn end_capture_no_show_wants(&self, press: u64) {
+    async fn end_capture_of_hidden_screen(&self, press: u64) {
         let _one_at_a_time = self.exclusion_lock.lock().await;
         if self.lock().scenes.switch.screen_press == press {
             self.end_capture_when_off().await;
+        }
+    }
+
+    /// A start left the capture of a screen shown or hidden meanwhile to its
+    /// recording. When nothing started, the scene decides about it.
+    pub(super) async fn settle_screen_after_start(&self, outcome: &StartOutcome) {
+        let changed = std::mem::take(&mut self.lock().scenes.switch.screen_changed_in_start);
+        if changed && *outcome != StartOutcome::Started {
+            self.start_picked_screen_capture().await;
         }
     }
 
@@ -1232,8 +1250,10 @@ impl<B: StudioBackend> Studio<B> {
     /// first picture: as long as it is starting (a share dialog waits for a
     /// person), and [`SCREEN_FIRST_PICTURE_WAIT`] once it runs, because a
     /// window that stands still may send none. Nothing opens beside a
-    /// recording or stream, or after a newer press.
-    async fn open_screen_to_show(&self, press: u64) -> ScreenOpened {
+    /// recording or stream. A start pressed meanwhile never waits for a
+    /// person here: it gets the screen as it is. The Show gives way to a newer
+    /// press, another scene and Screen Off.
+    async fn open_screen_to_show(&self, press: u64, scene_before: &Option<String>) -> ScreenOpened {
         let answer = {
             let _one_at_a_time = self.exclusion_lock.lock().await;
             drop(self.screen_stop_lock.lock().await);
@@ -1277,8 +1297,19 @@ impl<B: StudioBackend> Studio<B> {
                 _ => return ScreenOpened::Failed,
             }
             tokio::time::sleep(SCREEN_FIRST_PICTURE_POLL).await;
-            if self.lock().scenes.switch.screen_press != press {
-                return ScreenOpened::Open;
+            {
+                let mut guard = self.lock();
+                let inner = &mut *guard;
+                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+                if inner.scenes.switch.screen_press != press
+                    || inner.scenes.on_stream != *scene_before
+                    || super::picked_screen_params(inner).is_none()
+                {
+                    return ScreenOpened::GaveWay;
+                }
+                if inner.session.start_pending() {
+                    return ScreenOpened::Open;
+                }
             }
             let answer = self
                 .backend
@@ -1405,7 +1436,9 @@ impl<B: StudioBackend> Studio<B> {
         let captured = async {
             // One that just failed is not asked for again: on Linux that
             // would bring the share dialog back.
-            if is_screen && !capture_failed {
+            if is_screen && self.session_holds_captures() {
+                self.lock().scenes.switch.screen_changed_in_start = true;
+            } else if is_screen && !capture_failed {
                 self.start_picked_screen_capture().await;
             }
         };
