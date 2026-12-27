@@ -14072,6 +14072,7 @@ fn publish_compositor_frame(
                         live.tick.frame_interval,
                         inputs,
                         &editor_chrome,
+                        stream_output.is_none() && source_iso_output.is_none(),
                         &mut bytes,
                     ) {
                         LinuxGlComposeOutcome::Composed(output) => {
@@ -14102,8 +14103,9 @@ fn publish_compositor_frame(
                             compositor_fallback_reason = Some(reason.to_string());
                         }
                         LinuxGlComposeOutcome::UseCpu => {}
-                        LinuxGlComposeOutcome::NotYet => {
-                            nothing_yet = true;
+                        outcome @ (LinuxGlComposeOutcome::NotYet | LinuxGlComposeOutcome::Held) => {
+                            // A picture that is held counts as repeated and late.
+                            nothing_yet = matches!(outcome, LinuxGlComposeOutcome::NotYet);
                             retain_previous_native_frame = true;
                             // Whoever asked for a picture gets the next one.
                             render_cache
@@ -23892,7 +23894,9 @@ mod tests {
                     LinuxGlComposeOutcome::Fallback(reason) => {
                         panic!("eligible GLES scene fell back: {reason} ({slot:?})")
                     }
-                    LinuxGlComposeOutcome::UseCpu | LinuxGlComposeOutcome::NotYet => {}
+                    LinuxGlComposeOutcome::UseCpu
+                    | LinuxGlComposeOutcome::NotYet
+                    | LinuxGlComposeOutcome::Held => {}
                 }
                 if let Some(reason) = slot.off_reason() {
                     eprintln!("SKIP Linux scene parity: {reason:?}");
@@ -23914,7 +23918,7 @@ mod tests {
             bytes: &mut Vec<u8>,
         ) -> LinuxGlComposeOutcome {
             let interval = Duration::from_secs(1);
-            try_linux_gl_compose(slot, Instant::now(), interval, inputs, chrome, bytes)
+            try_linux_gl_compose(slot, Instant::now(), interval, inputs, chrome, false, bytes)
         }
 
         const SHOWN: crate::screen_privacy::ScreenPrivacyView =

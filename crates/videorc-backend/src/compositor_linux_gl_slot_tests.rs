@@ -214,6 +214,10 @@ struct Loop {
     canvas: (u32, u32),
     /// A recording or stream takes the pictures.
     records: bool,
+    /// Separate files or a second picture for a stream are drawn too.
+    more_outputs: bool,
+    /// The screen's capture is gone.
+    screen_gone: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -224,6 +228,8 @@ enum Drawn {
     Fallback,
     /// No picture yet.
     Nothing,
+    /// The last picture stays.
+    Held,
 }
 
 impl Loop {
@@ -262,6 +268,8 @@ impl Loop {
             chrome: Vec::new(),
             canvas: CANVAS,
             records: false,
+            more_outputs: false,
+            screen_gone: false,
         }
     }
 
@@ -312,7 +320,7 @@ impl Loop {
             self.records,
             self.privacy,
             [Some(&self.screen_key), None],
-            Some(&self.screen),
+            (!self.screen_gone).then_some(&self.screen),
             None,
         );
     }
@@ -332,6 +340,7 @@ impl Loop {
             FRAME,
             inputs,
             &self.chrome,
+            !self.more_outputs,
             &mut bytes,
         );
         let drawn = match outcome {
@@ -340,6 +349,7 @@ impl Loop {
                 return Drawn::Chip;
             }
             LinuxGlComposeOutcome::NotYet => return Drawn::Nothing,
+            LinuxGlComposeOutcome::Held => return Drawn::Held,
             LinuxGlComposeOutcome::UseCpu => Drawn::Processor,
             LinuxGlComposeOutcome::Fallback(reason) => {
                 assert!(reason.contains("GLES"), "{reason}");
@@ -1285,6 +1295,223 @@ fn a_processor_that_does_not_keep_up_brings_the_chip_into_a_recording() {
     assert_eq!(run.tick_drawn_in(slow), Drawn::Processor);
     run.bench.answer_opening(Ok(()));
     assert_eq!(run.tick_drawn_in(slow), Drawn::Chip);
+}
+
+/// What the processor needs for a picture with a green screen.
+const GREEN: Duration = ms(110);
+
+/// A recording with a plain camera on the processor. The chip was not ready in
+/// time, but is well: it needs 75 ms for a picture with a green screen.
+fn a_plain_recording() -> Loop {
+    let mut run = green_screen();
+    run.records = true;
+    run.scene.layout.camera_chroma_key_enabled = false;
+    run.bench.chip().practice_takes = ms(20);
+    stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+    run.bench.answer_opening(Ok(()));
+    stays_on_the_processor(&mut run, ms(3_000));
+    run.bench.chip().practice_takes = ms(75);
+    run
+}
+
+/// The green screen is switched on, and the last picture stays.
+fn a_held_picture() -> Loop {
+    let mut run = a_plain_recording();
+    run.scene.layout.camera_chroma_key_enabled = true;
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Held);
+    run
+}
+
+#[track_caller]
+fn never_held_again(run: &mut Loop) {
+    for _ in 0..60 {
+        assert_ne!(run.tick_drawn_in(GREEN), Drawn::Held);
+    }
+}
+
+#[test]
+fn the_last_picture_stays_until_the_chip_draws_the_green_screen() {
+    let mut run = a_plain_recording();
+    let before = run.bench.chip().practices.len();
+    run.scene.layout.camera_chroma_key_enabled = true;
+    // 75 ms are three ticks; no picture of the processor's is among them.
+    for _ in 0..3 {
+        assert_eq!(run.tick_drawn_in(GREEN), Drawn::Held);
+    }
+    for _ in 0..30 {
+        assert_eq!(run.tick_drawn_in(GREEN), Drawn::Chip);
+    }
+    assert_eq!(run.bench.chip().practices.len() - before, 1);
+    assert_eq!(run.bench.opened(), 1);
+}
+
+#[test]
+fn a_hold_ends_when_the_chip_is_slow_silent_or_lost() {
+    // It needs longer than its proof may take: the processor draws at the end
+    // of the hold, and the chip proves itself as ever.
+    let mut run = a_plain_recording();
+    run.bench.chip().practice_takes = ms(120);
+    run.scene.layout.camera_chroma_key_enabled = true;
+    let held = (0..20).take_while(|_| run.tick_drawn_in(ms(300)) == Drawn::Held);
+    assert_eq!(held.count(), 4);
+    never_held_again(&mut run);
+
+    // It says nothing at all.
+    let mut run = a_plain_recording();
+    run.bench.chip().silent = true;
+    run.scene.layout.camera_chroma_key_enabled = true;
+    let since = run.now;
+    while run.tick_drawn_in(GREEN) == Drawn::Held {}
+    let stood = run.now - since;
+    assert!(stood >= HOLD && stood < HOLD + FRAME * 2, "{stood:?}");
+    never_held_again(&mut run);
+
+    // It is lost.
+    let mut run = a_held_picture();
+    run.slot.lose_the_driver(run.now);
+    run.slot.comes_back = false;
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Fallback);
+    never_held_again(&mut run);
+
+    // It turns the scene down.
+    let mut run = a_plain_recording();
+    run.bench.chip().rejects = true;
+    run.scene.layout.camera_chroma_key_enabled = true;
+    let held = (0..20).take_while(|_| run.tick_drawn_in(GREEN) == Drawn::Held);
+    assert!(held.count() <= 3);
+    never_held_again(&mut run);
+}
+
+/// Hide screen is a promise: the picture from before the press must not stay
+/// for one tick more, whenever the press comes.
+#[test]
+fn no_held_picture_outlives_a_hide_screen_press() {
+    type Edge = fn(&mut Loop);
+    let hide: Edge = |run| {
+        run.privacy.hidden = true;
+        run.privacy.span += 1;
+    };
+    // Pressed and shown again within one tick: only the span tells.
+    let hide_and_show: Edge = |run| run.privacy.span += 1;
+    let other_screen: Edge = |run| run.screen_key = SourceKey::screen("screen-2");
+    let screen_gone: Edge = |run| run.screen_gone = true;
+    for (name, edge) in [
+        ("hide", hide),
+        ("hide and show", hide_and_show),
+        ("another screen", other_screen),
+        ("no screen", screen_gone),
+    ] {
+        // In every tick of the hold. After two more the practice picture is
+        // there: that tick would have brought the chip in.
+        for held in 0..=2 {
+            for silent in [false, true] {
+                let mut run = a_plain_recording();
+                run.bench.chip().silent = silent;
+                run.scene.layout.camera_chroma_key_enabled = true;
+                for _ in 0..=held {
+                    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Held);
+                }
+                let old = run.slot.seen().1;
+                edge(&mut run);
+                assert_eq!(
+                    run.tick_drawn_in(GREEN),
+                    Drawn::Processor,
+                    "{name}, tick {held}, silent {silent}"
+                );
+                never_held_again(&mut run);
+                // What the chip drew before the press brings it in no more.
+                let chip = run.bench.chip();
+                assert!(chip.pictures.iter().all(|generation| *generation > old));
+            }
+        }
+        // In the tick of the green screen itself.
+        let mut run = a_plain_recording();
+        run.scene.layout.camera_chroma_key_enabled = true;
+        edge(&mut run);
+        assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor, "{name}");
+        never_held_again(&mut run);
+    }
+
+    // Pressed in a tick that draws nothing: the last picture is from before it
+    // when the green screen comes, and is not held.
+    let mut run = a_plain_recording();
+    hide(&mut run);
+    run.tick_without_a_picture();
+    run.scene.layout.camera_chroma_key_enabled = true;
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor);
+    never_held_again(&mut run);
+}
+
+#[test]
+fn only_a_green_screen_and_nothing_else_holds_the_last_picture() {
+    // Another picture at the same time, or while it is held.
+    type Change = fn(&mut Loop);
+    let mirrored: Change = |run| run.scene.layout.camera_mirror = !run.scene.layout.camera_mirror;
+    let canvas: Change = |run| run.canvas = (32, 16);
+    let screen_only: Change =
+        |run| run.scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+    for change in [mirrored, canvas, screen_only] {
+        let mut run = a_plain_recording();
+        run.scene.layout.camera_chroma_key_enabled = true;
+        change(&mut run);
+        assert_ne!(run.tick_drawn_in(GREEN), Drawn::Held);
+        never_held_again(&mut run);
+
+        let mut run = a_held_picture();
+        change(&mut run);
+        assert_ne!(run.tick_drawn_in(GREEN), Drawn::Held);
+        never_held_again(&mut run);
+    }
+
+    // It is switched off again, and on once more.
+    let mut run = a_held_picture();
+    for green_screen in [false, true] {
+        run.scene.layout.camera_chroma_key_enabled = green_screen;
+        assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor);
+    }
+    never_held_again(&mut run);
+
+    // Something is on top for one tick: that is another picture.
+    let mut run = a_held_picture();
+    run.chrome = something_on_top();
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor);
+    run.chrome.clear();
+    never_held_again(&mut run);
+    // The last picture had something on top that is gone now.
+    let mut run = a_plain_recording();
+    run.chrome = something_on_top();
+    assert_eq!(run.tick(), Drawn::Processor);
+    run.chrome.clear();
+    run.scene.layout.camera_chroma_key_enabled = true;
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor);
+    never_held_again(&mut run);
+}
+
+#[test]
+fn a_hold_needs_a_chip_that_was_well_and_no_other_output() {
+    // Separate files, or a second picture for a stream.
+    let mut run = a_plain_recording();
+    run.more_outputs = true;
+    run.scene.layout.camera_chroma_key_enabled = true;
+    assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor);
+    never_held_again(&mut run);
+
+    // A chip that has not answered yet, and one that was slow.
+    for slow in [None, Some(ms(70)), Some(ms(200))] {
+        let mut run = green_screen();
+        run.records = true;
+        run.scene.layout.camera_chroma_key_enabled = false;
+        stays_on_the_processor(&mut run, FIRST_MOMENT * 2);
+        if let Some(slow) = slow {
+            run.bench.chip().practice_takes = slow;
+            run.bench.answer_opening(Ok(()));
+            stays_on_the_processor(&mut run, ms(3_000));
+            run.bench.chip().practice_takes = ms(20);
+        }
+        run.scene.layout.camera_chroma_key_enabled = true;
+        assert_eq!(run.tick_drawn_in(GREEN), Drawn::Processor, "{slow:?}");
+        never_held_again(&mut run);
+    }
 }
 
 fn something_on_top() -> Vec<ChromeQuad> {
