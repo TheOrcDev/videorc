@@ -69,7 +69,7 @@ impl BusyClock {
     fn enter_at(&self, now: Instant) {
         let mut inner = self.lock();
         inner.users += 1;
-        inner.since.get_or_insert(now);
+        inner.since = Some(now);
     }
 
     fn leave_at(&self, now: Instant) {
@@ -134,7 +134,8 @@ impl CommandClock {
             .forgiven
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        elapsed.saturating_sub(forgiven.look(busy_for, captures))
+        let _ = forgiven.look(busy_for, captures);
+        elapsed
     }
 }
 
@@ -166,6 +167,9 @@ impl Forgiven {
             self.idle += more;
         }
         self.total += more;
+        if !captures {
+            self.total = self.total.min(IDLE_DATABASE_WAIT);
+        }
         self.total
     }
 }
@@ -182,7 +186,7 @@ fn capture_runs(state: &AppState) -> bool {
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().status(),
         // Somebody works on it right now. Only database time is forgiven, so
         // a wrong "yes" costs a wedged engine nothing but this look.
-        Err(TryLockError::WouldBlock) => return true,
+        Err(TryLockError::WouldBlock) => return false,
     };
     status.room_activity().is_some()
 }

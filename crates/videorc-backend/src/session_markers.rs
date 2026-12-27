@@ -436,60 +436,52 @@ fn marker_replay(
     }
 }
 
-/// Where on the capture's timeline a press lands, or why it can't.
-async fn press_on_timeline(
-    state: &AppState,
-    session_id: &str,
-) -> std::result::Result<f64, MarkerError> {
-    let recording = state.recording.lock().await;
-    let active = recording
-        .as_ref()
-        .filter(|active| !active.stop_requested)
-        .ok_or_else(|| {
-            refused(
-                "marker-session-unavailable",
-                "Start a recording or livestream before making a marker.",
-            )
-        })?;
-    if active.session_id != session_id {
-        return Err(refused(
-            "stale-session",
-            "That recording or livestream is no longer active.",
-        ));
-    }
-    if state.process_shutdown_requested() {
-        return Err(refused(
-            "session-stopping",
-            "The session is stopping; no new marker was saved.",
-        ));
-    }
-    Ok(active.capture_elapsed_seconds())
-}
-
 pub async fn create_manual(
     state: &AppState,
     params: CreateMarkerParams,
 ) -> std::result::Result<SessionMarker, MarkerError> {
     let params = normalize_create(params)?;
-    // The moment first, then the disk. A slow save can take many seconds: the
-    // marker keeps the time of its press, and nobody else (Stop, the status,
-    // a scene change) waits for the recording slot meanwhile.
-    let (marker, inserted) = match press_on_timeline(state, &params.session_id).await {
-        Ok(at_seconds) => {
-            state
-                .database
-                .insert_marker(&params, ClipMarkSource::Manual, at_seconds)?
-        }
-        // A repeat of a press that was saved is answered after the capture's
-        // end too.
-        Err(refusal) => match state
-            .database
-            .marker_replay(&params, ClipMarkSource::Manual)?
-        {
-            Some(marker) => (marker, false),
-            None => return Err(refusal),
-        },
-    };
+    if let Some(marker) = state
+        .database
+        .marker_replay(&params, ClipMarkSource::Manual)?
+    {
+        return Ok(marker);
+    }
+    let status = crate::current_recording_status(state).await;
+    if !matches!(
+        status.state,
+        crate::protocol::RecordingState::Recording | crate::protocol::RecordingState::Streaming
+    ) {
+        return Err(refused(
+            "marker-session-unavailable",
+            "Start a recording or livestream before making a marker.",
+        ));
+    }
+    let recording = state.recording.lock().await;
+    let active = recording.as_ref().ok_or_else(|| {
+        refused(
+            "no-active-session",
+            "No recording or livestream is running.",
+        )
+    })?;
+    if active.session_id != params.session_id {
+        return Err(refused(
+            "stale-session",
+            "That recording or livestream is no longer active.",
+        ));
+    }
+    if active.stop_requested || state.process_shutdown_requested() {
+        return Err(refused(
+            "session-stopping",
+            "The session is stopping; no new marker was saved.",
+        ));
+    }
+    let (marker, inserted) = state.database.insert_marker(
+        &params,
+        ClipMarkSource::Manual,
+        active.capture_elapsed_seconds(),
+    )?;
+    drop(recording);
     if inserted {
         state.emit_event("session.marker.created", marker.clone())
     }
