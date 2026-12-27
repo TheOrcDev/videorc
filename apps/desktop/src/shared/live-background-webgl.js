@@ -58,7 +58,7 @@
     dither: true,
     ferrofluid: true,
     'ghost-fibers': true,
-    horizon: true,
+    veils: true,
     smoke: true,
     topography: true,
     'dot-field': true
@@ -76,7 +76,10 @@
     // null draws at full size.
     var maxShortSide = background && background.maxShortSide
     var scale = maxShortSide ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
-    if (level === 'half') scale *= 0.5
+    if (level === 'half') {
+      var shortest = ((background && background.minHalfShortSide) || 0) / Math.min(width, height)
+      scale = Math.max(scale * 0.5, Math.min(shortest, scale))
+    }
     return [Math.max(16, roundHalfUp(width * scale)), Math.max(16, roundHalfUp(height * scale))]
   }
 

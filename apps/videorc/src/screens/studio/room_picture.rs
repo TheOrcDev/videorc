@@ -194,7 +194,7 @@ mod tests {
                 .expect("the page draws it")
                 .is_none()
         );
-        let background = live("horizon", "orbit");
+        let background = live("veils", "cold-veil");
         let still = encode_working_background_picture(&background, nowhere)
             .expect("the still is bundled")
             .expect("a picture");

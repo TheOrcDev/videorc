@@ -115,7 +115,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
       'dither',
       'ferrofluid',
       'ghost-fibers',
-      'horizon',
+      'veils',
       'smoke',
       'topography',
       'dot-field'

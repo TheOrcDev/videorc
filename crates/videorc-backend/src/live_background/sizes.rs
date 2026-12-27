@@ -19,7 +19,7 @@ pub const FERROFLUID_MAX_SHORT_SIDE: f64 = 810.0;
 ///
 /// A new background aims at Liquid Chrome's cost and may not go over the
 /// dearest one there is. The looped designs' cost goes with their pixels, so
-/// each one has its own limit. Smoke and Horizon's glow are soft enough to be
+/// each one has its own limit. Smoke and Veils are soft enough to be
 /// drawn up a lot. Line Waves' lines and Dither's per-pixel cells are always
 /// drawn at full size, Topography's lines and Dot Field's marks up to 1152.
 pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
@@ -27,9 +27,19 @@ pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
         LiveBackgroundId::LineWaves | LiveBackgroundId::Dither => None,
         LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1152.0),
         LiveBackgroundId::Ferrofluid => Some(FERROFLUID_MAX_SHORT_SIDE),
-        LiveBackgroundId::Horizon => Some(810.0),
+        LiveBackgroundId::Veils => Some(432.0),
         LiveBackgroundId::Smoke => Some(384.0),
         _ => Some(SOFT_MAX_SHORT_SIDE),
+    }
+}
+
+/// The shortest short side the guard's Half level may bring a background to,
+/// `None` for no limit. Half of Veils' own size shows steps on its bright
+/// edges.
+pub fn min_half_short_side(id: LiveBackgroundId) -> Option<f64> {
+    match id {
+        LiveBackgroundId::Veils => Some(270.0),
+        _ => None,
     }
 }
 
@@ -58,13 +68,15 @@ pub const FERROFLUID_BOUND_CELL: f64 = 1.0;
 pub const GHOST_FIBERS_BLOOM_LEVELS: usize = 5;
 
 /// The background's full internal size for an output (`view`): the output's
-/// own, or up to its [`max_short_side`]. The guard's Half level halves it.
+/// own, or up to its [`max_short_side`]. The guard's Half level halves it, but
+/// not below [`min_half_short_side`].
 pub fn internal_size(id: LiveBackgroundId, output: (u32, u32), level: GuardLevel) -> (u32, u32) {
     let (width, height) = (f64::from(output.0.max(1)), f64::from(output.1.max(1)));
     let mut scale =
         max_short_side(id).map_or(1.0, |longest| (longest / width.min(height)).min(1.0));
     if level == GuardLevel::Half {
-        scale *= 0.5;
+        let shortest = min_half_short_side(id).map_or(0.0, |side| side / width.min(height));
+        scale = (scale * 0.5).max(shortest.min(scale));
     }
     let side = |value: f64| ((value * scale).round() as u32).max(16);
     (side(width), side(height))
@@ -291,7 +303,7 @@ mod tests {
         for (id, size) in [
             (LiveBackgroundId::Topography, (2048, 1152)),
             (LiveBackgroundId::DotField, (2048, 1152)),
-            (LiveBackgroundId::Horizon, (1440, 810)),
+            (LiveBackgroundId::Veils, (768, 432)),
             (LiveBackgroundId::Smoke, (683, 384)),
         ] {
             assert_eq!(
@@ -305,6 +317,16 @@ mod tests {
                 "{id:?} upright"
             );
         }
+    }
+
+    #[test]
+    fn half_size_stops_where_a_background_would_show_steps() {
+        let half = |id, output| internal_size(id, output, GuardLevel::Half);
+        assert_eq!(half(LiveBackgroundId::Veils, (1920, 1080)), (480, 270));
+        assert_eq!(half(LiveBackgroundId::Veils, (2160, 3840)), (270, 480));
+        // A small output is never drawn larger than itself.
+        assert_eq!(half(LiveBackgroundId::Veils, (320, 180)), (320, 180));
+        assert_eq!(half(LiveBackgroundId::Smoke, (1920, 1080)), (341, 192));
     }
 
     #[test]

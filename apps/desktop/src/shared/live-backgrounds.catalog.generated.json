@@ -212,25 +212,25 @@
       "name": "Ghost Fibers"
     },
     {
-      "id": "horizon",
+      "id": "veils",
       "looks": [
         {
-          "id": "silver-line",
-          "name": "Silver Line",
-          "posterAssetId": "live-horizon-silver-line"
+          "id": "cold-veil",
+          "name": "Cold Veil",
+          "posterAssetId": "live-veils-cold-veil"
         },
         {
-          "id": "orbit",
-          "name": "Orbit",
-          "posterAssetId": "live-horizon-orbit"
+          "id": "ember",
+          "name": "Ember",
+          "posterAssetId": "live-veils-ember"
         },
         {
-          "id": "coal-edge",
-          "name": "Coal Edge",
-          "posterAssetId": "live-horizon-coal-edge"
+          "id": "paper",
+          "name": "Paper",
+          "posterAssetId": "live-veils-paper"
         }
       ],
-      "name": "Horizon"
+      "name": "Veils"
     },
     {
       "id": "smoke",

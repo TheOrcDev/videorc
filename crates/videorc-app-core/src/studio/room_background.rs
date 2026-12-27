@@ -669,11 +669,11 @@ mod tests {
     #[test]
     fn a_live_background_the_page_cannot_draw_goes_as_the_picture_it_got() {
         let background = json!({
-            "assetId": "live-horizon-orbit",
+            "assetId": "live-veils-cold-veil",
             "width": 100,
             "height": 50,
             "mime": "image/webp",
-            "live": { "id": "horizon", "look": "orbit", "motion": "calm" }
+            "live": { "id": "veils", "look": "cold-veil", "motion": "calm" }
         });
         assert!(!room_draws_live(&background));
         assert!(room_draws_live(&json!({ "live": { "id": "silk" } })));

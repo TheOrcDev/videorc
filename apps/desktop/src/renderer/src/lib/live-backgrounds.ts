@@ -22,9 +22,6 @@ import ferrofluidStudio from '../assets/backgrounds/live-thumbs/live-ferrofluid-
 import ghostFibersEmber from '../assets/backgrounds/live-thumbs/live-ghost-fibers-ember.webp'
 import ghostFibersFiber from '../assets/backgrounds/live-thumbs/live-ghost-fibers-fiber.webp'
 import ghostFibersViolet from '../assets/backgrounds/live-thumbs/live-ghost-fibers-violet.webp'
-import horizonCoalEdge from '../assets/backgrounds/live-thumbs/live-horizon-coal-edge.webp'
-import horizonOrbit from '../assets/backgrounds/live-thumbs/live-horizon-orbit.webp'
-import horizonSilverLine from '../assets/backgrounds/live-thumbs/live-horizon-silver-line.webp'
 import lineWavesAurora from '../assets/backgrounds/live-thumbs/live-line-waves-aurora.webp'
 import lineWavesGold from '../assets/backgrounds/live-thumbs/live-line-waves-gold.webp'
 import lineWavesSilk from '../assets/backgrounds/live-thumbs/live-line-waves-silk.webp'
@@ -46,6 +43,9 @@ import smokeWisps from '../assets/backgrounds/live-thumbs/live-smoke-wisps.webp'
 import topographyGraphite from '../assets/backgrounds/live-thumbs/live-topography-graphite.webp'
 import topographyGuideGlow from '../assets/backgrounds/live-thumbs/live-topography-guide-glow.webp'
 import topographyNightLines from '../assets/backgrounds/live-thumbs/live-topography-night-lines.webp'
+import veilsColdVeil from '../assets/backgrounds/live-thumbs/live-veils-cold-veil.webp'
+import veilsEmber from '../assets/backgrounds/live-thumbs/live-veils-ember.webp'
+import veilsPaper from '../assets/backgrounds/live-thumbs/live-veils-paper.webp'
 
 import type { LiveBackgroundStillReason } from '@/lib/backend'
 import {
@@ -98,9 +98,9 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-ghost-fibers-violet': ghostFibersViolet,
   'live-ghost-fibers-fiber': ghostFibersFiber,
   'live-ghost-fibers-ember': ghostFibersEmber,
-  'live-horizon-silver-line': horizonSilverLine,
-  'live-horizon-orbit': horizonOrbit,
-  'live-horizon-coal-edge': horizonCoalEdge,
+  'live-veils-cold-veil': veilsColdVeil,
+  'live-veils-ember': veilsEmber,
+  'live-veils-paper': veilsPaper,
   'live-smoke-wisps': smokeWisps,
   'live-smoke-low-fog': smokeLowFog,
   'live-smoke-incense': smokeIncense,

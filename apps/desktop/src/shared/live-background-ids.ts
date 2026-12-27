@@ -16,7 +16,7 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   dither: 'classic',
   ferrofluid: 'studio',
   'ghost-fibers': 'violet',
-  horizon: 'silver-line',
+  veils: 'cold-veil',
   smoke: 'wisps',
   topography: 'night-lines',
   'dot-field': 'night-relief'
@@ -48,6 +48,21 @@ export function livePosterAssetId(id: LiveBackgroundId, look: string): string {
 /** The poster's file in the bundled backgrounds folder. */
 export function livePosterFileName(id: LiveBackgroundId, look: string): string {
   return `${livePosterAssetId(id, look)}.webp`
+}
+
+/**
+ * The looks of Horizon, which shipped in 0.40.3 only, and what stands in for
+ * each: a scene that has one keeps its other settings and never notices.
+ */
+const RETIRED_POSTERS: Readonly<Record<string, string>> = {
+  'live-horizon-silver-line': 'live-smoke-wisps',
+  'live-horizon-orbit': 'live-veils-cold-veil',
+  'live-horizon-coal-edge': 'live-veils-ember'
+}
+
+/** A stored asset id, or its stand-in when it names a live background that is gone. */
+export function currentPosterAssetId(assetId: string): string {
+  return Object.hasOwn(RETIRED_POSTERS, assetId) ? RETIRED_POSTERS[assetId] : assetId
 }
 
 /** Splits a poster asset id back into its background and look, or null. */

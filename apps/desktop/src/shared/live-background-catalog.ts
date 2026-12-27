@@ -112,12 +112,12 @@ export const LIVE_BACKGROUND_CATALOG: readonly LiveBackgroundEntry[] = [
     ]
   },
   {
-    id: 'horizon',
-    name: 'Horizon',
+    id: 'veils',
+    name: 'Veils',
     looks: [
-      { id: 'silver-line', name: 'Silver Line' },
-      { id: 'orbit', name: 'Orbit' },
-      { id: 'coal-edge', name: 'Coal Edge' }
+      { id: 'cold-veil', name: 'Cold Veil' },
+      { id: 'ember', name: 'Ember' },
+      { id: 'paper', name: 'Paper' }
     ]
   },
   {

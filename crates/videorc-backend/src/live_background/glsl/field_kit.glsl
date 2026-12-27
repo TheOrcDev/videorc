@@ -1,4 +1,4 @@
-// Shared by Horizon, Smoke, Topography and Dot Field:
+// Shared by Veils, Smoke, Topography and Dot Field:
 // `glsl.rs` puts these lines before each of their files, after the version
 // line and a `#define STOPS`.
 //
@@ -123,20 +123,21 @@ vec3 noiseSlope(vec2 p, uint seed, vec2 spin) {
   vec2 cell = floor(p);
   vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  vec2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  // How fast `w` itself changes.
+  vec2 ease = f * (1.0 - f);
+  ease = 30.0 * ease * ease;
   Corners corners = cornersOf(cell, seed, spin);
-  vec2 a = corners.a;
-  vec2 b = corners.b;
-  vec2 c = corners.c;
-  vec2 d = corners.d;
-  float va = dot(a, f);
-  float vb = dot(b, f - vec2(1.0, 0.0));
-  float vc = dot(c, f - vec2(0.0, 1.0));
-  float vd = dot(d, f - vec2(1.0, 1.0));
-  float twist = va - vb - vc + vd;
-  vec2 slope = a + w.x * (b - a) + w.y * (c - a) + w.x * w.y * (a - b - c + d)
-    + dw * (w.yx * twist + vec2(vb, vc) - va);
-  return vec3(va + w.x * (vb - va) + w.y * (vc - va) + w.x * w.y * twist, slope);
+  float a = dot(corners.a, f);
+  float b = dot(corners.b, f - vec2(1.0, 0.0));
+  float c = dot(corners.c, f - vec2(0.0, 1.0));
+  float d = dot(corners.d, f - vec2(1.0, 1.0));
+  float below = mix(a, b, w.x);
+  float above = mix(c, d, w.x);
+  // The product rule: the corners' slopes mixed as their heights are, and the
+  // heights as far as the mixing moves.
+  vec2 slope = mix(mix(corners.a, corners.b, w.x), mix(corners.c, corners.d, w.x), w.y);
+  slope += ease * vec2(mix(b - a, d - c, w.y), above - below);
+  return vec3(mix(below, above, w.y), slope);
 }
 
 /** OKLab (Bjorn Ottosson, https://bottosson.github.io/posts/oklab/) to linear light. */
