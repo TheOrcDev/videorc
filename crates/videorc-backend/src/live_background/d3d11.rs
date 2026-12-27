@@ -2047,7 +2047,7 @@ mod tests {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: the output is initialized local storage.
             unsafe { texture.GetDesc(&mut desc) };
-            // Ferrofluid renders at most 810 on its short side.
+            // Ferrofluid, Horizon and Smoke render smaller than 1080p.
             let size = internal_size(id, (1920, 1080), GuardLevel::Full);
             assert_eq!((desc.Width, desc.Height), size, "{id:?}");
             let frame_bytes = u64::from(size.0) * u64::from(size.1) * 4;

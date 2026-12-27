@@ -299,6 +299,11 @@ mod tests {
                 size,
                 "{id:?}"
             );
+            assert_eq!(
+                internal_size(id, (2160, 3840), GuardLevel::Full),
+                (size.1, size.0),
+                "{id:?} upright"
+            );
         }
     }
 

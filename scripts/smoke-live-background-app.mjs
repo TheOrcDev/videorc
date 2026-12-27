@@ -109,8 +109,8 @@ const CASES = (
     'ghost-fibers:1080p60',
     'ghost-fibers:2160p30+stream1080p30',
     'dither:2160p30+stream1080p30',
-    // One recording each, and Dot Field's marks drawn from a 4K frame into
-    // the 1080p stream.
+    // One recording each, and Dot Field's marks from the 4K recording's
+    // frame (2048 × 1152) into the 1080p stream.
     'horizon:1080p30',
     'smoke:1080p30',
     'topography:1080p30',

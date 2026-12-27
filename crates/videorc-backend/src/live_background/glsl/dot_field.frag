@@ -138,8 +138,8 @@ void main() {
   vec2 nearRow = floor(row + 0.5);
   vec2 farRow = nearRow + step(nearRow, row) * 2.0 - 1.0;
   for (int i = 0; i < (one ? 2 : 3); i++) {
-    // The far place in the nearer column comes last.
-    bool second = one ? false : i == 1 || (i == 2 && right > 0.5);
+    // The third is the nearer one of the two far places.
+    bool second = one ? false : i == 1 || (i == 2 && right > 2.0 * abs(row.x - nearRow.x));
     float x = column + (second ? 1.0 : 0.0);
     float shift = second ? 0.5 - odd : odd;
     float y = shift + (second ? (i == 2 ? farRow.y : nearRow.y) : (i > 0 ? farRow.x : nearRow.x));
