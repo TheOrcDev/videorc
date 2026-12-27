@@ -43,7 +43,7 @@ use super::looks::{LiveLook, UNIFORM_VEC4_COUNT, Uniforms, ferrofluid_look_camer
 use super::runtime::{CpuLiveFrame, LiveBackgroundBoard, LiveBackgroundFrameInput};
 use super::sizes::{
     beams_field_size, dither_field_size, ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size,
-    plasma_sizes, silk_field_size,
+    pixel_valley_field_size, plasma_sizes, silk_field_size,
 };
 use crate::linux_vaapi::{ProbeQuarantine, QuarantineEntry, RenderNodeCandidate};
 use crate::protocol::{
@@ -903,7 +903,7 @@ struct TargetKind {
 }
 
 impl TargetKind {
-    /// The live frame, the pack target.
+    /// The live frame, the pack target, Pixel Valley's landscape.
     const BYTE: Self = Self {
         float: false,
         mipmapped: false,
@@ -1398,6 +1398,32 @@ impl GlState {
                     "frame",
                     &packed(view),
                     Some("dither-field"),
+                    None,
+                )?;
+            },
+            LiveBackgroundId::PixelValley => unsafe {
+                let squares = pixel_valley_field_size(view);
+                self.target(gl, "valley-field", squares, TargetKind::BYTE, id)?;
+                let field = ProgramKey::Pass(LivePass::PixelValleyField);
+                self.pass(
+                    gl,
+                    field,
+                    FULL,
+                    id,
+                    "valley-field",
+                    &packed(squares),
+                    None,
+                    None,
+                )?;
+                let composite = ProgramKey::Pass(LivePass::PixelValleyComposite);
+                self.pass(
+                    gl,
+                    composite,
+                    FULL,
+                    id,
+                    "frame",
+                    &packed(view),
+                    Some("valley-field"),
                     None,
                 )?;
             },

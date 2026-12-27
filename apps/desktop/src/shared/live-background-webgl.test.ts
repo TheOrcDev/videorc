@@ -30,6 +30,7 @@ type Render = {
     internal: { id: string; output: number[]; level: string; view: number[] }[]
     plasma: { view: number[]; coarse: number[]; fine: number[]; down: number[][] }[]
     silkField: { view: number[]; field: number[] }[]
+    pixelValleyField: { view: number[]; field: number[] }[]
     beamsField: { view: number[]; field: number[] }[]
     dither: { view: number[]; look: string; cell: number; field: number[] }[]
     ferrofluid: {
@@ -80,6 +81,7 @@ type Runner = {
     view: number[]
   ) => { coarse: number[]; fine: number[]; down: number[][] }
   beamsFieldSize: (render: unknown, view: number[]) => number[]
+  pixelValleyFieldSize: (view: number[]) => number[]
   ditherCell: (view: number[], pixelSize: number) => number
   ditherFieldSize: (view: number[], pixelSize: number) => number[]
   ferrofluidGrid: (
@@ -303,6 +305,10 @@ describe('live background WebGL runner (plan 194 S5)', () => {
   })
 
   it('sizes the new scratch exactly like the backend', () => {
+    expect(render.sizeCases.pixelValleyField.length).toBeGreaterThan(0)
+    for (const entry of render.sizeCases.pixelValleyField) {
+      expect(runner.pixelValleyFieldSize(entry.view)).toStrictEqual(entry.field)
+    }
     expect(render.sizeCases.beamsField.length).toBeGreaterThan(0)
     for (const entry of render.sizeCases.beamsField) {
       expect(runner.beamsFieldSize(render, entry.view)).toStrictEqual(entry.field)

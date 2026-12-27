@@ -1,6 +1,6 @@
 //! Live backgrounds (plans 190 and 194): shaders behind the screen and camera,
-//! on every platform. Ten come from React Bits; Veils, Smoke, Topography
-//! and Dot Field each draw one pass that repeats.
+//! on every platform. Ten come from React Bits; Veils, Smoke, Topography,
+//! Dot Field, Pixel Valley and Rainy Window each repeat without a seam.
 //!
 //! A live background is a bundled picture with a shader attached. The scene's
 //! `EffectiveSceneBackground.asset_id` names the look's poster
@@ -75,7 +75,8 @@ pub use runtime::{
 #[allow(unused_imports)]
 pub use sizes::{
     FerrofluidGrid, PlasmaSizes, beams_field_size, dither_cell, dither_field_size, ferrofluid_grid,
-    ghost_fibers_bloom_sizes, internal_size, plasma_sizes, silk_field_size,
+    ghost_fibers_bloom_sizes, internal_size, pixel_valley_field_size, plasma_sizes,
+    silk_field_size,
 };
 
 use crate::protocol::{LiveBackgroundSpec, LiveBackgroundStillReason};

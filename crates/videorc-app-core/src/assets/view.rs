@@ -136,6 +136,8 @@ pub fn live_background_name(id: &str) -> &'static str {
         "smoke" => "Smoke",
         "topography" => "Topography",
         "dot-field" => "Dot Field",
+        "pixel-valley" => "Pixel Valley",
+        "rainy-window" => "Rainy Window",
         _ => "Live",
     }
 }
@@ -216,6 +218,8 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
             ("reeds", "Reeds"),
             ("drum-skin", "Drum Skin"),
         ],
+        "pixel-valley" => &[("dusk", "Dusk")],
+        "rainy-window" => &[("evening", "Evening")],
         _ => &[],
     }
 }
@@ -574,6 +578,11 @@ mod tests {
         assert_eq!(
             live_background_label("ghost-fibers", "fiber"),
             "Ghost Fibers · Fiber Optic"
+        );
+        // A single look needs no name beside it.
+        assert_eq!(
+            live_background_label("pixel-valley", "dusk"),
+            "Pixel Valley"
         );
         assert_eq!(
             live_background_shown_look("silk", "midnight"),

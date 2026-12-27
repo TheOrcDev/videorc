@@ -82,6 +82,8 @@ const THUMBS: &[(&str, &str, &[u8])] = &[
     thumb!("dot-field", "night-relief"),
     thumb!("dot-field", "reeds"),
     thumb!("dot-field", "drum-skin"),
+    thumb!("pixel-valley", "dusk"),
+    thumb!("rainy-window", "evening"),
 ];
 
 /// The app icon (`assets/videorc-logo.png`).

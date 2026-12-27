@@ -19,7 +19,9 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   veils: 'cold-veil',
   smoke: 'wisps',
   topography: 'night-lines',
-  'dot-field': 'night-relief'
+  'dot-field': 'night-relief',
+  'pixel-valley': 'dusk',
+  'rainy-window': 'evening'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS

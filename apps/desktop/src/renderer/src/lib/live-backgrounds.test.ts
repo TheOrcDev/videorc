@@ -59,7 +59,9 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'veils',
       'smoke',
       'topography',
-      'dot-field'
+      'dot-field',
+      'pixel-valley',
+      'rainy-window'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)
     expect(LIVE_BACKGROUND_SETUP.at(-1)?.id).toBe('ghost-fibers')

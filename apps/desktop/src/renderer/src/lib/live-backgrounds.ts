@@ -28,9 +28,11 @@ import lineWavesSilk from '../assets/backgrounds/live-thumbs/live-line-waves-sil
 import liquidChromeGold from '../assets/backgrounds/live-thumbs/live-liquid-chrome-gold.webp'
 import liquidChromeMercury from '../assets/backgrounds/live-thumbs/live-liquid-chrome-mercury.webp'
 import liquidChromePolished from '../assets/backgrounds/live-thumbs/live-liquid-chrome-polished.webp'
+import pixelValleyDusk from '../assets/backgrounds/live-thumbs/live-pixel-valley-dusk.webp'
 import plasmaWaveEmber from '../assets/backgrounds/live-thumbs/live-plasma-wave-ember.webp'
 import plasmaWaveGlacier from '../assets/backgrounds/live-thumbs/live-plasma-wave-glacier.webp'
 import plasmaWavePlasma from '../assets/backgrounds/live-thumbs/live-plasma-wave-plasma.webp'
+import rainyWindowEvening from '../assets/backgrounds/live-thumbs/live-rainy-window-evening.webp'
 import sideRaysMoonlight from '../assets/backgrounds/live-thumbs/live-side-rays-moonlight.webp'
 import sideRaysSpotlight from '../assets/backgrounds/live-thumbs/live-side-rays-spotlight.webp'
 import sideRaysSunbeam from '../assets/backgrounds/live-thumbs/live-side-rays-sunbeam.webp'
@@ -109,7 +111,9 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-topography-graphite': topographyGraphite,
   'live-dot-field-night-relief': dotFieldNightRelief,
   'live-dot-field-reeds': dotFieldReeds,
-  'live-dot-field-drum-skin': dotFieldDrumSkin
+  'live-dot-field-drum-skin': dotFieldDrumSkin,
+  'live-pixel-valley-dusk': pixelValleyDusk,
+  'live-rainy-window-evening': rainyWindowEvening
 }
 
 /**

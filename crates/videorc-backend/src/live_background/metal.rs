@@ -55,8 +55,8 @@ use super::glsl::LivePass;
 use super::{
     GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard, LiveLook,
     PassBlend, PassKind, Uniforms, beams_field_size, dither_field_size, ferrofluid_grid,
-    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, plasma_sizes, silk_field_size,
-    uniforms,
+    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, pixel_valley_field_size,
+    plasma_sizes, silk_field_size, uniforms,
 };
 use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
@@ -144,6 +144,9 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::Smoke => "smoke_main",
         LivePass::Topography => "topography_main",
         LivePass::DotField => "dot_field_main",
+        LivePass::PixelValleyField => "pixel_valley_field",
+        LivePass::PixelValleyComposite => "pixel_valley_composite",
+        LivePass::RainyWindow => "rainy_window_main",
     }
 }
 
@@ -176,7 +179,10 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::Veils
         | LivePass::Smoke
         | LivePass::Topography
-        | LivePass::DotField => FRAME_FORMAT,
+        | LivePass::DotField
+        | LivePass::PixelValleyField
+        | LivePass::PixelValleyComposite
+        | LivePass::RainyWindow => FRAME_FORMAT,
     }
 }
 
@@ -238,6 +244,10 @@ enum Scratch {
     Dither {
         /// One texel per cell.
         wave: Retained<MetalTexture>,
+    },
+    PixelValley {
+        /// One texel per square.
+        field: Retained<MetalTexture>,
     },
     Ferrofluid {
         field: Retained<MetalTexture>,
@@ -558,6 +568,23 @@ impl LiveBackgroundMetalRenderer {
                     &frame,
                     &uniforms(look, view, view, phase, dim),
                     &[&wave],
+                )?;
+            }
+            Scratch::PixelValley { field } => {
+                let squares = pixel_valley_field_size(view);
+                self.encode(
+                    &command_buffer,
+                    LivePass::PixelValleyField,
+                    &field,
+                    &uniforms(look, squares, view, phase, dim),
+                    &[],
+                )?;
+                self.encode(
+                    &command_buffer,
+                    LivePass::PixelValleyComposite,
+                    &frame,
+                    &uniforms(look, view, view, phase, dim),
+                    &[&field],
                 )?;
             }
             Scratch::Ferrofluid { field, bound } => {
@@ -896,6 +923,11 @@ impl LiveBackgroundMetalRenderer {
                 bytes += wave.allocatedSize() as u64;
                 Scratch::Dither { wave }
             }
+            LiveBackgroundId::PixelValley => {
+                let field = self.texture(FRAME_FORMAT, pixel_valley_field_size(view), false)?;
+                bytes += field.allocatedSize() as u64;
+                Scratch::PixelValley { field }
+            }
             LiveBackgroundId::Ferrofluid => {
                 let grid = ferrofluid_grid(&ferrofluid_look_camera(look), view);
                 let field = self.texture(FERROFLUID_GRID_FORMAT, grid.size, false)?;
@@ -929,7 +961,8 @@ impl LiveBackgroundMetalRenderer {
             | LiveBackgroundId::Veils
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
-            | LiveBackgroundId::DotField => Scratch::None,
+            | LiveBackgroundId::DotField
+            | LiveBackgroundId::RainyWindow => Scratch::None,
         };
         self.targets = Some(Targets {
             id,
@@ -1755,7 +1788,8 @@ mod tests {
         assert_eq!(board.snapshot().2, 0);
     }
 
-    /// The looped designs: one pipeline each and nothing but the live frame,
+    /// The looped designs: a pipeline for each pass and, but for Pixel Valley's
+    /// landscape, nothing but the live frame,
     /// the same picture for the same phase, another one half a loop later,
     /// and the first one again when the loop is over, also after a day.
     #[test]
@@ -1767,8 +1801,10 @@ mod tests {
             .into_iter()
             .filter(|id| looks(*id)[0].period > 0.0)
             .collect::<Vec<_>>();
-        assert_eq!(looped.len(), 4);
-        for (index, id) in looped.into_iter().enumerate() {
+        assert_eq!(looped.len(), 6);
+        let mut pipelines = 0;
+        for id in looped {
+            pipelines += passes(id).len() as u32;
             let look = &looks(id)[0];
             let mut read = |phase: f64| {
                 let frame = renderer
@@ -1782,8 +1818,9 @@ mod tests {
                     })
                     .expect("renders");
                 let (programs, bytes) = renderer.resources();
-                assert_eq!(programs, index as u32 + 1, "{id:?}");
-                assert_eq!(bytes, frame_bytes(&renderer), "{id:?}: only the live frame");
+                assert_eq!(programs, pipelines, "{id:?}");
+                let scratch = bytes - frame_bytes(&renderer);
+                assert_eq!(scratch > 0, id == LiveBackgroundId::PixelValley, "{id:?}");
                 renderer.read_frame_bgra(&frame).unwrap()
             };
             let period = look.period;
