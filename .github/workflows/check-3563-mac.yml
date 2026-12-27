@@ -1,0 +1,62 @@
+# Never merged: #3563 on a hosted Mac. A copy of the published 0.40.3 app gets
+# this branch's programs; its helper refuses an unsigned update, and the app
+# must say so once. A feed on 127.0.0.1, isolated profiles, no secrets.
+name: Check the Mac update message
+on:
+  push:
+    branches: [check/3563-mac-kept]
+permissions:
+  contents: read
+jobs:
+  kept:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Fast build profile, as CI's sentinel
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n[profile.dev.package.videorc-backend]\nopt-level = 0\n' >> "$HOME/.cargo/config.toml"
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: The published 0.40.3 app
+        run: |
+          mkdir -p "$RUNNER_TEMP/dmg" "$RUNNER_TEMP/base"
+          curl -fsSL -o "$RUNNER_TEMP/dmg/v.dmg" "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.40.3/Videorc-0.40.3-mac-arm64.dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg/m" "$RUNNER_TEMP/dmg/v.dmg"
+          ditto "$RUNNER_TEMP/dmg/m/Videorc.app" "$RUNNER_TEMP/base/Videorc.app"
+          hdiutil detach "$RUNNER_TEMP/dmg/m"
+          plutil -p "$RUNNER_TEMP/base/Videorc.app/Contents/Info.plist" | grep -E 'Executable|ShortVersion|Identifier'
+      - name: Build the app and its engine
+        run: |
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          cargo build --locked -p videorc-app --bin Videorc
+          ls -l target/debug/Videorc target/debug/videorc-backend
+      - name: The update message, once
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/kept
+        run: node scripts/smoke-gpui-updater.mjs --app "$RUNNER_TEMP/base/Videorc.app" --build target/debug --scenario kept
+      - name: The other cases of the same check
+        if: always()
+        env:
+          VIDEORC_SMOKE_OUTPUT_DIR: ${{ runner.temp }}/all
+        run: node scripts/smoke-gpui-updater.mjs --app "$RUNNER_TEMP/base/Videorc.app" --build target/debug
+      - name: What the app and the helper wrote
+        if: always()
+        run: |
+          find "$RUNNER_TEMP/kept" -name report.json -o -name app.log -o -name 'last-install*' | while read -r f; do echo "== $f"; tail -40 "$f"; done
