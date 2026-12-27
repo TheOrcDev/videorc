@@ -199,9 +199,10 @@ use tokio::sync::{Notify, broadcast, watch};
 use videorc_protocol::streaming::StreamingSettings;
 use videorc_protocol::{
     ClipMarkedEvent, LayoutSettings, OutputSettings, PreviewScreenStartParams, PreviewScreenState,
-    RecordingFinalizationEvent, RecordingState, RecordingStatus, ReplaySaveFailedEvent,
-    ReplaySavedEvent, ReplayStateEvent, SessionDetailListParams, SessionListParams, SessionPurpose,
-    SessionStopParams, SourceSelection, StartSessionParams, VideoSettings,
+    PreviewScreenStatus, RecordingFinalizationEvent, RecordingState, RecordingStatus,
+    ReplaySaveFailedEvent, ReplaySavedEvent, ReplayStateEvent, SessionDetailListParams,
+    SessionListParams, SessionPurpose, SessionStopParams, SourceSelection, StartSessionParams,
+    VideoSettings,
 };
 
 use videorc_protocol::ui_settings::{UiSettingsGetParams, UiSettingsSnapshot};
