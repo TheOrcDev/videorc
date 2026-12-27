@@ -1,0 +1,28 @@
+# Never merged: can a reader on a Mac miss the close of a pipe that got no data?
+# Only pipes in a temp folder; no app, camera, microphone or screen.
+name: Check pipes on a hosted Mac
+on:
+  push:
+    branches: [check/fifo-probe]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [calm, busy]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: FFmpeg
+        run: command -v ffmpeg || HOMEBREW_NO_AUTO_UPDATE=1 brew install --quiet ffmpeg | tail -2
+      - name: Probe
+        run: |
+          sw_vers; sysctl -n hw.ncpu; ffmpeg -version | head -1
+          if [ "${{ matrix.load }}" = busy ]; then for i in 1 2 3 4 5 6; do (while :; do :; done) & done; fi
+          bash scripts/check-fifo/fifo_probe.sh 400 | sed 's/^/PROBE /'
+          uptime; kill $(jobs -p) 2>/dev/null || true
