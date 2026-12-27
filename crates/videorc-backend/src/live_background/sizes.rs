@@ -17,11 +17,11 @@ pub const FERROFLUID_MAX_SHORT_SIDE: f64 = 810.0;
 
 /// The longest short side a background renders at, `None` for full size.
 ///
-/// A new background may cost no more than Liquid Chrome. The looped designs'
-/// cost goes with their pixels, so each one's own limit holds it there: smoke and
-/// a glow show no detail that a smaller frame would lose. Line
-/// Waves' lines and Dither's per-pixel cells are always drawn at full size,
-/// Topography's lines and Dot Field's marks up to 1152.
+/// A new background aims at Liquid Chrome's cost and may not go over the
+/// dearest one there is. The looped designs' cost goes with their pixels, so
+/// each one has its own limit. Smoke and Horizon's glow are soft enough to be
+/// drawn up a lot. Line Waves' lines and Dither's per-pixel cells are always
+/// drawn at full size, Topography's lines and Dot Field's marks up to 1152.
 pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
     match id {
         LiveBackgroundId::LineWaves | LiveBackgroundId::Dither => None,
@@ -353,7 +353,7 @@ mod tests {
         );
         assert_eq!(
             internal_size(ferrofluid, (1920, 1080), GuardLevel::Half),
-            (683, 384)
+            (720, 405)
         );
     }
 
