@@ -1,4 +1,4 @@
-# Trial, never merged: how long a pipe's reader waits for its end while other programs keep starting, on one hosted Mac.
+# Trial, never merged: does the no-copy flag end the wait? The same small C program, only the cases that need it.
 # No checkout, no app, no build of it: one small C program. Log and artifact hold counts and times only.
 name: Trial Mac native repeat
 on:
@@ -32,8 +32,8 @@ jobs:
           #include <time.h>
           #include <unistd.h>
           extern char **environ;
-          #ifdef O_CLOFORK
-          #define NO_COPY O_CLOFORK
+          #ifdef __APPLE__
+          #define NO_COPY 0x08000000 /* O_CLOFORK: in the kernel, but not in this header */
           #else
           #define NO_COPY 0
           #endif
@@ -173,33 +173,21 @@ jobs:
           }
           C
           cc -O2 -std=gnu11 -pthread -o pipewait pipewait.c || exit 1
-          mkdir work first busy nocopy scripts
-          echo 'int main(void) { return ID * 0; }' > one.c
-          # Fresh programs, each with a content of its own, never started before. They carry no developer signature.
-          for set in first busy nocopy; do for i in $(seq 0 $((N - 1))); do echo "$set $i $RANDOM$RANDOM"; done; done |
-            xargs -P 4 -n 3 sh -c 'cc -DID="$2$1" -o "$0/$1" one.c 2>/dev/null'
-          for i in $(seq 0 $((N * 4 - 1))); do printf '#!/bin/sh\n# %s\nexit 0\n' "$i$RANDOM" > "scripts/$i"; chmod +x "scripts/$i"; done
-          echo "fresh programs made: $(find first busy nocopy -type f | wc -l | tr -d ' ')"
-          command -v spctl >/dev/null && echo "program checks switched on: $(spctl --status 2>&1 | grep -c enabled)"
+          mkdir work
           CPUS=$(getconf _NPROCESSORS_ONLN); echo "processors: $CPUS"
           one() { perl -e 'alarm 150; exec @ARGV or exit 1' ./pipewait "$@" 2>/dev/null | tee -a numbers.jsonl; }
-          one fresh_program             work copy   run $((60 / S)) 2 0 first "$N"
-          one no_starts                 work copy   run $((20 / S)) 0 0 - 0
-          one fresh_script              work copy   run $((40 / S)) 2 0 scripts $((N * 4))
-          one known_program             work copy   run $((40 / S)) 2 0 "$KNOWN" 0
-          one fresh_program_busy        work copy   run $((60 / S)) 2 $((CPUS * 2)) busy "$N"
-          one known_program_busy        work copy   run $((30 / S)) 2 $((CPUS * 2)) "$KNOWN" 0
-          one fresh_program_no_copy     work nocopy run $((60 / S)) 2 0 nocopy "$N"
+          one known_program_busy         work copy   run $((30 / S)) 2 $((CPUS * 2)) "$KNOWN" 0
           one known_program_busy_no_copy work nocopy run $((30 / S)) 2 $((CPUS * 2)) "$KNOWN" 0
-          one held_start                work copy   held "$KNOWN" "$LSOF"
-          one held_start_no_copy        work nocopy held "$KNOWN" "$LSOF"
+          one no_starts_busy             work copy   run $((15 / S)) 0 $((CPUS * 2)) - 0
+          one held_start                 work copy   held "$KNOWN" "$LSOF"
+          one held_start_no_copy         work nocopy held "$KNOWN" "$LSOF"
           # Green only when everything was measured; how long the reader waited does not matter for that.
           python3 -I - <<'P'
           import json
           rows = [json.loads(l) for l in open('numbers.jsonl')]
           bad = [r['case'] for r in rows if r.get('errors') or r.get('start_error') or r.get('not_supported_here') or ('reader_wait' in r and r['reader_wait']['count'] < 100)]
-          print('cases measured:', len(rows), 'of 10; not good:', bad)
-          raise SystemExit(bool(bad) or len(rows) != 10)
+          print('cases measured:', len(rows), 'of 5; not good:', bad)
+          raise SystemExit(bool(bad) or len(rows) != 5)
           P
 
       - uses: actions/upload-artifact@v4
