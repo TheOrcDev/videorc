@@ -36,6 +36,9 @@ use crate::notices::toasts::{
     recording_startup_health_toast,
 };
 use crate::notices::types::{Action, ActionKind, Input, State};
+use crate::studio::session::{
+    SESSION_START_FAILED_TOAST_ID, SessionStartFailure, session_start_failed_title,
+};
 
 fn action(id: &str, label: &str, kind: ActionKind) -> Action {
     Action {
@@ -72,6 +75,19 @@ pub fn recording_saved(session_id: Option<&str>) -> Input {
         title: "Recording saved".into(),
         actions: take_actions(session_id),
         once: true,
+        ..Input::default()
+    }
+}
+
+/// A refused Record or Go Live, kept behind the bell (W259). Its toast
+/// answers the press and goes with the next one; this stays. Its kind never
+/// pops up, so the refusal is said once.
+pub fn start_refused(failure: &SessionStartFailure) -> Input {
+    Input {
+        key: SESSION_START_FAILED_TOAST_ID.into(),
+        kind: "work-failed".into(),
+        title: session_start_failed_title(failure.kind).into(),
+        detail: Some(failure.message.clone()),
         ..Input::default()
     }
 }
@@ -576,6 +592,39 @@ mod tests {
             Some(NoticeAction::OpenPage(crate::nav::PageId::Sources))
         );
         assert_eq!(session_action("clips", "play"), None);
+    }
+
+    /// W259: listed with the toast's own title, never popped up beside it,
+    /// recording or not.
+    #[test]
+    fn a_refused_start_is_listed_and_never_pops_up() {
+        use crate::studio::session::{SessionStartFailureKind, SessionStartIntent};
+        let refused = |kind| SessionStartFailure {
+            message: "The recorder took too long to start.".into(),
+            kind,
+            intent: SessionStartIntent::RECORD,
+            at: std::time::Instant::now(),
+        };
+        let mut store = Store::new(0, 0);
+        store.set_pressed();
+        store.publish(
+            start_refused(&refused(SessionStartFailureKind::Record)),
+            1_000,
+        );
+        let entry = &store.snapshot()[0];
+        assert_eq!(entry.title, "Couldn't start recording");
+        assert_eq!(
+            entry.detail.as_deref(),
+            Some("The recorder took too long to start.")
+        );
+        // The next one takes the same entry, in its own words.
+        store.publish(
+            start_refused(&refused(SessionStartFailureKind::Live)),
+            30_000,
+        );
+        assert_eq!(store.snapshot().len(), 1);
+        assert_eq!(store.snapshot()[0].title, "Couldn't go live");
+        assert!(shown(&mut store).is_empty());
     }
 
     /// The words are Electron's.

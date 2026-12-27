@@ -467,6 +467,22 @@ impl TransportView {
         }
     }
 
+    /// Record was pressed and the Studio has not begun the start yet: the
+    /// button is lit and busy at once (W259). Once the start shows, the view
+    /// speaks for itself.
+    pub fn with_record_pressed(self) -> Self {
+        if self.active || self.record_state != RecordButtonState::Idle {
+            return self;
+        }
+        Self {
+            record_state: RecordButtonState::Starting,
+            record_enabled: false,
+            go_live_enabled: false,
+            starts_busy: true,
+            ..self
+        }
+    }
+
     /// ⌘K's "Go live…" (`command-palette.tsx`: `disabled={busy}`): on Go
     /// Live's own state, never Record's. It is offered while nothing holds
     /// the transport, and waits only while Go Live's checks run or a start
@@ -701,6 +717,28 @@ mod tests {
         );
         // Not pulsing (Ready, a replay-only ring, stopping): no clock at all.
         assert_eq!(session_clocks(false, started, now), (None, None));
+    }
+
+    /// W259: a press on a busy computer reads as a start at once, and a view
+    /// that already shows one is left alone.
+    #[test]
+    fn a_pressed_record_is_busy_before_the_studio_has_begun() {
+        let gates = StartGates::default();
+        let pressed =
+            TransportView::from_snapshot(&ready_snapshot(), &gates, false).with_record_pressed();
+        assert!(!pressed.active);
+        assert_eq!(pressed.record_state, RecordButtonState::Starting);
+        assert_eq!(pressed.record_label, "Record");
+        assert!(!pressed.record_enabled && !pressed.go_live_enabled && pressed.starts_busy);
+        assert!(!pressed.go_live_command_enabled());
+
+        let running = TransportView::from_snapshot(
+            &snapshot_with(status(RecordingState::Recording, false)),
+            &gates,
+            false,
+        );
+        assert_eq!(running.clone().with_record_pressed(), running);
+        assert_eq!(running.stop_label, "Stop recording");
     }
 
     #[test]

@@ -152,6 +152,13 @@ impl LatencyTracker {
         }
     }
 
+    /// The start this click asked for did not begin: the next press has its
+    /// own time.
+    pub fn forget_start_click(&mut self) {
+        self.start = None;
+        self.clicked_at[slot(LatencyKind::Start)] = None;
+    }
+
     /// `hasPending`.
     pub fn has_pending(&self, kind: LatencyKind) -> bool {
         match kind {
@@ -250,6 +257,21 @@ mod tests {
             session_id: id.map(str::to_string),
             ..initial_status()
         }
+    }
+
+    #[test]
+    fn a_start_that_did_not_begin_leaves_the_next_press_its_own_time() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(5);
+        let mut tracker = LatencyTracker::new();
+        tracker.mark(LatencyKind::Start, LatencyOrigin::Click, t0, 1_000);
+        tracker.forget_start_click();
+        assert!(!tracker.has_pending(LatencyKind::Start));
+        tracker.mark(LatencyKind::Start, LatencyOrigin::Click, later, 6_000);
+        assert_eq!(
+            tracker.take_click_epoch_ms(LatencyKind::Start, later, 6_500),
+            6_000
+        );
     }
 
     #[test]

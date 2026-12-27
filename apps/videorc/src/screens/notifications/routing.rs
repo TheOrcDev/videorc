@@ -276,7 +276,14 @@ impl Hub {
         // unrelated background warning into a press's answer.
         if id == videorc_app_core::studio::session::SESSION_START_FAILED_TOAST_ID {
             let session = self.studio.snapshot().session;
-            if session.start_failure.is_some() && !session_is_replay_only(&session.status) {
+            if let Some(failure) = &session.start_failure
+                && !session_is_replay_only(&session.status)
+            {
+                // The refusal's health event can raise the same toast again.
+                if self.start_refused_at.replace(failure.at) != Some(failure.at) {
+                    self.store
+                        .publish(sources::session::start_refused(failure), now());
+                }
                 cx.emit(Delivery::Press(notice));
             }
             return;

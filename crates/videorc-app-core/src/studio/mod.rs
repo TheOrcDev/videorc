@@ -3027,6 +3027,29 @@ impl<B: StudioBackend> Studio<B> {
         self.start_recording_shown(false).await
     }
 
+    /// [`Self::start_recording`] for a press of the Studio's Record button
+    /// or Space at `pressed`: the latency clock and the request's
+    /// `requestedAtMs` count from the press itself (W259).
+    pub async fn record_pressed(&self, pressed: Instant) -> StartOutcome {
+        if !self.talk_show_room_open() {
+            let ago = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.lock().latency.mark(
+                LatencyKind::Start,
+                latency::LatencyOrigin::Click,
+                pressed,
+                epoch_ms().saturating_sub(ago),
+            );
+        }
+        let outcome = self.start_recording().await;
+        if matches!(
+            outcome,
+            StartOutcome::Refused { .. } | StartOutcome::Cancelled
+        ) {
+            self.lock().latency.forget_start_click();
+        }
+        outcome
+    }
+
     /// [`Self::start_recording`] for a caller that shows a refusal in its
     /// own dialog (the menu bar item): the refusal reads once, there, never
     /// also as the Studio's "Couldn't start" card and toast. A start this
