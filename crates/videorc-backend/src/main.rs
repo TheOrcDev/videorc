@@ -5909,7 +5909,7 @@ async fn wait_for_mutation_limit(
         if age >= max_execution_age {
             return;
         }
-        if !said && elapsed.saturating_sub(age) >= Duration::from_secs(1) {
+        if !said && elapsed >= max_execution_age {
             said = true;
             tracing::warn!(
                 "[command-lane] {method} is not done after {}ms, {}ms of them with a busy database (a slow disk); it goes on, and the backend keeps running",
