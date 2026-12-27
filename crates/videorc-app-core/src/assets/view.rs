@@ -132,7 +132,7 @@ pub fn live_background_name(id: &str) -> &'static str {
         "dither" => "Dither",
         "ferrofluid" => "Ferrofluid",
         "ghost-fibers" => "Ghost Fibers",
-        "horizon" => "Horizon",
+        "veils" => "Veils",
         "smoke" => "Smoke",
         "topography" => "Topography",
         "dot-field" => "Dot Field",
@@ -191,10 +191,10 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
             ("fiber", "Fiber Optic"),
             ("ember", "Ember"),
         ],
-        "horizon" => &[
-            ("silver-line", "Silver Line"),
-            ("orbit", "Orbit"),
-            ("coal-edge", "Coal Edge"),
+        "veils" => &[
+            ("cold-veil", "Cold Veil"),
+            ("ember", "Ember"),
+            ("paper", "Paper"),
         ],
         "smoke" => &[
             ("wisps", "Wisps"),

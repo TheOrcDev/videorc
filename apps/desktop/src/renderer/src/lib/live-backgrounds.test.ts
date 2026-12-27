@@ -57,7 +57,7 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'dither',
       'ferrofluid',
       'ghost-fibers',
-      'horizon',
+      'veils',
       'smoke',
       'topography',
       'dot-field'

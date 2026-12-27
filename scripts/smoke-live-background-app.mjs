@@ -111,7 +111,7 @@ const CASES = (
     'dither:2160p30+stream1080p30',
     // One recording each, and Dot Field's marks from the 4K recording's
     // frame (2048 × 1152) into the 1080p stream.
-    'horizon:1080p30',
+    'veils:1080p30',
     'smoke:1080p30',
     'topography:1080p30',
     'dot-field:1080p30',
@@ -138,7 +138,7 @@ const CASES = (
           dither: 'classic',
           ferrofluid: 'studio',
           'ghost-fibers': 'violet',
-          horizon: 'silver-line',
+          veils: 'cold-veil',
           smoke: 'wisps',
           topography: 'night-lines',
           'dot-field': 'night-relief'

@@ -321,7 +321,7 @@ describe('proof surface live background library script', () => {
       'dither',
       'ferrofluid',
       'ghost-fibers',
-      'horizon',
+      'veils',
       'smoke',
       'topography',
       'dot-field'

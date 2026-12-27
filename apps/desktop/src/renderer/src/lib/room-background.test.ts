@@ -79,9 +79,9 @@ describe('S14 room background preparation', () => {
     const h = make()
     const still = await h.backgrounds.prepare({
       ...base,
-      assetId: 'live-horizon-orbit',
-      managedAssetPath: 'videorc-asset://background/live-horizon-orbit.webp',
-      live: { id: 'horizon', look: 'orbit', motion: 'calm' }
+      assetId: 'live-veils-cold-veil',
+      managedAssetPath: 'videorc-asset://background/live-veils-cold-veil.webp',
+      live: { id: 'veils', look: 'cold-veil', motion: 'calm' }
     })
     expect(still.background.kind).toBe('picture')
     expect(still.asset?.hash).toBe('ab'.repeat(32))

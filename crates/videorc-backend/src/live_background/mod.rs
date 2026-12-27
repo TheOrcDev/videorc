@@ -1,5 +1,5 @@
 //! Live backgrounds (plans 190 and 194): shaders behind the screen and camera,
-//! on every platform. Ten come from React Bits; Horizon, Smoke, Topography
+//! on every platform. Ten come from React Bits; Veils, Smoke, Topography
 //! and Dot Field each draw one pass that repeats.
 //!
 //! A live background is a bundled picture with a shader attached. The scene's

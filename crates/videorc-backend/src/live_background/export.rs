@@ -26,8 +26,8 @@ use super::looks::{
 use super::sizes::{
     BEAMS_FIELD_SCALE, BEAMS_MAX_FIELD_PIXELS, FERROFLUID_BOUND_CELL, FERROFLUID_CELL,
     PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size, dither_cell, dither_field_size,
-    ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size, max_short_side, plasma_sizes,
-    silk_field_size,
+    ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size, max_short_side, min_half_short_side,
+    plasma_sizes, silk_field_size,
 };
 use crate::protocol::LiveBackgroundId;
 
@@ -66,7 +66,7 @@ fn size_cases() -> Value {
         LiveBackgroundId::LineWaves,
         LiveBackgroundId::Dither,
         LiveBackgroundId::Ferrofluid,
-        LiveBackgroundId::Horizon,
+        LiveBackgroundId::Veils,
         LiveBackgroundId::Smoke,
         LiveBackgroundId::Topography,
         LiveBackgroundId::DotField,
@@ -209,6 +209,7 @@ fn render() -> Value {
         "backgrounds": ALL_LIVE_BACKGROUNDS.iter().map(|id| json!({
             "id": css_id(*id),
             "maxShortSide": max_short_side(*id),
+            "minHalfShortSide": min_half_short_side(*id),
             "shaders": passes(*id).iter().map(|pass| (
                 pass.key().to_string(),
                 Value::String(fragment_source(*pass).into_owned()),
@@ -290,8 +291,8 @@ fn uniform_cases() -> Value {
         ),
         // Two and a half loops in: the shader gets the half.
         (
-            LiveBackgroundId::Horizon,
-            "orbit",
+            LiveBackgroundId::Veils,
+            "cold-veil",
             (1920, 1080),
             (1920, 1080),
             75.0,

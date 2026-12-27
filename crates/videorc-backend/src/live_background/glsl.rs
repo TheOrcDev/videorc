@@ -31,19 +31,19 @@ pub const GHOST_FIBERS_VERTEX: &str = include_str!("glsl/ghost_fibers.vert");
 /// A looped design's file behind the version line, its number of palette stops
 /// and the shared `field_kit.glsl`.
 macro_rules! looped_source {
-    ($stops:literal, $file:literal) => {
+    ($stops:literal, $($file:literal),+) => {
         concat!(
             "#version 300 es\n#define STOPS ",
             $stops,
             "\n",
             include_str!("glsl/field_kit.glsl"),
-            include_str!($file)
+            $(include_str!($file)),+
         )
     };
 }
 
-pub const HORIZON: &str = looped_source!(6, "glsl/horizon.frag");
-pub const SMOKE: &str = looped_source!(4, "glsl/smoke.frag");
+pub const VEILS: &str = looped_source!(5, "glsl/folded_sheet.glsl", "glsl/veils.frag");
+pub const SMOKE: &str = looped_source!(4, "glsl/folded_sheet.glsl", "glsl/smoke.frag");
 pub const TOPOGRAPHY: &str = looped_source!(4, "glsl/topography.frag");
 pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
 
@@ -96,7 +96,7 @@ pub enum LivePass {
     GhostFibersDown,
     GhostFibersUp,
     GhostFibersComposite,
-    Horizon,
+    Veils,
     Smoke,
     Topography,
     DotField,
@@ -152,7 +152,7 @@ impl LivePass {
             | Self::GhostFibersDown
             | Self::GhostFibersUp
             | Self::GhostFibersComposite => LiveBackgroundId::GhostFibers,
-            Self::Horizon => LiveBackgroundId::Horizon,
+            Self::Veils => LiveBackgroundId::Veils,
             Self::Smoke => LiveBackgroundId::Smoke,
             Self::Topography => LiveBackgroundId::Topography,
             Self::DotField => LiveBackgroundId::DotField,
@@ -177,7 +177,7 @@ impl LivePass {
             | Self::LiquidChrome
             | Self::LineWaves
             | Self::ColorBends
-            | Self::Horizon
+            | Self::Veils
             | Self::Smoke
             | Self::Topography
             | Self::DotField => "main",
@@ -264,7 +264,7 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             LivePass::GhostFibersUp,
             LivePass::GhostFibersComposite,
         ],
-        LiveBackgroundId::Horizon => &[LivePass::Horizon],
+        LiveBackgroundId::Veils => &[LivePass::Veils],
         LiveBackgroundId::Smoke => &[LivePass::Smoke],
         LiveBackgroundId::Topography => &[LivePass::Topography],
         LiveBackgroundId::DotField => &[LivePass::DotField],
@@ -283,7 +283,7 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => DITHER,
         LiveBackgroundId::Ferrofluid => FERROFLUID,
         LiveBackgroundId::GhostFibers => GHOST_FIBERS,
-        LiveBackgroundId::Horizon => HORIZON,
+        LiveBackgroundId::Veils => VEILS,
         LiveBackgroundId::Smoke => SMOKE,
         LiveBackgroundId::Topography => TOPOGRAPHY,
         LiveBackgroundId::DotField => DOT_FIELD,

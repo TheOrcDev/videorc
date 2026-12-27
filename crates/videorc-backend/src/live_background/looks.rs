@@ -20,7 +20,7 @@ pub type Uniforms = [[f32; 4]; UNIFORM_VEC4_COUNT];
 /// studio stage, `#050506`. Silk and Dither are opaque and ignore it.
 pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
-/// Catalogue order: the plan 190 five, the plan 194 five (N4), then Horizon,
+/// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
 /// Smoke, Topography and Dot Field.
 pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 14] = [
     LiveBackgroundId::Silk,
@@ -33,7 +33,7 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 14] = [
     LiveBackgroundId::Dither,
     LiveBackgroundId::Ferrofluid,
     LiveBackgroundId::GhostFibers,
-    LiveBackgroundId::Horizon,
+    LiveBackgroundId::Veils,
     LiveBackgroundId::Smoke,
     LiveBackgroundId::Topography,
     LiveBackgroundId::DotField,
@@ -72,7 +72,7 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => "dither",
         LiveBackgroundId::Ferrofluid => "ferrofluid",
         LiveBackgroundId::GhostFibers => "ghost-fibers",
-        LiveBackgroundId::Horizon => "horizon",
+        LiveBackgroundId::Veils => "veils",
         LiveBackgroundId::Smoke => "smoke",
         LiveBackgroundId::Topography => "topography",
         LiveBackgroundId::DotField => "dot-field",
@@ -92,7 +92,7 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => "Dither",
         LiveBackgroundId::Ferrofluid => "Ferrofluid",
         LiveBackgroundId::GhostFibers => "Ghost Fibers",
-        LiveBackgroundId::Horizon => "Horizon",
+        LiveBackgroundId::Veils => "Veils",
         LiveBackgroundId::Smoke => "Smoke",
         LiveBackgroundId::Topography => "Topography",
         LiveBackgroundId::DotField => "Dot Field",
@@ -128,7 +128,7 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             dither_looks(),
             ferrofluid_looks(),
             ghost_fibers_looks(),
-            horizon_looks(),
+            veils_looks(),
             smoke_looks(),
             topography_looks(),
             dot_field_looks(),
@@ -1426,7 +1426,7 @@ fn ghost_fibers_looks() -> Vec<LiveLook> {
 
 // ---------------------------------------------------------------- The looped designs
 //
-// Horizon, Smoke, Topography and Dot Field: one full-screen pass
+// Veils, Smoke, Topography and Dot Field: one full-screen pass
 // each, one seamless loop, and a palette of up to six stops. `glsl/field_kit.glsl`
 // says what the shared rows hold; each design's file lists its own.
 
@@ -1501,106 +1501,103 @@ fn looped<const ROWS: usize>(look: Looped, rows: [[f32; 4]; ROWS]) -> LiveLook {
     }
 }
 
-// ---------------------------------------------------------------- Horizon
+// ---------------------------------------------------------------- Veils
 
-struct Horizon {
-    curve: f32,
-    height: f32,
-    light: f32,
-    glow: f32,
-    width: f64,
-    haze: f32,
-    /// The sky above the edge, or below it.
-    upside_down: bool,
+#[derive(Clone, Copy)]
+enum VeilsForm {
+    /// They lie across the picture.
+    Stream = 0,
+    /// They rise from the ground.
+    Flame = 1,
+    /// They turn around a middle.
+    Ring = 2,
 }
 
-const HORIZON_LOOK: Horizon = Horizon {
-    curve: 0.35,
-    height: 0.3,
-    light: 0.66,
-    glow: 0.55,
-    width: 1.5,
-    haze: 0.25,
-    upside_down: false,
-};
+struct Veils {
+    form: VeilsForm,
+    /// The brightest place, from the lower left corner.
+    core: [f32; 2],
+    size: f32,
+    count: f32,
+    folds: f32,
+    sharpness: f32,
+}
 
-fn horizon(
-    id: &'static str,
-    name: &'static str,
-    colors: &'static [Stop],
-    props: Horizon,
-) -> LiveLook {
-    let facing = if props.upside_down { -1.0 } else { 1.0 };
+fn veils(id: &'static str, name: &'static str, colors: &'static [Stop], props: Veils) -> LiveLook {
     looped(
         Looped {
             id,
             name,
-            period: 30.0,
-            still: 6.0,
+            period: 24.0,
+            still: 17.0,
             seed: 0.0,
-            variant: [0.0, 0.0],
+            variant: [props.form as i32 as f32, 0.0],
             colors,
         },
         [
-            [props.curve, props.height, props.light, props.glow],
-            [(props.width * LINE_PIXEL) as f32, props.haze, facing, 0.0],
+            [props.core[0], props.core[1], props.size, props.count],
+            [props.folds, props.sharpness, 0.0, 0.0],
         ],
     )
 }
 
-fn horizon_looks() -> Vec<LiveLook> {
+fn veils_looks() -> Vec<LiveLook> {
     vec![
-        horizon(
-            "silver-line",
-            "Silver Line",
+        veils(
+            "cold-veil",
+            "Cold Veil",
             &[
-                (0.0, "#060607"),
-                (0.3, "#1c1d20"),
-                (0.6, "#75787f"),
-                (0.82, "#d3d4d6"),
-                (1.0, "#ffffff"),
+                (0.0, "#04040d"),
+                (0.25, "#2c1a96"),
+                (0.5, "#2f6dff"),
+                (0.75, "#6fdcff"),
+                (1.0, "#f8fdff"),
             ],
-            Horizon {
-                curve: 0.0,
-                height: 0.38,
-                light: 0.5,
-                glow: 0.4,
-                haze: 0.0,
-                width: 1.0,
-                ..HORIZON_LOOK
+            Veils {
+                form: VeilsForm::Stream,
+                core: [0.68, 0.52],
+                size: 0.85,
+                count: 3.0,
+                folds: 0.6,
+                sharpness: 0.65,
             },
         ),
-        horizon(
-            "orbit",
-            "Orbit",
+        veils(
+            "ember",
+            "Ember",
             &[
-                (0.0, "#010207"),
-                (0.25, "#041a4e"),
-                (0.5, "#1c6fe8"),
-                (0.72, "#b5dcff"),
-                (0.87, "#ffdcae"),
-                (1.0, "#ffffff"),
+                (0.0, "#070302"),
+                (0.25, "#6a0d0c"),
+                (0.5, "#d8360c"),
+                (0.75, "#ffa33c"),
+                (1.0, "#fff3d0"),
             ],
-            HORIZON_LOOK,
+            Veils {
+                form: VeilsForm::Flame,
+                core: [0.72, 0.02],
+                size: 1.0,
+                count: 4.0,
+                folds: 0.55,
+                sharpness: 0.65,
+            },
         ),
-        horizon(
-            "coal-edge",
-            "Coal Edge",
+        veils(
+            "paper",
+            "Paper",
             &[
-                (0.0, "#070202"),
-                (0.25, "#2c0805"),
-                (0.55, "#b8330b"),
-                (0.8, "#ff9f4a"),
-                (1.0, "#fff1dc"),
+                (0.0, "#f5f1ea"),
+                (0.25, "#f7c9ae"),
+                (0.5, "#f2877c"),
+                (0.75, "#c04a9c"),
+                (1.0, "#43279a"),
             ],
-            Horizon {
-                curve: 0.6,
-                height: 0.36,
-                light: 0.38,
-                glow: 0.75,
-                haze: 0.6,
-                upside_down: true,
-                ..HORIZON_LOOK
+            Veils {
+                form: VeilsForm::Ring,
+                core: [1.0, 0.55],
+                size: 1.08,
+                count: 3.0,
+                folds: 0.55,
+                sharpness: 0.85,
             },
         ),
     ]
@@ -2140,7 +2137,7 @@ mod tests {
     #[test]
     fn a_looped_look_repeats_and_keeps_its_fine_steps_after_a_day() {
         for id in [
-            LiveBackgroundId::Horizon,
+            LiveBackgroundId::Veils,
             LiveBackgroundId::Smoke,
             LiveBackgroundId::Topography,
             LiveBackgroundId::DotField,

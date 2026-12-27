@@ -4,7 +4,7 @@ A live background is an animated background behind your screen and camera
 (plan 190). Fourteen ship. Ten are from React Bits by David Haz: **Silk**,
 **Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
 190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
-Fibers** (plan 194). Four are looped designs: **Horizon**, **Smoke**,
+Fibers** (plan 194). Four are looped designs: **Veils**, **Smoke**,
 **Topography** and **Dot Field**. Each has three looks. They are free for
 everyone, on macOS, Windows and Linux.
 
@@ -23,6 +23,10 @@ everyone, on macOS, Windows and Linux.
     screen, as for pictures.
   - **Dim**: darkens the background.
 - **Saved scenes** remember the live background, its look and its motion.
+  Horizon was in 0.40.3 only. A scene that has it gets a stand-in when it is
+  read and keeps its other settings: Orbit becomes Cold Veil, Coal Edge
+  becomes Ember, Silver Line becomes Wisps (`currentPosterAssetId`,
+  `current_poster_asset_id`).
 - The animation starts on the frame the tile shows, so the first frame is
   the picture you clicked.
 
@@ -38,7 +42,7 @@ everyone, on macOS, Windows and Linux.
 | Dither        | Classic, Amber, Blueprint         |
 | Ferrofluid    | Studio, Ember, Frost              |
 | Ghost Fibers  | Violet, Fiber Optic, Ember        |
-| Horizon       | Silver Line, Orbit, Coal Edge     |
+| Veils         | Cold Veil, Ember, Paper           |
 | Smoke         | Wisps, Low Fog, Incense           |
 | Topography    | Night Lines, Guide Glow, Graphite |
 | Dot Field     | Night Relief, Reeds, Drum Skin    |
@@ -64,7 +68,7 @@ already exists, and says why in `CompositorStatus.liveBackground.reason`.
 | A software GPU (llvmpipe, SwiftShader)                       | No, the poster      | `software-gpu`                                                                                                                                                 |
 | Windows on WARP (no D3D11 session)                           | No, the poster      | `cpu-fallback`                                                                                                                                                 |
 | Linux without EGL/GLES or a usable render node               | No, the poster      | `no-gpu`, `quarantined-node`                                                                                                                                   |
-| Cloud show, talk show: Horizon to Dot Field                  | No, the poster      | The room page can't draw these four yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                      |
+| Cloud show, talk show: Veils to Dot Field                    | No, the poster      | The room page can't draw these four yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                      |
 | Vertical simulcast leg, ISO legs, Clean cut                  | No, as for pictures | Windows' vertical leg draws the poster; the others draw no background                                                                                          |
 
 ### Welcome screen
@@ -252,9 +256,11 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `sizes.rs`: internal sizes and scratch:
   - `max_short_side`: the longest short side each background renders at, above
     which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
-    is the costliest; owner call, plan 194) and Horizon, 384 for Smoke, 1152
+    is the costliest; owner call, plan 194), 432 for Veils, 384 for Smoke, 1152
     for Topography and Dot Field. Line Waves and Dither always render at full
     size;
+  - `min_half_short_side`: where the guard's Half level stops. Veils stays at
+    270, because half its size shows steps on its bright edges;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
     Dither's cell field, Ferrofluid's grid and Ghost Fibers' bloom chain.
 - `looks.rs` again, `period`: a looped design repeats after this many seconds
@@ -271,6 +277,7 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   OKLab palette, sRGB). `glsl.rs` puts it before each of their files. Their
   ports are `looped.metal` and `looped.hlsl`, function by function in the same
   order.
+- `glsl/folded_sheet.glsl`: the thin folded sheet that Veils and Smoke draw.
 - `glsl.rs`: each background's passes. A pass is `FullScreen` (one triangle)
   or `Instanced { vertices, instances, blend }`: Ghost Fibers draws its dots
   and dust as instanced quads, additively blended into a cleared scene, then

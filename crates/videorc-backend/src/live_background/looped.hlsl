@@ -1,5 +1,5 @@
 
-// The looped designs (`glsl/field_kit.glsl` and the four files that use it),
+// The looped designs (`glsl/field_kit.glsl` and the files that use it),
 // after `d3d11.hlsl` in one source, with its porting rules. Same names and
 // order as the GLSL; the palette's number of stops is an argument here.
 
@@ -195,131 +195,175 @@ float4 present(float3 light, float2 frag)
     return float4(clamp(shown, 0.0, 1.0) * (1.0 - u[1].z), 1.0);
 }
 
-// ---------------------------------------------------------------- Horizon
-// Horizon: a thin line of light on the edge of a dark planet.
-//
-// - `u[3] = (curve, height, light, glow)`.
-// - `u[4] = (edge width in short sides, haze, 1 with the sky above the edge or
-//   -1 below it, 0)`.
-// - Palette: the first colour is the ground, the last one the edge itself.
+// ---------------------------------------------------------------- The folded sheet
+// Shared by Veils and Smoke.
 
-/** The palette without the corner each stop makes: in a wide gradient they show as lines. */
-float3 tint(float air)
+/**
+ * A thin sheet folded in depth and seen on edge: in x how much of it falls on
+ * the pixel, in y from which part of it, -1 to 1. The sheet is a chain of
+ * parabolas, and each one gives exactly where it crosses the pixel, so a fold
+ * is sharp at any size and has no noise. `fibers` holds where its three sizes
+ * of threads start and how strong they are, `nodes` the points of the chain.
+ */
+float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 across, float4 phase, float blur, float pixel, float4 fibers, int nodes)
 {
-    float at = 1.0 - exp(-air);
-    return 0.25 * (palette(at - 0.09, 6) + palette(at + 0.09, 6)) + 0.5 * palette(at, 6);
-}
-
-/** How bright the stars are, 0 to 1 and more. Finer than a pixel, a star spreads over it. */
-float stars(float2 p, float amount, uint seed, float turn, float print)
-{
-    float3 light = (0.0).xxx;
-    for (int i = 0; i < 3; i++)
+    float ds = 2.0 / float(nodes - 1);
+    phase += along * at.x - across;
+    float4 rise = sin(phase);
+    float4 run = cos(phase);
+    float4 stepRise = sin(across * ds);
+    float4 stepRun = cos(across * ds);
+    float soft = max(1.2 * pixel, blur / scale.y);
+    // The widest a pixel can be on this sheet.
+    float widest = length(float2(scale.y, dot(tall, abs(along)) * scale.x)) * soft;
+    float s = -1.0;
+    float q0 = 0.0;
+    float q1 = 0.0;
+    float sum = 0.0;
+    float from = 0.0;
+    [loop] for (int j = 0; j < nodes; j++)
     {
-        float size = 5.0 * exp2(1.35 * float(i));
-        float cellPrint = print * size;
-        float2 at = p * size;
-        float2 corner = floor(at - 0.5);
-        for (int j = 0; j < 4; j++)
+        float q2 = s + dot(tall, rise) - at.y;
+        if (j > 1)
         {
-            float2 cell = corner + float2(float(j & 1), float(j >> 1));
-            uint bits = hashCell(cell, seed + uint(i) * 131u);
-            float3 dice = random3(bits);
-            float seen = ramp(amount * 1.05, dice.x, dice.x + 0.02);
-            // Most cells hold no star.
-            if (seen <= 0.0) continue;
-            uint more = hash(uint2(bits, 5u));
-            float3 other = random3(more);
-            float2 off = at - cell - random2(hash(uint2(more, 3u)));
-            float rare = dice.y * dice.y;
-            rare *= rare;
-            float bright = 0.02 + rare * rare;
-            float wide = (0.0045 + 0.0105 * sqrt(bright)) * exp2(0.7 * float(i));
-            float drawn = max(wide, 0.75 * cellPrint);
-            float spot = exp(-dot(off, off) / (drawn * drawn)) * wide * wide / (drawn * drawn);
-            float twinkle = 1.0 + 0.35 * sin(turn * (1.0 + floor(3.0 * other.y)) + TAU * other.x);
-            float3 heat = lerp(
-                lerp(float3(1.0, 0.62, 0.36), float3(1.0, 0.95, 0.9), min(2.0 * other.z, 1.0)),
-                float3(0.62, 0.76, 1.0),
-                max(2.0 * other.z - 1.0, 0.0));
-            light += heat * spot * bright * twinkle * seen;
+            // From one middle to the next, with the node as handle: lo + 2 B t + A t^2.
+            float lo = 0.5 * (q0 + q1);
+            float hi = 0.5 * (q1 + q2);
+            // The piece stays between its two ends and its handle: most don't touch the pixel.
+            bool touches = min(min(lo, hi), q1) < widest && max(max(lo, hi), q1) > -widest;
+            if (touches)
+            {
+                float A = lo - 2.0 * q1 + hi;
+                float B = q1 - lo;
+                if (abs(A) < 1e-4)
+                {
+                    B -= 0.5 * (1e-4 - A);
+                    A = 1e-4;
+                }
+                float lean = dot(tall * along, run) * scale.x;
+                float w = length(float2(scale.y, lean)) * soft;
+                // Where both ways of the parabola enter the pixel and leave it; four
+                // widths make a soft pixel.
+                float4 reach = w * float4(0.25, 0.5, 0.75, 1.0);
+                float4 above = B * B - A * (lo + reach);
+                float4 under = sqrt(max(above + 2.0 * A * reach, (0.0).xxxx));
+                above = sqrt(max(above, (0.0).xxxx));
+                float4 t0 = clamp((above - B) / A, 0.0, 1.0);
+                float4 t1 = clamp((under - B) / A, 0.0, 1.0);
+                float4 t2 = clamp((-above - B) / A, 0.0, 1.0);
+                float4 t3 = clamp((-under - B) / A, 0.0, 1.0);
+                float2 part = float2(dot(abs(t0 - t1), (1.0).xxxx), dot(abs(t2 - t3), (1.0).xxxx)) * 0.2 * ds / w;
+                if (part.x + part.y > 0.0)
+                {
+                    float2 much = abs(float2(t0.w - t1.w, t2.w - t3.w)) * ds;
+                    float2 where = s + (0.5 * float2(t0.w + t1.w, t2.w + t3.w) - 1.5) * ds;
+                    float2 inside = 1.0 - where * where;
+                    part *= inside * inside;
+                    // Threads that fold with it. They fade when the pixel holds more than one.
+                    float fine = 19.0;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        part *= 1.0 + fibers.w * cos(where * fine + fibers[k]) * exp(-0.02 * much * much * fine * fine);
+                        fine *= 2.4622888;
+                    }
+                    sum += part.x + part.y;
+                    from += dot(part, where);
+                }
+            }
         }
+        q0 = q1;
+        q1 = q2;
+        s += ds;
+        float4 last = rise;
+        rise = rise * stepRun + run * stepRise;
+        run = run * stepRun - last * stepRise;
     }
-    return 10.0 * dot(light, float3(0.2126, 0.7152, 0.0722));
+    return float2(sum, from / max(sum, 1e-4));
 }
 
-float4 HorizonPs(LiveVsOutput input) : SV_Target
+// ---------------------------------------------------------------- Veils
+// Veils: thin glowing sheets that lie over each other, folded and seen on edge.
+//
+// - `u[2].z`: 0 they stream across the picture, 1 they rise like a flame,
+//   2 they turn around a dark middle.
+// - `u[3] = (core x, y from the lower left corner 0 to 1, size in short sides,
+//   veils)`: the core is the brightest place.
+// - `u[4] = (how much they fold, how sharp they are, 0, 0)`.
+// - Palette: the first colour is the ground, the last one the brightest edge.
+
+/** Veil `i`: how much of it falls on the pixel, and from which part. */
+float2 veil(float2 p, int i, float print)
+{
+    float turn = loopTurn();
+    uint bits = hashCell(float2(float(i), 0.0), seedOf(1u));
+    float3 a = random3(bits);
+    float3 b = random3(hash(uint2(bits, 3u)));
+    bool even = i % 2 == 0;
+    float2 at;
+    float2 scale;
+    float there;
+    float4 along;
+    // Whole numbers of turns: the loop closes.
+    float4 drift;
+    if (u[2].z < 0.5)
+    {
+        // Narrow at the core and wider to both sides, each at its own angle.
+        float angle = (a.x - 0.5) * 0.9 + (even ? 0.3 : -0.45);
+        p = float2(cos(angle) * p.x + sin(angle) * p.y, cos(angle) * p.y - sin(angle) * p.x);
+        p.y += 0.14 * sin(p.x * 2.3 + TAU * a.y + turn);
+        float wide = lerp(0.12, 0.75, ramp(abs(p.x), 0.0, 1.3));
+        at = float2(p.x, p.y / wide);
+        scale = float2(1.0, 1.0 / wide);
+        there = exp(-1.2 * dot(p, p));
+        along = float4(1.4, -2.1, 3.0, -4.3) * (0.8 + 0.4 * float4(b, a.z));
+        drift = float4(1.0, -1.0, 1.0, -1.0);
+    }
+    else if (u[2].z < 1.5)
+    {
+        // Narrow at the bottom, wider and more bent on the way up.
+        p.x += (a.x - 0.5) * 0.25 + (0.05 + 0.16 * p.y) * sin(p.y * 3.1 + TAU * a.y - turn);
+        float wide = lerp(0.07, 0.7, ramp(p.y, -0.25, 1.5));
+        at = float2(p.y, p.x / wide);
+        scale = float2(1.0, 1.0 / wide);
+        there = ramp(p.y, -0.3, 0.12) * exp(-1.1 * p.y * p.y);
+        along = float4(2.1, 3.1, 4.5, 6.4) * (0.8 + 0.4 * float4(b, a.z));
+        drift = float4(-1.0, -2.0, -2.0, -3.0);
+    }
+    else
+    {
+        // Along the angle, so whole numbers here too: there is no seam at the left.
+        float away = max(length(p), 0.02);
+        at = float2(atan2(p.y, p.x), 2.1 * log(2.0 * away) - 0.25);
+        scale = float2(1.0, 2.1) / away;
+        there = 1.0;
+        along = float4(1.0, -2.0, 3.0 + floor(3.0 * a.x), -5.0 - floor(3.0 * b.x)) * (even ? 1.0 : -1.0);
+        drift = float4(1.0, -1.0, 1.0, -1.0);
+    }
+    float4 across = float4(2.1, 3.9, 6.1, 9.7) * (0.85 + 0.3 * float4(a, b.x));
+    float4 tall = float4(0.95, 0.57, 0.3, 0.11) * u[4].x;
+    float4 phase = TAU * float4(a.yz, b.xy) + turn * drift;
+    float dull = 1.0 - u[4].y;
+    float blur = (0.0012 + 0.04 * dull * dull) * scale.y + 0.009 * float(i * i);
+    float2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, float4(TAU * b + turn, 0.32), 28);
+    return float2(seen.x * there, seen.y);
+}
+
+float4 VeilsPs(LiveVsOutput input) : SV_Target
 {
     float2 frag = gl(input.position);
-    float turn = loopTurn();
-    float2 spin = float2(cos(turn), sin(turn));
-    float print = texel();
-    float2 view = frame();
-    float curve = u[3].x;
-    float glow = u[3].w;
-    float haze = u[4].y;
-    float2 p = (frag / u[0].xy - 0.5) * view * u[4].z;
-
-    // From the top of the edge, written so that it also holds with no curve.
-    float bend = 2.2 * curve * curve / min(view.x, 1.4);
-    float2 q = p - float2(0.0, (u[3].y - 0.5) * view.y);
-    float lift = 2.0 * q.y + bend * dot(q, q);
-    float away = lift / (1.0 + sqrt(max(1.0 + bend * lift, 0.0)));
-    float along = bend > 0.001 ? atan2(bend * q.x, 1.0 + bend * q.y) / bend : q.x;
-    float off = along - ((u[3].z - 0.5) * view.x + 0.05 * sin(turn));
-
-    // Air thins out quickly with height. Its light reaches along the edge and glares around the sun.
-    float past = max(away, 0.0);
-    float deep = max(-away, 0.0);
-    float tall = 0.012 + 0.1 * glow;
-    float close = 1.0 / (1.0 + lerp(4.0, 16.0, curve) * off * off);
-    float reach = pow(close, 0.8);
-    float glare = 1.0 / (1.0 + 40.0 * off * off + 160.0 * away * away / (0.25 + glow));
-
-    float3 light = float3(0.0, 0.0, 0.0);
-    float solid = edge(away, print);
-    if (solid > 0.0)
+    float size = u[3].z;
+    float2 p = (frag / u[0].xy - u[3].xy) * frame() / size;
+    float heat = exp(-2.5 * dot(p, p));
+    float3 light = lerp(paletteStart(), palette(0.25, 5), 0.09 * heat);
+    [loop] for (int i = int(u[3].w) - 1; i >= 0; i--)
     {
-        // Dust lies in thin layers.
-        float layer = noise1(float2(off * 2.5, 5.0 * log(1.0 + 6.0 * past / tall)), seedOf(1u), spin);
-        float band = past / tall - 2.4 - layer;
-        float veil = exp(-past / tall * (1.0 + 1.4 * haze * layer)) + 0.3 * haze * exp(-band * band * 9.0);
-        float air = 1.1 * reach * veil + 1.3 * glow * glare * sqrt(glare)
-            + 0.16 * glow / (1.0 + 7.0 * (off * off + away * away));
-        light = tint(1.6 * air);
-        // The light of the air drowns the stars near the edge.
-        float dark = exp(-9.0 * air);
-        if (dark > 0.002)
-        {
-            light = lerp(light, paletteEnd(6), clamp(0.6 * dark * stars(p, 0.2, seedOf(2u), turn, print), 0.0, 1.0));
-        }
+        float2 seen = veil(p, i, texel() / size);
+        float cover = 1.0 - exp(-0.38 * exp2(-0.4 * float(i)) * (0.75 + 1.1 * heat * heat) * seen.x);
+        if (cover <= 0.0) continue;
+        float tone = 0.24 + 0.2 * seen.y + 0.22 * heat + 0.75 * cover * cover;
+        light = lerp(light, palette(clamp(tone, 0.0, 1.0), 5) * (1.0 + 0.5 * cover), cover);
     }
-    if (solid < 1.0)
-    {
-        // The ground is dark, but the clouds next to the edge catch some of that light.
-        float2 at = float2(off * 5.0, 34.0 * sqrt(deep + 0.0004));
-        uint seed = seedOf(3u);
-        float cloud = 0.0;
-        float total = 0.0;
-        float weight = 1.0;
-        float scale = 1.0;
-        for (int i = 0; i < 5; i++)
-        {
-            float seen = detailFade(30.0 * print * scale);
-            total += weight;
-            if (seen > 0.0) cloud += noise1(at * scale, seed + uint(i) * 7919u, spin) * weight * seen;
-            weight *= 0.55;
-            scale *= 2.0;
-        }
-        float lit = reach * (0.5 + 0.9 * cloud / total) * exp(-deep / (0.02 + 0.05 * glow))
-            + 0.55 * glow * glare * glare;
-        lit = max(lit, 0.0);
-        float3 ground = lerp(paletteStart() * 0.4, tint(1.1 * lit), 1.0 - exp(-8.0 * lit));
-        light = solid > 0.0 ? lerp(ground, light, solid) : ground;
-    }
-
-    float drawn = stripe(away, u[4].x * (0.15 + 1.4 * close), print);
-    return present(lerp(light, paletteEnd(6), drawn * ramp(close, -0.05, 0.75)), frag);
+    return present(light, frag);
 }
 
 // ---------------------------------------------------------------- Smoke
@@ -440,90 +484,6 @@ float2 place(float2 q, int i, float3 a, float3 b, float3 way, float turn, Stirre
     return float2(q.x, q.y / wide);
 }
 
-/**
- * A thin sheet folded in depth and seen on edge: in x how much of it falls on
- * the pixel, in y from which part of it, -1 to 1. The sheet is a chain of
- * parabolas, and each one gives exactly where it crosses the pixel, so a fold
- * is sharp at any size and has no noise.
- */
-float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 across, float4 phase, float blur, float pixel, float3 fibers)
-{
-    // Rising smoke is one sheet or a few and shows its threads; fog is many, and soft.
-    int nodes = u[2].z < 0.5 ? 28 : 14;
-    float ds = 2.0 / float(nodes - 1);
-    phase += along * at.x - across;
-    float4 rise = sin(phase);
-    float4 run = cos(phase);
-    float4 stepRise = sin(across * ds);
-    float4 stepRun = cos(across * ds);
-    float soft = max(1.2 * pixel, blur / scale.y);
-    // The widest a pixel can be on this sheet.
-    float widest = length(float2(scale.y, dot(tall, abs(along)) * scale.x)) * soft;
-    float s = -1.0;
-    float q0 = 0.0;
-    float q1 = 0.0;
-    float sum = 0.0;
-    float from = 0.0;
-    [loop] for (int j = 0; j < nodes; j++)
-    {
-        float q2 = s + dot(tall, rise) - at.y;
-        if (j > 1)
-        {
-            // From one middle to the next, with the node as handle: lo + 2 B t + A t^2.
-            float lo = 0.5 * (q0 + q1);
-            float hi = 0.5 * (q1 + q2);
-            // The piece stays between its two ends and its handle: most don't touch the pixel.
-            bool touches = min(min(lo, hi), q1) < widest && max(max(lo, hi), q1) > -widest;
-            if (touches)
-            {
-                float A = lo - 2.0 * q1 + hi;
-                float B = q1 - lo;
-                if (abs(A) < 1e-4)
-                {
-                    B -= 0.5 * (1e-4 - A);
-                    A = 1e-4;
-                }
-                float lean = dot(tall * along, run) * scale.x;
-                float w = length(float2(scale.y, lean)) * soft;
-                // Where both ways of the parabola enter the pixel and leave it; four
-                // widths make a soft pixel.
-                float4 reach = w * float4(0.25, 0.5, 0.75, 1.0);
-                float4 above = B * B - A * (lo + reach);
-                float4 under = sqrt(max(above + 2.0 * A * reach, (0.0).xxxx));
-                above = sqrt(max(above, (0.0).xxxx));
-                float4 t0 = clamp((above - B) / A, 0.0, 1.0);
-                float4 t1 = clamp((under - B) / A, 0.0, 1.0);
-                float4 t2 = clamp((-above - B) / A, 0.0, 1.0);
-                float4 t3 = clamp((-under - B) / A, 0.0, 1.0);
-                float2 part = float2(dot(abs(t0 - t1), (1.0).xxxx), dot(abs(t2 - t3), (1.0).xxxx)) * 0.2 * ds / w;
-                if (part.x + part.y > 0.0)
-                {
-                    float2 much = abs(float2(t0.w - t1.w, t2.w - t3.w)) * ds;
-                    float2 where = s + (0.5 * float2(t0.w + t1.w, t2.w + t3.w) - 1.5) * ds;
-                    float2 inside = 1.0 - where * where;
-                    part *= inside * inside;
-                    // Threads that fold with it. They fade when the pixel holds more than one.
-                    float fine = 19.0;
-                    for (int k = 0; k < 3; k++)
-                    {
-                        part *= 1.0 + 0.3 * cos(where * fine + fibers[k]) * exp(-0.02 * much * much * fine * fine);
-                        fine *= 2.4622888;
-                    }
-                    sum += part.x + part.y;
-                    from += dot(part, where);
-                }
-            }
-        }
-        q0 = q1;
-        q1 = q2;
-        s += ds;
-        float4 last = rise;
-        rise = rise * stepRun + run * stepRise;
-        run = run * stepRun - last * stepRise;
-    }
-    return float2(sum, from / max(sum, 1e-4));
-}
-
 /** Sheet `i`: how much of it falls on the pixel, and from which part. */
 float2 sheet(float2 q, int i, float turn, float2 spin)
 {
@@ -559,7 +519,9 @@ float2 sheet(float2 q, int i, float turn, float2 spin)
     scale = float2(clamp(scale.x, 0.5, 2.0), max(scale.y, (rising ? 0.6 : 1.2) / wide));
     float softness = u[4].x;
     float blur = (0.003 + 0.07 * softness * softness) * (1.0 + 2.0 * up) * min(scale.y, 1.5 / wide);
-    float2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, TAU * b + turn);
+    // Rising smoke is one sheet or a few and shows its threads; fog is many, and soft.
+    int nodes = rising ? 28 : 14;
+    float2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, float4(TAU * b + turn, 0.3), nodes);
     return float2(seen.x * there, seen.y);
 }
 

@@ -448,7 +448,7 @@ mod tests {
             "dither",
             "ferrofluid",
             "ghost-fibers",
-            "horizon",
+            "veils",
             "smoke",
             "topography",
             "dot-field",

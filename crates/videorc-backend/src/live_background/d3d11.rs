@@ -154,7 +154,7 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::GhostFibersDown => "GhostFibersDownPs",
         LivePass::GhostFibersUp => "GhostFibersUpPs",
         LivePass::GhostFibersComposite => "GhostFibersCompositePs",
-        LivePass::Horizon => "HorizonPs",
+        LivePass::Veils => "VeilsPs",
         LivePass::Smoke => "SmokePs",
         LivePass::Topography => "TopographyPs",
         LivePass::DotField => "DotFieldPs",
@@ -1159,7 +1159,7 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::LiquidChrome
             | LiveBackgroundId::LineWaves
             | LiveBackgroundId::ColorBends
-            | LiveBackgroundId::Horizon
+            | LiveBackgroundId::Veils
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField => Scratch::None,
@@ -2027,7 +2027,7 @@ mod tests {
                 (22_000_000, 22_200_000),
             ),
             // The looped designs: one pass, nothing beside the live frame.
-            (LiveBackgroundId::Horizon, "silver-line", 1, (0, 0)),
+            (LiveBackgroundId::Veils, "cold-veil", 1, (0, 0)),
             (LiveBackgroundId::Smoke, "wisps", 1, (0, 0)),
             (LiveBackgroundId::Topography, "night-lines", 1, (0, 0)),
             (LiveBackgroundId::DotField, "night-relief", 1, (0, 0)),
@@ -2047,7 +2047,7 @@ mod tests {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: the output is initialized local storage.
             unsafe { texture.GetDesc(&mut desc) };
-            // Ferrofluid, Horizon and Smoke render smaller than 1080p.
+            // Ferrofluid, Veils and Smoke render smaller than 1080p.
             let size = internal_size(id, (1920, 1080), GuardLevel::Full);
             assert_eq!((desc.Width, desc.Height), size, "{id:?}");
             let frame_bytes = u64::from(size.0) * u64::from(size.1) * 4;

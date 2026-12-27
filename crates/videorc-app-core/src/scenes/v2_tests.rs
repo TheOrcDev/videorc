@@ -1054,6 +1054,43 @@ fn by_id<'a>(library: &'a SceneLibrary, id: &str) -> &'a Scene {
     library.scenes.iter().find(|scene| scene.id == id).unwrap()
 }
 
+/// Horizon shipped in 0.40.3 only: a scene saved with it opens with that
+/// look's stand-in, keeps everything else, and is written back with it.
+#[test]
+fn a_library_saved_with_horizon_opens_with_the_stand_ins() {
+    let stored = |backgrounds: [(&str, &str); 2]| {
+        let mut library = owner()[SCENES_KEY].clone();
+        for (index, (id, look)) in backgrounds.into_iter().enumerate() {
+            library["scenes"][index]["background"] = json!({
+                "assetId": format!("live-{id}-{look}"),
+                "fit": "fill",
+                "scale": 100,
+                "offsetX": 0,
+                "offsetY": 0,
+                "blurPx": 0,
+                "dimPercent": 20,
+                "saturationPercent": 100,
+                "vignettePercent": 0,
+                "visibilityPercent": 30,
+                "live": { "id": id, "look": look, "motion": "calm" },
+            });
+        }
+        library
+    };
+    let old = stored([("horizon", "orbit"), ("horizon", "coal-edge")]);
+    let read = hydrate_scenes(Some(&old));
+    assert_eq!(read.error, None);
+    let library = read.library.unwrap();
+    assert_eq!(
+        library.scenes.len(),
+        old["scenes"].as_array().unwrap().len()
+    );
+    let new = hydrated(&stored([("veils", "cold-veil"), ("veils", "ember")]));
+    assert_eq!(library.scenes, new.scenes);
+    assert!(canonical_eq(&library.to_json(), &new.to_json()));
+    assert_eq!(library.scenes[0].background["live"]["look"], "cold-veil");
+}
+
 // Portrait camera plan: an old vertical scene holding the ignored
 // `cameraFit: "fit"` loads, saves and loads again to the same layout bytes,
 // with no Framing key added, and stays on Fill.

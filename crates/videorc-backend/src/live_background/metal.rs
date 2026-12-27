@@ -140,7 +140,7 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::GhostFibersDown => "ghost_fibers_down",
         LivePass::GhostFibersUp => "ghost_fibers_up",
         LivePass::GhostFibersComposite => "ghost_fibers_composite",
-        LivePass::Horizon => "horizon_main",
+        LivePass::Veils => "veils_main",
         LivePass::Smoke => "smoke_main",
         LivePass::Topography => "topography_main",
         LivePass::DotField => "dot_field_main",
@@ -173,7 +173,7 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::DitherComposite
         | LivePass::FerrofluidRender
         | LivePass::GhostFibersComposite
-        | LivePass::Horizon
+        | LivePass::Veils
         | LivePass::Smoke
         | LivePass::Topography
         | LivePass::DotField => FRAME_FORMAT,
@@ -926,7 +926,7 @@ impl LiveBackgroundMetalRenderer {
             | LiveBackgroundId::LiquidChrome
             | LiveBackgroundId::LineWaves
             | LiveBackgroundId::ColorBends
-            | LiveBackgroundId::Horizon
+            | LiveBackgroundId::Veils
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField => Scratch::None,

@@ -27,6 +27,7 @@ import {
 import {
   LIVE_BACKGROUND_DEFAULT_LOOKS,
   LIVE_BACKGROUND_IDS,
+  currentPosterAssetId,
   isLiveBackgroundId,
   livePosterAssetId,
   parseLivePosterAssetId,
@@ -463,7 +464,14 @@ function normalizeLiveState(raw: unknown): LiveBackgroundState {
   for (const id of LIVE_BACKGROUND_IDS) {
     if (data.settings?.[id]) settings[id] = normalizeLiveSettings(id, data.settings[id])
   }
-  return { activeId: isLiveBackgroundId(data.activeId) ? data.activeId : null, settings }
+  if (isLiveBackgroundId(data.activeId)) return { activeId: data.activeId, settings }
+  // The active one may be gone from the catalogue: its stand-in keeps the choices.
+  const goneId = String(data.activeId)
+  const stored = (data.settings as Record<string, LiveBackgroundSettings> | undefined)?.[goneId]
+  const standIn = parseLivePosterAssetId(currentPosterAssetId(`live-${goneId}-${stored?.look}`))
+  if (!standIn) return { activeId: null, settings }
+  settings[standIn.id] = normalizeLiveSettings(standIn.id, { ...stored, look: standIn.look })
+  return { activeId: standIn.id, settings }
 }
 
 /** The scene background for a live background with its choices: its poster plus the shader. */

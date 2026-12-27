@@ -1155,7 +1155,7 @@ pub enum LiveBackgroundId {
     Dither,
     Ferrofluid,
     GhostFibers,
-    Horizon,
+    Veils,
     Smoke,
     Topography,
     DotField,
