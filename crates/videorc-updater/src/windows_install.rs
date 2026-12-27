@@ -33,6 +33,8 @@ use std::path::{Component, Path, PathBuf};
 
 use semver::Version;
 
+use crate::flow::UpdatePlatform;
+pub use crate::kept::{FailedUpdate, KeptBecause};
 use crate::log::UpdaterLog;
 use crate::mirror::UpdateFailure;
 use crate::windows_signature::{
@@ -313,29 +315,6 @@ pub const INSTALL_REG_KEY: &str = r"Software\dc132180-0846-56c7-9bcd-5739e177950
 pub const UPDATE_FAILURE_CODE_VALUE: &str = "UpdateFailureCode";
 pub const UPDATE_FAILURE_VERSION_VALUE: &str = "UpdateFailureVersion";
 
-/// Why an update left the installed version in place.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeptBecause {
-    /// The new files could not be written (a full disk). Nothing was moved.
-    NotCopied,
-    /// An installed file could not be replaced (another program holds it).
-    /// Every file is back.
-    NotReplaced,
-    /// The same, and not every file could be put back. The next run of the
-    /// installer finishes that first.
-    NotPutBack,
-}
-
-/// An update that did not install, for the next launch to say.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FailedUpdate {
-    /// The version that was to be installed.
-    pub version: String,
-    /// The version still running.
-    pub current: String,
-    pub because: KeptBecause,
-}
-
 /// What the installer left behind, as something to say; `None` when it left
 /// nothing, an unknown code, or a version that is not newer than the one
 /// running (it was installed some other way since).
@@ -350,12 +329,7 @@ pub fn failed_update(
         5 => KeptBecause::NotPutBack,
         _ => return None,
     };
-    let version = Version::parse(version?).ok()?;
-    (version > Version::parse(current).ok()?).then(|| FailedUpdate {
-        version: version.to_string(),
-        current: current.to_string(),
-        because,
-    })
+    FailedUpdate::of(UpdatePlatform::Windows, because, version?, current)
 }
 
 /// Spawns the verified NSIS installer detached so it survives Videorc's exit
@@ -427,6 +401,7 @@ mod tests {
                     version: "0.40.2".into(),
                     current: "0.40.1".into(),
                     because,
+                    platform: UpdatePlatform::Windows,
                 })
             );
         }

@@ -20,12 +20,16 @@
 //              there is no update for this build (the row says this build
 //              doesn't update itself).
 //   current    The feed has this version: asked once, nothing downloaded.
+//   kept       The copy's own helper (what quitting starts) is given the
+//              unsigned app to install and refuses it. The next launch says
+//              once that the update was not installed; the one after says
+//              nothing (kept-again, which runs with it).
 //
 // Mac only. The app copy lives under VIDEORC_SMOKE_OUTPUT_DIR (never
 // /Applications or ~/Applications: the swap must not be able to touch an app
 // the owner uses), isolated profile, the app-run lock held only while an app
 // runs. Pass `--app <bundle>` (default `~/Applications/Videorc GPUI.app`).
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   appendFileSync,
@@ -157,6 +161,45 @@ const zipName = `Videorc-${newerVersion}-mac-arm64.zip`
 const feed = await startFakeUpdateFeed()
 log(`feed on ${feed.url}; serving the generator's output for ${newerVersion}`)
 
+const escaped = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+// The install as quitting starts it, on the copy, with an app nobody signed:
+// the helper must refuse it and leave the reason in the profile. Nothing is
+// reopened (no `--relaunch`): the scenario launches the app itself.
+function refuseInstall(profile) {
+  const updater = join(profile, 'user-data', 'updater')
+  mkdirSync(updater, { recursive: true })
+  // The helper waits for this process to be gone; it already is.
+  const { pid } = spawnSync('/usr/bin/true')
+  const helper = spawnSync(
+    appExecutable,
+    [
+      '--videorc-apply-update',
+      '--pid',
+      String(pid),
+      '--installed',
+      copy,
+      '--staged',
+      join(output, 'payload', newerVersion, 'Videorc.app'),
+      '--version',
+      newerVersion
+    ],
+    {
+      encoding: 'utf8',
+      timeout: 120_000,
+      env: { ...process.env, VIDEORC_UPDATE_HELPER_LOG: join(updater, 'last-install.log') }
+    }
+  )
+  const failures = []
+  if (helper.status !== 1) {
+    failures.push(`the helper ended with ${helper.status ?? helper.signal}: ${helper.stderr}`)
+  }
+  if (!existsSync(join(updater, 'last-install-failed.json'))) {
+    failures.push('the helper left no reason')
+  }
+  return failures
+}
+
 const scenarios = {
   newer: {
     setup: () => feed.publishDir(newerFeed),
@@ -188,6 +231,23 @@ const scenarios = {
   current: {
     setup: () => feed.publishDir(currentFeed),
     expect: { zipRequests: 0, lines: [] }
+  },
+  kept: {
+    setup: () => feed.publishDir(currentFeed),
+    before: refuseInstall,
+    expect: {
+      zipRequests: 0,
+      lines: [
+        new RegExp(
+          `\\[updater\\] ${escaped(newerVersion)} was not installed, ${escaped(version)} kept: NotAccepted$`
+        )
+      ]
+    }
+  },
+  'kept-again': {
+    after: 'kept',
+    setup: () => feed.publishDir(currentFeed),
+    expect: { zipRequests: 0, lines: [], never: /was not installed/ }
   }
 }
 
@@ -209,8 +269,9 @@ async function runScenario(name) {
   const scenario = scenarios[name]
   feed.requests.length = 0
   scenario.setup()
-  const profile = join(output, name)
+  const profile = join(output, scenario.after ?? name)
   mkdirSync(profile, { recursive: true })
+  const failures = scenario.before?.(profile) ?? []
   const lines = []
   heldLock = await requireAppRunLock({ lane: `gpui-updater-${name}` })
   let app = null
@@ -273,7 +334,6 @@ async function runScenario(name) {
     updaterLines,
     appUntouched: appFingerprint() === before
   }
-  const failures = []
   if (feed.requestsFor('latest-mac.yml').length === 0)
     failures.push('the app never asked for latest-mac.yml')
   if (feed.requestsFor(zipName).length !== scenario.expect.zipRequests && name !== 'current') {
@@ -289,6 +349,8 @@ async function runScenario(name) {
       failures.push(`no updater line matches ${pattern}`)
     }
   }
+  const unwanted = updaterLines.find((line) => scenario.expect.never?.test(line))
+  if (unwanted) failures.push(`said again: ${unwanted}`)
   // A refused update leaves nothing behind: the download and the staging folders
   // are empty (or gone) afterwards.
   if (scenario.expect.refused) {
@@ -308,7 +370,7 @@ async function runScenario(name) {
 
 try {
   for (const name of Object.keys(scenarios)) {
-    if (only && only !== name) continue
+    if (only && only !== (scenarios[name].after ?? name)) continue
     await runScenario(name)
   }
 } finally {

@@ -827,3 +827,80 @@ fn a_notice_never_lies_over_load_more(cx: &mut TestAppContext) {
         );
     }
 }
+
+/// A recording that downloads from the website: its status, its button and
+/// its menu item name the site that opens, also while `videorc.com` can't be
+/// reached (W111).
+#[gpui::test]
+fn a_cloud_recordings_labels_name_the_site_that_opens(cx: &mut TestAppContext) {
+    use crate::test_backend::{a11y_tree, install_accounts, press, reaches, sites_named};
+    use videorc_protocol::web_hosts::WEB_ORIGINS;
+
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (backend, studio) = crate::test_backend::studio_alone();
+    let accounts = install_accounts(&runtime, &backend, &studio, cx);
+    let (page, window) = library(&runtime, LibraryData::default(), cx);
+    let now = chrono::Utc::now();
+    let recording = serde_json::from_value(json!({
+        "id": "node-1",
+        "showId": "show-1",
+        "orientation": "h",
+        "startedAt": (now - chrono::Duration::hours(2)).to_rfc3339(),
+        "expiresAt": (now + chrono::Duration::days(5)).to_rfc3339(),
+        "seconds": 600,
+        "bytes": 1_000_000,
+        "format": "mp4"
+    }))
+    .unwrap();
+    page.update(window, |page, _| {
+        page.cloud_shown = true;
+        page.cloud_signed_in = Some(true);
+        page.cloud.refreshed(&[recording]);
+    });
+    // There and back: the labels follow the site, whichever was first.
+    let first = "https://videorc.com/account#cloud-recordings";
+    let second = "https://www.videorc.app/account#cloud-recordings";
+    for (origin, address) in [
+        (WEB_ORIGINS[0], first),
+        (WEB_ORIGINS[1], second),
+        (WEB_ORIGINS[0], first),
+    ] {
+        reaches(&accounts, origin);
+        let site = origin.strip_prefix("https://www.").unwrap();
+        let open = format!("Open on {site}");
+        let named = sites_named(window);
+        assert!(named.contains(&open), "{named:?}");
+        assert!(
+            named
+                .iter()
+                .any(|text| text.ends_with(&format!("· On {site}"))),
+            "{named:?}"
+        );
+        assert!(named.iter().all(|text| text.contains(site)), "{named:?}");
+        let page_on_site = Some(address.to_string());
+        press(window, "button", &open);
+        assert_eq!(window.opened_url(), page_on_site);
+
+        window.update(|_, cx| cx.open_url("about:blank"));
+        press(
+            window,
+            "button",
+            videorc_app_core::library::cloud::ROW_MENU_LABEL,
+        );
+        settle(window);
+        let named = sites_named(window);
+        assert!(named.iter().all(|text| text.contains(site)), "{named:?}");
+        press(window, "menu-item", &open);
+        assert_eq!(window.opened_url(), page_on_site);
+        settle(window);
+        assert!(
+            a11y_tree(window)
+                .walk()
+                .iter()
+                .all(|node| node.role != "menu-item"),
+            "the menu closed"
+        );
+    }
+}

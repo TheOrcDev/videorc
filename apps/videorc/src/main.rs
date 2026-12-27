@@ -295,7 +295,9 @@ fn main() -> Result<()> {
     #[cfg(target_os = "windows")]
     let failed_update = app::update_feed::installed_version()
         .and_then(|current| platform::windows::take_failed_update(&current));
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
+    let failed_update = app::update_feed::take_failed_update(&paths.user_data_dir);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     if let Some(failed) = &failed_update {
         logger.log(
             Level::Warn,
@@ -864,7 +866,7 @@ fn main() -> Result<()> {
             )
         });
         notices.update(cx, |hub, cx| hub.attach_library(library.notices(), cx));
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         if let Some(failed) = &failed_update {
             notices.update(cx, |hub, cx| hub.update_not_installed(failed, cx));
         }

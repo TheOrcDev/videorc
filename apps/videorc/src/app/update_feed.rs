@@ -12,7 +12,8 @@
 //!   lease), the app starts itself as the helper
 //!   (`macos_apply::APPLY_UPDATE_FLAG`), which waits for the app to be gone,
 //!   checks the new app once more and swaps it in; a failed swap leaves the
-//!   old app where it was. The helper's outcome is read at the next launch.
+//!   old app where it was. The helper's outcome is read at the next launch,
+//!   which says so when the update was not installed (`take_failed_update`).
 //! - **Windows:** an installed build (or a debug rehearsal pointed at a
 //!   loopback feed, `VIDEORC_UPDATE_FEED_URL`) reads `latest.yml` from the
 //!   GPUI feed with mirror fallback. An explicit Electron pilot pin prevents
@@ -34,7 +35,7 @@
 //! update itself; the reason goes to the log.
 
 #[cfg(target_os = "macos")]
-pub use mac::{apply_at_quit, quit_requests, run_helper_if_asked};
+pub use mac::{apply_at_quit, quit_requests, run_helper_if_asked, take_failed_update};
 #[cfg(target_os = "windows")]
 pub use win::{apply_at_quit, capture_startup_env, quit_requests};
 
@@ -879,13 +880,16 @@ mod mac {
     };
     use videorc_app_core::updater::rules::feed::{MACOS_FEED_FILE, UpdateInfo, Version};
     use videorc_app_core::updater::rules::flow::UpdatePlatform;
+    use videorc_app_core::updater::rules::kept::{
+        FailedUpdate, MAC_RECORD_FILE, failed_mac_update,
+    };
     use videorc_app_core::updater::rules::launch::{
         LaunchFacts, LaunchPlan, UpdaterHost, launch_plan,
     };
     use videorc_app_core::updater::rules::macos_apply::{ApplyPlan, MacSystem, apply_update};
     use videorc_app_core::updater::rules::macos_install::{
-        PrepareFailure, bundle_of_executable, install_location_refusal, prepare_update,
-        staging_root,
+        PrepareFailure, bundle_of_executable, bundle_version, install_location_refusal,
+        prepare_update, staging_root,
     };
     use videorc_app_core::updater::rules::mirror::UpdateFailure;
     use videorc_app_core::updater::rules::second_feed::{UPDATE_FEED_URL_ENV, feed_bases};
@@ -1231,7 +1235,9 @@ mod mac {
                 return Some(2);
             }
         };
-        let mut system = MacSystem::new(identity());
+        // Beside the helper's log, where the next launch looks.
+        let reason_file = std::env::var_os(HELPER_LOG_ENV).map(|log| reason_file(Path::new(&log)));
+        let mut system = MacSystem::new(identity(), reason_file);
         let outcome = apply_update(&plan, &mut system);
         match &outcome.failure {
             None => helper_note(&format!(
@@ -1254,6 +1260,29 @@ mod mac {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
         }
+    }
+
+    fn reason_file(helper_log: &Path) -> PathBuf {
+        helper_log.with_file_name(MAC_RECORD_FILE)
+    }
+
+    /// Why the last update did not install, as the helper left it, once: the
+    /// file goes as it is read. Only an installed app reads it, never a
+    /// development run on the same data folder.
+    pub fn take_failed_update(user_data_dir: &Path) -> Option<FailedUpdate> {
+        let bundle = bundle_of_executable(&std::env::current_exe().ok()?)?;
+        let path = reason_file(&Folders::of(user_data_dir).helper_log);
+        // Nearly every launch ends here: reading the version starts a program.
+        if !path.exists() {
+            return None;
+        }
+        take_reason(&path, &bundle_version(&bundle)?)
+    }
+
+    fn take_reason(path: &Path, current: &str) -> Option<FailedUpdate> {
+        let record = fs::read_to_string(path).ok()?;
+        let _ = fs::remove_file(path);
+        failed_mac_update(&record, current)
     }
 
     /// The data folder the relaunch after an install opens on: `None` for
@@ -1306,6 +1335,35 @@ mod mac {
                 Path::new("/tmp/profile/updater/videorc-update")
             );
             assert!(!folders.downloads.starts_with(&folders.staging));
+            assert_eq!(
+                reason_file(&folders.helper_log),
+                Path::new("/tmp/profile/updater/last-install-failed.json")
+            );
+        }
+
+        #[test]
+        fn the_reason_an_update_did_not_install_is_said_once() {
+            use videorc_app_core::updater::rules::kept::{KeptBecause, mac_record};
+            let folder =
+                std::env::temp_dir().join(format!("videorc-kept-reason-{}", std::process::id()));
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join(MAC_RECORD_FILE);
+            fs::write(
+                &path,
+                mac_record("0.41.0", KeptBecause::NotReplaced).unwrap(),
+            )
+            .unwrap();
+            let failed = take_reason(&path, "0.40.4").unwrap();
+            assert_eq!(
+                (failed.version.as_str(), failed.current.as_str()),
+                ("0.41.0", "0.40.4")
+            );
+            assert_eq!(take_reason(&path, "0.40.4"), None, "only once");
+            // A broken file goes too, and says nothing.
+            fs::write(&path, "{").unwrap();
+            assert_eq!(take_reason(&path, "0.40.4"), None);
+            assert!(!path.exists());
+            fs::remove_dir_all(&folder).unwrap();
         }
     }
 }

@@ -5,7 +5,8 @@
 use gpui::{AppContext as _, Bounds, Entity, Pixels, TestAppContext, VisualTestContext, px, size};
 use videorc_app_core::notices::sources::app::{earlier_settings_held, update_not_installed};
 use videorc_app_core::notices::types::Input;
-use videorc_app_core::updater::rules::windows_install::{FailedUpdate, KeptBecause};
+use videorc_app_core::updater::rules::flow::UpdatePlatform;
+use videorc_app_core::updater::rules::kept::{FailedUpdate, KeptBecause};
 use videorc_kit::tokens::text;
 
 use super::{Centre, Hub, now};
@@ -51,11 +52,12 @@ fn drawn(window: &mut VisualTestContext, name: &'static str) -> Bounds<Pixels> {
         .unwrap_or_else(|| panic!("{name} was drawn"))
 }
 
-fn failed(because: KeptBecause) -> Input {
+fn failed(platform: UpdatePlatform, because: KeptBecause) -> Input {
     update_not_installed(&FailedUpdate {
         version: "0.40.2".into(),
         current: "0.40.1".into(),
         because,
+        platform,
     })
 }
 
@@ -93,9 +95,10 @@ fn lines(detail: &str, width: Pixels, window: &mut VisualTestContext) -> usize {
 fn the_longest_messages_are_shown_to_the_last_word(cx: &mut TestAppContext) {
     cx.update(videorc_kit::init);
     for input in [
-        failed(KeptBecause::NotReplaced),
-        failed(KeptBecause::NotCopied),
-        failed(KeptBecause::NotPutBack),
+        failed(UpdatePlatform::Windows, KeptBecause::NotReplaced),
+        failed(UpdatePlatform::Windows, KeptBecause::NotCopied),
+        failed(UpdatePlatform::Windows, KeptBecause::NotPutBack),
+        failed(UpdatePlatform::MacOs, KeptBecause::NotCopied),
         held(),
     ] {
         let detail = input.detail.clone().unwrap();

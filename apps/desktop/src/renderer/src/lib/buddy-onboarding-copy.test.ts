@@ -77,8 +77,8 @@ describe('buddy onboarding copy (plan 170 D14)', () => {
     )
     expect(doc).toContain('title "Delete {name}?"')
     expect(buddyLibraryDeleteTitle('Grum')).toBe('Delete Grum?')
-    expect(doc).toContain('"{name} was picked on videorc.com."')
-    expect(buddyLibraryPickedElsewhere('Nib')).toBe('Nib was picked on videorc.com.')
+    expect(doc).toContain('"{name} was picked in your Videorc account."')
+    expect(buddyLibraryPickedElsewhere('Nib')).toBe('Nib was picked in your Videorc account.')
     expect(doc).toContain('`{count}/600`')
     expect(buddyOnboardingCounter(12, 600)).toBe('12/600')
     // Plan 172: Save to my library and the pack jobs.
