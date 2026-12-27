@@ -46,9 +46,9 @@ float2 gmod2(float2 x, float y) { return x - y * floor(x / y); }
 float3 gmod3(float3 x, float y) { return x - y * floor(x / y); }
 float4 gmod4(float4 x, float y) { return x - y * floor(x / y); }
 float sq(float x) { return x * x; }
-// The GLSL's `pcg` and `unit` (Beams, Color Bends, Ghost Fibers): PCG over
-// whole numbers, then the top 24 bits as a value in [0, 1), the same bits on
-// every GPU and API (#987, #1077).
+// The GLSL's `pcg` and `unit` (Side Rays, Line Waves, Beams, Color Bends, Ghost
+// Fibers): PCG over whole numbers, then the top 24 bits as a value in [0, 1), the
+// same bits on every GPU and API (#987, #1077).
 uint livePcg(uint v)
 {
     uint state = v * 747796405u + 2891336453u;
@@ -73,23 +73,28 @@ float2 hermite2(float2 edge0, float2 edge1, float2 x)
 
 static const float LIVE_PI = 3.141592653589793;
 
-float hash2(float2 p)
+// The number of a cell of the plane, which `pcg` then mixes. A step to the
+// right or up adds 2^32 divided by the golden ratio or by the root of two.
+static const uint CELL_STEP_X = 2654435769u;
+static const uint CELL_STEP_Y = 3037000499u;
+uint cellNumber(float2 cell)
 {
-    p = frac(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return frac(p.x * p.y);
+    return uint(int(cell.x)) * CELL_STEP_X + uint(int(cell.y)) * CELL_STEP_Y;
 }
 
-float valueNoise(float2 p)
+/**
+ * Value noise: a random height at each whole place, eased in between. `seed`
+ * picks where in the endless pattern a design starts.
+ */
+float valueNoise(float2 p, uint seed)
 {
-    float2 i = floor(p);
-    float2 f = p - i;
+    float2 cell = floor(p);
+    float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float a = hash2(i);
-    float b = hash2(i + float2(1.0, 0.0));
-    float c = hash2(i + float2(0.0, 1.0));
-    float d = hash2(i + float2(1.0, 1.0));
-    return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
+    uint at = cellNumber(cell) + seed;
+    float below = lerp(liveUnit(livePcg(at)), liveUnit(livePcg(at + CELL_STEP_X)), w.x);
+    float above = lerp(liveUnit(livePcg(at + CELL_STEP_Y)), liveUnit(livePcg(at + CELL_STEP_X + CELL_STEP_Y)), w.x);
+    return lerp(below, above, w.y);
 }
 
 float ditherGrain(float2 fragCoord)
@@ -187,7 +192,7 @@ float4 SilkCompositePs(LiveVsOutput input) : SV_Target
 float shafts(float x, float t, float seed, float aa)
 {
     float sway = (0.4 * sin(t * 0.31 + seed) + 0.24 * sin(t * 0.17 + seed * 2.3)) * u[7].w;
-    float n = 0.7 * valueNoise(float2(x + sway + seed, t * 0.3)) + 0.3 * valueNoise(float2(x * 2.4 + sway * 1.5 + seed * 1.7, t * 0.45 + 3.0));
+    float n = 0.7 * valueNoise(float2(x + sway + seed, t * 0.3), 18u) + 0.3 * valueNoise(float2(x * 2.4 + sway * 1.5 + seed * 1.7, t * 0.45 + 3.0), 18u);
     float width = lerp(0.5, 0.1, u[4].z);
     float s = lerp(smoothstep(0.5 - width, 0.5 + width, n), 0.5, aa);
     return lerp(0.05, 1.0, s);
@@ -199,10 +204,12 @@ float motes(float2 p, float cell, float t, float seed)
     float2 grid = p / cell;
     float2 id = floor(grid);
     float2 f = grid - id;
-    float h = hash2(id + seed);
-    float2 center = 0.25 + 0.5 * float2(hash2(id + 1.7 + seed), hash2(id + 3.1 + seed));
+    uint dice = livePcg(cellNumber(id) + uint(seed));
+    float h = liveUnit(dice);
+    uint place = livePcg(dice);
+    float2 center = 0.25 + 0.5 * float2(uint2(place & 65535u, place >> 16u)) / 65536.0;
     center += 0.1 * float2(sin(t * 0.7 + h * 31.0), cos(t * 0.6 + h * 23.0));
-    float size = lerp(0.035, 0.09, hash2(id + 5.3 + seed));
+    float size = lerp(0.035, 0.09, liveUnit(livePcg(place)));
     float edge = length(fwidth(grid)) * 0.7;
     float twinkle = 0.55 + 0.45 * sin(t * 1.9 + h * 41.0);
     float mote = (1.0 - smoothstep(size - edge, size + edge, length(f - center))) * twinkle;
@@ -318,7 +325,7 @@ float4 LineWavesPs(LiveVsOutput input) : SV_Target
     float fw = max(fwidth(phi), 1e-5);
     float crowd = smoothstep(0.18, 0.5, fw);
     float fold = smoothstep(1.3, 2.2, fw * res.y / lines);
-    float shimmer = lerp(1.0, smoothstep(0.15, 0.85, valueNoise(float2(y * 1.6 + t * 0.07, p.x * 0.55 - t * 0.22))), 0.5);
+    float shimmer = lerp(1.0, smoothstep(0.15, 0.85, valueNoise(float2(y * 1.6 + t * 0.07, p.x * 0.55 - t * 0.22), 3u)), 0.5);
     float lit = max(river(p, y, t), fold * 0.9) * shimmer;
     float light = lerp(1.0, 0.07 + 0.93 * lit, highlight);
     float dist = abs(frac(phi + 0.5) - 0.5) / fw;
@@ -326,7 +333,7 @@ float4 LineWavesPs(LiveVsOutput input) : SV_Target
     float cover = saturate(min(dist + width * 0.5, 0.5) - max(dist - width * 0.5, -0.5));
     cover = lerp(cover, min(width * fw, 1.0), crowd);
     float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
-    float threadShade = lerp(1.0, 0.55 + 0.45 * hash2(float2(floor(phi + 0.5), 7.3)), 0.45 * (1.0 - crowd));
+    float threadShade = lerp(1.0, 0.55 + 0.45 * liveUnit(livePcg(uint(int(floor(phi + 0.5))))), 0.45 * (1.0 - crowd));
     float span = 0.5 * sqrt(aspect * aspect + 1.0);
     float sweep = span + 0.6;
     float reveal = 1.0 - smoothstep(sweep - 0.6, sweep, p.x);
@@ -595,14 +602,11 @@ float4 PlasmaUpPs(LiveVsOutput input) : SV_Target
 float4 PlasmaCompositePs(LiveVsOutput input) : SV_Target
 {
     float2 uv = input.position.xy / u[0].xy;
-    float2 fragCoord = gl(input.position);
     float exposure = u[4].y;
     float3 hdr = t0.SampleLevel(s0, uv, 0).rgb * exposure;
     hdr += t1.SampleLevel(s0, uv, 0).rgb * exposure * u[4].z * 0.18;
-    float grain = (hash2(fragCoord + frac(u[0].z * 7.31) * 113.0) - 0.5) * u[4].w;
     float3 mapped = 1.0 - exp(-hdr);
-    float level = max(mapped.r, max(mapped.g, mapped.b));
-    mapped = saturate(mapped + grain * level) * u[5].w;
+    mapped = saturate(mapped) * u[5].w;
     float alpha = max(mapped.r, max(mapped.g, mapped.b));
     return float4((mapped + u[8].rgb * (1.0 - alpha)) * (1.0 - u[1].z), 1.0);
 }
@@ -760,16 +764,13 @@ float beamsRandom(float2 st, uint salt)
     return liveUnit(livePcg(livePcg(livePcg(uint(st.x)) + uint(st.y)) + salt));
 }
 
-float beamsGrain(float2 st)
+// A pixel's grain is the mean of the four whole places around its middle, so
+// it is softer than noise per pixel. `pixel` is a pixel's middle.
+float beamsGrain(float2 pixel)
 {
-    float2 i = floor(st);
-    float2 f = frac(st);
-    float a = beamsRandom(i, 0u);
-    float b = beamsRandom(i + float2(1.0, 0.0), 0u);
-    float c = beamsRandom(i + float2(0.0, 1.0), 0u);
-    float d = beamsRandom(i + float2(1.0, 1.0), 0u);
-    float2 w = f * f * (3.0 - 2.0 * f);
-    return lerp(a, b, w.x) + (c - a) * w.y * (1.0 - w.x) + (d - b) * w.x * w.y;
+    float low = beamsRandom(pixel, 0u) + beamsRandom(pixel + float2(1.0, 0.0), 0u);
+    float high = beamsRandom(pixel + float2(0.0, 1.0), 0u) + beamsRandom(pixel + float2(1.0, 1.0), 0u);
+    return 0.25 * (low + high);
 }
 
 float3 beamsAces(float3 color)

@@ -74,9 +74,9 @@ by these authors, under the MIT License below.
   https://github.com/TheRealMJP/BakingLab, in the form three.js uses,
   https://github.com/mrdoob/three.js.
   Copyright (c) 2016 MJP, Copyright © 2010-2023 three.js authors
-- **The PCG hash** in Beams, Color Bends and Ghost Fibers, by Melissa O'Neill,
-  https://www.pcg-random.org, offered under the Apache License 2.0 or the MIT
-  License; Videorc uses it under the MIT License.
+- **The PCG hash** in Beams, Color Bends, Ghost Fibers, Side Rays and Line
+  Waves, by Melissa O'Neill, https://www.pcg-random.org, offered under the
+  Apache License 2.0 or the MIT License; Videorc uses it under the MIT License.
   Copyright (c) 2014-2017 Melissa O'Neill and PCG Project contributors
 
 ```

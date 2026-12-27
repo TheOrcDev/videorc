@@ -24,9 +24,9 @@ inline float2 gl_mod2(float2 x, float y) { return x - y * floor(x / y); }
 inline float3 gl_mod3(float3 x, float y) { return x - y * floor(x / y); }
 inline float4 gl_mod4(float4 x, float y) { return x - y * floor(x / y); }
 inline float sq(float x) { return x * x; }
-// The GLSL's `pcg` and `unit` (Beams, Color Bends, Ghost Fibers): PCG over
-// whole numbers, then the top 24 bits as a value in [0, 1), the same bits on
-// every GPU and API (#987, #1077).
+// The GLSL's `pcg` and `unit` (Side Rays, Line Waves, Beams, Color Bends, Ghost
+// Fibers): PCG over whole numbers, then the top 24 bits as a value in [0, 1), the
+// same bits on every GPU and API (#987, #1077).
 inline uint live_pcg(uint v) {
   uint state = v * 747796405u + 2891336453u;
   uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -39,20 +39,25 @@ inline float hash12(float2 p) {
   p3 += dot(p3, p3.yzx + 33.33);
   return fract((p3.x + p3.y) * p3.z);
 }
-inline float hash21(float2 p) {
-  p = fract(p * float2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+// The number of a cell of the plane, which `pcg` then mixes. A step to the
+// right or up adds 2^32 divided by the golden ratio or by the root of two.
+constant uint CELL_STEP_X = 2654435769u;
+constant uint CELL_STEP_Y = 3037000499u;
+inline uint cell_number(float2 cell) {
+  return uint(int(cell.x)) * CELL_STEP_X + uint(int(cell.y)) * CELL_STEP_Y;
 }
-inline float value_noise(float2 p) {
-  float2 i = floor(p);
-  float2 f = p - i;
+/**
+ * Value noise: a random height at each whole place, eased in between. `seed`
+ * picks where in the endless pattern a design starts.
+ */
+inline float value_noise(float2 p, uint seed) {
+  float2 cell = floor(p);
+  float2 f = p - cell;
   float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = hash21(i);
-  float b = hash21(i + float2(1.0, 0.0));
-  float c = hash21(i + float2(0.0, 1.0));
-  float d = hash21(i + float2(1.0, 1.0));
-  return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+  uint at = cell_number(cell) + seed;
+  float below = mix(live_unit(live_pcg(at)), live_unit(live_pcg(at + CELL_STEP_X)), w.x);
+  float above = mix(live_unit(live_pcg(at + CELL_STEP_Y)), live_unit(live_pcg(at + CELL_STEP_X + CELL_STEP_Y)), w.x);
+  return mix(below, above, w.y);
 }
 inline float dither(float2 frag) {
   return (fract(52.9829189 * fract(dot(frag, float2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
@@ -144,7 +149,7 @@ fragment float4 silk_composite(LiveVOut in [[stage_in]], constant float4* u [[bu
 // Ported from React Bits by David Haz (https://reactbits.dev), used with permission (plan 190).
 inline float rays_shafts(float x, float t, float seed, float aa, constant float4* u) {
   float sway = (0.4 * sin(t * 0.31 + seed) + 0.24 * sin(t * 0.17 + seed * 2.3)) * u[7].w;
-  float n = 0.7 * value_noise(float2(x + sway + seed, t * 0.3)) + 0.3 * value_noise(float2(x * 2.4 + sway * 1.5 + seed * 1.7, t * 0.45 + 3.0));
+  float n = 0.7 * value_noise(float2(x + sway + seed, t * 0.3), 18u) + 0.3 * value_noise(float2(x * 2.4 + sway * 1.5 + seed * 1.7, t * 0.45 + 3.0), 18u);
   float width = mix(0.5, 0.1, u[4].z);
   float s = mix(smoothstep(0.5 - width, 0.5 + width, n), 0.5, aa);
   return mix(0.05, 1.0, s);
@@ -155,11 +160,13 @@ inline float rays_motes(float2 p, float cell, float t, float seed) {
   float2 grid = p / cell;
   float2 id = floor(grid);
   float2 f = grid - id;
-  float h = hash21(id + seed);
+  uint dice = live_pcg(cell_number(id) + uint(seed));
+  float h = live_unit(dice);
   if (h > 0.5) return 0.0;
-  float2 center = 0.25 + 0.5 * float2(hash21(id + 1.7 + seed), hash21(id + 3.1 + seed));
+  uint place = live_pcg(dice);
+  float2 center = 0.25 + 0.5 * float2(uint2(place & 65535u, place >> 16u)) / 65536.0;
   center += 0.1 * float2(sin(t * 0.7 + h * 31.0), cos(t * 0.6 + h * 23.0));
-  float size = mix(0.035, 0.09, hash21(id + 5.3 + seed));
+  float size = mix(0.035, 0.09, live_unit(live_pcg(place)));
   float edge = length(fwidth(grid)) * 0.7;
   float twinkle = 0.55 + 0.45 * sin(t * 1.9 + h * 41.0);
   return (1.0 - smoothstep(size - edge, size + edge, length(f - center))) * twinkle;
@@ -336,14 +343,11 @@ fragment float4 plasma_composite(LiveVOut in [[stage_in]], constant float4* u [[
                                  texture2d<float> t0 [[texture(0)]], texture2d<float> t1 [[texture(1)]],
                                  sampler smp [[sampler(0)]]) {
   float2 uv = in.pos.xy / u[0].xy;
-  float2 frag = gl_frag(in.pos, u[0].y);
   float exposure = u[4].y;
   float3 hdr = t0.sample(smp, uv).rgb * exposure;
   hdr += t1.sample(smp, uv).rgb * exposure * u[4].z * 0.18;
-  float grain = (hash21(frag + fract(u[0].z * 7.31) * 113.0) - 0.5) * u[4].w;
   float3 mapped = 1.0 - exp(-hdr);
-  float peak = max(mapped.r, max(mapped.g, mapped.b));
-  mapped = clamp(mapped + grain * peak, 0.0, 1.0) * u[5].w;
+  mapped = clamp(mapped, 0.0, 1.0) * u[5].w;
   float alpha = max(mapped.r, max(mapped.g, mapped.b));
   return float4((mapped + u[8].rgb * (1.0 - alpha)) * (1.0 - u[1].z), 1.0);
 }
@@ -513,7 +517,7 @@ fragment float4 line_waves_main(LiveVOut in [[stage_in]], constant float4* u [[b
   float crowd = smoothstep(0.18, 0.5, fw);
 
   float fold = smoothstep(1.3, 2.2, fw * res.y / lines);
-  float shimmer = mix(1.0, smoothstep(0.15, 0.85, value_noise(float2(y * 1.6 + t * 0.07, p.x * 0.55 - t * 0.22))), 0.5);
+  float shimmer = mix(1.0, smoothstep(0.15, 0.85, value_noise(float2(y * 1.6 + t * 0.07, p.x * 0.55 - t * 0.22), 3u)), 0.5);
   float lit = max(lines_river(p, y, t, u), fold * 0.9) * shimmer;
   float light = mix(1.0, 0.07 + 0.93 * lit, highlight);
 
@@ -522,7 +526,7 @@ fragment float4 line_waves_main(LiveVOut in [[stage_in]], constant float4* u [[b
   float cover = clamp(min(dist + width * 0.5, 0.5) - max(dist - width * 0.5, -0.5), 0.0, 1.0);
   cover = mix(cover, min(width * fw, 1.0), crowd);
   float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
-  float threadShade = mix(1.0, 0.55 + 0.45 * hash21(float2(floor(phi + 0.5), 7.3)), 0.45 * (1.0 - crowd));
+  float threadShade = mix(1.0, 0.55 + 0.45 * live_unit(live_pcg(uint(int(floor(phi + 0.5))))), 0.45 * (1.0 - crowd));
 
   // The intro reveal is finished (React Bits' uReveal = 1).
   float span = 0.5 * sqrt(aspect * aspect + 1.0);
@@ -696,15 +700,12 @@ inline float beams_random(float2 st, uint salt) {
   return live_unit(live_pcg(live_pcg(live_pcg(uint(st.x)) + uint(st.y)) + salt));
 }
 
-inline float beams_grain_noise(float2 st) {
-  float2 i = floor(st);
-  float2 f = fract(st);
-  float a = beams_random(i, 0u);
-  float b = beams_random(i + float2(1.0, 0.0), 0u);
-  float c = beams_random(i + float2(0.0, 1.0), 0u);
-  float d = beams_random(i + float2(1.0, 1.0), 0u);
-  float2 w = f * f * (3.0 - 2.0 * f);
-  return mix(a, b, w.x) + (c - a) * w.y * (1.0 - w.x) + (d - b) * w.x * w.y;
+// A pixel's grain is the mean of the four whole places around its middle, so
+// it is softer than noise per pixel. `pixel` is a pixel's middle.
+inline float beams_grain_noise(float2 pixel) {
+  float low = beams_random(pixel, 0u) + beams_random(pixel + float2(1.0, 0.0), 0u);
+  float high = beams_random(pixel + float2(0.0, 1.0), 0u) + beams_random(pixel + float2(1.0, 1.0), 0u);
+  return 0.25 * (low + high);
 }
 
 inline float3 beams_aces_filmic(float3 color) {

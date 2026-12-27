@@ -5,6 +5,7 @@
 // mode only, drawn opaque over the look's base colour, and uniforms are packed
 // into `u` (layout in live_background/mod.rs).
 precision highp float;
+precision highp int;
 
 uniform vec4 u[16];
 out vec4 outColor;
@@ -13,26 +14,43 @@ float sq(float x) {
   return x * x;
 }
 
-float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+// PCG over whole numbers, then the top 24 bits as a value in [0, 1): the same
+// bits on every GPU and API.
+uint pcg(uint v) {
+  uint state = v * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
 }
 
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = p - i;
+float unit(uint h) {
+  return float(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// The number of a cell of the plane, which `pcg` then mixes. A step to the
+// right or up adds 2^32 divided by the golden ratio or by the root of two.
+const uint STEP_X = 2654435769u;
+const uint STEP_Y = 3037000499u;
+uint cellNumber(vec2 cell) {
+  return uint(int(cell.x)) * STEP_X + uint(int(cell.y)) * STEP_Y;
+}
+
+/**
+ * Value noise: a random height at each whole place, eased in between. `seed`
+ * picks where in the endless pattern a design starts.
+ */
+float noise(vec2 p, uint seed) {
+  vec2 cell = floor(p);
+  vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = hash(i);
-  float b = hash(i + vec2(1.0, 0.0));
-  float c = hash(i + vec2(0.0, 1.0));
-  float d = hash(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
+  uint at = cellNumber(cell) + seed;
+  float below = mix(unit(pcg(at)), unit(pcg(at + STEP_X)), w.x);
+  float above = mix(unit(pcg(at + STEP_Y)), unit(pcg(at + STEP_X + STEP_Y)), w.x);
+  return mix(below, above, w.y);
 }
 
 float shafts(float x, float t, float seed, float aa) {
   float sway = (0.4 * sin(t * 0.31 + seed) + 0.24 * sin(t * 0.17 + seed * 2.3)) * u[7].w;
-  float n = 0.7 * noise(vec2(x + sway + seed, t * 0.3)) + 0.3 * noise(vec2(x * 2.4 + sway * 1.5 + seed * 1.7, t * 0.45 + 3.0));
+  float n = 0.7 * noise(vec2(x + sway + seed, t * 0.3), 18u) + 0.3 * noise(vec2(x * 2.4 + sway * 1.5 + seed * 1.7, t * 0.45 + 3.0), 18u);
   float width = mix(0.5, 0.1, u[4].z);
   float s = mix(smoothstep(0.5 - width, 0.5 + width, n), 0.5, aa);
   return mix(0.05, 1.0, s);
@@ -43,11 +61,13 @@ float motes(vec2 p, float cell, float t, float seed) {
   vec2 grid = p / cell;
   vec2 id = floor(grid);
   vec2 f = grid - id;
-  float h = hash(id + seed);
+  uint dice = pcg(cellNumber(id) + uint(seed));
+  float h = unit(dice);
   if (h > 0.5) return 0.0;
-  vec2 center = 0.25 + 0.5 * vec2(hash(id + 1.7 + seed), hash(id + 3.1 + seed));
+  uint place = pcg(dice);
+  vec2 center = 0.25 + 0.5 * vec2(uvec2(place & 65535u, place >> 16u)) / 65536.0;
   center += 0.1 * vec2(sin(t * 0.7 + h * 31.0), cos(t * 0.6 + h * 23.0));
-  float size = mix(0.035, 0.09, hash(id + 5.3 + seed));
+  float size = mix(0.035, 0.09, unit(pcg(place)));
   float edge = length(fwidth(grid)) * 0.7;
   float twinkle = 0.55 + 0.45 * sin(t * 1.9 + h * 41.0);
   return (1.0 - smoothstep(size - edge, size + edge, length(f - center))) * twinkle;

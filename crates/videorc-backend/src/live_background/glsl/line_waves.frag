@@ -5,6 +5,7 @@
 // constants, dark mode only, drawn opaque over the look's base colour, and
 // uniforms are packed into `u` (layout in live_background/mod.rs).
 precision highp float;
+precision highp int;
 
 uniform vec4 u[16];
 out vec4 outColor;
@@ -15,17 +16,38 @@ vec2 rotate(vec2 p, float a) {
   return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
-float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+// PCG over whole numbers, then the top 24 bits as a value in [0, 1): the same
+// bits on every GPU and API.
+uint pcg(uint v) {
+  uint state = v * 747796405u + 2891336453u;
+  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+  return (word >> 22u) ^ word;
 }
 
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = p - i;
+float unit(uint h) {
+  return float(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// The number of a cell of the plane, which `pcg` then mixes. A step to the
+// right or up adds 2^32 divided by the golden ratio or by the root of two.
+const uint STEP_X = 2654435769u;
+const uint STEP_Y = 3037000499u;
+uint cellNumber(vec2 cell) {
+  return uint(int(cell.x)) * STEP_X + uint(int(cell.y)) * STEP_Y;
+}
+
+/**
+ * Value noise: a random height at each whole place, eased in between. `seed`
+ * picks where in the endless pattern a design starts.
+ */
+float noise(vec2 p, uint seed) {
+  vec2 cell = floor(p);
+  vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), w.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), w.x), w.y);
+  uint at = cellNumber(cell) + seed;
+  float below = mix(unit(pcg(at)), unit(pcg(at + STEP_X)), w.x);
+  float above = mix(unit(pcg(at + STEP_Y)), unit(pcg(at + STEP_X + STEP_Y)), w.x);
+  return mix(below, above, w.y);
 }
 
 float smootherstep(float edge0, float edge1, float x) {
@@ -75,7 +97,7 @@ void main() {
   float crowd = smoothstep(0.18, 0.5, fw);
 
   float fold = smoothstep(1.3, 2.2, fw * res.y / lines);
-  float shimmer = mix(1.0, smoothstep(0.15, 0.85, noise(vec2(y * 1.6 + t * 0.07, p.x * 0.55 - t * 0.22))), 0.5);
+  float shimmer = mix(1.0, smoothstep(0.15, 0.85, noise(vec2(y * 1.6 + t * 0.07, p.x * 0.55 - t * 0.22), 3u)), 0.5);
   float lit = max(river(p, y, t), fold * 0.9) * shimmer;
   float light = mix(1.0, 0.07 + 0.93 * lit, highlight);
 
@@ -84,7 +106,7 @@ void main() {
   float cover = clamp(min(dist + width * 0.5, 0.5) - max(dist - width * 0.5, -0.5), 0.0, 1.0);
   cover = mix(cover, min(width * fw, 1.0), crowd);
   float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
-  float threadShade = mix(1.0, 0.55 + 0.45 * hash(vec2(floor(phi + 0.5), 7.3)), 0.45 * (1.0 - crowd));
+  float threadShade = mix(1.0, 0.55 + 0.45 * unit(pcg(uint(int(floor(phi + 0.5))))), 0.45 * (1.0 - crowd));
 
   // The intro reveal is finished (React Bits' uReveal = 1).
   float span = 0.5 * sqrt(aspect * aspect + 1.0);
