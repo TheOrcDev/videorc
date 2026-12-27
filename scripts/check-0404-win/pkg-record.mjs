@@ -4,9 +4,10 @@ import { mkdirSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 const [repo, backend, ffmpeg, out] = process.argv.slice(2).map((p) => resolve(p))
-const { backendEnv } = await import(join(repo, 'scripts/lib/backend-process.mjs'))
-const { runBackendRecordingSmoke } = await import(join(repo, 'scripts/smoke-recording-session.mjs'))
+const { backendEnv } = await import(pathToFileURL(join(repo, 'scripts/lib/backend-process.mjs')).href)
+const { runBackendRecordingSmoke } = await import(pathToFileURL(join(repo, 'scripts/smoke-recording-session.mjs')).href)
 const profileDir = join(out, 'profile')
 mkdirSync(profileDir, { recursive: true })
 const env = backendEnv({ profileMode: 'isolated', profileDir, extra: { VIDEORC_BUNDLED_FFMPEG_PATH: ffmpeg, PATH: join(ffmpeg, '..'), VIDEORC_LINUX_H264_ENCODER: process.platform === 'linux' ? 'openh264' : '' } })
