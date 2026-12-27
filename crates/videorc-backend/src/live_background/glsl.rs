@@ -46,6 +46,9 @@ pub const VEILS: &str = looped_source!(5, "glsl/folded_sheet.glsl", "glsl/veils.
 pub const SMOKE: &str = looped_source!(4, "glsl/folded_sheet.glsl", "glsl/smoke.frag");
 pub const TOPOGRAPHY: &str = looped_source!(4, "glsl/topography.frag");
 pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
+// These two keep their colours in rows of their own and never read the palette.
+pub const PIXEL_VALLEY: &str = looped_source!(1, "glsl/dice.glsl", "glsl/pixel_valley.frag");
+pub const RAINY_WINDOW: &str = looped_source!(1, "glsl/dice.glsl", "glsl/rainy_window.frag");
 
 /// A full-screen triangle; every full-screen pass uses it.
 pub const VERTEX: &str = "#version 300 es
@@ -69,6 +72,8 @@ void main() {
 ///   → `GhostFibersBright` (level 0) → `GhostFibersDown` ×4 (levels 1–4) →
 ///   `GhostFibersUp` ×4 (levels 3, 2, 1, 0; each adds the matching down
 ///   level, as Plasma's does) → `GhostFibersComposite` (scene and up level 0).
+/// - Pixel Valley: `PixelValleyField` (one texel per square) →
+///   `PixelValleyComposite`.
 /// - The rest, the looped designs included: one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LivePass {
@@ -100,6 +105,9 @@ pub enum LivePass {
     Smoke,
     Topography,
     DotField,
+    PixelValleyField,
+    PixelValleyComposite,
+    RainyWindow,
 }
 
 /// How a pass's fragments land in its target.
@@ -156,6 +164,8 @@ impl LivePass {
             Self::Smoke => LiveBackgroundId::Smoke,
             Self::Topography => LiveBackgroundId::Topography,
             Self::DotField => LiveBackgroundId::DotField,
+            Self::PixelValleyField | Self::PixelValleyComposite => LiveBackgroundId::PixelValley,
+            Self::RainyWindow => LiveBackgroundId::RainyWindow,
         }
     }
 
@@ -163,7 +173,9 @@ impl LivePass {
     #[cfg(test)]
     pub fn key(self) -> &'static str {
         match self {
-            Self::SilkField | Self::BeamsField | Self::FerrofluidField => "field",
+            Self::SilkField | Self::BeamsField | Self::FerrofluidField | Self::PixelValleyField => {
+                "field"
+            }
             Self::PlasmaCoarse => "coarse",
             Self::PlasmaFine => "fine",
             Self::PlasmaDown | Self::GhostFibersDown => "down",
@@ -172,7 +184,8 @@ impl LivePass {
             | Self::PlasmaComposite
             | Self::BeamsComposite
             | Self::DitherComposite
-            | Self::GhostFibersComposite => "composite",
+            | Self::GhostFibersComposite
+            | Self::PixelValleyComposite => "composite",
             Self::SideRays
             | Self::LiquidChrome
             | Self::LineWaves
@@ -180,7 +193,8 @@ impl LivePass {
             | Self::Veils
             | Self::Smoke
             | Self::Topography
-            | Self::DotField => "main",
+            | Self::DotField
+            | Self::RainyWindow => "main",
             Self::DitherWave => "wave",
             Self::FerrofluidBound => "bound",
             Self::FerrofluidRender => "render",
@@ -217,7 +231,7 @@ impl LivePass {
 
     fn define(self) -> Option<&'static str> {
         match self {
-            Self::SilkField | Self::BeamsField | Self::FerrofluidField => {
+            Self::SilkField | Self::BeamsField | Self::FerrofluidField | Self::PixelValleyField => {
                 Some("VIDEORC_PASS_FIELD")
             }
             Self::PlasmaCoarse => Some("VIDEORC_PASS_COARSE"),
@@ -268,6 +282,10 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
         LiveBackgroundId::Smoke => &[LivePass::Smoke],
         LiveBackgroundId::Topography => &[LivePass::Topography],
         LiveBackgroundId::DotField => &[LivePass::DotField],
+        LiveBackgroundId::PixelValley => {
+            &[LivePass::PixelValleyField, LivePass::PixelValleyComposite]
+        }
+        LiveBackgroundId::RainyWindow => &[LivePass::RainyWindow],
     }
 }
 
@@ -287,6 +305,8 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Smoke => SMOKE,
         LiveBackgroundId::Topography => TOPOGRAPHY,
         LiveBackgroundId::DotField => DOT_FIELD,
+        LiveBackgroundId::PixelValley => PIXEL_VALLEY,
+        LiveBackgroundId::RainyWindow => RAINY_WINDOW,
     }
 }
 
@@ -339,15 +359,26 @@ mod tests {
         assert!(GHOST_FIBERS_VERTEX.contains("React Bits by David Haz"));
     }
 
-    /// The looped designs share one helper file, and each searches exactly as
-    /// many palette stops as its longest look has.
+    /// The looped designs share one helper file, and each that has a palette
+    /// searches exactly as many of its stops as its longest look has.
     #[test]
     fn looped_sources_carry_the_kit_once_and_their_own_number_of_stops() {
         for id in &ALL_LIVE_BACKGROUNDS[10..] {
             let source = background_source(*id);
             assert_eq!(source.matches("#version").count(), 1, "{id:?}");
-            assert_eq!(source.matches("void main()").count(), 1, "{id:?}");
+            assert_eq!(
+                source.matches("void main()").count(),
+                passes(*id).len(),
+                "{id:?}"
+            );
             assert_eq!(source.matches("vec3 palette(float at)").count(), 1);
+            if matches!(
+                id,
+                LiveBackgroundId::PixelValley | LiveBackgroundId::RainyWindow
+            ) {
+                assert!(source.contains("#define STOPS 1\n"), "{id:?}");
+                continue;
+            }
             let stops = looks(*id)
                 .iter()
                 .map(|look| {

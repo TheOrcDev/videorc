@@ -1926,7 +1926,8 @@ mod tests {
         let assets = structured(&closed);
         assert_eq!(assets["banners"], json!([]));
         assert_eq!(assets["takeovers"], json!([]));
-        assert_eq!(assets["backgrounds"].as_array().unwrap().len(), 14);
+        let count = crate::live_background::ALL_LIVE_BACKGROUNDS.len();
+        assert_eq!(assets["backgrounds"].as_array().unwrap().len(), count);
         assert!(
             assets["backgrounds"]
                 .as_array()
@@ -1941,7 +1942,8 @@ mod tests {
         assert_eq!(silk["active"], true);
         assert_eq!(silk["activeLook"], "satin");
         assert_eq!(silk["looks"][0], json!({ "id": "satin", "name": "Satin" }));
-        assert!(open.text.ends_with("14 live backgrounds."), "{}", open.text);
+        let ending = format!("{count} live backgrounds.");
+        assert!(open.text.ends_with(&ending), "{}", open.text);
     }
 
     fn chat_message(seq: u32, text: &str, author: &str) -> crate::live_chat::LiveChatMessage {

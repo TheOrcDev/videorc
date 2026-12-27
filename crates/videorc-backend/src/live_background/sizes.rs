@@ -20,15 +20,18 @@ pub const FERROFLUID_MAX_SHORT_SIDE: f64 = 810.0;
 /// A new background aims at Liquid Chrome's cost and may not go over the
 /// dearest one there is. The looped designs' cost goes with their pixels, so
 /// each one has its own limit. Smoke and Veils are soft enough to be
-/// drawn up a lot. Line Waves' lines and Dither's per-pixel cells are always
-/// drawn at full size, Topography's lines and Dot Field's marks up to 1152.
+/// drawn up a lot. Line Waves' lines, Dither's per-pixel cells and Pixel
+/// Valley's sharp squares are always drawn at full size, Topography's lines and Dot Field's marks up to 1152.
 pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
     match id {
-        LiveBackgroundId::LineWaves | LiveBackgroundId::Dither => None,
+        LiveBackgroundId::LineWaves | LiveBackgroundId::Dither | LiveBackgroundId::PixelValley => {
+            None
+        }
         LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1152.0),
         LiveBackgroundId::Ferrofluid => Some(FERROFLUID_MAX_SHORT_SIDE),
         LiveBackgroundId::Veils => Some(432.0),
         LiveBackgroundId::Smoke => Some(384.0),
+        LiveBackgroundId::RainyWindow => Some(960.0),
         _ => Some(SOFT_MAX_SHORT_SIDE),
     }
 }
@@ -162,6 +165,14 @@ pub fn dither_field_size(view: (u32, u32), pixel_size: f32) -> (u32, u32) {
         ((f64::from(view.0.max(1)) / cell).ceil() as u32).max(1),
         ((f64::from(view.1.max(1)) / cell).ceil() as u32).max(1),
     )
+}
+
+/// Pixel Valley's landscape: 120 squares on the picture's short side, so it is
+/// the same landscape at any size. The last column or row may be cut.
+pub fn pixel_valley_field_size(view: (u32, u32)) -> (u32, u32) {
+    let shortest = u64::from(view.0.min(view.1).max(1));
+    let squares = |side: u32| (u64::from(side.max(1)) * 120).div_ceil(shortest) as u32;
+    (squares(view.0), squares(view.1))
 }
 
 /// Ferrofluid's simulation grid for a view's aspect: React Bits' `layout()`
@@ -305,6 +316,7 @@ mod tests {
             (LiveBackgroundId::DotField, (2048, 1152)),
             (LiveBackgroundId::Veils, (768, 432)),
             (LiveBackgroundId::Smoke, (683, 384)),
+            (LiveBackgroundId::RainyWindow, (1707, 960)),
         ] {
             assert_eq!(
                 internal_size(id, (3840, 2160), GuardLevel::Full),
@@ -317,6 +329,22 @@ mod tests {
                 "{id:?} upright"
             );
         }
+    }
+
+    #[test]
+    fn pixel_valley_has_the_same_squares_at_any_size() {
+        for view in [(1920, 1080), (3840, 2160), (1280, 720), (960, 540)] {
+            assert_eq!(pixel_valley_field_size(view), (214, 120), "{view:?}");
+        }
+        assert_eq!(pixel_valley_field_size((1080, 1920)), (120, 214));
+        assert_eq!(pixel_valley_field_size((1440, 1080)), (160, 120));
+        // The squares are sharp, so they are drawn at full size.
+        let size = internal_size(
+            LiveBackgroundId::PixelValley,
+            (3840, 2160),
+            GuardLevel::Full,
+        );
+        assert_eq!(size, (3840, 2160));
     }
 
     #[test]

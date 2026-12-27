@@ -73,8 +73,8 @@ use super::glsl::{LivePass, PassBlend, PassKind};
 use super::{
     BASE_COLOR, GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard,
     LiveLook, UNIFORM_VEC4_COUNT, Uniforms, beams_field_size, dither_field_size, ferrofluid_grid,
-    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, plasma_sizes, silk_field_size,
-    uniforms,
+    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, pixel_valley_field_size,
+    plasma_sizes, silk_field_size, uniforms,
 };
 use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
@@ -158,6 +158,9 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::Smoke => "SmokePs",
         LivePass::Topography => "TopographyPs",
         LivePass::DotField => "DotFieldPs",
+        LivePass::PixelValleyField => "PixelValleyFieldPs",
+        LivePass::PixelValleyComposite => "PixelValleyCompositePs",
+        LivePass::RainyWindow => "RainyWindowPs",
     }
 }
 
@@ -248,6 +251,10 @@ enum Scratch {
     /// One texel per cell (plan 194).
     Dither {
         wave: Target,
+    },
+    /// One texel per square.
+    PixelValley {
+        field: Target,
     },
     /// The spike grid and its 9 × 9 bound (plan 194).
     Ferrofluid {
@@ -645,6 +652,22 @@ impl LiveBackgroundD3d11Renderer {
                     output,
                     &uniforms(look, view, view, phase, dim),
                     &[&wave.srv],
+                )?;
+            }
+            Scratch::PixelValley { field } => {
+                self.encode(
+                    LivePass::PixelValleyField,
+                    look,
+                    field,
+                    &uniforms(look, field.size, view, phase, dim),
+                    &[],
+                )?;
+                self.encode(
+                    LivePass::PixelValleyComposite,
+                    look,
+                    output,
+                    &uniforms(look, view, view, phase, dim),
+                    &[&field.srv],
                 )?;
             }
             Scratch::Ferrofluid { field, bound } => {
@@ -1129,6 +1152,11 @@ impl LiveBackgroundD3d11Renderer {
                 bytes += wave.bytes;
                 Scratch::Dither { wave }
             }
+            LiveBackgroundId::PixelValley => {
+                let field = self.target(FRAME_FORMAT, pixel_valley_field_size(view), false)?;
+                bytes += field.bytes;
+                Scratch::PixelValley { field }
+            }
             LiveBackgroundId::Ferrofluid => {
                 let grid = ferrofluid_grid(&ferrofluid_look_camera(look), view);
                 let field = self.target(FERROFLUID_FORMAT, grid.size, false)?;
@@ -1162,7 +1190,8 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::Veils
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
-            | LiveBackgroundId::DotField => Scratch::None,
+            | LiveBackgroundId::DotField
+            | LiveBackgroundId::RainyWindow => Scratch::None,
         };
         self.targets = Some(Targets {
             id,
@@ -1994,7 +2023,7 @@ mod tests {
     /// couldn't make its blend or rasterizer state would show the poster.
     #[test]
     fn later_backgrounds_render_with_their_own_scratch() {
-        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 9] = [
+        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 11] = [
             // 1440 × 810 × 8 bytes, with its mip chain (4/3). Three pixel
             // shaders: field, the 2×2 mip box, and composite.
             (
@@ -2031,6 +2060,9 @@ mod tests {
             (LiveBackgroundId::Smoke, "wisps", 1, (0, 0)),
             (LiveBackgroundId::Topography, "night-lines", 1, (0, 0)),
             (LiveBackgroundId::DotField, "night-relief", 1, (0, 0)),
+            (LiveBackgroundId::RainyWindow, "evening", 1, (0, 0)),
+            // 214 × 120 squares × 4 bytes.
+            (LiveBackgroundId::PixelValley, "dusk", 2, (102_720, 102_720)),
         ];
         for (id, look, programs, (scratch_min, scratch_max)) in cases {
             let Some((mut renderer, board)) = renderer() else {

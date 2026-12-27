@@ -294,6 +294,28 @@
         }
       ],
       "name": "Dot Field"
+    },
+    {
+      "id": "pixel-valley",
+      "looks": [
+        {
+          "id": "dusk",
+          "name": "Dusk",
+          "posterAssetId": "live-pixel-valley-dusk"
+        }
+      ],
+      "name": "Pixel Valley"
+    },
+    {
+      "id": "rainy-window",
+      "looks": [
+        {
+          "id": "evening",
+          "name": "Evening",
+          "posterAssetId": "live-rainy-window-evening"
+        }
+      ],
+      "name": "Rainy Window"
     }
   ]
 }

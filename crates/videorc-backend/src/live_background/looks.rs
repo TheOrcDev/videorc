@@ -21,8 +21,8 @@ pub type Uniforms = [[f32; 4]; UNIFORM_VEC4_COUNT];
 pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
 /// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
-/// Smoke, Topography and Dot Field.
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 14] = [
+/// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window.
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 16] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -37,6 +37,8 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 14] = [
     LiveBackgroundId::Smoke,
     LiveBackgroundId::Topography,
     LiveBackgroundId::DotField,
+    LiveBackgroundId::PixelValley,
+    LiveBackgroundId::RainyWindow,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +78,8 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Smoke => "smoke",
         LiveBackgroundId::Topography => "topography",
         LiveBackgroundId::DotField => "dot-field",
+        LiveBackgroundId::PixelValley => "pixel-valley",
+        LiveBackgroundId::RainyWindow => "rainy-window",
     }
 }
 
@@ -96,6 +100,8 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Smoke => "Smoke",
         LiveBackgroundId::Topography => "Topography",
         LiveBackgroundId::DotField => "Dot Field",
+        LiveBackgroundId::PixelValley => "Pixel Valley",
+        LiveBackgroundId::RainyWindow => "Rainy Window",
     }
 }
 
@@ -115,7 +121,7 @@ pub fn poster_asset_id(id: LiveBackgroundId, look: &str) -> String {
 
 /// The looks of a background, built on first use.
 pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
-    static CATALOGUE: OnceLock<[Vec<LiveLook>; 14]> = OnceLock::new();
+    static CATALOGUE: OnceLock<[Vec<LiveLook>; ALL_LIVE_BACKGROUNDS.len()]> = OnceLock::new();
     let catalogue = CATALOGUE.get_or_init(|| {
         [
             silk_looks(),
@@ -132,6 +138,8 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             smoke_looks(),
             topography_looks(),
             dot_field_looks(),
+            pixel_valley_looks(),
+            rainy_window_looks(),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -1946,18 +1954,90 @@ fn dot_field_looks() -> Vec<LiveLook> {
     ]
 }
 
+// ---------------------------------------------------------------- Pixel Valley
+
+/// The landscape's colours, in the order of the numbers in
+/// `glsl/pixel_valley.frag`.
+const PIXEL_VALLEY_DUSK: [&str; 34] = [
+    // The sky from the horizon up.
+    "#ffd9a0", "#ffbe8f", "#f59a86", "#d97b8c", "#a8659a", "#71559a", "#4a4585",
+    // A star, the sun and the ring around it.
+    "#ffeeda", "#fff0c4", "#ffe3ae", // A cloud, its top and its foot.
+    "#ee9f9c", "#ffd2b0", "#c7749a",
+    // The mountains and their snow, the ridge and the hill with their edges.
+    "#8a5a95", "#f1b2a6", "#5d4681", "#7a5590", "#3a3a69", "#4d4a7d",
+    // The far pines, the near ones, their lit side and their trunks.
+    "#2c3560", "#182544", "#2f4a63", "#1a1a33",
+    // The lake near and far, the sun and the glints on it, the far shore.
+    "#38467c", "#b9708f", "#ffe0ab", "#e39a9c", "#f7c4a4",
+    // The near bank and its edge.
+    "#141d38", "#2a3f5a", // The cabin: wall, roof and its two windows.
+    "#3b2340", "#5a2f4c", "#ffd27a", "#ffc062",
+];
+
+/// An sRGB colour as one number (0xffd9a0), which an `f32` holds exactly.
+fn color_number(color: &str) -> f32 {
+    hex(color).iter().fold(0.0, |number, channel| {
+        number * 256.0 + (channel * 255.0).round()
+    })
+}
+
+fn pixel_valley_looks() -> Vec<LiveLook> {
+    let period = 20.0;
+    let mut statics = [[0.0; 4]; STATIC_VEC4_COUNT];
+    statics[0][0] = period as f32;
+    for (index, color) in PIXEL_VALLEY_DUSK.iter().enumerate() {
+        statics[1 + index / 4][index % 4] = color_number(color);
+    }
+    vec![LiveLook {
+        id: "dusk",
+        name: "Dusk",
+        rate: 1.0,
+        period,
+        poster_phase: 19.0,
+        statics,
+    }]
+}
+
+// ---------------------------------------------------------------- Rainy Window
+
+fn rainy_window_looks() -> Vec<LiveLook> {
+    let period = 16.0;
+    let light = |color: &str, strength: f32, w: f32| {
+        with(srgb_linear(hex(color)).map(|channel| channel * strength), w)
+    };
+    vec![LiveLook {
+        id: "evening",
+        name: "Evening",
+        rate: 1.0,
+        period,
+        poster_phase: 4.0,
+        statics: pad([
+            [period as f32, 0.0, 0.0, 0.0],
+            light("#0e1826", 1.0, 0.0),
+            light("#3a5d7c", 1.0, 0.0),
+            light("#f0a052", 0.62, 0.0),
+            light("#3f9a9a", 0.42, 0.0),
+            light("#6a8194", 1.0, 0.26),
+            light("#e6f0f7", 1.0, 0.0),
+            light("#ffd6a0", 0.88, 0.0),
+        ]),
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_background_has_three_looks_with_unique_ids() {
+    fn every_background_has_looks_with_unique_ids() {
         for id in ALL_LIVE_BACKGROUNDS {
             let all = looks(id);
-            assert_eq!(all.len(), 3, "{id:?}");
+            assert!(!all.is_empty(), "{id:?}");
             let mut ids: Vec<_> = all.iter().map(|look| look.id).collect();
+            ids.sort_unstable();
             ids.dedup();
-            assert_eq!(ids.len(), 3, "{id:?}");
+            assert_eq!(ids.len(), all.len(), "{id:?}");
             assert!(all.iter().all(|look| look.rate > 0.0));
         }
     }
@@ -2141,6 +2221,8 @@ mod tests {
             LiveBackgroundId::Smoke,
             LiveBackgroundId::Topography,
             LiveBackgroundId::DotField,
+            LiveBackgroundId::PixelValley,
+            LiveBackgroundId::RainyWindow,
         ] {
             for look in looks(id) {
                 assert_eq!(look.rate, 1.0, "{id:?} {}: seconds", look.id);
@@ -2171,7 +2253,7 @@ mod tests {
 
     #[test]
     fn looped_palettes_run_from_0_to_1_and_repeat_their_last_stop() {
-        for id in &ALL_LIVE_BACKGROUNDS[10..] {
+        for id in &ALL_LIVE_BACKGROUNDS[10..14] {
             for look in looks(*id) {
                 let stops = &look.statics[1 + LOOPED_ROWS..];
                 assert_eq!(stops.len(), PALETTE_STOPS);
@@ -2188,5 +2270,15 @@ mod tests {
         assert!((red[0] - 0.62796).abs() < 1e-4, "{red:?}");
         assert!((red[1] - 0.22486).abs() < 1e-4, "{red:?}");
         assert!((red[2] - 0.12585).abs() < 1e-4, "{red:?}");
+    }
+
+    #[test]
+    fn pixel_valleys_colours_travel_as_whole_numbers() {
+        let look = &looks(LiveBackgroundId::PixelValley)[0];
+        assert_eq!(look.statics[1][0], 0xffd9a0 as f32);
+        assert_eq!(look.statics[9][1], 0xffc062 as f32);
+        let numbers = look.statics[1..].iter().flatten();
+        assert_eq!(numbers.clone().filter(|number| **number > 0.0).count(), 34);
+        assert!(numbers.clone().all(|number| number.fract() == 0.0));
     }
 }

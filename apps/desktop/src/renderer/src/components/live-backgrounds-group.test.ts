@@ -20,6 +20,7 @@ import {
 import { STORAGE_KEYS } from '@/lib/capture'
 import { AssetsTab } from '@/components/tabs/assets-tab'
 import { uiSettingsStorage } from '@/lib/ui-settings-storage'
+import { LIVE_BACKGROUND_IDS } from '../../../shared/live-background-ids'
 
 // Plan 190 S8: Assets → Backgrounds → Live. Built-in tiles above the
 // pictures (in rows of five where five fit); a click
@@ -118,7 +119,9 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
       'veils',
       'smoke',
       'topography',
-      'dot-field'
+      'dot-field',
+      'pixel-valley',
+      'rainy-window'
     ])
     const thumbnail = (id: string): string =>
       liveTile(id).querySelector('img')?.getAttribute('src') ?? ''
@@ -161,7 +164,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
     )!
     // happy-dom has no layout: pin the track recipe, which caps a row at five
     // (a track is at least a fifth of the row) and wraps narrower panes.
-    expect(liveGrid.children).toHaveLength(14)
+    expect(liveGrid.children).toHaveLength(LIVE_BACKGROUND_IDS.length)
     expect(liveGrid.className).toContain(
       '[grid-template-columns:repeat(auto-fill,minmax(max(11rem,calc((100%_-_3rem)/5_-_1px)),1fr))]'
     )
