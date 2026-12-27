@@ -5944,11 +5944,19 @@ async fn a_screen_its_scene_hides_has_no_capture_and_show_starts_the_same_one() 
     studio.start_scene_captures().await;
     assert_eq!(backend.count("preview.screen.start"), 1);
 
+    let before_show = screen_calls(&backend).len();
     assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
     // W133: once before the screen is in the scene, and once after, which
-    // reuses the running capture.
+    // reuses the running capture. The Show ends nothing.
     assert_eq!(backend.count("preview.screen.start"), 3);
-    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(
+        screen_calls(&backend)[before_show..],
+        [
+            "preview.screen.start",
+            "scene.source.visibility.update",
+            "preview.screen.start",
+        ]
+    );
     let script = backend.script.lock().unwrap();
     let shown = script.screen_starts.last().unwrap();
     assert_eq!(
