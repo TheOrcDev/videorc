@@ -179,15 +179,52 @@ fn a_jam_that_drains_slowly_keeps_its_place() {
     }
 }
 
-/// The second move restarts the 15 s for the oldest of the three times.
+/// Each of the older times counts for 15 s of sound from its own move. The sound
+/// here stays late for good, so it is only covered until the first of them ends.
 #[test]
 fn two_moves_in_a_row_keep_the_oldest_time() {
     let opened = Instant::now();
-    let mut pieces = steady(opened, 1_900);
+    let mut pieces = steady(opened, 1_750);
     late_from(&mut pieces, opened + ms(20_000), ms(900));
     late_from(&mut pieces, opened + ms(25_000), ms(900));
     let (_, clock) = place_all(opened, &pieces);
     assert!(length(clock.moved) > ms(1_700), "{}", clock.moved);
+}
+
+/// FFmpeg stands still again and again while old sound waits in it: that time
+/// must not use up what the older time is kept for.
+#[test]
+fn a_standstill_does_not_use_up_the_older_time() {
+    let opened = Instant::now();
+    let mut pieces = steady(opened, 1_600);
+    late_from(&mut pieces, opened + ms(20_000), ms(3_000));
+    late_from(&mut pieces, opened + ms(20_600), ms(7_500));
+    late_from(&mut pieces, opened + ms(21_200), ms(7_500));
+    let (_, clock) = place_all(opened, &pieces);
+    assert!(length(clock.moved) > ms(17_900), "{}", clock.moved);
+}
+
+/// A computer that hangs again and again: an unmute costs the pauses of the
+/// last 15 s of sound and not all there ever were.
+#[test]
+fn the_pauses_of_a_device_do_not_add_up_in_the_span() {
+    let opened = Instant::now();
+    let at = |time| opened + ms(time);
+    let mut pieces = steady(opened, 6_000);
+    for pause in 0..10 {
+        let from = at(20_000 + pause * 9_000);
+        for piece in pieces.iter_mut().filter(|p| p.captured >= from) {
+            piece.captured += ms(700);
+            piece.arrival += ms(700);
+        }
+    }
+    let (placed, clock) = place_all(opened, &pieces);
+    assert!(length(clock.moved) > ms(6_900), "{}", clock.moved);
+    let reach = |placed: &Placed| placed.within.1 - placed.within.0;
+    let longest = placed.iter().map(|(_, at)| reach(at)).max().unwrap();
+    assert!(longest > ms(1_600) && longest < ms(1_750), "{longest:?}");
+    let last = reach(&placed.last().unwrap().1);
+    assert!(last < ms(300), "{last:?}");
 }
 
 /// A device hands over at the start what it held while FFmpeg got ready.

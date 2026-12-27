@@ -15,7 +15,8 @@ const TRANSIT_AT_MOST: Duration = Duration::from_millis(250);
 pub(crate) const SETTLING: Duration = Duration::from_secs(1);
 /// The part of [`SETTLING`] that says nothing about how late arrivals are.
 const FIRST_RUSH: Duration = Duration::from_millis(300);
-/// How long the older of two possible times still counts after the place moved.
+/// How much sound still counts by the older time too after the place moved. In
+/// sound, not in time: while FFmpeg stands still, nothing on the way comes in.
 /// More than everything on the way can hold: 12.3 s, at 8 kHz mono in FFmpeg's
 /// real-time buffer (`the_backup_holds_no_more_sound_than_the_span_is_held`).
 const SPAN_HELD: Duration = Duration::from_secs(15);
@@ -82,8 +83,9 @@ struct ArrivalClock {
     mix_origin: Instant,
     /// Samples by which gaps moved the place forward.
     moved: u64,
-    /// An older origin that still counts for the span, and until when.
-    held: Option<(Instant, Instant)>,
+    /// Older origins that still count for the span, each up to its own sample: a
+    /// device that pauses again and again must not add up all its pauses.
+    held: Vec<(Instant, u64)>,
     late: Option<Late>,
     /// How old a piece's first sample is when it arrives, once settled.
     age: Duration,
@@ -98,7 +100,7 @@ impl ArrivalClock {
             origin: None,
             mix_origin: opened_at,
             moved: 0,
-            held: None,
+            held: Vec::new(),
             late: None,
             age: Duration::ZERO,
         }
@@ -130,17 +132,16 @@ impl ArrivalClock {
         }
         self.mix_origin = origin.clamp(before(self.mix_origin, step), self.mix_origin + step);
         self.origin = Some(origin);
-        if self.held.is_some_and(|(_, until)| arrival > until) {
-            self.held = None;
-        }
+        self.held.retain(|(_, until)| start < *until);
         if let Some(gap) = self.gap(lag, arrival) {
-            self.hold(origin, arrival);
+            self.hold(origin);
             self.moved += frames_in(gap);
             origin += gap;
             self.origin = Some(origin);
             self.mix_origin += gap;
         }
-        let oldest = self.held.map_or(origin, |(held, _)| held.min(origin));
+        let held = self.held.iter().map(|(held, _)| *held);
+        let oldest = held.fold(origin, Instant::min);
         Some(Placed {
             timestamp_micros: (start + self.moved) * 1_000_000 / 48_000,
             captured_at: (origin + length(self.count)).min(arrival),
@@ -151,10 +152,9 @@ impl ArrivalClock {
         })
     }
 
-    /// Counts `origin` for the span too, and the older one if another is held.
-    fn hold(&mut self, origin: Instant, arrival: Instant) {
-        let older = self.held.map_or(origin, |(held, _)| held.min(origin));
-        self.held = Some((older, arrival + SPAN_HELD));
+    /// Counts `origin` for the span too, until all that was on the way now is in.
+    fn hold(&mut self, origin: Instant) {
+        self.held.push((origin, self.count + frames_in(SPAN_HELD)));
     }
 
     fn settle(&mut self, arrival: Instant) {
@@ -181,7 +181,7 @@ impl ArrivalClock {
         self.mix_origin = origin;
         // Nothing was captured before the start, and this alone is certain
         // about sound the device held then.
-        self.hold(self.opened_at.min(origin), arrival);
+        self.hold(self.opened_at.min(origin));
         self.settling = Vec::new();
     }
 
