@@ -15,7 +15,11 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   'color-bends': 'default',
   dither: 'classic',
   ferrofluid: 'studio',
-  'ghost-fibers': 'violet'
+  'ghost-fibers': 'violet',
+  horizon: 'silver-line',
+  smoke: 'wisps',
+  topography: 'night-lines',
+  'dot-field': 'night-relief'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS

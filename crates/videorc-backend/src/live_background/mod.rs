@@ -1,5 +1,6 @@
-//! Live backgrounds (plans 190 and 194): ten React Bits shaders behind the
-//! screen and camera, on every platform.
+//! Live backgrounds (plans 190 and 194): shaders behind the screen and camera,
+//! on every platform. Ten come from React Bits; Horizon, Smoke, Topography
+//! and Dot Field each draw one pass that repeats.
 //!
 //! A live background is a bundled picture with a shader attached. The scene's
 //! `EffectiveSceneBackground.asset_id` names the look's poster
@@ -12,8 +13,8 @@
 //! - [`looks`]: the catalogue (names, looks, speeds) and the uniform packing.
 //!   Every renderer gets the same sixteen `vec4`s per pass:
 //!   - `u[0] = (target_w, target_h, phase, pixel_scale)`: the pass's render
-//!     target, the shader clock and one React Bits "CSS pixel" in render
-//!     pixels (`min(view) / 1080`).
+//!     target, the shader clock (inside one period for a look that repeats)
+//!     and one React Bits "CSS pixel" in render pixels (`min(view) / 1080`).
 //!   - `u[1] = (view_w, view_h, dim, 0)`: the background's full internal
 //!     size (passes like Silk's field or Plasma's coarse trace render smaller
 //!     targets) and the Dim style (0–0.8).
@@ -65,8 +66,7 @@ pub use guard::{GuardLevel, LiveBackgroundGuard};
 pub use looks::{
     ALL_LIVE_BACKGROUNDS, BASE_COLOR, FerrofluidCamera, GhostFibersInstances, LiveLook,
     UNIFORM_VEC4_COUNT, Uniforms, css_id, display_name, ferrofluid_camera, ferrofluid_look_camera,
-    ghost_fibers_instances, is_soft, look_or_first, looks, motion_factor, poster_asset_id,
-    uniforms,
+    ghost_fibers_instances, look_or_first, looks, motion_factor, poster_asset_id, uniforms,
 };
 pub use runtime::{
     CpuLiveFrame, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundRuntime,

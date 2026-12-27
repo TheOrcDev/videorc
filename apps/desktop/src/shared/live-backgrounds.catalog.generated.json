@@ -210,6 +210,90 @@
         }
       ],
       "name": "Ghost Fibers"
+    },
+    {
+      "id": "horizon",
+      "looks": [
+        {
+          "id": "silver-line",
+          "name": "Silver Line",
+          "posterAssetId": "live-horizon-silver-line"
+        },
+        {
+          "id": "orbit",
+          "name": "Orbit",
+          "posterAssetId": "live-horizon-orbit"
+        },
+        {
+          "id": "coal-edge",
+          "name": "Coal Edge",
+          "posterAssetId": "live-horizon-coal-edge"
+        }
+      ],
+      "name": "Horizon"
+    },
+    {
+      "id": "smoke",
+      "looks": [
+        {
+          "id": "wisps",
+          "name": "Wisps",
+          "posterAssetId": "live-smoke-wisps"
+        },
+        {
+          "id": "low-fog",
+          "name": "Low Fog",
+          "posterAssetId": "live-smoke-low-fog"
+        },
+        {
+          "id": "incense",
+          "name": "Incense",
+          "posterAssetId": "live-smoke-incense"
+        }
+      ],
+      "name": "Smoke"
+    },
+    {
+      "id": "topography",
+      "looks": [
+        {
+          "id": "night-lines",
+          "name": "Night Lines",
+          "posterAssetId": "live-topography-night-lines"
+        },
+        {
+          "id": "guide-glow",
+          "name": "Guide Glow",
+          "posterAssetId": "live-topography-guide-glow"
+        },
+        {
+          "id": "graphite",
+          "name": "Graphite",
+          "posterAssetId": "live-topography-graphite"
+        }
+      ],
+      "name": "Topography"
+    },
+    {
+      "id": "dot-field",
+      "looks": [
+        {
+          "id": "night-relief",
+          "name": "Night Relief",
+          "posterAssetId": "live-dot-field-night-relief"
+        },
+        {
+          "id": "reeds",
+          "name": "Reeds",
+          "posterAssetId": "live-dot-field-reeds"
+        },
+        {
+          "id": "drum-skin",
+          "name": "Drum Skin",
+          "posterAssetId": "live-dot-field-drum-skin"
+        }
+      ],
+      "name": "Dot Field"
     }
   ]
 }

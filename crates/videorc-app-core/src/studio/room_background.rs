@@ -1,7 +1,9 @@
 //! Plan 249 S14: prepare a Studio working background for a room scene
 //! commit (`room-background.ts` / `cloud-background.ts`).
 //!
-//! Live backgrounds become [`SceneBackground::Live`] with a phase clock.
+//! Live backgrounds become [`SceneBackground::Live`] with a phase clock. The
+//! room page refuses a scene that names a live background it can't draw, so
+//! one outside its list goes as its still, a picture ([`room_draws_live`]).
 //! Picture backgrounds need encoded bytes (hash/mime/width/height). The
 //! GPUI host resolves [`managed_background_file_name`] under
 //! [`managed_background_roots`], encodes (WebP/JPEG), and passes the
@@ -23,6 +25,13 @@ use crate::cloud_scene::types::{
 };
 use crate::studio::js_value::{finite_number, get, string};
 use crate::studio::room_scene::PreparedBackgroundAsset;
+
+/// Whether the room page moves this working background itself. `false` for a
+/// picture and for a live background the page doesn't have: its still goes.
+pub fn room_draws_live(background: &Value) -> bool {
+    string(get(get(Some(background), "live"), "id"))
+        .is_some_and(|id| LIVE_BACKGROUND_IDS.contains(&id))
+}
 
 /// Bytes of one encoded picture (WebP/JPEG/PNG), header excluded.
 pub const BACKGROUND_ASSET_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -330,7 +339,8 @@ fn side_u32(value: Option<&Value>) -> Option<u32> {
 
 /// Prepare a working-scene background Value for a room commit.
 ///
-/// `picture_bytes`: optional already-encoded picture (tests / future encode).
+/// `picture_bytes`: the already-encoded picture, or for a live background the
+/// room page can't draw ([`room_draws_live`]), its still.
 /// When absent and the background is a picture, returns [`PICTURE_ENCODE_GAP`].
 pub fn prepare_room_background(
     background: &Value,
@@ -339,7 +349,9 @@ pub fn prepare_room_background(
     picture_bytes: Option<&[u8]>,
 ) -> Result<(PreparedBackground, Option<LiveClockMemory>), String> {
     let bg = Some(background);
-    if let Some(live) = get(bg, "live") {
+    // A live background with a picture is one the room page can't draw: the
+    // picture is its still, and it goes like any other.
+    if let Some(live) = get(bg, "live").filter(|_| picture_bytes.is_none()) {
         let id = string(get(Some(live), "id")).unwrap_or_default();
         let look = string(get(Some(live), "look")).unwrap_or("default");
         let Some(look_clock) =
@@ -517,6 +529,10 @@ mod tests {
         let mut wrong = Vec::new();
         for background in export["backgrounds"].as_array().expect("backgrounds") {
             let id = background["id"].as_str().expect("id");
+            // The page can't draw the others; they go as their still.
+            if !LIVE_BACKGROUND_IDS.contains(&id) {
+                continue;
+            }
             for look in background["looks"].as_array().expect("looks") {
                 looks += 1;
                 let name = look["id"].as_str().expect("look");
@@ -549,7 +565,7 @@ mod tests {
                 }
             }
         }
-        assert!(looks > 0, "the export has looks");
+        assert_eq!(looks, 3 * LIVE_BACKGROUND_IDS.len());
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
@@ -647,6 +663,31 @@ mod tests {
             SceneBackground::Picture { fit, .. } => assert_eq!(fit, SceneFit::Contain),
             other => panic!("expected picture, got {other:?}"),
         }
+    }
+
+    /// The page refuses a scene that names a live background it can't draw.
+    #[test]
+    fn a_live_background_the_page_cannot_draw_goes_as_the_picture_it_got() {
+        let background = json!({
+            "assetId": "live-horizon-orbit",
+            "width": 100,
+            "height": 50,
+            "mime": "image/webp",
+            "live": { "id": "horizon", "look": "orbit", "motion": "calm" }
+        });
+        assert!(!room_draws_live(&background));
+        assert!(room_draws_live(&json!({ "live": { "id": "silk" } })));
+        assert!(!room_draws_live(&json!({ "assetId": "builtin-bg-01" })));
+        let still = b"still";
+        let (prepared, memory) =
+            prepare_room_background(&background, 0, None, Some(still.as_slice())).expect("still");
+        assert!(matches!(
+            prepared.background,
+            SceneBackground::Picture { .. }
+        ));
+        assert_eq!(prepared.asset.expect("its bytes").bytes, still);
+        assert!(memory.is_none());
+        assert!(prepare_room_background(&background, 0, None, None).is_err());
     }
 
     #[test]
