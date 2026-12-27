@@ -27,6 +27,7 @@ use crate::banners::{
     banner_thumbnail_file_name,
 };
 use crate::chat_commands::{ChatCommand, ChatCommandDraft, ChatCommandsState};
+use crate::command_clock::{BusyClock, BusyGuard};
 use crate::diagnostics::permission_pane_for_log;
 use crate::live_chat::{
     CommentsSendOperation, CommentsSendOperationPhase, LiveChatAuthorVerified,
@@ -72,6 +73,29 @@ const SCREEN_IMAGE_OPTIMIZER_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
+    /// How long the connection was held or waited for (`command_clock`).
+    busy: Arc<BusyClock>,
+}
+
+/// The connection, while its holder counts as busy with the disk.
+pub(crate) struct ConnectionGuard<'a> {
+    // Dropped in this order: the connection is free before the clock stops.
+    conn: std::sync::MutexGuard<'a, Connection>,
+    _busy: BusyGuard<'a>,
+}
+
+impl std::ops::Deref for ConnectionGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for ConnectionGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 
 /// The `app_settings` namespace of the UI settings store (plan 220 S1.4a):
@@ -1988,6 +2012,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
+            busy: BusyClock::of_process().clone(),
         };
         database.migrate()?;
         if let Err(error) = database.recover_cloud_recording_library() {
@@ -2001,6 +2026,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -2016,6 +2042,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -10219,20 +10246,35 @@ impl Database {
         )
     }
 
-    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> Result<ConnectionGuard<'_>> {
+        // Busy from here on: whoever waits for the connection waits for the
+        // disk under its holder.
+        let busy = self.busy.enter();
         // A panic on another thread while it held the connection must not
         // turn every later database call into a permanent error for the rest
         // of the process (chat persistence terminal, session rows unwritable).
         // rusqlite rolls an open transaction back when its guard drops, so the
         // connection behind a poisoned lock is still consistent.
         // Clearing the flag makes one panic one warning, not one per query.
-        Ok(self.conn.lock().unwrap_or_else(|poisoned| {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| {
             tracing::warn!(
                 "[storage] SQLite connection lock was poisoned by a panic; recovering the connection"
             );
             self.conn.clear_poison();
             poisoned.into_inner()
-        }))
+        });
+        Ok(ConnectionGuard { conn, _busy: busy })
+    }
+
+    /// How long, in total, the connection was held or waited for.
+    pub(crate) fn busy_for(&self) -> Duration {
+        self.busy.busy_for()
+    }
+
+    /// How many hold or wait for the connection right now.
+    #[cfg(test)]
+    pub(crate) fn users_for_tests(&self) -> usize {
+        self.busy.users()
     }
 }
 
@@ -12227,6 +12269,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         {
@@ -12292,6 +12335,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         {
@@ -13149,6 +13193,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -14765,6 +14810,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database
             .conn
@@ -15370,6 +15416,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         let names = |database: &Database| -> Vec<String> {
             let conn = database.lock().unwrap();
@@ -17230,6 +17277,7 @@ mod tests {
         let reopened = Database {
             conn: Arc::new(Mutex::new(Connection::open(&database_path).unwrap())),
             path: database_path.clone(),
+            busy: Arc::default(),
         };
         reopened.migrate().unwrap();
         let summary = reopened
@@ -18430,6 +18478,7 @@ mod tests {
         let reopened = Database {
             conn: Arc::new(Mutex::new(Connection::open(&database_path).unwrap())),
             path: database_path.clone(),
+            busy: Arc::default(),
         };
         reopened.migrate().unwrap();
 
