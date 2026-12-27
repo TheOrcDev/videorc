@@ -2025,56 +2025,72 @@ mod tests {
             times.sort_by(f64::total_cmp);
             times.get(times.len() / 2).copied().unwrap_or(f64::NAN)
         };
-        for id in super::super::looks::ALL_LIVE_BACKGROUNDS {
-            for look in super::super::looks::looks(id) {
-                for output in [(1920_u32, 1080_u32), (3840, 2160)] {
-                    let view = internal_size(id, output, GuardLevel::Full);
-                    let (mut chip, mut wait, mut spare) = (Vec::new(), Vec::new(), None);
-                    for frame in 0..24_u32 {
-                        let request = Request {
-                            id,
-                            look,
-                            phase: look.poster_phase + f64::from(frame) / 30.0 * look.rate,
-                            dim: 0.0,
-                            view,
-                            rendering: LiveBackgroundRendering::Shader,
-                        };
-                        let started = std::time::Instant::now();
-                        if timed {
-                            unsafe { gl.begin_query(glow::TIME_ELAPSED, query) };
-                        }
-                        let frame_bytes = unsafe { state.render(gl, &request, spare.take()) };
-                        if timed {
-                            unsafe { gl.end_query(glow::TIME_ELAPSED) };
-                        }
-                        let waited = started.elapsed().as_secs_f64() * 1000.0;
-                        let Ok(bytes) = frame_bytes else {
-                            panic!("{id:?} {} does not render", look.id);
-                        };
-                        spare = Some(bytes);
-                        // The first frames build programs and textures.
-                        if frame < 4 {
-                            continue;
-                        }
-                        wait.push(waited);
-                        if timed {
-                            let nanoseconds =
-                                unsafe { gl.get_query_parameter_u32(query, glow::QUERY_RESULT) };
-                            chip.push(f64::from(nanoseconds) / 1e6);
-                        }
+        let cases: Vec<_> = super::super::looks::ALL_LIVE_BACKGROUNDS
+            .into_iter()
+            .flat_map(|id| {
+                super::super::looks::looks(id)
+                    .iter()
+                    .map(move |look| (id, look))
+            })
+            .flat_map(|(id, look)| {
+                [(1920_u32, 1080_u32), (3840, 2160)].map(|output| (id, look, output))
+            })
+            .collect();
+        // Every look in turn, several times over: a load that passes hits a
+        // few readings of each and not all of one.
+        let mut times = vec![(Vec::new(), Vec::new()); cases.len()];
+        for round in 0..5_u32 {
+            for ((id, look, output), (chip, wait)) in cases.iter().zip(&mut times) {
+                let view = internal_size(*id, *output, GuardLevel::Full);
+                let mut spare = None;
+                for frame in 0..10_u32 {
+                    let seconds = f64::from(round * 10 + frame) / 30.0;
+                    let request = Request {
+                        id: *id,
+                        look,
+                        phase: look.poster_phase + seconds * look.rate,
+                        dim: 0.0,
+                        view,
+                        rendering: LiveBackgroundRendering::Shader,
+                    };
+                    let started = std::time::Instant::now();
+                    if timed {
+                        unsafe { gl.begin_query(glow::TIME_ELAPSED, query) };
                     }
-                    eprintln!(
-                        "chip time {id:?}/{} at {}x{} (renders {}x{}): median {:.2} ms, with read-back {:.2} ms",
-                        look.id,
-                        output.0,
-                        output.1,
-                        view.0,
-                        view.1,
-                        median(chip),
-                        median(wait),
-                    );
+                    let drawn = unsafe { state.render(gl, &request, spare.take()) };
+                    if timed {
+                        unsafe { gl.end_query(glow::TIME_ELAPSED) };
+                    }
+                    let waited = started.elapsed().as_secs_f64() * 1000.0;
+                    let Ok(bytes) = drawn else {
+                        panic!("{id:?} {} does not render", look.id);
+                    };
+                    spare = Some(bytes);
+                    let nanoseconds = if timed {
+                        unsafe { gl.get_query_parameter_u32(query, glow::QUERY_RESULT) }
+                    } else {
+                        0
+                    };
+                    // The first frames build programs and textures.
+                    if frame >= 2 {
+                        wait.push(waited);
+                        chip.push(f64::from(nanoseconds) / 1e6);
+                    }
                 }
             }
+        }
+        for ((id, look, output), (chip, wait)) in cases.iter().zip(times) {
+            let view = internal_size(*id, *output, GuardLevel::Full);
+            eprintln!(
+                "chip time {id:?}/{} at {}x{} (renders {}x{}): median {:.2} ms, with read-back {:.2} ms",
+                look.id,
+                output.0,
+                output.1,
+                view.0,
+                view.1,
+                median(chip),
+                median(wait),
+            );
         }
         unsafe {
             gl.delete_query(query);
