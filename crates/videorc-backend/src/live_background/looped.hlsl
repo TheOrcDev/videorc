@@ -838,16 +838,22 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
     float3 light = lerp(paletteStart(), palette(0.35, 4), 0.3 * toneOf(here.x, tall * here.yz));
     // A dot that stays inside its own column is looked for in that one only.
     bool one = u[2].w < 0.5 && 0.5 * space * u[3].w + 0.9 * print < 0.5 * grid.x;
-    // How far a dash gets from its middle.
-    float reach = 0.91 * space * u[3].w + print;
     float column = floor(p.x / grid.x + (one ? 0.5 : 0.0));
-    for (int i = 0; i < (one ? 2 : 4); i++)
+    // Of a longer mark the three nearest places: the grid is made of triangles, and the
+    // fourth is never within a mark's reach.
+    float right = p.x / grid.x - column;
+    float odd = 0.5 * (column - 2.0 * floor(column / 2.0));
+    float2 row = float2(base.y / grid.y, base.y / grid.y) - float2(odd, 0.5 - odd);
+    float2 nearRow = floor(row + 0.5);
+    float2 farRow = nearRow + step(nearRow, row) * 2.0 - 1.0;
+    for (int i = 0; i < (one ? 2 : 3); i++)
     {
-        float x = column + (one ? 0.0 : float(i & 1));
-        float shift = 0.5 * (x - 2.0 * floor(x / 2.0));
-        float y = floor(base.y / grid.y - shift) + float(one ? i : i >> 1) + shift;
+        // The far place in the nearer column comes last.
+        bool second = one ? false : i == 1 || (i == 2 && right > 0.5);
+        float x = column + (second ? 1.0 : 0.0);
+        float shift = second ? 0.5 - odd : odd;
+        float y = shift + (second ? (i == 2 ? farRow.y : nearRow.y) : (i > 0 ? farRow.x : nearRow.x));
         float2 own = float2(x, y) * grid;
-        if (!one && abs(p.x - own.x) > reach) continue;
         float3 spot = clothAt(own, cloth, drift);
         float2 bend = tall * spot.yz;
         float tone = toneOf(spot.x, bend);
