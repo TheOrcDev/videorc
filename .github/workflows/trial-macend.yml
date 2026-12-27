@@ -1,0 +1,40 @@
+# Trial, never merged: the pipe end of #3581, 20 times with and 20 times without the change, on a hosted Mac.
+name: Trial Mac pipe end
+on:
+  push:
+    branches: [trial/macend]
+permissions:
+  contents: read
+jobs:
+  pipe-end:
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        # Written to CARGO_HOME (not the repo) so it also covers the dev app's
+        # own `cargo run` in the sentinel. Release builds are untouched.
+        run: |
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+          cat "$HOME/.cargo/config.toml"
+          # At opt-level 0 the RPC dispatcher's unoptimized frame alone
+          # outgrows the 2 MiB default thread stack, so every test that calls
+          # it (and the sentinel backend's tokio workers) overflows. Give
+          # those threads the 8 MiB the macOS backend thread already gets
+          # (BACKEND_THREAD_STACK_BYTES); opt-level 2 builds need ~256 KiB.
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: rust, save-if: false }
+      - name: Trial
+        run: bash trial.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: trial-out, path: trial-out, retention-days: 5 }
