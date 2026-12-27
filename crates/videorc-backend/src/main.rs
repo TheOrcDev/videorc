@@ -482,6 +482,7 @@ use crate::backend_authority::{
     BackendBootstrap, BackendRole, authenticate_backend_token, authorize_backend_method,
     resolve_trusted_ffmpeg_path, scrub_untrusted_ffmpeg_paths,
 };
+use crate::command_clock::CommandWork;
 use crate::ffmpeg::{default_ffmpeg_path, resolve_ffmpeg_path_ref};
 use crate::oauth::{OAuthCompleteParams, OAuthStartParams, OAuthStartProviderParams};
 use crate::preflight::GoLivePreflightParams;
@@ -5804,9 +5805,10 @@ async fn probe_websocket_mutation_executor(executor: &WebSocketMutationExecutor)
 /// logging, allocating, or waiting on a renderer response queue.
 fn arm_runtime_independent_mutation_deadline(
     state: AppState,
+    work: CommandWork,
     max_execution_age: Duration,
 ) -> Option<MutationDeadlineCompletion> {
-    arm_runtime_independent_mutation_deadline_with(state, max_execution_age, |deadline| {
+    arm_runtime_independent_mutation_deadline_with(state, work, max_execution_age, |deadline| {
         std::thread::Builder::new()
             .name("videorc-mutation-deadline".to_string())
             .spawn(deadline)
@@ -5842,6 +5844,7 @@ impl MutationDeadlineCompletion {
 
 fn arm_runtime_independent_mutation_deadline_with<Spawn>(
     state: AppState,
+    work: CommandWork,
     max_execution_age: Duration,
     spawn: Spawn,
 ) -> Option<MutationDeadlineCompletion>
@@ -5849,7 +5852,7 @@ where
     Spawn: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
 {
     // Before `armed_at`: a pause between the two must not age the command.
-    let clock = std::sync::Arc::new(command_clock::CommandClock::start(&state));
+    let clock = std::sync::Arc::new(command_clock::CommandClock::start(&state, work));
     let armed_at = Instant::now();
     let (completion_tx, completion_rx) = std::sync::mpsc::channel::<Duration>();
     let deadline_state = state.clone();
@@ -5912,9 +5915,10 @@ async fn wait_for_mutation_limit(
         if !said && elapsed >= max_execution_age {
             said = true;
             tracing::warn!(
-                "[command-lane] {method} is not done after {}ms, {}ms of them with a busy database (a slow disk); it goes on, and the backend keeps running",
+                "[command-lane] {method} is not done after {}ms, {}ms of them with {}; it goes on, and the backend keeps running",
                 elapsed.as_millis(),
-                elapsed.saturating_sub(age).as_millis()
+                elapsed.saturating_sub(age).as_millis(),
+                clock.why_younger()
             );
         }
         wait = command_clock::next_look(max_execution_age - age);
@@ -7257,6 +7261,47 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
     }
 }
 
+/// The commands whose time goes into files of their own, beside the database:
+/// on a slow disk they never end a running capture (`command_clock`). One that
+/// is added here must not be able to wait for anything a capture needs.
+fn websocket_method_work(method: &str) -> CommandWork {
+    match method {
+        // Read, decoded and stored.
+        "screens.importImage"
+        | "screens.importVideo"
+        | "banners.importImage"
+        | "banners.importHtml"
+        | "sounds.import"
+        | "scheduledThumbnail.import"
+        | "backgrounds.import"
+        | "cohost.avatar.keep"
+        | "cohost.pet.import"
+        | "cohost.pet.save"
+        | "cohost.community.export"
+        | "cohost.community.import"
+        | "diagnostics.supportBundle.export"
+        // Whole recordings copied or written again.
+        | "sessions.duplicate"
+        | "sessions.import"
+        | "sessions.poster"
+        | "session.remux_mp4"
+        | "repair.repair_file"
+        | "repair.restore_file"
+        // Removed from the disk.
+        | "sessions.delete"
+        | "sessions.delete.complete"
+        | "screens.delete"
+        | "banners.delete"
+        | "sounds.delete"
+        | "models.remove"
+        | "cohost.avatar.discard"
+        | "cohost.pet.remove"
+        // Another app's config file; the `claude` CLI has its own limits.
+        | "agents.config.add" => CommandWork::OwnFiles,
+        _ => CommandWork::Engine,
+    }
+}
+
 fn websocket_command_mutation_max_execution_age(text: &str) -> Option<Duration> {
     let command = serde_json::from_str::<ClientCommand>(text).ok()?;
     match websocket_method_execution_policy(command.method.as_str())? {
@@ -7904,6 +7949,7 @@ fn spawn_websocket_mutation_execution<Retention>(
 where
     Retention: Send + 'static,
 {
+    let work = websocket_method_work(websocket_command_method(text.as_str()).as_str());
     spawn_websocket_mutation_execution_with_deadline(
         executor,
         state,
@@ -7912,7 +7958,7 @@ where
         retention,
         stateful_tracker,
         move |deadline_state| {
-            arm_runtime_independent_mutation_deadline(deadline_state, max_execution_age)
+            arm_runtime_independent_mutation_deadline(deadline_state, work, max_execution_age)
         },
     )
 }
@@ -8027,7 +8073,7 @@ async fn run_websocket_mutation_with_deadline(
     let command_id = websocket_command_id(text.as_str());
     let method = websocket_command_method(text.as_str());
     let restart_state = state.clone();
-    let clock = command_clock::CommandClock::start(&state);
+    let clock = command_clock::CommandClock::start(&state, websocket_method_work(method.as_str()));
     let mut execution = match spawn_websocket_mutation_execution(
         mutation_executor,
         state,
@@ -8660,7 +8706,7 @@ async fn run_websocket_command_lane_worker(
                         mutation_max_execution_age_override.unwrap_or(max_execution_age);
                     let method = websocket_command_method(text.as_str());
                     let restart_state = command_state.clone();
-                    let clock = command_clock::CommandClock::start(&command_state);
+                    let clock = command_clock::CommandClock::start(&command_state, websocket_method_work(method.as_str()));
                     let mut execution = match spawn_websocket_mutation_execution(
                         mutation_executor,
                         command_state,
@@ -23063,6 +23109,7 @@ mod tests {
             tokio::spawn(async move {
                 let completion = arm_runtime_independent_mutation_deadline(
                     blocker_state,
+                    CommandWork::Engine,
                     Duration::from_millis(25),
                 )
                 .expect("deadline thread");
@@ -23083,9 +23130,12 @@ mod tests {
     #[test]
     fn live_control_completion_disarms_the_runtime_independent_deadline() {
         let state = test_state();
-        let completion =
-            arm_runtime_independent_mutation_deadline(state.clone(), Duration::from_millis(75))
-                .expect("deadline thread");
+        let completion = arm_runtime_independent_mutation_deadline(
+            state.clone(),
+            CommandWork::Engine,
+            Duration::from_millis(75),
+        )
+        .expect("deadline thread");
         completion.complete().expect("completion signal");
         std::thread::sleep(Duration::from_millis(150));
         assert!(
@@ -23100,6 +23150,7 @@ mod tests {
         let mut deferred_owner = None;
         let completion = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::ZERO,
             |owner| {
                 deferred_owner = Some(owner);
@@ -23126,6 +23177,7 @@ mod tests {
         let mut deferred_owner = None;
         let completion = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::ZERO,
             |owner| {
                 deferred_owner = Some(owner);
@@ -23150,12 +23202,16 @@ mod tests {
         let mut deferred_owner = None;
         let budget = Duration::from_secs(1);
         let before_arm = Instant::now();
-        let completion =
-            arm_runtime_independent_mutation_deadline_with(state.clone(), budget, |owner| {
+        let completion = arm_runtime_independent_mutation_deadline_with(
+            state.clone(),
+            CommandWork::Engine,
+            budget,
+            |owner| {
                 deferred_owner = Some(owner);
                 Ok(())
-            })
-            .expect("captured actual deadline owner");
+            },
+        )
+        .expect("captured actual deadline owner");
         let after_arm = Instant::now();
         completion.complete().expect("on-time terminal outcome");
         let completion_age = before_arm.elapsed();
@@ -23184,6 +23240,7 @@ mod tests {
         let mut deferred_owner = None;
         let completion = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::from_secs(10),
             |owner| {
                 deferred_owner = Some(owner);
@@ -23271,7 +23328,7 @@ mod tests {
                 Some(tracker.clone()),
                 |deadline_state| {
                     arm_runtime_independent_mutation_deadline_with(
-                        deadline_state,
+                        deadline_state, CommandWork::Engine,
                         Duration::ZERO,
                         |owner| {
                             deferred_owner = Some(owner);
@@ -23416,9 +23473,12 @@ mod tests {
             .expect("idle admission")
             .commit();
         let (release, disk) = hold_database(&state);
-        let wedged =
-            arm_runtime_independent_mutation_deadline(state.clone(), Duration::from_millis(100))
-                .expect("deadline thread");
+        let wedged = arm_runtime_independent_mutation_deadline(
+            state.clone(),
+            CommandWork::Engine,
+            Duration::from_millis(100),
+        )
+        .expect("deadline thread");
         std::thread::sleep(Duration::from_millis(500));
         assert!(!state.process_shutdown_requested(), "the disk is slow");
         release.send(()).expect("the disk still holds it");
@@ -23512,6 +23572,154 @@ mod tests {
         workers.abort_all();
     }
 
+    /// Runs `method` through the ordered lane's limit with a handler that is
+    /// done when the semaphore says so.
+    fn run_held_command(
+        state: &AppState,
+        method: &str,
+        limit: Duration,
+    ) -> (
+        std::sync::Arc<tokio::sync::Semaphore>,
+        tokio::task::JoinHandle<WebSocketMutationDispatchResult>,
+    ) {
+        let done = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let handler: WebSocketCommandHandler = {
+            let done = done.clone();
+            std::sync::Arc::new(move |_state, text| {
+                let done = done.clone();
+                Box::pin(async move {
+                    done.acquire().await.expect("held").forget();
+                    ServerResponse::ok(websocket_command_id(&text), json!({}))
+                })
+            })
+        };
+        let (outgoing, answers) = mpsc::channel(4);
+        let transport = std::sync::Arc::new(WebSocketTransportMetrics::default());
+        let metrics = transport.register_connection().reliable_response_queue;
+        let (pressure, pressure_rx) = mpsc::channel(1);
+        let command = run_websocket_mutation_with_deadline(
+            Ok(WebSocketMutationExecutor::new(1).expect("mutation worker")),
+            state.clone(),
+            json!({ "id": method, "method": method, "params": {} }).to_string(),
+            outgoing,
+            metrics,
+            WebSocketSlowPressureSignal::new(pressure, transport),
+            handler,
+            limit,
+            None,
+            None,
+            None,
+        );
+        let command = tokio::spawn(async move {
+            let _open = (answers, pressure_rx);
+            command.await
+        });
+        (done, command)
+    }
+
+    /// An import writes files outside the database. On a slow disk it may take
+    /// as long as it needs while something is captured, and hides nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_on_a_slow_disk_never_ends_the_recording_nor_hides_a_wedged_command() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let state = test_state();
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let (done, import) = run_held_command(&state, "backgrounds.import", LIMIT);
+        tokio::time::sleep(LIMIT * 4).await;
+        assert!(
+            !state.process_shutdown_requested(),
+            "the recording goes on while the import writes"
+        );
+
+        let (_never, wedged) = run_held_command(&state, "screens.activate", LIMIT);
+        let caught = timeout(Duration::from_secs(10), wedged)
+            .await
+            .expect("a wedged command is caught beside an import")
+            .expect("the command");
+        assert!(!caught.handler_terminal);
+        assert!(state.process_shutdown_requested());
+
+        done.add_permits(1);
+        let import = timeout(Duration::from_secs(10), import)
+            .await
+            .expect("the import ends")
+            .expect("the import");
+        assert!(import.handler_terminal, "it was never given up");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_with_nothing_running_keeps_its_limit() {
+        let state = test_state();
+        let (_never, import) =
+            run_held_command(&state, "backgrounds.import", Duration::from_millis(100));
+        let caught = timeout(Duration::from_secs(10), import)
+            .await
+            .expect("its limit")
+            .expect("the import");
+        assert!(!caught.handler_terminal);
+        assert!(state.process_shutdown_requested());
+    }
+
+    /// Every import, and every command with a file's or a medium's limit but
+    /// the player's, which waits for frames and writes nothing.
+    #[test]
+    fn commands_that_write_their_own_files_are_marked() {
+        let source = include_str!("main.rs");
+        let inventory = source
+            .split_once("fn websocket_method_execution_policy(")
+            .and_then(|(_, rest)| rest.split_once("\nfn "))
+            .expect("the policy inventory")
+            .0;
+        let mut checked = 0;
+        for method in inventory
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split('"').skip(1).step_by(2))
+        {
+            let Some(WebSocketMethodExecutionPolicy::Mutation { max_execution_age }) =
+                websocket_method_execution_policy(method)
+            else {
+                assert_eq!(
+                    websocket_method_work(method),
+                    CommandWork::Engine,
+                    "{method}"
+                );
+                continue;
+            };
+            let import = websocket_isolated_command_lane(
+                &json!({ "id": "x", "method": method, "params": {} }).to_string(),
+            ) == Some(WebSocketIsolatedCommandLaneKind::AssetImport);
+            let files = [
+                WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE,
+                WEBSOCKET_MEDIA_MUTATION_MAX_EXECUTION_AGE,
+            ]
+            .contains(&max_execution_age)
+                && !method.starts_with("playback.")
+                && !method.starts_with("scene.");
+            if import || files {
+                checked += 1;
+                assert_eq!(
+                    websocket_method_work(method),
+                    CommandWork::OwnFiles,
+                    "{method}"
+                );
+            }
+        }
+        assert!(checked >= 15, "the inventory was read: {checked}");
+        // Ten seconds for a whole recording, or for a download's files.
+        for method in ["sessions.duplicate", "cohost.pet.import", "models.remove"] {
+            assert_eq!(
+                websocket_method_work(method),
+                CommandWork::OwnFiles,
+                "{method}"
+            );
+        }
+    }
+
     /// Every mutation worker sat behind the slow disk: a command they never
     /// got to is refused, never applied late, and the engine keeps running.
     #[test]
@@ -23561,6 +23769,7 @@ mod tests {
         let state = test_state();
         let deadline = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::from_secs(10),
             |_| Err(std::io::Error::other("simulated thread exhaustion")),
         );

@@ -11,6 +11,10 @@
 //!
 //! So the limit's clock stands still while the database is busy. A command
 //! that is wedged anywhere else meets the same limit as before.
+//!
+//! A command that writes, copies or deletes files of its own (an import, a
+//! copy of a recording) meets the same slow disk outside the database. While
+//! something is captured, its whole time is left out ([`CommandWork`]).
 
 use std::sync::{Arc, LazyLock, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -111,22 +115,42 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
+/// What a command's time is spent on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommandWork {
+    /// The engine's own state, and the database.
+    Engine,
+    /// Files of its own. Judged per command, never through [`BusyClock`]: a
+    /// long import must not hide a wedged command beside it.
+    OwnFiles,
+}
+
 /// The age of one command, from the moment this is made.
 pub(crate) struct CommandClock {
     state: AppState,
+    work: CommandWork,
     forgiven: Mutex<Forgiven>,
 }
 
 impl CommandClock {
-    pub(crate) fn start(state: &AppState) -> Self {
+    pub(crate) fn start(state: &AppState, work: CommandWork) -> Self {
         Self {
             state: state.clone(),
+            work,
             forgiven: Mutex::new(Forgiven::from(state.database.busy_for())),
         }
     }
 
-    /// `elapsed` without the database's share. The caller measures `elapsed`
-    /// with the clock its own timer runs on.
+    /// Why this command's age is less than its time, for the log.
+    pub(crate) fn why_younger(&self) -> &'static str {
+        match self.work {
+            CommandWork::Engine => "a busy database (a slow disk)",
+            CommandWork::OwnFiles => "a capture running beside its work on files",
+        }
+    }
+
+    /// `elapsed` without the disk's share. The caller measures `elapsed` with
+    /// the clock its own timer runs on.
     pub(crate) fn age(&self, elapsed: Duration) -> Duration {
         let captures = capture_runs(&self.state);
         let busy_for = self.state.database.busy_for();
@@ -134,8 +158,22 @@ impl CommandClock {
             .forgiven
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        elapsed.saturating_sub(forgiven.look(busy_for, captures))
+        elapsed.saturating_sub(forgiven.look(Look {
+            elapsed,
+            busy_for,
+            captures,
+            work: self.work,
+        }))
     }
+}
+
+/// One look at a command.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    elapsed: Duration,
+    busy_for: Duration,
+    captures: bool,
+    work: CommandWork,
 }
 
 /// What one command was forgiven so far.
@@ -143,6 +181,8 @@ impl CommandClock {
 struct Forgiven {
     /// The database's busy time at the last look.
     seen: Duration,
+    /// The command's own time at the last look.
+    seen_elapsed: Duration,
     total: Duration,
     /// The part of `total` in which nothing was captured.
     idle: Duration,
@@ -158,13 +198,22 @@ impl Forgiven {
 
     /// Adds what came since the last look. Time forgiven during a capture
     /// stays forgiven after it: only idle time counts against the bound.
-    fn look(&mut self, busy_for: Duration, captures: bool) -> Duration {
-        let mut more = busy_for.saturating_sub(self.seen);
-        self.seen = self.seen.max(busy_for);
-        if !captures {
-            more = more.min(IDLE_DATABASE_WAIT.saturating_sub(self.idle));
-            self.idle += more;
-        }
+    fn look(&mut self, now: Look) -> Duration {
+        let waited = now.busy_for.saturating_sub(self.seen);
+        let passed = now.elapsed.saturating_sub(self.seen_elapsed);
+        // Both move on at every look, whichever counts: the database's part
+        // of a capture must not be forgiven once more after it.
+        self.seen = self.seen.max(now.busy_for);
+        self.seen_elapsed = self.seen_elapsed.max(now.elapsed);
+        let more = match (now.captures, now.work) {
+            (true, CommandWork::OwnFiles) => passed,
+            (true, CommandWork::Engine) => waited,
+            (false, _) => {
+                let more = waited.min(IDLE_DATABASE_WAIT.saturating_sub(self.idle));
+                self.idle += more;
+                more
+            }
+        };
         self.total += more;
         self.total
     }
@@ -180,8 +229,8 @@ fn capture_runs(state: &AppState) -> bool {
     let status = match state.cloud_show.try_lock() {
         Ok(show) => show.status(),
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().status(),
-        // Somebody works on it right now. Only database time is forgiven, so
-        // a wrong "yes" costs a wedged engine nothing but this look.
+        // Somebody works on it right now. A wrong "yes" forgives no more than
+        // the time since the last look.
         Err(TryLockError::WouldBlock) => return true,
     };
     status.room_activity().is_some()
@@ -193,6 +242,15 @@ mod tests {
 
     const fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
+    }
+
+    fn waited(busy_for: u64, captures: bool) -> Look {
+        Look {
+            elapsed: secs(busy_for),
+            busy_for: secs(busy_for),
+            captures,
+            work: CommandWork::Engine,
+        }
     }
 
     #[test]
@@ -227,14 +285,14 @@ mod tests {
     #[test]
     fn a_wait_during_a_capture_has_no_bound() {
         let mut forgiven = Forgiven::from(secs(5));
-        assert_eq!(forgiven.look(secs(605), true), secs(600));
+        assert_eq!(forgiven.look(waited(605, true)), secs(600));
     }
 
     #[test]
     fn an_idle_wait_is_forgiven_up_to_its_bound() {
         let mut forgiven = Forgiven::from(secs(5));
-        assert_eq!(forgiven.look(secs(45), false), secs(40));
-        assert_eq!(forgiven.look(secs(605), false), IDLE_DATABASE_WAIT);
+        assert_eq!(forgiven.look(waited(45, false)), secs(40));
+        assert_eq!(forgiven.look(waited(605, false)), IDLE_DATABASE_WAIT);
     }
 
     #[test]
@@ -264,8 +322,25 @@ mod tests {
     #[test]
     fn the_end_of_a_capture_takes_nothing_back() {
         let mut forgiven = Forgiven::default();
-        assert_eq!(forgiven.look(secs(300), true), secs(300));
-        assert_eq!(forgiven.look(secs(310), false), secs(310));
-        assert_eq!(forgiven.look(secs(900), false), secs(360));
+        assert_eq!(forgiven.look(waited(300, true)), secs(300));
+        assert_eq!(forgiven.look(waited(310, false)), secs(310));
+        assert_eq!(forgiven.look(waited(900, false)), secs(360));
+    }
+
+    /// The disk under an import is as slow as the one under the database. Its
+    /// time counts again from the capture's end, and none of it twice.
+    #[test]
+    fn work_on_files_is_forgiven_for_as_long_as_something_is_captured() {
+        let look = |elapsed, busy_for, captures| Look {
+            elapsed: secs(elapsed),
+            busy_for: secs(busy_for),
+            captures,
+            work: CommandWork::OwnFiles,
+        };
+        let mut forgiven = Forgiven::default();
+        assert_eq!(forgiven.look(look(10, 0, true)), secs(10));
+        assert_eq!(forgiven.look(look(300, 200, true)), secs(300));
+        assert_eq!(forgiven.look(look(310, 200, false)), secs(300), "it ended");
+        assert_eq!(forgiven.look(look(320, 204, false)), secs(304));
     }
 }
