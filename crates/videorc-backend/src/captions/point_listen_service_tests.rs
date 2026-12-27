@@ -305,6 +305,7 @@ impl Capture {
                     .collect();
                 let frame = AudioFrame {
                     timestamp_micros: index * 20_000,
+                    captured_within: None,
                     captured_at: now,
                     sample_rate: 48_000,
                     channels: 1,
