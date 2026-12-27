@@ -320,6 +320,7 @@ impl CapturePackets {
             // Sample clock for continuity between packets. The dequeue time
             // estimates the packet's end on the session's monotonic clock.
             timestamp_micros: self.next_frame * 1_000_000 / rate,
+            captured_within: None,
             captured_at,
             sample_rate: SYSTEM_AUDIO_SAMPLE_RATE,
             channels: SYSTEM_AUDIO_CHANNELS,

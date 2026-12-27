@@ -4,10 +4,9 @@
 // capture worker beside the bundled FFmpeg: the worker feeds the session audio
 // bus, the Clips session hands the open microphone over to Record (#1228),
 // and Record's FFmpeg reads one PCM pipe. Without that worker the backend
-// falls back to FFmpeg's own DirectShow input (`-f dshow -i audio=…`), which
-// FFmpeg opens before it reaches the video pipe on every start: about
-// 0.45 s standalone and 0.55-0.85 s inside a Record on an Intel UHD 620 laptop
-// (docs/acceptance/2026-11-11-windows-record-ffmpeg-fifo-open.md). A latency
+// opens the microphone with a plain FFmpeg (`-f dshow -i audio=…`, the backup
+// capture, `audio_capture_adapter/plain.rs`) on the same bus. It is opened anew
+// on every start and gives its first sound after a second of settling. A latency
 // number measured on that fallback is not the shipped start.
 //
 // This mirrors how the dev app finds the worker: Electron main passes

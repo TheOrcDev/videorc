@@ -261,7 +261,7 @@ describe('recordingStartupHealthToast', () => {
       code: 'microphone-capture-worker-fallback',
       level: 'warn',
       message:
-        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it (probe timed out), so Videorc is recording it directly."
+        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it (probe timed out), so Videorc opened it another way."
     })
     expect(fallback).toMatchObject({
       variant: 'warning',
