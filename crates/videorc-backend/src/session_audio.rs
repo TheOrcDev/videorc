@@ -3091,6 +3091,13 @@ pub fn attach_prepared_with(
     options: SessionAudioOptions,
 ) -> SessionAudio {
     let stats = Arc::new(AudioCaptureStats::default());
+    // The session counts for itself, so it has to be told.
+    if source
+        .as_ref()
+        .is_some_and(|source| source.stats_handle().is_backup())
+    {
+        stats.mark_backup();
+    }
     let shared = Arc::new(std::sync::Mutex::new(AudioShared {
         owner_present: source.is_some(),
         retiring: Vec::new(),

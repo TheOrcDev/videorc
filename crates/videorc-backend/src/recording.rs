@@ -41935,7 +41935,7 @@ mod tests {
             }
             assert_eq!(args, &expected, "{name}");
         }
-        assert_eq!(pairs, 338, "every pair the golden holds was dropped");
+        assert_eq!(pairs, 340, "every pair the golden holds was dropped");
     }
 
     /// #2786: the session-start line names the startup scene's camera

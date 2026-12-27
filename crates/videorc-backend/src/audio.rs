@@ -532,8 +532,6 @@ impl AudioCaptureStats {
             .store(rate.to_bits(), Ordering::Relaxed);
     }
 
-    /// The most a buffer's first sample was old when it was handed over.
-    /// Zero where the capture doesn't know it.
     pub(crate) fn mark_backup(&self) {
         self.backup.store(true, Ordering::Relaxed);
     }
@@ -542,6 +540,8 @@ impl AudioCaptureStats {
         self.backup.load(Ordering::Relaxed)
     }
 
+    /// The most a buffer's first sample was old when it was handed over.
+    /// Zero where the capture doesn't know it.
     pub(crate) fn hand_over_age(&self) -> Duration {
         Duration::from_micros(self.hand_over_age_micros.load(Ordering::Relaxed))
     }
