@@ -11398,42 +11398,6 @@ mod tests {
         assert_eq!(backup_readiness_budget(windows, seconds(60)), None);
     }
 
-    /// The backup's sound is silent for up to 15 s after a mute when its device
-    /// had a gap. That is Videorc's silence, not the microphone's.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn sound_silenced_by_its_span_never_counts_as_a_silent_microphone() {
-        for within in [true, false] {
-            let epoch = Instant::now() + Duration::from_millis(100);
-            // Without a span: a microphone that really is silent is reported.
-            let sound = |_| if within { (0.5, 0.5) } else { (0.0, 0.0) };
-            let mut packets = signal_packets(epoch, 0, 240_000, 480, sound);
-            for packet in packets.iter_mut().filter(|_| within) {
-                packet.captured_within = Some((epoch, packet.captured_at));
-            }
-            let settings = |muted| AudioProcessingSettings {
-                muted,
-                ..AudioProcessingSettings::default()
-            };
-            let bus = start_bus_observed(
-                epoch,
-                Some(packets),
-                settings(true),
-                SessionAudioOptions {
-                    echo_guard: false,
-                    ..system_options()
-                },
-                None,
-                None,
-            )
-            .await;
-            bus.wait_for_frames(9_600).await;
-            bus.session.update_processing_settings(settings(false));
-            bus.wait_for_frames(210_000).await;
-            let events = bus.session.observation(false).silence_events;
-            assert_eq!(events.len(), usize::from(!within), "span: {within}");
-        }
-    }
-
     /// A window that closed before the bus ended (the new session failed or
     /// gave up waiting) gets nothing: the bus closes its microphone as it
     /// always did, and nothing is left open.
@@ -18621,6 +18585,42 @@ mod mix_tests {
             return;
         }
         panic!("five attempts showed nothing");
+    }
+
+    /// The backup's sound is silent for up to 15 s after a mute when its device
+    /// had a gap. That is Videorc's silence, not the microphone's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sound_silenced_by_its_span_never_counts_as_a_silent_microphone() {
+        for within in [true, false] {
+            let epoch = Instant::now() + Duration::from_millis(100);
+            // Without a span: a microphone that really is silent is reported.
+            let sound = |_| if within { (0.5, 0.5) } else { (0.0, 0.0) };
+            let mut packets = signal_packets(epoch, 0, 240_000, 480, sound);
+            for packet in packets.iter_mut().filter(|_| within) {
+                packet.captured_within = Some((epoch, packet.captured_at));
+            }
+            let settings = |muted| AudioProcessingSettings {
+                muted,
+                ..AudioProcessingSettings::default()
+            };
+            let bus = start_bus_observed(
+                epoch,
+                Some(packets),
+                settings(true),
+                SessionAudioOptions {
+                    echo_guard: false,
+                    ..system_options()
+                },
+                None,
+                None,
+            )
+            .await;
+            bus.wait_for_frames(9_600).await;
+            bus.session.update_processing_settings(settings(false));
+            bus.wait_for_frames(210_000).await;
+            let events = bus.session.observation(false).silence_events;
+            assert_eq!(events.len(), usize::from(!within), "span: {within}");
+        }
     }
 
     /// Nothing the user muted, and nothing after a silent drain, gets into the
