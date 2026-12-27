@@ -87,6 +87,10 @@ pub struct LinuxDesktopCheck {
     /// `XDG_CURRENT_DESKTOP`, so the advice can name this desktop's portal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_desktop: Option<String>,
+    /// The compositor leaves the graphics card alone since a probe of it
+    /// never came back (`graphicsCard.tryAgain` gives it one new try).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub graphics_card_locked_out: bool,
 }
 
 pub const SECRET_SERVICE_NAME: &str = "org.freedesktop.secrets";
@@ -323,9 +327,14 @@ pub async fn portal_check_within(limit: std::time::Duration) -> Option<LinuxPort
 #[cfg(target_os = "linux")]
 pub async fn linux_desktop_check() -> Option<LinuxDesktopCheck> {
     let bus = system::bus_answers().await;
-    let groups = tokio::task::spawn_blocking(system::device_groups)
-        .await
-        .unwrap_or_default();
+    let (groups, graphics_card_locked_out) = tokio::task::spawn_blocking(|| {
+        (
+            system::device_groups(),
+            crate::linux_gl_compositor::locked_out(),
+        )
+    })
+    .await
+    .unwrap_or_default();
     Some(LinuxDesktopCheck {
         secret_service: bus.secret_service,
         portal: bus.portal,
@@ -333,6 +342,7 @@ pub async fn linux_desktop_check() -> Option<LinuxDesktopCheck> {
         current_desktop: std::env::var("XDG_CURRENT_DESKTOP")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        graphics_card_locked_out,
     })
 }
 
@@ -424,6 +434,7 @@ mod tests {
             },
             groups: vec![device_group_check("video", Some(983), &[983], &[true])],
             current_desktop: Some("Hyprland".to_owned()),
+            graphics_card_locked_out: false,
         };
         assert_eq!(
             serde_json::to_value(&check).unwrap(),
@@ -443,6 +454,14 @@ mod tests {
                 }],
                 "currentDesktop": "Hyprland"
             })
+        );
+        let locked_out = LinuxDesktopCheck {
+            graphics_card_locked_out: true,
+            ..check
+        };
+        assert_eq!(
+            serde_json::to_value(&locked_out).unwrap()["graphicsCardLockedOut"],
+            true
         );
     }
 }
