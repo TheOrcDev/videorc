@@ -2003,6 +2003,85 @@ mod tests {
         assert!(failures.is_empty(), "golden grids off: {failures:?}");
     }
 
+    /// The Linux twin of `metal.rs`'s `live_frame_gpu_times`: what one frame
+    /// of every look costs this chip, and how long the engine waits for it
+    /// with its read-back. It only prints. Compare looks inside one run, on a
+    /// chip nothing else uses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a measurement for a real, quiet graphics chip"]
+    fn live_frame_chip_times() {
+        let node = pick_node().expect("a render node");
+        let context = HeadlessGlesContext::open(&node.path).expect("a GLES context");
+        let gl = &context.gl;
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        let timed = gl
+            .supported_extensions()
+            .contains("GL_EXT_disjoint_timer_query");
+        eprintln!("chip times on {renderer}, timer query: {timed}");
+        let mut state = unsafe { GlState::new(gl) }.expect("GL state");
+        let query = unsafe { gl.create_query() }.expect("a query");
+        let median = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            times.get(times.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        for id in super::super::looks::ALL_LIVE_BACKGROUNDS {
+            for look in super::super::looks::looks(id) {
+                for output in [(1920_u32, 1080_u32), (3840, 2160)] {
+                    let view = internal_size(id, output, GuardLevel::Full);
+                    let (mut chip, mut wait, mut spare) = (Vec::new(), Vec::new(), None);
+                    for frame in 0..24_u32 {
+                        let request = Request {
+                            id,
+                            look,
+                            phase: look.poster_phase + f64::from(frame) / 30.0 * look.rate,
+                            dim: 0.0,
+                            view,
+                            rendering: LiveBackgroundRendering::Shader,
+                        };
+                        let started = std::time::Instant::now();
+                        if timed {
+                            unsafe { gl.begin_query(glow::TIME_ELAPSED, query) };
+                        }
+                        let frame_bytes = unsafe { state.render(gl, &request, spare.take()) };
+                        if timed {
+                            unsafe { gl.end_query(glow::TIME_ELAPSED) };
+                        }
+                        let waited = started.elapsed().as_secs_f64() * 1000.0;
+                        let Ok(bytes) = frame_bytes else {
+                            panic!("{id:?} {} does not render", look.id);
+                        };
+                        spare = Some(bytes);
+                        // The first frames build programs and textures.
+                        if frame < 4 {
+                            continue;
+                        }
+                        wait.push(waited);
+                        if timed {
+                            let nanoseconds =
+                                unsafe { gl.get_query_parameter_u32(query, glow::QUERY_RESULT) };
+                            chip.push(f64::from(nanoseconds) / 1e6);
+                        }
+                    }
+                    eprintln!(
+                        "chip time {id:?}/{} at {}x{} (renders {}x{}): median {:.2} ms, with read-back {:.2} ms",
+                        look.id,
+                        output.0,
+                        output.1,
+                        view.0,
+                        view.1,
+                        median(chip),
+                        median(wait),
+                    );
+                }
+            }
+        }
+        unsafe {
+            gl.delete_query(query);
+            state.destroy(gl);
+        }
+    }
+
     /// The (mean, max cell) bound every golden frame stays inside, in 0–255
     /// units: mean 2.0 and cell 10, the Metal port's bound on an Apple GPU.
     ///
