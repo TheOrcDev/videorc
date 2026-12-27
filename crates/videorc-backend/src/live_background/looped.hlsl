@@ -790,7 +790,7 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
     float2 base = p;
     float3 here = (0.0).xxx;
     Drift drift = driftAt(p, cloth);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < 3; i++)
     {
         // The second step is already close: read the noises there, once.
         if (i == 1) drift = driftAt(base, cloth);

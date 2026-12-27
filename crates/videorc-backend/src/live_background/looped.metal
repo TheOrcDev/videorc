@@ -717,7 +717,7 @@ inline float4 dot_field(float2 frag, constant float4* u) {
   float2 base = p;
   float3 here = float3(0.0);
   Drift drift = driftAt(p, cloth, u);
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 3; i++) {
     // The second step is already close: read the noises there, once.
     if (i == 1) drift = driftAt(base, cloth, u);
     here = clothAt(base, cloth, drift, u);

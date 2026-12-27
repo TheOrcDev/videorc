@@ -115,7 +115,7 @@ pub fn poster_asset_id(id: LiveBackgroundId, look: &str) -> String {
 
 /// The looks of a background, built on first use.
 pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
-    static CATALOGUE: OnceLock<[Vec<LiveLook>; 15]> = OnceLock::new();
+    static CATALOGUE: OnceLock<[Vec<LiveLook>; 14]> = OnceLock::new();
     let catalogue = CATALOGUE.get_or_init(|| {
         [
             silk_looks(),

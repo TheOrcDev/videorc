@@ -2033,15 +2033,20 @@ mod tests {
                     .map(move |look| (id, look))
             })
             .flat_map(|(id, look)| {
-                [(1920_u32, 1080_u32), (3840, 2160)].map(|output| (id, look, output))
+                [
+                    ((1920_u32, 1080_u32), GuardLevel::Full),
+                    ((3840, 2160), GuardLevel::Full),
+                    ((1920, 1080), GuardLevel::Half),
+                ]
+                .map(|(output, level)| (id, look, output, level))
             })
             .collect();
         // Every look in turn, several times over: a load that passes hits a
         // few readings of each and not all of one.
         let mut times = vec![(Vec::new(), Vec::new()); cases.len()];
         for round in 0..5_u32 {
-            for ((id, look, output), (chip, wait)) in cases.iter().zip(&mut times) {
-                let view = internal_size(*id, *output, GuardLevel::Full);
+            for ((id, look, output, level), (chip, wait)) in cases.iter().zip(&mut times) {
+                let view = internal_size(*id, *output, *level);
                 let mut spare = None;
                 for frame in 0..10_u32 {
                     let seconds = f64::from(round * 10 + frame) / 30.0;
@@ -2079,10 +2084,10 @@ mod tests {
                 }
             }
         }
-        for ((id, look, output), (chip, wait)) in cases.iter().zip(times) {
-            let view = internal_size(*id, *output, GuardLevel::Full);
+        for ((id, look, output, level), (chip, wait)) in cases.iter().zip(times) {
+            let view = internal_size(*id, *output, *level);
             eprintln!(
-                "chip time {id:?}/{} at {}x{} (renders {}x{}): median {:.2} ms, with read-back {:.2} ms",
+                "chip time {id:?}/{} at {}x{} {level:?} (renders {}x{}): median {:.2} ms, with read-back {:.2} ms",
                 look.id,
                 output.0,
                 output.1,

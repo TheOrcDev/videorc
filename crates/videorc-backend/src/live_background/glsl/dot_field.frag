@@ -119,7 +119,7 @@ void main() {
   vec2 base = p;
   vec3 here = vec3(0.0);
   Drift drift = driftAt(p, cloth);
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 3; i++) {
     // The second step is already close: read the noises there, once.
     if (i == 1) drift = driftAt(base, cloth);
     here = clothAt(base, cloth, drift);
