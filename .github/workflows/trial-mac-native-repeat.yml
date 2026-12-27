@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
-        with: { ref: 83de9f1ff126a845e5938998c07aedf25079bb58 }
+        with: { ref: 15de2e10faedf9a2759ef8d42856bf0aa63f707e }
       - uses: dtolnay/rust-toolchain@1.100.1
       - name: CI-only fast backend build profile
         # Written to CARGO_HOME (not the repo) so it also covers the dev app's
@@ -43,6 +43,11 @@ jobs:
           cargo test -p videorc-backend --bin videorc-backend -- --nocapture --test-threads=1 live_background::metal::tests::golden_grids_match live_background::metal::tests::light_formats 2>&1 | tee golden.txt | grep -E 'device|golden|skipping|test result|panicked|FAILED' 
           if grep -q "skipping: no Metal" golden.txt; then echo "no Metal here"; exit 1; fi
           grep -q 'golden_grids_match_the_glsl_reference' golden.txt
+      - name: Every background test (loops, sizes, scratch)
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --test-threads=2 live_background:: 2>&1 | tee bgtests.txt | grep -E 'FAILED|panicked|left:|right:|test result'
       - name: Cost of every look
         if: ${{ !cancelled() }}
         timeout-minutes: 40
