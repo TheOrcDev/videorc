@@ -118,10 +118,9 @@ void main() {
   // Only the height moves, so the mark of a place is found along its own column.
   vec2 base = p;
   vec3 here = vec3(0.0);
-  Drift drift = driftAt(p, cloth);
-  for (int i = 0; i < 3; i++) {
-    // The second step is already close: read the noises there, once.
-    if (i == 1) drift = driftAt(base, cloth);
+  // The noises are read once, where the place of a cloth of middle height would be.
+  Drift drift = driftAt(p - vec2(0.0, 0.4 * tall), cloth);
+  for (int i = 0; i < 2; i++) {
     here = clothAt(base, cloth, drift);
     base.y -= clamp((base.y + tall * here.x - p.y) / max(1.0 + tall * here.z, 0.25), -0.12, 0.12);
   }

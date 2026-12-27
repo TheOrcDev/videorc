@@ -16,10 +16,11 @@ Bend noiseBend(vec2 p, uint seed, vec2 spin) {
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
   vec2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
   vec2 ddw = 60.0 * f * (f * (2.0 * f - 3.0) + 1.0);
-  vec2 a = cornerSlope(cell, seed, spin);
-  vec2 b = cornerSlope(cell + vec2(1.0, 0.0), seed, spin);
-  vec2 c = cornerSlope(cell + vec2(0.0, 1.0), seed, spin);
-  vec2 d = cornerSlope(cell + vec2(1.0, 1.0), seed, spin);
+  Corners corners = cornersOf(cell, seed, spin);
+  vec2 a = corners.a;
+  vec2 b = corners.b;
+  vec2 c = corners.c;
+  vec2 d = corners.d;
   float va = dot(a, f);
   float vb = dot(b, f - vec2(1.0, 0.0));
   float vc = dot(c, f - vec2(0.0, 1.0));
@@ -108,7 +109,7 @@ vec2 place(vec2 q, int i, vec3 a, vec3 b, vec3 way, float turn, Stirred whirls) 
  * is sharp at any size and has no noise.
  */
 vec2 foldedSheet(vec2 at, vec2 scale, vec4 tall, vec4 along, vec4 across, vec4 phase, float blur, float pixel, vec3 fibers) {
-  float ds = 2.0 / 27.0;
+  float ds = 2.0 / 15.0;
   phase += along * at.x - across;
   vec4 rise = sin(phase);
   vec4 run = cos(phase);
@@ -122,7 +123,7 @@ vec2 foldedSheet(vec2 at, vec2 scale, vec4 tall, vec4 along, vec4 across, vec4 p
   float q1 = 0.0;
   float sum = 0.0;
   float from = 0.0;
-  for (int j = 0; j < 28; j++) {
+  for (int j = 0; j < 16; j++) {
     float q2 = s + dot(tall, rise) - at.y;
     if (j > 1) {
       // From one middle to the next, with the node as handle: lo + 2 B t + A t^2.
@@ -207,7 +208,7 @@ vec2 sheet(vec2 q, int i, float turn, vec2 spin) {
   vec2 above = place(q + vec2(0.0, print), i, a, b, way, turn, whirls) - at;
   vec2 scale = sqrt(aside * aside + above * above) / print;
   // Where they fold the air over itself a sheet would have no width at all.
-  scale = vec2(clamp(scale.x, 0.5, 2.0), max(scale.y, 0.6 / wide));
+  scale = vec2(clamp(scale.x, 0.5, 2.0), max(scale.y, 1.2 / wide));
   float softness = u[4].x;
   float blur = (0.003 + 0.07 * softness * softness) * (1.0 + 2.0 * up) * min(scale.y, 1.5 / wide);
   vec2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, TAU * b + turn);

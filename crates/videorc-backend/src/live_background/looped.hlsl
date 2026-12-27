@@ -38,18 +38,25 @@ float stripe(float away, float width, float print)
 /** 1 while a detail of size 1 can be seen, 0 when a pixel swallows it. */
 float detailFade(float print) { return ramp(print, 0.75, 0.35); }
 
-/** 32 random bits for a pair of whole numbers. */
-uint hash(uint2 p)
+/** The last mixing of a hash. */
+uint stirred(uint h)
 {
-    uint h = (p.x * 0xdf8b268fu) ^ (((p.y << 16) | (p.y >> 16)) * 0xd00ddf43u);
     h = (h ^ (h >> 15)) * 0x1754dc91u;
     h = (h ^ (h >> 13)) * 0x1411e4b3u;
     return h ^ (h >> 16);
 }
 
+uint halvesSwapped(uint h) { return (h << 16) | (h >> 16); }
+
+/** 32 random bits for a pair of whole numbers. */
+uint hash(uint2 p)
+{
+    return stirred((p.x * 0xdf8b268fu) ^ (halvesSwapped(p.y) * 0xd00ddf43u));
+}
+
 uint hashCell(float2 cell, uint seed)
 {
-    return hash(uint2(int2(cell)) + uint2(seed, (seed << 16) | (seed >> 16)));
+    return hash(uint2(int2(cell)) + uint2(seed, halvesSwapped(seed)));
 }
 
 /** The look's seed for one purpose. */
@@ -63,12 +70,36 @@ float3 random3(uint bits)
 }
 
 /** A cell corner's slope: a random one that turns, half of them each way. */
-float2 cornerSlope(float2 cell, uint seed, float2 spin)
+float2 cornerSlope(uint bits, float2 spin)
 {
-    uint bits = hashCell(cell, seed);
     float across = (bits & 1u) == 0u ? spin.y : -spin.y;
     float2 lean = random2(bits) * 2.0 - 1.0;
     return lean * spin.x + float2(lean.y, -lean.x) * across;
+}
+
+/** The slopes at a cell's four corners: a and b below, c and d above. */
+struct Corners
+{
+    float2 a;
+    float2 b;
+    float2 c;
+    float2 d;
+};
+
+/** Each corner's bits are its `hashCell`, with the work the four share done once. */
+Corners cornersOf(float2 cell, uint seed, float2 spin)
+{
+    uint2 at = uint2(int2(cell)) + uint2(seed, halvesSwapped(seed));
+    uint left = at.x * 0xdf8b268fu;
+    uint right = left + 0xdf8b268fu;
+    uint low = halvesSwapped(at.y) * 0xd00ddf43u;
+    uint high = halvesSwapped(at.y + 1u) * 0xd00ddf43u;
+    Corners corners = (Corners)0;
+    corners.a = cornerSlope(stirred(left ^ low), spin);
+    corners.b = cornerSlope(stirred(right ^ low), spin);
+    corners.c = cornerSlope(stirred(left ^ high), spin);
+    corners.d = cornerSlope(stirred(right ^ high), spin);
+    return corners;
 }
 
 /** Gradient noise, mostly within 0.5 of 0. `spin` is (cos, sin) of a turn. */
@@ -77,10 +108,11 @@ float noise1(float2 p, uint seed, float2 spin)
     float2 cell = floor(p);
     float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    float a = dot(cornerSlope(cell, seed, spin), f);
-    float b = dot(cornerSlope(cell + float2(1.0, 0.0), seed, spin), f - float2(1.0, 0.0));
-    float c = dot(cornerSlope(cell + float2(0.0, 1.0), seed, spin), f - float2(0.0, 1.0));
-    float d = dot(cornerSlope(cell + float2(1.0, 1.0), seed, spin), f - float2(1.0, 1.0));
+    Corners corners = cornersOf(cell, seed, spin);
+    float a = dot(corners.a, f);
+    float b = dot(corners.b, f - float2(1.0, 0.0));
+    float c = dot(corners.c, f - float2(0.0, 1.0));
+    float d = dot(corners.d, f - float2(1.0, 1.0));
     return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
 }
 
@@ -91,10 +123,11 @@ float3 noiseSlope(float2 p, uint seed, float2 spin)
     float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     float2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-    float2 a = cornerSlope(cell, seed, spin);
-    float2 b = cornerSlope(cell + float2(1.0, 0.0), seed, spin);
-    float2 c = cornerSlope(cell + float2(0.0, 1.0), seed, spin);
-    float2 d = cornerSlope(cell + float2(1.0, 1.0), seed, spin);
+    Corners corners = cornersOf(cell, seed, spin);
+    float2 a = corners.a;
+    float2 b = corners.b;
+    float2 c = corners.c;
+    float2 d = corners.d;
     float va = dot(a, f);
     float vb = dot(b, f - float2(1.0, 0.0));
     float vc = dot(c, f - float2(0.0, 1.0));
@@ -310,10 +343,11 @@ Bend noiseBend(float2 p, uint seed, float2 spin)
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     float2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
     float2 ddw = 60.0 * f * (f * (2.0 * f - 3.0) + 1.0);
-    float2 a = cornerSlope(cell, seed, spin);
-    float2 b = cornerSlope(cell + float2(1.0, 0.0), seed, spin);
-    float2 c = cornerSlope(cell + float2(0.0, 1.0), seed, spin);
-    float2 d = cornerSlope(cell + float2(1.0, 1.0), seed, spin);
+    Corners corners = cornersOf(cell, seed, spin);
+    float2 a = corners.a;
+    float2 b = corners.b;
+    float2 c = corners.c;
+    float2 d = corners.d;
     float va = dot(a, f);
     float vb = dot(b, f - float2(1.0, 0.0));
     float vc = dot(c, f - float2(0.0, 1.0));
@@ -414,7 +448,7 @@ float2 place(float2 q, int i, float3 a, float3 b, float3 way, float turn, Stirre
  */
 float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 across, float4 phase, float blur, float pixel, float3 fibers)
 {
-    float ds = 2.0 / 27.0;
+    float ds = 2.0 / 15.0;
     phase += along * at.x - across;
     float4 rise = sin(phase);
     float4 run = cos(phase);
@@ -428,7 +462,7 @@ float2 foldedSheet(float2 at, float2 scale, float4 tall, float4 along, float4 ac
     float q1 = 0.0;
     float sum = 0.0;
     float from = 0.0;
-    [loop] for (int j = 0; j < 28; j++)
+    [loop] for (int j = 0; j < 16; j++)
     {
         float q2 = s + dot(tall, rise) - at.y;
         if (j > 1)
@@ -520,7 +554,7 @@ float2 sheet(float2 q, int i, float turn, float2 spin)
     float2 above = place(q + float2(0.0, print), i, a, b, way, turn, whirls) - at;
     float2 scale = sqrt(aside * aside + above * above) / print;
     // Where they fold the air over itself a sheet would have no width at all.
-    scale = float2(clamp(scale.x, 0.5, 2.0), max(scale.y, 0.6 / wide));
+    scale = float2(clamp(scale.x, 0.5, 2.0), max(scale.y, 1.2 / wide));
     float softness = u[4].x;
     float blur = (0.003 + 0.07 * softness * softness) * (1.0 + 2.0 * up) * min(scale.y, 1.5 / wide);
     float2 seen = foldedSheet(at, scale, tall, along, across, phase, blur, print, TAU * b + turn);
@@ -789,11 +823,10 @@ float4 DotFieldPs(LiveVsOutput input) : SV_Target
     // Only the height moves, so the mark of a place is found along its own column.
     float2 base = p;
     float3 here = (0.0).xxx;
-    Drift drift = driftAt(p, cloth);
-    for (int i = 0; i < 3; i++)
+    // The noises are read once, where the place of a cloth of middle height would be.
+    Drift drift = driftAt(p - float2(0.0, 0.4 * tall), cloth);
+    for (int i = 0; i < 2; i++)
     {
-        // The second step is already close: read the noises there, once.
-        if (i == 1) drift = driftAt(base, cloth);
         here = clothAt(base, cloth, drift);
         base.y -= clamp((base.y + tall * here.x - p.y) / max(1.0 + tall * here.z, 0.25), -0.12, 0.12);
     }

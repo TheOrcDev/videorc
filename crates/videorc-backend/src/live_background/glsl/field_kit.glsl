@@ -48,16 +48,22 @@ float stripe(float away, float width, float print) {
 /** 1 while a detail of size 1 can be seen, 0 when a pixel swallows it. */
 float detailFade(float print) { return ramp(print, 0.75, 0.35); }
 
-/** 32 random bits for a pair of whole numbers. */
-uint hash(uvec2 p) {
-  uint h = (p.x * 0xdf8b268fu) ^ (((p.y << 16) | (p.y >> 16)) * 0xd00ddf43u);
+/** The last mixing of a hash. */
+uint stirred(uint h) {
   h = (h ^ (h >> 15)) * 0x1754dc91u;
   h = (h ^ (h >> 13)) * 0x1411e4b3u;
   return h ^ (h >> 16);
 }
 
+uint halvesSwapped(uint h) { return (h << 16) | (h >> 16); }
+
+/** 32 random bits for a pair of whole numbers. */
+uint hash(uvec2 p) {
+  return stirred((p.x * 0xdf8b268fu) ^ (halvesSwapped(p.y) * 0xd00ddf43u));
+}
+
 uint hashCell(vec2 cell, uint seed) {
-  return hash(uvec2(ivec2(cell)) + uvec2(seed, (seed << 16) | (seed >> 16)));
+  return hash(uvec2(ivec2(cell)) + uvec2(seed, halvesSwapped(seed)));
 }
 
 /** The look's seed for one purpose. */
@@ -70,11 +76,33 @@ vec3 random3(uint bits) {
 }
 
 /** A cell corner's slope: a random one that turns, half of them each way. */
-vec2 cornerSlope(vec2 cell, uint seed, vec2 spin) {
-  uint bits = hashCell(cell, seed);
+vec2 cornerSlope(uint bits, vec2 spin) {
   float across = (bits & 1u) == 0u ? spin.y : -spin.y;
   vec2 lean = random2(bits) * 2.0 - 1.0;
   return lean * spin.x + vec2(lean.y, -lean.x) * across;
+}
+
+/** The slopes at a cell's four corners: a and b below, c and d above. */
+struct Corners {
+  vec2 a;
+  vec2 b;
+  vec2 c;
+  vec2 d;
+};
+
+/** Each corner's bits are its `hashCell`, with the work the four share done once. */
+Corners cornersOf(vec2 cell, uint seed, vec2 spin) {
+  uvec2 at = uvec2(ivec2(cell)) + uvec2(seed, halvesSwapped(seed));
+  uint left = at.x * 0xdf8b268fu;
+  uint right = left + 0xdf8b268fu;
+  uint low = halvesSwapped(at.y) * 0xd00ddf43u;
+  uint high = halvesSwapped(at.y + 1u) * 0xd00ddf43u;
+  Corners corners;
+  corners.a = cornerSlope(stirred(left ^ low), spin);
+  corners.b = cornerSlope(stirred(right ^ low), spin);
+  corners.c = cornerSlope(stirred(left ^ high), spin);
+  corners.d = cornerSlope(stirred(right ^ high), spin);
+  return corners;
 }
 
 /** Gradient noise, mostly within 0.5 of 0. `spin` is (cos, sin) of a turn. */
@@ -82,10 +110,11 @@ float noise1(vec2 p, uint seed, vec2 spin) {
   vec2 cell = floor(p);
   vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = dot(cornerSlope(cell, seed, spin), f);
-  float b = dot(cornerSlope(cell + vec2(1.0, 0.0), seed, spin), f - vec2(1.0, 0.0));
-  float c = dot(cornerSlope(cell + vec2(0.0, 1.0), seed, spin), f - vec2(0.0, 1.0));
-  float d = dot(cornerSlope(cell + vec2(1.0, 1.0), seed, spin), f - vec2(1.0, 1.0));
+  Corners corners = cornersOf(cell, seed, spin);
+  float a = dot(corners.a, f);
+  float b = dot(corners.b, f - vec2(1.0, 0.0));
+  float c = dot(corners.c, f - vec2(0.0, 1.0));
+  float d = dot(corners.d, f - vec2(1.0, 1.0));
   return mix(mix(a, b, w.x), mix(c, d, w.x), w.y);
 }
 
@@ -95,10 +124,11 @@ vec3 noiseSlope(vec2 p, uint seed, vec2 spin) {
   vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
   vec2 dw = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-  vec2 a = cornerSlope(cell, seed, spin);
-  vec2 b = cornerSlope(cell + vec2(1.0, 0.0), seed, spin);
-  vec2 c = cornerSlope(cell + vec2(0.0, 1.0), seed, spin);
-  vec2 d = cornerSlope(cell + vec2(1.0, 1.0), seed, spin);
+  Corners corners = cornersOf(cell, seed, spin);
+  vec2 a = corners.a;
+  vec2 b = corners.b;
+  vec2 c = corners.c;
+  vec2 d = corners.d;
   float va = dot(a, f);
   float vb = dot(b, f - vec2(1.0, 0.0));
   float vc = dot(c, f - vec2(0.0, 1.0));

@@ -28,7 +28,7 @@ pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
         LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1440.0),
         LiveBackgroundId::Ferrofluid => Some(FERROFLUID_MAX_SHORT_SIDE),
         LiveBackgroundId::Horizon => Some(810.0),
-        LiveBackgroundId::Smoke => Some(540.0),
+        LiveBackgroundId::Smoke => Some(384.0),
         _ => Some(SOFT_MAX_SHORT_SIDE),
     }
 }
@@ -292,7 +292,7 @@ mod tests {
             (LiveBackgroundId::Topography, (2560, 1440)),
             (LiveBackgroundId::DotField, (2560, 1440)),
             (LiveBackgroundId::Horizon, (1440, 810)),
-            (LiveBackgroundId::Smoke, (960, 540)),
+            (LiveBackgroundId::Smoke, (682, 384)),
         ] {
             assert_eq!(
                 internal_size(id, (3840, 2160), GuardLevel::Full),
