@@ -14,6 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         load: [calm, busy]
+        copy: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,5 +25,5 @@ jobs:
         run: |
           sw_vers; sysctl -n hw.ncpu; ffmpeg -version | head -1
           if [ "${{ matrix.load }}" = busy ]; then for i in 1 2 3 4 5 6; do (while :; do :; done) & done; fi
-          bash scripts/check-fifo/fifo_probe.sh 400 | sed 's/^/PROBE /'
+          bash scripts/check-fifo/more.sh | sed 's/^/PROBE /'
           uptime; kill $(jobs -p) 2>/dev/null || true
