@@ -205,8 +205,7 @@ pub const LIBRARY_EDIT_PERSONALITY: &str = "Edit personality";
 pub const LIBRARY_DELETE: &str = "Delete";
 pub const LIBRARY_MAKE_ALIVE: &str = "Make it Alive";
 pub const LIBRARY_NEW_BUDDY: &str = "New avatar…";
-pub const LIBRARY_EMPTY_MINE: &str =
-    "Avatars you create show up here, on videorc.com and in the app.";
+pub const LIBRARY_EMPTY_MINE: &str = "Avatars you create show up here and in your Videorc account.";
 pub const LIBRARY_DELETE_BODY: &str = "Its pictures are removed from your Videorc account.";
 pub const LIBRARY_CANCEL: &str = "Cancel";
 pub const LIBRARY_SIGNED_OUT: &str = "Sign in to see the avatars you made on videorc.com.";
@@ -238,9 +237,10 @@ pub fn library_delete_title(name: &str) -> String {
     format!("Delete {name}?")
 }
 
-/// `buddyLibraryPickedElsewhere`.
+/// `buddyLibraryPickedElsewhere`. It names no site: nothing here opens one,
+/// and some networks block `videorc.com`.
 pub fn library_picked_elsewhere(name: &str) -> String {
-    format!("{name} was picked on videorc.com.")
+    format!("{name} was picked in your Videorc account.")
 }
 
 /// `buddyLibraryLocalOnly`.
