@@ -294,27 +294,6 @@
         }
       ],
       "name": "Dot Field"
-    },
-    {
-      "id": "night-lights",
-      "looks": [
-        {
-          "id": "distant",
-          "name": "Distant",
-          "posterAssetId": "live-night-lights-distant"
-        },
-        {
-          "id": "anamorphic",
-          "name": "Anamorphic",
-          "posterAssetId": "live-night-lights-anamorphic"
-        },
-        {
-          "id": "city",
-          "name": "City",
-          "posterAssetId": "live-night-lights-city"
-        }
-      ],
-      "name": "Night Lights"
     }
   ]
 }
