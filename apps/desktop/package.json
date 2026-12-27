@@ -1,6 +1,6 @@
 {
   "name": "@videorc/desktop",
-  "version": "0.40.3",
+  "version": "0.40.4",
   "private": true,
   "main": "./out/main/index.js",
   "description": "Videorc desktop app.",
