@@ -1225,8 +1225,8 @@ mod tests {
         frames: Vec<GoldenFrame>,
     }
 
-    /// The fixture: the 84 grids rendered from the GLSL in WebGL2 (three
-    /// looks at two phases for each of the fourteen backgrounds).
+    /// The fixture: the grids rendered from the GLSL in WebGL2, every look of
+    /// every background at two phases.
     fn load_golden() -> Golden {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(GOLDEN).expect("golden fixture"))
@@ -1261,7 +1261,8 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(frames.len(), 84);
+        let looks: usize = ALL_LIVE_BACKGROUNDS.map(|id| looks(id).len()).iter().sum();
+        assert_eq!(frames.len(), 2 * looks);
         Golden { size, grid, frames }
     }
 

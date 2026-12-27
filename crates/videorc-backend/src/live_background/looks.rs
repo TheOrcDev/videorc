@@ -115,7 +115,7 @@ pub fn poster_asset_id(id: LiveBackgroundId, look: &str) -> String {
 
 /// The looks of a background, built on first use.
 pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
-    static CATALOGUE: OnceLock<[Vec<LiveLook>; 14]> = OnceLock::new();
+    static CATALOGUE: OnceLock<[Vec<LiveLook>; ALL_LIVE_BACKGROUNDS.len()]> = OnceLock::new();
     let catalogue = CATALOGUE.get_or_init(|| {
         [
             silk_looks(),
@@ -1951,13 +1951,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_background_has_three_looks_with_unique_ids() {
+    fn every_background_has_looks_with_unique_ids() {
         for id in ALL_LIVE_BACKGROUNDS {
             let all = looks(id);
-            assert_eq!(all.len(), 3, "{id:?}");
+            assert!(!all.is_empty(), "{id:?}");
             let mut ids: Vec<_> = all.iter().map(|look| look.id).collect();
+            ids.sort_unstable();
             ids.dedup();
-            assert_eq!(ids.len(), 3, "{id:?}");
+            assert_eq!(ids.len(), all.len(), "{id:?}");
             assert!(all.iter().all(|look| look.rate > 0.0));
         }
     }

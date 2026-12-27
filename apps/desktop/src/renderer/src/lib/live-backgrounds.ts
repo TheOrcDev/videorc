@@ -141,9 +141,13 @@ export function liveBackgroundThumbnail(id: LiveBackgroundId, look: string): str
   return LIVE_BACKGROUND_THUMBNAILS[livePosterAssetId(id, liveBackgroundLook(id, look).id)]
 }
 
-/** "Silk · Satin": a live background with its look, as the scene row names it. */
+/**
+ * "Silk · Satin": a live background with its look, as the scene row names it,
+ * or only the name of a background with a single look.
+ */
 export function liveBackgroundLabel(id: LiveBackgroundId, look: string): string {
-  return `${liveBackgroundEntry(id).name} · ${liveBackgroundLook(id, look).name}`
+  const { name, looks } = liveBackgroundEntry(id)
+  return looks.length === 1 ? name : `${name} · ${liveBackgroundLook(id, look).name}`
 }
 
 /** Motion (plan 190 D5): Calm, the default, is half the React Bits speed. */

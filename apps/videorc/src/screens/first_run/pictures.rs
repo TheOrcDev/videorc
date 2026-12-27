@@ -39,7 +39,7 @@ macro_rules! thumb {
 
 /// Every live background's every look (`LIVE_BACKGROUND_THUMBNAILS`), in
 /// `LIVE_BACKGROUND_IDS` order with each id's looks in catalogue order.
-const THUMBS: [(&str, &str, &[u8]); 42] = [
+const THUMBS: &[(&str, &str, &[u8])] = &[
     thumb!("silk", "satin"),
     thumb!("silk", "champagne"),
     thumb!("silk", "midnight"),
@@ -159,15 +159,17 @@ mod tests {
 
     #[test]
     fn every_catalogue_look_has_its_own_thumbnail() {
+        let mut looks = 0;
         for id in live_backgrounds_offered() {
             for (look, _) in live_background_looks(id) {
                 assert!(
                     THUMBS.iter().any(|(i, l, _)| i == id && l == look),
                     "{id} {look}"
                 );
+                looks += 1;
             }
         }
-        assert_eq!(THUMBS.len(), 42);
+        assert_eq!(THUMBS.len(), looks);
     }
 
     #[test]

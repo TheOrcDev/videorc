@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs'
 
 import { describe, expect, it } from 'vitest'
 
+import { LIVE_BACKGROUND_IDS } from './live-background-ids'
+
 // The runner is a plain script the preview surface inlines; evaluate it the
 // same way, against a stand-in global.
 type Look = { id: string; statics: number[][]; instances?: { dots: number; dust: number } }
@@ -293,7 +295,7 @@ describe('live background WebGL runner (plan 190)', () => {
 
 describe('live background WebGL runner (plan 194 S5)', () => {
   it('runs every background', () => {
-    expect(render.backgrounds).toHaveLength(14)
+    expect(render.backgrounds.map((entry) => entry.id)).toEqual(LIVE_BACKGROUND_IDS)
     for (const entry of render.backgrounds) {
       expect(runner.runnable(entry.id), entry.id).toBe(true)
     }
