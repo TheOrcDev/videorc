@@ -22771,12 +22771,43 @@ impl MediaFoundationProbeRejections {
 #[cfg(target_os = "windows")]
 const WINDOWS_MF_HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Probe threads that outlived their deadline and are still inside the
-/// driver. They cannot be cancelled, so new probes are refused while one is
-/// stuck instead of stacking another blocked thread per click.
 #[cfg(target_os = "windows")]
-static WINDOWS_MF_WEDGED_PROBES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static WINDOWS_MF_PROBES: BlockingProbes = BlockingProbes::new();
+
+/// Probe threads nobody waits for any more.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug)]
+struct BlockingProbes {
+    /// Outlived their deadline and are still inside the driver. They cannot
+    /// be cancelled, so new probes are refused while one is stuck instead of
+    /// stacking another blocked thread per click.
+    wedged: std::sync::atomic::AtomicUsize,
+    /// Their caller was dropped (a performance check that makes way for a
+    /// recording). They were told to stop and end at their next frame.
+    cut_off: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl BlockingProbes {
+    const fn new() -> Self {
+        Self {
+            wedged: std::sync::atomic::AtomicUsize::new(0),
+            cut_off: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Whether an encoder check whose caller was dropped is still in the driver.
+pub(crate) fn cut_off_encoder_check_runs() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        WINDOWS_MF_PROBES.cut_off.load(Ordering::Acquire) > 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[cfg(any(test, target_os = "windows"))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -22790,43 +22821,103 @@ enum BlockingProbeOutcome<T> {
     Panicked(String),
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_RUNNING: u8 = 0;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_FINISHED: u8 = 1;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_ABANDONED: u8 = 2;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_CUT_OFF: u8 = 3;
+
+/// Tells the probe to stop, and counts its thread until it returns, when the
+/// caller is dropped before it has an answer.
+#[cfg(any(test, target_os = "windows"))]
+struct CutOffProbe {
+    probes: &'static BlockingProbes,
+    stop: Arc<AtomicBool>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    answered: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl Drop for CutOffProbe {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        self.stop.store(true, Ordering::Release);
+        self.probes.cut_off.fetch_add(1, Ordering::AcqRel);
+        if self
+            .phase
+            .compare_exchange(
+                PROBE_RUNNING,
+                PROBE_CUT_OFF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Runs a blocking probe on the blocking pool with a deadline it cannot
-/// overrun from the caller's point of view. `wedged` counts abandoned probes
-/// until their thread finally returns.
+/// overrun from the caller's point of view. `probes` counts the ones nobody
+/// waits for any more until their thread finally returns; `stop` is what
+/// `probe` looks at.
 #[cfg(any(test, target_os = "windows"))]
 async fn blocking_probe_with_deadline<T, Probe>(
-    wedged: &'static std::sync::atomic::AtomicUsize,
+    probes: &'static BlockingProbes,
     deadline: Duration,
+    stop: Arc<AtomicBool>,
     probe: Probe,
 ) -> BlockingProbeOutcome<T>
 where
     T: Send + 'static,
     Probe: FnOnce() -> T + Send + 'static,
 {
-    const RUNNING: u8 = 0;
-    const FINISHED: u8 = 1;
-    const ABANDONED: u8 = 2;
-    if wedged.load(Ordering::Acquire) > 0 {
+    if probes.wedged.load(Ordering::Acquire) > 0 {
         return BlockingProbeOutcome::Refused;
     }
-    let phase = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(PROBE_RUNNING));
     let probe_phase = phase.clone();
     let task = tokio::task::spawn_blocking(move || {
         let result = probe();
-        if probe_phase.swap(FINISHED, Ordering::AcqRel) == ABANDONED {
-            wedged.fetch_sub(1, Ordering::AcqRel);
+        match probe_phase.swap(PROBE_FINISHED, Ordering::AcqRel) {
+            PROBE_ABANDONED => {
+                probes.wedged.fetch_sub(1, Ordering::AcqRel);
+            }
+            PROBE_CUT_OFF => {
+                probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
         }
         result
     });
-    match timeout(deadline, task).await {
+    let mut cut_off = CutOffProbe {
+        probes,
+        stop,
+        phase: phase.clone(),
+        answered: false,
+    };
+    let answer = timeout(deadline, task).await;
+    cut_off.answered = true;
+    match answer {
         Ok(Ok(result)) => BlockingProbeOutcome::Finished(result),
         Ok(Err(error)) => BlockingProbeOutcome::Panicked(error.to_string()),
         Err(_) => {
             if phase
-                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    PROBE_RUNNING,
+                    PROBE_ABANDONED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                wedged.fetch_add(1, Ordering::AcqRel);
+                probes.wedged.fetch_add(1, Ordering::AcqRel);
             }
             BlockingProbeOutcome::TimedOut
         }
@@ -23435,8 +23526,9 @@ async fn run_windows_native_encoded_check(
     };
     let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
-        &WINDOWS_MF_WEDGED_PROBES,
+        &WINDOWS_MF_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
+        stop.clone(),
         move || probe_hardware_encoder(config, &stop),
     )
     .await
@@ -25664,18 +25756,26 @@ const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const LAST_SESSION_STILL_FINISHING: &str =
     "The last session is still finishing. Try again in a moment.";
 const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
+const PERFORMANCE_CHECK_STILL_ENDING: &str =
+    "The performance check is still ending. Try again in a moment.";
 
 /// How long the database may stay taken before a start counts it as held up:
 /// longer than any ordinary query, far shorter than a disk that stalls.
 const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
 
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session, or for Clips to come up first. The app asks this before it
-/// sends Record or Go Live, because a start holds back every command that
-/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
-/// answers. Only reads, and never waits for the disk itself.
+/// last session, for Clips to come up first, or for the performance check to
+/// end. The app asks this before it sends Record or Go Live, because a start
+/// holds back every command that arrives behind it (Hide screen, a takeover,
+/// a mute, its own Stop) until it answers. Never waits for the disk itself.
+///
+/// Only for a press (`start_pressed`) a running performance check is asked to
+/// end, and the start is not ready until it has. Left to `session.start`, the
+/// check went on through the app's wait and into its next rung, and Record
+/// met that one (2026-12-27). Any other caller only reads.
 pub(crate) async fn session_start_readiness(
     state: &AppState,
+    params: crate::protocol::SessionStartReadyParams,
 ) -> crate::protocol::SessionStartReadiness {
     let ending = match state.recording.lock().await.as_ref() {
         // Clips stopping: Record would wait for that stop to end.
@@ -25684,11 +25784,16 @@ pub(crate) async fn session_start_readiness(
     };
     // A start stores its Library row first, behind whatever holds the
     // database (the ended session's notes on a busy disk).
-    let message = if ending || database_is_held(state).await {
+    let message = if params.start_pressed && state.performance_check.makes_way() {
+        Some(PERFORMANCE_CHECK_STILL_ENDING)
+    } else if ending || database_is_held(state).await {
         Some(LAST_SESSION_STILL_FINISHING)
     } else if crate::replay_buffer::start_in_flight(state) {
         // The hand-over waits for that start to become its session.
         Some(CLIPS_STILL_STARTING)
+    } else if state.capture_interruption.session_is_starting() {
+        // A start that was cut off and is not gone yet.
+        Some(LAST_SESSION_STILL_FINISHING)
     } else {
         None
     };
@@ -39578,40 +39683,43 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_probe_deadline_abandons_a_stuck_probe_and_refuses_to_stack_another() {
-        static WEDGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let go_on = Arc::<AtomicBool>::default;
 
         let finished =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || 7_u32).await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || 7_u32).await;
         assert!(matches!(finished, BlockingProbeOutcome::Finished(7)));
-        assert_eq!(WEDGED.load(Ordering::Acquire), 0);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 0);
 
         // A probe stuck in the driver: the caller gets an answer at the
         // deadline while the thread stays blocked on the release channel.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered) = oneshot::channel::<()>();
-        let stuck = blocking_probe_with_deadline(&WEDGED, Duration::from_millis(100), move || {
-            let _ = entered_tx.send(());
-            let _ = blocked.recv();
-        })
-        .await;
+        let stuck =
+            blocking_probe_with_deadline(&PROBES, Duration::from_millis(100), go_on(), move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv();
+            })
+            .await;
         assert!(matches!(stuck, BlockingProbeOutcome::TimedOut));
         entered.await.expect("the stuck probe started");
-        assert_eq!(WEDGED.load(Ordering::Acquire), 1);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 1);
 
         // A second check while the first is still stuck never starts.
         let started = Arc::new(AtomicBool::new(false));
         let started_flag = started.clone();
-        let refused = blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), move || {
-            started_flag.store(true, Ordering::Release);
-        })
-        .await;
+        let refused =
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), move || {
+                started_flag.store(true, Ordering::Release);
+            })
+            .await;
         assert!(matches!(refused, BlockingProbeOutcome::Refused));
         assert!(!started.load(Ordering::Acquire));
 
         // Once the driver finally returns, probing is allowed again.
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while WEDGED.load(Ordering::Acquire) != 0 {
+        while PROBES.wedged.load(Ordering::Acquire) != 0 {
             assert!(
                 Instant::now() < deadline,
                 "the abandoned probe never returned"
@@ -39619,8 +39727,48 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let recovered =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || "ok").await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || "ok").await;
         assert!(matches!(recovered, BlockingProbeOutcome::Finished("ok")));
+    }
+
+    /// A performance check that makes way drops its start in the middle of an
+    /// encoder check: the thread is told to stop, and counted until it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_encoder_check_is_stopped_and_counted_until_it_ends() {
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let stop = Arc::<AtomicBool>::default();
+        let seen = stop.clone();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut check = Box::pin(blocking_probe_with_deadline(
+            &PROBES,
+            Duration::from_secs(30),
+            stop.clone(),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+                seen.load(Ordering::Acquire)
+            },
+        ));
+        tokio::select! {
+            _ = &mut check => panic!("the check waits for its release"),
+            entered = entered => entered.expect("the check started"),
+        }
+        assert!(!stop.load(Ordering::Acquire));
+        drop(check);
+        assert!(stop.load(Ordering::Acquire), "it is told to stop");
+        assert_eq!(PROBES.cut_off.load(Ordering::Acquire), 1);
+        assert_eq!(
+            PROBES.wedged.load(Ordering::Acquire),
+            0,
+            "not a stuck driver"
+        );
+        release.send(()).expect("the thread still runs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PROBES.cut_off.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "the check never returned");
+            tokio::task::yield_now().await;
+        }
     }
 
     /// A scripted stand-in for `run_linux_vaapi_probe`: the outcome per
@@ -44986,26 +45134,31 @@ mod tests {
         assert!(waited_from.elapsed() < Duration::from_millis(100));
     }
 
+    const PRESSED: crate::protocol::SessionStartReadyParams =
+        crate::protocol::SessionStartReadyParams {
+            start_pressed: true,
+        };
+
     /// 2026-12-22: a busy disk held a Clips stop for 9.5 s and Record gave up
     /// at 5. The app asks this until the last session has ended.
     #[tokio::test]
     async fn a_start_is_not_ready_while_the_last_session_ends_or_holds_the_database() {
         let state = test_state();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         state
             .capture_interruption
             .try_begin_session_start()
             .expect("idle admission")
             .commit();
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(
             waiting.message.as_deref(),
             Some(LAST_SESSION_STILL_FINISHING)
         );
         state.capture_interruption.capture_finished();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Its notes are still on their way to a slow disk.
         let (locked_sender, locked) = oneshot::channel();
@@ -45018,22 +45171,57 @@ mod tests {
         });
         locked.await.expect("the database is busy");
         let asked = Instant::now();
-        assert!(!session_start_readiness(&state).await.ready);
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
         assert!(
             asked.elapsed() < Duration::from_secs(1),
             "asking never waits"
         );
         release.send(()).expect("the writer still holds it");
         busy_disk.join().expect("the writer");
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Clips coming back on: the hand-over would wait for that start.
         let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
         drop(clips_starting);
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+
+        // A start that was cut off and has not given its admission back.
+        let cut_off = state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission");
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
+        drop(cut_off);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+    }
+
+    /// Signed 0.40.3 on a slow Windows PC, 2026-12-27: nothing asked the
+    /// check to end at the press, only when `session.start` arrived 8 s later.
+    #[tokio::test]
+    async fn only_a_press_ends_the_performance_check_and_waits_until_it_has() {
+        let state = test_state();
+        let running = crate::performance_check::test_running(&state);
+
+        let read = crate::protocol::SessionStartReadyParams::default();
+        assert!(session_start_readiness(&state, read).await.ready);
+        assert!(
+            !crate::performance_check::test_cancelled(&state),
+            "asking without a press leaves the check alone"
+        );
+
+        let waiting = session_start_readiness(&state, PRESSED).await;
+        assert!(!waiting.ready);
+        assert_eq!(
+            waiting.message.as_deref(),
+            Some(PERFORMANCE_CHECK_STILL_ENDING)
+        );
+        assert!(crate::performance_check::test_cancelled(&state));
+
+        drop(running);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
     }
 
     /// Stop on a Clips-only session while another write holds the database, as

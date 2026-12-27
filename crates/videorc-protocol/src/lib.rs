@@ -432,8 +432,20 @@ pub enum DeviceStatus {
     PermissionRequired,
 }
 
+/// `session.start.ready` params.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartReadyParams {
+    /// Somebody pressed Record or Go Live and this start is waiting: a
+    /// performance check that runs is asked to end. Without it the question
+    /// only reads.
+    #[serde(default)]
+    pub start_pressed: bool,
+}
+
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session to end, and what to say if it never does.
+/// last session to end (or, for a press, the performance check), and what to
+/// say if it never does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStartReadiness {

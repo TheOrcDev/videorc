@@ -3312,7 +3312,12 @@ impl<B: StudioBackend> Studio<B> {
         let asked_from = tokio::time::Instant::now();
         let ended = async {
             loop {
-                let message = match self.backend.session_start_ready().await {
+                // This start is somebody's press: a performance check that
+                // runs makes way.
+                let pressed = videorc_protocol::SessionStartReadyParams {
+                    start_pressed: true,
+                };
+                let message = match self.backend.session_start_ready(pressed).await {
                     Ok(answer) if !answer.ready => answer.message,
                     // Ended, or a backend that can't say: the start's own
                     // answer tells the rest.
