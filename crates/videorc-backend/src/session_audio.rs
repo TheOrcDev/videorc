@@ -6685,7 +6685,7 @@ fn silence_after_source_boundary(samples: &mut [f32], start: u64, end: u64) {
 /// Where the bus writes.
 enum BusOutput {
     /// The main recording's pipe.
-    Main(std::fs::File),
+    Main(crate::fifo::WriteEnd),
     /// The main recording has its end; the bus goes on only for the separate
     /// files, which are not behind this.
     SeparateFilesOnly,
