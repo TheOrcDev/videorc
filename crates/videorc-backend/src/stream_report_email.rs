@@ -72,9 +72,10 @@ pub const SETTLE: Duration = Duration::from_secs(60);
 /// under the 30 days videorc.com remembers a sent report id, or a repeat could
 /// send the email twice.
 const MAX_AGE: TimeDelta = TimeDelta::days(14);
-/// Plan 237 C1: the most reports that wait, the newest ones. videorc.com sends
-/// ten a day and refuses the rest for good, whichever they are.
-const MAX_WAITING: usize = 10;
+/// The most reports that wait, the newest ones. videorc.com saves this many
+/// streams a day to the history; it emails ten of them and refuses an email
+/// for the rest for good.
+const MAX_WAITING: usize = 30;
 /// The most a quit waits for the reports still queued. It runs beside the
 /// teardown, whose own deadline is longer, so it never adds to the worst case.
 pub(crate) const QUIT_SEND_BUDGET: Duration = Duration::from_secs(5);
@@ -847,20 +848,18 @@ pub(crate) fn queued_reports(database: &Database) -> anyhow::Result<Vec<QueuedRe
     Ok(reports)
 }
 
-/// The queued reports to send, the soonest due first, after dropping the
-/// oldest streams' past [`MAX_WAITING`]. Call it under the send lock.
+/// The queued reports to send, the newest stream first (it should get one of
+/// the day's emails), after dropping the oldest past [`MAX_WAITING`]. Call it
+/// under the send lock.
 fn reports_to_send(database: &Database, now: DateTime<Utc>) -> anyhow::Result<Vec<QueuedReport>> {
     let mut reports = queued_reports(database)?;
-    if reports.len() > MAX_WAITING {
-        reports.sort_by_key(|report| std::cmp::Reverse(report.ended_at));
-        for report in reports.split_off(MAX_WAITING) {
-            set_status(database, &report, STATUS_DROPPED, now)?;
-            tracing::info!(
-                "Stream report for session {}: dropped ({MAX_WAITING} newer ones wait).",
-                report.session_id
-            );
-        }
-        reports.sort_by_key(|report| report.due_at);
+    reports.sort_by_key(|report| std::cmp::Reverse(report.ended_at));
+    for report in reports.split_off(reports.len().min(MAX_WAITING)) {
+        set_status(database, &report, STATUS_DROPPED, now)?;
+        tracing::info!(
+            "Stream report for session {}: dropped ({MAX_WAITING} newer ones wait).",
+            report.session_id
+        );
     }
     Ok(reports)
 }
@@ -1035,6 +1034,10 @@ pub(crate) fn drop_other_accounts(
 /// The streamer signed out: no report waits for anyone. Done inside
 /// `account.sign_out`, so it holds even when the app quits right after.
 pub(crate) fn drop_at_sign_out(state: &AppState) {
+    // An end nobody saw yet is queued first, so it is dropped with the rest.
+    if let Err(error) = recover_missed_ends(&state.database, Utc::now()) {
+        tracing::warn!("Stream report: could not check armed reports: {error:#}");
+    }
     match drop_other_accounts(&state.database, None, Utc::now()) {
         Ok(0) => {}
         Ok(dropped) => {
@@ -2606,20 +2609,22 @@ mod tests {
         );
     }
 
-    /// At most ten wait, whatever their kind: the newest streams' go, and the
-    /// older ones are given up before videorc.com is asked.
+    /// At most [`MAX_WAITING`] wait, whatever their kind. The newest streams'
+    /// go first, so videorc.com's ten emails a day are theirs, and the oldest
+    /// are given up before it is asked.
     #[tokio::test]
-    async fn only_the_ten_newest_waiting_reports_are_sent() {
+    async fn only_the_newest_waiting_reports_are_sent_and_they_go_first() {
         let state = test_state();
         let now = Utc::now();
         let mut ids = Vec::new();
-        for day in 1..=12 {
-            let end = now - TimeDelta::days(day);
+        // One stream every ten hours, the newest first: 32 in 14 days.
+        for index in 1..=32 {
+            let end = now - TimeDelta::hours(10 * index);
             // The two oldest are cloud intervals.
-            if day > 10 {
+            if index > 30 {
                 let session = crate::cloud_output_session::OutputSession {
-                    show_id: format!("sh_{day}"),
-                    interval_id: format!("iv_{day}"),
+                    show_id: format!("sh_{index}"),
+                    interval_id: format!("iv_{index}"),
                     kind: Some("solo".to_string()),
                     live_since: end - TimeDelta::hours(1),
                     platforms: vec![StreamPlatform::Youtube],
@@ -2631,7 +2636,7 @@ mod tests {
                 );
                 continue;
             }
-            let id = format!("day-{day}");
+            let id = format!("live-{index}");
             seed_live_session(
                 &state.database,
                 &id,
@@ -2641,7 +2646,7 @@ mod tests {
             assert!(enqueue(&state.database, &ended(&id), "ada@example.com", end).unwrap());
             ids.push(json!(row_status(&state.database, &id).unwrap().1));
         }
-        assert_eq!(queued_reports(&state.database).unwrap().len(), 12);
+        assert_eq!(queued_reports(&state.database).unwrap().len(), 32);
         let (base, web) = fake_web(
             (200, json!({ "enabled": true })),
             (200, json!({ "status": "sent" })),
@@ -2649,8 +2654,7 @@ mod tests {
         .await;
         *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
         assert_eq!(send_due(&state, &http_client().unwrap()).await, None);
-        ids.reverse();
-        assert_eq!(posts(&web), ids, "ten, the longest due first");
+        assert_eq!(posts(&web), ids, "thirty, the newest first");
         assert!(queued_reports(&state.database).unwrap().is_empty());
         let dropped: i64 = state
             .database
@@ -2663,6 +2667,33 @@ mod tests {
             )
             .unwrap();
         assert_eq!(dropped, 2);
+    }
+
+    /// A stream whose end nobody saw is not queued yet when the streamer signs
+    /// out: signing in again must not bring its report back.
+    #[tokio::test]
+    async fn a_sign_out_drops_the_report_of_a_missed_end_too() {
+        let state = test_state();
+        let end = Utc::now() - TimeDelta::days(1);
+        let start = stamp(end - TimeDelta::hours(1));
+        start_session_row(&state.database, "missed", "stream", &start);
+        let live = LiveToArm {
+            session_id: "missed".to_string(),
+            platforms: vec![StreamPlatform::Twitch],
+        };
+        assert!(arm(&state.database, &live, "ada@example.com", end).unwrap());
+        finish_session_row(&state.database, "missed", &stamp(end), 3_600_000);
+        drop_at_sign_out(&state);
+        assert_eq!(
+            row_status(&state.database, "missed").unwrap().0,
+            STATUS_DROPPED
+        );
+        assert!(
+            recover_missed_ends(&state.database, Utc::now())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(queued_reports(&state.database).unwrap().is_empty());
     }
 
     #[test]

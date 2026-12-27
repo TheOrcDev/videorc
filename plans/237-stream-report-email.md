@@ -494,7 +494,7 @@ Done when the owner has read the new words.
 an observer that sees a live session end (D5 rules), waits 60 s, builds
 the report (A1–A3), checks the account is signed in and the preference is
 on (one `GET`), and posts it. A queue in `app_settings`
-(`streamReport.queue`, at most 10, each bound to the account id at queue
+(`streamReport.queue`, at most 30, each bound to the account id at queue
 time), retries with backoff, sends on next launch within 14 days (D6),
 emptied on sign-out. `VIDEORC_STREAM_REPORT_EMAIL=0` turns it off for a run;
 every smoke runner sets it. Done when tests against a mock web (axum, as in

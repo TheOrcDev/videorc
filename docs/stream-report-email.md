@@ -29,9 +29,9 @@ The web side (route, email, unsubscribe, privacy copy) is videorc-web's
    it.
 2. The sender takes due rows one at a time. It drops a row whose account is
    no longer the signed-in one (a sign-out drops every queued row at once),
-   and a row older than 14 days (`MAX_AGE`). At most 10 rows wait
-   (`MAX_WAITING`): past that the oldest streams' go, since videorc.com sends
-   ten a day and refuses the rest. A server that ended the session (a 401) is
+   and a row older than 14 days (`MAX_AGE`). The newest stream goes first, and
+   at most 30 rows wait (`MAX_WAITING`): videorc.com saves 30 streams a day to
+   the history and emails ten. A server that ended the session (a 401) is
    not a sign-out: the row waits for the same account to sign in again.
 3. It asks `GET /api/account/stream-report-email` first. An account that
    turned reports off sends nothing.
