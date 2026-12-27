@@ -18,10 +18,11 @@
 //! - A sender sends due rows one at a time: it checks the row's account is
 //!   still the signed-in one, asks the web whether the account wants these
 //!   emails or history (`GET /api/account/stream-report-email`), and only then sends the
-//!   numbers. A report older than 3 days is dropped; a sign-out or another
-//!   account drops it too, so one account's report never reaches another. A
-//!   problem that can pass (offline, an account or token that can't be read,
-//!   a session the web refused) only waits.
+//!   numbers. A report older than 14 days ([`MAX_AGE`]) is dropped, and so are
+//!   the oldest past [`MAX_WAITING`]; a sign-out or another account drops them
+//!   all, so one account's report never reaches another. A problem that can
+//!   pass (offline, an account or token that can't be read, a session the web
+//!   refused) only waits.
 //! - A clean quit sends what is still waiting, due or not ([`send_before_quit`]):
 //!   closing the app within the minute held the report until the next launch
 //!   (21 Dec 2026). It takes at most [`QUIT_SEND_BUDGET`]; what it can't send
@@ -66,8 +67,14 @@ pub const REPORT_PATH: &str = "/api/desktop/stream-report";
 pub const PREFERENCE_PATH: &str = "/api/account/stream-report-email";
 /// D6: the wait after the end before the report is built.
 pub const SETTLE: Duration = Duration::from_secs(60);
-/// D6: a report not sent within 3 days of the stream is dropped.
-const MAX_AGE: TimeDelta = TimeDelta::days(3);
+/// D6: a report not sent within 14 days of the stream is dropped (owner,
+/// 2026-12-28; 3 days before). The only place the limit lives. It must stay
+/// under the 30 days videorc.com remembers a sent report id, or a repeat could
+/// send the email twice.
+const MAX_AGE: TimeDelta = TimeDelta::days(14);
+/// Plan 237 C1: the most reports that wait, the newest ones. videorc.com sends
+/// ten a day and refuses the rest for good, whichever they are.
+const MAX_WAITING: usize = 10;
 /// The most a quit waits for the reports still queued. It runs beside the
 /// teardown, whose own deadline is longer, so it never adds to the worst case.
 pub(crate) const QUIT_SEND_BUDGET: Duration = Duration::from_secs(5);
@@ -840,6 +847,24 @@ pub(crate) fn queued_reports(database: &Database) -> anyhow::Result<Vec<QueuedRe
     Ok(reports)
 }
 
+/// The queued reports to send, the soonest due first, after dropping the
+/// oldest streams' past [`MAX_WAITING`]. Call it under the send lock.
+fn reports_to_send(database: &Database, now: DateTime<Utc>) -> anyhow::Result<Vec<QueuedReport>> {
+    let mut reports = queued_reports(database)?;
+    if reports.len() > MAX_WAITING {
+        reports.sort_by_key(|report| std::cmp::Reverse(report.ended_at));
+        for report in reports.split_off(MAX_WAITING) {
+            set_status(database, &report, STATUS_DROPPED, now)?;
+            tracing::info!(
+                "Stream report for session {}: dropped ({MAX_WAITING} newer ones wait).",
+                report.session_id
+            );
+        }
+        reports.sort_by_key(|report| report.due_at);
+    }
+    Ok(reports)
+}
+
 fn queued_interval_reports(database: &Database) -> anyhow::Result<Vec<QueuedReport>> {
     let conn = database.lock()?;
     let mut statement = conn.prepare(
@@ -1350,7 +1375,7 @@ fn settle(database: &Database, report: &QueuedReport, delivery: Delivery, now: D
 /// Sends every due report; returns when the next one is due.
 async fn send_due(state: &AppState, client: &reqwest::Client) -> Option<DateTime<Utc>> {
     let _guard = state.stream_report.send_lock.lock().await;
-    let reports = match queued_reports(&state.database) {
+    let reports = match reports_to_send(&state.database, Utc::now()) {
         Ok(reports) => reports,
         Err(error) => {
             // Look again later; without a time the sender would sleep until
@@ -1404,7 +1429,7 @@ async fn send_waiting(state: &AppState, budget: Duration) {
         let client = http_client()?;
         let _guard = state.stream_report.send_lock.lock().await;
         // Read again under the lock: the sender may just have sent one.
-        for report in queued_reports(&state.database).ok()? {
+        for report in reports_to_send(&state.database, Utc::now()).ok()? {
             let now = Utc::now();
             let web = web_access(state).await;
             let delivery = deliver(state, &client, web.as_ref(), &report, now).await;
@@ -2441,14 +2466,205 @@ mod tests {
                 &client,
                 Some(&access(&base, "ada@example.com")),
                 &report,
-                at(3_600 + 4 * 24 * 3_600)
+                at(3_600 + 15 * 24 * 3_600)
             )
             .await,
             Delivery::Expired,
-            "D6: older than 3 days"
+            "D6: older than 14 days"
         );
         assert!(web.received.lock().unwrap().is_empty());
     }
+
+    const FOURTEEN_DAYS: i64 = 14 * 24 * 3_600;
+
+    /// D6 (owner, 2026-12-28): a report waits up to 14 days after the stream,
+    /// for the account it was queued for and nobody else.
+    #[tokio::test]
+    async fn a_report_waits_up_to_14_days_and_only_for_its_own_account() {
+        let state = test_state();
+        let report = queued(&state);
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        let client = http_client().unwrap();
+        let ada = access(&base, "ada@example.com");
+        let bo = access(&base, "bo@example.com");
+        let just_under = at(3_600 + FOURTEEN_DAYS - 1);
+        let just_over = at(3_600 + FOURTEEN_DAYS + 1);
+        assert_eq!(
+            deliver(&state, &client, Some(&bo), &report, just_under).await,
+            Delivery::Dropped
+        );
+        assert_eq!(
+            deliver(&state, &client, Some(&ada), &report, just_over).await,
+            Delivery::Expired
+        );
+        assert!(web.received.lock().unwrap().is_empty(), "nothing was asked");
+        assert_eq!(
+            deliver(&state, &client, Some(&ada), &report, just_under).await,
+            Delivery::Sent
+        );
+        assert_eq!(posts(&web), vec![json!(report.report_id)]);
+    }
+
+    /// The same 14 days for an end nobody saw, found at a later launch.
+    #[test]
+    fn a_missed_end_is_recovered_for_14_days() {
+        let database = Database::open_in_memory_for_tests();
+        let end = ended_at("2026-12-01T19:00:00Z");
+        for id in ["under", "over"] {
+            start_session_row(&database, id, "stream", "2026-12-01T18:00:00Z");
+            let live = LiveToArm {
+                session_id: id.to_string(),
+                platforms: vec![StreamPlatform::Twitch],
+            };
+            assert!(arm(&database, &live, "ada@example.com", end).unwrap());
+        }
+        let recovered = |id: &str, seconds: i64| {
+            finish_session_row(&database, id, "2026-12-01T19:00:00Z", 3_600_000);
+            recover_missed_ends(&database, end + TimeDelta::seconds(seconds))
+                .unwrap()
+                .into_iter()
+                .find(|(session_id, _)| session_id == id)
+                .map(|(_, outcome)| outcome)
+        };
+        assert_eq!(
+            recovered("under", FOURTEEN_DAYS - 1),
+            Some(Recovered::Queued)
+        );
+        assert_eq!(
+            recovered("over", FOURTEEN_DAYS + 1),
+            Some(Recovered::Expired)
+        );
+        assert_eq!(row_status(&database, "under").unwrap().0, STATUS_QUEUED);
+        assert_eq!(row_status(&database, "over").unwrap().0, STATUS_EXPIRED);
+    }
+
+    /// Rows as 0.40.4 and older left them, opened by this version: one still
+    /// queued after a week offline goes once, under the id it already had,
+    /// and one the old 3-day limit gave up stays given up.
+    #[tokio::test]
+    async fn a_report_queued_by_an_older_version_is_sent_after_a_week() {
+        let state = test_state();
+        let now = Utc::now();
+        let week_ago = now - TimeDelta::days(7);
+        for (id, report_id, status) in [
+            ("waiting", "8d5b1c1e-5a53-4c0e-9d57-0d6c8a1f0001", "queued"),
+            (
+                "given-up",
+                "8d5b1c1e-5a53-4c0e-9d57-0d6c8a1f0002",
+                "expired",
+            ),
+        ] {
+            seed_live_session(
+                &state.database,
+                id,
+                &stamp(week_ago - TimeDelta::hours(1)),
+                &stamp(week_ago),
+            );
+            state
+                .database
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO stream_report_emails (
+                        session_id, report_id, platforms_json, account_email, status, due_at,
+                        ended_at, attempts, updated_at
+                     ) VALUES (?1, ?2, '[\"twitch\"]', 'ada@example.com', ?3, ?4, ?5, 9, ?4)",
+                    params![
+                        id,
+                        report_id,
+                        status,
+                        stamp(week_ago + TimeDelta::hours(2)),
+                        stamp(week_ago)
+                    ],
+                )
+                .unwrap();
+        }
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
+        let client = http_client().unwrap();
+        assert_eq!(send_due(&state, &client).await, None);
+        assert_eq!(send_due(&state, &client).await, None);
+        assert_eq!(
+            posts(&web),
+            vec![json!("8d5b1c1e-5a53-4c0e-9d57-0d6c8a1f0001")]
+        );
+        assert_eq!(
+            row_status(&state.database, "waiting").unwrap().0,
+            STATUS_SENT
+        );
+        assert_eq!(
+            row_status(&state.database, "given-up").unwrap().0,
+            STATUS_EXPIRED
+        );
+    }
+
+    /// At most ten wait, whatever their kind: the newest streams' go, and the
+    /// older ones are given up before videorc.com is asked.
+    #[tokio::test]
+    async fn only_the_ten_newest_waiting_reports_are_sent() {
+        let state = test_state();
+        let now = Utc::now();
+        let mut ids = Vec::new();
+        for day in 1..=12 {
+            let end = now - TimeDelta::days(day);
+            // The two oldest are cloud intervals.
+            if day > 10 {
+                let session = crate::cloud_output_session::OutputSession {
+                    show_id: format!("sh_{day}"),
+                    interval_id: format!("iv_{day}"),
+                    kind: Some("solo".to_string()),
+                    live_since: end - TimeDelta::hours(1),
+                    platforms: vec![StreamPlatform::Youtube],
+                    local_session_id: None,
+                };
+                assert!(
+                    enqueue_interval(&state.database, &session, end, "ada@example.com", end)
+                        .unwrap()
+                );
+                continue;
+            }
+            let id = format!("day-{day}");
+            seed_live_session(
+                &state.database,
+                &id,
+                &stamp(end - TimeDelta::hours(1)),
+                &stamp(end),
+            );
+            assert!(enqueue(&state.database, &ended(&id), "ada@example.com", end).unwrap());
+            ids.push(json!(row_status(&state.database, &id).unwrap().1));
+        }
+        assert_eq!(queued_reports(&state.database).unwrap().len(), 12);
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        *state.stream_report.test_web.lock().unwrap() = Some(access(&base, "ada@example.com"));
+        assert_eq!(send_due(&state, &http_client().unwrap()).await, None);
+        ids.reverse();
+        assert_eq!(posts(&web), ids, "ten, the longest due first");
+        assert!(queued_reports(&state.database).unwrap().is_empty());
+        let dropped: i64 = state
+            .database
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_interval_report_emails WHERE status = ?1",
+                params![STATUS_DROPPED],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dropped, 2);
+    }
+
     #[test]
     fn history_preference_and_extended_answers_are_backward_compatible() {
         for history in [false, true] {

@@ -34,8 +34,8 @@ new switch (D7) against its layout.
 
 - **Status**: BUILT 2026-11-14 with the recommended answers (D1 free for
   every signed-in account, D2 on by default, D4 numbers only, D5 5 minutes,
-  D6 3 days, D7 a section under Watchdog, D8 since the last stream, D9 no
-  YouTube views, D10 `reports@videorc.com`). D3 DECIDED by the owner
+  D6 3 days (14 since 2026-12-28), D7 a section under Watchdog, D8 since the
+  last stream, D9 no YouTube views, D10 `reports@videorc.com`). D3 DECIDED by the owner
   2026-11-14: YouTube's numbers are in the email, with no switch; the
   privacy policy says so, and the next YouTube compliance report must tell
   Google (see "YouTube compliance"). Desktop and web PRs; deploy the web
@@ -324,9 +324,9 @@ The sender waits 60 s after the stream ends (the last viewer poll, the
 final chat totals and plan 225's community block settle), then sends. A
 clean quit inside that minute sends at once, for at most 5 s (21 Dec 2026).
 If it can't, the queue survives and sends on the next launch, within
-3 days; the subject already carries the date. Older reports are dropped. A
-sign-out empties the queue, so one account's report never goes
-to another account.
+14 days (owner, 2026-12-28; 3 days before); the subject already carries the
+date. Older reports are dropped. A sign-out empties the queue, so one
+account's report never goes to another account.
 
 ### D7. One switch, next to Phone alerts ⚑
 
@@ -495,12 +495,12 @@ an observer that sees a live session end (D5 rules), waits 60 s, builds
 the report (A1–A3), checks the account is signed in and the preference is
 on (one `GET`), and posts it. A queue in `app_settings`
 (`streamReport.queue`, at most 10, each bound to the account id at queue
-time), retries with backoff, sends on next launch within 3 days (D6),
+time), retries with backoff, sends on next launch within 14 days (D6),
 emptied on sign-out. `VIDEORC_STREAM_REPORT_EMAIL=0` turns it off for a run;
 every smoke runner sets it. Done when tests against a mock web (axum, as in
 `viewer_stats.rs` tests) cover: sent, already-sent, disabled, 401, 404,
 429, a 5xx then success, a short stream (no send), a recording-only session
-(no send), quit before send then relaunch, a 4-day-old queue item (dropped),
+(no send), quit before send then relaunch, a 15-day-old queue item (dropped),
 and sign-out.
 
 *Follow-up (2026-12-17, owner fix list item 15):* the row is armed

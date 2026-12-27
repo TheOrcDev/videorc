@@ -29,7 +29,9 @@ The web side (route, email, unsubscribe, privacy copy) is videorc-web's
    it.
 2. The sender takes due rows one at a time. It drops a row whose account is
    no longer the signed-in one (a sign-out drops every queued row at once),
-   and a row older than 3 days. A server that ended the session (a 401) is
+   and a row older than 14 days (`MAX_AGE`). At most 10 rows wait
+   (`MAX_WAITING`): past that the oldest streams' go, since videorc.com sends
+   ten a day and refuses the rest. A server that ended the session (a 401) is
    not a sign-out: the row waits for the same account to sign in again.
 3. It asks `GET /api/account/stream-report-email` first. An account that
    turned reports off sends nothing.
@@ -37,7 +39,7 @@ The web side (route, email, unsubscribe, privacy copy) is videorc-web's
    and posts it to `POST /api/desktop/stream-report` with the Bearer session.
 5. 2xx: done. 400, 413, 415, 429: dropped. 404 (an older videorc.com):
    dropped, and the sender stays quiet for the rest of the run. 408, 5xx or no
-   answer: retried at 1, 2, 4… up to 30 minutes, until the 3 days are over.
+   answer: retried at 1, 2, 4… up to 30 minutes, until the 14 days are over.
    401, or an account that can't be read: looked at again every 30 minutes.
 6. A clean quit sends what is still waiting, due or not, beside the backend's
    teardown and for at most 5 s (`send_before_quit`). The 60 s only let the
