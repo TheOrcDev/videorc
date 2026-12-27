@@ -29,9 +29,10 @@ const IDLE_DATABASE_WAIT: Duration = Duration::from_secs(60);
 /// The shortest pause between two looks at a command that is over its limit
 /// only because of the database.
 const COMMAND_CLOCK_RECHECK: Duration = Duration::from_millis(50);
-/// The longest one. A command may have minutes (an MP4 export), and each look
-/// says whether something was captured in the time since the last.
-const COMMAND_CLOCK_LOOK: Duration = Duration::from_secs(10);
+/// The longest one. Each look says for the time since the last whether
+/// something was captured, so it stays far below the shortest limit (10 s): a
+/// command must not be over it the moment a recording ends.
+const COMMAND_CLOCK_LOOK: Duration = Duration::from_secs(1);
 
 /// How long to wait before the next look at a command with `left` to go.
 pub(crate) fn next_look(left: Duration) -> Duration {

@@ -7263,7 +7263,9 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
 
 /// The commands whose time goes into files of their own, beside the database:
 /// on a slow disk they never end a running capture (`command_clock`). One that
-/// is added here must not be able to wait for anything a capture needs.
+/// is added here must not be able to wait for anything a capture needs: it
+/// would block its lane for the rest of the capture. `screens.delete` and
+/// `banners.delete` change what is on air, so they are not here.
 fn websocket_method_work(method: &str) -> CommandWork {
     match method {
         // Read, decoded and stored.
@@ -7290,8 +7292,6 @@ fn websocket_method_work(method: &str) -> CommandWork {
         // Removed from the disk.
         | "sessions.delete"
         | "sessions.delete.complete"
-        | "screens.delete"
-        | "banners.delete"
         | "sounds.delete"
         | "models.remove"
         | "cohost.avatar.discard"
@@ -8706,7 +8706,10 @@ async fn run_websocket_command_lane_worker(
                         mutation_max_execution_age_override.unwrap_or(max_execution_age);
                     let method = websocket_command_method(text.as_str());
                     let restart_state = command_state.clone();
-                    let clock = command_clock::CommandClock::start(&command_state, websocket_method_work(method.as_str()));
+                    let clock = command_clock::CommandClock::start(
+                        &command_state,
+                        websocket_method_work(method.as_str()),
+                    );
                     let mut execution = match spawn_websocket_mutation_execution(
                         mutation_executor,
                         command_state,
@@ -23328,7 +23331,8 @@ mod tests {
                 Some(tracker.clone()),
                 |deadline_state| {
                     arm_runtime_independent_mutation_deadline_with(
-                        deadline_state, CommandWork::Engine,
+                        deadline_state,
+                        CommandWork::Engine,
                         Duration::ZERO,
                         |owner| {
                             deferred_owner = Some(owner);
@@ -23573,8 +23577,8 @@ mod tests {
     }
 
     /// Runs `method` through the ordered lane's limit with a handler that is
-    /// done when the semaphore says so.
-    fn run_held_command(
+    /// done when the semaphore says so. Returns once the handler runs.
+    async fn run_held_command(
         state: &AppState,
         method: &str,
         limit: Duration,
@@ -23583,11 +23587,13 @@ mod tests {
         tokio::task::JoinHandle<WebSocketMutationDispatchResult>,
     ) {
         let done = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let entered = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
         let handler: WebSocketCommandHandler = {
-            let done = done.clone();
+            let (done, entered) = (done.clone(), entered.clone());
             std::sync::Arc::new(move |_state, text| {
-                let done = done.clone();
+                let (done, entered) = (done.clone(), entered.clone());
                 Box::pin(async move {
+                    entered.add_permits(1);
                     done.acquire().await.expect("held").forget();
                     ServerResponse::ok(websocket_command_id(&text), json!({}))
                 })
@@ -23614,6 +23620,11 @@ mod tests {
             let _open = (answers, pressure_rx);
             command.await
         });
+        timeout(Duration::from_secs(10), entered.acquire())
+            .await
+            .expect("the handler runs")
+            .unwrap()
+            .forget();
         (done, command)
     }
 
@@ -23621,21 +23632,21 @@ mod tests {
     /// as long as it needs while something is captured, and hides nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_import_on_a_slow_disk_never_ends_the_recording_nor_hides_a_wedged_command() {
-        const LIMIT: Duration = Duration::from_millis(200);
+        const LIMIT: Duration = Duration::from_millis(500);
         let state = test_state();
         state
             .capture_interruption
             .try_begin_session_start()
             .expect("idle admission")
             .commit();
-        let (done, import) = run_held_command(&state, "backgrounds.import", LIMIT);
-        tokio::time::sleep(LIMIT * 4).await;
+        let (done, import) = run_held_command(&state, "backgrounds.import", LIMIT).await;
+        tokio::time::sleep(LIMIT * 3).await;
         assert!(
             !state.process_shutdown_requested(),
             "the recording goes on while the import writes"
         );
 
-        let (_never, wedged) = run_held_command(&state, "screens.activate", LIMIT);
+        let (_never, wedged) = run_held_command(&state, "screens.activate", LIMIT).await;
         let caught = timeout(Duration::from_secs(10), wedged)
             .await
             .expect("a wedged command is caught beside an import")
@@ -23655,7 +23666,7 @@ mod tests {
     async fn an_import_with_nothing_running_keeps_its_limit() {
         let state = test_state();
         let (_never, import) =
-            run_held_command(&state, "backgrounds.import", Duration::from_millis(100));
+            run_held_command(&state, "backgrounds.import", Duration::from_millis(500)).await;
         let caught = timeout(Duration::from_secs(10), import)
             .await
             .expect("its limit")
@@ -23710,6 +23721,13 @@ mod tests {
             }
         }
         assert!(checked >= 15, "the inventory was read: {checked}");
+        for method in ["screens.delete", "banners.delete"] {
+            assert_eq!(
+                websocket_method_work(method),
+                CommandWork::Engine,
+                "{method}"
+            );
+        }
         // Ten seconds for a whole recording, or for a download's files.
         for method in ["sessions.duplicate", "cohost.pet.import", "models.remove"] {
             assert_eq!(
