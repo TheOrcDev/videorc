@@ -1994,7 +1994,7 @@ mod tests {
     /// couldn't make its blend or rasterizer state would show the poster.
     #[test]
     fn later_backgrounds_render_with_their_own_scratch() {
-        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 10] = [
+        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 9] = [
             // 1440 × 810 × 8 bytes, with its mip chain (4/3). Three pixel
             // shaders: field, the 2×2 mip box, and composite.
             (
