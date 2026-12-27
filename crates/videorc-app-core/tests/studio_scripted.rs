@@ -83,6 +83,9 @@ struct Script {
     /// A screen stop answers only once this is notified.
     screen_stop_waits: Option<Arc<tokio::sync::Notify>>,
     screen_start_fails: bool,
+    /// W133: a capture that starts answers this many times without a picture
+    /// (`preview.screen.status` after the start).
+    screen_pictures_missing: usize,
     /// Every `screen.protectedWindows.set`, and whether it fails.
     protected_windows: Vec<Value>,
     protected_windows_fail: bool,
@@ -818,6 +821,15 @@ impl StudioBackend for Scripted {
                 }
                 Ok(json!({ "revision": 1, "cameras": [] }))
             }
+            "preview.screen.status" => {
+                script.calls.push(method.to_string());
+                let mut status = screen_status(true);
+                script.screen_pictures_missing = script.screen_pictures_missing.saturating_sub(1);
+                if script.screen_pictures_missing > 0 {
+                    status.frames_captured = 0;
+                }
+                Ok(serde_json::to_value(status).unwrap())
+            }
             "scene.source.visibility.update" => {
                 script.scene_revision += 1;
                 let mut shown = serde_json::to_value(scene()).unwrap();
@@ -926,7 +938,11 @@ impl StudioBackend for Scripted {
         }
         let reused = !script.screen_starts.is_empty();
         script.screen_starts.push(params);
-        Ok(screen_status(reused))
+        let mut status = screen_status(reused);
+        if script.screen_pictures_missing > 0 {
+            status.frames_captured = 0;
+        }
+        Ok(status)
     }
 
     async fn preview_screen_stop(&self) -> Result<PreviewScreenStatus, RpcError> {
@@ -5920,7 +5936,10 @@ async fn a_screen_its_scene_hides_has_no_capture_and_show_starts_the_same_one() 
     assert_eq!(backend.count("preview.screen.start"), 1);
 
     assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
-    assert_eq!(backend.count("preview.screen.start"), 2);
+    // W133: once before the screen is in the scene, and once after, which
+    // reuses the running capture.
+    assert_eq!(backend.count("preview.screen.start"), 3);
+    assert_eq!(backend.count("preview.screen.stop"), 1);
     let script = backend.script.lock().unwrap();
     let shown = script.screen_starts.last().unwrap();
     assert_eq!(
@@ -5951,6 +5970,157 @@ async fn a_hidden_screen_stays_closed_at_launch_and_through_a_recording() {
             "separate files: {separate_files}"
         );
     }
+}
+
+fn hidden_screen_config() -> Value {
+    let mut config = capture_config_with_camera();
+    config["layout"] = json!({ "sourceVisibility": { "camera": true, "capture": false } });
+    config
+}
+
+/// The calls that open, end, ask for or show the screen, in order.
+fn screen_calls(backend: &Scripted) -> Vec<String> {
+    let mut calls = backend.calls();
+    calls.retain(|call| {
+        call.starts_with("preview.screen.") || call == "scene.source.visibility.update"
+    });
+    calls
+}
+
+/// W133: the scene shows the screen only once its capture has a picture, so
+/// its place is never black in between.
+#[tokio::test]
+async fn show_waits_for_the_first_picture_before_the_scene_has_the_screen() {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    backend.with(|script| script.screen_pictures_missing = 2);
+    assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(
+        screen_calls(&backend),
+        [
+            "preview.screen.start",
+            "preview.screen.status",
+            "preview.screen.status",
+            "scene.source.visibility.update",
+            "preview.screen.start",
+        ]
+    );
+}
+
+/// W133: a window that stands still may never send a picture: the scene has
+/// it after 2 seconds all the same.
+#[tokio::test(start_paused = true)]
+async fn show_does_not_wait_forever_for_a_picture() {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    backend.with(|script| script.screen_pictures_missing = usize::MAX);
+    let asked = tokio::time::Instant::now();
+    assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
+    let waited = asked.elapsed();
+    assert!(
+        (2_000..2_500).contains(&waited.as_millis()),
+        "waited {waited:?}"
+    );
+    assert_eq!(backend.count("scene.source.visibility.update"), 1);
+}
+
+/// W133: Hide pressed while a Show still opens the capture (a share dialog
+/// can hold it for minutes) doesn't wait for it, and wins: the screen never
+/// reaches the scene, and no capture is left.
+#[tokio::test]
+async fn a_hide_wins_over_a_show_that_still_opens_the_capture() {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    let opened = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| script.screen_start_waits = Some(opened.clone()));
+    let showing = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, true).await }
+    });
+    until_count(&backend, "preview.screen.start", 1).await;
+    assert_eq!(backend.count("scene.source.visibility.update"), 0);
+
+    let hiding = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, false).await }
+    });
+    until_count(&backend, "preview.screen.stop", 1).await;
+    opened.notify_one();
+    assert!(!showing.await.unwrap(), "the Show gives way");
+    assert!(hiding.await.unwrap());
+    assert_eq!(backend.count("scene.source.visibility.update"), 1);
+    assert_eq!(backend.count("preview.screen.start"), 1);
+    assert_eq!(
+        screen_calls(&backend).last().unwrap(),
+        "preview.screen.stop",
+        "what the start left behind ends too"
+    );
+}
+
+/// W133: Show pressed while the Hide before it still ends the capture: that
+/// stop comes before the new start, never after it.
+#[tokio::test]
+async fn a_show_right_after_a_hide_keeps_the_capture_it_opened() {
+    let (backend, studio) = studio_with_a_screen(capture_config_with_camera()).await;
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| script.screen_stop_waits = Some(stopped.clone()));
+    let hiding = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, false).await }
+    });
+    until_count(&backend, "preview.screen.stop", 1).await;
+    let showing = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, true).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(backend.count("preview.screen.start"), 0);
+    stopped.notify_one();
+    assert!(hiding.await.unwrap());
+    assert!(showing.await.unwrap());
+    assert_eq!(backend.count("preview.screen.stop"), 1);
+    assert_eq!(
+        screen_calls(&backend).last().unwrap(),
+        "preview.screen.start"
+    );
+}
+
+/// W133: Record pressed right after Show records the screen: the start waits
+/// until the Show has it in the scene.
+#[tokio::test]
+async fn a_start_waits_for_a_show_that_still_opens_the_capture() {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    let opened = Arc::new(tokio::sync::Notify::new());
+    backend.with(|script| script.screen_start_waits = Some(opened.clone()));
+    let showing = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.set_source_visible(SCENE_SCREEN, true).await }
+    });
+    until_count(&backend, "preview.screen.start", 1).await;
+    let starting = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.start_recording().await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(backend.count("session.start"), 0, "waits for the Show");
+    backend.with(|script| script.screen_start_waits = None);
+    opened.notify_one();
+    assert!(showing.await.unwrap());
+    assert_eq!(starting.await.unwrap(), StartOutcome::Started);
+    let script = backend.script.lock().unwrap();
+    let layout = serde_json::to_value(&script.started_with[0].layout).unwrap();
+    assert_eq!(layout["sourceVisibility"]["capture"], json!(true));
+}
+
+/// W133: a capture that can't start is asked for once, so Linux brings its
+/// share dialog back only once. The scene has the screen, as before, and the
+/// Preview says what is wrong.
+#[tokio::test]
+async fn a_show_whose_capture_fails_asks_for_it_once() {
+    let (backend, studio) = studio_with_a_screen(hidden_screen_config()).await;
+    backend.with(|script| script.screen_start_fails = true);
+    assert!(studio.set_source_visible(SCENE_SCREEN, true).await);
+    assert_eq!(
+        screen_calls(&backend),
+        ["preview.screen.start", "scene.source.visibility.update"]
+    );
 }
 
 /// W162: Record pressed while a Hide is on its way starts with the screen
