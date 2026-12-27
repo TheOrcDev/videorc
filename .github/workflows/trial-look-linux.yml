@@ -31,7 +31,7 @@ jobs:
       - name: What draws here
         run: |
           vulkaninfo --summary | grep -E 'deviceName|deviceType|driverInfo'
-          eglinfo -B -p device
+          eglinfo -B -p surfaceless
       - name: Desktop comes up
         run: |
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/rt"; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
@@ -63,6 +63,34 @@ jobs:
             libxcb1-dev libx11-dev libx11-xcb-dev libxi-dev \
             libxrandr-dev libxinerama-dev libxcursor-dev libegl1-mesa-dev \
             libvulkan-dev libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev
+      - name: Install clang 21 for libwebrtc
+        if: ${{ env.BUILT_BY_RUN == '' }}
+        # webrtc-sys (LiveKit libwebrtc, the room host since #1838) refuses a
+        # clang older than 21.1 in its build.rs (_LIBCPP_CLANG_VER < 2101).
+        # ubuntu-24.04 ships clang 18, and this job stays on 24.04 for the
+        # glibc 2.39 floor, so clang 21 comes from apt.llvm.org. Import into a
+        # throwaway keyring, verify the published fingerprint, and export ONLY
+        # that fingerprint so no extra key in the bundle is trusted by apt.
+        run: |
+          set -euo pipefail
+          expected_fpr="6084F3CF814B57C1CF12EFD515CF4D18AF4F7421"
+          gnupg_home="$(mktemp -d "$RUNNER_TEMP/llvm-gpg.XXXXXX")"
+          chmod 700 "$gnupg_home"
+          trap 'rm -rf "$gnupg_home"' EXIT
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$gnupg_home/apt.llvm.org.asc"
+          GNUPGHOME="$gnupg_home" gpg --batch --import "$gnupg_home/apt.llvm.org.asc"
+          actual_fpr="$(GNUPGHOME="$gnupg_home" gpg --batch --with-colons --fingerprint "$expected_fpr" | awk -F: '$1 == "fpr" { print $10; exit }')"
+          test "$actual_fpr" = "$expected_fpr"
+          GNUPGHOME="$gnupg_home" gpg --batch --export "$expected_fpr" > "$gnupg_home/apt.llvm.org.gpg"
+          test -s "$gnupg_home/apt.llvm.org.gpg"
+          sudo install -D -m 0644 "$gnupg_home/apt.llvm.org.gpg" /etc/apt/keyrings/apt.llvm.org.gpg
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-toolchain-noble-21.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+          clang++-21 --version
       - name: Set up Rust
         if: ${{ env.BUILT_BY_RUN == '' }}
         uses: dtolnay/rust-toolchain@1.100.1
