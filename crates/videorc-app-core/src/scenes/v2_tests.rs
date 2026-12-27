@@ -1055,7 +1055,9 @@ fn by_id<'a>(library: &'a SceneLibrary, id: &str) -> &'a Scene {
 }
 
 /// Horizon shipped in 0.40.3 only: a scene saved with it opens with that
-/// look's stand-in, keeps everything else, and is written back with it.
+/// look's stand-in and keeps everything else. The stored scene stays as it
+/// was, so 0.40.3 still finds its Horizon, until someone changes the
+/// background.
 #[test]
 fn a_library_saved_with_horizon_opens_with_the_stand_ins() {
     let stored = |backgrounds: [(&str, &str); 2]| {
@@ -1080,15 +1082,35 @@ fn a_library_saved_with_horizon_opens_with_the_stand_ins() {
     let old = stored([("horizon", "orbit"), ("horizon", "coal-edge")]);
     let read = hydrate_scenes(Some(&old));
     assert_eq!(read.error, None);
-    let library = read.library.unwrap();
+    let mut library = read.library.unwrap();
     assert_eq!(
         library.scenes.len(),
         old["scenes"].as_array().unwrap().len()
     );
     let new = hydrated(&stored([("veils", "cold-veil"), ("veils", "ember")]));
     assert_eq!(library.scenes, new.scenes);
-    assert!(canonical_eq(&library.to_json(), &new.to_json()));
     assert_eq!(library.scenes[0].background["live"]["look"], "cold-veil");
+
+    let written = |library: &SceneLibrary, index: usize| {
+        library.to_json()["scenes"][index]["background"].clone()
+    };
+    for index in [0, 1] {
+        assert_eq!(
+            written(&library, index),
+            old["scenes"][index]["background"],
+            "nobody changed it"
+        );
+    }
+    library.scenes[0].background["dimPercent"] = json!(40);
+    let changed = written(&library, 0);
+    assert_eq!(changed["assetId"], "live-veils-cold-veil");
+    assert_eq!(changed["live"]["id"], "veils");
+    assert_eq!(changed["dimPercent"], 40);
+    assert_eq!(
+        written(&library, 1),
+        old["scenes"][1]["background"],
+        "the other scene stays as it was"
+    );
 }
 
 // Portrait camera plan: an old vertical scene holding the ignored

@@ -26,7 +26,8 @@ everyone, on macOS, Windows and Linux.
   Horizon was in 0.40.3 only. A scene that has it gets a stand-in when it is
   read and keeps its other settings: Orbit becomes Cold Veil, Coal Edge
   becomes Ember, Silver Line becomes Wisps (`currentPosterAssetId`,
-  `current_poster_asset_id`).
+  `current_poster_asset_id`). The native app leaves the stored scene as it was
+  until someone changes its background.
 - The animation starts on the frame the tile shows, so the first frame is
   the picture you clicked.
 
