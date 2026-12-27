@@ -432,8 +432,20 @@ pub enum DeviceStatus {
     PermissionRequired,
 }
 
+/// `session.start.ready` params.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartReadyParams {
+    /// Somebody pressed Record or Go Live and this start is waiting: a
+    /// performance check that runs is asked to end. Without it the question
+    /// only reads.
+    #[serde(default)]
+    pub start_pressed: bool,
+}
+
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session to end, and what to say if it never does.
+/// last session to end (or, for a press, the performance check), and what to
+/// say if it never does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStartReadiness {
@@ -3136,6 +3148,11 @@ pub struct PerformanceCheckState {
     pub result: Option<PerformanceCheckResult>,
     /// The stored result was measured on a different adapter/driver/FFmpeg.
     pub stale: bool,
+    /// The last check made way for a Record or Go Live before it had a
+    /// result: what it was asked, so the app runs it again later. Kept across
+    /// restarts, until a check finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unfinished: Option<PerformanceCheckRunParams>,
 }
 
 /// Which compositor rendered the active shared-compositor frame.

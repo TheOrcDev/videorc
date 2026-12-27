@@ -32,7 +32,7 @@ use videorc_protocol::{
     Device, DeviceKind, DeviceList, DeviceStatus, HealthEvent, HealthLevel,
     PreviewScreenSourceKind, PreviewScreenStartParams, PreviewScreenState, PreviewScreenStatus,
     RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStartReadiness,
-    SessionStopParams, StartSessionParams, ToolStatus,
+    SessionStartReadyParams, SessionStopParams, StartSessionParams, ToolStatus,
 };
 
 const WRITER: &str = "studio:test";
@@ -420,8 +420,15 @@ impl StudioBackend for Scripted {
         })
     }
 
-    async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
+    async fn session_start_ready(
+        &self,
+        params: SessionStartReadyParams,
+    ) -> Result<SessionStartReadiness, RpcError> {
         self.note("session.start.ready");
+        assert!(
+            params.start_pressed,
+            "only a press asks, and it says so: a performance check makes way"
+        );
         let gate = self.script.lock().unwrap().start_ready_gate.clone();
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
@@ -12547,6 +12554,31 @@ async fn record_during_performance_check_starts_cold_slow_camera_and_waits_for_f
         cam_pos < start_pos,
         "camera must start before session.start"
     );
+}
+
+/// A check that made way for a recording runs again by itself once the Studio
+/// has been idle for a while, once, and with what it was asked before.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_made_way_runs_again_when_the_studio_is_idle() {
+    let (backend, studio, _workspace) = launch_studio(screen_and_camera()).await;
+    backend.with(|script| {
+        script.performance_get = Some(json!({
+            "running": false,
+            "stale": false,
+            "unfinished": { "ceilingWidth": 1920, "ceilingHeight": 1080, "ceilingFps": 30 }
+        }));
+    });
+    let (_sender, events) = broadcast::channel(16);
+    studio.handle_event(ready()).await;
+    let driver = tokio::spawn(Arc::clone(&studio).drive(events));
+    tokio::time::sleep(std::time::Duration::from_secs(100)).await;
+    assert_eq!(backend.count("performance.check.run"), 0, "not at once");
+    tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+    assert_eq!(backend.count("performance.check.run"), 1);
+    // Refused or stopped again: not over and over.
+    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    assert_eq!(backend.count("performance.check.run"), 1);
+    driver.abort();
 }
 
 /// macOS AVFoundation returns `live` from `preview.camera.start` with

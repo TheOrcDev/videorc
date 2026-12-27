@@ -426,6 +426,7 @@ mod tests {
             running,
             result: None,
             stale: false,
+            unfinished: None,
         };
         let idle = PerformanceView::default();
         assert!(!bus_owns_microphone(false, false, &idle));

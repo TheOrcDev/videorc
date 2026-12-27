@@ -17,6 +17,7 @@
 //!   [`too_heavy_notice`] once per finished check, and the suggestion in
 //!   Recording → Output.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -27,6 +28,7 @@ use videorc_protocol::{
 };
 
 use super::capture_config;
+use super::clips_ring::StudioFacts;
 use super::families;
 use super::inspector::format_video_quality;
 use super::session::session_is_replay_only;
@@ -67,6 +69,62 @@ pub struct PerformanceView {
     pub progress: Option<PerformanceCheckProgress>,
     /// A check this app started is running: the ring and the preview wait.
     pub hold: bool,
+}
+
+/// How long the Studio stays idle before a check that made way for a
+/// recording runs again. Long enough that a second take, or a look at the
+/// first one, comes before it.
+const UNFINISHED_CHECK_IDLE: Duration = Duration::from_secs(120);
+
+/// When a check that made way for a Record or Go Live
+/// ([`PerformanceCheckState::unfinished`]) runs again: once the Studio has
+/// been idle for [`UNFINISHED_CHECK_IDLE`], after the session or after the
+/// next launch. One try each time, so a computer that stays busy is not asked
+/// over and over. Nothing else starts a check by itself (plan 212 D1): this
+/// only finishes one that was started.
+#[derive(Debug, Default)]
+pub(super) struct UnfinishedCheck {
+    pub(super) due: Option<Instant>,
+    tried: bool,
+}
+
+impl UnfinishedCheck {
+    /// Follows every publish. True when the driver's timer must look again.
+    pub(super) fn follow(
+        &mut self,
+        view: &PerformanceView,
+        facts: &StudioFacts,
+        connected: bool,
+        now: Instant,
+    ) -> bool {
+        let recording = !facts.recording_replay_only
+            && !matches!(
+                facts.recording_state,
+                RecordingState::Idle | RecordingState::Failed
+            );
+        if recording || facts.start_pending {
+            self.tried = false;
+        }
+        let wanted = view
+            .state
+            .as_ref()
+            .is_some_and(|state| !state.running && state.unfinished.is_some());
+        let idle = connected
+            && !recording
+            && !facts.start_pending
+            && !facts.stop_pending
+            && !facts.check_hold
+            && !facts.room_holds_camera;
+        if !wanted || !idle || self.tried {
+            self.due = None;
+            return false;
+        }
+        if self.due.is_some() {
+            return false;
+        }
+        self.due = Some(now + UNFINISHED_CHECK_IDLE);
+        true
+    }
 }
 
 /// How a given output stands against what this computer measured.
@@ -530,6 +588,36 @@ fn line_words(
 }
 
 impl<B: StudioBackend> Studio<B> {
+    /// `drive`'s timer fell due: the check that made way runs again, on its
+    /// own task.
+    pub(super) fn spawn_unfinished_check(self: &Arc<Self>) {
+        let params = {
+            let mut inner = self.lock();
+            inner.unfinished_check.due = None;
+            inner.unfinished_check.tried = true;
+            inner
+                .performance
+                .state
+                .as_ref()
+                .and_then(|state| state.unfinished.clone())
+        };
+        let Some(params) = params else {
+            return;
+        };
+        self.config
+            .logger
+            .info("[performance-check] running again the check that made way for a recording");
+        let studio = self.clone();
+        tokio::spawn(async move {
+            if let Err(message) = studio.run_performance_check(params).await {
+                studio
+                    .config
+                    .logger
+                    .info(format!("[performance-check] not run again: {message}"));
+            }
+        });
+    }
+
     /// `performance.check.get`, on every connection. An older backend has
     /// no such method: the line stays away.
     pub(super) async fn read_performance_check(&self, generation: u64) {
@@ -1693,5 +1781,88 @@ mod tests {
             too_heavy_entry(&chosen, &unmeasured),
             TooHeavyEntry::Unchanged
         );
+    }
+
+    #[test]
+    fn a_check_that_made_way_waits_for_an_idle_studio() {
+        let state = |unfinished: bool, running: bool| PerformanceView {
+            state: Some(PerformanceCheckState {
+                last_run_not_recorded: None,
+                running,
+                result: None,
+                stale: false,
+                unfinished: unfinished.then_some(PerformanceCheckRunParams {
+                    ceiling_width: 1920,
+                    ceiling_height: 1080,
+                    ceiling_fps: 30,
+                    separate_source_recordings: false,
+                }),
+            }),
+            ..PerformanceView::default()
+        };
+        let idle = StudioFacts {
+            recording_state: RecordingState::Idle,
+            recording_replay_only: false,
+            start_pending: false,
+            stop_pending: false,
+            layout_awaiting_proof: false,
+            check_hold: false,
+            room_holds_camera: false,
+            record_blocked: false,
+            wait: None,
+        };
+        let recording = StudioFacts {
+            recording_state: RecordingState::Recording,
+            ..idle.clone()
+        };
+        let now = Instant::now();
+        let due = Some(now + UNFINISHED_CHECK_IDLE);
+        let unfinished = state(true, false);
+        let mut check = UnfinishedCheck::default();
+
+        // Nothing to finish, the check still ends, no engine: no timer.
+        assert!(!check.follow(&state(false, false), &idle, true, now));
+        assert!(!check.follow(&state(true, true), &idle, true, now));
+        assert!(!check.follow(&unfinished, &idle, false, now));
+        assert_eq!(check.due, None);
+
+        // The recording it made way for, then idle. Clips are idle too.
+        assert!(!check.follow(&unfinished, &recording, true, now));
+        assert_eq!(check.due, None);
+        let clips = StudioFacts {
+            recording_replay_only: true,
+            ..recording.clone()
+        };
+        assert!(check.follow(&unfinished, &clips, true, now));
+        assert_eq!(check.due, due);
+        let later = now + Duration::from_secs(60);
+        assert!(!check.follow(&unfinished, &idle, true, later));
+        assert_eq!(check.due, due, "a publish in between does not push it back");
+
+        // A press takes the timer away; so do a room and another check.
+        for busy in [
+            StudioFacts {
+                start_pending: true,
+                ..idle.clone()
+            },
+            StudioFacts {
+                room_holds_camera: true,
+                ..idle.clone()
+            },
+            StudioFacts {
+                check_hold: true,
+                ..idle.clone()
+            },
+        ] {
+            check.follow(&unfinished, &idle, true, now);
+            assert!(!check.follow(&unfinished, &busy, true, now));
+            assert_eq!(check.due, None);
+        }
+
+        // One try, then again only after the next recording.
+        check.tried = true;
+        assert!(!check.follow(&unfinished, &idle, true, now));
+        assert!(!check.follow(&unfinished, &recording, true, now));
+        assert!(check.follow(&unfinished, &idle, true, now));
     }
 }

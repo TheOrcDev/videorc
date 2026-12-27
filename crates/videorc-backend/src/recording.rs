@@ -25664,18 +25664,26 @@ const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const LAST_SESSION_STILL_FINISHING: &str =
     "The last session is still finishing. Try again in a moment.";
 const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
+const PERFORMANCE_CHECK_STILL_ENDING: &str =
+    "The performance check is still ending. Try again in a moment.";
 
 /// How long the database may stay taken before a start counts it as held up:
 /// longer than any ordinary query, far shorter than a disk that stalls.
 const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
 
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session, or for Clips to come up first. The app asks this before it
-/// sends Record or Go Live, because a start holds back every command that
-/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
-/// answers. Only reads, and never waits for the disk itself.
+/// last session, for Clips to come up first, or for the performance check to
+/// end. The app asks this before it sends Record or Go Live, because a start
+/// holds back every command that arrives behind it (Hide screen, a takeover,
+/// a mute, its own Stop) until it answers. Never waits for the disk itself.
+///
+/// Only for a press (`start_pressed`) a running performance check is asked to
+/// end, and the start is not ready until it has. Left to `session.start`, the
+/// check went on through the app's wait and into its next rung, and Record
+/// met that one (2026-12-27). Any other caller only reads.
 pub(crate) async fn session_start_readiness(
     state: &AppState,
+    params: crate::protocol::SessionStartReadyParams,
 ) -> crate::protocol::SessionStartReadiness {
     let ending = match state.recording.lock().await.as_ref() {
         // Clips stopping: Record would wait for that stop to end.
@@ -25684,7 +25692,9 @@ pub(crate) async fn session_start_readiness(
     };
     // A start stores its Library row first, behind whatever holds the
     // database (the ended session's notes on a busy disk).
-    let message = if ending || database_is_held(state).await {
+    let message = if params.start_pressed && state.performance_check.makes_way() {
+        Some(PERFORMANCE_CHECK_STILL_ENDING)
+    } else if ending || database_is_held(state).await {
         Some(LAST_SESSION_STILL_FINISHING)
     } else if crate::replay_buffer::start_in_flight(state) {
         // The hand-over waits for that start to become its session.
@@ -44986,26 +44996,31 @@ mod tests {
         assert!(waited_from.elapsed() < Duration::from_millis(100));
     }
 
+    const PRESSED: crate::protocol::SessionStartReadyParams =
+        crate::protocol::SessionStartReadyParams {
+            start_pressed: true,
+        };
+
     /// 2026-12-22: a busy disk held a Clips stop for 9.5 s and Record gave up
     /// at 5. The app asks this until the last session has ended.
     #[tokio::test]
     async fn a_start_is_not_ready_while_the_last_session_ends_or_holds_the_database() {
         let state = test_state();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         state
             .capture_interruption
             .try_begin_session_start()
             .expect("idle admission")
             .commit();
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(
             waiting.message.as_deref(),
             Some(LAST_SESSION_STILL_FINISHING)
         );
         state.capture_interruption.capture_finished();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Its notes are still on their way to a slow disk.
         let (locked_sender, locked) = oneshot::channel();
@@ -45018,22 +45033,48 @@ mod tests {
         });
         locked.await.expect("the database is busy");
         let asked = Instant::now();
-        assert!(!session_start_readiness(&state).await.ready);
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
         assert!(
             asked.elapsed() < Duration::from_secs(1),
             "asking never waits"
         );
         release.send(()).expect("the writer still holds it");
         busy_disk.join().expect("the writer");
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Clips coming back on: the hand-over would wait for that start.
         let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
         drop(clips_starting);
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+    }
+
+    /// Signed 0.40.3 on a slow Windows PC, 2026-12-27: nothing asked the
+    /// check to end at the press, only when `session.start` arrived 8 s later.
+    #[tokio::test]
+    async fn only_a_press_ends_the_performance_check_and_waits_until_it_has() {
+        let state = test_state();
+        let running = crate::performance_check::test_running(&state);
+
+        let read = crate::protocol::SessionStartReadyParams::default();
+        assert!(session_start_readiness(&state, read).await.ready);
+        assert!(
+            !crate::performance_check::test_cancelled(&state),
+            "asking without a press leaves the check alone"
+        );
+
+        let waiting = session_start_readiness(&state, PRESSED).await;
+        assert!(!waiting.ready);
+        assert_eq!(
+            waiting.message.as_deref(),
+            Some(PERFORMANCE_CHECK_STILL_ENDING)
+        );
+        assert!(crate::performance_check::test_cancelled(&state));
+
+        drop(running);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
     }
 
     /// Stop on a Clips-only session while another write holds the database, as
@@ -66267,6 +66308,7 @@ mod low_end_windows_recording_tests {
             running: false,
             result,
             stale,
+            unfinished: None,
         };
         assert_eq!(performance_check_software_cap(&state(None, false)), None);
         // The tester's laptop: 1080p failed to start, 720p failed, 540p passed.

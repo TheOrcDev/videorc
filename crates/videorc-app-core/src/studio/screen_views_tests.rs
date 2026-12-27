@@ -563,6 +563,7 @@ fn the_hold_line_shows_only_while_the_check_runs_and_names_its_rung() {
         running,
         result: None,
         stale: false,
+        unfinished: None,
     };
     let progress = |index: u32, count: u32| -> PerformanceCheckProgress {
         serde_json::from_value(json!({
