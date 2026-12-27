@@ -1,199 +1,56 @@
-# Trial, never merged: does the no-copy flag end the wait? The same small C program, only the cases that need it.
-# No checkout, no app, no build of it: one small C program. Log and artifact hold counts and times only.
+# Trial, never merged: the 12 new live background looks (Night Lights out, lighter drawings) (#3561) on a hosted Mac's Metal: the golden pictures, then the cost of every look.
 name: Trial Mac native repeat
 on:
   push:
     branches: [trial/main-mac-native-repeat]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  measure:
+  metal:
     runs-on: macos-15
-    timeout-minutes: 15
+    timeout-minutes: 150
     steps:
-      - name: Measure
+      - uses: actions/checkout@v4
+        with: { ref: 1188ecbbde14fb06b90319cb68a2dfe7db30ee87 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: CI-only fast backend build profile
+        # Written to CARGO_HOME (not the repo) so it also covers the dev app's
+        # own `cargo run` in the sentinel. Release builds are untouched.
         run: |
-          set +e -u
-          cd "$RUNNER_TEMP" || exit 1
-          S="${SCALE:-1}"; N=$(( 300 / S )); KNOWN=/usr/bin/true; LSOF=/usr/sbin/lsof; [ -x "$LSOF" ] || LSOF=""
-          cat > pipewait.c <<'C'
-          // How long does a pipe's reader wait for its end while other programs keep starting? Prints counts and times only.
-          #include <errno.h>
-          #include <fcntl.h>
-          #include <pthread.h>
-          #include <signal.h>
-          #include <spawn.h>
-          #include <stdatomic.h>
-          #include <stdbool.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <sys/stat.h>
-          #include <sys/wait.h>
-          #include <time.h>
-          #include <unistd.h>
-          extern char **environ;
-          #ifdef __APPLE__
-          #define NO_COPY 0x08000000 /* O_CLOFORK: in the kernel, but not in this header */
-          #else
-          #define NO_COPY 0
-          #endif
-          #define PIPES 4
-          #define MAX_ROUNDS 400000
-          #define MAX_STARTS 200000
-          #define STUCK_MS 30000
-          static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
-          static void nap(double ms) { struct timespec t = {(time_t)(ms / 1e3), (long)((ms - 1e3 * (time_t)(ms / 1e3)) * 1e6)}; nanosleep(&t, NULL); }
-          typedef struct { double a, b; } Span;
-          static Span *rounds, *starts;
-          static atomic_int nrounds, nstarts, nextprog, failed, starters_left;
-          static atomic_bool stop;
-          static _Atomic double closing[PIPES];
-          static const char *dir, *name, *prog;
-          static int programs, flags = O_CLOEXEC;
+          mkdir -p "$HOME/.cargo"
+          cat >> "$HOME/.cargo/config.toml" <<'TOML'
+          [profile.dev]
+          debug = "line-tables-only"
+          [profile.dev.package.videorc-backend]
+          opt-level = 0
+          TOML
+          cat "$HOME/.cargo/config.toml"
+          # At opt-level 0 the RPC dispatcher's unoptimized frame alone
+          # outgrows the 2 MiB default thread stack, so every test that calls
+          # it (and the sentinel backend's tokio workers) overflows. Give
+          # those threads the 8 MiB the macOS backend thread already gets
+          # (BACKEND_THREAD_STACK_BYTES); opt-level 2 builds need ~256 KiB.
+          echo "RUST_MIN_STACK=8388608" >> "$GITHUB_ENV"
 
-          static void *reader(void *p) {
-            int fd = open(p, O_RDONLY | O_CLOEXEC); char buf[64]; double *at = malloc(sizeof *at);
-            if (fd < 0) { *at = -1; return at; }
-            for (;;) { ssize_t n = read(fd, buf, sizeof buf); if (n == 0 || (n < 0 && errno != EINTR)) break; }
-            *at = now(); close(fd); return at;
-          }
-          static int writer(const char *path) {
-            int fd; while ((fd = open(path, O_WRONLY | O_NONBLOCK | flags)) < 0) { if (errno != ENXIO) return -1; nap(0.05); }
-            return write(fd, "12345678", 8) == 8 ? fd : -1;
-          }
-          static void *pipes(void *arg) {
-            int me = (int)(long)arg; unsigned seed = 77 + me; char path[512];
-            while (!stop) {
-              static atomic_int serial; snprintf(path, sizeof path, "%s/p%d", dir, serial++);
-              pthread_t t; if (mkfifo(path, 0600) || pthread_create(&t, NULL, reader, path)) { failed++; return NULL; }
-              int fd = writer(path); if (fd < 0) { failed++; return NULL; }
-              nap((rand_r(&seed) % 2000) / 1e3);
-              double a = now(); closing[me] = a; close(fd);
-              double *b; pthread_join(t, (void **)&b); closing[me] = 0; unlink(path);
-              int i = nrounds++; if (i < MAX_ROUNDS) rounds[i] = (Span){a, *b}; else stop = true;
-              free(b);
-            }
-            return NULL;
-          }
-          static void *starter(void *x) {
-            (void)x; char path[512];
-            while (!stop) {
-              int k = nextprog++;
-              if (programs) { if (k >= programs) break; snprintf(path, sizeof path, "%s/%d", prog, k); } else snprintf(path, sizeof path, "%s", prog);
-              char *argv[] = {path, NULL}; pid_t pid; double a = now();
-              if (posix_spawn(&pid, path, NULL, NULL, argv, environ)) { failed++; continue; }
-              double b = now(); int s; if (waitpid(pid, &s, 0) != pid || s) failed++;
-              int i = nstarts++; if (i < MAX_STARTS) starts[i] = (Span){a, b}; else stop = true;
-            }
-            if (--starters_left == 0) stop = true;
-            return NULL;
-          }
-          static void *spin(void *x) { (void)x; while (!stop) atomic_thread_fence(memory_order_seq_cst); return NULL; }
-          static int cmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return (x > y) - (x < y); }
-          static void spread(const char *what, Span *s, int n) {
-            double *d = malloc(sizeof *d * (n + 1)); int over[5] = {0}; const double lim[5] = {1, 10, 100, 1000, 5000};
-            for (int i = 0; i < n; i++) { d[i] = s[i].b - s[i].a; for (int k = 0; k < 5; k++) over[k] += d[i] > lim[k]; }
-            double first = n ? d[0] : 0; qsort(d, n, sizeof *d, cmp);
-          #define Q(q) (n ? d[(int)((n - 1) * (q))] : 0)
-            printf(",\"%s\":{\"count\":%d,\"first_ms\":%.2f,\"p50_ms\":%.3f,\"p99_ms\":%.2f,\"p999_ms\":%.2f,\"max_ms\":%.2f,\"over_1_10_100_1000_5000_ms\":[%d,%d,%d,%d,%d]}", what, n, first, Q(.5), Q(.99), Q(.999), Q(1.0), over[0], over[1], over[2], over[3], over[4]);
-            free(d);
-          }
-          static void report(int stuck) {
-            int n = nrounds < MAX_ROUNDS ? nrounds : MAX_ROUNDS, m = nstarts < MAX_STARTS ? nstarts : MAX_STARTS, late = 0, during = 0, with = 0;
-            for (int i = 0; i < n; i++) {
-              if (rounds[i].b - rounds[i].a <= 10) continue;
-              late++; bool any = false, match = false;
-              for (int k = 0; k < m; k++) if (starts[k].a < rounds[i].a && starts[k].b > rounds[i].a) { any = true; double gap = starts[k].b - rounds[i].b; if (gap > -1 && gap < 3) match = true; }
-              during += any; with += match;
-            }
-            printf("{\"case\":\"%s\"", name); spread("reader_wait", rounds, n); spread("start", starts, m);
-            printf(",\"waits_over_10_ms\":{\"count\":%d,\"a_start_was_running_at_close\":%d,\"ended_together_with_that_start\":%d},\"stuck_over_30_s\":%d,\"errors\":%d}\n", late, during, with, stuck, (int)failed); fflush(stdout);
-          }
-          static void *watch(void *x) {
-            (void)x; for (;;) { nap(200); for (int i = 0; i < PIPES; i++) { double a = closing[i]; if (a > 0 && now() - a > STUCK_MS) { report(1); _exit(0); } } }
-          }
-          static int run(int seconds, int nstarters, int busy) {
-            pthread_t t[PIPES], w, x; rounds = calloc(MAX_ROUNDS, sizeof *rounds); starts = calloc(MAX_STARTS, sizeof *starts);
-            starters_left = nstarters; pthread_create(&w, NULL, watch, NULL);
-            for (int i = 0; i < busy; i++) pthread_create(&x, NULL, spin, NULL);
-            for (long i = 0; i < PIPES; i++) pthread_create(&t[i], NULL, pipes, (void *)i);
-            pthread_t s[16]; for (int i = 0; i < nstarters; i++) pthread_create(&s[i], NULL, starter, NULL);
-            double end = now() + seconds * 1e3; while (!stop && now() < end) nap(20);
-            stop = true;
-            for (int i = 0; i < PIPES; i++) pthread_join(t[i], NULL);
-            for (int i = 0; i < nstarters; i++) pthread_join(s[i], NULL);
-            report(0); return failed ? 1 : 0;
-          }
-          // One child held in the middle of its start on purpose: its first step opens a gate nobody has opened yet.
-          static char gate[512]; static pid_t held_pid; static double held_done; static int held_error;
-          static void *held_start(void *x) {
-            (void)x; posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa); posix_spawn_file_actions_addopen(&fa, 0, gate, O_RDONLY, 0);
-            char *argv[] = {(char *)prog, NULL}; held_error = posix_spawn(&held_pid, prog, &fa, NULL, argv, environ); held_done = now(); return NULL;
-          }
-          static int held(const char *lsof) {
-            char path[512], out[512], real[1024], line[4096], uid[32]; pthread_t r, h; struct stat st;
-            snprintf(path, sizeof path, "%s/held%d", dir, flags != O_CLOEXEC); snprintf(gate, sizeof gate, "%s/gate%d", dir, flags != O_CLOEXEC); snprintf(out, sizeof out, "%s/open", dir);
-            if (mkfifo(path, 0600) || mkfifo(gate, 0600) || stat(path, &st) || !realpath(path, real)) return 1;
-            pthread_create(&r, NULL, reader, path); int fd = writer(path); if (fd < 0) return 1;
-            pthread_create(&h, NULL, held_start, NULL); nap(300);
-            double a = now(); close(fd); nap(200);
-            double la = now(), lb = la; int code = -1, ended = 0; pid_t pid = 0;
-            if (*lsof) {
-              snprintf(uid, sizeof uid, "%d", (int)getuid());
-              char *argv[] = {(char *)lsof, "-n", "-P", "-w", "-u", uid, "-F", "pcfatDin", NULL}; posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-              posix_spawn_file_actions_addopen(&fa, 1, out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-              if (!posix_spawn(&pid, lsof, &fa, NULL, argv, environ)) { int s; while (!(ended = waitpid(pid, &s, WNOHANG) == pid) && now() - la < 15000) nap(5); if (ended) code = WIFEXITED(s) ? WEXITSTATUS(s) : -2; else kill(pid, SIGKILL); }
-              lb = now();
-            }
-            while (now() - a < 2000) nap(5);
-            double opened = now(); int g; while ((g = open(gate, O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && now() - opened < 10000) nap(1);
-            double *b; pthread_join(h, NULL); pthread_join(r, (void **)&b); if (g >= 0) close(g);
-            int s; if (!held_error) waitpid(held_pid, &s, 0);
-            // Count the rows of this pipe; write access only. Nothing of them is printed.
-            int own = 0, child = 0, other = 0, listed = 0, byname = 0, samecmd = 0; FILE *f = *lsof ? fopen(out, "r") : NULL; long p = 0; char owncmd[256] = "", cmd[256] = "", acc = ' ', dev[64] = ""; unsigned long ino = 0;
-            for (int pass = 0; f && pass < 2; pass++) { rewind(f); while (fgets(line, sizeof line, f)) {
-              line[strcspn(line, "\n")] = 0; char *v = line + 1;
-              if (*line == 'p') { p = atol(v); listed |= pass && p == held_pid; } else if (*line == 'c') { snprintf(cmd, sizeof cmd, "%s", v); if (p == getpid()) strcpy(owncmd, cmd); }
-              else if (*line == 'f') { acc = ' '; ino = 0; dev[0] = 0; } else if (*line == 'a') acc = *v; else if (*line == 'i') ino = strtoul(v, NULL, 10); else if (*line == 'D') snprintf(dev, sizeof dev, "%s", v);
-              else if (*line == 'n' && pass && (acc == 'w' || acc == 'u')) { bool named = !strcmp(v, real); if (named || (ino && ino == (unsigned long)st.st_ino && strtoul(dev, NULL, 16) == (unsigned long)(unsigned)st.st_dev)) { if (p == getpid()) own++; else if (p == held_pid) { child++; byname += named; samecmd += !strcmp(cmd, owncmd); } else other++; } }
-            } }
-            if (f) { fclose(f); unlink(out); }
-            printf("{\"case\":\"%s\",\"child_held_ms\":%.0f,\"reader_wait_ms\":%.2f,\"reader_ended_before_release\":%s,\"start_returned_after_reader_ended_ms\":%.2f,\"start_error\":%d,\"open_files_tool\":{\"ran\":%s,\"exit\":%d,\"ms\":%.0f,\"lists_the_starting_child\":%s,\"write_ends\":{\"starting_child\":%d,\"our_process\":%d,\"others\":%d},\"child_row_has_the_pipes_name\":%s,\"child_still_has_our_name\":%s}}\n",
-                   name, opened - a + 300, *b - a, *b < opened ? "true" : "false", held_done - *b, held_error, ended ? "true" : "false", code, lb - la, listed ? "true" : "false", child, own, other, byname ? "true" : "false", samecmd ? "true" : "false");
-            return held_error != 0 || g < 0;
-          }
-          int main(int c, char **v) {
-            // case, folder, copy|nocopy, then: run <seconds> <starters> <busy threads> <program or folder> <number of programs> | held <program> <lsof or "">
-            if (c < 7) return 2;
-            signal(SIGPIPE, SIG_IGN); name = v[1]; dir = v[2];
-            if (!strcmp(v[3], "nocopy")) { if (!NO_COPY) { printf("{\"case\":\"%s\",\"not_supported_here\":true}\n", name); return 0; } flags |= NO_COPY; }
-            if (!strcmp(v[4], "held")) { prog = v[5]; return held(v[6]); }
-            if (c < 10) return 2;
-            prog = v[8]; programs = atoi(v[9]); return run(atoi(v[5]), atoi(v[6]), atoi(v[7]));
-          }
-          C
-          cc -O2 -std=gnu11 -pthread -o pipewait pipewait.c || exit 1
-          mkdir work
-          CPUS=$(getconf _NPROCESSORS_ONLN); echo "processors: $CPUS"
-          one() { perl -e 'alarm 150; exec @ARGV or exit 1' ./pipewait "$@" 2>/dev/null | tee -a numbers.jsonl; }
-          one known_program_busy         work copy   run $((30 / S)) 2 $((CPUS * 2)) "$KNOWN" 0
-          one known_program_busy_no_copy work nocopy run $((30 / S)) 2 $((CPUS * 2)) "$KNOWN" 0
-          one no_starts_busy             work copy   run $((15 / S)) 0 $((CPUS * 2)) - 0
-          one held_start                 work copy   held "$KNOWN" "$LSOF"
-          one held_start_no_copy         work nocopy held "$KNOWN" "$LSOF"
-          # Green only when everything was measured; how long the reader waited does not matter for that.
-          python3 -I - <<'P'
-          import json
-          rows = [json.loads(l) for l in open('numbers.jsonl')]
-          bad = [r['case'] for r in rows if r.get('errors') or r.get('start_error') or r.get('not_supported_here') or ('reader_wait' in r and r['reader_wait']['count'] < 100)]
-          print('cases measured:', len(rows), 'of 5; not good:', bad)
-          raise SystemExit(bool(bad) or len(rows) != 5)
-          P
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: pipe-wait-numbers
-          path: ${{ runner.temp }}/numbers.jsonl
-          if-no-files-found: warn
-          retention-days: 3
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: rust, save-if: false }
+      - name: Compile
+        timeout-minutes: 90
+        run: cargo test -p videorc-backend --bin videorc-backend --no-run
+      - name: Golden pictures on Metal
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --nocapture --test-threads=1 live_background::metal::tests::golden_grids_match live_background::metal::tests::light_formats 2>&1 | tee golden.txt | grep -E 'device|golden|skipping|test result|panicked|FAILED' 
+          if grep -q "skipping: no Metal" golden.txt; then echo "no Metal here"; exit 1; fi
+          grep -q 'golden_grids_match_the_glsl_reference' golden.txt
+      - name: Every background test (loops, sizes, scratch)
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --test-threads=2 live_background:: 2>&1 | tee bgtests.txt | grep -E 'FAILED|panicked|left:|right:|test result'
+      - name: Cost of every look
+        if: ${{ !cancelled() }}
+        timeout-minutes: 40
+        run: |
+          set -o pipefail
+          cargo test -p videorc-backend --bin videorc-backend -- --nocapture --test-threads=1 live_background::metal::tests::live_frame_gpu_times 2>&1 | tail -400
