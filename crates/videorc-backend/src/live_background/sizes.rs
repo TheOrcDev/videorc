@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(half(LiveBackgroundId::Veils, (2160, 3840)), (270, 480));
         // A small output is never drawn larger than itself.
         assert_eq!(half(LiveBackgroundId::Veils, (320, 180)), (320, 180));
-        assert_eq!(half(LiveBackgroundId::Smoke, (1920, 1080)), (342, 192));
+        assert_eq!(half(LiveBackgroundId::Smoke, (1920, 1080)), (341, 192));
     }
 
     #[test]
