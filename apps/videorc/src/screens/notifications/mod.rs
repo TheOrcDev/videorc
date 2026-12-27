@@ -695,11 +695,12 @@ impl Hub {
         })
         .detach();
     }
-    /// The last update did not install (Windows, W118): its bell entry.
-    #[cfg(any(target_os = "windows", test))]
+    /// The last update did not install (Windows and macOS, W118): its bell
+    /// entry.
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
     pub fn update_not_installed(
         &mut self,
-        failed: &videorc_app_core::updater::rules::windows_install::FailedUpdate,
+        failed: &videorc_app_core::updater::rules::kept::FailedUpdate,
         cx: &mut Context<Self>,
     ) {
         self.store
