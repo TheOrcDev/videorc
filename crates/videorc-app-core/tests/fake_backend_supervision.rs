@@ -59,7 +59,9 @@ case "$1" in
   crash-once)
     if [ ! -e "$FAKE_STATE/crashed" ]; then
       : > "$FAKE_STATE/crashed"
-      sleep 0.3
+      # The test says when: a fixed time is over before a busy machine has
+      # recorded this generation and called it ready.
+      while [ ! -e "$FAKE_STATE/crash-now" ]; do sleep 0.05; done
       exit 3
     fi
     ;;
@@ -618,6 +620,8 @@ async fn a_crash_restarts_and_clears_the_dead_generation_from_the_ledger() {
         .await
         .unwrap();
     let first_pids = fake.ledger_pids();
+    assert!(first_pids.contains(&first.pid), "{first_pids:?}");
+    std::fs::write(fake.dir.path().join("crash-now"), b"").unwrap();
     let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the restart", |s| {
         matches!(s, BackendState::Restarting { .. })
     })
