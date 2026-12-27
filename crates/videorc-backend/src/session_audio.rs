@@ -11373,8 +11373,7 @@ mod tests {
             .context("Microphone opening failed");
         let refused = prepare_initial_backup(id, "/no/ffmpeg".into(), &failed, Duration::ZERO)
             .await
-            .err()
-            .expect("refused");
+            .expect_err("refused");
         assert!(refused.to_string().contains("still holds"), "{refused:#}");
     }
 
