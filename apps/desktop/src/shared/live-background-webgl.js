@@ -14,8 +14,8 @@
  * mipmapped half-float field, Dither's cell field (fetched by texel),
  * Ferrofluid's grid and bound, and Ghost Fibers' scene and bloom chain.
  *
- * The shaders are ported from React Bits by David Haz (https://reactbits.dev)
- * and used in Videorc with the author's permission.
+ * Silk to Ghost Fibers are ported from React Bits by David Haz
+ * (https://reactbits.dev) and used in Videorc with the author's permission.
  *
  * Usage:
  *   const runner = VideorcLiveBackground.create(gl, renderJson)
@@ -46,7 +46,7 @@
     )
   }
 
-  /** The backgrounds this runner draws: all ten since plan 194 S5. */
+  /** The backgrounds this runner draws. */
   var RUNNABLE = {
     silk: true,
     'side-rays': true,
@@ -57,7 +57,11 @@
     'color-bends': true,
     dither: true,
     ferrofluid: true,
-    'ghost-fibers': true
+    'ghost-fibers': true,
+    horizon: true,
+    smoke: true,
+    topography: true,
+    'dot-field': true
   }
 
   function roundHalfUp(value) {
@@ -69,9 +73,9 @@
     var background = findBackground(render, id)
     var width = Math.max(1, output[0])
     var height = Math.max(1, output[1])
-    var maxShortSide = id === 'ferrofluid' ? render.ferrofluidMaxShortSide : render.softMaxShortSide
-    var scale =
-      background && background.soft ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
+    // null draws at full size.
+    var maxShortSide = background && background.maxShortSide
+    var scale = maxShortSide ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
     if (level === 'half') scale *= 0.5
     return [Math.max(16, roundHalfUp(width * scale)), Math.max(16, roundHalfUp(height * scale))]
   }
@@ -208,12 +212,19 @@
     throw new Error('live background ' + background.id + ' has no pass ' + key)
   }
 
+  /** Mirrors `looks::wrapped_phase`: a looping look's phase stays inside its loop. */
+  function wrappedPhase(look, phase) {
+    if (!look.period) return phase
+    var wrapped = phase - Math.floor(phase / look.period) * look.period
+    return wrapped < look.period ? wrapped : 0
+  }
+
   /** Mirrors `looks::uniforms`: two shared vec4s then the look's statics, flattened. */
   function packUniforms(look, target, view, phase, dim) {
     var out = new Float32Array(8 + look.statics.length * 4)
     out[0] = target[0]
     out[1] = target[1]
-    out[2] = phase
+    out[2] = wrappedPhase(look, phase)
     out[3] = Math.max(1, Math.min(view[0], view[1])) / 1080
     out[4] = view[0]
     out[5] = view[1]

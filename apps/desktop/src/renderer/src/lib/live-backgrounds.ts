@@ -1,6 +1,6 @@
 // Live backgrounds in Assets (plans 190 S8 and 194 S6): names, looks,
 // thumbnails and the words for a still frame. Lazy: only the Assets page
-// imports this module, so the catalogue and the thirty thumbnails stay out of
+// imports this module, so the catalogue and the thumbnails stay out of
 // the eager bundle. The eager registry (`background-assets.ts`) knows ids and
 // default looks only.
 
@@ -13,12 +13,18 @@ import colorBendsOcean from '../assets/backgrounds/live-thumbs/live-color-bends-
 import ditherAmber from '../assets/backgrounds/live-thumbs/live-dither-amber.webp'
 import ditherBlueprint from '../assets/backgrounds/live-thumbs/live-dither-blueprint.webp'
 import ditherClassic from '../assets/backgrounds/live-thumbs/live-dither-classic.webp'
+import dotFieldDrumSkin from '../assets/backgrounds/live-thumbs/live-dot-field-drum-skin.webp'
+import dotFieldNightRelief from '../assets/backgrounds/live-thumbs/live-dot-field-night-relief.webp'
+import dotFieldReeds from '../assets/backgrounds/live-thumbs/live-dot-field-reeds.webp'
 import ferrofluidEmber from '../assets/backgrounds/live-thumbs/live-ferrofluid-ember.webp'
 import ferrofluidFrost from '../assets/backgrounds/live-thumbs/live-ferrofluid-frost.webp'
 import ferrofluidStudio from '../assets/backgrounds/live-thumbs/live-ferrofluid-studio.webp'
 import ghostFibersEmber from '../assets/backgrounds/live-thumbs/live-ghost-fibers-ember.webp'
 import ghostFibersFiber from '../assets/backgrounds/live-thumbs/live-ghost-fibers-fiber.webp'
 import ghostFibersViolet from '../assets/backgrounds/live-thumbs/live-ghost-fibers-violet.webp'
+import horizonCoalEdge from '../assets/backgrounds/live-thumbs/live-horizon-coal-edge.webp'
+import horizonOrbit from '../assets/backgrounds/live-thumbs/live-horizon-orbit.webp'
+import horizonSilverLine from '../assets/backgrounds/live-thumbs/live-horizon-silver-line.webp'
 import lineWavesAurora from '../assets/backgrounds/live-thumbs/live-line-waves-aurora.webp'
 import lineWavesGold from '../assets/backgrounds/live-thumbs/live-line-waves-gold.webp'
 import lineWavesSilk from '../assets/backgrounds/live-thumbs/live-line-waves-silk.webp'
@@ -34,6 +40,12 @@ import sideRaysSunbeam from '../assets/backgrounds/live-thumbs/live-side-rays-su
 import silkChampagne from '../assets/backgrounds/live-thumbs/live-silk-champagne.webp'
 import silkMidnight from '../assets/backgrounds/live-thumbs/live-silk-midnight.webp'
 import silkSatin from '../assets/backgrounds/live-thumbs/live-silk-satin.webp'
+import smokeIncense from '../assets/backgrounds/live-thumbs/live-smoke-incense.webp'
+import smokeLowFog from '../assets/backgrounds/live-thumbs/live-smoke-low-fog.webp'
+import smokeWisps from '../assets/backgrounds/live-thumbs/live-smoke-wisps.webp'
+import topographyGraphite from '../assets/backgrounds/live-thumbs/live-topography-graphite.webp'
+import topographyGuideGlow from '../assets/backgrounds/live-thumbs/live-topography-guide-glow.webp'
+import topographyNightLines from '../assets/backgrounds/live-thumbs/live-topography-night-lines.webp'
 
 import type { LiveBackgroundStillReason } from '@/lib/backend'
 import {
@@ -85,19 +97,34 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-ferrofluid-frost': ferrofluidFrost,
   'live-ghost-fibers-violet': ghostFibersViolet,
   'live-ghost-fibers-fiber': ghostFibersFiber,
-  'live-ghost-fibers-ember': ghostFibersEmber
+  'live-ghost-fibers-ember': ghostFibersEmber,
+  'live-horizon-silver-line': horizonSilverLine,
+  'live-horizon-orbit': horizonOrbit,
+  'live-horizon-coal-edge': horizonCoalEdge,
+  'live-smoke-wisps': smokeWisps,
+  'live-smoke-low-fog': smokeLowFog,
+  'live-smoke-incense': smokeIncense,
+  'live-topography-night-lines': topographyNightLines,
+  'live-topography-guide-glow': topographyGuideGlow,
+  'live-topography-graphite': topographyGraphite,
+  'live-dot-field-night-relief': dotFieldNightRelief,
+  'live-dot-field-reeds': dotFieldReeds,
+  'live-dot-field-drum-skin': dotFieldDrumSkin
 }
 
 /**
  * The live backgrounds Assets offers: those with a bundled thumbnail for
- * every look, in catalogue order. All ten have them (plan 194 S6); a
- * background added to the catalogue without its pictures stays out of the
- * Live group, so a tile without a picture is never shown.
+ * every look, in catalogue order. All have them; a background added to the
+ * catalogue without its pictures stays out of the Live group, so a tile
+ * without a picture is never shown.
  */
 export const LIVE_BACKGROUND_OFFERED: readonly LiveBackgroundEntry[] =
   LIVE_BACKGROUND_CATALOG.filter((entry) =>
     entry.looks.every((look) => livePosterAssetId(entry.id, look.id) in LIVE_BACKGROUND_THUMBNAILS)
   )
+
+/** What first-run setup offers: the first ten, so its picker keeps three rows. */
+export const LIVE_BACKGROUND_SETUP = LIVE_BACKGROUND_OFFERED.slice(0, 10)
 
 /**
  * The look this build shows for a stored look id: the look itself, or the

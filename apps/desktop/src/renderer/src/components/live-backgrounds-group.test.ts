@@ -22,7 +22,7 @@ import { AssetsTab } from '@/components/tabs/assets-tab'
 import { uiSettingsStorage } from '@/lib/ui-settings-storage'
 
 // Plan 190 S8: Assets → Backgrounds → Live. Built-in tiles above the
-// pictures (ten since plan 194, in two rows of five where five fit); a click
+// pictures (in rows of five where five fit); a click
 // toggles one on the scene; Adjust style holds Look, Motion, Visibility and
 // Dim, and says why a still frame shows.
 
@@ -97,7 +97,7 @@ async function openStyle(name: string): Promise<void> {
 }
 
 describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
-  it("shows the ten live tiles above the pictures, each with its current look's thumbnail", async () => {
+  it("shows the live tiles above the pictures, each with its current look's thumbnail", async () => {
     const registry = setLiveBackgroundSettings(createDefaultRegistry(), 'silk', {
       look: 'midnight'
     })
@@ -114,7 +114,11 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
       'color-bends',
       'dither',
       'ferrofluid',
-      'ghost-fibers'
+      'ghost-fibers',
+      'horizon',
+      'smoke',
+      'topography',
+      'dot-field'
     ])
     const thumbnail = (id: string): string =>
       liveTile(id).querySelector('img')?.getAttribute('src') ?? ''
@@ -149,7 +153,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
     )
   })
 
-  it("lays the ten out on the pictures' grid: rows of five where five fit (plan 194 S7)", async () => {
+  it("lays them out on the pictures' grid: rows of five where five fit (plan 194 S7)", async () => {
     await renderAssets()
     const liveGrid = document.querySelector<HTMLElement>('[data-videorc-live-backgrounds] > .grid')!
     const imageGrid = document.querySelector<HTMLElement>(
@@ -157,7 +161,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
     )!
     // happy-dom has no layout: pin the track recipe, which caps a row at five
     // (a track is at least a fifth of the row) and wraps narrower panes.
-    expect(liveGrid.children).toHaveLength(10)
+    expect(liveGrid.children).toHaveLength(14)
     expect(liveGrid.className).toContain(
       '[grid-template-columns:repeat(auto-fill,minmax(max(11rem,calc((100%_-_3rem)/5_-_1px)),1fr))]'
     )
