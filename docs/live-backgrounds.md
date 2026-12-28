@@ -1,13 +1,13 @@
 # Live backgrounds
 
 A live background is an animated background behind your screen and camera
-(plan 190). Eighteen ship. Ten are from React Bits by David Haz: **Silk**,
+(plan 190). Nineteen ship. Ten are from React Bits by David Haz: **Silk**,
 **Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
 190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
-Fibers** (plan 194). Eight are looped designs: **Veils**, **Smoke**,
+Fibers** (plan 194). Nine are looped designs: **Veils**, **Smoke**,
 **Topography** and **Dot Field** with three looks each, and **Pixel Valley**,
-**Rainy Window**, **Canyon** and **Frost** with one. They are free for
-everyone, on macOS, Windows and Linux.
+**Rainy Window**, **Canyon**, **Cloudbank** and **Frost** with one. They are
+free for everyone, on macOS, Windows and Linux.
 
 ## Using them
 
@@ -51,6 +51,7 @@ everyone, on macOS, Windows and Linux.
 | Pixel Valley  | Dusk                              |
 | Rainy Window  | Evening                           |
 | Canyon        | Sandstone                         |
+| Cloudbank     | Storm Light                       |
 | Frost         | Blue Ice                          |
 
 ## Where it moves, and where it shows a still
@@ -221,8 +222,8 @@ With one on, measured on an Apple M4 (plan 190 "Measured cost", plan 194
   - 0–2 MB for Silk, Side Rays, Liquid Chrome, Line Waves, Color Bends,
     Dither (at 1080p) and Ferrofluid;
   - about 7 MB for Beams, 13 MB for Plasma Wave and 22 MB for Ghost Fibers;
-  - by their sizes 4 MB for Canyon and 15 MB for Frost, most of it pictures
-    that are drawn once and kept.
+  - by their sizes 4 MB for Canyon, 35 MB for Cloudbank and 15 MB for Frost,
+    most of it pictures that are drawn once and kept.
 
 ### The budget guard
 
@@ -265,9 +266,8 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   - `max_short_side`: the longest short side each background renders at, above
     which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
     is the costliest; owner call, plan 194), 432 for Veils, 384 for
-    Smoke, 648 for Canyon, 864 for Frost, 960 for Rainy Window, 1152 for
-    Topography and Dot Field. Line Waves, Dither and Pixel Valley always
-    render at full size;
+    Smoke, 648 for Canyon and Cloudbank, 864 for Frost, 960 for Rainy Window,
+    1152 for Topography and Dot Field. Line Waves, Dither and Pixel Valley always render at full size;
   - `min_half_short_side`: where the guard's Half level stops. Veils stays at
     270, because half its size shows steps on its bright edges;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
@@ -275,7 +275,7 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 - `looks.rs` again, `period`: a looped design repeats after this many seconds
   without a seam, and its phase is wrapped into one loop before it becomes a
   32-bit float, so its fine steps stay even after a day. 0 never repeats.
-- `steps.rs`: Canyon and Frost draw a list of steps, each a
+- `steps.rs`: Canyon, Cloudbank and Frost draw a list of steps, each a
   full-screen pass into its own half-float picture, then the live frame. A
   **kept** step holds what never moves: the light in the canyon and the shape of
   its walls, and the fibres of the paper.
@@ -311,6 +311,12 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   out from the frame before. Here it only ever moves straight away from its drop,
   so a pixel walks back along that line to where its ink came from, and how much
   the ink thinned out is the ratio of the speeds at both ends.
+- **Cloudbank walks to a surface, not through a cloud.** The cloud never changes
+  its shape, so how deep it hangs is kept in three maps, seen on a slant from the
+  left, the middle and the right. A frame looks up the one for its third of the
+  picture. A map holds one depth for each place, so the slants follow the looks
+  that read them. The step before the last draws into a picture of its own, and
+  the last one smooths the stairs on its edges.
 - `export.rs`: writes `apps/desktop/src/shared/live-backgrounds.*.generated.json`
   for the desktop. Regenerate with
   `VIDEORC_UPDATE_LIVE_BACKGROUND_JSON=1 cargo test -p videorc-backend live_background::export`.

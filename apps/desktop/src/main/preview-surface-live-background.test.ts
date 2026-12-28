@@ -328,6 +328,7 @@ describe('proof surface live background library script', () => {
       'pixel-valley',
       'rainy-window',
       'canyon',
+      'cloudbank',
       'frost'
     ])
     expect(renderJson).toBe(

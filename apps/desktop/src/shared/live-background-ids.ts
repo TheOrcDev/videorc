@@ -23,6 +23,7 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   'pixel-valley': 'dusk',
   'rainy-window': 'evening',
   canyon: 'sandstone',
+  cloudbank: 'storm-light',
   frost: 'blue-ice'
 } as const
 

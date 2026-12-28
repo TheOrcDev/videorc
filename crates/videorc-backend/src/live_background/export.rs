@@ -74,6 +74,7 @@ fn size_cases() -> Value {
         LiveBackgroundId::PixelValley,
         LiveBackgroundId::RainyWindow,
         LiveBackgroundId::Canyon,
+        LiveBackgroundId::Cloudbank,
         LiveBackgroundId::Frost,
     ] {
         for output in outputs {
