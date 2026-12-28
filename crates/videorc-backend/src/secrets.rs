@@ -889,6 +889,9 @@ pub fn delete_secrets(secret_refs: &[&str]) -> Result<()> {
 /// fails when the secret is still there. For what a person was told is gone.
 pub fn delete_secret_and_confirm(secret_ref: &str) -> Result<()> {
     with_loaded_store(|backend, store| {
+        // From the store itself: with a cache that has lost touch with it, a
+        // second try would find nothing to remove and fail for ever.
+        store.secrets = backend.read_all()?;
         let mut secrets = store.secrets.clone();
         if secrets.remove(secret_ref).is_some() {
             backend.write_all(&secrets)?;
@@ -898,7 +901,8 @@ pub fn delete_secret_and_confirm(secret_ref: &str) -> Result<()> {
         if let Some(path) = backend.path() {
             remove_stale_temp_file(path)?;
         }
-        if backend.read_all()?.contains_key(secret_ref) {
+        store.secrets = backend.read_all()?;
+        if store.secrets.contains_key(secret_ref) {
             return Err(anyhow!("The secret is still in the store."));
         }
         Ok(())
@@ -1076,6 +1080,20 @@ mod tests {
             let text = std::fs::read_to_string(&entry).unwrap();
             assert!(!text.contains("canary-gone"), "{}", entry.display());
         }
+        assert_eq!(try_get_secret("other").unwrap().as_deref(), Some("stays"));
+
+        // A copy the cache knows nothing of goes as well.
+        std::fs::write(
+            &path,
+            r#"{ "ai.key.deepgram": "canary-gone", "other": "stays" }"#,
+        )
+        .unwrap();
+        delete_secret_and_confirm("ai.key.deepgram").unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("canary-gone")
+        );
         assert_eq!(try_get_secret("other").unwrap().as_deref(), Some("stays"));
         // Nothing to remove is fine.
         delete_secret_and_confirm("ai.key.deepgram").unwrap();

@@ -19,6 +19,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use videorc_protocol::ai_keys::{AiKeyKept, AiKeyProvider, AiKeysStatus};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::RpcError;
 
@@ -65,6 +66,12 @@ impl std::fmt::Debug for KeyEntry {
     }
 }
 
+impl Drop for KeyEntry {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
 impl KeyEntry {
     pub fn new(key: String, address: Option<String>) -> Self {
         Self {
@@ -88,12 +95,21 @@ impl KeyEntry {
     }
 }
 
+/// The system's key store as the app finds it. `Ok(None)`: Videorc uses none
+/// on this system, so no copy can be in one. `Err`: there is one, or was, and
+/// it can't be opened now (a locked keyring, no session bus), so what it
+/// holds isn't known.
+pub type Opened<V> = Result<Option<V>, String>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyFailure {
     /// The engine refused or didn't answer, in its own words.
     Engine { code: String, message: String },
-    /// The key store still holds the key a person wanted gone.
+    /// The key store refused to let go of the key: it is still saved.
     NotRemoved,
+    /// The key store can't be opened, so nobody knows whether the key is
+    /// still in it.
+    StoreClosed,
 }
 
 impl std::fmt::Display for KeyFailure {
@@ -103,6 +119,27 @@ impl std::fmt::Display for KeyFailure {
             KeyFailure::NotRemoved => f.write_str(
                 "Videorc couldn't remove the key, so it is still saved. Unlock your keyring and try again.",
             ),
+            KeyFailure::StoreClosed => f.write_str(
+                "Videorc can't open your keyring, so the key may still be in it. Unlock your keyring and try again.",
+            ),
+        }
+    }
+}
+
+/// What a save or a removal left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub status: AiKeysStatus,
+    /// The key store couldn't be asked or changed, so an older copy may be in
+    /// it and come back at the next start. The person is told.
+    pub older_copy_may_remain: bool,
+}
+
+impl Done {
+    fn clean(status: AiKeysStatus) -> Self {
+        Self {
+            status,
+            older_copy_may_remain: false,
         }
     }
 }
@@ -132,27 +169,34 @@ pub struct HandOver {
     pub handed: Vec<AiKeyProvider>,
     /// Companies whose saved key couldn't be read or was refused, with why.
     pub failed: Vec<(AiKeyProvider, String)>,
+    /// Why the key store couldn't be opened: saved keys may be waiting in it.
+    pub store_closed: Option<String>,
 }
 
 /// At every engine that comes up: give it the saved keys. `open` runs only
 /// when own keys are on and the app is the one that keeps them.
 pub async fn hand_over<V: KeyVault>(
     engine: &impl KeyEngine,
-    open: impl FnOnce() -> Option<V>,
+    open: impl FnOnce() -> Opened<V>,
 ) -> Result<HandOver, KeyFailure> {
     let status = ask(engine, STATUS, Value::Null).await?;
     let mut done = HandOver::default();
     if !status.enabled || status.engine_keeps {
         return Ok(done);
     }
-    let Some(mut vault) = open() else {
-        return Ok(done);
+    let mut vault = match open() {
+        Ok(Some(vault)) => vault,
+        Ok(None) => return Ok(done),
+        Err(cause) => {
+            done.store_closed = Some(cause);
+            return Ok(done);
+        }
     };
     for provider in AiKeyProvider::ALL {
         let entry = match vault.read(&account(provider)) {
             Ok(None) => continue,
             // A serde error can quote what it read, so it isn't passed on.
-            Ok(Some(text)) => serde_json::from_str::<KeyEntry>(&text)
+            Ok(Some(text)) => serde_json::from_str::<KeyEntry>(&Zeroizing::new(text))
                 .map_err(|_| "the saved entry is damaged".to_string()),
             Err(cause) => Err(cause),
         };
@@ -175,58 +219,80 @@ pub async fn hand_over<V: KeyVault>(
 /// until Videorc closes, and the status says so (`kept: session`).
 pub async fn save<V: KeyVault>(
     engine: &impl KeyEngine,
-    open: impl FnOnce() -> Option<V>,
+    open: impl FnOnce() -> Opened<V>,
     provider: AiKeyProvider,
     entry: KeyEntry,
-) -> Result<AiKeysStatus, KeyFailure> {
+) -> Result<Done, KeyFailure> {
     let status = ask(engine, SET, entry.params(provider, AiKeyKept::Session)).await?;
     if status.engine_keeps {
-        return Ok(status);
+        return Ok(Done::clean(status));
     }
-    let Some(mut vault) = open() else {
-        return Ok(status);
-    };
-    let Ok(text) = serde_json::to_string(&entry) else {
-        return Ok(status);
-    };
-    if vault.write(&account(provider), &text).is_err() {
-        // An older key must not come back at the next start in its place.
-        return match vault.remove(&account(provider)) {
-            Ok(()) => Ok(status),
-            Err(_) => Err(KeyFailure::NotRemoved),
-        };
-    }
-    ask(engine, SET, entry.params(provider, AiKeyKept::App)).await
-}
-
-/// Removes a key from the store, then from the running engine. When the store
-/// refuses, the engine forgets it all the same, and the person is told that
-/// it is still saved.
-pub async fn remove<V: KeyVault>(
-    engine: &impl KeyEngine,
-    open: impl FnOnce() -> Option<V>,
-    provider: AiKeyProvider,
-) -> Result<AiKeysStatus, KeyFailure> {
-    let status = ask(engine, STATUS, Value::Null).await?;
-    let in_app = status
-        .keys
-        .iter()
-        .any(|key| key.provider == provider && key.kept == AiKeyKept::App);
-    let gone = if status.engine_keeps {
-        true
-    } else {
-        match open() {
-            Some(mut vault) => vault.remove(&account(provider)).is_ok(),
-            // No store to ask: only a key that was never in it is gone.
-            None => !in_app,
+    let mut vault = match open() {
+        Ok(Some(vault)) => vault,
+        Ok(None) => return Ok(Done::clean(status)),
+        Err(_) => {
+            return Ok(Done {
+                status,
+                older_copy_may_remain: true,
+            });
         }
     };
-    let status = ask(engine, REMOVE, json!({ "provider": provider })).await?;
-    if gone {
-        Ok(status)
-    } else {
-        Err(KeyFailure::NotRemoved)
+    let account = account(provider);
+    let written = serde_json::to_string(&entry)
+        .map(Zeroizing::new)
+        .map_err(|error| error.to_string())
+        .and_then(|text| vault.write(&account, &text));
+    if written.is_ok() {
+        let status = ask(engine, SET, entry.params(provider, AiKeyKept::App)).await?;
+        return Ok(Done::clean(status));
     }
+    // An older key must not come back at the next start in this one's place.
+    // Without one there is nothing to worry about.
+    let clean = matches!(vault.read(&account), Ok(None)) || vault.remove(&account).is_ok();
+    Ok(Done {
+        status,
+        older_copy_may_remain: !clean,
+    })
+}
+
+/// Removes a key from the store, then from the running engine.
+///
+/// While the store refuses, the engine keeps its copy too: the page goes on
+/// showing the key as saved, which it is, and Remove can be pressed again.
+/// Only a key that lasts until Videorc closes goes from the engine although
+/// the store is shut, and the answer says that an older one may be in there.
+pub async fn remove<V: KeyVault>(
+    engine: &impl KeyEngine,
+    open: impl FnOnce() -> Opened<V>,
+    provider: AiKeyProvider,
+) -> Result<Done, KeyFailure> {
+    let status = ask(engine, STATUS, Value::Null).await?;
+    let mut older_copy_may_remain = false;
+    // Switched off, the engine's refusal below is the answer, and the store
+    // stays shut.
+    if status.enabled && !status.engine_keeps {
+        match open() {
+            Ok(Some(mut vault)) => vault
+                .remove(&account(provider))
+                .map_err(|_| KeyFailure::NotRemoved)?,
+            Ok(None) => {}
+            Err(_) => {
+                let session_only = status
+                    .keys
+                    .iter()
+                    .any(|key| key.provider == provider && key.kept == AiKeyKept::Session);
+                if !session_only {
+                    return Err(KeyFailure::StoreClosed);
+                }
+                older_copy_may_remain = true;
+            }
+        }
+    }
+    let status = ask(engine, REMOVE, json!({ "provider": provider })).await?;
+    Ok(Done {
+        status,
+        older_copy_may_remain,
+    })
 }
 
 #[cfg(test)]

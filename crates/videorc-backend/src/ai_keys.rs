@@ -125,6 +125,8 @@ mod page {
             // that protection.
             unsafe {
                 libc::madvise(address, mapped, libc::MADV_DONTDUMP);
+                // A helper program started from here never sees it either.
+                libc::madvise(address, mapped, libc::MADV_WIPEONFORK);
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.as_ptr(), bytes.len());
             }
             Self {
@@ -255,16 +257,13 @@ fn checked_neon_address(pasted: &str) -> Result<String, KeyError> {
             "That isn't a Neon AI Gateway address. In Neon, open Connect, choose AI Gateway and copy the address from there.",
         )
     };
-    let pasted = pasted.trim();
+    let pasted = pasted.trim().to_ascii_lowercase();
     if pasted.is_empty() || pasted.len() > MAX_ADDRESS_BYTES {
         return Err(invalid());
     }
-    let rest = pasted.strip_prefix("https://").unwrap_or(pasted);
+    let rest = pasted.strip_prefix("https://").unwrap_or(&pasted);
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let host = rest
-        .strip_suffix("/v1")
-        .unwrap_or(rest)
-        .to_ascii_lowercase();
+    let host = rest.strip_suffix("/v1").unwrap_or(rest);
     let labels: Vec<&str> = host.split('.').collect();
     let label_ok = |label: &str| {
         !label.is_empty()

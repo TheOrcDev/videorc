@@ -132,8 +132,21 @@ fn entry(key: &str) -> KeyEntry {
     KeyEntry::new(key.into(), None)
 }
 
-fn never() -> Option<Vault> {
+fn never() -> Opened<Vault> {
     panic!("the system's key store must stay closed")
+}
+
+fn no_store() -> Opened<Vault> {
+    Ok(None)
+}
+
+fn shut() -> Opened<Vault> {
+    Err("the keyring is locked".into())
+}
+
+fn kept(done: &Done) -> Vec<(AiKeyProvider, AiKeyKept)> {
+    let keys = done.status.keys.iter();
+    keys.map(|key| (key.provider, key.kept)).collect()
 }
 
 #[tokio::test]
@@ -143,76 +156,90 @@ async fn switched_off_the_key_store_is_never_opened() {
         hand_over(&engine, never).await.unwrap(),
         HandOver::default()
     );
-    let refused = save(&engine, never, VERCEL, entry(KEY)).await.unwrap_err();
-    assert!(matches!(refused, KeyFailure::Engine { code, .. } if code == "ai-keys-off"));
+    for refused in [
+        save(&engine, never, VERCEL, entry(KEY)).await.unwrap_err(),
+        remove(&engine, never, VERCEL).await.unwrap_err(),
+    ] {
+        assert!(matches!(refused, KeyFailure::Engine { code, .. } if code == "ai-keys-off"));
+    }
 }
 
 #[tokio::test]
 async fn where_the_engine_keeps_keys_the_app_stays_out() {
     let engine = Engine::new(true, true);
     hand_over(&engine, never).await.unwrap();
-    let status = save(&engine, never, VERCEL, entry(KEY)).await.unwrap();
-    assert_eq!(status.keys[0].kept, AiKeyKept::Engine);
-    assert!(
-        remove(&engine, never, VERCEL)
-            .await
-            .unwrap()
-            .keys
-            .is_empty()
-    );
+    let saved = save(&engine, never, VERCEL, entry(KEY)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Engine)]);
+    let removed = remove(&engine, never, VERCEL).await.unwrap();
+    assert!(removed.status.keys.is_empty() && !removed.older_copy_may_remain);
 }
 
 #[tokio::test]
 async fn a_saved_key_is_handed_to_every_new_engine() {
     let vault = Vault::default();
-    let open = || Some(vault.clone());
+    let open = || Ok(Some(vault.clone()));
     let first = Engine::new(true, false);
-    let status = save(&first, open, VERCEL, entry(KEY)).await.unwrap();
-    assert_eq!(status.keys[0].kept, AiKeyKept::App);
+    let saved = save(&first, open, VERCEL, entry(KEY)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::App)]);
+    assert!(!saved.older_copy_may_remain);
 
     let next = Engine::new(true, false);
     let done = hand_over(&next, open).await.unwrap();
     assert_eq!(done.handed, [VERCEL]);
-    assert!(done.failed.is_empty());
+    assert!(done.failed.is_empty() && done.store_closed.is_none());
     assert_eq!(next.key(VERCEL).as_deref(), Some(KEY));
-    assert_eq!(next.status(), status, "saved when it was, not again");
+    assert_eq!(next.status(), saved.status, "saved when it was, not again");
 }
 
 #[tokio::test]
 async fn a_refused_key_never_reaches_the_key_store() {
-    let vault = Vault::default();
     let engine = Engine::new(true, false);
-    save(&engine, || Some(vault.clone()), VERCEL, entry("short"))
+    save(&engine, never, VERCEL, entry("short"))
         .await
         .unwrap_err();
-    assert!(vault.entries().is_empty());
 }
 
 #[tokio::test]
-async fn without_a_key_store_a_key_lasts_until_videorc_closes() {
+async fn on_a_system_without_a_store_a_key_lasts_until_videorc_closes() {
     let engine = Engine::new(true, false);
-    let status = save(&engine, || None::<Vault>, VERCEL, entry(KEY))
-        .await
-        .unwrap();
-    assert_eq!(status.keys[0].kept, AiKeyKept::Session);
-    assert!(
-        remove(&engine, || None::<Vault>, VERCEL)
-            .await
-            .unwrap()
-            .keys
-            .is_empty()
-    );
+    let saved = save(&engine, no_store, VERCEL, entry(KEY)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Session)]);
+    assert!(!saved.older_copy_may_remain);
+    let removed = remove(&engine, no_store, VERCEL).await.unwrap();
+    assert!(removed.status.keys.is_empty() && !removed.older_copy_may_remain);
+}
+
+/// The review of #3598, 3: the first key into a store that refuses is a key
+/// for this run, not a failed removal.
+#[tokio::test]
+async fn a_first_key_the_store_refuses_works_until_videorc_closes() {
+    let vault = Vault::default();
+    {
+        let mut disk = vault.0.lock().unwrap();
+        disk.refuse_write = true;
+        disk.refuse_remove = true;
+    }
+    let engine = Engine::new(true, false);
+    let open = || Ok(Some(vault.clone()));
+    let saved = save(&engine, open, VERCEL, entry(KEY)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Session)]);
+    assert!(!saved.older_copy_may_remain, "the store said there is none");
+    // A store that says nothing at all may hold an older one.
+    let saved = save(&engine, shut, VERCEL, entry(KEY)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Session)]);
+    assert!(saved.older_copy_may_remain);
 }
 
 #[tokio::test]
-async fn a_failed_replacement_never_leaves_the_old_key_behind() {
+async fn a_failed_replacement_never_hides_the_old_key() {
     let vault = Vault::default();
-    let open = || Some(vault.clone());
+    let open = || Ok(Some(vault.clone()));
     let engine = Engine::new(true, false);
     save(&engine, open, VERCEL, entry(KEY)).await.unwrap();
     vault.0.lock().unwrap().refuse_write = true;
-    let status = save(&engine, open, VERCEL, entry(OTHER)).await.unwrap();
-    assert_eq!(status.keys[0].kept, AiKeyKept::Session);
+    let saved = save(&engine, open, VERCEL, entry(OTHER)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Session)]);
+    assert!(!saved.older_copy_may_remain, "the old one was removed");
     assert_eq!(engine.key(VERCEL).as_deref(), Some(OTHER));
     assert!(vault.entries().is_empty());
 
@@ -224,31 +251,52 @@ async fn a_failed_replacement_never_leaves_the_old_key_behind() {
         disk.refuse_write = true;
         disk.refuse_remove = true;
     }
-    assert_eq!(
-        save(&engine, open, VERCEL, entry(OTHER)).await.unwrap_err(),
-        KeyFailure::NotRemoved
-    );
+    let saved = save(&engine, open, VERCEL, entry(OTHER)).await.unwrap();
+    assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Session)]);
+    assert!(saved.older_copy_may_remain);
 }
 
+/// The review of #3598, 1: a refused removal leaves the key in the status,
+/// and pressing Remove again never turns it into "removed".
 #[tokio::test]
 async fn a_key_still_in_the_store_is_never_called_removed() {
     let vault = Vault::default();
-    let open = || Some(vault.clone());
+    let open = || Ok(Some(vault.clone()));
     let engine = Engine::new(true, false);
-    save(&engine, open, VERCEL, entry(KEY)).await.unwrap();
+    let saved = save(&engine, open, VERCEL, entry(KEY)).await.unwrap();
     vault.0.lock().unwrap().refuse_remove = true;
-    assert_eq!(
-        remove(&engine, open, VERCEL).await.unwrap_err(),
-        KeyFailure::NotRemoved
-    );
-    assert!(engine.key(VERCEL).is_none(), "the engine forgets it anyway");
-
-    save(&engine, || None::<Vault>, VERCEL, entry(KEY))
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            remove(&engine, open, VERCEL).await.unwrap_err(),
+            KeyFailure::NotRemoved
+        );
+        assert_eq!(
+            remove(&engine, shut, VERCEL).await.unwrap_err(),
+            KeyFailure::StoreClosed
+        );
+        assert_eq!(engine.status(), saved.status, "still saved, still shown");
+        assert_eq!(vault.entries().len(), 1);
+    }
     vault.0.lock().unwrap().refuse_remove = false;
-    remove(&engine, open, VERCEL).await.unwrap();
+    let removed = remove(&engine, open, VERCEL).await.unwrap();
+    assert!(removed.status.keys.is_empty() && !removed.older_copy_may_remain);
     assert!(vault.entries().is_empty());
+}
+
+#[tokio::test]
+async fn a_shut_store_is_never_taken_for_an_empty_one() {
+    // Started with a locked keyring: the engine knows of no key.
+    let engine = Engine::new(true, false);
+    let done = hand_over(&engine, shut).await.unwrap();
+    assert_eq!(done.store_closed.as_deref(), Some("the keyring is locked"));
+    assert_eq!(
+        remove(&engine, shut, VERCEL).await.unwrap_err(),
+        KeyFailure::StoreClosed
+    );
+    // A key for this run can go, but an older one may be in the store.
+    save(&engine, shut, VERCEL, entry(KEY)).await.unwrap();
+    let removed = remove(&engine, shut, VERCEL).await.unwrap();
+    assert!(removed.status.keys.is_empty() && removed.older_copy_may_remain);
 }
 
 #[tokio::test]
@@ -268,13 +316,17 @@ async fn one_bad_entry_doesnt_hold_back_the_others_and_names_no_key() {
         );
     }
     let engine = Engine::new(true, false);
-    let done = hand_over(&engine, || Some(vault.clone())).await.unwrap();
+    let done = hand_over(&engine, || Ok(Some(vault.clone())))
+        .await
+        .unwrap();
     assert_eq!(done.handed, [AiKeyProvider::Deepgram]);
     assert_eq!(done.failed.len(), 2);
     assert!(!format!("{done:?} {:?}", entry(KEY)).contains("canary"));
 
     vault.0.lock().unwrap().refuse_read = true;
-    let done = hand_over(&engine, || Some(vault.clone())).await.unwrap();
+    let done = hand_over(&engine, || Ok(Some(vault.clone())))
+        .await
+        .unwrap();
     assert_eq!(done.failed.len(), 3, "a locked keyring is told, not hidden");
 }
 

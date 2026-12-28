@@ -217,6 +217,7 @@ fn a_neon_key_goes_only_to_a_neon_gateway() {
         format!(" https://{NEON_HOST}/ "),
         format!("https://{NEON_HOST}/v1/"),
         NEON_HOST.to_uppercase(),
+        format!("HTTPS://{NEON_HOST}/V1"),
     ] {
         assert_eq!(
             checked_neon_address(&good).unwrap(),
@@ -373,7 +374,13 @@ fn a_core_dump_leaves_the_key_out() {
             (inside && line.starts_with("VmFlags:")).then(|| line.to_string())
         })
         .expect("the page is mapped");
-    assert!(flags.split_whitespace().any(|flag| flag == "dd"), "{flags}");
+    // Left out of dumps, and empty in a forked child.
+    for expected in ["dd", "wf"] {
+        assert!(
+            flags.split_whitespace().any(|flag| flag == expected),
+            "{expected}: {flags}"
+        );
+    }
 }
 
 #[test]
