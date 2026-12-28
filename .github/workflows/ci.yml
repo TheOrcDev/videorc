@@ -180,6 +180,10 @@ jobs:
           VIDEORC_REQUIRE_LIBSRT: '1'
         run: cargo test -p videorc-backend
 
+      - name: Room test in its own words (trial, never merged)
+        if: ${{ !cancelled() }}
+        run: cargo test -p videorc-backend --bin videorc-backend a_room_lies_where_its_list_says -- --nocapture
+
       - name: Videorc Camera extension build and Swift tests
         # Plan 214: without this the Swift extension first compiles inside a
         # release or lab-candidate build. --test builds the debug bundle,

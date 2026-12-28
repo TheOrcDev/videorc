@@ -299,6 +299,10 @@ jobs:
             }
           }
 
+      - name: Room test in its own words (trial, never merged)
+        if: ${{ !cancelled() }}
+        run: cargo test -p videorc-backend --bin videorc-backend a_room_lies_where_its_list_says -- --nocapture
+
       - name: Rust format
         run: cargo fmt --check --all
 
