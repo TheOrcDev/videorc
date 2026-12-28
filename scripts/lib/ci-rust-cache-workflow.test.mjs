@@ -51,6 +51,7 @@ test('every Rust build cache only saves on main (or never saves)', () => {
     'gpui-linux-appimage.yml:appimage',
     'gpui-windows.yml:gpui-windows',
     'linux.yml:gates',
+    'point-smoke-macos.yml:point',
     'release-linux-alpha.yml:candidate',
     'release-windows-alpha.yml:source-rust',
     'release-windows-alpha.yml:unsigned',

@@ -10,6 +10,10 @@ actions. It is the entrypoint for AI-operated releases, including defaults,
 ordered checkpoints, human gates, and resuming partial releases. Follow its
 linked runbooks; do not invent a shorter release path from package scripts.
 An explanation or edit of the release process is not permission to publish.
+Before a release in which Point, captions or the renderer changed, run
+`gh workflow run point-smoke-macos.yml --ref main` (`pnpm smoke:point` three
+times on a hosted Mac): look into a red run, but it doesn't hold the release by
+itself.
 
 ## Live Tests On YouTube
 
