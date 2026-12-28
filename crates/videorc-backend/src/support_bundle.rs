@@ -958,10 +958,12 @@ fn scrub_finished_bundle_json(
 fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
     let scheme_end = text.find("://")?;
     let scheme = &text[..scheme_end];
-    if !matches!(
-        scheme.to_ascii_lowercase().as_str(),
-        "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps"
-    ) {
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+')
+    {
         return None;
     }
     let after_scheme = scheme_end + 3;
@@ -1089,32 +1091,36 @@ fn redact_urls_in_text(text: &str, summary: &mut SupportBundleRedactionSummary) 
     while let Some(rel) = text[cursor..].find("://") {
         let sep = cursor + rel;
         let scheme_start = text[cursor..sep]
-            .rfind(|ch: char| !ch.is_ascii_alphabetic())
-            .map(|offset| cursor + offset + 1)
+            .char_indices()
+            .rfind(|(_, ch)| !ch.is_ascii_alphanumeric() && *ch != '+')
+            .map(|(offset, ch)| cursor + offset + ch.len_utf8())
             .unwrap_or(cursor);
         let scheme = &text[scheme_start..sep];
-        if !matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps"
-        ) {
+        if scheme.is_empty() || !scheme.as_bytes()[0].is_ascii_alphabetic() {
             out.push_str(&text[cursor..sep + 3]);
             cursor = sep + 3;
             continue;
         }
         let mut end = sep + 3;
         while end < text.len() {
+            if text[end..].starts_with("<redacted:")
+                && let Some(close) = text[end..].find('>')
+            {
+                end += close + 1;
+                continue;
+            }
             let ch = text[end..].chars().next().unwrap();
             if ch.is_whitespace()
                 || matches!(
                     ch,
-                    '"' | '\'' | ')' | ']' | '}' | '<' | '>' | ',' | ';' | '`' | '\\'
+                    '"' | '\'' | ')' | ']' | '}' | '<' | '>' | '`' | '\\' | '”' | '’'
                 )
             {
                 break;
             }
             end += ch.len_utf8();
         }
-        while end > sep + 3 && text[..end].ends_with('.') {
+        while end > sep + 3 && matches!(text.as_bytes()[end - 1], b'.' | b',' | b';') {
             end -= 1;
         }
         if end == sep + 3 {
@@ -1196,7 +1202,11 @@ fn redact_auth_headers_in_text(
             let scheme_len =
                 if rest_lower.starts_with("bearer ") || rest_lower.starts_with("bearer\t") {
                     6
-                } else if rest_lower.starts_with("token ") || rest_lower.starts_with("token\t") {
+                } else if rest_lower.starts_with("token ")
+                    || rest_lower.starts_with("token\t")
+                    || rest_lower.starts_with("basic ")
+                    || rest_lower.starts_with("basic\t")
+                {
                     5
                 } else {
                     out.push_str(&text[cursor..val_start]);
@@ -1279,29 +1289,73 @@ fn redact_kv_secrets_in_text(
             }
         }
         let val_start = pos + key.len();
-        if text[val_start..].starts_with(SECRET_REDACTION) {
-            let skip = val_start + SECRET_REDACTION.len();
+        let (quote, inner_start): (Option<&str>, usize) = if text[val_start..].starts_with("\\\"") {
+            (Some("\\\""), val_start + 2)
+        } else if text[val_start..].starts_with('"') {
+            (Some("\""), val_start + 1)
+        } else if text[val_start..].starts_with('\'') {
+            (Some("'"), val_start + 1)
+        } else {
+            (None, val_start)
+        };
+        if text[inner_start..].starts_with(SECRET_REDACTION) {
+            let mut skip = inner_start + SECRET_REDACTION.len();
+            if let Some(q) = quote
+                && text[skip..].starts_with(q)
+            {
+                skip += q.len();
+            }
             out.push_str(&text[cursor..skip]);
             cursor = skip;
             continue;
         }
-        let mut val_end = val_start;
-        while val_end < text.len() {
-            let ch = text[val_end..].chars().next().unwrap();
-            if is_header_value_delimiter(ch) || ch == '&' {
-                break;
+        let val_end = if let Some(q) = quote {
+            let mut scan = inner_start;
+            while scan < text.len() {
+                if text[scan..].starts_with(q) {
+                    break;
+                }
+                let ch = text[scan..].chars().next().unwrap();
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                if q == "\"" && ch == '\\' && scan + 1 < text.len() {
+                    let next = text[scan + 1..].chars().next().unwrap();
+                    scan += 1 + next.len_utf8();
+                    continue;
+                }
+                scan += ch.len_utf8();
             }
-            val_end += ch.len_utf8();
-        }
-        if val_end > val_start {
-            out.push_str(&text[cursor..pos]);
-            out.push_str(SECRET_REDACTION);
-            summary.secret_values += 1;
-            changed = true;
-            cursor = val_end;
+            scan
         } else {
-            out.push_str(&text[cursor..val_start]);
-            cursor = val_start;
+            let mut scan = inner_start;
+            while scan < text.len() {
+                let ch = text[scan..].chars().next().unwrap();
+                if is_header_value_delimiter(ch) || ch == '&' {
+                    break;
+                }
+                scan += ch.len_utf8();
+            }
+            scan
+        };
+        if val_end > inner_start {
+            if quote.is_some() {
+                // Keep the key and quotes intact so JSON escaping stays valid.
+                out.push_str(&text[cursor..inner_start]);
+                out.push_str(SECRET_REDACTION);
+                summary.secret_values += 1;
+                changed = true;
+                cursor = val_end;
+            } else {
+                out.push_str(&text[cursor..pos]);
+                out.push_str(SECRET_REDACTION);
+                summary.secret_values += 1;
+                changed = true;
+                cursor = val_end;
+            }
+        } else {
+            out.push_str(&text[cursor..inner_start]);
+            cursor = inner_start;
         }
     }
 
@@ -1337,11 +1391,20 @@ fn redact_prefixed_secrets_in_text(
         }
         let token = &text[start..i];
         if looks_like_prefixed_secret(token) {
+            // Keep consuming dotted segments of the same key (e.g. `sk-FAKE.tail.part`)
+            // while leaving a trailing sentence period intact.
+            while i < bytes.len() && (is_secret_token_byte(bytes[i]) || bytes[i] == b'.') {
+                i += 1;
+            }
+            let mut end = i;
+            while end > start && bytes[end - 1] == b'.' {
+                end -= 1;
+            }
             out.push_str(&text[cursor..start]);
             out.push_str(SECRET_REDACTION);
             summary.secret_values += 1;
             changed = true;
-            cursor = i;
+            cursor = end;
         }
     }
 
@@ -2422,5 +2485,111 @@ mod tests {
         assert!(!scrubbed.contains(&url_upper));
         assert!(!scrubbed.contains("invented_fixture_esc01"));
         assert_eq!(summary.secret_values, 3);
+    }
+
+    #[test]
+    fn support_bundle_handles_multibyte_utf8_characters_before_urls() {
+        let cases = [
+            "“https://example.test/a”",
+            "ライブhttps://example.test/a",
+            "Titel—https://example.test",
+            "…http://x.test",
+        ];
+        let mut input = minimal_input(None);
+        input.logs = cases
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| BackendLogEvent {
+                level: "info".to_string(),
+                message: (*line).to_string(),
+                timestamp: format!("2026-12-28T10:00:0{idx}Z"),
+            })
+            .collect();
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-utf8-url-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed.is_object());
+        for line in cases {
+            assert!(
+                text.contains(line),
+                "expected ordinary line to stay: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn support_bundle_keeps_all_previous_redactions_for_quoted_kv_urls_and_dotted_keys() {
+        let known_query = invented_key("", "knownquery01");
+        let lines = [
+            r#"stream_key="live_FAKE_123""#,
+            "api_key='FAKEshapeless1'",
+            r#"stream_key=\"live_FAKE_esc\""#,
+            "rtsp://cam:FAKEpass1@10.0.0.2/live",
+            "srt://user:FAKEpass2@10.0.0.2:9000",
+            "https://u:FAKE;pass3@h.test/",
+            "rtmp://h.test/app/FAKE,key",
+            "sk-FAKE.tail.part",
+            "Authorization: Basic RkFLRUJBU0lD",
+            "locale sk-SK, sk-SK.utf8, task-12345, Bearer of news",
+            "GET https://example.test/watch?v=abc&t=10 200",
+        ];
+        let mut input = minimal_input(None);
+        input.known_secrets = vec![known_query.clone()];
+        input.logs = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| BackendLogEvent {
+                level: "warn".to_string(),
+                message: (*line).to_string(),
+                timestamp: format!("2026-12-28T10:01:{idx:02}Z"),
+            })
+            .collect();
+        input.logs.push(BackendLogEvent {
+            level: "warn".to_string(),
+            message: format!("https://h.test/?key={known_query}&token=OTHERfake99"),
+            timestamp: "2026-12-28T10:01:59Z".to_string(),
+        });
+
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-compat-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        // Exported file must remain valid JSON after the final pass.
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(parsed.is_object());
+
+        for forbidden in [
+            "live_FAKE_123",
+            "FAKEshapeless1",
+            "live_FAKE_esc",
+            "FAKEpass1",
+            "FAKEpass2",
+            "FAKE;pass3",
+            "FAKE,key",
+            "sk-FAKE",
+            ".tail.part",
+            "RkFLRUJBU0lD",
+            known_query.as_str(),
+            "OTHERfake99",
+        ] {
+            assert!(!text.contains(forbidden), "bundle leaked {forbidden:?}");
+        }
+
+        // Ordinary text stays intact.
+        assert!(text.contains("locale sk-SK, sk-SK.utf8, task-12345, Bearer of news"));
+        assert!(text.contains("GET https://example.test/watch?v=abc&t=10 200"));
+        // Redacted URLs keep host / scheme structure.
+        assert!(text.contains("rtsp://<redacted:credentials>@10.0.0.2/live"));
+        assert!(text.contains("srt://<redacted:credentials>@10.0.0.2:9000"));
+        assert!(text.contains("https://<redacted:credentials>@h.test/"));
+        assert!(text.contains("rtmp://<redacted:rtmp-url>"));
     }
 }
