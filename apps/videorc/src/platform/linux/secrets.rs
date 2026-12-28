@@ -940,6 +940,11 @@ mod tests {
         cancel_next_unlock_prompts: usize,
         /// Collections that stay locked even when an unlock prompt completes.
         refuse_unlock_collections: Vec<OwnedObjectPath>,
+        /// KeePassXC 2.8 hangs multi-path Unlock prompts after unlocking the first DB.
+        reject_multi_path_unlock: bool,
+        /// KeePassXC databases not shared with Secret Service: disappear on unlock
+        /// and report the unlock prompt as dismissed.
+        unshared_collections: Vec<OwnedObjectPath>,
         reject_plain_session: bool,
         items: Vec<FakeItem>,
         prompts: HashMap<OwnedObjectPath, PendingPrompt>,
@@ -1100,9 +1105,29 @@ mod tests {
                             "the keyring prompt was dismissed".to_string(),
                         ));
                     }
+                    if state.reject_multi_path_unlock && paths.len() > 1 {
+                        if let Some(first) = paths.first()
+                            && let Some(flag) = state.collections_locked.get_mut(first)
+                        {
+                            *flag = false;
+                        }
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt timed out".to_string(),
+                        ));
+                    }
                     let mut unlocked = Vec::new();
+                    let mut dismissed_unshared = false;
                     for target in paths {
                         if state.refuse_unlock_collections.contains(&target) {
+                            continue;
+                        }
+                        if state.unshared_collections.contains(&target) {
+                            state.collection_order.retain(|path| path != &target);
+                            state.collections_locked.remove(&target);
+                            if state.default_collection.as_ref() == Some(&target) {
+                                state.default_collection = None;
+                            }
+                            dismissed_unshared = true;
                             continue;
                         }
                         if let Some(flag) = state.collections_locked.get_mut(&target) {
@@ -1120,6 +1145,11 @@ mod tests {
                             state.collections_locked.insert(col, false);
                             unlocked.push(target);
                         }
+                    }
+                    if dismissed_unshared && unlocked.is_empty() {
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt was dismissed".to_string(),
+                        ));
                     }
                     OwnedValue::try_from(Value::from(unlocked)).map_err(secret_error)
                 }
@@ -1913,5 +1943,123 @@ mod tests {
                 .as_deref(),
             Some(b"invented-gnome-secret".as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn store_and_remove_unlock_multiple_locked_keepassxc_databases_one_at_a_time() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.reject_multi_path_unlock = true;
+        }
+        let second = bus.add_collection("/org/freedesktop/secrets/collection/second", true, false);
+        let shared = bus.add_collection("/org/freedesktop/secrets/collection/shared", true, true);
+
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-two-db-secret".to_vec(),
+        )
+        .await
+        .expect("store must unlock locked KeePassXC databases one at a time");
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 2);
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-two-db-secret".as_slice())
+        );
+
+        // Lock both databases again and verify remove also unlocks one at a time.
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.collections_locked.insert(second, true);
+            state.collections_locked.insert(shared, true);
+            state.unlock_prompts_requested = 0;
+        }
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect("remove must unlock locked KeePassXC databases one at a time");
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 2);
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn store_and_remove_succeed_when_locked_unshared_keepassxc_db_behind_open_one_disappears()
+    {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let private =
+            bus.add_collection("/org/freedesktop/secrets/collection/private", true, false);
+        let _shared = bus.add_collection("/org/freedesktop/secrets/collection/shared", false, true);
+        bus.state
+            .lock()
+            .unwrap()
+            .unshared_collections
+            .push(private.clone());
+
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-shared-secret".to_vec(),
+        )
+        .await
+        .expect("disappeared unshared DB must not fail Save into the open shared DB");
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert!(
+            !bus.state
+                .lock()
+                .unwrap()
+                .collection_order
+                .contains(&private)
+        );
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-shared-secret".as_slice())
+        );
+
+        // Add another locked unshared DB behind the open shared DB and verify remove succeeds too.
+        let private2 =
+            bus.add_collection("/org/freedesktop/secrets/collection/private2", true, false);
+        bus.state
+            .lock()
+            .unwrap()
+            .unshared_collections
+            .push(private2);
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect("disappeared unshared DB must not fail Remove on the open shared DB");
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn store_reports_no_shared_database_when_only_locked_unshared_keepassxc_db_disappears() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let private = bus.add_collection("/org/freedesktop/secrets/collection/private", true, true);
+        bus.state.lock().unwrap().unshared_collections.push(private);
+
+        let err = store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-secret".to_vec(),
+        )
+        .await
+        .expect_err("Save must fail when the only DB is not shared with other apps");
+        assert!(
+            matches!(
+                &err,
+                SecretError::NoStorageAccess(cause)
+                    if cause.contains("no database is shared with other apps")
+            ),
+            "expected no-shared-database cause, got {err:?}"
+        );
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
     }
 }
