@@ -352,4 +352,30 @@ mod tests {
         assert_eq!(error.cause, "no keyring access: collection is locked");
         assert_eq!(error.to_string(), STORE_UNAVAILABLE);
     }
+
+    #[test]
+    fn unlocking_after_startup_reprobes_on_seal_unseal_and_forget() {
+        let mut store = SecretStore::new(FakeKeyring {
+            locked: true,
+            ..FakeKeyring::default()
+        });
+        assert!(!store.status().available);
+
+        // User unlocks the keyring after startup; Save, Check, and Remove
+        // must re-check availability instead of staying stuck on startup state.
+        store.backend.locked = false;
+        store.seal("ai-provider-test", "invented-value-1").unwrap();
+        assert!(store.status().available);
+        assert_eq!(
+            store.unseal("ai-provider-test").unwrap().as_deref(),
+            Some("invented-value-1")
+        );
+
+        // Lock, observe failure, unlock again, and prove forget re-probes too.
+        store.backend.locked = true;
+        assert!(store.unseal("ai-provider-test").is_err());
+        store.backend.locked = false;
+        store.forget("ai-provider-test").unwrap();
+        assert_eq!(store.unseal("ai-provider-test").unwrap(), None);
+    }
 }

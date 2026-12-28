@@ -1615,4 +1615,144 @@ mod tests {
         assert_eq!(between["providers"], json!([]));
         assert!(included_sections().contains(&"liveChat".to_string()));
     }
+
+    fn invented_key(prefix: &str, tag: &str) -> String {
+        format!("{prefix}invented_fixture_{tag}")
+    }
+
+    /// Plan 285 S1: keys from every company in the plan are redacted even when
+    /// embedded inside JSON quotes, parentheses, URLs, or headers.
+    #[test]
+    fn support_bundle_redacts_plan_285_provider_key_shapes_in_quotes_and_urls() {
+        let keys = [
+            invented_key("vck_", "vercel_a"),
+            invented_key("vcst_", "vercel_b"),
+            invented_key("nt_live_", "neon_a"),
+            invented_key("napi_", "neon_b"),
+            invented_key("xai-", "xai_a"),
+            invented_key("AIza", "gemini_a"),
+            invented_key("gsk_", "groq_a"),
+            invented_key("sk-ant-", "anthropic_a"),
+            invented_key("sk-or-v1-", "openrouter_a"),
+            invented_key("sk-proj-", "openai_a"),
+            invented_key("sk_", "elevenlabs_a"),
+        ];
+        let header_only = invented_key("", "deepgram_header_only_01");
+        let query_only = invented_key("", "gemini_query_only_01");
+
+        let mut input = minimal_input(None);
+        input.logs = vec![
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    r#"upstream body {{"key":"{}","alt":"{}"}}"#,
+                    keys[0], keys[4]
+                ),
+                timestamp: "2026-12-28T10:00:00Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    "subprotocol ai-gateway-auth.{} neon={} napi={} groq={} ant={} or={} oai={} el={}",
+                    keys[1], keys[2], keys[3], keys[6], keys[7], keys[8], keys[9], keys[10]
+                ),
+                timestamp: "2026-12-28T10:00:01Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    "GET https://example.test/v1beta/models?key={}&alt=json and https://example.test/v1?api_key={}",
+                    keys[5], query_only
+                ),
+                timestamp: "2026-12-28T10:00:02Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!("Authorization: Token {header_only}"),
+                timestamp: "2026-12-28T10:00:03Z".to_string(),
+            },
+        ];
+
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-shapes-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        for key in &keys {
+            assert!(!text.contains(key), "key leaked into bundle: {key}");
+        }
+        assert!(
+            !text.contains(&header_only),
+            "Authorization header token leaked"
+        );
+        assert!(!text.contains(&query_only), "URL query secret leaked");
+    }
+
+    /// Plan 285 S1: session titles and device fields are included in the
+    /// redaction pass, never skipped.
+    #[test]
+    fn support_bundle_redacts_keys_in_session_titles_and_devices() {
+        let title_key = invented_key("xai-", "title_01");
+        let device_key = invented_key("vck_", "device_01");
+        let mut input = minimal_input(None);
+        input.devices.devices = vec![crate::protocol::Device {
+            app: None,
+            window_title: Some(format!("Browser — {device_key}")),
+            display_uuid: None,
+            alternate_id: None,
+            id: "window:test:1".to_string(),
+            name: format!("Browser ({device_key})"),
+            kind: crate::protocol::DeviceKind::Window,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: Some(format!(r#"{{"token":"{device_key}"}}"#)),
+            width: None,
+            height: None,
+            builtin: None,
+            only_known_display: None,
+        }];
+        input.sessions = vec![SessionSummary {
+            file_size_bytes: None,
+            scene_label: None,
+            id: "session-s1".to_string(),
+            title: format!("Stream {title_key}"),
+            started_at: "2026-12-28T10:00:00Z".to_string(),
+            ended_at: None,
+            status: "complete".to_string(),
+            mode: "recording".to_string(),
+            output_path: None,
+            mp4_path: None,
+            stream_preset: None,
+            container: None,
+            duration_ms: None,
+            quality_status: None,
+            final_diagnostics: None,
+            layout: crate::protocol::default_layout_settings(),
+            sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
+                screen_id: None,
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: true,
+            },
+            health_events: vec![],
+            session_logs: vec![],
+            ai_artifacts: vec![],
+            comment_count: 0,
+            derived_from_session_id: None,
+            source_title: None,
+            processing_kind: None,
+            clean_cut_of_session_id: None,
+            clean_cut_mode: None,
+            finalization_state: None,
+            finalization_error: None,
+        }];
+
+        let bundle = build_support_bundle(input).unwrap();
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains(&title_key), "session title leaked key");
+        assert!(!text.contains(&device_key), "device field leaked key");
+    }
 }
