@@ -47,7 +47,7 @@ pub fn bundled_background_name(id: &str) -> Option<&'static str> {
 }
 
 /// `LIVE_BACKGROUND_IDS`, in `LIVE_BACKGROUND_DEFAULT_LOOKS`' order.
-pub const LIVE_BACKGROUND_IDS: [&str; 18] = [
+pub const LIVE_BACKGROUND_IDS: [&str; 19] = [
     "silk",
     "side-rays",
     "plasma-wave",
@@ -65,6 +65,7 @@ pub const LIVE_BACKGROUND_IDS: [&str; 18] = [
     "pixel-valley",
     "rainy-window",
     "canyon",
+    "cloudbank",
     "frost",
 ];
 

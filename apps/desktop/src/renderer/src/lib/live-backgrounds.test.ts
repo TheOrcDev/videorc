@@ -63,6 +63,7 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'pixel-valley',
       'rainy-window',
       'canyon',
+      'cloudbank',
       'frost'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)

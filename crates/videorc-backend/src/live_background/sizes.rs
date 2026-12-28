@@ -32,7 +32,7 @@ pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
         LiveBackgroundId::Veils => Some(432.0),
         LiveBackgroundId::Smoke => Some(384.0),
         LiveBackgroundId::RainyWindow => Some(960.0),
-        LiveBackgroundId::Canyon => Some(648.0),
+        LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank => Some(648.0),
         LiveBackgroundId::Frost => Some(864.0),
         _ => Some(SOFT_MAX_SHORT_SIDE),
     }

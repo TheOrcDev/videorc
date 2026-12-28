@@ -123,6 +123,7 @@ describe('Assets → Backgrounds → Live (plan 190 S8)', () => {
       'pixel-valley',
       'rainy-window',
       'canyon',
+      'cloudbank',
       'frost'
     ])
     const thumbnail = (id: string): string =>

@@ -139,6 +139,7 @@ pub fn live_background_name(id: &str) -> &'static str {
         "pixel-valley" => "Pixel Valley",
         "rainy-window" => "Rainy Window",
         "canyon" => "Canyon",
+        "cloudbank" => "Cloudbank",
         "frost" => "Frost",
         _ => "Live",
     }
@@ -223,6 +224,7 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
         "pixel-valley" => &[("dusk", "Dusk")],
         "rainy-window" => &[("evening", "Evening")],
         "canyon" => &[("sandstone", "Sandstone")],
+        "cloudbank" => &[("storm-light", "Storm Light")],
         "frost" => &[("blue-ice", "Blue Ice")],
         _ => &[],
     }
