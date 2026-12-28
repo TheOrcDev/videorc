@@ -778,7 +778,33 @@ async fn create_item<B: SecretBus>(
     Ok(())
 }
 
+async fn all_collections_locked<B: SecretBus>(bus: &B) -> Result<bool, SecretError> {
+    let collections = bus.list_collections().await?;
+    if collections.is_empty() {
+        return Ok(false);
+    }
+    for path in &collections {
+        if !bus.collection_locked(path).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, SecretError> {
+    // KeePassXC opens its own unlock prompt inside `Service.SearchItems` when
+    // no database is open (Service.cpp:278), returning an empty list on cancel.
+    // Unlock an opaque locked default collection before the first search ONLY
+    // when every collection is locked, so cancelling Check asks once while an
+    // already-open database holding the key stays unprompted.
+    if account != PROBE_ACCOUNT
+        && all_collections_locked(&bus).await?
+        && let Some(path) = bus.read_default_collection().await?
+        && bus.collection_locked(&path).await?
+        && bus.collection_items(&path).await?.is_empty()
+    {
+        unlock_opaque_collections(&bus, std::slice::from_ref(&path)).await?;
+    }
     let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
     // KeePassXC cannot list items from a locked database. Unlock the default
     // collection when the service has no matches, then search for the item.
@@ -882,19 +908,19 @@ async fn unlock_opaque_collections<B: SecretBus>(
 
 async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError> {
     let interactive = account != PROBE_ACCOUNT;
-    let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
     // KeePassXC hides all items in any locked database (`Collection.Items` is
-    // empty while locked) regardless of which tab is currently "default".
-    // Unlock any locked collection that cannot list its items so a copy in a
-    // locked database is never skipped, even when another unlocked database
-    // holds a copy or is the active tab.
+    // empty while locked) and opens its own unlock prompt inside
+    // `Service.SearchItems` when no database is open (Service.cpp:278).
+    // Unlock every opaque locked collection before the first search so
+    // cancelling Remove asks once instead of twice and no copy in a locked
+    // database is skipped.
     if interactive {
         let opaque_locked = opaque_locked_collections(&bus).await?;
         if !opaque_locked.is_empty() {
             unlock_opaque_collections(&bus, &opaque_locked).await?;
-            (unlocked, locked_items) = search(&bus, &account).await?;
         }
     }
+    let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
     // Unlock any locked matches even when unlocked matches also exist so a
     // second copy in a locked collection is never left behind.
     if !locked_items.is_empty() {
@@ -1005,6 +1031,9 @@ mod tests {
         refuse_unlock_collections: Vec<OwnedObjectPath>,
         /// KeePassXC 2.8 hangs multi-path Unlock prompts after unlocking the first DB.
         reject_multi_path_unlock: bool,
+        /// KeePassXC opens its own unlock prompt inside Service.SearchItems when
+        /// every database is locked (Service.cpp:278), returning empty on cancel.
+        keepassxc_search_prompts_when_all_locked: bool,
         /// KeePassXC databases not shared with Secret Service: disappear on unlock
         /// and report the unlock prompt as dismissed.
         unshared_collections: Vec<OwnedObjectPath>,
@@ -1288,7 +1317,17 @@ mod tests {
             &self,
             attributes: HashMap<String, String>,
         ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretError> {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if state.keepassxc_search_prompts_when_all_locked
+                && !state.collections_locked.is_empty()
+                && state.collections_locked.values().all(|locked| *locked)
+            {
+                state.unlock_prompts_requested += 1;
+                if state.cancel_next_unlock_prompts > 0 {
+                    state.cancel_next_unlock_prompts -= 1;
+                    return Ok((Vec::new(), Vec::new()));
+                }
+            }
             let mut unlocked = Vec::new();
             let mut locked_items = Vec::new();
             for item in &state.items {
@@ -2124,5 +2163,120 @@ mod tests {
             "expected no-shared-database cause, got {err:?}"
         );
         assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn read_unlocks_locked_keepassxc_default_before_searching_so_cancel_prompts_once() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.keepassxc_search_prompts_when_all_locked = true;
+        }
+        let shared = bus.add_collection("/org/freedesktop/secrets/collection/shared", true, true);
+        bus.add_item(
+            &shared,
+            "/org/freedesktop/secrets/collection/shared/1",
+            "ai-provider-test",
+            b"invented-cancel-once-secret",
+            false,
+        );
+
+        // Cancelling Read when every KeePassXC DB is locked must prompt once,
+        // never twice (SearchItems would open its own prompt if called first).
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 2;
+        let err = read(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect_err("cancelled read must fail");
+        assert!(matches!(err, SecretError::NoStorageAccess(_)));
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            1,
+            "cancelled read must only prompt once"
+        );
+
+        // Accepting on the next try unlocks and reads the key.
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 0;
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-cancel-once-secret".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_unlocks_locked_keepassxc_before_searching_so_cancel_prompts_once() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.keepassxc_search_prompts_when_all_locked = true;
+        }
+        let shared = bus.add_collection("/org/freedesktop/secrets/collection/shared", true, true);
+        bus.add_item(
+            &shared,
+            "/org/freedesktop/secrets/collection/shared/1",
+            "ai-provider-test",
+            b"invented-cancel-once-secret",
+            false,
+        );
+
+        // Cancelling Remove when every KeePassXC DB is locked must prompt once.
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 2;
+        let err = remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect_err("cancelled remove must fail");
+        assert!(matches!(err, SecretError::NoStorageAccess(_)));
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            1,
+            "cancelled remove must only prompt once"
+        );
+
+        // Accepting on the next try unlocks and removes the key.
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 0;
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn read_finds_key_in_open_keepassxc_database_without_prompting_locked_default() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.keepassxc_search_prompts_when_all_locked = true;
+        }
+        let _locked_default = bus.add_collection(
+            "/org/freedesktop/secrets/collection/locked_default",
+            true,
+            true,
+        );
+        let open_db =
+            bus.add_collection("/org/freedesktop/secrets/collection/open_db", false, false);
+        bus.add_item(
+            &open_db,
+            "/org/freedesktop/secrets/collection/open_db/1",
+            "ai-provider-test",
+            b"invented-open-db-secret",
+            false,
+        );
+
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-open-db-secret".as_slice())
+        );
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            0,
+            "read must not prompt when an open DB already holds the key"
+        );
     }
 }
