@@ -24,7 +24,8 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   'rainy-window': 'evening',
   canyon: 'sandstone',
   cloudbank: 'storm-light',
-  frost: 'blue-ice'
+  frost: 'blue-ice',
+  'sea-villa': 'daylight'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS

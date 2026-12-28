@@ -40,6 +40,7 @@ use glow::HasContext;
 use super::glsl::{LivePass, PassBlend, PassKind, VERTEX, fragment_source, passes, vertex_source};
 use super::guard::{GuardLevel, LiveBackgroundGuard};
 use super::looks::{LiveLook, UNIFORM_VEC4_COUNT, Uniforms, ferrofluid_look_camera, uniforms};
+use super::room::{RoomFrame, RoomScene};
 use super::runtime::{CpuLiveFrame, LiveBackgroundBoard, LiveBackgroundFrameInput};
 use super::sizes::{
     beams_field_size, dither_field_size, ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size,
@@ -114,6 +115,8 @@ struct Request {
     dim: f32,
     view: (u32, u32),
     rendering: LiveBackgroundRendering,
+    /// What a room draws; `None` for every other background.
+    room: Option<RoomFrame>,
 }
 
 #[derive(Debug, Default)]
@@ -250,6 +253,10 @@ impl LiveBackgroundGlRenderer {
             ));
             return None;
         }
+        let Ok(room) = input.room_frame() else {
+            self.report_status(input.status(LiveBackgroundRendering::Still, None, p95));
+            return None;
+        };
         let shared = self.ensure_worker();
         shared.post(Request {
             id: input.spec.id,
@@ -261,6 +268,7 @@ impl LiveBackgroundGlRenderer {
                 GuardLevel::Half => LiveBackgroundRendering::Half,
                 _ => LiveBackgroundRendering::Shader,
             },
+            room,
         });
         // Only a frame of this background: a switch shows the poster until
         // the new background's first frame lands, never the old one.
@@ -951,7 +959,20 @@ struct Target {
     bytes: u64,
 }
 
+/// A room's pictures on the chip, for the shader's six places.
+struct RoomTextures {
+    scene: Arc<RoomScene>,
+    still: glow::Texture,
+    /// The strip's brightness and its two colours.
+    strip: [glow::Texture; 2],
+    /// The strip's number that is in them.
+    number: Option<u64>,
+    lights: Vec<glow::Texture>,
+    bytes: u64,
+}
+
 struct GlState {
+    room: Option<RoomTextures>,
     vao: glow::VertexArray,
     programs: HashMap<ProgramKey, Program>,
     targets: HashMap<&'static str, Target>,
@@ -971,6 +992,7 @@ impl GlState {
         let float_targets = extensions.contains("GL_EXT_color_buffer_float")
             || extensions.contains("GL_EXT_color_buffer_half_float");
         Ok(Self {
+            room: None,
             vao,
             programs: HashMap::new(),
             targets: HashMap::new(),
@@ -987,6 +1009,7 @@ impl GlState {
             .map(|target| target.bytes)
             .sum::<u64>()
             + self.readback.as_ref().map_or(0, |(_, len)| *len as u64)
+            + self.room.as_ref().map_or(0, |room| room.bytes)
     }
 
     unsafe fn program(
@@ -1250,6 +1273,95 @@ impl GlState {
         }
     }
 
+    /// A room: its still and lights are uploaded once, the strip whenever
+    /// there is a new one, and one pass lays them together.
+    unsafe fn room(&mut self, gl: &glow::Context, request: &Request) -> Result<(), Failure> {
+        let id = request.id;
+        let failed = |detail: String| {
+            Failure::background(
+                LiveBackgroundStillReason::NoGpu,
+                id,
+                format!("room: {detail}"),
+            )
+        };
+        let frame = request
+            .room
+            .as_ref()
+            .ok_or_else(|| failed("no pictures".into()))?;
+        let scene = &frame.scene;
+        let (width, height) = scene.room.strip_size();
+        unsafe {
+            if self
+                .room
+                .as_ref()
+                .is_none_or(|held| !Arc::ptr_eq(&held.scene, scene))
+            {
+                self.drop_room(gl);
+                self.room = Some(room_textures(gl, scene).map_err(failed)?);
+            }
+            let key = ProgramKey::Pass(LivePass::Room);
+            let (program, u) = {
+                let program = self.program(gl, key, id)?;
+                (program.program, program.u.clone())
+            };
+            let Some(held) = self.room.as_mut() else {
+                return Err(failed("no pictures".into()));
+            };
+            if let Some(strip) = &frame.strip
+                && held.number != Some(strip.number)
+            {
+                let (bright, colours) = strip.nv12.split_at(width as usize * height as usize);
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                for (texture, format, size, bytes) in [
+                    (held.strip[0], glow::RED, (width, height), bright),
+                    (held.strip[1], glow::RG, (width / 2, height / 2), colours),
+                ] {
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    gl.tex_sub_image_2d(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        size.0 as i32,
+                        size.1 as i32,
+                        format,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelUnpackData::Slice(Some(bytes)),
+                    );
+                }
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+                held.number = Some(strip.number);
+            }
+            let numbers = frame.uniforms(request.look, request.view, request.phase, request.dim);
+            let flat: Vec<f32> = numbers.iter().flatten().copied().collect();
+            let target = &self.targets["frame"];
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target.framebuffer));
+            gl.viewport(0, 0, target.size.0 as i32, target.size.1 as i32);
+            gl.use_program(Some(program));
+            gl.uniform_4_f32_slice(u.as_ref(), &flat);
+            let pictures = [held.still, held.strip[0], held.strip[1]];
+            let pictures = pictures.into_iter().chain(held.lights.iter().copied());
+            let places = ["t0", "t1", "t2", "t3", "t4", "t5"];
+            let mut used = 0;
+            for (unit, (place, texture)) in places.into_iter().zip(pictures).enumerate() {
+                gl.active_texture(glow::TEXTURE0 + unit as u32);
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                gl.uniform_1_i32(
+                    gl.get_uniform_location(program, place).as_ref(),
+                    unit as i32,
+                );
+                used = unit as u32;
+            }
+            gl.draw_arrays(glow::TRIANGLES, 0, 3);
+            // The other passes empty only the first two places.
+            for unit in (0..=used).rev() {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+        }
+        Ok(())
+    }
+
     /// Render one live frame and read it back as top-down BGRA.
     unsafe fn render(
         &mut self,
@@ -1285,6 +1397,7 @@ impl GlState {
             }
             self.target_id = Some(id);
             self.kept_for = None;
+            unsafe { self.drop_room(gl) };
         }
         // Programs first: a background whose shader won't build allocates
         // nothing.
@@ -1299,6 +1412,7 @@ impl GlState {
             self.target(gl, "pack", view, TargetKind::BYTE, id)?;
         }
         match id {
+            LiveBackgroundId::SeaVilla => unsafe { self.room(gl, request) }?,
             LiveBackgroundId::Silk => unsafe {
                 let field = silk_field_size(view);
                 self.target(gl, "silk-field", field, TargetKind::MIPMAPPED, id)?;
@@ -1728,8 +1842,18 @@ impl GlState {
         }
     }
 
-    unsafe fn destroy(self, gl: &glow::Context) {
+    unsafe fn drop_room(&mut self, gl: &glow::Context) {
+        if let Some(room) = self.room.take() {
+            let all = [room.still].into_iter().chain(room.strip);
+            for texture in all.chain(room.lights) {
+                unsafe { gl.delete_texture(texture) };
+            }
+        }
+    }
+
+    unsafe fn destroy(mut self, gl: &glow::Context) {
         unsafe {
+            self.drop_room(gl);
             for (_, program) in self.programs {
                 gl.delete_program(program.program);
             }
@@ -1741,6 +1865,112 @@ impl GlState {
             }
             gl.delete_vertex_array(self.vao);
         }
+    }
+}
+
+/// How a picture is kept on the chip and handed over: whole colours, one
+/// value or two for a pixel.
+type PictureKind = (u32, u32);
+const RGBA: PictureKind = (glow::RGBA8, glow::RGBA);
+const ONE: PictureKind = (glow::R8, glow::RED);
+const TWO: PictureKind = (glow::RG8, glow::RG);
+
+/// All of a room's textures, or none: what was made before a failure goes.
+unsafe fn room_textures(
+    gl: &glow::Context,
+    scene: &Arc<RoomScene>,
+) -> Result<RoomTextures, String> {
+    let (width, height) = scene.room.strip_size();
+    let still = &scene.still;
+    let mut wanted = vec![
+        (RGBA, still.size, Some(&still.rgba[..]), true),
+        (ONE, (width, height), None, false),
+        (TWO, (width / 2, height / 2), None, false),
+    ];
+    let mut bytes = still.rgba.len() as u64 * 4 / 3 + scene.room.strip_bytes() as u64;
+    for light in &scene.lights {
+        bytes += light.rgba.len() as u64;
+        wanted.push((RGBA, light.size, Some(&light.rgba[..]), false));
+    }
+    let mut made = Vec::with_capacity(wanted.len());
+    for (kind, size, pixels, smaller) in wanted {
+        match unsafe { picture(gl, kind, size, pixels, smaller) } {
+            Ok(texture) => made.push(texture),
+            Err(error) => {
+                for texture in made {
+                    unsafe { gl.delete_texture(texture) };
+                }
+                return Err(error);
+            }
+        }
+    }
+    let lights = made.split_off(3);
+    Ok(RoomTextures {
+        still: made[0],
+        strip: [made[1], made[2]],
+        scene: Arc::clone(scene),
+        number: None,
+        lights,
+        bytes,
+    })
+}
+
+/// A picture to read from, smooth between its pixels; `smaller` adds the
+/// smaller copies a view below the picture's own size reads.
+unsafe fn picture(
+    gl: &glow::Context,
+    kind: PictureKind,
+    size: (u32, u32),
+    pixels: Option<&[u8]>,
+    smaller: bool,
+) -> Result<glow::Texture, String> {
+    unsafe {
+        // The chip refuses a size it can't hold without a word, and the
+        // texture stays black.
+        let most = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+        if size.0 > most || size.1 > most {
+            return Err(format!("{}x{} is more than {most}", size.0, size.1));
+        }
+        // An older mark is not this picture's.
+        gl.get_error();
+        let texture = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            kind.0 as i32,
+            size.0 as i32,
+            size.1 as i32,
+            0,
+            kind.1,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(pixels),
+        );
+        let small = if smaller {
+            glow::LINEAR_MIPMAP_LINEAR
+        } else {
+            glow::LINEAR
+        };
+        for (name, value) in [
+            (glow::TEXTURE_MIN_FILTER, small),
+            (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+            (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+            (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+        ] {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+        }
+        if smaller {
+            gl.generate_mipmap(glow::TEXTURE_2D);
+        }
+        let error = gl.get_error();
+        if error != glow::NO_ERROR {
+            gl.delete_texture(texture);
+            return Err(format!(
+                "a {}x{} picture: GL error {error:#x}",
+                size.0, size.1
+            ));
+        }
+        Ok(texture)
     }
 }
 
@@ -1816,6 +2046,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::live_background::room::{for_tests, room_name};
 
     fn candidate(name: &str) -> RenderNodeCandidate {
         RenderNodeCandidate {
@@ -1994,6 +2225,7 @@ mod tests {
                 dim: 0.0,
                 view: (16, 16),
                 rendering: LiveBackgroundRendering::Shader,
+                room: None,
             });
         }
         assert_eq!(
@@ -2038,6 +2270,42 @@ mod tests {
         assert_eq!(vertex_source(LivePass::GhostFibersBright), VERTEX);
     }
 
+    #[test]
+    fn a_room_lies_where_its_list_says_or_skips() {
+        let Ok(node) = pick_node() else {
+            eprintln!("SKIP: no render node for a room");
+            return;
+        };
+        let Ok(context) = HeadlessGlesContext::open(&node.path) else {
+            eprintln!("SKIP: no GLES context for a room");
+            return;
+        };
+        let gl = &context.gl;
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        if is_software_renderer(&renderer) && !allow_software_renderer() {
+            eprintln!("SKIP: {renderer} is a software rasteriser");
+            return;
+        }
+        let mut state = unsafe { GlState::new(gl) }.expect("GL state");
+        for moving in [false, true] {
+            let id = LiveBackgroundId::SeaVilla;
+            let request = Request {
+                id,
+                look: &super::super::looks::looks(id)[0],
+                phase: 0.0,
+                dim: 0.0,
+                view: for_tests::SIZE,
+                rendering: LiveBackgroundRendering::Shader,
+                room: Some(for_tests::frame(moving)),
+            };
+            let bgra = unsafe { state.render(gl, &request, None) }.expect("a room");
+            for_tests::check(&bgra, moving);
+        }
+        assert_eq!(unsafe { gl.get_error() }, glow::NO_ERROR);
+        eprintln!("a room on {renderer}: as listed");
+        unsafe { state.destroy(gl) };
+    }
+
     /// The GLSL of every background through real GLES against the golden
     /// grids, when this host has EGL (Linux CI may only have Mesa's llvmpipe:
     /// `VIDEORC_LIVE_BACKGROUND_GL_ALLOW_SOFTWARE=1`). Skips otherwise.
@@ -2078,6 +2346,7 @@ mod tests {
                 dim: 0.0,
                 view: internal_size(id, (width, height), GuardLevel::Full),
                 rendering: LiveBackgroundRendering::Shader,
+                room: None,
             };
             let Ok(bgra) = (unsafe { state.render(gl, &request, None) }) else {
                 eprintln!("SKIP {id:?}: this GPU cannot render it");
@@ -2121,6 +2390,7 @@ mod tests {
         };
         let cases: Vec<_> = super::super::looks::ALL_LIVE_BACKGROUNDS
             .into_iter()
+            .filter(|id| room_name(*id).is_none())
             .flat_map(|id| {
                 super::super::looks::looks(id)
                     .iter()
@@ -2151,6 +2421,7 @@ mod tests {
                         dim: 0.0,
                         view,
                         rendering: LiveBackgroundRendering::Shader,
+                        room: None,
                     };
                     let started = std::time::Instant::now();
                     if timed {

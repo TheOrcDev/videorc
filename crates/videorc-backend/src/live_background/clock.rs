@@ -16,6 +16,15 @@ pub struct LiveBackgroundClock {
     anchor_phase: f64,
 }
 
+/// A room has one speed: its films at half of theirs would jerk.
+fn speed(spec: &LiveBackgroundSpec) -> f64 {
+    if super::room::room_name(spec.id).is_some() {
+        1.0
+    } else {
+        motion_factor(spec.motion)
+    }
+}
+
 impl LiveBackgroundClock {
     /// A new clock starts at the look's poster phase, so the first frame is
     /// the poster the streamer clicked.
@@ -24,7 +33,7 @@ impl LiveBackgroundClock {
         Self {
             id: spec.id,
             look: look.id.to_string(),
-            rate: look.rate * motion_factor(spec.motion),
+            rate: look.rate * speed(spec),
             anchor: now,
             anchor_phase: look.poster_phase,
         }
@@ -41,7 +50,7 @@ impl LiveBackgroundClock {
     /// starts again at its poster phase. Returns whether anything changed.
     pub fn update(&mut self, spec: &LiveBackgroundSpec, now: Instant) -> bool {
         let (look, _) = look_or_first(spec.id, &spec.look);
-        let rate = look.rate * motion_factor(spec.motion);
+        let rate = look.rate * speed(spec);
         if spec.id != self.id {
             *self = Self::start(spec, now);
             return true;

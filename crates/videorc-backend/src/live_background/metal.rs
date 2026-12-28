@@ -44,14 +44,15 @@ use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer,
     MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary,
-    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
     MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter, MTLSamplerMipFilter,
-    MTLSamplerState, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
+    MTLSamplerState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage,
 };
 
 use super::glsl::LivePass;
+use super::room::{Picture, RoomFrame, RoomScene};
 use super::steps::step_plan;
 use super::{
     GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard, LiveLook,
@@ -105,7 +106,8 @@ pub const GHOST_FIBERS_SCENE_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Floa
 pub const LIVE_BACKGROUND_MSL: &str = concat!(
     include_str!("live_background.metal"),
     include_str!("looped.metal"),
-    include_str!("kept.metal")
+    include_str!("kept.metal"),
+    include_str!("room.metal")
 );
 
 /// The MSL vertex function of a pass: the full-screen triangle, or an
@@ -166,6 +168,7 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::FrostPaper => "frost_paper",
         LivePass::FrostFingers => "frost_fingers",
         LivePass::Frost => "frost_main",
+        LivePass::Room => "room_main",
     }
 }
 
@@ -216,7 +219,8 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::RainyWindow
         | LivePass::Canyon
         | LivePass::Cloudbank
-        | LivePass::Frost => FRAME_FORMAT,
+        | LivePass::Frost
+        | LivePass::Room => FRAME_FORMAT,
     }
 }
 
@@ -246,6 +250,8 @@ pub struct LiveDraw<'a> {
     pub dim: f32,
     pub output: (u32, u32),
     pub level: GuardLevel,
+    /// What a room draws; `None` for every other background.
+    pub room: Option<&'a RoomFrame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +318,22 @@ struct Targets {
     bytes: u64,
 }
 
+/// Strips held at once: one is filled while the chip may still read the last.
+const ROOM_STRIPS: usize = 3;
+
+/// A room's pictures on the chip.
+struct RoomTextures {
+    scene: Arc<RoomScene>,
+    still: Retained<MetalTexture>,
+    /// Each strip's brightness and its two colours.
+    strips: Vec<[Retained<MetalTexture>; 2]>,
+    /// The strip that shows, and its number.
+    current: usize,
+    number: Option<u64>,
+    lights: Vec<Retained<MetalTexture>>,
+    bytes: u64,
+}
+
 /// The previous tick's live command buffer, kept only to read its GPU time.
 struct PendingCommandBuffer(Retained<MetalCommandBuffer>);
 
@@ -326,6 +348,7 @@ pub struct LiveBackgroundMetalRenderer {
     compile_failed: bool,
     pipelines: HashMap<LivePass, Retained<MetalPipeline>>,
     targets: Option<Targets>,
+    room: Option<RoomTextures>,
     /// Plan 193: the frame `render` drew this tick, stamped with the tick's
     /// instant, for a leg that draws it too (`frame_at`). Cleared at the top
     /// of every `render` and whenever the targets go, so a tick that drew
@@ -347,6 +370,35 @@ pub struct LiveBackgroundMetalRenderer {
 // a time (never concurrently); the Metal objects it holds are only ever
 // touched through it.
 unsafe impl Send for LiveBackgroundMetalRenderer {}
+
+/// Copies `bytes`, rows without a gap, into a picture's full size.
+fn fill(
+    texture: &MetalTexture,
+    size: (u32, u32),
+    pixel_bytes: usize,
+    bytes: &[u8],
+) -> Result<(), DrawError> {
+    let (width, height) = (size.0 as usize, size.1 as usize);
+    let row = width * pixel_bytes;
+    if bytes.is_empty() || bytes.len() < row * height {
+        return Err(DrawError::Resources);
+    }
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width,
+            height,
+            depth: 1,
+        },
+    };
+    let start = NonNull::new(bytes.as_ptr() as *mut c_void).ok_or(DrawError::Resources)?;
+    // SAFETY: `bytes` holds `height` rows of `row` bytes for the call, and the
+    // region is the texture's own size.
+    unsafe {
+        texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(region, 0, start, row);
+    }
+    Ok(())
+}
 
 impl LiveBackgroundMetalRenderer {
     /// A renderer for one leg, holding nothing yet. `None` only when the
@@ -372,6 +424,7 @@ impl LiveBackgroundMetalRenderer {
             compile_failed: false,
             pipelines: HashMap::new(),
             targets: None,
+            room: None,
             last_frame: None,
             guard: LiveBackgroundGuard::new(),
             pending: None,
@@ -424,6 +477,13 @@ impl LiveBackgroundMetalRenderer {
             ));
             return None;
         }
+        let Ok(room) = input.room_frame() else {
+            // The room's files are still being read, or can't be: the poster,
+            // and nothing kept of the background before.
+            self.drop_targets();
+            self.report_status(input.status(LiveBackgroundRendering::Still, None, p95));
+            return None;
+        };
         let draw = LiveDraw {
             id: input.spec.id,
             look: input.look,
@@ -431,6 +491,7 @@ impl LiveBackgroundMetalRenderer {
             dim: input.dim,
             output,
             level,
+            room: room.as_ref(),
         };
         match self.draw(&draw) {
             Ok(frame) => {
@@ -484,6 +545,9 @@ impl LiveBackgroundMetalRenderer {
         };
         let (phase, dim) = (draw.phase, draw.dim);
         match scratch {
+            Scratch::None if draw.room.is_some() => {
+                self.draw_room(&command_buffer, &frame, draw, view)?;
+            }
             Scratch::None => {
                 // A background without scratch is one pass.
                 let pass = super::glsl::passes(draw.id)[0];
@@ -769,7 +833,8 @@ impl LiveBackgroundMetalRenderer {
     pub fn resources(&self) -> (u32, u64) {
         (
             self.pipelines.len() as u32,
-            self.targets.as_ref().map_or(0, |targets| targets.bytes),
+            self.targets.as_ref().map_or(0, |targets| targets.bytes)
+                + self.room.as_ref().map_or(0, |room| room.bytes),
         )
     }
 
@@ -780,7 +845,10 @@ impl LiveBackgroundMetalRenderer {
     }
 
     pub fn holds_resources(&self) -> bool {
-        self.library.is_some() || !self.pipelines.is_empty() || self.targets.is_some()
+        self.library.is_some()
+            || !self.pipelines.is_empty()
+            || self.targets.is_some()
+            || self.room.is_some()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -796,6 +864,7 @@ impl LiveBackgroundMetalRenderer {
 
     fn drop_targets(&mut self) {
         self.targets = None;
+        self.room = None;
         self.last_frame = None;
         self.report_resources();
     }
@@ -945,6 +1014,9 @@ impl LiveBackgroundMetalRenderer {
             return Ok(());
         }
         self.targets = None;
+        if super::room::room_name(id).is_none() {
+            self.room = None;
+        }
         let frame = self.texture(FRAME_FORMAT, view, false)?;
         let mut bytes = frame.allocatedSize() as u64;
         let light = self.light_format;
@@ -1029,7 +1101,8 @@ impl LiveBackgroundMetalRenderer {
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField
-            | LiveBackgroundId::RainyWindow => Scratch::None,
+            | LiveBackgroundId::RainyWindow
+            | LiveBackgroundId::SeaVilla => Scratch::None,
             LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
                 let plan = step_plan(id).ok_or(DrawError::Resources)?;
                 let mut pictures = Vec::with_capacity(plan.steps.len());
@@ -1052,6 +1125,123 @@ impl LiveBackgroundMetalRenderer {
         });
         self.report_resources();
         Ok(())
+    }
+
+    /// A room: its still and lights are uploaded once, the strip whenever
+    /// there is a new one, and one pass lays them together.
+    fn draw_room(
+        &mut self,
+        command_buffer: &MetalCommandBuffer,
+        target: &MetalTexture,
+        draw: &LiveDraw<'_>,
+        view: (u32, u32),
+    ) -> Result<(), DrawError> {
+        let room = draw.room.ok_or(DrawError::Resources)?;
+        self.ensure_room(command_buffer, &room.scene)?;
+        let (width, height) = room.scene.room.strip_size();
+        let held = self.room.as_mut().ok_or(DrawError::Resources)?;
+        if let Some(strip) = &room.strip
+            && held.number != Some(strip.number)
+        {
+            let next = (held.current + 1) % held.strips.len();
+            let (bright, colours) = strip.nv12.split_at(width as usize * height as usize);
+            fill(&held.strips[next][0], (width, height), 1, bright)?;
+            fill(&held.strips[next][1], (width / 2, height / 2), 2, colours)?;
+            held.current = next;
+            held.number = Some(strip.number);
+        }
+        let [bright, colours] = held.strips[held.current].clone();
+        let mut pictures = vec![held.still.clone(), bright, colours];
+        pictures.extend(held.lights.iter().cloned());
+        // Every place the shader names holds a picture; one without a light
+        // is never read.
+        pictures.resize(6, held.still.clone());
+        let reads: Vec<&MetalTexture> = pictures.iter().map(|picture| &**picture).collect();
+        self.encode(
+            command_buffer,
+            LivePass::Room,
+            target,
+            &room.uniforms(draw.look, view, draw.phase, draw.dim),
+            &reads,
+        )
+    }
+
+    fn ensure_room(
+        &mut self,
+        command_buffer: &MetalCommandBuffer,
+        scene: &Arc<RoomScene>,
+    ) -> Result<(), DrawError> {
+        if self
+            .room
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(&held.scene, scene))
+        {
+            return Ok(());
+        }
+        self.room = None;
+        let (width, height) = scene.room.strip_size();
+        let colour = MTLPixelFormat::RGBA8Unorm;
+        let upload = |picture: &Picture, smaller: bool| -> Result<_, DrawError> {
+            let texture = self.picture(colour, picture.size, smaller)?;
+            fill(&texture, picture.size, 4, &picture.rgba)?;
+            Ok(texture)
+        };
+        let still = upload(&scene.still, true)?;
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .ok_or(DrawError::Resources)?;
+        blit.generateMipmapsForTexture(&still);
+        blit.endEncoding();
+        let lights = scene
+            .lights
+            .iter()
+            .map(|light| upload(light, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut strips = Vec::with_capacity(ROOM_STRIPS);
+        for _ in 0..ROOM_STRIPS {
+            strips.push([
+                self.picture(MTLPixelFormat::R8Unorm, (width, height), false)?,
+                self.picture(MTLPixelFormat::RG8Unorm, (width / 2, height / 2), false)?,
+            ]);
+        }
+        let bytes = [&still]
+            .into_iter()
+            .chain(&lights)
+            .chain(strips.iter().flatten())
+            .map(|texture| texture.allocatedSize() as u64)
+            .sum();
+        self.room = Some(RoomTextures {
+            scene: Arc::clone(scene),
+            still,
+            strips,
+            current: 0,
+            number: None,
+            lights,
+            bytes,
+        });
+        self.report_resources();
+        Ok(())
+    }
+
+    /// A picture the processor fills and a pass reads.
+    fn picture(
+        &self,
+        format: MTLPixelFormat,
+        size: (u32, u32),
+        mipmapped: bool,
+    ) -> Result<Retained<MetalTexture>, DrawError> {
+        let descriptor = unsafe {
+            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                format,
+                size.0.max(1) as usize,
+                size.1.max(1) as usize,
+                mipmapped,
+            )
+        };
+        descriptor.setUsage(MTLTextureUsage::ShaderRead);
+        self.device
+            .newTextureWithDescriptor(&descriptor)
+            .ok_or(DrawError::Resources)
     }
 
     /// A private render target the passes also sample.
@@ -1205,7 +1395,7 @@ impl LiveBackgroundMetalRenderer {
     /// a blit into a shared buffer after the last draw completed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn read_frame_bgra(&self, frame: &LiveFrame) -> Option<Vec<u8>> {
-        use objc2_metal::{MTLBuffer, MTLOrigin, MTLResourceOptions, MTLSize};
+        use objc2_metal::{MTLBuffer, MTLResourceOptions};
         self.wait_last_draw();
         let (width, height) = (frame.width as usize, frame.height as usize);
         let bytes_per_row = width * 4;
@@ -1265,6 +1455,7 @@ mod tests {
 
     use super::*;
     use crate::live_background::glsl::passes;
+    use crate::live_background::room::for_tests;
     use crate::live_background::runtime::{LiveBackgroundTick, sync};
     use crate::live_background::{ALL_LIVE_BACKGROUNDS, BASE_COLOR, css_id, look_or_first, looks};
     use crate::protocol::{EffectiveSceneBackground, LiveBackgroundMotion, LiveBackgroundSpec};
@@ -1281,6 +1472,37 @@ mod tests {
             eprintln!("skipping: no Metal device available in this environment");
         }
         renderer.map(|renderer| (renderer, board))
+    }
+
+    /// Every background but the rooms, which no reference picture covers.
+    fn drawn_by_shader() -> impl Iterator<Item = LiveBackgroundId> {
+        let rooms = |id: &LiveBackgroundId| crate::live_background::room::room_name(*id).is_none();
+        ALL_LIVE_BACKGROUNDS.into_iter().filter(rooms)
+    }
+
+    #[test]
+    fn a_room_lies_where_its_list_says() {
+        let Some((mut renderer, _board)) = renderer() else {
+            return;
+        };
+        for moving in [false, true] {
+            let room = for_tests::frame(moving);
+            let frame = renderer
+                .draw(&LiveDraw {
+                    id: LiveBackgroundId::SeaVilla,
+                    look: &looks(LiveBackgroundId::SeaVilla)[0],
+                    phase: 0.0,
+                    dim: 0.0,
+                    output: for_tests::SIZE,
+                    level: GuardLevel::Full,
+                    room: Some(&room),
+                })
+                .expect("a room");
+            renderer.wait_last_draw();
+            for_tests::check(&renderer.read_frame_bgra(&frame).unwrap(), moving);
+        }
+        renderer.release();
+        assert_eq!(renderer.resources(), (0, 0));
     }
 
     fn id_from_css(css: &str) -> LiveBackgroundId {
@@ -1372,7 +1594,7 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        let looks: usize = ALL_LIVE_BACKGROUNDS.map(|id| looks(id).len()).iter().sum();
+        let looks: usize = drawn_by_shader().map(|id| looks(id).len()).sum();
         assert_eq!(frames.len(), 2 * looks);
         Golden { size, grid, frames }
     }
@@ -1392,6 +1614,7 @@ mod tests {
                 dim: 0.0,
                 output: (golden.size.0 as u32, golden.size.1 as u32),
                 level: GuardLevel::Full,
+                room: None,
             })
             .expect("the pass renders");
         assert_eq!((live.width as usize, live.height as usize), golden.size);
@@ -1855,6 +2078,7 @@ mod tests {
                 dim: 0.0,
                 output: (1920, 1080),
                 level: GuardLevel::Half,
+                room: None,
             })
             .expect("renders at half");
         assert_eq!((half.width, half.height), (960, 540));
@@ -1893,6 +2117,7 @@ mod tests {
                         dim: 0.0,
                         output: (320, 180),
                         level: GuardLevel::Full,
+                        room: None,
                     })
                     .expect("renders");
                 let (programs, bytes) = renderer.resources();
@@ -1937,6 +2162,7 @@ mod tests {
                         dim: 0.0,
                         output,
                         level: GuardLevel::Full,
+                        room: None,
                     })
                     .expect("renders");
                 renderer.wait_last_draw();
@@ -2039,7 +2265,7 @@ mod tests {
                 .unwrap_or_default()
         };
         eprintln!("host before: {}", load());
-        for id in ALL_LIVE_BACKGROUNDS {
+        for id in drawn_by_shader() {
             for look in looks(id) {
                 for (output, level) in [
                     ((1920_u32, 1080_u32), GuardLevel::Full),
@@ -2059,6 +2285,7 @@ mod tests {
                                 dim: 0.0,
                                 output,
                                 level,
+                                room: None,
                             })
                             .expect("renders");
                         let ms = renderer.wait_last_draw().expect("timed");

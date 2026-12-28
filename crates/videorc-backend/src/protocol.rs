@@ -457,6 +457,7 @@ mod tests {
             "canyon",
             "cloudbank",
             "frost",
+            "sea-villa",
         ];
         assert_eq!(ALL_LIVE_BACKGROUNDS.len(), expected.len());
         for (id, wire) in ALL_LIVE_BACKGROUNDS.into_iter().zip(expected) {
