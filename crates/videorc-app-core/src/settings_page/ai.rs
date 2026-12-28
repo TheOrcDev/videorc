@@ -36,9 +36,9 @@ pub mod copy {
     pub const SAVE: &str = "Save and check";
     pub const REMOVE_CONFIRM: &str = "Remove key";
     /// After a save or a removal that couldn't look into the key store.
-    pub const OLDER_COPY: &str = "Videorc couldn't open your keyring. An older key may still be in it and come back when you start Videorc again.";
+    pub const OLDER_COPY: &str = "Videorc couldn't change your keyring. An older key may still be in it and come back when you start Videorc again. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
     /// The key store couldn't be read: "no key" would be a guess.
-    pub const CANT_TELL: &str = "Videorc can't look into your keyring, so it can't tell whether a key is saved there. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first.";
+    pub const CANT_TELL: &str = "Videorc can't look into your keyring, so it can't tell whether a key is saved there. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
     pub const TRY_AGAIN: &str = "Try again";
     pub const TRYING: &str = "Trying…";
     pub const OPEN_BILLING: &str = "Open Neon billing";

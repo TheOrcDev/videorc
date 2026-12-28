@@ -118,10 +118,10 @@ impl std::fmt::Display for KeyFailure {
         match self {
             KeyFailure::Engine { message, .. } => f.write_str(message),
             KeyFailure::NotRemoved => f.write_str(
-                "Videorc couldn't remove the key, so it is still saved. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first.",
+                "Videorc couldn't remove the key, so it is still saved. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.",
             ),
             KeyFailure::StoreClosed => f.write_str(
-                "Videorc can't look into your keyring, so the key may still be in it. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first.",
+                "Videorc can't look into your keyring, so the key may still be in it. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.",
             ),
         }
     }
