@@ -118,10 +118,10 @@ impl std::fmt::Display for KeyFailure {
         match self {
             KeyFailure::Engine { message, .. } => f.write_str(message),
             KeyFailure::NotRemoved => f.write_str(
-                "Videorc couldn't remove the key, so it is still saved. Unlock your keyring and try again.",
+                "Videorc couldn't remove the key, so it is still saved. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first.",
             ),
             KeyFailure::StoreClosed => f.write_str(
-                "Videorc can't open your keyring, so the key may still be in it. Unlock your keyring and try again.",
+                "Videorc can't look into your keyring, so the key may still be in it. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first.",
             ),
         }
     }
@@ -172,6 +172,16 @@ pub struct HandOver {
     pub failed: Vec<(AiKeyProvider, String)>,
     /// Why the key store couldn't be opened: saved keys may be waiting in it.
     pub store_closed: Option<String>,
+    /// A place for a key couldn't be read (a locked database): nobody can
+    /// tell whether a key is saved there.
+    pub unread: bool,
+}
+
+impl HandOver {
+    /// Whether "no key" would be a guess.
+    pub fn cant_tell(&self) -> bool {
+        self.unread || self.store_closed.is_some()
+    }
 }
 
 /// At every engine that comes up: give it the saved keys. `open` runs only
@@ -199,7 +209,10 @@ pub async fn hand_over<V: KeyVault>(
             // A serde error can quote what it read, so it isn't passed on.
             Ok(Some(text)) => serde_json::from_str::<KeyEntry>(&Zeroizing::new(text))
                 .map_err(|_| "the saved entry is damaged".to_string()),
-            Err(cause) => Err(cause),
+            Err(cause) => {
+                done.unread = true;
+                Err(cause)
+            }
         };
         let handed = match entry {
             Ok(entry) => ask(engine, SET, entry.params(provider, AiKeyKept::App))
@@ -261,7 +274,8 @@ pub async fn save<V: KeyVault>(
 /// While the store refuses, the engine keeps its copy too: the page goes on
 /// showing the key as saved, which it is, and Remove can be pressed again.
 /// Only a key that lasts until Videorc closes goes from the engine although
-/// the store is shut, and the answer says that an older one may be in there.
+/// the store is shut or refuses, and the answer says that an older one may be
+/// in there.
 pub async fn remove<V: KeyVault>(
     engine: &impl KeyEngine,
     open: impl FnOnce() -> Opened<V>,
@@ -272,21 +286,23 @@ pub async fn remove<V: KeyVault>(
     // Switched off, the engine's refusal below is the answer, and the store
     // stays shut.
     if status.enabled && !status.engine_keeps {
-        match open() {
+        let refused = match open() {
             Ok(Some(mut vault)) => vault
                 .remove(&account(provider))
-                .map_err(|_| KeyFailure::NotRemoved)?,
-            Ok(None) => {}
-            Err(_) => {
-                let session_only = status
-                    .keys
-                    .iter()
-                    .any(|key| key.provider == provider && key.kept == AiKeyKept::Session);
-                if !session_only {
-                    return Err(KeyFailure::StoreClosed);
-                }
-                older_copy_may_remain = true;
+                .err()
+                .map(|_| KeyFailure::NotRemoved),
+            Ok(None) => None,
+            Err(_) => Some(KeyFailure::StoreClosed),
+        };
+        if let Some(refused) = refused {
+            let session_only = status
+                .keys
+                .iter()
+                .any(|key| key.provider == provider && key.kept == AiKeyKept::Session);
+            if !session_only {
+                return Err(refused);
             }
+            older_copy_may_remain = true;
         }
     }
     let status = ask(engine, REMOVE, json!({ "provider": provider })).await?;

@@ -187,6 +187,7 @@ async fn a_saved_key_is_handed_to_every_new_engine() {
     let done = hand_over(&next, open).await.unwrap();
     assert_eq!(done.handed, [VERCEL]);
     assert!(done.failed.is_empty() && done.store_closed.is_none());
+    assert!(!done.cant_tell());
     assert_eq!(next.key(VERCEL).as_deref(), Some(KEY));
     assert_eq!(next.status(), saved.status, "saved when it was, not again");
 }
@@ -289,6 +290,7 @@ async fn a_shut_store_is_never_taken_for_an_empty_one() {
     let engine = Engine::new(true, false);
     let done = hand_over(&engine, shut).await.unwrap();
     assert_eq!(done.store_closed.as_deref(), Some("the keyring is locked"));
+    assert!(done.cant_tell());
     assert_eq!(
         remove(&engine, shut, VERCEL).await.unwrap_err(),
         KeyFailure::StoreClosed
@@ -328,6 +330,7 @@ async fn one_bad_entry_doesnt_hold_back_the_others_and_names_no_key() {
         .await
         .unwrap();
     assert_eq!(done.failed.len(), 3, "a locked keyring is told, not hidden");
+    assert!(done.cant_tell());
 }
 
 #[test]
@@ -338,6 +341,33 @@ fn an_entry_has_a_name_the_linux_store_accepts() {
         assert!(
             name.bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        );
+    }
+}
+
+/// A keyring that never works must not make a key for this run stick.
+#[tokio::test]
+async fn a_key_for_this_run_can_go_although_the_store_refuses() {
+    let vault = Vault::default();
+    {
+        let mut disk = vault.0.lock().unwrap();
+        disk.refuse_write = true;
+        disk.refuse_remove = true;
+    }
+    let open = || Ok(Some(vault.clone()));
+    let engine = Engine::new(true, false);
+    save(&engine, open, VERCEL, entry(KEY)).await.unwrap();
+    let removed = remove(&engine, open, VERCEL).await.unwrap();
+    assert!(removed.status.keys.is_empty() && removed.older_copy_may_remain);
+}
+
+#[test]
+fn a_refused_removal_says_what_helps() {
+    for failure in [KeyFailure::NotRemoved, KeyFailure::StoreClosed] {
+        assert!(
+            failure
+                .to_string()
+                .contains("unlock or close every locked database")
         );
     }
 }

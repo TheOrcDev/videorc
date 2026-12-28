@@ -32,7 +32,7 @@ use videorc_kit::{
 };
 use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyCheckState, AiKeyProvider, AiKeysStatus};
 
-use crate::app::ai_keys::{Engine, hand_overs, open_vault, store_was_shut};
+use crate::app::ai_keys::{Engine, cant_tell, hand_overs, look_again, open_vault};
 
 /// The open window: whose key, and what was typed.
 struct Form {
@@ -56,8 +56,9 @@ pub struct AiKeysPage {
     form_dialog: DialogHandle,
     removing: Option<AiKeyProvider>,
     remove_dialog: DialogHandle,
-    /// A save or a removal is on its way.
+    /// A save, a removal or another look is on its way.
     pending: bool,
+    looking: bool,
     form_error: Option<String>,
     page_error: Option<String>,
     /// Bumped by every change: an older read never replaces a newer answer.
@@ -95,6 +96,7 @@ impl AiKeysPage {
             removing: None,
             remove_dialog: DialogHandle::new(false),
             pending: false,
+            looking: false,
             form_error: None,
             page_error: None,
             revision: 0,
@@ -313,6 +315,31 @@ impl AiKeysPage {
         cx.notify();
     }
 
+    /// Looks into the key store again; its own unlock prompt may come up.
+    fn try_again(&mut self, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        self.looking = true;
+        let engine = self.engine.clone();
+        let blocking = self.runtime.clone();
+        let job = self
+            .runtime
+            .spawn_blocking(move || look_again(&blocking, &engine));
+        cx.spawn(async move |this, cx| {
+            let _ = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                this.looking = false;
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn row(&self, index: usize, row: KeyRow, cx: &mut Context<Self>) -> AnyElement {
         let provider = row.provider;
         let mut line = SettingsRow::new(("ai-key", index), row.name);
@@ -414,8 +441,25 @@ impl AiKeysPage {
             .title(copy::KEYS)
             .description_text(copy::KEYS_DESCRIPTION)
             .child(list);
-        let shut = store_was_shut().then(|| copy::STORE_SHUT.to_string());
-        if let Some(error) = self.page_error.clone().or(shut) {
+        if cant_tell() {
+            saved = saved.child(
+                Alert::new("ai-keys-cant-tell")
+                    .variant(AlertVariant::Warning)
+                    .title(copy::CANT_TELL)
+                    .action(
+                        Button::new("ai-keys-try-again")
+                            .label(if self.looking {
+                                copy::TRYING
+                            } else {
+                                copy::TRY_AGAIN
+                            })
+                            .variant(ButtonVariant::Outline)
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.try_again(cx))),
+                    ),
+            );
+        }
+        if let Some(error) = self.page_error.clone() {
             saved = saved.child(
                 Alert::new("ai-keys-error")
                     .variant(AlertVariant::Warning)

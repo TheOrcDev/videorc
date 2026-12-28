@@ -50,9 +50,9 @@ impl KeyEngine for Engine {
     }
 }
 
-/// The key store was shut when the engine came up, so saved keys may be
-/// waiting in it. The Settings page says so.
-static STORE_WAS_SHUT: AtomicBool = AtomicBool::new(false);
+/// The last look into the key store couldn't tell whether keys are saved. The
+/// Settings page says that instead of "no key".
+static CANT_TELL: AtomicBool = AtomicBool::new(false);
 
 /// Counts the hand-overs that ended, for a page that was open meanwhile.
 static HANDED_OVER: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
@@ -61,12 +61,26 @@ pub fn hand_overs() -> watch::Receiver<u64> {
     HANDED_OVER.subscribe()
 }
 
-pub fn store_was_shut() -> bool {
-    STORE_WAS_SHUT.load(Ordering::Relaxed)
+pub fn cant_tell() -> bool {
+    CANT_TELL.load(Ordering::Relaxed)
 }
 
-/// The Secret Service. One that can't be used now is an error, never "no
-/// store": a key saved earlier may be in it.
+/// The key store without ever asking the person for anything: for the start,
+/// where a password prompt out of nowhere would only frighten.
+pub fn open_vault_quietly() -> Opened<impl KeyVault> {
+    #[cfg(target_os = "linux")]
+    {
+        let store = crate::platform::linux::platform().secret_store()?;
+        if !store.status().available {
+            return Err("no keyring Videorc can use now".to_string());
+        }
+    }
+    open_vault()
+}
+
+/// The Secret Service, for something the person just asked for: reading,
+/// saving and removing may show the keyring's own unlock prompt. What it
+/// refuses is an error, never "no key".
 #[cfg(target_os = "linux")]
 pub fn open_vault() -> Opened<impl KeyVault> {
     use crate::platform::linux::secrets::SecretService;
@@ -89,11 +103,7 @@ pub fn open_vault() -> Opened<impl KeyVault> {
     }
 
     let store = crate::platform::linux::platform().secret_store()?;
-    if store.status().available {
-        Ok(Some(Keyring(store)))
-    } else {
-        Err("no keyring Videorc can use now".to_string())
-    }
+    Ok(Some(Keyring(store)))
 }
 
 /// macOS: the keychain follows with the signed test build; until then a key
@@ -120,6 +130,37 @@ pub fn open_vault() -> Opened<impl KeyVault> {
     Ok(None::<Never>)
 }
 
+/// Hands the saved keys to the engine and notes what it saw. Blocks for as
+/// long as `open`'s store does.
+fn look<V: KeyVault>(
+    handle: &Handle,
+    engine: &Engine,
+    open: impl FnOnce() -> Opened<V>,
+) -> Result<(), String> {
+    let done = handle
+        .block_on(hand_over(engine, open))
+        .map_err(|failure| failure.to_string())?;
+    CANT_TELL.store(done.cant_tell(), Ordering::Relaxed);
+    if let Some(cause) = &done.store_closed {
+        eprintln!("[videorc-app] saved AI keys may be waiting: {cause}");
+    }
+    for (provider, cause) in &done.failed {
+        eprintln!(
+            "[videorc-app] the saved {} key wasn't handed over: {cause}",
+            provider.label()
+        );
+    }
+    Ok(())
+}
+
+/// Settings' Try again: the person is there, so the keyring may ask.
+pub fn look_again(handle: &Handle, engine: &Engine) {
+    if let Err(failure) = look(handle, engine, open_vault) {
+        eprintln!("[videorc-app] the saved AI keys weren't handed over: {failure}");
+    }
+    HANDED_OVER.send_modify(|ended| *ended += 1);
+}
+
 /// Gives every new engine the saved keys.
 pub fn start(runtime: &Handle, mut backend: watch::Receiver<BackendState>) {
     let handle = runtime.clone();
@@ -135,23 +176,11 @@ pub fn start(runtime: &Handle, mut backend: watch::Receiver<BackendState>) {
                 served = up;
                 let engine = Engine::new(backend.clone());
                 let blocking = handle.clone();
-                // A keyring may ask for its password: a thread of its own.
                 let done = handle
-                    .spawn_blocking(move || blocking.block_on(hand_over(&engine, open_vault)))
+                    .spawn_blocking(move || look(&blocking, &engine, open_vault_quietly))
                     .await;
                 match done {
-                    Ok(Ok(done)) => {
-                        STORE_WAS_SHUT.store(done.store_closed.is_some(), Ordering::Relaxed);
-                        if let Some(cause) = done.store_closed {
-                            eprintln!("[videorc-app] saved AI keys may be waiting: {cause}");
-                        }
-                        for (provider, cause) in done.failed {
-                            eprintln!(
-                                "[videorc-app] the saved {} key wasn't handed over: {cause}",
-                                provider.label()
-                            );
-                        }
-                    }
+                    Ok(Ok(())) => {}
                     Ok(Err(failure)) => {
                         // Not up after all: the next change tries again.
                         served = None;
