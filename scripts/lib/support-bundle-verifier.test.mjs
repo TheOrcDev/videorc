@@ -446,6 +446,71 @@ describe('validateSupportBundle', () => {
     assert.match(result.failures.join('\n'), /must not contain a fallbackReason/)
   })
 
+  it('verifies a bundle without export sections (older builds) with no warnings', () => {
+    const plain = validateSupportBundle(validBundle())
+    assert.deepEqual(plain, { ok: true, failures: [], warnings: [] })
+
+    const windows = validateSupportBundle(validWindowsAcceptanceBundle(), {
+      windowsAcceptance: true
+    })
+    assert.deepEqual(windows, { ok: true, failures: [], warnings: [] })
+  })
+
+  it('warns about every part of the bundle that was not read', () => {
+    const notRead = { notRead: true }
+    const bundle = validBundle({
+      recording: notRead,
+      diagnostics: notRead,
+      sessions: [],
+      exportSections: [
+        { name: 'sessions', durationMs: 5001, outcome: 'timed-out' },
+        { name: 'recording', durationMs: 5000, outcome: 'timed-out' },
+        { name: 'devices', durationMs: 120, outcome: 'done' },
+        { name: 'diagnostics', durationMs: 3, outcome: 'not-read' }
+      ]
+    })
+
+    const result = validateSupportBundle(bundle)
+
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.warnings, [
+      'sessions was not read for this bundle (timed-out).',
+      'recording was not read for this bundle (timed-out).',
+      'diagnostics was not read for this bundle (not-read).'
+    ])
+  })
+
+  it('fails Windows acceptance when a part it judges was not read', () => {
+    const withOutcome = (name, outcome) =>
+      validateSupportBundle(
+        validWindowsAcceptanceBundle({ exportSections: [{ name, durationMs: 5000, outcome }] }),
+        { windowsAcceptance: true }
+      )
+
+    for (const name of ['devices', 'diagnostics', 'recording', 'health.ffmpeg']) {
+      assert.equal(withOutcome(name, 'done').ok, true)
+      for (const outcome of ['timed-out', 'not-read']) {
+        assert.deepEqual(withOutcome(name, outcome).failures, [
+          `windows acceptance requires ${name} to be read (${outcome}).`
+        ])
+      }
+    }
+
+    const sessions = withOutcome('sessions', 'timed-out')
+    assert.equal(sessions.ok, true)
+    assert.equal(sessions.warnings.length, 1)
+  })
+
+  it('rejects malformed export sections', () => {
+    assert.equal(validateSupportBundle(validBundle({ exportSections: {} })).ok, false)
+    assert.match(
+      validateSupportBundle(
+        validBundle({ exportSections: [null, { name: 'devices' }] })
+      ).failures.join('\n'),
+      /exportSections\.0[^]*exportSections\.1/
+    )
+  })
+
   it('rejects a privileged HWND from any support-bundle section', () => {
     const bundle = validBundle()
     bundle.diagnostics.orderAboveWindowHandle = '0x0000000000001234'

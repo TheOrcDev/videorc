@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +24,153 @@ use crate::screen_capture::DisplayFacts;
 const SCHEMA_VERSION: u32 = 2;
 const SECRET_REDACTION: &str = "<redacted:secret>";
 const DATABASE_PATH_REDACTION: &str = "<redacted:database-path>";
+
+/// How long an export waits for its parts (#3200). They are read side by
+/// side, so an export takes at most the longest of them and then the write:
+/// [`ExportLimits::worst_case`].
+#[derive(Debug, Clone, Copy)]
+pub struct ExportLimits {
+    /// What the backend holds in memory, its database, its files and the facts
+    /// about the machine: milliseconds each, unless the disk is busy or one is
+    /// stuck.
+    pub quick: Duration,
+    /// `ffmpeg -version`: the health check's own limit.
+    pub ffmpeg: Duration,
+    /// The device list: maybe the rest of a run in flight and then a fresh
+    /// one, and macOS gives the FFmpeg probe inside a run 6 s.
+    pub devices: Duration,
+    /// Redacting the bundle and writing the file.
+    pub write: Duration,
+}
+
+pub const EXPORT_LIMITS: ExportLimits = ExportLimits {
+    quick: Duration::from_secs(5),
+    ffmpeg: crate::FFMPEG_STATUS_LIMIT,
+    devices: Duration::from_secs(8),
+    write: Duration::from_secs(5),
+};
+
+impl ExportLimits {
+    pub const fn worst_case(&self) -> Duration {
+        let mut longest = self.quick;
+        if self.ffmpeg.as_millis() > longest.as_millis() {
+            longest = self.ffmpeg;
+        }
+        if self.devices.as_millis() > longest.as_millis() {
+            longest = self.devices;
+        }
+        longest.saturating_add(self.write)
+    }
+}
+
+/// How one part of the bundle was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportSectionOutcome {
+    Done,
+    /// It had no answer at its limit; the bundle went without it.
+    TimedOut,
+    /// It ended before its limit without an answer: its read failed or
+    /// panicked, or an earlier export's read of the same part is still stuck.
+    NotRead,
+}
+
+/// One part of the bundle, by the name it has there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSection {
+    pub name: &'static str,
+    pub duration_ms: u64,
+    pub outcome: ExportSectionOutcome,
+}
+
+/// Reads the parts of one export and keeps how long each took.
+#[derive(Debug, Default)]
+pub struct ExportSections(Mutex<Vec<ExportSection>>);
+
+impl ExportSections {
+    /// `section`'s answer, or `None` once `limit` is over.
+    ///
+    /// It runs on a blocking thread, so one that blocks (a file, the secrets
+    /// store, starting a process) holds no async worker and cannot hold the
+    /// export. At the limit a section that waits is dropped, which also stops
+    /// an FFmpeg it started. One that is blocked cannot be stopped: it keeps
+    /// its thread until the call returns, and its answer goes nowhere.
+    ///
+    /// It never times out under tokio's paused clock, which does not move on
+    /// by itself while a `spawn_blocking` task runs, so a test of a stuck part
+    /// uses real time.
+    pub async fn read<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        limit: Duration,
+        section: impl Future<Output = Option<T>> + Send + 'static,
+    ) -> Option<T> {
+        let started = std::time::Instant::now();
+        let runtime = tokio::runtime::Handle::current();
+        let reading = tokio::task::spawn_blocking(move || {
+            runtime.block_on(async { tokio::time::timeout(limit, section).await.ok().flatten() })
+        });
+        let answer = match tokio::time::timeout(limit, reading).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => None,
+        };
+        let elapsed = started.elapsed();
+        let outcome = match &answer {
+            Some(_) => ExportSectionOutcome::Done,
+            None if elapsed >= limit => ExportSectionOutcome::TimedOut,
+            None => ExportSectionOutcome::NotRead,
+        };
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ExportSection {
+                name,
+                duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                outcome,
+            });
+        answer
+    }
+
+    /// Every part read, the slowest first.
+    pub fn finish(self) -> Vec<ExportSection> {
+        let mut sections = self.0.into_inner().unwrap_or_else(PoisonError::into_inner);
+        sections.sort_by_key(|section| std::cmp::Reverse(section.duration_ms));
+        sections
+    }
+}
+
+/// The parts of one export for the backend log, on one line.
+pub fn export_sections_summary(sections: &[ExportSection]) -> String {
+    let parts: Vec<_> = sections
+        .iter()
+        .map(|section| {
+            let mark = match section.outcome {
+                ExportSectionOutcome::Done => "",
+                ExportSectionOutcome::TimedOut => " (timed out)",
+                ExportSectionOutcome::NotRead => " (not read)",
+            };
+            format!("{} {} ms{mark}", section.name, section.duration_ms)
+        })
+        .collect();
+    parts.join(", ")
+}
+
+/// `write` off the async workers, or an error at `limit`. A write that is
+/// stuck keeps its thread, and may still finish the file, whole
+/// ([`write_whole`]), after the export has said it failed.
+pub async fn write_within<T: Send + 'static>(
+    limit: Duration,
+    write: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    match tokio::time::timeout(limit, tokio::task::spawn_blocking(write)).await {
+        Ok(written) => written.context("Writing the support bundle stopped unexpectedly")?,
+        Err(_) => bail!(
+            "The support bundle was not written within {} seconds",
+            limit.as_secs()
+        ),
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,8 +207,9 @@ pub struct SupportBundleExportInput {
     pub displays: SupportBundleDisplays,
     pub last_audio_meter: Option<AudioMeterSampleSnapshot>,
     pub entitlements: EntitlementsSnapshot,
-    pub recording: RecordingStatus,
-    pub diagnostics: DiagnosticStats,
+    /// `None`, here and below: not read in time, see `export_sections`.
+    pub recording: Option<RecordingStatus>,
+    pub diagnostics: Option<DiagnosticStats>,
     pub logs: Vec<BackendLogEvent>,
     pub sessions: Vec<SessionSummary>,
     /// What this machine measured in the performance check. Secret- and
@@ -69,12 +219,14 @@ pub struct SupportBundleExportInput {
     pub metrics_journal: Option<Vec<Value>>,
     /// The Videorc account as the desktop holds it, against the secrets store
     /// (plan 215 A6).
-    pub account: SupportBundleAccount,
+    pub account: Option<SupportBundleAccount>,
     /// The chat provider rows as they stand (plan 215 A6).
-    pub live_chat: SupportBundleLiveChat,
+    pub live_chat: Option<SupportBundleLiveChat>,
     /// The computer: OS, CPU, memory, GPUs and drivers, and its power state
     /// when the bundle was made (#3113). `None` leaves the section out.
     pub machine: Option<crate::machine_facts::MachineFacts>,
+    /// How each part above was read (#3200).
+    pub export_sections: Vec<ExportSection>,
 }
 
 /// The Videorc account as the support bundle sees it (plan 215 A6): whether
@@ -219,6 +371,9 @@ pub struct SupportBundle {
     /// #3113: the computer and its power state at export.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machine: Option<Value>,
+    /// #3200: how long each part of this bundle took to read, the slowest
+    /// first, and which ran out of time and are missing here.
+    pub export_sections: Vec<ExportSection>,
     pub redaction_summary: SupportBundleRedactionSummary,
 }
 
@@ -304,10 +459,16 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
     );
     let path = directory.join(filename);
     let json = serde_json::to_vec_pretty(&bundle)?;
-    std::fs::write(&path, json)
+    write_whole(&path, &json)
         .with_context(|| format!("Could not write support bundle {}", path.display()))?;
 
     let mut sections = included_sections();
+    sections.retain(|name| {
+        !bundle
+            .export_sections
+            .iter()
+            .any(|part| part.name == name && part.outcome != ExportSectionOutcome::Done)
+    });
     if bundle.metrics_journal.is_some() {
         sections.push("metricsJournal".into());
     }
@@ -321,6 +482,30 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
         path: path.display().to_string(),
         included_sections: sections,
         redaction_summary: bundle.redaction_summary,
+    })
+}
+
+/// Writes beside `path` and renames once complete, so a file with a bundle's
+/// name is never cut short, whenever the write is given up on or ends.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let staged = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+    let written = std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written
+}
+
+/// A part of the bundle, or a mark in its place when it was not read. Only
+/// `recording`, `diagnostics`, `account` and `liveChat` are marked this way;
+/// `devices` carries a warning and `health.ffmpeg` its timed-out message. An
+/// unread `sessions`, `displays`, `displays.captured`, `lastAudioMeter`,
+/// `performanceCheck`, `metricsJournal` or `machine` is empty, null or absent
+/// in its place: only `exportSections` tells it from an empty answer.
+fn section_value<T: Serialize>(section: Option<T>) -> Result<Value> {
+    Ok(match section {
+        Some(section) => serde_json::to_value(section)?,
+        None => serde_json::json!({ "notRead": true }),
     })
 }
 
@@ -345,13 +530,13 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
         );
     }
     let mut entitlements = serde_json::to_value(input.entitlements)?;
-    let mut recording = serde_json::to_value(input.recording)?;
-    let mut diagnostics = serde_json::to_value(input.diagnostics)?;
+    let mut recording = section_value(input.recording)?;
+    let mut diagnostics = section_value(input.diagnostics)?;
     let mut renderer_diagnostics = input.renderer_diagnostics;
     let mut displays = serde_json::to_value(input.displays)?;
     let mut logs = serde_json::to_value(input.logs)?;
-    let mut account = serde_json::to_value(input.account)?;
-    let mut live_chat = serde_json::to_value(input.live_chat)?;
+    let mut account = section_value(input.account)?;
+    let mut live_chat = section_value(input.live_chat)?;
     let mut machine = input.machine.map(serde_json::to_value).transpose()?;
     let mut windows_mf_probe = match crate::windows_mf_probe::load_report(&input.database_path) {
         Ok(report) => report.map(serde_json::to_value).transpose()?,
@@ -418,6 +603,7 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
         account,
         live_chat,
         machine,
+        export_sections: input.export_sections,
         redaction_summary,
     })
 }
@@ -646,6 +832,7 @@ fn included_sections() -> Vec<String> {
         "performanceCheck",
         "account",
         "liveChat",
+        "exportSections",
     ]
     .iter()
     .map(|section| (*section).to_string())
@@ -1083,12 +1270,12 @@ mod tests {
                 sampled_at: "2026-07-06T20:46:00Z".to_string(),
             }),
             entitlements: current_entitlements(),
-            recording: RecordingStatus {
+            recording: Some(RecordingStatus {
                 state: RecordingState::Idle,
                 stream_url: Some("rtmp://127.0.0.1/live/plain-key".to_string()),
                 ..idle_status()
-            },
-            diagnostics: idle_diagnostics(),
+            }),
+            diagnostics: Some(idle_diagnostics()),
             logs: vec![BackendLogEvent {
                 level: "warn".to_string(),
                 message: "token sk-test appeared".to_string(),
@@ -1097,12 +1284,13 @@ mod tests {
             sessions: vec![],
             performance_check: None,
             metrics_journal: None,
-            account: SupportBundleAccount::from_state(
+            account: Some(SupportBundleAccount::from_state(
                 &crate::account::signed_out_account(),
                 &SessionState::SignedOut,
-            ),
-            live_chat: SupportBundleLiveChat::default(),
+            )),
+            live_chat: Some(SupportBundleLiveChat::default()),
             machine: None,
+            export_sections: vec![],
         };
 
         let result = export_support_bundle(input).unwrap();
@@ -1420,18 +1608,19 @@ mod tests {
             displays: SupportBundleDisplays::default(),
             last_audio_meter: None,
             entitlements: current_entitlements(),
-            recording: idle_status(),
-            diagnostics: idle_diagnostics(),
+            recording: Some(idle_status()),
+            diagnostics: Some(idle_diagnostics()),
             logs: vec![],
             sessions: vec![],
             performance_check: None,
             metrics_journal: None,
-            account: SupportBundleAccount::from_state(
+            account: Some(SupportBundleAccount::from_state(
                 &crate::account::signed_out_account(),
                 &SessionState::SignedOut,
-            ),
-            live_chat: SupportBundleLiveChat::default(),
+            )),
+            live_chat: Some(SupportBundleLiveChat::default()),
             machine: None,
+            export_sections: vec![],
         }
     }
 
@@ -1484,7 +1673,7 @@ mod tests {
         ];
         for (account, session, expected) in cases {
             let mut input = minimal_input(None);
-            input.account = SupportBundleAccount::from_state(&account, &session);
+            input.account = Some(SupportBundleAccount::from_state(&account, &session));
             let bundle = build_support_bundle(input).unwrap();
             let mut expected = expected;
             // The redactor folds the home directory in a store error.
@@ -1592,7 +1781,7 @@ mod tests {
             updated_at: "2026-11-03T12:00:00Z".to_string(),
         };
         let mut input = minimal_input(None);
-        input.live_chat = SupportBundleLiveChat::from_snapshot(&snapshot);
+        input.live_chat = Some(SupportBundleLiveChat::from_snapshot(&snapshot));
 
         let bundle = build_support_bundle(input).unwrap();
 
@@ -1614,5 +1803,158 @@ mod tests {
         assert!(between.get("sessionId").is_none());
         assert_eq!(between["providers"], json!([]));
         assert!(included_sections().contains(&"liveChat".to_string()));
+    }
+
+    #[test]
+    fn support_bundle_says_how_long_each_part_took_and_marks_the_missing_ones() {
+        let mut input = minimal_input(None);
+        input.diagnostics = None;
+        input.account = None;
+        input.export_sections = vec![
+            ExportSection {
+                name: "diagnostics",
+                duration_ms: 2001,
+                outcome: ExportSectionOutcome::TimedOut,
+            },
+            ExportSection {
+                name: "account",
+                duration_ms: 3,
+                outcome: ExportSectionOutcome::NotRead,
+            },
+            ExportSection {
+                name: "recording",
+                duration_ms: 0,
+                outcome: ExportSectionOutcome::Done,
+            },
+        ];
+        assert_eq!(
+            export_sections_summary(&input.export_sections),
+            "diagnostics 2001 ms (timed out), account 3 ms (not read), recording 0 ms"
+        );
+
+        let bundle = serde_json::to_value(build_support_bundle(input).unwrap()).unwrap();
+
+        assert_eq!(
+            bundle["exportSections"],
+            json!([
+                { "name": "diagnostics", "durationMs": 2001, "outcome": "timed-out" },
+                { "name": "account", "durationMs": 3, "outcome": "not-read" },
+                { "name": "recording", "durationMs": 0, "outcome": "done" },
+            ])
+        );
+        assert_eq!(bundle["diagnostics"], json!({ "notRead": true }));
+        assert_eq!(bundle["account"], json!({ "notRead": true }));
+        assert_eq!(bundle["recording"]["state"], json!("idle"));
+        assert!(included_sections().contains(&"exportSections".to_string()));
+    }
+
+    /// Far longer than any answer below takes, so only a hang reaches it.
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(20);
+
+    #[tokio::test]
+    async fn a_support_bundle_section_that_blocks_its_thread_holds_nothing_else() {
+        let sections = ExportSections::default();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let (stuck, other) = tokio::join!(
+            sections.read("devices", SHORT, async move {
+                let _ = held.recv();
+                let _ = ended.send(());
+                Some(1)
+            }),
+            sections.read("recording", LONG, async { Some(2) }),
+        );
+        assert_eq!((stuck, other), (None, Some(2)));
+        let sections = sections.finish();
+        let outcome = |name| {
+            let section = sections.iter().find(|section| section.name == name);
+            section.unwrap().outcome
+        };
+        assert_eq!(outcome("devices"), ExportSectionOutcome::TimedOut);
+        assert_eq!(outcome("recording"), ExportSectionOutcome::Done);
+        drop(release);
+        tokio::time::timeout(LONG, end).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_support_bundle_section_that_waits_is_dropped_at_its_limit() {
+        let sections = ExportSections::default();
+        let (kept, dropped) = tokio::sync::oneshot::channel::<()>();
+        let answer = sections.read("health.ffmpeg", SHORT, async move {
+            let _kept = kept;
+            std::future::pending::<Option<()>>().await
+        });
+        assert_eq!(answer.await, None);
+        let gone = tokio::time::timeout(LONG, dropped).await.unwrap();
+        assert!(gone.is_err(), "dropped, never sent");
+        assert_eq!(sections.finish()[0].outcome, ExportSectionOutcome::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn a_support_bundle_section_that_panics_is_not_read_and_not_timed_out() {
+        let sections = ExportSections::default();
+        let answer = sections.read("machine", LONG, async {
+            if true {
+                panic!("the read broke");
+            }
+            Some(())
+        });
+        assert_eq!(answer.await, None);
+        assert_eq!(sections.finish()[0].outcome, ExportSectionOutcome::NotRead);
+    }
+
+    #[test]
+    fn a_support_bundle_names_no_unread_part_as_included() {
+        let directory = crate::test_temp_dir::TestTempDir::new("bundle-included");
+        let mut input = minimal_input(None);
+        input.output_directory = Some(directory.to_path_buf());
+        let part = |name, outcome| ExportSection {
+            name,
+            duration_ms: 1,
+            outcome,
+        };
+        input.export_sections = vec![
+            part("sessions", ExportSectionOutcome::TimedOut),
+            part("lastAudioMeter", ExportSectionOutcome::NotRead),
+            part("displays.captured", ExportSectionOutcome::TimedOut),
+            part("devices", ExportSectionOutcome::Done),
+        ];
+        let included = export_support_bundle(input).unwrap().included_sections;
+        let has = |name: &str| included.iter().any(|section| section == name);
+        assert!(!has("sessions") && !has("lastAudioMeter"));
+        assert!(has("devices") && has("displays") && has("exportSections"));
+    }
+
+    #[test]
+    fn a_support_bundle_file_is_whole_or_not_there() {
+        let directory = crate::test_temp_dir::TestTempDir::new("bundle-whole");
+        let files = || std::fs::read_dir(&*directory).unwrap().count();
+        let path = directory.join("videorc-support-bundle-1.json");
+        write_whole(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+        assert_eq!(files(), 1);
+        // The last step fails: no bundle, and nothing staged stays behind.
+        let taken = directory.join("videorc-support-bundle-2.json");
+        std::fs::create_dir(&taken).unwrap();
+        assert!(write_whole(&taken, b"{}").is_err());
+        assert_eq!(files(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_support_bundle_write_that_hangs_is_an_error_at_its_limit() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let error = write_within(SHORT, move || {
+            let _ = held.recv();
+            let _ = ended.send(());
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("was not written within"));
+        drop(release);
+        tokio::time::timeout(LONG, end).await.unwrap().unwrap();
+        assert_eq!(write_within(LONG, || Ok(3)).await.unwrap(), 3);
     }
 }
