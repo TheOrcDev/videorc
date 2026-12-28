@@ -297,6 +297,7 @@ fn admin_only_method(method: &str) -> bool {
                 // never from a page that draws other people's chat.
                 | "ai.keys.set"
                 | "ai.keys.remove"
+                | "ai.keys.check"
         )
 }
 

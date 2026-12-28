@@ -23,6 +23,7 @@
 
 pub mod about;
 pub mod agents;
+pub mod ai;
 pub mod obs_import;
 pub mod phone_firewall;
 pub mod phone_role;
@@ -50,6 +51,9 @@ pub enum SettingsTab {
     Permissions,
     Shortcuts,
     Remote,
+    /// Plan 285: a person's own AI keys. Hidden: never in [`TABS`], only in
+    /// [`tabs`] while the engine has own keys switched on.
+    Ai,
     About,
 }
 
@@ -61,6 +65,16 @@ pub const TABS: [SettingsTab; 5] = [
     SettingsTab::Remote,
     SettingsTab::About,
 ];
+
+/// The strip as it stands now: [`TABS`], and AI before About while own keys
+/// are switched on.
+pub fn tabs(own_keys: bool) -> Vec<SettingsTab> {
+    let mut tabs = TABS.to_vec();
+    if own_keys {
+        tabs.insert(tabs.len() - 1, SettingsTab::Ai);
+    }
+    tabs
+}
 
 /// The tabs the Rust app has (S3.11a: General and Permissions; S3.11c About
 /// and Remote's Agents section, whose Remote control S3.11b adds; S3.11b
@@ -79,6 +93,7 @@ impl SettingsTab {
             SettingsTab::Permissions => "permissions",
             SettingsTab::Shortcuts => "shortcuts",
             SettingsTab::Remote => "remote",
+            SettingsTab::Ai => "ai",
             SettingsTab::About => "about",
         }
     }
@@ -89,6 +104,7 @@ impl SettingsTab {
             SettingsTab::Permissions => "Permissions",
             SettingsTab::Shortcuts => "Shortcuts",
             SettingsTab::Remote => "Remote",
+            SettingsTab::Ai => "AI",
             SettingsTab::About => "About",
         }
     }
@@ -642,6 +658,12 @@ mod tests {
 
     #[test]
     fn the_tabs_keep_electrons_order_ids_and_retired_ids() {
+        assert_eq!(tabs(false), TABS, "own keys off: the strip as it was");
+        assert_eq!(SettingsTab::parse("ai"), None, "never a stored tab");
+        assert_eq!(
+            tabs(true)[3..],
+            [SettingsTab::Remote, SettingsTab::Ai, SettingsTab::About]
+        );
         let labels: Vec<&str> = TABS.iter().map(|tab| tab.label()).collect();
         assert_eq!(
             labels,

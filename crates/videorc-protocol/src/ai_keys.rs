@@ -74,6 +74,28 @@ pub struct AiKeysStatus {
     pub keys: Vec<AiKeyStatus>,
 }
 
+/// `ai.keys.check`: whether a saved key works, for the person to read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiKeyCheck {
+    pub provider: AiKeyProvider,
+    pub state: AiKeyCheckState,
+    /// Why it doesn't work, as a fixed word: `wrong-key`, `no-credit`, …
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    /// One sentence, never with any part of the key.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiKeyCheckState {
+    Works,
+    Refused,
+    /// The company couldn't be asked, or didn't answer clearly.
+    Unknown,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
