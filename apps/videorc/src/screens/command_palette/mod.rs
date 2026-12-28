@@ -1484,6 +1484,8 @@ impl CommandPalette {
                     "mcp",
                 ],
                 SettingsTab::About => &["version", "update", "release notes", "support bundle"],
+                // Plan 285: hidden, so never in `TABS`.
+                SettingsTab::Ai => &[],
             };
             rows.push(
                 Row::new(
