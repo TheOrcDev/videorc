@@ -32,7 +32,7 @@ use videorc_protocol::{
     Device, DeviceKind, DeviceList, DeviceStatus, HealthEvent, HealthLevel,
     PreviewScreenSourceKind, PreviewScreenStartParams, PreviewScreenState, PreviewScreenStatus,
     RecordingState, RecordingStatus, Scene, SceneSourceKind, SessionStartReadiness,
-    SessionStopParams, StartSessionParams, ToolStatus,
+    SessionStartReadyParams, SessionStopParams, StartSessionParams, ToolStatus,
 };
 
 const WRITER: &str = "studio:test";
@@ -426,8 +426,15 @@ impl StudioBackend for Scripted {
         })
     }
 
-    async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
+    async fn session_start_ready(
+        &self,
+        params: SessionStartReadyParams,
+    ) -> Result<SessionStartReadiness, RpcError> {
         self.note("session.start.ready");
+        assert!(
+            params.start_pressed,
+            "only a press asks, and it says so: a performance check makes way"
+        );
         let gate = self.script.lock().unwrap().start_ready_gate.clone();
         if let Some(gate) = gate {
             gate.acquire().await.unwrap().forget();
