@@ -558,6 +558,7 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "cloudbank" => "storm-light",
         "frost" => "blue-ice",
         "sea-villa" => "daylight",
+        "robot-room" => "neon",
         _ => return None,
     })
 }

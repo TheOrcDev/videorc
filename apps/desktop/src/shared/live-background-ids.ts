@@ -25,12 +25,16 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   canyon: 'sandstone',
   cloudbank: 'storm-light',
   frost: 'blue-ice',
-  'sea-villa': 'daylight'
+  'sea-villa': 'daylight',
+  'robot-room': 'neon'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS
 
 export const LIVE_BACKGROUND_IDS = Object.keys(LIVE_BACKGROUND_DEFAULT_LOOKS) as LiveBackgroundId[]
+
+/** The rooms: a sharp still with small films in it, drawn by the engine only. */
+export const LIVE_BACKGROUND_ROOMS: readonly LiveBackgroundId[] = ['sea-villa', 'robot-room']
 
 /** Calm runs at half the React Bits speed (plan 190 D5). */
 export type LiveBackgroundMotion = 'calm' | 'normal'
