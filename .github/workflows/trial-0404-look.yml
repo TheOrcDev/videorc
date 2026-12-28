@@ -96,7 +96,7 @@ jobs:
           "$RUNNER_TEMP/frames" mover & mover=$!
           trap 'kill $mover' EXIT
           mkdir -p "$RUNNER_TEMP/look"
-          VIDEORC_GPUI_APP_BINARY="$PWD/built/Videorc" node .github/trial/look.mjs "$RUNNER_TEMP/look"
+          LOOK_PART=control VIDEORC_GPUI_APP_BINARY="$PWD/built/Videorc" node .github/trial/look.mjs "$RUNNER_TEMP/look"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

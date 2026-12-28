@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, statSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { loadavg, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -137,10 +137,12 @@ const evidence = (file, name, { clip = false, more = [] } = {}) => {
   assert.equal(a.length, 96 * 54, 'a picture is missing')
   const values = [...a]
   assert(Math.max(...values) - Math.min(...values) > 8, `${name}: one flat colour`)
-  // The left margin: the background alone, never the test pattern.
+  // Everything around the test pattern, without the corner a camera sits in.
   let moved = 0
   for (let y = 0; y < 54; y += 1)
-    for (let x = 0; x < 9; x += 1) moved = Math.max(moved, Math.abs(a[y * 96 + x] - b[y * 96 + x]))
+    for (let x = 0; x < 96; x += 1)
+      if (x < 14 || y < 7 || (x > 82 && y < 28))
+        moved = Math.max(moved, Math.abs(a[y * 96 + x] - b[y * 96 + x]))
   assert(moved >= 2, `${name}: the background stands still (${moved})`)
   return { ...facts, moved }
 }
@@ -336,6 +338,66 @@ const take = async (
   for (const status of seen) drawn(status, id)
   assert.deepEqual([facts.width, facts.height], [width, height])
   return `${seen[0].rendering} to ${seen[1].rendering}, p95 ${seen[1].p95Ms ?? '?'} ms, ${facts.duration.toFixed(1)} s, moved ${facts.moved}`
+}
+
+// Does this virtual Mac repeat whole pictures without any moving background too? Old and new looks in turn.
+if (process.env.LOOK_PART === 'control') {
+  const app = await open()
+  await app.cmd('preview-window-open')
+  await sleep(20000)
+  const count = (file) => {
+    const all = run(['-i', file, '-vf', 'scale=96:54,format=gray', '-f', 'rawvideo', '-'], true)
+    const size = 96 * 54
+    let [repeated, longest, now] = [0, 0, 0]
+    const total = Math.floor(all.length / size)
+    for (let i = 1; i < total; i += 1) {
+      let sum = 0
+      let cells = 0
+      for (let y = 12; y < 42; y += 1)
+        for (let x = 20; x < 76; x += 1, cells += 1)
+          sum += Math.abs(all[i * size + y * 96 + x] - all[(i - 1) * size + y * 96 + x])
+      now = sum / cells < 0.25 ? now + 1 : 0
+      if (now) repeated += 1
+      longest = Math.max(longest, now)
+    }
+    return { total, repeated, longest }
+  }
+  for (const [index, [id, look]] of [
+    [],
+    ['silk', 'satin'],
+    ['veils', 'cold-veil'],
+    ['frost', 'blue-ice'],
+    [],
+    ['side-rays', 'sunbeam'],
+    ['veils', 'paper'],
+    ['canyon', 'sandstone'],
+    []
+  ].entries())
+    await part(`control ${index + 1}: ${id ? `${id} ${look}` : 'no background'}`, async () => {
+      if (id) await put(app, background(id, look))
+      else {
+        await app.cmd('studio-scene-background', { background: null })
+        await until(
+          'no background',
+          async () => !(await app.rq('scene.get'))?.background?.assetId,
+          15000
+        )
+      }
+      await sleep(3000)
+      const started = await session(app, { width: 1920, height: 1080 })
+      await sleep(12000)
+      const status = await live(app)
+      const stopped = await app.rq('session.stop')
+      if (id) drawn(status, id)
+      const file = await resolveFinalRecordingPath({ started, stopped, timeoutMs: 120000 })
+      const seen = count(file)
+      picture(file, 6, `control-${index + 1}`)
+      return `${seen.repeated} of ${seen.total} pictures repeated (${Math.round((100 * seen.repeated) / seen.total)} %), longest ${seen.longest}, p95 ${status?.p95Ms?.toFixed(1) ?? '-'} ms, load ${loadavg()[0].toFixed(1)}`
+    })
+  await part('the app closes', () => app.stop())
+  const failed = results.filter((entry) => !entry.ok)
+  console.log(`${results.length - failed.length} of ${results.length} parts fine`)
+  process.exit(failed.length ? 1 : 0)
 }
 
 // --- An old library: scenes and an active background as 0.40.3 stored them. ---
