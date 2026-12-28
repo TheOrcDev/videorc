@@ -1,6 +1,7 @@
 //! Live backgrounds (plans 190 and 194): shaders behind the screen and camera,
 //! on every platform. Ten come from React Bits; Veils, Smoke, Topography,
-//! Dot Field, Pixel Valley, Rainy Window, Canyon and Frost each repeat without a seam.
+//! Dot Field, Pixel Valley, Rainy Window, Canyon, Cloudbank and Frost each
+//! repeat without a seam.
 //!
 //! A live background is a bundled picture with a shader attached. The scene's
 //! `EffectiveSceneBackground.asset_id` names the look's poster
@@ -27,7 +28,7 @@
 //! - [`glsl::PassKind`]: full-screen, or instanced quads (Ghost Fibers' dots
 //!   and dust, plan 194 N2).
 //! - [`steps`]: the backgrounds that draw some pictures once and keep them
-//!   (Canyon and Frost).
+//!   (Canyon, Cloudbank, Frost).
 //! - [`clock`]: the phase clock (re-based on every change, never jumps).
 //! - [`guard`]: the budget guard (full → half → poster, and back one level
 //!   at a time after a quiet period).

@@ -1174,6 +1174,7 @@ pub enum LiveBackgroundId {
     PixelValley,
     RainyWindow,
     Canyon,
+    Cloudbank,
     Frost,
 }
 

@@ -1,11 +1,11 @@
-//! Backgrounds that draw a list of steps: Canyon and Frost.
+//! Backgrounds that draw a list of steps: Canyon, Cloudbank and Frost.
 //!
 //! Each step is one full-screen pass into its own half-float picture, which
 //! later steps read, and the last one draws the live frame. A **kept** step
-//! never changes with time (the light in a canyon, the fibres of a paper), so
-//! it is drawn once, with the first frame, and again only when its pictures
-//! were made anew: another background, look or size.
-//! That is what makes these two affordable: a frame reads what would take
+//! never changes with time (the light in a canyon, the shape of a cloud, the
+//! fibres of a paper), so it is drawn once, with the first frame, and again
+//! only when its pictures were made anew: another background, look or size.
+//! That is what makes these three affordable: a frame reads what would take
 //! many times its budget to work out.
 //!
 //! Every renderer runs this same list; the desktop gets it in the render JSON.
@@ -86,6 +86,35 @@ const CANYON: StepPlan = StepPlan {
     reads: &[3, 4],
 };
 
+const CLOUDBANK: StepPlan = StepPlan {
+    steps: &[
+        kept(LivePass::CloudbankBump, StepSize::Fixed(512, 512), &[]),
+        kept(LivePass::CloudbankMass, StepSize::Fixed(512, 256), &[0]),
+        kept(
+            LivePass::CloudbankVolume,
+            StepSize::Fixed(1536, 512),
+            &[1, 0],
+        ),
+        // How deep the cloud hangs, as seen from the left, the middle and the
+        // right: a frame looks that up in place of walking through the cloud.
+        kept(LivePass::CloudbankRoof, StepSize::Fixed(3072, 768), &[2]),
+        Step {
+            pass: LivePass::CloudbankShape,
+            size: StepSize::Quarter,
+            kept: false,
+            reads: &[3],
+        },
+        Step {
+            pass: LivePass::CloudbankLook,
+            size: StepSize::View,
+            kept: false,
+            reads: &[3, 4],
+        },
+    ],
+    last: LivePass::Cloudbank,
+    reads: &[5],
+};
+
 const FROST: StepPlan = StepPlan {
     steps: &[
         kept(LivePass::FrostPaper, StepSize::View, &[]),
@@ -99,6 +128,7 @@ const FROST: StepPlan = StepPlan {
 pub fn step_plan(id: LiveBackgroundId) -> Option<&'static StepPlan> {
     match id {
         LiveBackgroundId::Canyon => Some(&CANYON),
+        LiveBackgroundId::Cloudbank => Some(&CLOUDBANK),
         LiveBackgroundId::Frost => Some(&FROST),
         _ => None,
     }

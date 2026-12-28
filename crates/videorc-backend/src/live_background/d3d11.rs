@@ -173,6 +173,13 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::CanyonWalls => "CanyonWallsPs",
         LivePass::CanyonShape => "CanyonShapePs",
         LivePass::Canyon => "CanyonPs",
+        LivePass::CloudbankBump => "CloudbankBumpPs",
+        LivePass::CloudbankMass => "CloudbankMassPs",
+        LivePass::CloudbankVolume => "CloudbankVolumePs",
+        LivePass::CloudbankRoof => "CloudbankRoofPs",
+        LivePass::CloudbankShape => "CloudbankShapePs",
+        LivePass::CloudbankLook => "CloudbankLookPs",
+        LivePass::Cloudbank => "CloudbankPs",
         LivePass::FrostPaper => "FrostPaperPs",
         LivePass::FrostFingers => "FrostFingersPs",
         LivePass::Frost => "FrostPs",
@@ -1243,7 +1250,7 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField
             | LiveBackgroundId::RainyWindow => Scratch::None,
-            LiveBackgroundId::Canyon | LiveBackgroundId::Frost => {
+            LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
                 let plan = step_plan(id).ok_or(DrawError::Resources)?;
                 let mut pictures = Vec::with_capacity(plan.steps.len());
                 for step in plan.steps {
@@ -2086,7 +2093,7 @@ mod tests {
     /// couldn't make its blend or rasterizer state would show the poster.
     #[test]
     fn later_backgrounds_render_with_their_own_scratch() {
-        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 13] = [
+        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 14] = [
             // 1440 × 810 × 8 bytes, with its mip chain (4/3). Three pixel
             // shaders: field, the 2×2 mip box, and composite.
             (
@@ -2133,6 +2140,14 @@ mod tests {
                 "sandstone",
                 5,
                 (3_961_344, 3_961_344),
+            ),
+            // 512 x 512, 512 x 256, 1536 x 512, 3072 x 768, 1152 x 648 and a
+            // quarter of that, all x 8 bytes.
+            (
+                LiveBackgroundId::Cloudbank,
+                "storm-light",
+                7,
+                (34_656_768, 34_656_768),
             ),
             // The paper at 1536 x 864 and the fingers at 768 x 656, x 8 bytes.
             (

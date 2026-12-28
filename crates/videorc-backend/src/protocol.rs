@@ -455,6 +455,7 @@ mod tests {
             "pixel-valley",
             "rainy-window",
             "canyon",
+            "cloudbank",
             "frost",
         ];
         assert_eq!(ALL_LIVE_BACKGROUNDS.len(), expected.len());
