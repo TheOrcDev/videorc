@@ -32802,6 +32802,7 @@ mod tests {
         let mut events = state.events.subscribe();
         let frame = audio::AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -32880,6 +32881,7 @@ mod tests {
         let probe = captions::install_caption_sign_out_test_session(&state).await;
         let frame = audio::AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -32989,6 +32991,7 @@ mod tests {
         for timestamp_micros in [0, 20_000, 40_000] {
             captions::offer_caption_frame(&audio::AudioFrame {
                 timestamp_micros,
+                captured_within: None,
                 captured_at: std::time::Instant::now(),
                 sample_rate: 48_000,
                 channels: 1,

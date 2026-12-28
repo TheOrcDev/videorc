@@ -481,23 +481,6 @@ async fn prewarm_noise_reduction() -> Result<()> {
     Ok(())
 }
 
-/// What a session does when the capture worker cannot open its microphone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkerMicrophoneFallback {
-    /// Keep the resolved Windows DirectShow input; FFmpeg opens it directly
-    /// as it did before the worker existed. Live replacement is unavailable.
-    DirectDshow,
-    /// Keep the resolved Linux Pulse input, FFmpeg opening it directly as it
-    /// did before Linux microphones joined the session audio bus (release
-    /// test 147, plan 0001). The soundboard can't reach such a session.
-    DirectPulse,
-    /// Record silence: no Windows input to fall back to, or the device is
-    /// not in the DirectShow inventory or the Pulse source list (unplugged),
-    /// so a direct input would fail too or, on Linux, fall back to another
-    /// microphone (retest 154, C4).
-    Silence,
-}
-
 /// Opts a Linux session back into FFmpeg's direct Pulse microphone input,
 /// the path before release test 147 plan 0001 (sounds can't reach it).
 const LINUX_MICROPHONE_DIRECT_ENV: &str = "VIDEORC_LINUX_MICROPHONE_DIRECT";
@@ -521,21 +504,24 @@ fn linux_pulse_worker_device(
     }
 }
 
-fn worker_microphone_fallback(
-    resolved: Option<&MicrophoneInput>,
-    error: &anyhow::Error,
-) -> WorkerMicrophoneFallback {
+/// Whether the backup capture may try a microphone the capture worker could not
+/// open. Not one that is missing from the DirectShow inventory or the Pulse
+/// source list (unplugged): it would fail too or, on Linux, take another
+/// microphone (retest 154, C4). The session records silence then.
+fn backup_microphone_applies(resolved: Option<&MicrophoneInput>, error: &anyhow::Error) -> bool {
     let device_missing = crate::audio_capture_adapter::worker_start_failure_kind(error)
         == Some(crate::audio_capture_adapter::WorkerStartFailureKind::DeviceNotInInventory);
-    match resolved {
-        Some(MicrophoneInput::WindowsDshow { .. }) if !device_missing => {
-            WorkerMicrophoneFallback::DirectDshow
-        }
-        Some(MicrophoneInput::LinuxPulse { .. }) if !device_missing => {
-            WorkerMicrophoneFallback::DirectPulse
-        }
-        _ => WorkerMicrophoneFallback::Silence,
-    }
+    !device_missing
+        && matches!(
+            resolved,
+            Some(MicrophoneInput::WindowsDshow { .. } | MicrophoneInput::LinuxPulse { .. })
+        )
+}
+
+/// Whether a running session can take another microphone. A backup capture
+/// can't be replaced: the worker that would open the next one has just failed.
+fn microphone_replaceable(on_the_mix: bool, backup: bool, platform_can: bool) -> bool {
+    on_the_mix && !backup && platform_can
 }
 
 /// Retest 154 (C4): FFmpeg's direct Pulse input is pinned to its source like
@@ -548,15 +534,7 @@ fn pin_direct_pulse_microphone(command: &mut Command, microphone: Option<&Microp
 
 fn worker_microphone_fallback_message(reason: &str) -> String {
     format!(
-        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it ({reason}), so Videorc is recording it directly."
-    )
-}
-
-/// Release test 147, plan 0001: the direct Pulse input bypasses the session
-/// audio bus, so the soundboard can't reach this session; say so.
-fn linux_direct_microphone_message(reason: &str) -> String {
-    format!(
-        "The microphone is live, but soundboard sounds can't reach this recording or stream: Videorc couldn't put the microphone on its audio mix ({reason}), so it is recording it directly."
+        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it ({reason}), so Videorc opened it another way."
     )
 }
 
@@ -5759,10 +5737,9 @@ async fn start_session_with_timeline(
         let _ = crate::fifo::cleanup(&prepared.fifo_path);
     }
     // Capture-only workers own replaceable device inputs; the encoder reads
-    // one persistent PCM track. Older Windows development bundles keep their
-    // initial DirectShow path until the separately verified worker is present.
-    // When the worker cannot start, a present Windows microphone keeps that
-    // direct input instead of turning into silence (plan 065, A3).
+    // one persistent PCM track. When the worker cannot start, or a Windows
+    // bundle has none, a plain capture opens the microphone instead of turning
+    // into silence (plan 065, A3), on the same mix.
     let resolved_microphone = capture.microphone.clone();
     let mut worker_fallback_reason: Option<String> = None;
     let worker_device = match capture.microphone.as_ref() {
@@ -5772,11 +5749,7 @@ async fn start_session_with_timeline(
         Some(MicrophoneInput::AvFoundation { index }) => {
             Some(format!("microphone:avfoundation:{index}"))
         }
-        Some(MicrophoneInput::WindowsDshow { .. })
-            if crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file() =>
-        {
-            params.sources.microphone_id.clone()
-        }
+        Some(MicrophoneInput::WindowsDshow { .. }) => params.sources.microphone_id.clone(),
         microphone @ Some(MicrophoneInput::LinuxPulse { .. }) => linux_pulse_worker_device(
             microphone,
             params.sources.microphone_id.as_ref(),
@@ -5801,11 +5774,52 @@ async fn start_session_with_timeline(
                 );
                 return Ok(carried);
             }
-            crate::session_audio::prepare_initial_adapter(id, ffmpeg_path.clone()).await
+            let worker_missing =
+                matches!(
+                    resolved_microphone,
+                    Some(MicrophoneInput::WindowsDshow { .. })
+                ) && !crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file();
+            let worker = if worker_missing {
+                Err(anyhow::anyhow!("its program is missing"))
+            } else {
+                crate::session_audio::prepare_initial_adapter(id.clone(), ffmpeg_path.clone()).await
+            };
+            let error = match worker {
+                Err(error) if backup_microphone_applies(resolved_microphone.as_ref(), &error) => {
+                    error
+                }
+                other => return other,
+            };
+            let reason = format!("{error:#}");
+            state.emit_log(
+                "warn",
+                format!("Capture-worker microphone falls back to the backup capture: {reason}"),
+            );
+            let backup = crate::session_audio::prepare_initial_backup(
+                id,
+                ffmpeg_path.clone(),
+                &error,
+                Duration::from_millis(timeline.elapsed_ms()),
+            )
+            .await
+            .map_err(|backup| {
+                anyhow::anyhow!("{reason} The backup capture could not open it either: {backup:#}")
+            })?;
+            worker_fallback_reason = Some(reason);
+            Ok(backup)
         }
         .await;
         match prepared {
             Ok(source) => {
+                if let Some(reason) = worker_fallback_reason.as_deref() {
+                    let _ = emit_health_event(
+                        &state,
+                        Some(&session_id),
+                        HealthLevel::Warn,
+                        WORKER_MICROPHONE_FALLBACK_CODE,
+                        &worker_microphone_fallback_message(reason),
+                    );
+                }
                 capture.microphone = Some(MicrophoneInput::SessionPcm {
                     fifo_path: path.clone(),
                 });
@@ -5816,74 +5830,36 @@ async fn start_session_with_timeline(
             }
             Err(error) => {
                 let _ = crate::fifo::cleanup(&path);
-                match worker_microphone_fallback(resolved_microphone.as_ref(), &error) {
-                    WorkerMicrophoneFallback::DirectDshow => {
-                        capture.microphone = resolved_microphone.clone();
-                        let reason = format!("{error:#}");
-                        state.emit_log(
-                            "warn",
-                            format!("Capture-worker microphone fell back to DirectShow: {reason}"),
-                        );
-                        let _ = emit_health_event(
-                            &state,
-                            Some(&session_id),
-                            HealthLevel::Warn,
-                            WORKER_MICROPHONE_FALLBACK_CODE,
-                            &worker_microphone_fallback_message(&reason),
-                        );
-                        worker_fallback_reason = Some(reason);
+                capture.microphone = None;
+                state.emit_log(
+                    "warn",
+                    format!("Capture-worker microphone unavailable: {error:#}"),
+                );
+                // Retest 154 (C4): an unplugged Linux mic says so
+                // in the "Going on without a microphone" toast.
+                let message = match &resolved_microphone {
+                    Some(MicrophoneInput::LinuxPulse { source_name })
+                        if crate::audio_capture_adapter::worker_start_failure_kind(
+                            &error,
+                        ) == Some(
+                            crate::audio_capture_adapter::WorkerStartFailureKind::DeviceNotInInventory,
+                        ) =>
+                    {
+                        crate::linux_pulse_audio::pulse_source_not_connected_message(
+                            source_name,
+                        )
                     }
-                    WorkerMicrophoneFallback::DirectPulse => {
-                        capture.microphone = resolved_microphone.clone();
-                        let reason = format!("{error:#}");
-                        state.emit_log(
-                            "warn",
-                            format!(
-                                "Linux microphone capture fell back to FFmpeg's direct Pulse input: {reason}"
-                            ),
-                        );
-                        let _ = emit_health_event(
-                            &state,
-                            Some(&session_id),
-                            HealthLevel::Warn,
-                            WORKER_MICROPHONE_FALLBACK_CODE,
-                            &linux_direct_microphone_message(&reason),
-                        );
-                        worker_fallback_reason = Some(reason);
-                    }
-                    WorkerMicrophoneFallback::Silence => {
-                        capture.microphone = None;
-                        state.emit_log(
-                            "warn",
-                            format!("Capture-worker microphone unavailable: {error:#}"),
-                        );
-                        // Retest 154 (C4): an unplugged Linux mic says so
-                        // in the "Going on without a microphone" toast.
-                        let message = match &resolved_microphone {
-                            Some(MicrophoneInput::LinuxPulse { source_name })
-                                if crate::audio_capture_adapter::worker_start_failure_kind(
-                                    &error,
-                                ) == Some(
-                                    crate::audio_capture_adapter::WorkerStartFailureKind::DeviceNotInInventory,
-                                ) =>
-                            {
-                                crate::linux_pulse_audio::pulse_source_not_connected_message(
-                                    source_name,
-                                )
-                            }
-                            _ => format!(
-                                "The selected microphone could not supply timestamped audio: {error:#}"
-                            ),
-                        };
-                        let _ = emit_health_event(
-                            &state,
-                            Some(&session_id),
-                            HealthLevel::Warn,
-                            "microphone-capture-worker-unavailable",
-                            &message,
-                        );
-                    }
-                }
+                    _ => format!(
+                        "The selected microphone could not supply timestamped audio: {error:#}"
+                    ),
+                };
+                let _ = emit_health_event(
+                    &state,
+                    Some(&session_id),
+                    HealthLevel::Warn,
+                    "microphone-capture-worker-unavailable",
+                    &message,
+                );
             }
         }
     }
@@ -9000,11 +8976,13 @@ async fn start_session_with_timeline(
                 CAMERA_CHANGE_REFUSED_MESSAGE,
             );
         }
-        if pending_active.native_audio.is_some()
-            && (cfg!(target_os = "macos")
+        if microphone_replaceable(
+            pending_active.native_audio.is_some(),
+            worker_fallback_reason.is_some(),
+            cfg!(target_os = "macos")
                 || (cfg!(target_os = "windows")
-                    && crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file()))
-        {
+                    && crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file()),
+        ) {
             sources.enable_microphone();
         } else if let Some(reason) = worker_fallback_reason.as_deref() {
             sources.microphone_unavailable(&format!(
@@ -42113,7 +42091,7 @@ mod tests {
             }
             assert_eq!(args, &expected, "{name}");
         }
-        assert_eq!(pairs, 338, "every pair the golden holds was dropped");
+        assert_eq!(pairs, 340, "every pair the golden holds was dropped");
     }
 
     /// #2786: the session-start line names the startup scene's camera
@@ -42582,6 +42560,7 @@ mod tests {
                 };
                 let frame = |samples: Vec<f32>| crate::audio::AudioFrame {
                     timestamp_micros: (sequence - 1) * 10_000,
+                    captured_within: None,
                     captured_at,
                     sample_rate: 48_000,
                     channels: 2,
@@ -50526,48 +50505,33 @@ mod tests {
             "The capture worker lacks DirectShow clock protocol 1",
         ));
         for error in [&probe_timeout, &open_budget, &protocol] {
-            assert_eq!(
-                worker_microphone_fallback(Some(&dshow), error),
-                WorkerMicrophoneFallback::DirectDshow,
-                "{error}"
-            );
+            assert!(backup_microphone_applies(Some(&dshow), error), "{error}");
         }
-        // A device missing from the DirectShow inventory cannot be opened by a
-        // direct input either: silence keeps the session alive.
+        // A device missing from the DirectShow inventory cannot be opened by the
+        // backup either: silence keeps the session alive.
         let missing = anyhow::Error::from(WorkerStartError::for_test(
             WorkerStartFailureKind::DeviceNotInInventory,
             "The selected DirectShow device is missing or its friendly name is ambiguous",
         ))
         .context("Microphone opening failed");
-        assert_eq!(
-            worker_microphone_fallback(Some(&dshow), &missing),
-            WorkerMicrophoneFallback::Silence
-        );
-        // macOS worker inputs and an empty selection have no direct fallback here.
+        assert!(!backup_microphone_applies(Some(&dshow), &missing));
+        // macOS worker inputs and an empty selection have no backup here.
         let avfoundation = MicrophoneInput::AvFoundationUid {
             uid_hex: "00".to_string(),
         };
-        assert_eq!(
-            worker_microphone_fallback(Some(&avfoundation), &probe_timeout),
-            WorkerMicrophoneFallback::Silence
-        );
-        assert_eq!(
-            worker_microphone_fallback(None, &probe_timeout),
-            WorkerMicrophoneFallback::Silence
-        );
+        assert!(!backup_microphone_applies(
+            Some(&avfoundation),
+            &probe_timeout
+        ));
+        assert!(!backup_microphone_applies(None, &probe_timeout));
         let message = worker_microphone_fallback_message("probe timed out");
         assert!(message.contains("microphone is live") && message.contains("probe timed out"));
-        // Release test 147, plan 0001: a Linux worker failure keeps the direct
-        // Pulse input and says the soundboard is out...
+        // A Linux worker failure keeps the microphone too...
         let pulse = MicrophoneInput::LinuxPulse {
             source_name: "videorc_test_tone".to_string(),
         };
         for error in [&probe_timeout, &open_budget] {
-            assert_eq!(
-                worker_microphone_fallback(Some(&pulse), error),
-                WorkerMicrophoneFallback::DirectPulse,
-                "{error}"
-            );
+            assert!(backup_microphone_applies(Some(&pulse), error), "{error}");
         }
         // ...unless the source is unplugged (retest 154, C4): the session
         // records silence, never the default (built-in) microphone.
@@ -50577,14 +50541,16 @@ mod tests {
         ))
         .context("Microphone opening failed");
         for error in [&missing, &unplugged] {
-            assert_eq!(
-                worker_microphone_fallback(Some(&pulse), error),
-                WorkerMicrophoneFallback::Silence,
-                "{error}"
-            );
+            assert!(!backup_microphone_applies(Some(&pulse), error), "{error}");
         }
-        let linux = linux_direct_microphone_message("pulse refused");
-        assert!(linux.contains("soundboard") && linux.contains("pulse refused"));
+    }
+
+    #[test]
+    fn a_backup_microphone_cannot_be_changed_in_the_session() {
+        assert!(microphone_replaceable(true, false, true));
+        assert!(!microphone_replaceable(true, true, true));
+        assert!(!microphone_replaceable(false, false, true));
+        assert!(!microphone_replaceable(true, false, false));
     }
 
     #[test]
@@ -65511,6 +65477,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                         if sender
                             .send(crate::audio::AudioFrame {
                                 timestamp_micros: position * 1_000_000 / 48_000,
+                                captured_within: None,
                                 captured_at: std::time::Instant::now(),
                                 sample_rate: 48_000,
                                 channels: 2,

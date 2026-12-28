@@ -3,16 +3,19 @@ use anyhow::{Context, Result, bail};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod plain;
+pub(crate) use plain::{SETTLING as BACKUP_SETTLING, open_plain};
+
 const MAX_METADATA_BYTES: usize = 4096;
 
 /// Why a capture worker could not start, so a session can choose between
-/// the direct DirectShow input and silence (plan 065, A3). A timeout or a
-/// missing protocol says nothing about the device; only an inventory that
-/// lacks the device means a direct input would fail too.
+/// the backup capture and silence (plan 065, A3). A timeout or a missing
+/// protocol says nothing about the device; only an inventory that lacks the
+/// device means the backup would fail too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkerStartFailureKind {
     /// The device is not in the DirectShow inventory, or its name is
-    /// ambiguous there: the direct `audio=<name>` input cannot open it either.
+    /// ambiguous there: the backup's `audio=<name>` cannot open it either.
     DeviceNotInInventory,
     /// A probe child (protocol help or device inventory) exceeded its limit.
     ProbeTimedOut,
@@ -1256,6 +1259,7 @@ pub(crate) fn capture_command_snapshots() -> Vec<(String, Vec<String>)> {
             .collect();
         (name.to_string(), args)
     })
+    .chain(plain::command_snapshots())
     .collect()
 }
 
@@ -2541,6 +2545,20 @@ impl CaptureTime for HostTime {
     }
 }
 
+/// Plan 260 S1.3: the peak and the standby meter's window in one pass (a Linux
+/// microphone standing by for the idle meter reads it).
+fn record_levels(stats: &AudioCaptureStats, samples: &[f32]) {
+    let (peak, sum_squares) = samples
+        .iter()
+        .fold((0.0_f32, 0.0_f32), |(peak, sum), sample| {
+            (peak.max(sample.abs()), sum + sample * sample)
+        });
+    stats.record_live_peak(peak);
+    if !samples.is_empty() {
+        stats.record_level_window(peak, (sum_squares / samples.len() as f32).sqrt());
+    }
+}
+
 fn observe_wall(
     time: &impl CaptureTime,
     clock_pair: &mut ClockPair,
@@ -2825,19 +2843,10 @@ fn assemble_pcm_with(
             continue;
         }
         stats.record_captured_frames(packet.frames as u64);
-        // Plan 260 S1.3: the peak and the standby meter's window in one pass
-        // (a Linux microphone standing by for the idle meter reads it).
-        let (peak, sum_squares) = samples
-            .iter()
-            .fold((0.0_f32, 0.0_f32), |(peak, sum), sample| {
-                (peak.max(sample.abs()), sum + sample * sample)
-            });
-        stats.record_live_peak(peak);
-        if !samples.is_empty() {
-            stats.record_level_window(peak, (sum_squares / samples.len() as f32).sqrt());
-        }
+        record_levels(stats, &samples);
         match output.try_send(AudioFrame {
             timestamp_micros,
+            captured_within: None,
             captured_at,
             sample_rate: 48000,
             channels: 2,
@@ -5952,7 +5961,7 @@ pub(crate) mod tests {
         assert!(resolve_dshow_name(inventory, "Camera").is_err());
         assert!(resolve_dshow_name(inventory, "Missing").is_err());
         // Plan 065: a device absent from the inventory is the one failure a
-        // direct DirectShow input cannot recover from, so it is typed.
+        // backup capture cannot recover from, so it is typed.
         assert_eq!(
             worker_start_failure_kind(&resolve_dshow_name(inventory, "Missing").unwrap_err()),
             Some(WorkerStartFailureKind::DeviceNotInInventory)
