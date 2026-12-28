@@ -451,7 +451,8 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
     })
 }
 
-pub fn redact_value(value: &mut Value, summary: &mut SupportBundleRedactionSummary) {
+#[cfg(test)]
+fn redact_value(value: &mut Value, summary: &mut SupportBundleRedactionSummary) {
     redact_value_with_secrets(value, &[], summary);
 }
 
