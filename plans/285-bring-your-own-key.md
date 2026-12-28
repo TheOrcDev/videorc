@@ -13,9 +13,15 @@
 
 - **Asked by** the owner on 2026-12-28 (W282): "lets plan out BYOK for
   Videorc".
-- **State**: DECIDED 2026-12-28, all five questions answered. No code, no
-  sign-ups, no keys used. Nothing starts before the owner says so;
-  the coordinator has asked.
+- **State**: BUILDING since 2026-12-28, on the owner's word: "Start building the
+  bring-your-own-key plan, switched off for users at first." The hidden switch is
+  `VIDEORC_BYOK=1`; without it nothing of this can be seen or used.
+- **Approved by the owner on 2026-12-28**: how Settings looks (`Q3453`) and
+  Sidekick's new instructions (`Q3454`). Wording fixes from tests are covered; a
+  changed meaning is shown again first. Before anything is switched on for anyone,
+  the owner sees real pictures of the finished screen.
+- **Not covered by that**: the note to YouTube, the privacy text, the test keys and
+  switching it on.
 - **Base**: `origin/main` `fbff9733e` (2026-12-28).
 - **Scope**: the native app and the backend on macOS, Windows and Linux, plus
   website text. Not the legacy Electron UI.
@@ -563,8 +569,8 @@ _Done:_ looked at in dark and light on all three systems, and with a screen read
 
 **S9. New instructions for Sidekick (needs the owner's yes).** Written new, as section 6
 says, reviewed on the computer by the second model for anything that should stay
-private, read by the owner, and only then pushed. _Done:_ the owner's yes, in writing in
-this plan.
+private, read by the owner, and only then pushed. _Done:_ the
+owner's yes, given on 2026-12-28 (`Q3454`: "Yes, use it").
 
 **S10. Sidekick reads chat on an own key.** Questions, drafts, mood, summary, promises,
 and the four simple warnings, on both gateways, for people without Premium too. With
