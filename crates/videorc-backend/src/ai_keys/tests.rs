@@ -379,7 +379,7 @@ fn a_core_dump_leaves_the_key_out() {
 #[test]
 fn only_the_app_itself_may_change_keys() {
     use crate::backend_authority::{BackendRole, authorize_backend_method};
-    for method in ["ai.keys.set", "ai.keys.remove"] {
+    for method in ["ai.keys.set", "ai.keys.remove", "ai.keys.check"] {
         assert!(authorize_backend_method(BackendRole::Admin, method, false).is_ok());
         for role in [
             BackendRole::Renderer,
@@ -395,5 +395,61 @@ fn only_the_app_itself_may_change_keys() {
     assert!(authorize_backend_method(BackendRole::Renderer, "ai.keys.status", false).is_ok());
     for role in [BackendRole::Remote, BackendRole::Agent] {
         assert!(authorize_backend_method(role, "ai.keys.status", false).is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_check_needs_the_switch_and_a_key() {
+    let store = FakeStore::default();
+    let off = AiKeyRing::new(false, Some(Box::new(store)));
+    let neon = || json!({ "provider": "neon-gateway" });
+    assert_eq!(code(off.check(neon()).await), "ai-keys-off");
+    let ring = app_ring();
+    assert_eq!(code(ring.check(neon()).await), "ai-key-missing");
+    assert_eq!(
+        code(ring.check(json!({ "provider": NEON })).await),
+        "invalid-params"
+    );
+    ring.set(json!({ "provider": "deepgram", "key": OTHER }))
+        .unwrap();
+    let check = ring.check(json!({ "provider": "deepgram" })).await.unwrap();
+    assert_eq!(check.state, AiKeyCheckState::Unknown, "nobody was asked");
+}
+
+#[test]
+fn a_check_says_refused_only_when_the_company_refused() {
+    let offers = |ids: &[&str]| Ok(ids.iter().map(|id| id.to_string()).collect());
+    assert_eq!(
+        neon_check(offers(&["qwen3-next-80b-a3b-instruct"])).state,
+        AiKeyCheckState::Works
+    );
+    for (models, state, problem) in [
+        (
+            offers(&["gpt-6-luna"]),
+            AiKeyCheckState::Refused,
+            "no-usable-model",
+        ),
+        (
+            Err(Refusal::WrongKey),
+            AiKeyCheckState::Refused,
+            "wrong-key",
+        ),
+        (
+            Err(Refusal::Unreachable),
+            AiKeyCheckState::Unknown,
+            "unreachable",
+        ),
+        (
+            Err(Refusal::TimedOut),
+            AiKeyCheckState::Unknown,
+            "timed-out",
+        ),
+    ] {
+        let check = neon_check(models);
+        assert_eq!(
+            (check.state, check.problem.as_deref()),
+            (state, Some(problem))
+        );
+        assert!(!check.message.is_empty());
     }
 }

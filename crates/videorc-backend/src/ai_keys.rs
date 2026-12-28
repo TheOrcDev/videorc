@@ -28,7 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
-pub use videorc_protocol::ai_keys::{AiKeyKept, AiKeyProvider, AiKeyStatus, AiKeysStatus};
+use crate::own_key_text::{NeonText, Refusal, neon_model};
+pub use videorc_protocol::ai_keys::{
+    AiKeyCheck, AiKeyCheckState, AiKeyKept, AiKeyProvider, AiKeyStatus, AiKeysStatus,
+};
 
 /// The hidden switch. Only exactly `1` turns own keys on.
 pub const SWITCH_ENV: &str = "VIDEORC_BYOK";
@@ -58,7 +61,11 @@ impl Secret {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // plan 285 S5 and S6 call it.
+    #[cfg(test)]
+    pub fn for_tests(text: &str) -> Self {
+        Self::new(Zeroizing::new(text.to_string()))
+    }
+
     pub fn expose(&self) -> &str {
         // `new` took it from a `String`.
         std::str::from_utf8(self.bytes.as_slice()).unwrap_or_default()
@@ -515,8 +522,7 @@ impl AiKeyRing {
         if !self.enabled {
             return Err(KeyError::off());
         }
-        let RemoveParams { provider } = serde_json::from_value(params)
-            .map_err(|_| KeyError::new("invalid-params", "Expected { provider }."))?;
+        let provider = provider_of(params)?;
         let mut held = self.held();
         if let Some(store) = &self.store {
             store.remove(provider).map_err(|error| {
@@ -536,13 +542,63 @@ impl AiKeyRing {
         Ok(self.status())
     }
 
+    /// `ai.keys.check`: asks the company whether the saved key works. Free
+    /// for the person: no model runs.
+    pub async fn check(&self, params: Value) -> Result<AiKeyCheck, KeyError> {
+        if !self.enabled {
+            return Err(KeyError::off());
+        }
+        let provider = provider_of(params)?;
+        let Some((secret, address)) = self.for_call(provider) else {
+            return Err(KeyError::new("ai-key-missing", "Add a key first."));
+        };
+        match (provider, address) {
+            (AiKeyProvider::NeonGateway, Some(address)) => {
+                let models = match NeonText::new(&address, secret) {
+                    Ok(neon) => neon.models().await,
+                    Err(refusal) => Err(refusal),
+                };
+                Ok(neon_check(models))
+            }
+            // Vercel and Deepgram follow with their own slices.
+            _ => Ok(AiKeyCheck {
+                provider,
+                state: AiKeyCheckState::Unknown,
+                problem: None,
+                message: "Key saved. Videorc will know when you use it.".to_string(),
+            }),
+        }
+    }
+
     /// What a call to `provider` needs: its key, and the address when the
     /// person has one of their own.
-    #[cfg_attr(not(test), allow(dead_code))] // plan 285 S5 and S6 call it.
     pub fn for_call(&self, provider: AiKeyProvider) -> Option<(Arc<Secret>, Option<String>)> {
         self.held()
             .get(&provider)
             .map(|held| (held.secret.clone(), held.address.clone()))
+    }
+}
+
+/// What a check found, for the person.
+fn neon_check(models: Result<Vec<String>, Refusal>) -> AiKeyCheck {
+    let result = models.and_then(|offered| neon_model(&offered));
+    let (state, problem, message) = match result {
+        Ok(_) => (AiKeyCheckState::Works, None, "Works. Sidekick only."),
+        Err(refusal) => (
+            if refusal.may_pass() {
+                AiKeyCheckState::Unknown
+            } else {
+                AiKeyCheckState::Refused
+            },
+            Some(refusal.code().to_string()),
+            refusal.neon_message(),
+        ),
+    };
+    AiKeyCheck {
+        provider: AiKeyProvider::NeonGateway,
+        state,
+        problem,
+        message: message.to_string(),
     }
 }
 
@@ -559,8 +615,14 @@ fn switch_is_on(value: Option<&str>) -> bool {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RemoveParams {
+struct OnlyProvider {
     provider: AiKeyProvider,
+}
+
+fn provider_of(params: Value) -> Result<AiKeyProvider, KeyError> {
+    serde_json::from_value::<OnlyProvider>(params)
+        .map(|params| params.provider)
+        .map_err(|_| KeyError::new("invalid-params", "Expected { provider }."))
 }
 
 struct SetParams {
