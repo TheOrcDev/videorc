@@ -675,16 +675,11 @@ inline float cloudbankScatter(float facing, float forward) {
   return (1.0 - forward * forward) / (even * sqrt(even));
 }
 
-/** The dull air under the cloud: light only where the sun comes in, and rain. */
+/** The dull air under the cloud: an even haze, lighter where the sun comes in. */
 inline float3 cloudbankAir(float3 look, float3 sun, constant float4* u) {
   float near = 1.0 - dot(look, sun);
-  float2 side = look.xy / look.z;
-  float turn = loopTurn(u);
-  float fall = side.x + 0.35 * side.y;
-  float rain = 0.5 + 0.2 * sin(11.0 * fall + 2.0 * sin(4.3 * fall + turn)) + 0.13 * sin(27.0 * fall + 3.0 * sin(7.1 * fall - turn));
-  float3 light = mix(palette(0.7, 4, u), palette(0.35, 4, u),
-    exp(-7.0 * (1.0 - dot(normalize(look.xz), normalize(sun.xz)))) * clamp(1.25 - 0.7 * rain, 0.0, 1.0));
-  light *= 1.0 - 0.3 * rain * exp(-9.0 * max(look.y, 0.0));
+  float lit = 0.95 * exp(-5.0 * (1.0 - dot(normalize(look.xz), normalize(sun.xz))));
+  float3 light = mix(palette(0.7, 4, u), palette(0.35, 4, u), lit);
   return light + (1.0 - light) * paletteEnd(4, u) * (0.2 * exp(-14.0 * near) + 0.8 * exp(-70.0 * near)) * u[4].z;
 }
 
@@ -803,7 +798,7 @@ inline float4 cloudbankPassLook(float2 frag, texture2d<float> t0, texture2d<floa
   CloudbankWalk walk = cloudbankWalkOf(uv, u);
   float3 look = walk.look;
   if (look.y > -0.003) {
-    return float4(sqrt(max(cloudbankAir(ahead, sun, u) * mix(0.25, 1.0, exp(min(ahead.y, 0.0) * 26.0)), float3(0.0))), 1.0);
+    return float4(sqrt(max(cloudbankAir(ahead, sun, u), float3(0.0))), 1.0);
   }
   sun.y = -sun.y;
   float facing = dot(look, sun);
