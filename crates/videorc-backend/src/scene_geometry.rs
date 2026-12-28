@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use rayon::prelude::*;
 
 use crate::protocol::{
@@ -733,6 +735,7 @@ impl ChromaKeyEdges {
         (axis(width, u_min, u_max), axis(height, v_min, v_max))
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn keeps_uv(&self, u: f64, v: f64) -> bool {
         let [u_min, v_min, u_max, v_max] = self.kept_uv();
@@ -947,8 +950,31 @@ pub struct ChromaKeyJudge {
     cos_outside: f64,
 }
 
+/// What decides a texel far from every limit of a [`ChromaKeyJudge`], for a
+/// caller that judges several texels at once.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+pub struct ChromaKeyLimits {
+    /// The key colour's CbCr direction, one unit long.
+    pub direction: (f64, f64),
+    /// Infinite when no cosine is surely inside.
+    pub cos_inside: f64,
+    /// Minus infinity when no cosine is surely outside.
+    pub cos_outside: f64,
+}
+
 impl ChromaKeyJudge {
     const COSINE_MARGIN: f64 = 1e-9;
+
+    /// `None` when nothing keys ([`Self::alpha`] is always 255).
+    #[cfg(target_arch = "x86_64")]
+    pub fn limits(&self) -> Option<ChromaKeyLimits> {
+        self.direction.map(|direction| ChromaKeyLimits {
+            direction,
+            cos_inside: self.cos_inside,
+            cos_outside: self.cos_outside,
+        })
+    }
 
     pub fn new(spec: &ChromaKeySpec) -> Self {
         let end_deg = spec.max_angle_deg + spec.band_deg.max(0.0);
@@ -1147,6 +1173,30 @@ pub fn chroma_key_speck_cell(source_width: u32, source_height: u32, block: u32) 
     ((camera_texels / f64::from(block.max(1))).round() as usize).max(1)
 }
 
+/// The alphas (0..=1) of a keyed picture, for the steps after the key.
+pub trait KeyedAlphas: Sync {
+    fn at(&self, x: usize, y: usize) -> f32;
+
+    /// The one alpha every texel of a (not empty) rectangle has, if they all
+    /// have the same. Most of a picture is all screen or all subject.
+    fn same_in(&self, columns: Range<usize>, mut rows: Range<usize>) -> Option<f32> {
+        let first = self.at(columns.start, rows.start);
+        rows.all(|y| columns.clone().all(|x| self.at(x, y) == first))
+            .then_some(first)
+    }
+}
+
+/// Alphas from a function of `x` and `y`.
+#[cfg(test)]
+struct AlphasFrom<F>(F);
+
+#[cfg(test)]
+impl<F: Fn(usize, usize) -> f32 + Sync> KeyedAlphas for AlphasFrom<F> {
+    fn at(&self, x: usize, y: usize) -> f32 {
+        self.0(x, y)
+    }
+}
+
 /// Which keyed texels of a `width` × `height` keyed picture the speck
 /// cleanup drops ([`CHROMA_KEY_SPECK_CELL_SHARE`]), from each texel's alpha
 /// (`alpha_at(x, y)`, 0..=1) with cells of `cell` × `cell` texels. The CPU
@@ -1163,14 +1213,21 @@ pub struct ChromaKeySpecks {
 /// Rows of cells one task takes at least: a small picture stays on one
 /// thread.
 const SPECK_ROWS_PER_TASK: usize = 32;
+/// Cells looked at together, in case they are all the same.
+const SPECK_CELLS_AT_ONCE: usize = 32;
 
 impl ChromaKeySpecks {
+    #[cfg(test)]
     pub fn find(
         width: usize,
         height: usize,
         cell: usize,
         alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
+        Self::find_in(width, height, cell, &AlphasFrom(alpha_at))
+    }
+
+    pub fn find_in(width: usize, height: usize, cell: usize, alphas: &impl KeyedAlphas) -> Self {
         const RING: usize = CHROMA_KEY_SPECK_RING;
         const REACH: usize = RING - 1;
         let cell = cell.max(1);
@@ -1196,13 +1253,22 @@ impl ChromaKeySpecks {
             .enumerate()
             .for_each(|(cy, row)| {
                 let rows = cy * cell..((cy + 1) * cell).min(height);
-                for cx in 0..cells_width {
-                    let columns = cx * cell..((cx + 1) * cell).min(width);
-                    let is_kept = rows
-                        .clone()
-                        .any(|y| columns.clone().any(|x| alpha_at(x, y) > threshold));
-                    if !is_kept {
-                        row[(cx + RING) / 64] &= !(1 << ((cx + RING) % 64));
+                for first in (0..cells_width).step_by(SPECK_CELLS_AT_ONCE) {
+                    let cells = first..(first + SPECK_CELLS_AT_ONCE).min(cells_width);
+                    let columns = cells.start * cell..(cells.end * cell).min(width);
+                    let same = alphas.same_in(columns, rows.clone());
+                    if same.is_some_and(|alpha| alpha > threshold) {
+                        continue;
+                    }
+                    for cx in cells {
+                        let columns = cx * cell..((cx + 1) * cell).min(width);
+                        let is_kept = same.is_none()
+                            && rows
+                                .clone()
+                                .any(|y| columns.clone().any(|x| alphas.at(x, y) > threshold));
+                        if !is_kept {
+                            row[(cx + RING) / 64] &= !(1 << ((cx + RING) % 64));
+                        }
                     }
                 }
             });
@@ -1279,6 +1345,32 @@ impl ChromaKeySpecks {
             row_words,
             dropped,
         }
+    }
+
+    /// The rectangles of keyed texels dropped, one a cell, of a picture of
+    /// `width` × `height`.
+    pub fn dropped_cells(
+        &self,
+        width: usize,
+        height: usize,
+    ) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+        let cell = self.cell;
+        self.dropped
+            .iter()
+            .enumerate()
+            .filter(|(_, word)| **word != 0)
+            .flat_map(|(at, &word)| {
+                (0..64)
+                    .filter(move |bit| word >> bit & 1 != 0)
+                    .map(move |bit| (at, bit))
+            })
+            .map(move |(at, bit)| {
+                let (cx, cy) = (at % self.row_words * 64 + bit, at / self.row_words);
+                (
+                    cx * cell..((cx + 1) * cell).min(width),
+                    cy * cell..((cy + 1) * cell).min(height),
+                )
+            })
     }
 
     /// Whether keyed texel (`x`, `y`) is dropped.
@@ -1365,6 +1457,28 @@ pub fn chroma_key_spill_cell(source_width: u32, source_height: u32, block: u32) 
     ((camera_texels / f64::from(block.max(1))).round() as usize).max(1)
 }
 
+/// One axis of a bilinear read between cells, from a texel's centre: the two
+/// cells and how far it is to the second.
+#[derive(Clone, Copy)]
+pub struct CellTap {
+    first: usize,
+    second: usize,
+    weight: f32,
+}
+
+impl CellTap {
+    #[inline]
+    fn new(texel: usize, cell: usize, cells: usize) -> Self {
+        let at = ((texel as f32 + 0.5) / cell as f32 - 0.5).clamp(0.0, (cells - 1) as f32);
+        let first = at.floor() as usize;
+        Self {
+            first,
+            second: (first + 1).min(cells - 1),
+            weight: at - first as f32,
+        }
+    }
+}
+
 /// How close to the keyed-out area each keyed texel is, from the keyed
 /// picture's alpha. The mean alpha of each `cell` × `cell` cell (texels in
 /// the frame only), smoothed over the cell grid by `[1 2 1]² / 16` (cells
@@ -1382,12 +1496,17 @@ pub struct ChromaKeySpillZone {
 }
 
 impl ChromaKeySpillZone {
+    #[cfg(test)]
     pub fn find(
         width: usize,
         height: usize,
         cell: usize,
         alpha_at: impl Fn(usize, usize) -> f32 + Sync,
     ) -> Self {
+        Self::find_in(width, height, cell, &AlphasFrom(alpha_at))
+    }
+
+    pub fn find_in(width: usize, height: usize, cell: usize, alphas: &impl KeyedAlphas) -> Self {
         let cell = cell.max(1);
         let (cells_width, cells_height) =
             (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
@@ -1395,10 +1514,19 @@ impl ChromaKeySpillZone {
         means.par_iter_mut().enumerate().for_each(|(index, mean)| {
             let (cx, cy) = (index % cells_width, index / cells_width);
             let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
+            let (columns, rows) = (cx * cell..x_end, cy * cell..y_end);
+            if !columns.is_empty()
+                && !rows.is_empty()
+                && let Some(alpha) = alphas.same_in(columns, rows)
+                && (alpha == 0.0 || alpha == 1.0)
+            {
+                *mean = alpha;
+                return;
+            }
             let mut sum = 0.0f32;
             for y in cy * cell..y_end {
                 for x in cx * cell..x_end {
-                    sum += alpha_at(x, y);
+                    sum += alphas.at(x, y);
                 }
             }
             let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
@@ -1433,15 +1561,26 @@ impl ChromaKeySpillZone {
     }
 
     /// Keyed texel (`x`, `y`)'s proximity to the keyed-out area, 0..=1.
+    #[cfg(test)]
     pub fn proximity(&self, x: usize, y: usize) -> f32 {
-        let cell = self.cell as f32;
-        let axis = |texel: usize, cells: usize| -> (usize, usize, f32) {
-            let at = ((texel as f32 + 0.5) / cell - 0.5).clamp(0.0, (cells - 1) as f32);
-            let first = at.floor() as usize;
-            (first, (first + 1).min(cells - 1), at - first as f32)
-        };
-        let (x0, x1, wx) = axis(x, self.cells_width);
-        let (y0, y1, wy) = axis(y, self.cells_height);
+        self.proximity_at(self.column(x), self.row(y))
+    }
+
+    /// Where keyed column `x` falls between the cells: the same for every row.
+    pub fn column(&self, x: usize) -> CellTap {
+        CellTap::new(x, self.cell, self.cells_width)
+    }
+
+    /// Where keyed row `y` falls between the cells.
+    pub fn row(&self, y: usize) -> CellTap {
+        CellTap::new(y, self.cell, self.cells_height)
+    }
+
+    /// [`Self::proximity`] at a [`Self::column`] and a [`Self::row`].
+    #[inline]
+    pub fn proximity_at(&self, column: CellTap, row: CellTap) -> f32 {
+        let (x0, x1, wx) = (column.first, column.second, column.weight);
+        let (y0, y1, wy) = (row.first, row.second, row.weight);
         let value = |cx: usize, cy: usize| self.smoothed[cy * self.cells_width + cx];
         let top = value(x0, y0) * (1.0 - wx) + value(x1, y0) * wx;
         let bottom = value(x0, y1) * (1.0 - wx) + value(x1, y1) * wx;
@@ -1595,12 +1734,38 @@ pub fn chroma_key_guide_chroma_u8(r: u8, g: u8, b: u8) -> [f32; 2] {
     ]
 }
 
+/// Cells along a side of the matte's tiles. More than twice the box's radius:
+/// the two box means a cell's fit goes through reach no further than the next
+/// tile.
+const MATTE_TILE_CELLS: usize = 16;
+const _: () = assert!(MATTE_TILE_CELLS > 2 * CHROMA_KEY_MATTE_RADIUS);
+
+/// What the matte makes of one tile. Most of a picture is screen or subject
+/// with nothing else near, and there the fit is known without its sums.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MatteTile {
+    /// Alpha 0 in this tile and every tile around it: the sums are all 0, so
+    /// the refined alpha is 0.
+    KeyedOut,
+    /// Alpha 1 in this tile and every tile around it: the fit is 1 but for
+    /// rounding, far past the clip ([`CHROMA_KEY_MATTE_CLIP`]), so the refined
+    /// alpha is 1.
+    Kept,
+    Mixed,
+}
+
 /// Fast guided luma matte table on the keyed picture's cell grid.
 pub struct ChromaKeyMatte {
+    /// Keyed texels a row.
+    width: usize,
     cell: usize,
     cells_width: usize,
     cells_height: usize,
-    /// Smoothed linear coefficients `[mean_a, mean_b]` per cell.
+    /// What the matte makes of each [`MATTE_TILE_CELLS`] square of cells.
+    tiles: Vec<MatteTile>,
+    tiles_width: usize,
+    /// Smoothed linear coefficients `[mean_a, mean_b]` per cell, in
+    /// [`MatteTile::Mixed`] tiles only.
     ab: Vec<[f32; 2]>,
     /// The cell means `[I, p]` the fit used, `p` after the temporal
     /// average, and the cells' mean colour `[Cb, Cr]`: the next frame's
@@ -1631,14 +1796,8 @@ impl ChromaKeyMatte {
         )
     }
 
-    /// The matte for the camera's next frame after `previous`, the same
-    /// camera's matte one frame earlier: each cell's alpha is averaged with
-    /// it where the guide luma (`luma_at`) and the colour (`chroma_at`,
-    /// [`chroma_key_guide_chroma_u8`]) held still
-    /// ([`CHROMA_KEY_MATTE_TEMPORAL_KEEP`]). A `previous` of another size or
-    /// cell is ignored; `None` is the frame on its own. `keep_history` makes
-    /// this matte good as the next one's `previous`; without either, the
-    /// colour is never read.
+    /// [`Self::find_after_in`] with the alphas from a function.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn find_after(
         width: usize,
@@ -1650,18 +1809,52 @@ impl ChromaKeyMatte {
         previous: Option<&ChromaKeyMatte>,
         keep_history: bool,
     ) -> Self {
+        Self::find_after_in(
+            width,
+            height,
+            cell,
+            luma_at,
+            chroma_at,
+            &AlphasFrom(alpha_at),
+            previous,
+            keep_history,
+        )
+    }
+
+    /// The matte for the camera's next frame after `previous`, the same
+    /// camera's matte one frame earlier: each cell's alpha is averaged with
+    /// it where the guide luma (`luma_at`) and the colour (`chroma_at`,
+    /// [`chroma_key_guide_chroma_u8`]) held still
+    /// ([`CHROMA_KEY_MATTE_TEMPORAL_KEEP`]). A `previous` of another size or
+    /// cell is ignored; `None` is the frame on its own. `keep_history` makes
+    /// this matte good as the next one's `previous`; without either, the
+    /// colour is never read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_after_in(
+        width: usize,
+        height: usize,
+        cell: usize,
+        luma_at: impl Fn(usize, usize) -> f32 + Sync,
+        chroma_at: impl Fn(usize, usize) -> [f32; 2] + Sync,
+        alphas: &impl KeyedAlphas,
+        previous: Option<&ChromaKeyMatte>,
+        keep_history: bool,
+    ) -> Self {
         let cell = cell.max(1);
         let (cells_width, cells_height) =
             (width.div_ceil(cell).max(1), height.div_ceil(cell).max(1));
         // Step 1: a cell's mean of (I, p).
         let cell_mean = |cx: usize, cy: usize| -> [f32; 2] {
+            if cell == 1 {
+                return [luma_at(cx, cy), alphas.at(cx, cy)];
+            }
             let (x_end, y_end) = (((cx + 1) * cell).min(width), ((cy + 1) * cell).min(height));
             let mut sum_i = 0.0f32;
             let mut sum_p = 0.0f32;
             for y in cy * cell..y_end {
                 for x in cx * cell..x_end {
                     sum_i += luma_at(x, y);
-                    sum_p += alpha_at(x, y);
+                    sum_p += alphas.at(x, y);
                 }
             }
             let count = (x_end.saturating_sub(cx * cell) * y_end.saturating_sub(cy * cell)) as f32;
@@ -1683,44 +1876,158 @@ impl ChromaKeyMatte {
         } else {
             (Vec::new(), Vec::new())
         };
-        // Step 2: box-mean (I, p, I^2, I*p) over (2*R + 1)^2 cells via
-        // separable 1D box passes (mathematically identical to the Metal
-        // 2D kernel and O(1) in radius per cell).
+        // The one alpha all these cells have, if they have.
+        let same_in = |columns: Range<usize>, mut rows: Range<usize>| -> Option<f32> {
+            if means.is_empty() {
+                return alphas.same_in(
+                    columns.start * cell..(columns.end * cell).min(width),
+                    rows.start * cell..(rows.end * cell).min(height),
+                );
+            }
+            let first = means[rows.start * cells_width + columns.start][1];
+            rows.all(|cy| {
+                means[cy * cells_width..][columns.clone()]
+                    .iter()
+                    .all(|mean| mean[1] == first)
+            })
+            .then_some(first)
+        };
+        let (tiles, tiles_width) = Self::tiles((cells_width, cells_height), &same_in);
+        // Steps 2 and 3, only where a tile is mixed.
         let eps = CHROMA_KEY_MATTE_EPSILON as f32;
-        let raw_ab = box_mean_rows::<4, 2>(
-            cells_width,
-            cells_height,
-            |cy, row| {
-                for (cx, out) in row.iter_mut().enumerate() {
-                    let [i, p] = match means.get(cy * cells_width + cx) {
-                        Some(mean) => *mean,
-                        None => cell_mean(cx, cy),
+        let whole = (cells_width, cells_height);
+        let mut ab = vec![[0.0f32; 2]; cells_width * cells_height];
+        ab.par_chunks_mut(cells_width * MATTE_TILE_CELLS)
+            .zip(tiles.par_chunks(tiles_width))
+            .enumerate()
+            .for_each(|(tile_y, (ab, tiles))| {
+                let top = tile_y * MATTE_TILE_CELLS;
+                let rows = top..(top + MATTE_TILE_CELLS).min(cells_height);
+                let mut tile_x = 0;
+                for run in tiles.chunk_by(|a, b| a == b) {
+                    let left = tile_x * MATTE_TILE_CELLS;
+                    tile_x += run.len();
+                    if run[0] != MatteTile::Mixed {
+                        continue;
+                    }
+                    let columns = left..(tile_x * MATTE_TILE_CELLS).min(cells_width);
+                    let reach = |range: &Range<usize>, len: usize| {
+                        range.start.saturating_sub(CHROMA_KEY_MATTE_RADIUS)
+                            ..(range.end + CHROMA_KEY_MATTE_RADIUS).min(len)
                     };
-                    *out = [i, p, i * i, i * p];
+                    let (fit_columns, fit_rows) =
+                        (reach(&columns, cells_width), reach(&rows, cells_height));
+                    // Step 2: box-mean (I, p, I^2, I*p) over (2*R + 1)^2 cells
+                    // via separable 1D box passes (mathematically identical to
+                    // the Metal 2D kernel).
+                    let mut raw_ab = Vec::with_capacity(fit_columns.len() * fit_rows.len());
+                    box_mean::<4>(
+                        whole,
+                        fit_columns.clone(),
+                        fit_rows.clone(),
+                        |cx, cy| {
+                            let [i, p] = match means.get(cy * cells_width + cx) {
+                                Some(mean) => *mean,
+                                None => cell_mean(cx, cy),
+                            };
+                            [i, p, i * i, i * p]
+                        },
+                        |means| {
+                            raw_ab.extend(means.iter().map(
+                                |&[mean_i, mean_p, mean_ii, mean_ip]| {
+                                    let var_i = (mean_ii - mean_i * mean_i).max(0.0);
+                                    let cov_ip = mean_ip - mean_i * mean_p;
+                                    let a = cov_ip / (var_i + eps);
+                                    let b = mean_p - a * mean_i;
+                                    [a, b]
+                                },
+                            ));
+                        },
+                    );
+                    // Step 3: box-mean (a, b) over (2*R + 1)^2 cells.
+                    let mut out = ab.chunks_exact_mut(cells_width);
+                    box_mean::<2>(
+                        whole,
+                        columns.clone(),
+                        rows.clone(),
+                        |cx, cy| {
+                            raw_ab
+                                [(cy - fit_rows.start) * fit_columns.len() + cx - fit_columns.start]
+                        },
+                        |means| {
+                            if let Some(row) = out.next() {
+                                row[columns.clone()].copy_from_slice(means);
+                            }
+                        },
+                    );
                 }
-            },
-            |[mean_i, mean_p, mean_ii, mean_ip]| {
-                let var_i = (mean_ii - mean_i * mean_i).max(0.0);
-                let cov_ip = mean_ip - mean_i * mean_p;
-                let a = cov_ip / (var_i + eps);
-                let b = mean_p - a * mean_i;
-                [a, b]
-            },
-        );
-        // Step 3: box-mean (a, b) over (2*R + 1)^2 cells.
-        let ab = box_mean_rows::<2, 2>(
-            cells_width,
-            cells_height,
-            |cy, row| row.copy_from_slice(&raw_ab[cy * cells_width..][..cells_width]),
-            |mean| mean,
-        );
+            });
         Self {
+            width,
             cell,
             cells_width,
             cells_height,
+            tiles,
+            tiles_width,
             ab,
             means,
             chroma,
+        }
+    }
+
+    /// Every tile's [`MatteTile`], and how many a row has.
+    fn tiles(
+        (cells_width, cells_height): (usize, usize),
+        same_in: &(impl Fn(Range<usize>, Range<usize>) -> Option<f32> + Sync),
+    ) -> (Vec<MatteTile>, usize) {
+        const TILE: usize = MATTE_TILE_CELLS;
+        let (width, height) = (cells_width.div_ceil(TILE), cells_height.div_ceil(TILE));
+        // Each tile on its own.
+        let alone: Vec<MatteTile> = (0..width * height)
+            .into_par_iter()
+            .map(|index| {
+                let (left, top) = (index % width * TILE, index / width * TILE);
+                let columns = left..(left + TILE).min(cells_width);
+                let rows = top..(top + TILE).min(cells_height);
+                match same_in(columns, rows) {
+                    Some(0.0) => MatteTile::KeyedOut,
+                    Some(1.0) => MatteTile::Kept,
+                    _ => MatteTile::Mixed,
+                }
+            })
+            .collect();
+        // And with the tiles around it.
+        let tiles = (0..width * height)
+            .map(|index| {
+                let (x, y) = (index % width, index / width);
+                let kind = alone[index];
+                let same = (y.saturating_sub(1)..=(y + 1).min(height - 1)).all(|y| {
+                    alone[y * width..][x.saturating_sub(1)..=(x + 1).min(width - 1)]
+                        .iter()
+                        .all(|&other| other == kind)
+                });
+                if same { kind } else { MatteTile::Mixed }
+            })
+            .collect();
+        (tiles, width)
+    }
+
+    /// Row `y` of the keyed texels in runs that one [`MatteTile`] describes.
+    pub fn runs(&self, y: usize) -> impl Iterator<Item = (MatteTile, Range<usize>)> {
+        let side = MATTE_TILE_CELLS * self.cell;
+        let width = self.width;
+        self.tiles[y / side * self.tiles_width..][..self.tiles_width]
+            .iter()
+            .enumerate()
+            .map(move |(at, &tile)| (tile, at * side..((at + 1) * side).min(width)))
+    }
+
+    #[inline]
+    fn fit_at(&self, cx: usize, cy: usize) -> [f32; 2] {
+        match self.tiles[cy / MATTE_TILE_CELLS * self.tiles_width + cx / MATTE_TILE_CELLS] {
+            MatteTile::KeyedOut => [0.0, 0.0],
+            MatteTile::Kept => [0.0, 1.0],
+            MatteTile::Mixed => self.ab[cy * self.cells_width + cx],
         }
     }
 
@@ -1786,15 +2093,16 @@ impl ChromaKeyMatte {
     /// normalized full-resolution luma `luma` (`0..=1`).
     #[inline]
     pub fn alpha_at(&self, x: usize, y: usize, luma: f32) -> f32 {
-        let cell = self.cell as f32;
-        let axis = |texel: usize, cells: usize| -> (usize, usize, f32) {
-            let at = ((texel as f32 + 0.5) / cell - 0.5).clamp(0.0, (cells - 1) as f32);
-            let first = at.floor() as usize;
-            (first, (first + 1).min(cells - 1), at - first as f32)
-        };
-        let (x0, x1, wx) = axis(x, self.cells_width);
-        let (y0, y1, wy) = axis(y, self.cells_height);
-        let value = |cx: usize, cy: usize| self.ab[cy * self.cells_width + cx];
+        if self.cell == 1 {
+            // A texel is its own cell: nothing to mix.
+            let [a, b] = self.fit_at(x, y);
+            return chroma_key_matte_clip(a * luma + b);
+        }
+        let column = CellTap::new(x, self.cell, self.cells_width);
+        let row = CellTap::new(y, self.cell, self.cells_height);
+        let (x0, x1, wx) = (column.first, column.second, column.weight);
+        let (y0, y1, wy) = (row.first, row.second, row.weight);
+        let value = |cx: usize, cy: usize| self.fit_at(cx, cy);
         let tl = value(x0, y0);
         let tr = value(x1, y0);
         let bl = value(x0, y1);
@@ -1811,69 +2119,73 @@ impl ChromaKeyMatte {
 
 /// The matte's box is `2R + 1` cells a side.
 const BOX_WINDOW: usize = 2 * CHROMA_KEY_MATTE_RADIUS + 1;
-/// Rows one task takes: the rows a band reads past its ends are averaged
-/// again, so not too few; a small picture stays on one thread.
-const BOX_BAND_ROWS: usize = 64;
 
-/// Separable `(2R + 1) × (2R + 1)` clamp-to-edge box mean over a
-/// `width × height` cell grid of `N`-channel f32 vectors, then `finish` on
-/// each mean. `read_row` writes one row of the input.
+/// Separable `(2R + 1) × (2R + 1)` clamp-to-edge box mean of the cells of a
+/// `width × height` grid of `N`-channel f32 vectors, for the cells in `columns`
+/// and `rows`: `write` gets them row by row. `cell_at` reads one input cell.
 ///
-/// Only the `2R + 1` averaged rows a sum needs are held, per band of rows,
-/// never a whole picture in between. A sum always adds its cells in the same
-/// order, left to right and top to bottom, so every bit is what the plain
-/// loops over whole pictures gave (a compositor test pins it).
-fn box_mean_rows<const N: usize, const M: usize>(
-    width: usize,
-    height: usize,
-    read_row: impl Fn(usize, &mut [[f32; N]]) + Sync,
-    finish: impl Fn([f32; N]) -> [f32; M] + Sync,
-) -> Vec<[f32; M]> {
+/// Only the `2R + 1` averaged rows a sum needs are held, never a whole picture
+/// in between. A sum always adds its cells in the same order, left to right and
+/// top to bottom, so every bit is what the plain loops over whole pictures gave
+/// (a compositor test pins it).
+fn box_mean<const N: usize>(
+    (width, height): (usize, usize),
+    columns: Range<usize>,
+    rows: Range<usize>,
+    cell_at: impl Fn(usize, usize) -> [f32; N],
+    mut write: impl FnMut(&[[f32; N]]),
+) {
     const R: usize = CHROMA_KEY_MATTE_RADIUS;
-    let mut out = vec![[0.0f32; M]; width * height];
-    out.par_chunks_mut(width * BOX_BAND_ROWS)
-        .enumerate()
-        .for_each(|(band, out_rows)| {
-            let first = band * BOX_BAND_ROWS;
-            // Row `y` averaged across sits in slot `y % BOX_WINDOW`.
-            let mut across = vec![[0.0f32; N]; width * BOX_WINDOW];
-            // One input row with its edge cells repeated R times.
-            let mut padded = vec![[0.0f32; N]; width + 2 * R];
-            let mut means = vec![[0.0f32; N]; width];
-            let mut next = first.saturating_sub(R);
-            for (offset, out_row) in out_rows.chunks_exact_mut(width).enumerate() {
-                let y = first + offset;
-                while next <= (y + R).min(height - 1) {
-                    read_row(next, &mut padded[R..R + width]);
-                    let (left, right) = (padded[R], padded[R + width - 1]);
-                    padded[..R].fill(left);
-                    padded[R + width..].fill(right);
-                    let cells = padded.as_flattened();
-                    mean_of_rows(
-                        std::array::from_fn(|dx| &cells[dx * N..]),
-                        across[(next % BOX_WINDOW) * width..][..width].as_flattened_mut(),
-                    );
-                    next += 1;
-                }
-                mean_of_rows(
-                    std::array::from_fn(|dy| {
-                        let row = (y + dy).saturating_sub(R).min(height - 1);
-                        across[(row % BOX_WINDOW) * width..][..width].as_flattened()
-                    }),
-                    means.as_flattened_mut(),
-                );
-                for (out, mean) in out_row.iter_mut().zip(&means) {
-                    *out = finish(*mean);
-                }
+    let out_width = columns.len();
+    // Row `y` averaged across sits in slot `y % BOX_WINDOW`.
+    let mut across = vec![[0.0f32; N]; out_width * BOX_WINDOW];
+    // One input row, `R` cells further each way, the edge cells repeated.
+    let mut padded = vec![[0.0f32; N]; out_width + 2 * R];
+    let mut means = vec![[0.0f32; N]; out_width];
+    let mut next = rows.start.saturating_sub(R);
+    for y in rows {
+        while next <= (y + R).min(height - 1) {
+            for (at, cell) in padded.iter_mut().enumerate() {
+                let x = (columns.start + at).saturating_sub(R).min(width - 1);
+                *cell = cell_at(x, next);
             }
-        });
-    out
+            let cells = padded.as_flattened();
+            mean_of_rows(
+                std::array::from_fn(|dx| &cells[dx * N..]),
+                across[(next % BOX_WINDOW) * out_width..][..out_width].as_flattened_mut(),
+            );
+            next += 1;
+        }
+        mean_of_rows(
+            std::array::from_fn(|dy| {
+                let row = (y + dy).saturating_sub(R).min(height - 1);
+                across[(row % BOX_WINDOW) * out_width..][..out_width].as_flattened()
+            }),
+            means.as_flattened_mut(),
+        );
+        write(&means);
+    }
 }
 
 /// The mean of `rows` value by value, added in their order. One loop over
 /// plain numbers, so the compiler does several at once.
-#[inline]
 fn mean_of_rows(rows: [&[f32]; BOX_WINDOW], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor reports AVX2.
+        return unsafe { mean_of_rows_avx2(rows, out) };
+    }
+    mean_of_rows_portable(rows, out);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mean_of_rows_avx2(rows: [&[f32]; BOX_WINDOW], out: &mut [f32]) {
+    mean_of_rows_portable(rows, out);
+}
+
+#[inline(always)]
+fn mean_of_rows_portable(rows: [&[f32]; BOX_WINDOW], out: &mut [f32]) {
     let inv = 1.0 / BOX_WINDOW as f32;
     let len = out.len();
     let [a, b, c, d, e, f, g] = rows.map(|row| &row[..len]);
@@ -1888,10 +2200,32 @@ fn mean_of_rows(rows: [&[f32]; BOX_WINDOW], out: &mut [f32]) {
 /// [`chroma_key_despill_rgb`]) and the edge despill (the key channel toward
 /// `max(other, (red + other) / 2)` by `proximity`, where `other` is blue for
 /// a green screen and green for a blue one). The Metal shader mirrors it.
+#[cfg(test)]
 pub fn chroma_key_edge_despill_rgb(
     spill_is_blue: bool,
     spill: f64,
     proximity: f64,
+    rgb: [f64; 3],
+) -> [f64; 3] {
+    chroma_key_edge_despill_rgb_with(spill_is_blue, spill, || proximity, rgb)
+}
+
+/// Whether [`chroma_key_edge_despill_rgb`] leaves the colour as it is at any
+/// proximity: the key channel is under the edge's limit, and so under Spill
+/// removal's.
+#[inline]
+pub fn chroma_key_edge_despill_keeps(spill_is_blue: bool, [r, g, b]: [f64; 3]) -> bool {
+    let (key, other) = if spill_is_blue { (b, g) } else { (g, b) };
+    key <= other.max((r + other) / 2.0)
+}
+
+/// [`chroma_key_edge_despill_rgb`], asking for the proximity only where the
+/// key channel is over the edge's limit: most of a picture never is.
+#[inline]
+pub fn chroma_key_edge_despill_rgb_with(
+    spill_is_blue: bool,
+    spill: f64,
+    proximity: impl FnOnce() -> f64,
     rgb: [f64; 3],
 ) -> [f64; 3] {
     let [r, g, b] = rgb;
@@ -1903,7 +2237,7 @@ pub fn chroma_key_edge_despill_rgb(
     };
     let edge_limit = other.max((r + other) / 2.0);
     let edge_cut = if key > edge_limit {
-        proximity.clamp(0.0, 1.0) * (key - edge_limit)
+        proximity().clamp(0.0, 1.0) * (key - edge_limit)
     } else {
         0.0
     };
