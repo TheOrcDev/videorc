@@ -462,15 +462,18 @@ Everything sits behind one hidden switch, `VIDEORC_BYOK`, until S11.
 ### Safe to start first
 
 **S1 to S4** need no key, no company's answer and no yes, and publish nothing about
-Sidekick. S1 and S2 are worth doing even without this plan: they fix things that are
-wrong today. **S5 to S8** publish nothing about Sidekick either, but wait for S0: built
+Sidekick. S1 is worth doing even without this plan.
+S2 repairs code that today only checks whether a keyring is there; no user's secret is
+in it yet. **S5 to S8** publish nothing about Sidekick either, but wait for S0: built
 on guesses about how the companies answer, they would be built twice. S0 needs keys only
 the owner can make. S9 needs the owner's yes to the text.
 
 ### Slices
 
 **S0. A real try (needs the owner).** No app code. With the owner's own Vercel, Neon
-and Deepgram keys, for a few cents: does a plain Vercel key open the speech stream from
+and Deepgram keys. The use itself should stay under $2; a new Neon account must buy at
+least $5 of credit first, and Vercel needs some bought credit too (its smallest amount
+isn't on the pages we read). Accounts that already have credit need nothing more. Tried: does a plain Vercel key open the speech stream from
 a program that isn't JavaScript; is asking for "keeps nothing" accepted on that stream;
 does Neon answer in the strict format,
 and do its decision models answer what we ask; what do a wrong key and an empty balance look
@@ -566,8 +569,11 @@ invented test set, with the misses written down; a set of chat messages that try
 Sidekick orders, none obeyed; `smoke:buddy-commands` unchanged.
 
 **S11. Release both.** YouTube's developer policies allow a user's data to go to agents
-that user expressly approved, with the privacy policy saying so: our compliance answer
-and the privacy page are updated **before** the switch is turned on. _Done:_ the
+that user expressly approved, with the privacy policy saying so: our compliance answer and the privacy page are updated **before** the switch is turned on.
+The owner sends that answer. Sidekick already sends YouTube chat to an AI company
+through our cloud and the privacy page says so; what is new is that the person picks the
+company. We found no rule that names AI, and none that says to wait for YouTube's reply.
+If it isn't ready, Sidekick on an own key can ship without reading YouTube chat. _Done:_ the
 switch, the website text, the help pages, and one long private test with each main
 gateway.
 
