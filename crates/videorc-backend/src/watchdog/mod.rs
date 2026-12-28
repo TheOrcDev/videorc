@@ -1012,7 +1012,7 @@ pub fn tick(state: &AppState, session_id: &str, facts: SessionFacts) {
         let ai_read = if facts.live
             && settings.ai_chat_read
             && !watch.ai_refused
-            && crate::cohost::premium_entitled()
+            && crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::WatchdogReadsChat)
         {
             watch
                 .chat

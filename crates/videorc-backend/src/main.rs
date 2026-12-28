@@ -24,6 +24,7 @@ mod agent_setup;
 mod agent_sidekick;
 mod agent_tools;
 mod ai_keys;
+mod ai_route;
 mod atomic_file;
 mod audience;
 mod audio;
