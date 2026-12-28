@@ -805,6 +805,9 @@ async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, 
     {
         unlock_opaque_collections(&bus, std::slice::from_ref(&path)).await?;
     }
+    if account != PROBE_ACCOUNT && bus.list_collections().await?.is_empty() {
+        return Err(no_collection());
+    }
     let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
     // KeePassXC cannot list items from a locked database. Unlock the default
     // collection when the service has no matches, then search for the item.
@@ -918,6 +921,9 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
         let opaque_locked = opaque_locked_collections(&bus).await?;
         if !opaque_locked.is_empty() {
             unlock_opaque_collections(&bus, &opaque_locked).await?;
+        }
+        if bus.list_collections().await?.is_empty() {
+            return Err(no_collection());
         }
     }
     let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
@@ -1034,6 +1040,9 @@ mod tests {
         /// KeePassXC opens its own unlock prompt inside Service.SearchItems when
         /// every database is locked (Service.cpp:278), returning empty on cancel.
         keepassxc_search_prompts_when_all_locked: bool,
+        /// KeePassXC opens an empty unlock window inside Service.SearchItems
+        /// when no shared collections remain on the bus (measured case 12).
+        keepassxc_search_hangs_when_no_collections: bool,
         /// KeePassXC databases not shared with Secret Service: disappear on unlock
         /// and report the unlock prompt as dismissed.
         unshared_collections: Vec<OwnedObjectPath>,
@@ -1318,6 +1327,13 @@ mod tests {
             attributes: HashMap<String, String>,
         ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretError> {
             let mut state = self.state.lock().unwrap();
+            if state.keepassxc_search_hangs_when_no_collections && state.collection_order.is_empty()
+            {
+                state.unlock_prompts_requested += 1;
+                return Err(SecretError::NoStorageAccess(
+                    "the keyring prompt timed out".to_string(),
+                ));
+            }
             if state.keepassxc_search_prompts_when_all_locked
                 && !state.collections_locked.is_empty()
                 && state.collections_locked.values().all(|locked| *locked)
@@ -2277,6 +2293,64 @@ mod tests {
             bus.state.lock().unwrap().unlock_prompts_requested,
             0,
             "read must not prompt when an open DB already holds the key"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_reports_no_shared_database_when_only_locked_unshared_keepassxc_db_disappears() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.keepassxc_search_hangs_when_no_collections = true;
+        }
+        let private = bus.add_collection("/org/freedesktop/secrets/collection/private", true, true);
+        bus.state.lock().unwrap().unshared_collections.push(private);
+
+        let err = read(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect_err("Check must stop with no_collection when no shared DB remains");
+        assert!(
+            matches!(
+                &err,
+                SecretError::NoStorageAccess(cause)
+                    if cause.contains("no database is shared with other apps")
+            ),
+            "expected no-shared-database cause, got {err:?}"
+        );
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            1,
+            "Check must not call Service.SearchItems once no shared DB remains"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_reports_no_shared_database_when_only_locked_unshared_keepassxc_db_disappears() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.keepassxc_search_hangs_when_no_collections = true;
+        }
+        let private = bus.add_collection("/org/freedesktop/secrets/collection/private", true, true);
+        bus.state.lock().unwrap().unshared_collections.push(private);
+
+        let err = remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect_err("Remove must stop with no_collection when no shared DB remains");
+        assert!(
+            matches!(
+                &err,
+                SecretError::NoStorageAccess(cause)
+                    if cause.contains("no database is shared with other apps")
+            ),
+            "expected no-shared-database cause, got {err:?}"
+        );
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            1,
+            "Remove must not call Service.SearchItems once no shared DB remains"
         );
     }
 }
