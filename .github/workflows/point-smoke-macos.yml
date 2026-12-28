@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           brew install --quiet ffmpeg@8
           bin="$(brew --prefix ffmpeg@8)/bin"
-          "$bin/ffmpeg" -version | head -1
+          "$bin/ffmpeg" -version | sed -n 1p
           echo "$bin" >> "$GITHUB_PATH"
           echo "VIDEORC_SMOKE_FFMPEG_PATH=$bin/ffmpeg" >> "$GITHUB_ENV"
           echo "VIDEORC_SMOKE_FFPROBE_PATH=$bin/ffprobe" >> "$GITHUB_ENV"
