@@ -447,6 +447,11 @@ fn a_check_says_refused_only_when_the_company_refused() {
             "unreachable",
         ),
         (
+            Err(Refusal::TooFast(None)),
+            AiKeyCheckState::Unknown,
+            "too-fast",
+        ),
+        (
             Err(Refusal::TimedOut),
             AiKeyCheckState::Unknown,
             "timed-out",
@@ -458,5 +463,6 @@ fn a_check_says_refused_only_when_the_company_refused() {
             (state, Some(problem))
         );
         assert!(!check.message.is_empty());
+        assert!(!check.message.contains("by itself"), "nobody tries again");
     }
 }

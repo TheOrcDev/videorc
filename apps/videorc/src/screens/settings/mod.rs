@@ -384,11 +384,12 @@ impl SettingsScreen {
             .filter(|output| output.status.success())
             .and_then(|output| String::from_utf8(output.stdout).ok())
             .map(|s| s.trim().to_string());
-        let ai = cx.new(|_| {
+        let ai = cx.new(|cx| {
             ai_keys::AiKeysPage::new(
                 studio.clone(),
                 crate::app::ai_keys::Engine::new(backend.clone()),
                 runtime.clone(),
+                cx,
             )
         });
         cx.observe(&ai, |_, _, cx| cx.notify()).detach();

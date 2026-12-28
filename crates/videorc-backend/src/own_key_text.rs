@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::ai_keys::Secret;
 
@@ -131,14 +132,13 @@ fn neon_refusal(status: u16, retry_after: Option<Duration>, body: &Value) -> Ref
         403 if message.contains("billing address") => Refusal::BillingAddress,
         403 => Refusal::NoRight,
         429 if body["unavailable_reason"] == "credits_required"
+            || body["error"]["unavailable_reason"] == "credits_required"
             || message.contains("credit balance") =>
         {
             Refusal::NoCredit
         }
-        // With a wait it passes by itself, whatever the words say.
-        429 if retry_after.is_none() && message.contains("daily spend limit") => {
-            Refusal::DailyLimit
-        }
+        // Whatever wait it names: trying every few minutes all day helps nobody.
+        429 if message.contains("daily spend limit") => Refusal::DailyLimit,
         429 => Refusal::TooFast(retry_after),
         400 | 404 if message.contains("unknown model") => Refusal::UnknownModel,
         408 | 504 => Refusal::TimedOut,
@@ -211,8 +211,8 @@ impl NeonText {
         request: reqwest::RequestBuilder,
         timeout: Duration,
     ) -> Result<Value, Refusal> {
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.secret.expose()))
-            .map_err(|_| Refusal::WrongKey)?;
+        let text = Zeroizing::new(format!("Bearer {}", self.secret.expose()));
+        let mut bearer = HeaderValue::from_str(&text).map_err(|_| Refusal::WrongKey)?;
         bearer.set_sensitive(true);
         // One deadline for the whole call, a slow body included.
         tokio::time::timeout(timeout, async {

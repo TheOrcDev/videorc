@@ -144,6 +144,12 @@ async fn every_refusal_is_told_apart() {
         ),
         (429, None, empty, Refusal::NoCredit),
         (429, None, limit(daily), Refusal::DailyLimit),
+        (
+            429,
+            Some("retry-after: 3600"),
+            limit(daily),
+            Refusal::DailyLimit,
+        ),
         (429, None, limit(too_fast), Refusal::TooFast(None)),
         (
             429,

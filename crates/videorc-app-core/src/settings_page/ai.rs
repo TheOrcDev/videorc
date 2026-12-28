@@ -22,8 +22,11 @@ pub mod copy {
     pub const REPLACE: &str = "Replace…";
     pub const REMOVE: &str = "Remove…";
     pub const SAVED: &str = "Saved.";
-    /// Linux without a key store.
-    pub const SESSION_ONLY: &str = "Kept until you close Videorc, because this computer has no safe place for keys. Set up a keyring to keep it.";
+    /// A key that couldn't be saved in the system's key store.
+    pub const SESSION_ONLY: &str =
+        "Only until you close Videorc: it couldn't be saved in a safe place on this computer.";
+    /// The engine couldn't be asked.
+    pub const CHECK_FAILED: &str = "Couldn't check the key. Try again.";
     pub const KEY: &str = "Key";
     pub const KEY_PLACEHOLDER: &str = "Paste your key";
     pub const ADDRESS: &str = "Address";
@@ -81,6 +84,8 @@ pub struct KeyRow {
     pub saved: bool,
     pub line: String,
     pub tone: Tone,
+    /// The key goes when Videorc closes. Always shown, whatever a check says.
+    pub session_only: bool,
     /// Neon refuses a model without a billing address: the row offers its
     /// billing page.
     pub billing_link: bool,
@@ -115,7 +120,6 @@ pub fn key_rows(status: &AiKeysStatus, checks: &[AiKeyCheck]) -> Vec<KeyRow> {
                         AiKeyCheckState::Unknown => Tone::Plain,
                     },
                 ),
-                (Some(AiKeyKept::Session), None) => (copy::SESSION_ONLY.to_string(), Tone::Plain),
                 (Some(_), None) => (copy::SAVED.to_string(), Tone::Plain),
             };
             KeyRow {
@@ -123,6 +127,7 @@ pub fn key_rows(status: &AiKeysStatus, checks: &[AiKeyCheck]) -> Vec<KeyRow> {
                 name: provider.label(),
                 recommended: provider == AiKeyProvider::VercelGateway && status.keys.is_empty(),
                 saved: kept.is_some(),
+                session_only: kept == Some(AiKeyKept::Session),
                 line,
                 tone,
                 billing_link: check
@@ -301,10 +306,20 @@ mod tests {
         assert_eq!((rows[0].tone, rows[0].saved), (Tone::Plain, false));
     }
 
+    /// The review of #3599, 1: a check must not hide it.
     #[test]
-    fn a_key_that_will_be_gone_says_so() {
-        let rows = key_rows(&status(true, &[(Deepgram, AiKeyKept::Session)]), &[]);
-        assert_eq!(rows[0].line, copy::SESSION_ONLY);
+    fn a_key_that_will_be_gone_says_so_whatever_a_check_found() {
+        let saved = status(true, &[(Deepgram, AiKeyKept::Session)]);
+        for checks in [
+            vec![],
+            vec![check(Deepgram, AiKeyCheckState::Works, None)],
+            vec![check(Deepgram, AiKeyCheckState::Unknown, None)],
+            vec![check(Deepgram, AiKeyCheckState::Refused, Some("wrong-key"))],
+        ] {
+            assert!(key_rows(&saved, &checks)[0].session_only, "{checks:?}");
+        }
+        let kept = status(true, &[(Deepgram, AiKeyKept::App)]);
+        assert!(key_rows(&kept, &[]).iter().all(|row| !row.session_only));
     }
 
     #[test]

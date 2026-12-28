@@ -5,6 +5,7 @@
 //! A typed key lives in one masked field, which never copies its text out
 //! and is emptied when its window closes, however it closes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, ClipboardItem, Context, Entity, Window, div, prelude::*, px};
@@ -29,9 +30,9 @@ use videorc_kit::{
     settings_row::SettingsRow,
     status_dot::{StatusDot, StatusTone},
 };
-use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyProvider, AiKeysStatus};
+use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyCheckState, AiKeyProvider, AiKeysStatus};
 
-use crate::app::ai_keys::{Engine, open_vault, store_was_shut};
+use crate::app::ai_keys::{Engine, hand_overs, open_vault, store_was_shut};
 
 /// The open window: whose key, and what was typed.
 struct Form {
@@ -47,7 +48,10 @@ pub struct AiKeysPage {
     runtime: tokio::runtime::Handle,
     status: Option<AiKeysStatus>,
     checks: Vec<AiKeyCheck>,
-    checking: Option<AiKeyProvider>,
+    /// Checks on their way. Only the newest of a company counts, and none
+    /// about a key that was replaced meanwhile.
+    checking: BTreeMap<AiKeyProvider, u64>,
+    check_count: u64,
     form: Option<Form>,
     form_dialog: DialogHandle,
     removing: Option<AiKeyProvider>,
@@ -65,14 +69,27 @@ impl AiKeysPage {
         studio: Arc<Studio<BackendClient>>,
         engine: Engine,
         runtime: tokio::runtime::Handle,
+        cx: &mut Context<Self>,
     ) -> Self {
+        // A keyring's password prompt can hold the hand-over back for a while:
+        // the page reads again when it is through.
+        let mut ended = hand_overs();
+        cx.spawn(async move |this, cx| {
+            while ended.changed().await.is_ok() {
+                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         Self {
             studio,
             engine,
             runtime,
             status: None,
             checks: Vec::new(),
-            checking: None,
+            checking: BTreeMap::new(),
+            check_count: 0,
             form: None,
             form_dialog: DialogHandle::new(false),
             removing: None,
@@ -123,6 +140,7 @@ impl AiKeysPage {
             .older_copy_may_remain
             .then(|| copy::OLDER_COPY.to_string());
         self.checks.retain(|check| check.provider != provider);
+        self.checking.remove(&provider);
     }
 
     fn open_form(
@@ -203,12 +221,10 @@ impl AiKeysPage {
                         this.check(provider, cx);
                     }
                     Ok(Err(failure)) => {
-                        this.form_error = Some(failure.to_string());
+                        this.save_failed(failure.to_string());
                         this.refresh(cx);
                     }
-                    Err(_) => {
-                        this.form_error = Some("Couldn't save the key. Try again.".to_string());
-                    }
+                    Err(_) => this.save_failed("Couldn't save the key. Try again.".to_string()),
                 }
                 cx.notify();
             });
@@ -217,13 +233,21 @@ impl AiKeysPage {
         cx.notify();
     }
 
-    fn check(&mut self, provider: AiKeyProvider, cx: &mut Context<Self>) {
-        if self.checking.is_some() {
-            return;
+    /// In the window while it is open, else on the page: Escape works during
+    /// a save, and what went wrong must still be read.
+    fn save_failed(&mut self, message: String) {
+        if self.form_dialog.is_open() {
+            self.form_error = Some(message);
+        } else {
+            self.page_error = Some(message);
         }
-        self.checking = Some(provider);
+    }
+
+    fn check(&mut self, provider: AiKeyProvider, cx: &mut Context<Self>) {
+        self.check_count += 1;
+        let count = self.check_count;
+        self.checking.insert(provider, count);
         let engine = self.engine.clone();
-        let revision = self.revision;
         let job = self.runtime.spawn(async move {
             engine
                 .admin_request(keys::CHECK, json!({ "provider": provider }))
@@ -232,13 +256,20 @@ impl AiKeysPage {
         cx.spawn(async move |this, cx| {
             let answer: Option<Value> = job.await.ok().and_then(Result::ok);
             let _ = this.update(cx, |this, cx| {
-                this.checking = None;
-                let check = answer.and_then(|v| serde_json::from_value::<AiKeyCheck>(v).ok());
-                // A key changed meanwhile: that answer is about the old one.
-                if this.revision == revision {
-                    this.checks.retain(|check| check.provider != provider);
-                    this.checks.extend(check);
+                if this.checking.get(&provider) != Some(&count) {
+                    return;
                 }
+                this.checking.remove(&provider);
+                let check = answer
+                    .and_then(|value| serde_json::from_value::<AiKeyCheck>(value).ok())
+                    .unwrap_or_else(|| AiKeyCheck {
+                        provider,
+                        state: AiKeyCheckState::Unknown,
+                        problem: None,
+                        message: copy::CHECK_FAILED.to_string(),
+                    });
+                this.checks.retain(|check| check.provider != provider);
+                this.checks.push(check);
                 cx.notify();
             });
         })
@@ -294,6 +325,13 @@ impl AiKeysPage {
             ),
             Tone::Plain => line.description(static_text(row.line)),
         };
+        let session_only = row.session_only.then(|| {
+            div()
+                .px(px(12.))
+                .pb(px(8.))
+                .type_scale(text::META)
+                .child(static_text(copy::SESSION_ONLY))
+        });
         let mut controls = div().flex().flex_wrap().items_center().gap(px(6.));
         if row.recommended {
             controls = controls.child(Badge::new(copy::RECOMMENDED).variant(BadgeVariant::Outline));
@@ -319,10 +357,12 @@ impl AiKeysPage {
                 Button::new(("ai-key-billing", index))
                     .label(ai::copy::OPEN_BILLING)
                     .variant(ButtonVariant::Outline)
+                    // Like "Get a key": Neon's site can show keys and bills.
+                    .disabled(self.on_air())
                     .on_click(|_, _, cx| cx.open_url(ai::NEON_CONSOLE_URL)),
             );
         }
-        let checking = self.checking == Some(provider);
+        let checking = self.checking.contains_key(&provider);
         controls = controls
             .child(
                 Button::new(("ai-key-check", index))
@@ -332,7 +372,7 @@ impl AiKeysPage {
                         copy::CHECK
                     })
                     .variant(ButtonVariant::Outline)
-                    .disabled(self.pending || self.checking.is_some())
+                    .disabled(self.pending || checking)
                     .on_click(cx.listener(move |this, _, _, cx| this.check(provider, cx))),
             )
             .child(
@@ -355,7 +395,10 @@ impl AiKeysPage {
                         cx.notify();
                     })),
             );
-        line.child(controls).into_any_element()
+        div()
+            .child(line.child(controls))
+            .children(session_only)
+            .into_any_element()
     }
 
     /// The tab's body.
@@ -410,7 +453,8 @@ impl AiKeysPage {
     }
 
     fn form_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        // Escape and the backdrop close the window without `close_form`.
+        // Escape and the backdrop close the window without `close_form`. A
+        // save on its way has its own copy of what was typed.
         if self.form.is_some() && !self.form_dialog.is_open() {
             self.form = None;
             self.form_error = None;
@@ -481,7 +525,10 @@ impl AiKeysPage {
             .into_any_element()
     }
 
-    fn remove_window(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn remove_window(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.remove_dialog.is_open() {
+            self.removing = None;
+        }
         let Some(provider) = self.removing else {
             return div().into_any_element();
         };

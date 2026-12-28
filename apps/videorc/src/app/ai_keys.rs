@@ -5,6 +5,7 @@
 //! With own keys switched off the engine says so and the key store is never
 //! opened. On Windows, and in development builds, the engine keeps the keys.
 
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -52,6 +53,13 @@ impl KeyEngine for Engine {
 /// The key store was shut when the engine came up, so saved keys may be
 /// waiting in it. The Settings page says so.
 static STORE_WAS_SHUT: AtomicBool = AtomicBool::new(false);
+
+/// Counts the hand-overs that ended, for a page that was open meanwhile.
+static HANDED_OVER: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
+
+pub fn hand_overs() -> watch::Receiver<u64> {
+    HANDED_OVER.subscribe()
+}
 
 pub fn store_was_shut() -> bool {
     STORE_WAS_SHUT.load(Ordering::Relaxed)
@@ -151,6 +159,7 @@ pub fn start(runtime: &Handle, mut backend: watch::Receiver<BackendState>) {
                     }
                     Err(_) => served = None,
                 }
+                HANDED_OVER.send_modify(|ended| *ended += 1);
             }
             if backend.changed().await.is_err() {
                 break;

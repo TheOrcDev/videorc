@@ -590,7 +590,11 @@ fn neon_check(models: Result<Vec<String>, Refusal>) -> AiKeyCheck {
                 AiKeyCheckState::Refused
             },
             Some(refusal.code().to_string()),
-            refusal.neon_message(),
+            match refusal {
+                // A check doesn't try again by itself.
+                Refusal::TooFast(_) => "Neon asked for a short pause. Check again in a moment.",
+                _ => refusal.neon_message(),
+            },
         ),
     };
     AiKeyCheck {
