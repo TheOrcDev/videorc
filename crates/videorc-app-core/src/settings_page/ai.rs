@@ -40,6 +40,9 @@ pub mod copy {
     /// The key store couldn't be read: "no key" would be a guess.
     pub const CANT_TELL: &str = "Videorc can't look into your keyring, so it can't tell whether a key is saved there. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
     pub const TRY_AGAIN: &str = "Try again";
+    /// While a save, a removal or another look waits on the key store.
+    pub const WAITING: &str =
+        "Waiting for your keyring. It may ask for a password, once for each locked database.";
     pub const TRYING: &str = "Trying…";
     pub const OPEN_BILLING: &str = "Open Neon billing";
     pub const USES: &str = "What uses them";
@@ -204,14 +207,16 @@ pub fn can_save(dialog: &KeyDialog, key: &str, address: &str) -> bool {
 }
 
 /// The question before a key goes.
-pub fn remove_question(provider: AiKeyProvider) -> (String, String) {
-    (
-        format!("Remove your {} key?", provider.label()),
-        format!(
-            "Videorc deletes it from this computer. The key itself still works until you delete it at {}.",
-            provider.label()
-        ),
-    )
+pub fn remove_question(provider: AiKeyProvider, linux: bool) -> (String, String) {
+    let mut words = format!(
+        "Videorc deletes it from this computer. The key itself still works until you delete it at {}.",
+        provider.label()
+    );
+    if linux {
+        // Videorc can't see such a copy, so it can't promise anything about it.
+        words.push_str(" A copy in a KeePassXC database you no longer share with other apps stays there until you delete it yourself.");
+    }
+    (format!("Remove your {} key?", provider.label()), words)
 }
 
 #[cfg(test)]
@@ -340,6 +345,17 @@ mod tests {
             key_dialog(Deepgram, true, false).title,
             "Replace your Deepgram key"
         );
+    }
+
+    #[test]
+    fn removing_promises_only_what_videorc_can_see() {
+        for provider in AiKeyProvider::ALL {
+            let (title, linux) = remove_question(provider, true);
+            let (_, elsewhere) = remove_question(provider, false);
+            assert!(title.contains(provider.label()));
+            assert!(linux.contains("no longer share"));
+            assert!(linux.starts_with(&elsewhere) && !elsewhere.contains("KeePassXC"));
+        }
     }
 
     #[test]

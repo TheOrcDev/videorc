@@ -440,6 +440,15 @@ impl AiKeysPage {
             .title(copy::KEYS)
             .description_text(copy::KEYS_DESCRIPTION)
             .child(list);
+        if self.pending && cfg!(target_os = "linux") {
+            saved = saved.child(
+                div()
+                    .id("ai-keys-waiting")
+                    .role(gpui::Role::Status)
+                    .type_scale(text::META)
+                    .child(static_text(copy::WAITING)),
+            );
+        }
         if cant_tell() {
             saved = saved.child(
                 Alert::new("ai-keys-cant-tell")
@@ -552,6 +561,9 @@ impl AiKeysPage {
         }
         body = body.child(field).child(note(view.consent.to_string()));
         body = body.children(view.note.map(|words| note(words.to_string())));
+        if self.pending && cfg!(target_os = "linux") {
+            body = body.child(note(copy::WAITING.to_string()));
+        }
         let blocked = view.get_key_blocked.is_some();
         body = body.children(view.get_key_blocked.map(note));
         let url = view.get_key_url;
@@ -589,7 +601,7 @@ impl AiKeysPage {
         let Some(provider) = self.removing else {
             return div().into_any_element();
         };
-        let (title, description) = ai::remove_question(provider);
+        let (title, description) = ai::remove_question(provider, cfg!(target_os = "linux"));
         Dialog::new("ai-key-remove-question", &self.remove_dialog, title)
             .description(description)
             .footer(
