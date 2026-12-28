@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -27387,7 +27386,10 @@ fn create_screen_overlay_fifo(path: &Path) -> Result<()> {
         .with_context(|| format!("Could not create Screen overlay FIFO {}", path.display()))
 }
 
-fn open_screen_overlay_fifo_writer(path: &Path, stop: &AtomicBool) -> io::Result<File> {
+fn open_screen_overlay_fifo_writer(
+    path: &Path,
+    stop: &AtomicBool,
+) -> io::Result<crate::fifo::WriteEnd> {
     crate::fifo::open_writer(
         path,
         stop,
@@ -37218,7 +37220,7 @@ mod tests {
         let c_path = CString::new(path.display().to_string()).expect("valid FIFO path");
         let reader_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
         assert!(reader_fd >= 0, "open startup-order FIFO reader");
-        let reader = unsafe { File::from_raw_fd(reader_fd) };
+        let reader = unsafe { std::fs::File::from_raw_fd(reader_fd) };
 
         let mut command = long_running_capture_command();
         command.kill_on_drop(true).stdin(Stdio::from(reader));
@@ -37355,7 +37357,7 @@ mod tests {
             "videorc-screen-overlay-stop-{}.rgba",
             Uuid::new_v4()
         ));
-        let mut file = File::create(&path).expect("create overlay test file");
+        let mut file = std::fs::File::create(&path).expect("create overlay test file");
         let stop = AtomicBool::new(true);
 
         let wrote_frame =
@@ -37372,7 +37374,7 @@ mod tests {
             "videorc-screen-overlay-write-{}.rgba",
             Uuid::new_v4()
         ));
-        let mut file = File::create(&path).expect("create overlay test file");
+        let mut file = std::fs::File::create(&path).expect("create overlay test file");
         let stop = AtomicBool::new(false);
         let frame = vec![7; 256];
 
@@ -66730,7 +66732,7 @@ mod low_end_windows_recording_tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000))
             .expect("lock the folder");
         // Root reads through a locked folder; the case only exists without it.
-        if File::open(&path).is_err() {
+        if std::fs::File::open(&path).is_err() {
             assert!(recording_file_gone_failure(true, Some(&path)).is_none());
         }
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))

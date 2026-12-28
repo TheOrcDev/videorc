@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::File;
 use std::io::{self, Write as StdWrite};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, debug_assertions))]
@@ -3028,7 +3027,7 @@ const MEDIA_FOUNDATION_FIRST_OUTPUT_POLL: Duration = Duration::from_millis(2);
 #[allow(clippy::too_many_arguments)]
 fn poll_media_foundation_first_access_unit(
     encoder: &mut MediaFoundationH264Encoder,
-    fifo: &mut File,
+    fifo: &mut crate::fifo::WriteEnd,
     ts_writer: &mut MpegTsH264Writer,
     stop: &AtomicBool,
     until: Instant,
@@ -3114,7 +3113,7 @@ pub struct EncoderBridgeRecordingSession {
     /// The writer thread's start-step stamps (#1267), folded into the
     /// session's start timeline once the bridge is ready.
     startup_trace: Arc<BridgeStartupTrace>,
-    bootstrap_reader: StdMutex<Option<std::fs::File>>,
+    bootstrap_reader: StdMutex<Option<crate::fifo::WriteEnd>>,
     fifo_path: PathBuf,
     writer: Option<thread::JoinHandle<()>>,
     diagnostics_task: Option<TokioJoinHandle<()>>,
@@ -4181,7 +4180,7 @@ pub fn start_synthetic_recording_bridge(
         None
     };
     #[cfg(not(unix))]
-    let bootstrap_reader: Option<std::fs::File> = None;
+    let bootstrap_reader: Option<crate::fifo::WriteEnd> = None;
     let lifecycle = EncoderBridgeWriterLifecycle::register(
         state.clone(),
         session_id.clone(),
@@ -7785,7 +7784,7 @@ enum RawVideoFifoWriterResult {
 
 impl RawVideoFifoWriter {
     fn start(
-        fifo: File,
+        fifo: crate::fifo::WriteEnd,
         policy: EncoderBridgeOutputQueuePolicy,
         stop: Arc<AtomicBool>,
         terminal_failure: Arc<StdMutex<Option<String>>>,
@@ -8321,7 +8320,7 @@ enum VideoToolboxFifoWriterResult {
 #[cfg(target_os = "macos")]
 impl VideoToolboxFifoWriter {
     fn start(
-        fifo: File,
+        fifo: crate::fifo::WriteEnd,
         video_output: EncoderBridgeVideoOutput,
         policy: EncoderBridgeOutputQueuePolicy,
         stop: Arc<AtomicBool>,
@@ -8848,7 +8847,7 @@ fn windows_d3d11_empty_slot_wait_until(
 struct WindowsD3d11RecordingWriterParams {
     session_id: String,
     target_fps: u32,
-    fifo: File,
+    fifo: crate::fifo::WriteEnd,
     input: WindowsD3d11EncoderTicketSource,
     stop: Arc<AtomicBool>,
     terminal_failure: Arc<StdMutex<Option<String>>>,
@@ -10285,7 +10284,7 @@ fn open_recording_fifo_writer(
     path: &Path,
     stop: &AtomicBool,
     nonblocking_writes: bool,
-) -> io::Result<File> {
+) -> io::Result<crate::fifo::WriteEnd> {
     crate::fifo::open_writer(
         path,
         stop,
