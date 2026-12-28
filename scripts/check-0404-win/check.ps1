@@ -44,6 +44,7 @@ if ($c.MODE -eq 'candidate') { gh run download $c.SIGN_RUN -R TheOrcDev/videorc 
 if ($LASTEXITCODE) { throw 'new installer' }
 Need ((Get-FileHash $newExe).Hash.ToLower() -eq $c.NEW_SHA) "installer $($c.NEW) has the expected SHA-256"
 
+if ($c.MODE -ne 'live') { # checked before publishing; live only answers what could not be asked then
 Say '--- signatures and install by hand over the old version'
 $prof = "$w/profile"; python "$here/seed.py" $prof $c.NEW; if ($LASTEXITCODE) { throw 'seed' }
 Install $oldExe $c.OLD; $p = Start-App $prof 'old'; Quit $p 'old'; python "$here/kept.py" $prof; Need ($LASTEXITCODE -eq 0) 'old version keeps the profile'
@@ -60,8 +61,10 @@ Say '--- a recording through the package engine and its own FFmpeg (test picture
 Remove-Item Env:VIDEORC_USER_DATA_DIR; node "$here/pkg-record.mjs" (Resolve-Path "$here/../..").Path "$dir\videorc-backend.exe" "$dir\resources\ffmpeg\bin\ffmpeg.exe" "$rec/pkg" 2>&1 | Tee-Object "$rec/pkg-record.log" | Select-Object -Last 14 | Out-Host
 Need ([bool](Select-String -Quiet 'PKG RECORD OK' "$rec/pkg-record.log")) 'the package records a test picture'
 
-Say '--- update through the updater'
 $u = Start-Process "$dir\Uninstall Videorc.exe" -ArgumentList '/S' -Wait -PassThru; for ($i = 0; $i -lt 60 -and (Test-Path "$dir\Videorc.exe"); $i++) { Start-Sleep 1 }; Need (-not (Test-Path "$dir\Videorc.exe")) 'uninstall removes the app'
+}
+if ($c.MODE -eq 'candidate') { if ($script:bad.Count) { Say "NOT OK: $($script:bad -join ' | ')"; exit 1 }; Say 'ALL OK candidate (signed builds read only the public feed, so the updater is checked after publishing)'; exit 0 }
+Say '--- update through the updater'
 Install $oldExe $c.OLD; $prof2 = "$w/profile2"; python "$here/seed.py" $prof2 $c.NEW; $feed = $null; $script:live = $c.MODE -eq 'live'
 if (-not $script:live) {
   $sha = [Convert]::ToBase64String([Security.Cryptography.SHA512]::HashData([IO.File]::ReadAllBytes($newExe))); $n = Split-Path -Leaf $newExe; $z = (Get-Item $newExe).Length
