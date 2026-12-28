@@ -410,7 +410,7 @@ the graphics chip. Off by itself when Videorc drops frames.
 
 | Risk                                | What we do                                                                              |
 | ----------------------------------- | --------------------------------------------------------------------------------------- |
-| Premium income falls                | The owner decides with open eyes (question 1); S3 can ship to a beta group first        |
+| Premium income falls                | The owner decides with open eyes (question 3); S3 can ship to a beta group first        |
 | Provider terms change or forbid it  | One adapter per provider, each with its own off switch in the public service flags file |
 | Surprise bills                      | Usage hint, daily ceilings, link to the provider's limit                                |
 | Support load: "my key doesn't work" | Check names the cause in plain words; a help page per provider                          |
@@ -430,10 +430,10 @@ the graphics chip. Off by itself when Videorc drops frames.
 
 On the Live page, each with choices and a recommendation:
 
-1. Free, part of Premium, or a separate plan? Recommended: free.
-2. What first: captions, Sidekick, or both together? Recommended: captions.
-3. Which companies first? Recommended: Deepgram and Soniox for captions, OpenAI
+1. What first: captions, Sidekick, or both together? Recommended: captions.
+2. Which companies first? Recommended: Deepgram and Soniox for captions, OpenAI
    and OpenRouter for Sidekick, the rest after that.
+3. Free, part of Premium, or a separate plan? Recommended: free.
 4. A model on your own computer? Recommended: yes, later, Sidekick only.
 5. May Point hear through your own key? Today's decision (Grok through our
    cloud) stands until the owner changes it. Recommended: keep it for now; Point by
