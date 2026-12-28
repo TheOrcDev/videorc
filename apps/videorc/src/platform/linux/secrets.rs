@@ -797,6 +797,7 @@ mod tests {
         /// KeePassXC hides items in locked collections from Service.SearchItems.
         keepassxc_hides_locked: bool,
         require_delete_prompt: bool,
+        cancel_next_unlock_prompts: usize,
         reject_plain_session: bool,
         items: Vec<FakeItem>,
         prompts: HashMap<OwnedObjectPath, PendingPrompt>,
@@ -804,6 +805,7 @@ mod tests {
         seen_wire_values: Vec<Vec<u8>>,
         seen_algorithms: Vec<String>,
         dismissed_prompts: Vec<OwnedObjectPath>,
+        unlock_prompts_requested: usize,
         next_id: u64,
     }
 
@@ -821,6 +823,23 @@ mod tests {
                 state.default_collection = Some(path.clone());
             }
             path
+        }
+
+        fn add_other_app_item(&self, collection: &OwnedObjectPath, item_path: &str) {
+            let mut state = self.state.lock().unwrap();
+            let attributes = [
+                ("service".to_string(), "OtherApp".to_string()),
+                ("username".to_string(), "unrelated".to_string()),
+            ]
+            .into_iter()
+            .collect();
+            state.items.push(FakeItem {
+                path: OwnedObjectPath::try_from(item_path).unwrap(),
+                collection: collection.clone(),
+                attributes,
+                secret: b"unrelated-secret".to_vec(),
+                stubborn: false,
+            });
         }
 
         fn add_item(
@@ -891,6 +910,7 @@ mod tests {
             paths: &[OwnedObjectPath],
         ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError> {
             let mut state = self.state.lock().unwrap();
+            state.unlock_prompts_requested += 1;
             state.next_id += 1;
             let prompt =
                 OwnedObjectPath::try_from(format!("/prompt/unlock/{}", state.next_id)).unwrap();
@@ -908,6 +928,12 @@ mod tests {
                 .ok_or_else(|| SecretError::NoStorageAccess("UnknownObject".to_string()))?;
             match pending {
                 PendingPrompt::Unlock(paths) => {
+                    if state.cancel_next_unlock_prompts > 0 {
+                        state.cancel_next_unlock_prompts -= 1;
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt was dismissed".to_string(),
+                        ));
+                    }
                     let mut unlocked = Vec::new();
                     for target in paths {
                         if let Some(flag) = state.collections_locked.get_mut(&target) {
@@ -1293,5 +1319,154 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SecretError::NoStorageAccess(_)));
         assert_eq!(bus.state.lock().unwrap().dismissed_prompts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_unlocks_a_locked_non_default_keepassxc_database() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let _db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"invented-secret-in-locked-a",
+            false,
+        );
+
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 1;
+        assert!(
+            remove(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .is_err()
+        );
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_locked_default_copy_even_when_unlocked_tab_also_has_a_copy() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, true);
+        let db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, false);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"invented-secret-a",
+            false,
+        );
+        bus.add_item(
+            &db_b,
+            "/org/freedesktop/secrets/collection/db_b/1",
+            "ai-provider-test",
+            b"invented-secret-b",
+            false,
+        );
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            bus.item_count("ai-provider-test"),
+            0,
+            "both the unlocked tab copy and locked default DB copy must be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_does_not_unlock_unrelated_locked_gnome_keyring_collection() {
+        let bus = FakeSecretBus::default();
+        let login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        let work = bus.add_collection("/org/freedesktop/secrets/collection/work", true, false);
+        bus.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            "ai-provider-test",
+            b"invented-secret-login",
+            false,
+        );
+        bus.add_other_app_item(&work, "/org/freedesktop/secrets/collection/work/1");
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            0,
+            "unrelated locked GNOME Keyring collection must not trigger an unlock prompt"
+        );
+        assert_eq!(
+            bus.state.lock().unwrap().collections_locked.get(&work),
+            Some(&true)
+        );
+    }
+
+    struct FakeSecretServiceBackend {
+        bus: FakeSecretBus,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl SecretBackend for FakeSecretServiceBackend {
+        fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
+            self.runtime.block_on(store(
+                self.bus.clone(),
+                account.to_string(),
+                secret.to_vec(),
+            ))
+        }
+
+        fn get(&mut self, account: &str) -> Result<Option<Vec<u8>>, SecretError> {
+            self.runtime
+                .block_on(read(self.bus.clone(), account.to_string()))
+        }
+
+        fn delete(&mut self, account: &str) -> Result<(), SecretError> {
+            self.runtime
+                .block_on(remove(self.bus.clone(), account.to_string()))
+        }
+    }
+
+    #[test]
+    fn secret_store_forget_unlocks_keepassxc_locked_at_startup_and_retries_after_cancel() {
+        use videorc_app_core::desktop::linux::secret_store::SecretStore;
+
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let default = bus.add_collection("/org/freedesktop/secrets/collection/default", true, true);
+        bus.add_item(
+            &default,
+            "/org/freedesktop/secrets/collection/default/1",
+            "ai-provider-test",
+            b"invented-secret-through-store",
+            false,
+        );
+
+        let backend = FakeSecretServiceBackend {
+            bus: bus.clone(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        };
+        let mut store = SecretStore::new(backend);
+        assert!(!store.status().available);
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 0);
+
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 1;
+        assert!(store.forget("ai-provider-test").is_err());
+        assert!(!store.status().available);
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+
+        store.forget("ai-provider-test").unwrap();
+        assert!(store.status().available);
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
     }
 }
