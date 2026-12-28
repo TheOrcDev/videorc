@@ -328,6 +328,7 @@ pub(crate) fn system_audio_frame(
     let frames = samples.len() / usize::from(SYSTEM_AUDIO_CHANNELS);
     AudioFrame {
         timestamp_micros: pts_host_nanos / 1_000,
+        captured_within: None,
         captured_at: anchor.buffer_end_instant(pts_host_nanos, frames, SYSTEM_AUDIO_SAMPLE_RATE),
         sample_rate: SYSTEM_AUDIO_SAMPLE_RATE,
         channels: SYSTEM_AUDIO_CHANNELS,
