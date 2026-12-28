@@ -35,6 +35,29 @@ export const POINT_GATE = Object.freeze({
 })
 
 /**
+ * What the machine is allowed, besides the marks themselves. A GitHub-hosted
+ * Mac is a small virtual one: with a recording, two streams and Clips at once
+ * it leaves out about one picture in eleven (24 December 2026: 819 of 897, up
+ * to 0.2 s in one go), and may need more than Point's 300 ms to read a screen.
+ * A mark too many, too few or in the wrong place fails there as anywhere.
+ */
+export function machineAllowance(env = process.env) {
+  const hosted = env.GITHUB_ACTIONS === 'true' && env.RUNNER_ENVIRONMENT === 'github-hosted'
+  return Object.freeze(
+    hosted
+      ? { hosted, frameLoss: 0.2, shortMarkSeconds: 0.3, nameTries: 3 }
+      : { hosted, frameLoss: 0.02, shortMarkSeconds: 0.1, nameTries: 1 }
+  )
+}
+
+/** Why the smoke doesn't run here, or null: a Mac only when it is a hosted one. */
+export function pointSmokeRefusal(env = process.env, platform = process.platform) {
+  return platform === 'darwin' && !machineAllowance(env).hosted
+    ? "smoke:point runs on GitHub-hosted Macs only, never on a person's Mac."
+    : null
+}
+
+/**
  * The panel `fixtures/fixture-window.swift --panel point` draws, as middles
  * and sizes in shares of the window. The error's size is its text with the
  * space Point leaves around a named thing.

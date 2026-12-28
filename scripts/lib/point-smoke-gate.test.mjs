@@ -12,7 +12,9 @@ import {
   isAccent,
   isHighlight,
   judgeMarks,
+  machineAllowance,
   marksFromFrames,
+  pointSmokeRefusal,
   readMark,
   ringSize
 } from './point-smoke-gate.mjs'
@@ -282,4 +284,34 @@ test('the zoom is read from the size of the Deploy button', () => {
     judgeMarks(marks, [{ ...zoomed, zoom: 1.5 }]).failures.join(),
     /1\.99 times the size, not 1\.5/
   )
+})
+
+test('only a hosted machine is excused, and only for being slow', () => {
+  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' }
+  assert.deepEqual(machineAllowance({}), {
+    hosted: false,
+    frameLoss: 0.02,
+    shortMarkSeconds: 0.1,
+    nameTries: 1
+  })
+  assert.equal(machineAllowance({ GITHUB_ACTIONS: 'true' }).hosted, false)
+  assert.equal(machineAllowance({ ...hosted, RUNNER_ENVIRONMENT: 'self-hosted' }).hosted, false)
+  const allowed = machineAllowance(hosted)
+  assert.equal(allowed.hosted, true)
+  // Run 5 lost 8.7 % of its pictures. A half-empty recording still fails.
+  assert.ok(allowed.frameLoss > 0.087 && allowed.frameLoss < 0.25)
+  // A 2 s mark gone after half its time still fails.
+  assert.ok(allowed.shortMarkSeconds < 0.5)
+})
+
+test('the smoke refuses every Mac but a hosted one', () => {
+  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' }
+  assert.match(pointSmokeRefusal({}, 'darwin'), /hosted Macs only/)
+  assert.match(
+    pointSmokeRefusal({ ...hosted, RUNNER_ENVIRONMENT: 'self-hosted' }, 'darwin'),
+    /hosted Macs only/
+  )
+  assert.equal(pointSmokeRefusal(hosted, 'darwin'), null)
+  assert.equal(pointSmokeRefusal({}, 'linux'), null)
+  assert.equal(pointSmokeRefusal({}, 'win32'), null)
 })

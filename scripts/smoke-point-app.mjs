@@ -36,6 +36,9 @@
 // in order with the ones asked for (`lib/point-smoke-gate.mjs`): a mark too
 // many, too few, in the wrong place or on for too long fails.
 //
+// On a Mac it runs on a GitHub-hosted machine only (`pointSmokeRefusal`), which
+// is slow: `machineAllowance` says what that excuses.
+//
 // Evidence: VIDEORC_SMOKE_OUTPUT_DIR (the files, a PNG per mark and
 // point-report.json).
 import assert from 'node:assert/strict'
@@ -57,7 +60,9 @@ import {
   POINT_PANEL,
   createSpeechOnset,
   judgeMarks,
+  machineAllowance,
   marksFromFrames,
+  pointSmokeRefusal,
   readMark
 } from './lib/point-smoke-gate.mjs'
 import { QUIET_CAMERA } from './lib/blind-spots-capture.mjs'
@@ -68,6 +73,13 @@ import { FIXTURE_CAMERA_ID } from './lib/smoke-fixture-devices.mjs'
 import { createUiDriver } from './lib/ui-driver.mjs'
 import { waitUntilStill } from './lib/ui-stands-still.mjs'
 import { connectBackend, request } from './smoke-recording-session.mjs'
+
+const refusal = pointSmokeRefusal()
+if (refusal) {
+  console.error(refusal)
+  process.exit(1)
+}
+const MACHINE = machineAllowance()
 
 // Point is in the GPUI app only.
 process.env.VIDEORC_APP ||= 'gpui'
@@ -96,6 +108,10 @@ const VERTICAL_VIDEO = { preset: 'custom', width: 720, height: 1280, fps: FPS, b
 /** A mark that runs its course, and one only a clear or Hide screen ends. */
 const HOLD_MS = 2000
 const LONG_HOLD_MS = 10_000
+const WHOLE_MARK = {
+  minSeconds: HOLD_MS / 1000 - MACHINE.shortMarkSeconds,
+  maxSeconds: HOLD_MS / 1000 + 0.7
+}
 /** The spoken file: "Okay, so look at this", 1.2 s of speech in 2 s. */
 const SPEECH_FILE = resolve(import.meta.dirname, 'fixtures', 'point', 'look-at-this.wav')
 const SPEECH_FILE_MS = 2000
@@ -194,6 +210,12 @@ try {
 
   await turnPointOn()
   report.passes.pattern = await patternPass()
+  // Names are off until a person turns them on. Long before the first one is
+  // said, as a person does: the reader warms up now, which takes a while the
+  // first time on a Mac, and says nothing about a name it missed meanwhile.
+  assert.equal((await ask('point.get')).listen, 'pointing', 'names must be off at first')
+  // Only the window pass says names, and on Linux they would fetch a model.
+  if (process.platform === 'darwin') await ask('point.set', { listen: 'pointing-and-names' })
   report.passes.pieces = await piecesPass()
   report.passes.window = await windowPass()
   report.passes.clips = await clipsPass()
@@ -302,6 +324,31 @@ async function say(sessionId, text, { at, then = AWAY }) {
   await spoken
 }
 
+/**
+ * Says a phrase about something on the screen. Answers null once it marks, or
+ * the private "Didn't find" it got. A screen that took too long to read marks
+ * nothing and says so; a person says it again, and so does a slow machine.
+ */
+async function sayName(sessionId, text, at) {
+  for (let attempt = 1; ; attempt += 1) {
+    const before = events.length
+    await say(sessionId, text, { at })
+    const answer = await waitFor(
+      async () => ({
+        missed: events.slice(before).find(({ event }) => event === 'point.notFound')?.payload,
+        marking: (await ask('point.get')).marking
+      }),
+      ({ missed, marking }) => marking || missed,
+      `an answer to "${text}"`
+    )
+    if (!answer.missed) return null
+    if (!answer.missed.outOfTime) return answer.missed
+    report.slowReads = (report.slowReads ?? 0) + 1
+    assert.ok(attempt < MACHINE.nameTries, `the screen took too long to read ${attempt} times`)
+    await sleep(500)
+  }
+}
+
 function inject(sessionId) {
   return debugRpc('audio.test.inject-pcm', { sessionId, durationMs: SPEECH_FILE_MS, rawPeak: 0.4 })
 }
@@ -350,12 +397,11 @@ async function patternPass() {
   await sleep(1000) // A second of picture with no mark, in every file.
 
   await ask('point.set', { holdMs: HOLD_MS })
-  const wholeMark = { minSeconds: HOLD_MS / 1000 - 0.1, maxSeconds: HOLD_MS / 1000 + 0.7 }
   const spot = { x: 0.25, y: 0.75 }
   log('1 "look at this", then the pointer leaves')
   await say(sessionId, 'Okay, so look at this', { at: spot })
   await marking(true, '"look at this" to mark')
-  expected.push({ name: 'look at this', look: 'circle', kind: 'circle', ...spot, ...wholeMark })
+  expected.push({ name: 'look at this', look: 'circle', kind: 'circle', ...spot, ...WHOLE_MARK })
   await marking(false, 'the ring to fade')
   await sleep(400)
 
@@ -366,7 +412,7 @@ async function patternPass() {
   await ask('point.mark')
   await marking(true, 'the key to mark')
   await pointer(AWAY)
-  expected.push({ name: 'Point here', look: 'circle', kind: 'circle', ...keySpot, ...wholeMark })
+  expected.push({ name: 'Point here', look: 'circle', kind: 'circle', ...keySpot, ...WHOLE_MARK })
   await marking(false, 'the ring to fade')
   await sleep(400)
 
@@ -374,7 +420,7 @@ async function patternPass() {
   const highlightSpot = { x: 0.7, y: 0.7 }
   await say(sessionId, 'Okay, so highlight this', { at: highlightSpot })
   await marking(true, '"highlight this" to mark')
-  expected.push({ name: 'highlight this', look: 'highlight', ...highlightSpot, ...wholeMark })
+  expected.push({ name: 'highlight this', look: 'highlight', ...highlightSpot, ...WHOLE_MARK })
   await marking(false, 'the highlight to fade')
 
   log('- consent taken back: nothing is sent or marked')
@@ -430,7 +476,11 @@ async function patternPass() {
     ffprobePath,
     intendedFps: FPS,
     expectAudio: true,
-    gates: { requireMotion: false }
+    gates: {
+      requireMotion: false,
+      frameCountTolerance: MACHINE.frameLoss,
+      cadenceMismatchTolerancePct: MACHINE.frameLoss * 100
+    }
   })
   outputs.recording.failures.push(...quality.verdict.failures)
   outputs.recording.ok &&= quality.verdict.pass
@@ -485,8 +535,7 @@ async function piecesPass() {
       look: 'circle',
       kind: 'circle',
       ...spot,
-      minSeconds: HOLD_MS / 1000 - 0.1,
-      maxSeconds: HOLD_MS / 1000 + 0.7
+      ...WHOLE_MARK
     }
   ]
   const outputs = {
@@ -568,14 +617,11 @@ async function namesInWindow(directory, windowId) {
   const { sessionId } = session
   await heardOnTheStream()
   await sleep(1500)
-  // Names are off until a person turns them on.
-  await ask('point.set', { holdMs: HOLD_MS, listen: 'pointing-and-names' })
-  const wholeMark = { minSeconds: HOLD_MS / 1000 - 0.1, maxSeconds: HOLD_MS / 1000 + 0.7 }
+  await ask('point.set', { holdMs: HOLD_MS })
   const expected = []
   const spoken = async (name, text, at, mark) => {
     log(`7 ${name}`)
-    await say(sessionId, text, { at })
-    await marking(true, `${name} to mark`)
+    assert.equal(await sayName(sessionId, text, at), null, `${name} was not found`)
     expected.push({ name, ...mark })
     await marking(false, 'the mark to fade')
     await sleep(500)
@@ -587,25 +633,20 @@ async function namesInWindow(directory, windowId) {
     kind: 'box',
     x: deploy.x,
     y: deploy.y,
-    ...wholeMark
+    ...WHOLE_MARK
   })
 
   log('8 a button that is not there')
-  const before = events.length
-  await say(sessionId, 'Okay, so the frobnicate button', { at: save })
-  const missing = await waitFor(
-    () => events.slice(before).find(({ event }) => event === 'point.notFound'),
-    Boolean,
-    'the private "Didn\'t find"'
-  )
-  assert.match(missing.payload.words, /frobnicate/i)
+  const missing = await sayName(sessionId, 'Okay, so the frobnicate button', save)
+  assert.ok(missing, 'a name that is not there marked')
+  assert.match(missing.words, /frobnicate/i)
   assert.equal((await ask('point.get')).marking, false, 'a name that is not there marked')
   await sleep(500)
 
   await spoken('"highlight the error"', 'Okay, so highlight the error', save, {
     look: 'highlight',
     ...error,
-    ...wholeMark
+    ...WHOLE_MARK
   })
   await spoken('"zoom in on this"', 'Okay, so zoom in on this', deploy, {
     look: 'zoom',
@@ -674,8 +715,7 @@ async function screenFileHasNoMark(directory, windowId) {
     look: 'circle',
     kind: 'circle',
     ...spot,
-    minSeconds: HOLD_MS / 1000 - 0.1,
-    maxSeconds: HOLD_MS / 1000 + 0.7
+    ...WHOLE_MARK
   }
   return {
     combined: await judgeFile('combined', recording, [ring], { directory }),
