@@ -21,9 +21,7 @@
 - **Route**: one model builds, another reviews every slice and writes the leak
   tests' hiding places, so that the author of the rules never writes their own
   exam.
-- **Reviewed** on 2026-12-28 by the second model (Gemini Neon, no relation to the
-  company Neon below): 11 findings, checked against the code and folded in; read
-  again after the owner's answers.
+- **Reviewed** twice on 2026-12-28 by a second model, before and after the owner's answers; every finding was checked against the code and folded in.
 
 ## What the streamer gets
 
@@ -56,6 +54,14 @@ Where the answers pull against each other:
 3. **Linux gets only half of it** while the app keeps live captions off there.
 4. **Free and "Point may hear" together** make spoken Point free for people with an
    own key. It is Premium today.
+5. **Vercel as a main company and "free" meet Vercel's own terms.** Its free account
+   is for non-commercial use. A streamer who earns money may need its Pro plan, $20 a
+   month, before one key does both.
+6. **"Sidekick" in the first release means reading chat**: questions, drafts, mood,
+   summary, promises and simple warnings. Its other abilities follow in S14.
+7. **"Everyone" can't mean the same abilities for everyone.** "Talking about this",
+   free-form voice commands and the watchdog's chat reading need a decision model. Of
+   all these companies only the two gateways offer the kind we use.
 
 ## 1. What uses AI today
 
@@ -63,26 +69,26 @@ Read from the code on 2026-12-28. "Cloud" means the app calls Videorc's website,
 which checks Premium and calls the provider with Videorc's key, mostly through
 Vercel's AI Gateway.
 
-| Feature                                                  | What it needs                                                                                                                      | Where the call is made                                                                                                | Plan today                           | Own key?                                               |
-| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ------------------------------------------------------ |
-| Live captions, host                                      | Streaming speech; 3 s pieces as the fallback. xAI Grok speech to text                                                              | App opens Vercel's speech stream with a one-use token from the website (`captions.rs`); pieces go through the website | Premium                              | **First release**                                      |
-| Captions for guests on stage                             | A second stream of the same kind (`captions/guest_lane.rs`)                                                                        | Same                                                                                                                  | Premium                              | Later: guests were told where their voice goes         |
-| Sidekick listening, voice commands, spoken markers       | Speech in 3 s pieces, or the caption stream when that is open (`fast_stream_wanted`, `captions.rs`)                                | Same                                                                                                                  | Premium                              | First release while captions are on; alone, later      |
-| Point, spoken ("look at this")                           | The fast speech stream. What it means is a fixed word list on the computer (`say_point.rs`)                                        | Same                                                                                                                  | Premium; the Point here key is free  | After the first release                                |
-| Point, words on screen                                   | Built-in readers on macOS and Windows, a small bundled reader on Linux                                                             | On the computer                                                                                                       | With Point                           | No key needed                                          |
-| Sidekick Live reading chat                               | A small text model and a decision model, one call every 8 to 20 s                                                                  | Website                                                                                                               | Premium                              | **First release**                                      |
-| Sidekick "talking about this" and unknown voice commands | A decision model, within 2 s                                                                                                       | Website                                                                                                               | Premium                              | Later, on the two gateways: both offer decision models |
-| Sidekick greetings, planner (`/sidekick …`), memory      | A small text model                                                                                                                 | Website                                                                                                               | Premium. Template greetings are free | With Sidekick, after the tick                          |
-| AI chat read of the stream watchdog                      | A decision model                                                                                                                   | Website                                                                                                               | Premium. The phrase match is free    | Later, same reason                                     |
-| Clean cut                                                | Word-for-word speech with word times (Deepgram by default), then a text model                                                      | Website                                                                                                               | Premium                              | Later                                                  |
-| New avatar, avatar moves                                 | An image model and a vision model                                                                                                  | Website                                                                                                               | Premium                              | No: the result is tuned to one model                   |
-| Stream report and its email                              | No AI in the email: numbers only (`stream_report.rs`). With Sidekick's memory on, the report in the app adds two written sentences | Website, for those sentences                                                                                          | Free; the sentences are Premium      | With Sidekick                                          |
-| Titles, descriptions, SEO                                | Not in the app since plan 119 S4. A connected agent can do it (below)                                                              | —                                                                                                                     | —                                    | Not part of this plan                                  |
-| Translation                                              | Not a feature. Sidekick only words a foreign question in English                                                                   | —                                                                                                                     | —                                    | —                                                      |
-| Noise reduction (live)                                   | RNNoise                                                                                                                            | On the computer                                                                                                       | Free                                 | No key needed                                          |
-| Noise Cleanup (a recording)                              | FFmpeg filters                                                                                                                     | On the computer                                                                                                       | Premium                              | No key needed                                          |
-| Camera background                                        | Vision and Metal (macOS)                                                                                                           | On the computer                                                                                                       | Free                                 | No key needed                                          |
-| AI agents over MCP (`docs/agents-mcp.md`)                | The person's own Claude, Cursor or Codex                                                                                           | Their app                                                                                                             | Free                                 | Already "bring your own AI"                            |
+| Feature                                                  | What it needs                                                                                                                      | Where the call is made                                                                                                | Plan today                          | Own key?                                                                        |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ----------------------------------- | ------------------------------------------------------------------------------- |
+| Live captions, host                                      | Streaming speech; 3 s pieces as the fallback. xAI Grok speech to text                                                              | App opens Vercel's speech stream with a one-use token from the website (`captions.rs`); pieces go through the website | Premium                             | **First release**                                                               |
+| Captions for guests on stage                             | A second stream of the same kind (`captions/guest_lane.rs`)                                                                        | Same                                                                                                                  | Premium                             | Later: guests were told where their voice goes                                  |
+| Sidekick listening, voice commands, spoken markers       | Speech in 3 s pieces, or the caption stream when that is open (`fast_stream_wanted`, `captions.rs`)                                | Same                                                                                                                  | Premium                             | First release while captions are on; alone, later                               |
+| Point, spoken ("look at this")                           | The fast speech stream. What it means is a fixed word list on the computer (`say_point.rs`)                                        | Same                                                                                                                  | Premium; the Point here key is free | After the first release                                                         |
+| Point, words on screen                                   | Built-in readers on macOS and Windows, a small bundled reader on Linux                                                             | On the computer                                                                                                       | With Point                          | No key needed                                                                   |
+| Sidekick Live reading chat                               | A small text model and a decision model, one call every 8 to 20 s                                                                  | Website                                                                                                               | Premium                             | **First release**                                                               |
+| Sidekick "talking about this" and unknown voice commands | A decision model, within 2 s                                                                                                       | Website                                                                                                               | Premium                             | Later, on the two gateways: both offer decision models                          |
+| Sidekick greetings, planner (`/sidekick …`), memory      | A small text model                                                                                                                 | Website                                                                                                               | Premium. Fixed greetings are free   | Planner and memory later (S14). Written greetings: no, the free fixed ones stay |
+| AI chat read of the stream watchdog                      | A decision model                                                                                                                   | Website                                                                                                               | Premium. The phrase match is free   | Later, same reason                                                              |
+| Clean cut                                                | Word-for-word speech with word times (Deepgram by default), then a text model                                                      | Website                                                                                                               | Premium                             | Later                                                                           |
+| New avatar, avatar moves                                 | An image model and a vision model                                                                                                  | Website                                                                                                               | Premium                             | No: the result is tuned to one model                                            |
+| Stream report and its email                              | No AI in the email: numbers only (`stream_report.rs`). With Sidekick's memory on, the report in the app adds two written sentences | Website, for those sentences                                                                                          | Free; the sentences are Premium     | With Sidekick's memory (S14)                                                    |
+| Titles, descriptions, SEO                                | Not in the app since plan 119 S4. A connected agent can do it (below)                                                              | —                                                                                                                     | —                                   | Not part of this plan                                                           |
+| Translation                                              | Not a feature. Sidekick only words a foreign question in English                                                                   | —                                                                                                                     | —                                   | —                                                                               |
+| Noise reduction (live)                                   | RNNoise                                                                                                                            | On the computer                                                                                                       | Free                                | No key needed                                                                   |
+| Noise Cleanup (a recording)                              | FFmpeg filters                                                                                                                     | On the computer                                                                                                       | Premium                             | No key needed                                                                   |
+| Camera background                                        | Vision and Metal (macOS)                                                                                                           | On the computer                                                                                                       | Free                                | No key needed                                                                   |
+| AI agents over MCP (`docs/agents-mcp.md`)                | The person's own Claude, Cursor or Codex                                                                                           | Their app                                                                                                             | Free                                | Already "bring your own AI"                                                     |
 
 Three findings that shape the plan:
 
@@ -108,26 +114,26 @@ dollars, before tax, and will change. Links are in "Sources".
 ### The two main gateways
 
 Both products exist under exactly these names. **Neon AI Gateway** is a product of
-Neon, the Postgres database company, out of beta since 2026-09-18. Both charge the model maker's price with no markup of their own; card fees
-may come on top at Vercel.
+Neon, the Postgres database company, out of beta since 2026-09-18. Both charge the
+model maker's price with no markup of their own; card fees may come on top at Vercel.
 
-|                                                               | Vercel AI Gateway                                                                                                                                                                     | Neon AI Gateway                                                                                                          |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| **Live captions**                                             | **Yes**, over the stream the app already speaks                                                                                                                                       | **No.** No live speech, no speech to text for files. Only its Gemini models can be sent a sound file, which is not live  |
-| **Sidekick reading chat**                                     | **Yes**                                                                                                                                                                               | **Yes**                                                                                                                  |
-| Decision models (flags, "talking about this", voice commands) | Yes                                                                                                                                                                                   | Yes                                                                                                                      |
-| Clean cut (words with times from a file)                      | Possible: speech to text for files, word times depend on the model                                                                                                                    | No                                                                                                                       |
-| Point by voice                                                | Possible, on the same stream                                                                                                                                                          | No                                                                                                                       |
-| New avatars                                                   | Has picture models; not planned here                                                                                                                                                  | Has picture models; not planned here                                                                                     |
-| Address                                                       | One for everyone, `ai-gateway.vercel.sh`                                                                                                                                              | **Each person has their own**, `br-….ai.….neon.tech`                                                                     |
-| What a person pastes                                          | The key                                                                                                                                                                               | The key **and** the address                                                                                              |
-| Getting a key                                                 | A Vercel account. No project needed                                                                                                                                                   | A Neon account, and a database project in one of four regions, even if they never use the database                       |
-| Paying                                                        | $5 a month free, but only for models marked as free, and only with a payment card on file. Everything else needs bought credits, which end the free $5                                | Prepaid, $5 at least, by card, nothing free. Below $2 left it stops answering                                            |
-| Limits the person can set                                     | A budget and an end date per key                                                                                                                                                      | An end date per key, by command line or API. A daily limit set by Neon, $20 at first                                     |
-| Works like OpenAI's                                           | Yes, `/v1`. Strict JSON answers, tools, pictures                                                                                                                                      | Yes, `/v1`. Strict JSON answers on most models                                                                           |
-| Small text model                                              | `gpt-6-luna`, $0.10 in and $0.50 out per million tokens                                                                                                                               | The same model at the same price                                                                                         |
-| What it keeps                                                 | Says it deletes prompts and answers when the request is done. The company behind the model has its own rules; asking for "keeps nothing" costs nothing extra but needs bought credits | Says content may be kept up to 30 days to check for abuse (its models run through Databricks). No "keeps nothing" choice |
-| Key looks like                                                | `vck_…`                                                                                                                                                                               | `nt_live_…`                                                                                                              |
+|                                                               | Vercel AI Gateway                                                                                                                                                                                 | Neon AI Gateway                                                                                                          |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| **Live captions**                                             | **Yes**, over the stream the app already speaks                                                                                                                                                   | **No.** No live speech, no speech to text for files. Only its Gemini models can be sent a sound file, which is not live  |
+| **Sidekick reading chat**                                     | **Yes**                                                                                                                                                                                           | **Yes**                                                                                                                  |
+| Decision models (flags, "talking about this", voice commands) | Yes                                                                                                                                                                                               | Yes, but in a shape of its own (`/typesafe/v1/systemone`)                                                                |
+| Clean cut (words with times from a file)                      | Possible: speech to text for files, word times depend on the model                                                                                                                                | No                                                                                                                       |
+| Point by voice                                                | Possible, on the same stream                                                                                                                                                                      | No                                                                                                                       |
+| New avatars                                                   | Has picture models; not planned here                                                                                                                                                              | Has picture models; not planned here                                                                                     |
+| Address                                                       | One for everyone, `ai-gateway.vercel.sh`                                                                                                                                                          | **Each person has their own**, `<branch>-api.ai.<cell>.<region>.aws.neon.tech`                                           |
+| What a person pastes                                          | The key                                                                                                                                                                                           | The key **and** the address                                                                                              |
+| Getting a key                                                 | A Vercel account. No project needed                                                                                                                                                               | A Neon account, and a database project in one of four regions, even if they never use the database                       |
+| Paying                                                        | $5 a month free, but only for models marked as free, and only with a payment card on file. Everything else needs bought credits, which end the free $5                                            | Prepaid, $5 at least, by card, nothing free; credits end after 12 months. Below $2 left it stops answering               |
+| Limits the person can set                                     | A budget and an end date per key                                                                                                                                                                  | An end date per key, through its API only. A daily limit set by Neon, $20 at first and $500 once the account is verified |
+| Works like OpenAI's                                           | Yes, `/v1`. Strict JSON answers, tools, pictures                                                                                                                                                  | Yes, `/v1`. Strict JSON answers on most models                                                                           |
+| Small text model                                              | `gpt-6-luna`, $0.10 in and $0.50 out per million tokens                                                                                                                                           | The same model at the same price                                                                                         |
+| What it keeps                                                 | Says it deletes prompts and answers when the request is done. The company behind the model has its own rules; asking for "keeps nothing" per request costs nothing extra but needs bought credits | Says content may be kept up to 30 days to check for abuse (its models run through Databricks). No "keeps nothing" choice |
+| Key looks like                                                | `vck_…`                                                                                                                                                                                           | `nt_live_…`                                                                                                              |
 
 **Vercel's free account is for personal, non-commercial use** (its terms, section 4).
 A streamer who earns money with the channel may need Vercel's Pro plan, $20 a month,
@@ -153,14 +159,17 @@ header rather than in the protocol list, which some servers log. If Vercel refus
 that, the app asks for the one-use token itself, with the person's key.
 
 Speech models on a Vercel key: `spacexai/grok-stt` is the default, because it is
-what captions run on today ($0.10 an hour in Vercel's public model list, though
-xAI's own page says $0.20 for live). It doesn't list Serbian. For languages it lacks,
-`deepgram/nova-3` through the same key; Vercel says it sets Deepgram's training
-opt-out itself. Whether Serbian works there is an S0 question.
+what captions run on today. Its price for live speech isn't clear: Vercel's public list
+shows one figure, $0.10 an hour, and xAI's own page says $0.10 for files and $0.20 for
+live. We say $0.20 until S0 has seen a bill. It doesn't list Serbian. For languages it lacks,
+`deepgram/nova-3` through the same key; Vercel says it sets Deepgram's training opt-out
+itself (not when a person has stored a Deepgram key of their own at Vercel). Whether Serbian works there is an S0 question.
 
-**Neon's key can also open a database.** The app accepts only a key that starts with
-`nt_live_` and an address that ends in `.neon.tech`, refuses a database address with
-a clear sentence, and the help page shows how to make a key with the AI right only
+**Neon has other keys that open a person's database.** Those must never land here. The
+app accepts only a key that starts with
+`nt_live_` and an address of exactly the shape
+above (`-api.ai.` and `.aws.neon.tech`), because databases and files live under
+`.neon.tech` too. It refuses anything else with a clear sentence, and the help page shows how to make a key with the AI right only
 (`ai_gateway:invoke`), one for Videorc alone.
 
 ### Speech, everyone else
@@ -194,7 +203,7 @@ gateways come first; these follow the first release, one small PR each.
 | **Google Gemini** | On the free quota Google may use the content, with human reviewers, and says not to send personal information. In the EEA, UK and Switzerland apps may use only the paid service. The app says so and asks for a paid key | 4     |
 | **xAI**           | Cheapest text model $1.25 in and $2.50 out                                                                                                                                                                                | 5     |
 
-A streamer pays roughly this much an hour: captions $0.10 to $0.35 (OpenAI
+A streamer pays roughly this much an hour: captions $0.12 to $0.35 (OpenAI
 $1.02); Sidekick reading chat $0.10 to $0.30 on `gpt-6-luna` (an estimate, not a
 measurement).
 
@@ -266,7 +275,7 @@ goes one step further. That older decision stays for everything else.
 | Phone and Stream Deck              | Never on `LAN_EVENTS` or the remote allowlist                                                                                                                                                                                                                                                                                                              | `smoke:remote-lan`, `smoke:remote-control`                       |
 | Command line, environment          | Never passed to a child process                                                                                                                                                                                                                                                                                                                            | Test on the spawned environment                                  |
 | Database, settings, test snapshots | Only the provider's name is stored there                                                                                                                                                                                                                                                                                                                   | Canary search over the whole profile folder                      |
-| Network                            | Only the provider's fixed host over TLS; for Neon, an address under `.neon.tech` that matches its documented shape. No redirects. No addresses on this computer or the home network. A key never goes to another provider's address. System proxies are honored: some networks need them, and TLS keeps the header closed to them                          | Test with look-alike addresses, a redirecting server and a proxy |
+| Network                            | Only the provider's fixed host over TLS; for Neon, only the gateway shape above. No redirects. No AI addresses on this computer or the home network (a browser sign-in may still come back to this computer). A key never goes to another provider's address. System proxies are honored: some networks need them, and TLS keeps the header closed to them | Test with look-alike addresses, a redirecting server and a proxy |
 
 ### Safe while live
 
@@ -318,7 +327,7 @@ A Premium member may use a key too. Per feature the app shows one choice:
   balance (OpenAI lists models for an empty account), it says "Key accepted. Your
   balance shows when you start." It never sends audio or chat.
 - **Usage hint**, counted on the computer: "This month: 6 h 10 min of captions,
-  about $0.62 at Vercel's price on 28 Dec 2026." The provider's bill is
+  about $2.16 at Deepgram's price on 28 Dec 2026." The provider's bill is
   what counts, and the text says so. No amount for a model whose price we don't
   know.
 - **Spending**: the app links to the provider's own limit page. It also keeps the
@@ -330,15 +339,15 @@ A Premium member may use a key too. Per feature the app shows one choice:
 The stream and the recording never stop, viewers never see an error, and the app
 never switches company on its own.
 
-| What happened                                                         | Captions                                                                               | Sidekick                                         | What it says                                                                       |
-| --------------------------------------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| Wrong or deleted key (401, 403)                                       | Stop, clear the last line                                                              | Stops                                            | "Deepgram didn't accept your key. Captions are off. Your stream is fine." Fix key… |
-| Empty balance, spending limit (402, some 429, some 400)               | Stop                                                                                   | Stops                                            | "Your Deepgram balance is used up. Add credit there, then try again."              |
-| Too many requests (429 with a wait)                                   | Retry with growing waits                                                               | Skips a turn                                     | Nothing for 30 s, then one quiet line                                              |
-| Slow or no answer                                                     | Lines later than 5 s are dropped, never shown late. Reconnect with the existing limits | Skips a turn; after three, says so               | "Captions are behind. Videorc is reconnecting."                                    |
-| Model gone (404)                                                      | Stop                                                                                   | Falls to that provider's next listed model, once | "OpenAI no longer has this model."                                                 |
-| The company's longest session is near (OpenAI 60 min, Soniox 300 min) | Open the next socket first, then hand over, as the cloud stream does today             | —                                                | Nothing                                                                            |
-| Videorc's own daily ceiling                                           | —                                                                                      | Pauses                                           | "Sidekick reached today's safety limit." Go on today                               |
+| What happened                                                         | Captions                                                                                                          | Sidekick                                         | What it says                                                                       |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| Wrong or deleted key (401, 403)                                       | Stop, clear the last line                                                                                         | Stops                                            | "Deepgram didn't accept your key. Captions are off. Your stream is fine." Fix key… |
+| Empty balance, spending limit (402, some 429, some 400)               | Stop                                                                                                              | Stops                                            | "Your Deepgram balance is used up. Add credit there, then try again."              |
+| Too many requests (429 with a wait)                                   | Retry with growing waits                                                                                          | Skips a turn                                     | Nothing for 30 s, then one quiet line                                              |
+| Slow or no answer                                                     | Lines later than 5 s are dropped, never shown late. Reconnect with the existing limits                            | Skips a turn; after three, says so               | "Captions are behind. Videorc is reconnecting."                                    |
+| Model gone (404)                                                      | Stop                                                                                                              | Falls to that provider's next listed model, once | "OpenAI no longer has this model."                                                 |
+| The company's longest session is near (OpenAI 60 min, Soniox 300 min) | Change to a new stream in a pause; sound waits meanwhile and nothing said is lost, as our cloud stream does today | —                                                | Nothing                                                                            |
+| Videorc's own daily ceiling                                           | —                                                                                                                 | Pauses                                           | "Sidekick reached today's safety limit." Go on today                               |
 
 Neon answers 429 for its speed limit, its daily limit and a balance under $2, all
 with the same code: only `unavailable_reason` and the message tell them apart, and
@@ -412,29 +421,34 @@ owner reads it, and only then is anything pushed.
 
 **Rewrite before it goes out:**
 
-- One clean version instead of five old ones side by side with their version numbers.
-- No words about our server, our other models, our time limits or our measurements.
+- One clean version.
+- No words about our server, other models, time limits or measurements.
 - No comments copied from the private code. It is written fresh in Rust, with a new
   history, never copied over with the old one.
 - Test chats are invented for this. None of the private test sets is copied: before
   anyone looks into using one, it is checked for real viewers' words.
 
-**Stays private:**
+**Stays private:** our abuse checks, how our own service is run, and the marked test
+sets with their results.
 
-- Everything about abuse protection: the exact description of each kind of bad
-  message, the scores from which a message is flagged, and the word patterns that
-  catch people who try to trick Sidekick.
-- Our limits, off switches, account blocks and how our cloud moves from one company to
-  another.
-- The marked test sets and their results.
+**Rules that must come along**, because they protect people and not us:
 
-**What that means for people with an own key.** Sidekick's warnings about bad messages
-are simpler: four plain kinds (insults, spam, self-promotion, private details), written
-new for the app, plus the streamer's own rules. They are a hint, as they are today, and
-nothing is removed or posted without the streamer. Someone could read these four kinds
-and word a message around them, so the app never presents them as protection. Because
-the trick patterns stay private, Sidekick on an own key **posts nothing by itself**:
-greetings keep their free, fixed lines.
+- YouTube chat never goes into Sidekick's memory (S14).
+- "End the stream" and "go live" are never done because a chat message says so (S14).
+  This is a check in the app's code, not a sentence in the instructions.
+
+**What that means for people with an own key.**
+
+- Sidekick's warnings about bad messages are simpler: four plain kinds (insults, spam,
+  self-promotion, private details), written new for the app. They are a hint. Someone
+  could read them and word a message around them, so the app never presents them as
+  protection.
+- The streamer's own chat rules, suggested highlights and "chat says something is
+  broken" are not in the first release. They come from the decision model today.
+- Drafts are written in the chosen tone, not in the avatar's voice, and without what
+  Sidekick remembers about viewers. Both come later with their own text (S14).
+- **Sidekick on an own key posts nothing by itself.** Greetings keep their free, fixed
+  lines, and the little remarks it makes when chat goes quiet stay off.
 
 ## 7. Build plan
 
@@ -447,17 +461,19 @@ Everything sits behind one hidden switch, `VIDEORC_BYOK`, until S11.
 
 ### Safe to start first
 
-S1 to S8 publish nothing about Sidekick. **S1 and S2 are worth doing even without this
-plan**, need no key and no decision, and fix things that are wrong today. S3 to S8 can
-follow in order, tested against stand-ins on the computer. Only S9 needs the owner's yes
-to the text, and S0 needs keys only the owner can make.
+**S1 to S4** need no key, no company's answer and no yes, and publish nothing about
+Sidekick. S1 and S2 are worth doing even without this plan: they fix things that are
+wrong today. **S5 to S8** publish nothing about Sidekick either, but wait for S0: built
+on guesses about how the companies answer, they would be built twice. S0 needs keys only
+the owner can make. S9 needs the owner's yes to the text.
 
 ### Slices
 
 **S0. A real try (needs the owner).** No app code. With the owner's own Vercel, Neon
 and Deepgram keys, for a few cents: does a plain Vercel key open the speech stream from
 a program that isn't JavaScript; is asking for "keeps nothing" accepted on that stream;
-does Neon answer in the strict format; what do a wrong key and an empty balance look
+does Neon answer in the strict format,
+and do its decision models answer what we ask; what do a wrong key and an empty balance look
 like. Then invented clips (English, Serbian, German, a noisy room, product names)
 through each speech engine: errors per hundred words, delay, word times. Also ask xAI
 and OpenAI in writing whether a person's own key in a desktop app is fine, since both
@@ -487,8 +503,11 @@ key, or off with a reason. An own key asks for no Premium and no sign-in. Today 
 gates are spread: `require_feature` in `cohost.rs`, `clean_cut/mod.rs`,
 `agent_library.rs` (an agent starting Clean cut) and `live_chat_moderation.rs` (Sidekick
 removing a message), and checks of their own in `captions.rs`, `point_voice_block` and
-the app's `captions_readiness.rs`. Each asks the new function instead. Consent is kept
-per company. The server's answer about captions no longer blocks a person on their own
+the app's `captions_readiness.rs`. So do the app's own locks
+(`account/entitlements.rs`), the planner (`buddy_act.rs`) and the memory pass
+(`community_service.rs`). Each asks the new function instead. Guests' captions
+(`captions/guest_lane.rs`) are pinned to Videorc's cloud by a test. Consent is kept per
+company. The server's answer about captions no longer blocks a person on their own
 key. _Done:_ a table test over plan × sign-in × key × consent; with no key saved, every
 answer equals today's; signing out leaves an own-key session running.
 
@@ -502,15 +521,27 @@ for both, with every error from the table.
 
 **S6. Captions on a Vercel key.** The app's existing stream, opened with the person's
 key. A provider trait behind the caption session: open, send, keep alive, partial,
-final, hand over, close. Lease and metering code is skipped; the wire to Videorc's
-website is not opened. While captions are on, Sidekick may read the same words. **Point
-by voice pauses and says so** until S12: two streams at once would break the engine's
-one-stream rule. The Point here key works as always. Also find out whether Linux can
-have captions now. _Done:_ `smoke:captions-contract` and `smoke:captions-live` against a
-stand-in, including wrong key, empty balance, too fast, 20 s of silence, a short session
-limit and a dropped stream; the same run signed out with videorc.com and videorc.app
-blocked, and no request to either; one real 30-minute recording each on macOS and
-Windows.
+final, change over, close. What has to change in `captions.rs`:
+
+- **Never fall back to our website.** Today every failed stream goes on in 3 s pieces
+  through videorc.com, also after a refused key. On an own key a failure ends captions
+  with the message from the table. This is the most important test of the slice: the
+  person was told their voice goes to one company only.
+- The session asks for a Videorc sign-in and our API client. Neither may be needed.
+- The key goes in the header. Today only the protocol list is sent.
+- The stream's options (partial results, the pause that ends a phrase, the language)
+  come from the website today. The app sets them itself, per engine.
+- When to change to a new stream belongs to the provider. Without our token the code
+  would do it every four minutes for no reason.
+- Lease and metering code is skipped.
+
+**Point by voice pauses and says so** until S12: two streams at once would break the
+engine's one-stream rule. The Point here key works as always. Also find out whether
+Linux can have captions now. _Done:_ `smoke:captions-contract` and `smoke:captions-live`
+against a stand-in, including wrong key, empty balance, too fast, 20 s of silence, a
+short session limit and a dropped stream; the same run signed out, with videorc.com and
+videorc.app watched, and **no sound and no request to either in any of these cases**; one
+real 30-minute recording each on macOS and Windows.
 
 **S7. Captions on a Deepgram key.** For people with a Neon key. Always
 `mip_opt_out=true`; key terms off, because they cost extra; a keep-alive, because
@@ -518,7 +549,7 @@ Deepgram closes after about 12 s without one. _Done:_ S6's list, against Deepgra
 stand-in.
 
 **S8. Settings → AI.** The two gateways first, then Deepgram, consent per company, the
-usage counter, the failure messages. After a Neon key: the one line about captions.
+usage counter, the failure messages. After a Neon key: the one line about captions. While S10 isn't in, the hidden page says that Sidekick isn't connected yet.
 _Done:_ looked at in dark and light on all three systems, and with a screen reader.
 
 **S9. Sidekick's instructions, clean (needs the owner's yes).** Written as section 6
@@ -527,10 +558,10 @@ private, read by the owner, and only then pushed. _Done:_ the owner's yes, in wr
 this plan.
 
 **S10. Sidekick reads chat on an own key.** Questions, drafts, mood, summary, promises,
-and the four simple warnings, on both gateways. Our cloud keeps its own tuned version, so
-the two are allowed to differ; the page and the setup say so. One model, no second one
-racing it: the cloud starts a second model when the first is slow, and on someone's own
-key that would double their bill. Speed is measured per model first. _Done:_ a new
+and the four simple warnings, on both gateways, for people without Premium too. With
+captions on, it also reads what the streamer says. Our cloud keeps its own tuned version, so
+the two are allowed to differ; the page and the setup say so. One model at a time, never two
+side by side, so nobody pays twice for one answer. Speed is measured per model first. _Done:_ a new
 invented test set, with the misses written down; a set of chat messages that try to give
 Sidekick orders, none obeyed; `smoke:buddy-commands` unchanged.
 
@@ -546,22 +577,25 @@ gateway.
 captions on an own key have been in a release without open faults. On a Vercel key it
 hears through the same engine as today. _Done:_ Point's own test: the same spoken
 phrases as in plan 274, the ring lands as often and as exactly as on our cloud, per
-engine. An engine without word times (OpenAI) doesn't get it.
+engine. An engine that fails the test doesn't get Point, and the setup says so. Word times
+from the company aren't needed: the app works out each word's place itself.
 
 **S13. Everyone else**, one small PR each, in this order: Soniox, OpenAI, OpenRouter
-(with its browser sign-in), Anthropic, Gemini, xAI. Speech and chat only where the
-company has them.
+(with its browser sign-in), Anthropic, Gemini, xAI. OpenAI and xAI only
+after their answer from S0. Speech and chat only where the company has them.
 
 **S14. The rest of Sidekick.** Listening and voice commands with captions off (that opens
 a stream of its own, which costs the person as much as captions do, so the switch says
-that first), "talking about this", the planner, memory. Each brings text that goes
-through S9's cleaning.
+that first), the avatar's voice, the planner, and memory, which never gets YouTube chat.
+On the two gateways also what needs a decision model: "talking about this", free-form
+voice commands, the streamer's own rules, highlights, and the watchdog's chat reading.
+Each brings text that goes through S9's cleaning.
 
 **S15. Clean cut on an own key.** Vercel or Deepgram for words, any text company for the
 analysis.
 
 **Not planned:** a model on the person's own computer (owner), avatars, guests'
-captions.
+captions, written greetings and remarks that post by themselves.
 
 ### Works where
 
@@ -610,6 +644,7 @@ captions.
 - S0 shows an engine clearly worse than today's captions: it doesn't ship.
 - A company answers that a person's own key in a desktop app isn't allowed.
 - Any of Sidekick's text is about to be pushed without the owner's yes.
+- On an own key, a single piece of sound or chat reaches a Videorc server.
 
 ### Decided here
 
