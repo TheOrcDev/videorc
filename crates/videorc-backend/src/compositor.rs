@@ -17977,10 +17977,43 @@ fn mix_across(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
     mix_across_portable(output, texels, columns);
 }
 
+/// Four pixels at a time, by hand: every pixel reads its own two texels, so
+/// the compiler makes only slow, one-pixel code of the portable loop. That
+/// was most of what a scaled camera cost the CPU compositor (2026-12-27).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn mix_across_avx2(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
-    mix_across_portable(output, texels, columns);
+    use std::arch::x86_64::*;
+    debug_assert_eq!(output.len(), columns.len() * 4);
+    let (blocks, output_tail) = output.as_chunks_mut::<16>();
+    let (taps, taps_tail) = columns.as_chunks::<4>();
+    let texel = |index: u32| i32::from_ne_bytes(texels[index as usize]);
+    // The weight once for each of a pixel's four channels.
+    let weights = |tap: LinearTap| i64::from(tap.weight) * 0x0001_0001_0001_0001;
+    for (block, [a, b, c, d]) in blocks.iter_mut().zip(taps) {
+        let left = _mm256_cvtepu8_epi16(_mm_setr_epi32(
+            texel(a.first),
+            texel(b.first),
+            texel(c.first),
+            texel(d.first),
+        ));
+        let right = _mm256_cvtepu8_epi16(_mm_setr_epi32(
+            texel(a.second),
+            texel(b.second),
+            texel(c.second),
+            texel(d.second),
+        ));
+        let weight = _mm256_setr_epi64x(weights(*a), weights(*b), weights(*c), weights(*d));
+        let rest = _mm256_sub_epi16(_mm256_set1_epi16(256), weight);
+        // At most 255 x 256: the low 16 bits are the whole sum.
+        let mixed = _mm256_add_epi16(
+            _mm256_mullo_epi16(left, rest),
+            _mm256_mullo_epi16(right, weight),
+        );
+        // SAFETY: a block is 16 `u16`, the 32 bytes the store writes.
+        unsafe { _mm256_storeu_si256(block.as_mut_ptr().cast(), mixed) };
+    }
+    mix_across_portable(output_tail, texels, taps_tail);
 }
 
 #[inline(always)]

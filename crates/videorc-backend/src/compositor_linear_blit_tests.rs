@@ -303,12 +303,17 @@ fn across_then_down_rounds_like_the_mix_of_four_texels() {
         };
         let texels = quad.as_chunks::<4>().0;
         for across in 0..=256 {
-            let (mut top, mut bottom) = ([0; 4], [0; 4]);
-            mix_across(&mut top, &texels[..2], &[tap(across)]);
-            mix_across(&mut bottom, &texels[2..], &[tap(across)]);
+            // Five of the same: four go through the vector loop, one is over.
+            let (mut top, mut bottom) = ([0; 20], [0; 20]);
+            mix_across(&mut top, &texels[..2], &[tap(across); 5]);
+            mix_across(&mut bottom, &texels[2..], &[tap(across); 5]);
+            for row in [&top, &bottom] {
+                assert!(row.chunks(4).all(|pixel| *pixel == row[..4]), "{across}");
+            }
+            let (top, bottom) = (&top[..4], &bottom[..4]);
             for down in 0..=256 {
                 let mut mixed = [0; 4];
-                mix_down(&mut mixed, &top, &bottom, down);
+                mix_down(&mut mixed, top, bottom, down);
                 let (r, g, b, a) = before::read_source_rgba_linear(&source, tap(across), tap(down));
                 assert_eq!(mixed, [r, g, b, a], "weights {across} and {down}");
             }
@@ -336,5 +341,63 @@ fn the_plain_row_loops_match_the_ones_in_use() {
         mix_down(&mut finished[0], &rows[0], &rows[2], weight);
         mix_down_portable(&mut finished[1], &rows[0], &rows[2], weight);
         assert_eq!(finished[0], finished[1], "weight {weight}");
+    }
+}
+
+/// Every length around the vector loop's four pixels, each pixel with its own
+/// texels and weight.
+#[test]
+fn a_row_of_any_width_mixes_like_the_plain_loop() {
+    let camera = camera(97, 1, true);
+    let texels = camera.as_chunks::<4>().0;
+    for width in 0..=19_u32 {
+        for mirror in [false, true] {
+            let columns: Vec<LinearTap> = (0..width)
+                .map(|x| linear_source_tap(x, 0, width, 0.0, 97.0, 97, mirror).unwrap())
+                .collect();
+            let mut used = vec![0_u16; columns.len() * 4];
+            let mut plain = used.clone();
+            mix_across(&mut used, texels, &columns);
+            mix_across_portable(&mut plain, texels, &columns);
+            assert_eq!(used, plain, "{width} wide, mirrored {mirror}");
+        }
+    }
+}
+
+/// `cargo test --release -p videorc-backend --bins linear_camera_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "timing probe, run by hand"]
+fn linear_camera_cost() {
+    let pixels = camera(1920, 1080, false);
+    let source = RgbaSource {
+        bytes: &pixels,
+        width: 1920,
+        height: 1080,
+        format: SourcePixelFormat::Bgra,
+    };
+    let mut bytes = vec![0; raw_yuv420p_len(1920, 1080)];
+    for (width, height) in [(480, 270), (960, 540), (1280, 720)] {
+        let mut frames = Vec::new();
+        on_threads(1, || {
+            let at = rect(20, 20, width, height);
+            let options = options(SceneMask::None, true, false);
+            let fit = source_fit(1920, 1080, at, false, options.crop, options.pan).unwrap();
+            let draw = (20, 20, 20 + width as usize, 20 + height as usize);
+            for _ in 0..200 {
+                let started = Instant::now();
+                blit_linear_rgba_to_yuv420p(
+                    &source,
+                    &mut bytes,
+                    (1920, 1080),
+                    &fit,
+                    options,
+                    draw,
+                    false,
+                );
+                frames.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+        });
+        frames.sort_by(f64::total_cmp);
+        eprintln!("{width}x{height}: {:.3} ms/frame, one thread", frames[100]);
     }
 }
