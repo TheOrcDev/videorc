@@ -32,6 +32,10 @@ pub mod copy {
     pub const CANCEL: &str = "Cancel";
     pub const SAVE: &str = "Save and check";
     pub const REMOVE_CONFIRM: &str = "Remove key";
+    /// After a save or a removal that couldn't look into the key store.
+    pub const OLDER_COPY: &str = "Videorc couldn't open your keyring. An older key may still be in it and come back when you start Videorc again.";
+    /// The keyring was shut when Videorc started.
+    pub const STORE_SHUT: &str = "Videorc couldn't open your keyring, so keys you saved may be missing here. Unlock it and start Videorc again.";
     pub const OPEN_BILLING: &str = "Open Neon billing";
     pub const USES: &str = "What uses them";
     pub const USES_DESCRIPTION: &str = "Choose who answers each feature.";

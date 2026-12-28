@@ -10,7 +10,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, ClipboardItem, Context, Entity, Window, div, prelude::*, px};
 use gpui_base::input::InputEvent;
 use serde_json::{Value, json};
-use videorc_app_core::ai_keys::{self as keys, KeyEngine, KeyEntry, KeyFailure};
+use videorc_app_core::ai_keys::{self as keys, Done, KeyEngine, KeyEntry};
 use videorc_app_core::settings_page::ai::{self, KeyRow, Tone, copy};
 use videorc_app_core::{BackendClient, Studio};
 use videorc_kit::label::static_text;
@@ -31,7 +31,7 @@ use videorc_kit::{
 };
 use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyProvider, AiKeysStatus};
 
-use crate::app::ai_keys::{Engine, open_vault};
+use crate::app::ai_keys::{Engine, open_vault, store_was_shut};
 
 /// The open window: whose key, and what was typed.
 struct Form {
@@ -116,9 +116,12 @@ impl AiKeysPage {
         videorc_app_core::studio::scenes_section::session_active(&self.studio.snapshot())
     }
 
-    fn changed(&mut self, status: AiKeysStatus, provider: AiKeyProvider) {
+    fn changed(&mut self, done: Done, provider: AiKeyProvider) {
         self.revision += 1;
-        self.status = Some(status);
+        self.status = Some(done.status);
+        self.page_error = done
+            .older_copy_may_remain
+            .then(|| copy::OLDER_COPY.to_string());
         self.checks.retain(|check| check.provider != provider);
     }
 
@@ -193,9 +196,9 @@ impl AiKeysPage {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.pending = false;
                 match answer {
-                    Ok(Ok(status)) => {
+                    Ok(Ok(done)) => {
                         clear_copied_key(&key, cx);
-                        this.changed(status, provider);
+                        this.changed(done, provider);
                         this.close_form(window, cx);
                         this.check(provider, cx);
                     }
@@ -263,12 +266,14 @@ impl AiKeysPage {
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 match answer {
-                    Ok(Ok(status)) => this.changed(status, provider),
+                    Ok(Ok(done)) => this.changed(done, provider),
                     Ok(Err(failure)) => {
                         this.page_error = Some(failure.to_string());
                         this.refresh(cx);
                     }
-                    Err(_) => this.page_error = Some(KeyFailure::NotRemoved.to_string()),
+                    Err(_) => {
+                        this.page_error = Some("Couldn't remove the key. Try again.".to_string());
+                    }
                 }
                 cx.notify();
             });
@@ -366,11 +371,12 @@ impl AiKeysPage {
             .title(copy::KEYS)
             .description_text(copy::KEYS_DESCRIPTION)
             .child(list);
-        if let Some(error) = &self.page_error {
+        let shut = store_was_shut().then(|| copy::STORE_SHUT.to_string());
+        if let Some(error) = self.page_error.clone().or(shut) {
             saved = saved.child(
                 Alert::new("ai-keys-error")
                     .variant(AlertVariant::Warning)
-                    .title(error.clone()),
+                    .title(error),
             );
         }
         let mut uses = GroupedList::new().accessibility_label(copy::USES);

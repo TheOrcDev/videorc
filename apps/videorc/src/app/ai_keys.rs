@@ -5,13 +5,14 @@
 //! With own keys switched off the engine says so and the key store is never
 //! opened. On Windows, and in development builds, the engine keeps the keys.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use videorc_app_core::BackendState;
-use videorc_app_core::ai_keys::{KeyEngine, KeyVault, hand_over};
+use videorc_app_core::ai_keys::{KeyEngine, KeyVault, Opened, hand_over};
 use videorc_app_core::client::{BackendSocket, RpcError};
 
 /// A check waits on the company for up to 10 s.
@@ -48,9 +49,18 @@ impl KeyEngine for Engine {
     }
 }
 
-/// The system's key store, or none Videorc can use.
+/// The key store was shut when the engine came up, so saved keys may be
+/// waiting in it. The Settings page says so.
+static STORE_WAS_SHUT: AtomicBool = AtomicBool::new(false);
+
+pub fn store_was_shut() -> bool {
+    STORE_WAS_SHUT.load(Ordering::Relaxed)
+}
+
+/// The Secret Service. One that can't be used now is an error, never "no
+/// store": a key saved earlier may be in it.
 #[cfg(target_os = "linux")]
-pub fn open_vault() -> Option<impl KeyVault> {
+pub fn open_vault() -> Opened<impl KeyVault> {
     use crate::platform::linux::secrets::SecretService;
     use videorc_app_core::desktop::linux::secret_store::SecretStore;
 
@@ -70,15 +80,19 @@ pub fn open_vault() -> Option<impl KeyVault> {
         }
     }
 
-    let store = crate::platform::linux::platform().secret_store().ok()?;
-    store.status().available.then_some(Keyring(store))
+    let store = crate::platform::linux::platform().secret_store()?;
+    if store.status().available {
+        Ok(Some(Keyring(store)))
+    } else {
+        Err("no keyring Videorc can use now".to_string())
+    }
 }
 
 /// macOS: the keychain follows with the signed test build; until then a key
 /// lasts until Videorc closes, and the page says so. Windows: the engine
 /// keeps the keys, so this is never asked.
 #[cfg(not(target_os = "linux"))]
-pub fn open_vault() -> Option<impl KeyVault> {
+pub fn open_vault() -> Opened<impl KeyVault> {
     struct Never;
 
     impl KeyVault for Never {
@@ -95,7 +109,7 @@ pub fn open_vault() -> Option<impl KeyVault> {
         }
     }
 
-    None::<Never>
+    Ok(None::<Never>)
 }
 
 /// Gives every new engine the saved keys.
@@ -119,6 +133,10 @@ pub fn start(runtime: &Handle, mut backend: watch::Receiver<BackendState>) {
                     .await;
                 match done {
                     Ok(Ok(done)) => {
+                        STORE_WAS_SHUT.store(done.store_closed.is_some(), Ordering::Relaxed);
+                        if let Some(cause) = done.store_closed {
+                            eprintln!("[videorc-app] saved AI keys may be waiting: {cause}");
+                        }
                         for (provider, cause) in done.failed {
                             eprintln!(
                                 "[videorc-app] the saved {} key wasn't handed over: {cause}",
