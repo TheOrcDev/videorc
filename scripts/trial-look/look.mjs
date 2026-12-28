@@ -1,8 +1,9 @@
 // TRIAL BRANCH ONLY: every new background in the running native app on a hosted Linux machine.
 // Test pattern as the screen, camera off, an isolated profile. look.mjs <out>
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
@@ -44,6 +45,10 @@ const until = async (what, check, ms = 60000) => {
   }
   throw new Error(`timed out: ${what}`)
 }
+const filesNamed = (dir, name) =>
+  readdirSync(dir, { recursive: true })
+    .filter((file) => file.endsWith(name))
+    .map((file) => join(dir, file))
 const videos = (dir) =>
   readdirSync(dir, { recursive: true })
     .filter((file) => /\.(mp4|mkv|mov)$/.test(file))
@@ -180,12 +185,11 @@ async function take(app, name, wanted, seconds, pictures, clip) {
   await sleep(Math.max(0, seconds * 500 - 1000))
   const late = await app.engine()
   await app.cmd('studio-stop', { timeoutMs: 60000 }, 90000)
+  // The .mkv is the app's working file; the finished one takes its place.
   const file = await until(
     'the finished recording',
-    () =>
-      videos(app.state)
-        .filter((video) => !before.has(video))
-        .sort((a, b) => statSync(b).size - statSync(a).size)[0]
+    () => videos(app.state).find((video) => !before.has(video) && !video.endsWith('.mkv')),
+    90000
   )
   await sleep(1500)
   const video = keep(file, name, pictures, clip)
@@ -225,7 +229,10 @@ const put = async (app, scene) => {
 // 1 every new background, whole loops, at full size
 const full = await step('app start', () => open('full', 'full'))
 if (full) {
-  await step('first picture', () => shot('app-start'))
+  await step('first picture', async () => {
+    await sleep(3000)
+    shot('app-start')
+  })
   for (const name of LONG) {
     const scene = load(name)
     await step(name, async () => {
@@ -259,42 +266,86 @@ if (half) {
   await half.close()
 }
 
-// 3 scenes a 0.40.3 user saved with Horizon: written, app closed, opened again
+const library = async (app) => {
+  const scenes = await app.cmd('studio-scenes-state')
+  return (scenes.library ?? []).map((scene) => [scene.id, scene.name, scene.background ?? null])
+}
+
+// 3 the library after a real restart: every scene saved in part 1 is there again
+await step('scenes are there after a restart', async () => {
+  const again = await open('full', 'full')
+  try {
+    await sleep(3000)
+    shot('app-after-restart')
+    const kept = await library(again)
+    writeFileSync(join(out, 'restart-scenes.json'), JSON.stringify(kept, null, 1))
+    say(
+      'RESTART',
+      JSON.stringify(kept.map(([, name, background]) => [name, background?.assetId ?? null]))
+    )
+    for (const name of LONG) {
+      const wanted = load(name).insert.scenes[0]
+      const found = kept.find(([id]) => id === wanted.id)
+      if (found?.[2]?.assetId !== wanted.background.assetId)
+        throw new Error(`${wanted.name} is not as saved: ${JSON.stringify(found)}`)
+    }
+  } finally {
+    await again.close()
+  }
+})
+
+// 4 scenes a 0.40.3 user saved with Horizon, in a user's order: the library is in
+// the database before this app starts. Never written while an app runs.
 await step('old Horizon scenes', async () => {
   const old = load('old-horizon')
   const first = await open('old', 'full')
-  await first.rpc('ui.settings.set', { put: old.put })
-  await sleep(1500)
+  await sleep(5000)
   await first.close()
+  // Nothing of this first start may still wait to be written at the next one.
+  const waiting = filesNamed(join(work, 'old'), 'ui-settings-journal.json')
+    .map((file) => readFileSync(file, 'utf8'))
+    .join('')
+  if (waiting.includes('videorc.scenes'))
+    throw new Error('the first start left its own library waiting')
+  const [[name, text]] = Object.entries(old.put)
+  const db = new DatabaseSync(join(work, 'old', 'profile', 'videorc.sqlite3'))
+  const done = db
+    .prepare(
+      "insert into app_settings (key, value_json, updated_at) values (?, ?, '2026-12-20T12:00:00Z') on conflict(key) do update set value_json = excluded.value_json"
+    )
+    .run(`ui:${name}`, JSON.stringify(text))
+  db.close()
+  say('WROTE', done.changes, 'library into the closed profile')
   const second = await open('old', 'full')
   try {
-    const scenes = await second.cmd('studio-scenes-state')
-    writeFileSync(
-      join(out, 'old-horizon-scenes.json'),
-      JSON.stringify(
-        (scenes.library ?? []).map((scene) => [scene.id, scene.name, scene.background ?? null]),
-        null,
-        1
-      )
-    )
+    await sleep(3000)
     shot('app-old-horizon-start')
+    const kept = await library(second)
+    writeFileSync(join(out, 'old-horizon-scenes.json'), JSON.stringify(kept, null, 1))
+    say(
+      'HORIZON LIBRARY',
+      JSON.stringify(kept.map(([, title, background]) => [title, background?.assetId ?? null]))
+    )
     for (const id of old.applyEach) {
       await second.cmd('studio-scene-apply', { id, timeoutMs: 30000 }, 60000)
       await sleep(2500)
       const working = (await second.cmd('studio-scenes-state')).workingBackground
       const expected = old.expectBackground[id]
       say('HORIZON', id, JSON.stringify({ working, expected }))
-      const live = expected.live ?? expected
-      if (working?.live?.id !== live.id || working?.live?.look !== live.look)
-        throw new Error(`${id} shows ${JSON.stringify(working?.live)}`)
-      await take(second, id, live.id, 5, [0.2, 2], false)
+      for (const field of ['assetId', 'dimPercent', 'visibilityPercent']) {
+        if (working?.[field] !== expected[field])
+          throw new Error(`${id}: ${field} is ${working?.[field]}, not ${expected[field]}`)
+      }
+      if (working.live?.motion !== expected.live.motion)
+        throw new Error(`${id}: motion ${working.live?.motion}`)
+      await take(second, id, expected.live.id, 5, [0.2, 2], false)
     }
   } finally {
     await second.close()
   }
 })
 
-// 4 captions, chat box, over Paper
+// 5 captions, chat box, over Paper
 await step('words over Paper', async () => {
   const words = load('words-over-paper')
   const app = await open('words', 'full')
