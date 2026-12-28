@@ -441,7 +441,7 @@ On the Live page, each with choices and a recommendation:
 
 ### Decided here
 
-Key only on the computer. No account needed for it. No show button and no part of
+Key saved only on the computer. No account needed for it. No show button and no part of
 the key ever displayed. Clipboard cleared after saving. No automatic switch to
 another company. The native app only. No free text box for models at first.
 Guests' voices stay on Videorc's cloud.
