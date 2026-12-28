@@ -75,6 +75,10 @@ pub struct SupportBundleExportInput {
     /// The computer: OS, CPU, memory, GPUs and drivers, and its power state
     /// when the bundle was made (#3113). `None` leaves the section out.
     pub machine: Option<crate::machine_facts::MachineFacts>,
+    /// Extra secret values scrubbed by exact match (plain, URL-encoded, and
+    /// JSON-escaped) before shape matching and in the final pass over the
+    /// finished file (plan 285 S1). Values shorter than 8 bytes are ignored.
+    pub known_secrets: Vec<String>,
 }
 
 /// The Videorc account as the support bundle sees it (plan 215 A6): whether
@@ -297,14 +301,23 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
         )
     })?;
 
-    let bundle = build_support_bundle(input)?;
+    let known_secrets = input.known_secrets.clone();
+    let mut bundle = build_support_bundle(input)?;
     let filename = format!(
         "videorc-support-bundle-{}.json",
         Utc::now().format("%Y%m%d-%H%M%SZ")
     );
     let path = directory.join(filename);
-    let json = serde_json::to_vec_pretty(&bundle)?;
-    std::fs::write(&path, json)
+    let raw_json = serde_json::to_string_pretty(&bundle)?;
+    let (final_json, extra_redactions) = scrub_finished_bundle_json(&raw_json, &known_secrets);
+    bundle.redaction_summary.merge(extra_redactions);
+    let json = if extra_redactions == SupportBundleRedactionSummary::default() {
+        final_json
+    } else {
+        let updated = serde_json::to_string_pretty(&bundle)?;
+        scrub_finished_bundle_json(&updated, &known_secrets).0
+    };
+    std::fs::write(&path, json.as_bytes())
         .with_context(|| format!("Could not write support bundle {}", path.display()))?;
 
     let mut sections = included_sections();
@@ -326,6 +339,7 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
 
 pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBundle> {
     let mut redaction_summary = SupportBundleRedactionSummary::default();
+    let secret_needles = known_secret_needles(&input.known_secrets);
     // Resolve the reported app version ONCE: the Electron app version when the
     // renderer forwarded it, else the crate version — never empty (plan 024 S2).
     let app_version = input
@@ -360,36 +374,50 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
         ),
     };
     if let Some(report) = windows_mf_probe.as_mut() {
-        redact_value(report, &mut redaction_summary);
+        redact_value_with_secrets(report, &secret_needles, &mut redaction_summary);
     }
 
-    redact_value(&mut health, &mut redaction_summary);
-    redact_value(&mut entitlements, &mut redaction_summary);
-    redact_value(&mut recording, &mut redaction_summary);
-    redact_value(&mut diagnostics, &mut redaction_summary);
+    redact_value_with_secrets(&mut health, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut entitlements, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut recording, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut diagnostics, &secret_needles, &mut redaction_summary);
     if let Some(value) = renderer_diagnostics.as_mut() {
-        redact_value(value, &mut redaction_summary);
+        redact_value_with_secrets(value, &secret_needles, &mut redaction_summary);
     }
-    redact_value(&mut displays, &mut redaction_summary);
-    redact_value(&mut logs, &mut redaction_summary);
+    redact_value_with_secrets(&mut displays, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut logs, &secret_needles, &mut redaction_summary);
     // Booleans pass the redactor untouched, so `tokenPresent` survives its
     // "token" key; a store error is a message like any other.
-    redact_value(&mut account, &mut redaction_summary);
-    redact_value(&mut live_chat, &mut redaction_summary);
+    redact_value_with_secrets(&mut account, &secret_needles, &mut redaction_summary);
+    redact_value_with_secrets(&mut live_chat, &secret_needles, &mut redaction_summary);
     // Device and plan names only, but every section passes the redactor.
     if let Some(value) = machine.as_mut() {
-        redact_value(value, &mut redaction_summary);
+        redact_value_with_secrets(value, &secret_needles, &mut redaction_summary);
     }
     let mut metrics_journal = input.metrics_journal.map(Value::Array);
     if let Some(lines) = metrics_journal.as_mut() {
-        redact_value(lines, &mut redaction_summary);
+        redact_value_with_secrets(lines, &secret_needles, &mut redaction_summary);
     }
     let metrics_journal = metrics_journal.and_then(|lines| match lines {
         Value::Array(lines) => Some(lines),
         _ => None,
     });
 
-    let (sessions, session_redactions) = redact_sessions(input.sessions);
+    let devices = redact_devices(input.devices, &secret_needles, &mut redaction_summary);
+    let camera_connections = redact_camera_connections(
+        crate::device_watch::recent_camera_connections(),
+        &secret_needles,
+        &mut redaction_summary,
+    );
+    let last_audio_meter = input
+        .last_audio_meter
+        .map(|meter| redact_audio_meter(meter, &secret_needles, &mut redaction_summary));
+    let performance_check = input
+        .performance_check
+        .map(|check| redact_performance_check(check, &secret_needles, &mut redaction_summary));
+
+    let (sessions, session_redactions) =
+        redact_sessions_with_secrets(input.sessions, &secret_needles);
     redaction_summary.merge(session_redactions);
 
     Ok(SupportBundle {
@@ -402,17 +430,17 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
             run_mode: backend_run_mode(),
         },
         health,
-        devices: input.devices,
+        devices,
         displays,
-        camera_connections: crate::device_watch::recent_camera_connections(),
-        last_audio_meter: input.last_audio_meter,
+        camera_connections,
+        last_audio_meter,
         entitlements,
         recording,
         diagnostics,
         renderer_diagnostics,
         logs,
         sessions,
-        performance_check: input.performance_check,
+        performance_check,
         metrics_journal,
         windows_mf_probe,
         account,
@@ -423,27 +451,36 @@ pub fn build_support_bundle(input: SupportBundleExportInput) -> Result<SupportBu
 }
 
 pub fn redact_value(value: &mut Value, summary: &mut SupportBundleRedactionSummary) {
-    redact_value_with_key(None, value, summary);
+    redact_value_with_secrets(value, &[], summary);
+}
+
+fn redact_value_with_secrets(
+    value: &mut Value,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) {
+    redact_value_with_key(None, value, known_needles, summary);
 }
 
 fn redact_value_with_key(
     key: Option<&str>,
     value: &mut Value,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) {
     match value {
         Value::Object(map) => {
             for (child_key, child_value) in map.iter_mut() {
-                redact_value_with_key(Some(child_key), child_value, summary);
+                redact_value_with_key(Some(child_key), child_value, known_needles, summary);
             }
         }
         Value::Array(items) => {
             for item in items {
-                redact_value_with_key(key, item, summary);
+                redact_value_with_key(key, item, known_needles, summary);
             }
         }
         Value::String(text) => {
-            let redacted = redact_string(key, text, summary);
+            let redacted = redact_string(key, text, known_needles, summary);
             if let Some(redacted) = redacted {
                 *text = redacted;
             }
@@ -455,6 +492,7 @@ fn redact_value_with_key(
 fn redact_string(
     key: Option<&str>,
     text: &str,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> Option<String> {
     let key = key.unwrap_or_default();
@@ -472,14 +510,19 @@ fn redact_string(
         return Some(redact_to_basename(text));
     }
     if normalized_key.contains("url")
-        && let Some(redacted) = redact_url(text)
+        && let Some((redacted, had_url_creds, secret_count)) = redact_url_detailed(text)
     {
-        summary.url_credentials += 1;
-        return Some(redacted);
+        if had_url_creds {
+            summary.url_credentials += 1;
+        }
+        summary.secret_values += secret_count;
+        let final_url =
+            redact_inline_sensitive_text(&redacted, known_needles, summary).unwrap_or(redacted);
+        return Some(final_url);
     }
     // Both rules run: a raw error line can carry a credentialed URL and a
     // home path at once (plan 216 A5, rendererDiagnostics.recentUserErrors).
-    let inline = redact_inline_sensitive_text(text, summary);
+    let inline = redact_inline_sensitive_text(text, known_needles, summary);
     match redact_home_path(inline.as_deref().unwrap_or(text)) {
         Some(redacted) => {
             summary.home_paths += 1;
@@ -489,8 +532,99 @@ fn redact_string(
     }
 }
 
+fn redact_devices(
+    mut devices: DeviceList,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> DeviceList {
+    for device in &mut devices.devices {
+        device.name =
+            redact_message_with_secrets(std::mem::take(&mut device.name), known_needles, summary);
+        device.window_title = device
+            .window_title
+            .take()
+            .map(|value| redact_message_with_secrets(value, known_needles, summary));
+        device.detail = device
+            .detail
+            .take()
+            .map(|value| redact_message_with_secrets(value, known_needles, summary));
+    }
+    devices.warnings = devices
+        .warnings
+        .into_iter()
+        .map(|warning| redact_message_with_secrets(warning, known_needles, summary))
+        .collect();
+    devices
+}
+
+fn redact_camera_connections(
+    mut events: Vec<crate::device_watch::CameraConnectionEvent>,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> Vec<crate::device_watch::CameraConnectionEvent> {
+    for event in &mut events {
+        event.unique_id = redact_message_with_secrets(
+            std::mem::take(&mut event.unique_id),
+            known_needles,
+            summary,
+        );
+        event.alternate_unique_id = event
+            .alternate_unique_id
+            .take()
+            .map(|value| redact_message_with_secrets(value, known_needles, summary));
+        event.name =
+            redact_message_with_secrets(std::mem::take(&mut event.name), known_needles, summary);
+        event.device_type = redact_message_with_secrets(
+            std::mem::take(&mut event.device_type),
+            known_needles,
+            summary,
+        );
+    }
+    events
+}
+
+fn redact_audio_meter(
+    mut meter: AudioMeterSampleSnapshot,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> AudioMeterSampleSnapshot {
+    meter.microphone_id = meter
+        .microphone_id
+        .take()
+        .map(|value| redact_message_with_secrets(value, known_needles, summary));
+    meter.result.message = meter
+        .result
+        .message
+        .take()
+        .map(|value| redact_message_with_secrets(value, known_needles, summary));
+    meter
+}
+
+fn redact_performance_check(
+    check: crate::protocol::PerformanceCheckResult,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> crate::protocol::PerformanceCheckResult {
+    let Ok(mut value) = serde_json::to_value(&check) else {
+        return check;
+    };
+    redact_value_with_secrets(&mut value, known_needles, summary);
+    serde_json::from_value(value).unwrap_or(check)
+}
+
+#[cfg(test)]
 fn redact_sessions(
     sessions: Vec<SessionSummary>,
+) -> (
+    Vec<SupportBundleSessionSummary>,
+    SupportBundleRedactionSummary,
+) {
+    redact_sessions_with_secrets(sessions, &[])
+}
+
+fn redact_sessions_with_secrets(
+    sessions: Vec<SessionSummary>,
+    known_needles: &[String],
 ) -> (
     Vec<SupportBundleSessionSummary>,
     SupportBundleRedactionSummary,
@@ -499,6 +633,7 @@ fn redact_sessions(
     let sessions = sessions
         .into_iter()
         .map(|session| {
+            let title = redact_message_with_secrets(session.title, known_needles, &mut summary);
             let output_file = session.output_path.as_deref().map(|path| {
                 summary.media_paths += 1;
                 redact_to_basename(path)
@@ -528,7 +663,7 @@ fn redact_sessions(
                 .collect();
             SupportBundleSessionSummary {
                 id: session.id,
-                title: session.title,
+                title,
                 started_at: session.started_at,
                 ended_at: session.ended_at,
                 status: session.status,
@@ -540,17 +675,17 @@ fn redact_sessions(
                 duration_ms: session.duration_ms,
                 quality_status: session
                     .quality_status
-                    .map(|status| redact_quality_status(status, &mut summary)),
+                    .map(|status| redact_quality_status(status, known_needles, &mut summary)),
                 final_diagnostics: session.final_diagnostics,
                 health_events: session
                     .health_events
                     .into_iter()
-                    .map(|event| redact_health_event(event, &mut summary))
+                    .map(|event| redact_health_event(event, known_needles, &mut summary))
                     .collect(),
                 session_logs: session
                     .session_logs
                     .into_iter()
-                    .map(|entry| redact_session_log(entry, &mut summary))
+                    .map(|entry| redact_session_log(entry, known_needles, &mut summary))
                     .collect(),
                 ai_artifacts,
             }
@@ -561,6 +696,7 @@ fn redact_sessions(
 
 fn redact_quality_status(
     status: GateStatus,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> GateStatus {
     let mut redact_path = |path: String| {
@@ -582,32 +718,48 @@ fn redact_quality_status(
             reasons,
             needs_attention,
             sampled,
-        } => GateStatus::NotHundredPercent {
-            path: redact_path(path),
-            reasons,
-            needs_attention,
-            sampled,
-        },
-        GateStatus::Failed { path, reason } => GateStatus::Failed {
-            path: redact_path(path),
-            reason,
-        },
+        } => {
+            let path = redact_path(path);
+            let reasons = reasons
+                .into_iter()
+                .map(|reason| redact_message_with_secrets(reason, known_needles, summary))
+                .collect();
+            GateStatus::NotHundredPercent {
+                path,
+                reasons,
+                needs_attention,
+                sampled,
+            }
+        }
+        GateStatus::Failed { path, reason } => {
+            let path = redact_path(path);
+            let reason = redact_message_with_secrets(reason, known_needles, summary);
+            GateStatus::Failed { path, reason }
+        }
     }
 }
 
 fn redact_health_event(
     mut event: HealthEvent,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> HealthEvent {
-    event.message = redact_chat_quotes(&event.code, redact_message(event.message, summary));
+    event.message = redact_chat_quotes(
+        &event.code,
+        redact_message_with_secrets(event.message, known_needles, summary),
+    );
     event
 }
 
 fn redact_session_log(
     mut entry: SessionLogEntry,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> SessionLogEntry {
-    entry.message = redact_chat_quotes(&entry.code, redact_message(entry.message, summary));
+    entry.message = redact_chat_quotes(
+        &entry.code,
+        redact_message_with_secrets(entry.message, known_needles, summary),
+    );
     entry
 }
 
@@ -625,8 +777,12 @@ pub(crate) fn redact_chat_quotes(code: &str, message: String) -> String {
     }
 }
 
-fn redact_message(message: String, summary: &mut SupportBundleRedactionSummary) -> String {
-    redact_string(Some("message"), &message, summary).unwrap_or(message)
+fn redact_message_with_secrets(
+    message: String,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) -> String {
+    redact_string(Some("message"), &message, known_needles, summary).unwrap_or(message)
 }
 
 fn included_sections() -> Vec<String> {
@@ -719,63 +875,493 @@ fn basename(path: &str) -> Option<&str> {
         .find(|part| !part.trim().is_empty())
 }
 
-fn redact_url(text: &str) -> Option<String> {
+const MIN_KNOWN_SECRET_LEN: usize = 8;
+
+fn known_secret_needles(secrets: &[String]) -> Vec<String> {
+    let mut needles = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if candidate.len() >= MIN_KNOWN_SECRET_LEN && !needles.contains(&candidate) {
+            needles.push(candidate);
+        }
+    };
+    for secret in secrets {
+        if secret.len() < MIN_KNOWN_SECRET_LEN {
+            continue;
+        }
+        push_unique(secret.clone());
+        push_unique(percent_encode_secret(secret, true));
+        push_unique(percent_encode_secret(secret, false));
+        if secret.contains(' ') {
+            push_unique(form_encode_secret(secret, true));
+            push_unique(form_encode_secret(secret, false));
+        }
+        if let Ok(escaped) = serde_json::to_string(secret)
+            && escaped.len() >= 2
+        {
+            push_unique(escaped[1..escaped.len() - 1].to_string());
+        }
+    }
+    // Longest first so a shorter substring never leaves a partial tail behind.
+    needles.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    needles
+}
+
+fn percent_encode_secret(secret: &str, uppercase: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(secret.len());
+    for byte in secret.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else if uppercase {
+            let _ = write!(&mut out, "%{byte:02X}");
+        } else {
+            let _ = write!(&mut out, "%{byte:02x}");
+        }
+    }
+    out
+}
+
+fn form_encode_secret(secret: &str, uppercase: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(secret.len());
+    for byte in secret.bytes() {
+        if byte == b' ' {
+            out.push('+');
+        } else if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if uppercase {
+            let _ = write!(&mut out, "%{byte:02X}");
+        } else {
+            let _ = write!(&mut out, "%{byte:02x}");
+        }
+    }
+    out
+}
+
+/// Last pass over the finished JSON written to disk (plan 285 S1): scrubs any
+/// known secret value (plain, JSON-escaped, or URL-encoded) and any remaining
+/// inline secret shapes anywhere in the serialized output.
+fn scrub_finished_bundle_json(
+    json: &str,
+    known_secrets: &[String],
+) -> (String, SupportBundleRedactionSummary) {
+    let mut summary = SupportBundleRedactionSummary::default();
+    let needles = known_secret_needles(known_secrets);
+    let scrubbed = redact_inline_sensitive_text(json, &needles, &mut summary)
+        .unwrap_or_else(|| json.to_string());
+    (scrubbed, summary)
+}
+
+fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
     let scheme_end = text.find("://")?;
+    let scheme = &text[..scheme_end];
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps"
+    ) {
+        return None;
+    }
     let after_scheme = scheme_end + 3;
     let tail = &text[after_scheme..];
-    let authority_end = tail.find('/').unwrap_or(tail.len());
+    if tail.is_empty() || tail.starts_with("<redacted:") {
+        return None;
+    }
+    if (scheme.eq_ignore_ascii_case("rtmp") || scheme.eq_ignore_ascii_case("rtmps"))
+        && !text.contains('•')
+    {
+        return Some((format!("{scheme}://<redacted:rtmp-url>"), true, 0));
+    }
+    let authority_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
     let authority = &tail[..authority_end];
-    if authority.contains('@') {
+    let rest = &tail[authority_end..];
+    let mut had_url_creds = false;
+    let redacted_authority = if authority.contains('@') && !authority.starts_with("<redacted:") {
         let host = authority.rsplit('@').next().unwrap_or(authority);
-        return Some(format!(
-            "{}://<redacted:credentials>@{}{}",
-            &text[..scheme_end],
-            host,
-            &tail[authority_end..]
-        ));
+        had_url_creds = true;
+        format!("<redacted:credentials>@{host}")
+    } else {
+        authority.to_string()
+    };
+    let (redacted_rest, query_secrets) = redact_sensitive_url_query(rest);
+    if !had_url_creds && query_secrets == 0 {
+        return None;
     }
-    if (text.starts_with("rtmp://") || text.starts_with("rtmps://")) && !text.contains('•') {
-        return Some(format!("{}://<redacted:rtmp-url>", &text[..scheme_end]));
+    Some((
+        format!("{scheme}://{redacted_authority}{redacted_rest}"),
+        had_url_creds,
+        query_secrets,
+    ))
+}
+
+fn redact_sensitive_url_query(rest: &str) -> (String, u32) {
+    let Some(query_start) = rest.find('?') else {
+        return (rest.to_string(), 0);
+    };
+    let (prefix, after_q) = rest.split_at(query_start + 1);
+    let (query, fragment) = match after_q.find('#') {
+        Some(hash) => after_q.split_at(hash),
+        None => (after_q, ""),
+    };
+    let mut secrets = 0u32;
+    let mut rebuilt = String::with_capacity(query.len());
+    for (index, pair) in query.split('&').enumerate() {
+        if index > 0 {
+            rebuilt.push('&');
+        }
+        if let Some((name, value)) = pair.split_once('=')
+            && is_sensitive_query_param(name)
+            && !value.is_empty()
+            && value != SECRET_REDACTION
+        {
+            rebuilt.push_str(name);
+            rebuilt.push('=');
+            rebuilt.push_str(SECRET_REDACTION);
+            secrets += 1;
+        } else {
+            rebuilt.push_str(pair);
+        }
     }
-    None
+    if secrets == 0 {
+        return (rest.to_string(), 0);
+    }
+    (format!("{prefix}{rebuilt}{fragment}"), secrets)
+}
+
+fn is_sensitive_query_param(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "key"
+            | "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "auth"
+            | "secret"
+            | "client_secret"
+    )
 }
 
 fn redact_inline_sensitive_text(
     text: &str,
+    known_needles: &[String],
     summary: &mut SupportBundleRedactionSummary,
 ) -> Option<String> {
-    let mut redacted = text.to_string();
+    let mut current = text.to_string();
     let mut changed = false;
-    for token in text.split_whitespace() {
-        let trimmed =
-            token.trim_matches(|ch: char| ch == '"' || ch == '\'' || ch == ',' || ch == ';');
-        if let Some(redacted_url) = redact_url(trimmed) {
-            redacted = redacted.replace(trimmed, &redacted_url);
-            summary.url_credentials += 1;
-            changed = true;
-            continue;
-        }
-        if looks_like_inline_secret(trimmed) {
-            redacted = redacted.replace(trimmed, SECRET_REDACTION);
-            summary.secret_values += 1;
+
+    for needle in known_needles {
+        let hits = current.matches(needle.as_str()).count();
+        if hits > 0 {
+            current = current.replace(needle.as_str(), SECRET_REDACTION);
+            summary.secret_values += hits as u32;
             changed = true;
         }
     }
-    changed.then_some(redacted)
+
+    if let Some(updated) = redact_urls_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_auth_headers_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_kv_secrets_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+    if let Some(updated) = redact_prefixed_secrets_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
+
+    changed.then_some(current)
 }
 
-fn looks_like_inline_secret(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    token.starts_with("sk-")
-        || token.starts_with("ghp_")
-        || token.starts_with("xoxb-")
-        || lower.starts_with("access_token=")
-        || lower.starts_with("refresh_token=")
-        || lower.starts_with("token_secret=")
-        || lower.starts_with("chat_token=")
-        || lower.starts_with("api_key=")
-        || lower.starts_with("stream_key=")
-        || lower.starts_with("streamkey=")
+fn redact_urls_in_text(text: &str, summary: &mut SupportBundleRedactionSummary) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+    while let Some(rel) = text[cursor..].find("://") {
+        let sep = cursor + rel;
+        let scheme_start = text[cursor..sep]
+            .rfind(|ch: char| !ch.is_ascii_alphabetic())
+            .map(|offset| cursor + offset + 1)
+            .unwrap_or(cursor);
+        let scheme = &text[scheme_start..sep];
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "ws" | "wss" | "rtmp" | "rtmps"
+        ) {
+            out.push_str(&text[cursor..sep + 3]);
+            cursor = sep + 3;
+            continue;
+        }
+        let mut end = sep + 3;
+        while end < text.len() {
+            let ch = text[end..].chars().next().unwrap();
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | ')' | ']' | '}' | '<' | '>' | ',' | ';' | '`' | '\\'
+                )
+            {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        while end > sep + 3 && text[..end].ends_with('.') {
+            end -= 1;
+        }
+        if end == sep + 3 {
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+            continue;
+        }
+        let candidate = &text[scheme_start..end];
+        if let Some((redacted, had_url_creds, secret_count)) = redact_url_detailed(candidate) {
+            out.push_str(&text[cursor..scheme_start]);
+            out.push_str(&redacted);
+            if had_url_creds {
+                summary.url_credentials += 1;
+            }
+            summary.secret_values += secret_count;
+            changed = true;
+            cursor = end;
+        } else {
+            out.push_str(&text[cursor..end]);
+            cursor = end;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn is_header_value_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '<' | '>' | '\\'
+        )
+}
+
+fn redact_auth_headers_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    const HEADERS: &[&str] = &[
+        "authorization:",
+        "x-api-key:",
+        "x-goog-api-key:",
+        "xi-api-key:",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    while cursor < text.len() {
+        let next_match = HEADERS
+            .iter()
+            .filter_map(|header| {
+                lower[cursor..]
+                    .find(header)
+                    .map(|pos| (cursor + pos, *header))
+            })
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, header)) = next_match else {
+            break;
+        };
+        if pos > 0 {
+            let prev = text[..pos].chars().next_back().unwrap();
+            if prev.is_ascii_alphanumeric() || prev == '_' || prev == '-' {
+                out.push_str(&text[cursor..pos + header.len()]);
+                cursor = pos + header.len();
+                continue;
+            }
+        }
+        let mut val_start = pos + header.len();
+        while val_start < text.len() && matches!(text.as_bytes()[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if header == "authorization:" {
+            let rest_lower = &lower[val_start..];
+            let scheme_len =
+                if rest_lower.starts_with("bearer ") || rest_lower.starts_with("bearer\t") {
+                    6
+                } else if rest_lower.starts_with("token ") || rest_lower.starts_with("token\t") {
+                    5
+                } else {
+                    out.push_str(&text[cursor..val_start]);
+                    cursor = val_start;
+                    continue;
+                };
+            val_start += scheme_len;
+            while val_start < text.len() && matches!(text.as_bytes()[val_start], b' ' | b'\t') {
+                val_start += 1;
+            }
+        }
+        if text[val_start..].starts_with(SECRET_REDACTION) {
+            let skip = val_start + SECRET_REDACTION.len();
+            out.push_str(&text[cursor..skip]);
+            cursor = skip;
+            continue;
+        }
+        let mut val_end = val_start;
+        while val_end < text.len() {
+            let ch = text[val_end..].chars().next().unwrap();
+            if is_header_value_delimiter(ch) {
+                break;
+            }
+            val_end += ch.len_utf8();
+        }
+        if val_end > val_start {
+            out.push_str(&text[cursor..val_start]);
+            out.push_str(SECRET_REDACTION);
+            summary.secret_values += 1;
+            changed = true;
+            cursor = val_end;
+        } else {
+            out.push_str(&text[cursor..val_start]);
+            cursor = val_start;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn redact_kv_secrets_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    const KEYS: &[&str] = &[
+        "access_token=",
+        "refresh_token=",
+        "token_secret=",
+        "chat_token=",
+        "api_key=",
+        "apikey=",
+        "stream_key=",
+        "streamkey=",
+        "client_secret=",
+        "secret_key=",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut changed = false;
+
+    while cursor < text.len() {
+        let next_match = KEYS
+            .iter()
+            .filter_map(|key| lower[cursor..].find(key).map(|pos| (cursor + pos, *key)))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((pos, key)) = next_match else {
+            break;
+        };
+        if pos > 0 {
+            let prev = text[..pos].chars().next_back().unwrap();
+            if prev.is_ascii_alphanumeric() || prev == '_' {
+                out.push_str(&text[cursor..pos + key.len()]);
+                cursor = pos + key.len();
+                continue;
+            }
+        }
+        let val_start = pos + key.len();
+        if text[val_start..].starts_with(SECRET_REDACTION) {
+            let skip = val_start + SECRET_REDACTION.len();
+            out.push_str(&text[cursor..skip]);
+            cursor = skip;
+            continue;
+        }
+        let mut val_end = val_start;
+        while val_end < text.len() {
+            let ch = text[val_end..].chars().next().unwrap();
+            if is_header_value_delimiter(ch) || ch == '&' {
+                break;
+            }
+            val_end += ch.len_utf8();
+        }
+        if val_end > val_start {
+            out.push_str(&text[cursor..pos]);
+            out.push_str(SECRET_REDACTION);
+            summary.secret_values += 1;
+            changed = true;
+            cursor = val_end;
+        } else {
+            out.push_str(&text[cursor..val_start]);
+            cursor = val_start;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn is_secret_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+fn redact_prefixed_secrets_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    let mut changed = false;
+
+    while i < bytes.len() {
+        if !is_secret_token_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_secret_token_byte(bytes[i]) {
+            i += 1;
+        }
+        let token = &text[start..i];
+        if looks_like_prefixed_secret(token) {
+            out.push_str(&text[cursor..start]);
+            out.push_str(SECRET_REDACTION);
+            summary.secret_values += 1;
+            changed = true;
+            cursor = i;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[cursor..]);
+    Some(out)
+}
+
+fn looks_like_prefixed_secret(token: &str) -> bool {
+    (token.starts_with("sk-") && token.len() >= 7)
+        || (token.starts_with("sk_") && token.len() >= 12)
+        || (token.starts_with("vck_") && token.len() >= 8)
+        || (token.starts_with("vcst_") && token.len() >= 9)
+        || (token.starts_with("nt_live_") && token.len() >= 12)
+        || (token.starts_with("napi_") && token.len() >= 9)
+        || (token.starts_with("xai-") && token.len() >= 8)
+        || (token.starts_with("AIza") && token.len() >= 12)
+        || (token.starts_with("gsk_") && token.len() >= 8)
+        || (token.starts_with("ghp_") && token.len() >= 8)
+        || (token.starts_with("xoxb-") && token.len() >= 9)
 }
 
 fn redact_home_path(text: &str) -> Option<String> {
@@ -1103,6 +1689,7 @@ mod tests {
             ),
             live_chat: SupportBundleLiveChat::default(),
             machine: None,
+            known_secrets: Vec::new(),
         };
 
         let result = export_support_bundle(input).unwrap();
@@ -1432,6 +2019,7 @@ mod tests {
             ),
             live_chat: SupportBundleLiveChat::default(),
             machine: None,
+            known_secrets: Vec::new(),
         }
     }
 
@@ -1614,5 +2202,223 @@ mod tests {
         assert!(between.get("sessionId").is_none());
         assert_eq!(between["providers"], json!([]));
         assert!(included_sections().contains(&"liveChat".to_string()));
+    }
+
+    fn invented_key(prefix: &str, tag: &str) -> String {
+        format!("{prefix}invented_fixture_{tag}")
+    }
+
+    /// Plan 285 S1: keys from every company in the plan are redacted even when
+    /// embedded inside JSON quotes, parentheses, URLs, or headers.
+    #[test]
+    fn support_bundle_redacts_plan_285_provider_key_shapes_in_quotes_and_urls() {
+        let keys = [
+            invented_key("vck_", "vercel_a"),
+            invented_key("vcst_", "vercel_b"),
+            invented_key("nt_live_", "neon_a"),
+            invented_key("napi_", "neon_b"),
+            invented_key("xai-", "xai_a"),
+            invented_key("AIza", "gemini_a"),
+            invented_key("gsk_", "groq_a"),
+            invented_key("sk-ant-", "anthropic_a"),
+            invented_key("sk-or-v1-", "openrouter_a"),
+            invented_key("sk-proj-", "openai_a"),
+            invented_key("sk_", "elevenlabs_a"),
+        ];
+        let header_only = invented_key("", "deepgram_header_only_01");
+        let query_only = invented_key("", "gemini_query_only_01");
+
+        let mut input = minimal_input(None);
+        input.logs = vec![
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    r#"upstream body {{"key":"{}","alt":"{}"}}"#,
+                    keys[0], keys[4]
+                ),
+                timestamp: "2026-12-28T10:00:00Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    "subprotocol ai-gateway-auth.{} neon={} napi={} groq={} ant={} or={} oai={} el={}",
+                    keys[1], keys[2], keys[3], keys[6], keys[7], keys[8], keys[9], keys[10]
+                ),
+                timestamp: "2026-12-28T10:00:01Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    "GET https://example.test/v1beta/models?key={}&alt=json and https://example.test/v1?api_key={}",
+                    keys[5], query_only
+                ),
+                timestamp: "2026-12-28T10:00:02Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!("Authorization: Token {header_only}"),
+                timestamp: "2026-12-28T10:00:03Z".to_string(),
+            },
+        ];
+
+        let directory =
+            std::env::temp_dir().join(format!("videorc-s1-shapes-test-{}", uuid::Uuid::new_v4()));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        for key in &keys {
+            assert!(!text.contains(key), "key leaked into bundle: {key}");
+        }
+        assert!(
+            !text.contains(&header_only),
+            "Authorization header token leaked"
+        );
+        assert!(!text.contains(&query_only), "URL query secret leaked");
+    }
+
+    /// Plan 285 S1: session titles and device fields are included in the
+    /// redaction pass, never skipped.
+    #[test]
+    fn support_bundle_redacts_keys_in_session_titles_and_devices() {
+        let title_key = invented_key("xai-", "title_01");
+        let device_key = invented_key("vck_", "device_01");
+        let mut input = minimal_input(None);
+        input.devices.devices = vec![crate::protocol::Device {
+            app: None,
+            window_title: Some(format!("Browser — {device_key}")),
+            display_uuid: None,
+            alternate_id: None,
+            id: "window:test:1".to_string(),
+            name: format!("Browser ({device_key})"),
+            kind: crate::protocol::DeviceKind::Window,
+            status: crate::protocol::DeviceStatus::Available,
+            detail: Some(format!(r#"{{"token":"{device_key}"}}"#)),
+            width: None,
+            height: None,
+            builtin: None,
+            only_known_display: None,
+        }];
+        input.sessions = vec![SessionSummary {
+            file_size_bytes: None,
+            scene_label: None,
+            id: "session-s1".to_string(),
+            title: format!("Stream {title_key}"),
+            started_at: "2026-12-28T10:00:00Z".to_string(),
+            ended_at: None,
+            status: "complete".to_string(),
+            mode: "recording".to_string(),
+            output_path: None,
+            mp4_path: None,
+            stream_preset: None,
+            container: None,
+            duration_ms: None,
+            quality_status: None,
+            final_diagnostics: None,
+            layout: crate::protocol::default_layout_settings(),
+            sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
+                screen_id: None,
+                window_id: None,
+                camera_id: None,
+                microphone_id: None,
+                test_pattern: true,
+            },
+            health_events: vec![],
+            session_logs: vec![],
+            ai_artifacts: vec![],
+            comment_count: 0,
+            derived_from_session_id: None,
+            source_title: None,
+            processing_kind: None,
+            clean_cut_of_session_id: None,
+            clean_cut_mode: None,
+            finalization_state: None,
+            finalization_error: None,
+        }];
+
+        let bundle = build_support_bundle(input).unwrap();
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains(&title_key), "session title leaked key");
+        assert!(!text.contains(&device_key), "device field leaked key");
+    }
+
+    /// Plan 285 S1: shapeless keys (no recognizable prefix) are scrubbed by
+    /// exact value, plain, JSON-escaped, and URL-encoded, across every section
+    /// and the finished JSON file; values shorter than 8 bytes and ordinary
+    /// text remain intact.
+    #[test]
+    fn support_bundle_redacts_shapeless_known_secrets_plain_url_and_json_escaped() {
+        let shapeless = invented_key("", "no+prefix/value=01");
+        let with_quote = format!(r#"quoted"part\{}"#, invented_key("", "esc01"));
+        let url_upper = percent_encode_secret(&shapeless, true);
+        let url_lower = percent_encode_secret(&shapeless, false);
+        assert_ne!(shapeless, url_upper);
+        assert_ne!(url_upper, url_lower);
+
+        let mut input = minimal_input(None);
+        input.known_secrets = vec!["short7!".to_string(), shapeless.clone(), with_quote.clone()];
+        input.logs = vec![
+            BackendLogEvent {
+                level: "warn".to_string(),
+                message: format!(
+                    r#"plain="{shapeless}" upper={url_upper} lower={url_lower} quoted={with_quote}"#
+                ),
+                timestamp: "2026-12-28T10:00:00Z".to_string(),
+            },
+            BackendLogEvent {
+                level: "info".to_string(),
+                message: "ordinary short7! token status sk_id ok".to_string(),
+                timestamp: "2026-12-28T10:00:01Z".to_string(),
+            },
+        ];
+        input.last_audio_meter = Some(AudioMeterSampleSnapshot {
+            microphone_id: Some(format!("mic:{shapeless}")),
+            result: crate::protocol::AudioMeterResult {
+                status: crate::protocol::AudioMeterStatus::NoFrames,
+                level: None,
+                peak_db: None,
+                mean_db: None,
+                message: Some(format!("echoed {url_upper}")),
+            },
+            sampled_at: "2026-12-28T10:00:02Z".to_string(),
+        });
+
+        let directory = std::env::temp_dir().join(format!(
+            "videorc-s1-shapeless-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        input.output_directory = Some(directory.clone());
+        let result = export_support_bundle(input).unwrap();
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        let _ = std::fs::remove_dir_all(directory);
+
+        assert!(!text.contains(&shapeless), "raw shapeless key leaked");
+        assert!(!text.contains(&url_upper), "URL-encoded (upper) key leaked");
+        assert!(!text.contains(&url_lower), "URL-encoded (lower) key leaked");
+        assert!(
+            !text.contains("invented_fixture_esc01"),
+            "JSON-escaped key leaked"
+        );
+        assert!(
+            text.contains("ordinary short7! token status sk_id ok"),
+            "short (<8) values and ordinary text must stay intact"
+        );
+        assert!(result.redaction_summary.secret_values >= 6);
+
+        // Final-pass defense in depth: even a secret placed inside a JSON key
+        // name or escaped inside raw JSON is scrubbed from the finished file.
+        let json_escaped_quote = serde_json::to_string(&with_quote).unwrap();
+        let json_escaped_inner = &json_escaped_quote[1..json_escaped_quote.len() - 1];
+        let synthetic_json = format!(
+            r#"{{"{shapeless}":"ok","nested":"{url_upper}","esc":"{json_escaped_inner}"}}"#
+        );
+        let (scrubbed, summary) =
+            scrub_finished_bundle_json(&synthetic_json, &[shapeless.clone(), with_quote.clone()]);
+        assert!(!scrubbed.contains(&shapeless));
+        assert!(!scrubbed.contains(&url_upper));
+        assert!(!scrubbed.contains("invented_fixture_esc01"));
+        assert_eq!(summary.secret_values, 3);
     }
 }
