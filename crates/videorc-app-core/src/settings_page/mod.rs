@@ -23,6 +23,7 @@
 
 pub mod about;
 pub mod agents;
+pub mod ai;
 pub mod obs_import;
 pub mod phone_firewall;
 pub mod phone_role;
