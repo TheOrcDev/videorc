@@ -1,6 +1,6 @@
 // Packs a room background's parts into the files the app ships.
 //
-//   node scripts/pack-room.mjs <parts folder> <output folder> --look daylight [--crf 22] [--still-quality 96] [--check-only]
+//   node scripts/pack-room.mjs <parts folder> <output folder> --look daylight [--crf 18] [--still-quality 96] [--check-only]
 //
 // The parts folder holds room.json, plate.png, loops/<name>/0001.png and
 // lights/<name>.png. Every rule that can be measured is measured first (a
@@ -25,7 +25,7 @@ import {
 const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    crf: { type: 'string', default: '22' },
+    crf: { type: 'string', default: '18' },
     look: { type: 'string', default: 'daylight' },
     'still-quality': { type: 'string', default: '96' },
     'check-only': { type: 'boolean', default: false }

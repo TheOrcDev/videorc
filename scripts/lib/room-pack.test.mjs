@@ -1,3 +1,8 @@
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { load } from 'js-yaml'
+import { matchesFilter } from './gpui-macos-bundle.mjs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
@@ -111,4 +116,32 @@ test('the app’s list names every file', () => {
     [...list.loops, ...list.lights].map(({ file }) => file),
     ['room-test-room-arm.mp4', 'room-test-room-carrier.mp4', 'room-test-room-evening.webp']
   )
+})
+
+test('every installer carries the whole of every room', () => {
+  const root = fileURLToPath(new URL('../..', import.meta.url))
+  const folder = 'src/renderer/src/assets/backgrounds'
+  const assets = join(root, 'apps/desktop', folder)
+  const builder = load(readFileSync(join(root, 'apps/desktop/electron-builder.yml'), 'utf8'))
+  const filters = {
+    'electron-builder.yml': builder.extraResources.find(({ from }) => from === folder).filter
+  }
+  for (const name of ['gpui-linux-package', 'gpui-macos-bundle', 'gpui-windows-bundle']) {
+    const text = readFileSync(join(root, 'scripts/lib', `${name}.mjs`), 'utf8')
+    const files = text.split(`'${folder}'`)[1].match(/files: \[([^\]]*)\]/)[1]
+    filters[name] = [...files.matchAll(/'([^']+)'/g)].map((match) => match[1])
+  }
+  const lists = readdirSync(assets).filter((name) => /^room-.*\.json$/.test(name))
+  assert.ok(lists.length > 0)
+  for (const list of lists) {
+    const room = JSON.parse(readFileSync(join(assets, list), 'utf8'))
+    const files = [list, room.still, ...[...room.loops, ...room.lights].map(({ file }) => file)]
+    for (const file of files) {
+      assert.ok(existsSync(join(assets, file)), file)
+      for (const [installer, patterns] of Object.entries(filters))
+        assert.ok(matchesFilter(file, patterns), `${installer} leaves out ${file}`)
+    }
+    const bytes = files.reduce((sum, file) => sum + statSync(join(assets, file)).size, 0)
+    assert.ok(bytes <= 10_000_000, `${list}: ${bytes} bytes`)
+  }
 })
