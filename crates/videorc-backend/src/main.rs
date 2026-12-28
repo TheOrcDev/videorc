@@ -26850,6 +26850,7 @@ mod tests {
         assert_eq!(
             web_bound,
             [
+                "ai.keys.check",
                 "cloud.allowance.refresh",
                 "cloud.archive.availability",
                 "cloud.clips.cancel",
@@ -26875,7 +26876,6 @@ mod tests {
                 "cloud.room.token.refresh",
                 "cloud.show.reconnectDestination",
                 "cloud.stage.set",
-                "ai.keys.check",
                 "discord.webhook.save",
                 "discord.webhook.sendTest",
                 "platformAccounts.youtube.selectChannel",
