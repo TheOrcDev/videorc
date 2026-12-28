@@ -843,8 +843,15 @@ fn has_youtube_counts(samples: &[ViewerSample], authors: &[(String, u64)]) -> bo
     samples.iter().any(counted) || authors.iter().any(|(key, _)| is_youtube_author(key))
 }
 
-fn has_youtube_numbers(input: &ReportInput) -> bool {
+/// `lines` counts too: the chat of a session without totals, or of a room
+/// that was live more than once, is known only from its messages.
+fn has_youtube_numbers(input: &ReportInput, lines: &[ChatLine]) -> bool {
     has_youtube_counts(&input.samples, &input.authors)
+        || lines.iter().any(|line| is_youtube_author(&line.author))
+        || input
+            .named_follows
+            .iter()
+            .any(|(platform, _)| *platform == YOUTUBE)
         || input.audience.iter().any(|entry| entry.platform == YOUTUBE)
         || input.views.iter().any(|read| read.platform == YOUTUBE)
         || matches!(
@@ -890,7 +897,9 @@ fn finish_report(
     began: DateTime<Utc>,
     counted: Option<&str>,
 ) -> anyhow::Result<StreamReport> {
-    if has_youtube_numbers(&input) && !database.youtube_numbers_allowed(began, input.ended_at)? {
+    if has_youtube_numbers(&input, &lines)
+        && !database.youtube_numbers_allowed(began, input.ended_at)?
+    {
         if let (Some(session_id), Some(totals)) = (counted, input.totals.as_mut()) {
             database.remove_youtube_support(session_id, totals)?;
         }
@@ -1728,6 +1737,66 @@ mod tests {
             assert_eq!(load(), after, "{channel}");
             database.disconnect_platform_account(Youtube).unwrap();
         }
+    }
+
+    /// Nothing but its messages says YouTube had a chat: a session without chat
+    /// totals, and a room that was live twice.
+    #[test]
+    fn a_busy_moment_of_youtubes_chat_goes_even_without_other_numbers() {
+        let database = Database::open_in_memory_for_tests();
+        connect_youtube(&database, "channel-1", "2026-11-01T00:00:00Z");
+        // A room's rows are kept under its show id.
+        for id in ["live-1", "sh_room"] {
+            crate::stream_report_email::tests_support::seed_live_session(
+                &database,
+                id,
+                "2026-11-14T18:00:00Z",
+                "2026-11-14T19:00:00Z",
+            );
+        }
+        for (interval, live_since) in [("iv_1", at(-7_200)), ("iv_2", at(0))] {
+            database
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO cloud_live_intervals (id, show_id, requested_at, live_since)
+                     VALUES (?1, 'sh_room', ?2, ?2)",
+                    params![interval, live_since.to_rfc3339()],
+                )
+                .unwrap();
+        }
+        for session in ["live-1", "sh_room"] {
+            for index in 0..24 {
+                let message: crate::live_chat::LiveChatMessage =
+                    serde_json::from_value(serde_json::json!({
+                        "id": format!("{session}:youtube:m{index}"),
+                        "providerMessageId": format!("m{index}"),
+                        "platform": "youtube", "sessionId": session,
+                        "authorId": format!("viewer-{}", index % 6),
+                        "authorName": format!("viewer-{}", index % 6),
+                        "publishedAt": at(1_200 + index).to_rfc3339(),
+                        "receivedAt": at(1_200 + index).to_rfc3339(),
+                        "messageText": "hello", "eventType": "message",
+                    }))
+                    .unwrap();
+                database.save_live_chat_message(&message).unwrap();
+            }
+        }
+        let room = IntervalReportSource {
+            show_id: "sh_room".to_string(),
+            interval_id: "iv_2".to_string(),
+            sessions: Vec::new(),
+            started_at: at(0),
+            ended_at: at(3_600),
+        };
+        let moments = || {
+            let local = load_report(&database, "live-1", "r".to_string(), vec![Youtube]);
+            let room = load_interval_report(&database, &room, "r".to_string(), vec![Youtube]);
+            [local, room].map(|report| report.unwrap().unwrap().chat_moments)
+        };
+        assert!(moments().iter().all(Option::is_some));
+        database.disconnect_platform_account(Youtube).unwrap();
+        assert_eq!(moments(), [None, None]);
     }
 
     /// What can't be split by platform goes with YouTube, and only then.

@@ -4871,6 +4871,7 @@ impl Database {
                     .saturating_sub(part.amount_micros.unsigned_abs());
             }
         }
+        tips.sort_by_key(|tip| std::cmp::Reverse(tip.amount_micros));
         platforms.retain(|platform| *platform != StreamPlatform::Youtube);
         Ok(())
     }
