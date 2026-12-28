@@ -1,0 +1,106 @@
+# Trial, never merged: the new backgrounds in the native app on a hosted Mac. Test sources only, no secrets.
+name: Trial next look on a Mac
+on:
+  push:
+    branches: [trial/next-look]
+permissions:
+  contents: read
+concurrency:
+  group: trial-next-look
+  cancel-in-progress: true
+jobs:
+  look:
+    runs-on: macos-15
+    timeout-minutes: 150
+    env:
+      VIDEORC_APP: gpui
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+      BASE: a2eab35399411e3bd7ae9b1402b5e2541e4f1cf2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 20
+      - name: The source is the release candidate, plus this trial's own files
+        run: |
+          set -euo pipefail
+          test -z "$(git diff --name-only "$BASE" HEAD -- . ':!.github/trial' ':!.github/workflows/trial-next-look.yml')"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      # A corrected driver must not cost another build.
+      - uses: actions/cache/restore@v4
+        id: built
+        with:
+          path: built
+          key: trial-next-look-a2eab3539-1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: steps.built.outputs.cache-hit != 'true'
+      - name: Line tables only
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          shared-key: rust
+          save-if: false
+      - name: The FFmpeg the app ships, and one with an H.264 encoder and RTMP for the checks
+        run: |
+          set -euo pipefail
+          zip="$RUNNER_TEMP/Videorc-0.39.14-mac-arm64.zip"
+          curl -fsSL "https://www.videorc.com/api/updates/gpui/Videorc-0.39.14-mac-arm64.zip" -o "$zip"
+          echo "8ae9a125595d8f7c2e7571834ba1bc44c415418a307843ad19effeb495d6ec30  $zip" | shasum -a 256 -c
+          ditto -x -k "$zip" "$RUNNER_TEMP/published-app"
+          mkdir -p vendor/ffmpeg
+          cp -R "$RUNNER_TEMP/published-app/Videorc.app/Contents/Resources/ffmpeg" vendor/ffmpeg/current
+          chmod +x vendor/ffmpeg/current/bin/ffmpeg vendor/ffmpeg/current/bin/ffprobe
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          {
+            echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFMPEG_PATH=$PWD/vendor/ffmpeg/current/bin/ffmpeg"
+            echo "VIDEORC_BUNDLED_FFPROBE_PATH=$PWD/vendor/ffmpeg/current/bin/ffprobe"
+          } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Build the native app with its test commands
+        if: steps.built.outputs.cache-hit != 'true'
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          mkdir -p built
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp built/
+      - uses: actions/cache/save@v4
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          path: built
+          key: trial-next-look-a2eab3539-1
+      - name: Look at the backgrounds
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          swiftc -O .github/trial/frames.swift -o "$RUNNER_TEMP/frames"
+          "$RUNNER_TEMP/frames" facts
+          # A hosted Mac sends a window no pictures once nothing on its screen moves.
+          "$RUNNER_TEMP/frames" mover & mover=$!
+          trap 'kill $mover' EXIT
+          mkdir -p "$RUNNER_TEMP/look"
+          VIDEORC_GPUI_APP_BINARY="$PWD/built/Videorc" node .github/trial/look.mjs "$RUNNER_TEMP/look"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: look
+          path: ${{ runner.temp }}/look
+          if-no-files-found: error
+          retention-days: 3
