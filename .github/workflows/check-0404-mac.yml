@@ -54,4 +54,10 @@ jobs:
           /bin/zsh scripts/check-0404/dmg-start.sh "$RUNNER_TEMP/dmg/Videorc-0.40.4-mac-arm64.dmg" 0.40.4
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
-        with: { name: dmg-start, path: '${{ runner.temp }}/dmgstart', retention-days: 14, if-no-files-found: ignore }
+        with:
+          {
+            name: dmg-start,
+            path: '${{ runner.temp }}/dmgstart',
+            retention-days: 14,
+            if-no-files-found: ignore
+          }
