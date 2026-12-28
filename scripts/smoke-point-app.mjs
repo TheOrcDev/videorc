@@ -59,6 +59,7 @@ import { waitForOwnedTcpListener } from './lib/live-control-recycle-smoke.mjs'
 import {
   POINT_PANEL,
   createSpeechOnset,
+  dimAround,
   judgeMarks,
   machineAllowance,
   marksFromFrames,
@@ -508,13 +509,15 @@ async function piecesPass() {
   log('6 "look at this" with the fast stream refused')
   const spot = { x: 0.25, y: 0.75 }
   // The service gives no times, so the place comes from the voice's own.
-  fake.state.chunkFinals.push({ text: 'Okay, so look at this', segments: [] })
+  // It answers late: the pointer must be gone before the words are known.
+  fake.state.chunkFinals.push({ text: 'Okay, so look at this', segments: [], delayMs: 1200 })
   await pointer(spot)
   await sleep(250)
   const spoken = inject(session.sessionId)
   const saidAt = Date.now()
   await sleep(POINTER_LEAVES_AFTER_SECONDS * 1000)
   await pointer(AWAY)
+  assert.equal((await ask('point.get')).marking, false, 'the piece came before the pointer left')
   await marking(true, '"look at this" to mark from a piece')
   const checks = { markAfterMs: Date.now() - saidAt }
   await spoken
@@ -951,9 +954,17 @@ async function judgeFile(
   { directory, deployWidth, boxes = true, ...options }
 ) {
   const highlights = expected.filter(({ look }) => look === 'highlight')
-  const readings = await readFrames(file, (frame) =>
-    readMark(frame, { highlights, deployWidth, boxes })
-  )
+  // How near the file came to each Highlight, should one be missing.
+  const nearest = highlights.map(() => ({ steps: 0, frame: 0 }))
+  let index = -1
+  const readings = await readFrames(file, (frame) => {
+    index += 1
+    for (const [spot, best] of nearest.entries()) {
+      const steps = dimAround(frame, highlights[spot])?.steps ?? 0
+      if (steps > best.steps) Object.assign(best, { steps, frame: index })
+    }
+    return readMark(frame, { highlights, deployWidth, boxes })
+  })
   const judged = judgeMarks(marksFromFrames(readings, { fps: FPS }), expected, options)
   const evidence = []
   for (const [index, mark] of judged.marks.entries()) {
@@ -965,6 +976,16 @@ async function judgeFile(
     `${name}: ${judged.marks.length} marks in ${readings.length} frames, ${judged.ok ? 'PASS' : 'FAIL'}`
   )
   for (const failure of judged.failures) log(`  ${failure}`)
+  if (judged.marks.filter(({ look }) => look === 'highlight').length < highlights.length) {
+    for (const [spot, { steps, frame }] of nearest.entries()) {
+      log(
+        `  nearest to ${highlights[spot].name}: ${steps.toFixed(2)} of its edge, picture ${frame}`
+      )
+      const png = join(directory, `${name}-nearest-${spot + 1}.png`)
+      await saveFramePng(file, frame / FPS, png, { ffmpegPath })
+      evidence.push(png)
+    }
+  }
   return { ...judged, file, frames: readings.length, evidence }
 }
 

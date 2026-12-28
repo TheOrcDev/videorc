@@ -20,8 +20,13 @@ export const DIM_KEEPS = 1 - 102 / 255
 export const POINT_GATE = Object.freeze({
   /** How far a mark may be from its spot, as a share of the canvas (plan 274 S1). */
   maxOffset: 0.03,
-  /** Share of the ring's outline that must be in the accent colour. */
+  /** Share of a box's outline that must be in the accent colour. */
   minRingCoverage: 0.7,
+  /**
+   * The same for the circle, which reads as whole in every file so far. The
+   * test pattern's yellow clock digits reach 0.71 in the vertical picture.
+   */
+  minCircleCoverage: 0.85,
   /** Fewer accent pixels than this share of a whole ring is no ring. */
   minRingPixels: 0.35,
   /** The dim outside a Highlight, as light kept, and how far off it may be. */
@@ -268,7 +273,7 @@ export function findRing(frame, gate = POINT_GATE, { boxes = true } = {}) {
     }
     // A filled spot is no ring: inside the stroke the picture shows.
     const hollow = ringCoverage(frame, best.x, best.y, radius * 0.7) < 0.3
-    if (hollow && best.coverage >= gate.minRingCoverage) {
+    if (hollow && best.coverage >= gate.minCircleCoverage) {
       return {
         kind: 'circle',
         x: best.x / width,
@@ -336,6 +341,15 @@ export function dimAround(frame, { x, y, size }, gate = POINT_GATE) {
     top: (along) => [cx + along * halfWidth, cy - halfHeight, 0, -1],
     bottom: (along) => [cx + along * halfWidth, cy + halfHeight, 0, 1]
   }
+  // A named thing's own letters start right behind its edge, so there the
+  // brightest pixel on the way in is what the picture shows around them.
+  const insideLight = (ex, ey, dx, dy) => {
+    if (!size) return lightAt(frame, ex - dx * inner, ey - dy * inner)
+    let light = null
+    for (let depth = 0; depth <= inner; depth += 1)
+      light = Math.max(light ?? 0, lightAt(frame, ex - dx * depth, ey - dy * depth) ?? 0)
+    return light
+  }
   const sides = {}
   let pairs = 0
   let dimmed = 0
@@ -343,7 +357,7 @@ export function dimAround(frame, { x, y, size }, gate = POINT_GATE) {
     const kept = []
     for (let step = 0; step < EDGE_SAMPLES; step += 1) {
       const [ex, ey, dx, dy] = edge(-0.7 + (1.4 * step) / (EDGE_SAMPLES - 1))
-      const inside = lightAt(frame, ex - dx * inner, ey - dy * inner)
+      const inside = insideLight(ex, ey, dx, dy)
       const outside = lightAt(frame, ex + dx * reach, ey + dy * reach)
       // Past the canvas edge there is nothing to dim.
       if (!inside || outside === null) continue

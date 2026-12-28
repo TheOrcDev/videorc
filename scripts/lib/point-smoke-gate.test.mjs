@@ -77,8 +77,10 @@ test('a ring is found where it is, beside a yellow block and stray pixels', () =
   assert.ok(Math.abs(found.x - 0.25) < 0.005 && Math.abs(found.y - 0.75) < 0.005)
 })
 
-test('no ring, half a ring and an accent slab are no ring', () => {
+test('no ring, most of a ring and an accent slab are no ring', () => {
   assert.equal(findRing(picture()), null)
+  // Clock digits of the test pattern came to 0.71 of a circle on a hosted Mac.
+  assert.equal(findRing(picture(ringAt(0.5, 0.5, 0.78)), undefined, { boxes: false }), null)
   assert.equal(findRing(picture(ringAt(0.5, 0.5, 0.5))), null)
   assert.equal(
     findRing(picture((x, y) => (Math.hypot(x - 300, y - 300) < 60 ? RING_ACCENT : null)))?.kind,
@@ -117,6 +119,22 @@ test('a highlight dims all four sides, only where it is', () => {
     x: 0.7,
     y: 0.6
   })
+})
+
+test('a highlight around words is found though their letters fill it', () => {
+  const spot = POINT_PANEL.error
+  const [halfWidth, halfHeight] = [(spot.size.w * WIDTH) / 2, (spot.size.h * HEIGHT) / 2]
+  // Point leaves 12 pixels around the words at 1080p: 6 here. The letters are
+  // darker than the dimmed page around the box.
+  const words = (keeps) => (x, y) => {
+    const [dx, dy] = [Math.abs(x - spot.x * WIDTH), Math.abs(y - spot.y * HEIGHT)]
+    if (dx <= halfWidth - 6 && dy <= halfHeight - 6 && x % 6 < 4) return [200, 48, 40]
+    const page = [240, 241, 243]
+    return dx <= halfWidth && dy <= halfHeight ? page : page.map((channel) => channel * keeps)
+  }
+  assert.ok(isHighlight(dimAround(picture(words(0.6)), spot)))
+  assert.equal(isHighlight(dimAround(picture(words(1)), spot)), false)
+  assert.equal(isHighlight(dimAround(picture(words(0.8)), spot)), false)
 })
 
 test('the test pattern moving through a mark changes nothing', () => {
