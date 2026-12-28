@@ -12,6 +12,7 @@ pub(crate) mod a11y_disabled;
 pub mod account_menu;
 pub mod accounts;
 pub mod agent_library;
+pub mod ai_keys;
 pub mod args;
 pub mod backend_events;
 pub mod bridge;
