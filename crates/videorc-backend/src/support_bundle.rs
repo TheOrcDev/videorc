@@ -941,18 +941,66 @@ fn form_encode_secret(secret: &str, uppercase: bool) -> String {
     out
 }
 
-/// Last pass over the finished JSON written to disk (plan 285 S1): scrubs any
-/// known secret value (plain, JSON-escaped, or URL-encoded) and any remaining
-/// inline secret shapes anywhere in the serialized output.
+fn scrub_json_value_strings_and_keys(
+    value: &mut Value,
+    known_needles: &[String],
+    summary: &mut SupportBundleRedactionSummary,
+) {
+    match value {
+        Value::String(text) => {
+            if let Some(updated) = redact_inline_sensitive_text(text, known_needles, summary) {
+                *text = updated;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_value_strings_and_keys(item, known_needles, summary);
+            }
+        }
+        Value::Object(map) => {
+            let entries = std::mem::take(map);
+            for (key, mut entry_value) in entries {
+                let scrubbed_key =
+                    redact_inline_sensitive_text(&key, known_needles, summary).unwrap_or(key);
+                scrub_json_value_strings_and_keys(&mut entry_value, known_needles, summary);
+                map.insert(scrubbed_key, entry_value);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Last pass over the finished JSON written to disk (plan 285 S1): runs all
+/// shape and known-secret rules on the parsed JSON string-by-string and
+/// key-by-key so shape rules can never break JSON syntax, re-serializes, and
+/// then runs a final raw-text sweep for known secrets only.
 fn scrub_finished_bundle_json(
     json: &str,
     known_secrets: &[String],
 ) -> (String, SupportBundleRedactionSummary) {
     let mut summary = SupportBundleRedactionSummary::default();
     let needles = known_secret_needles(known_secrets);
-    let scrubbed = redact_inline_sensitive_text(json, &needles, &mut summary)
-        .unwrap_or_else(|| json.to_string());
-    (scrubbed, summary)
+    let mut current = if let Ok(mut parsed) = serde_json::from_str::<Value>(json) {
+        scrub_json_value_strings_and_keys(&mut parsed, &needles, &mut summary);
+        serde_json::to_string_pretty(&parsed).unwrap_or_else(|_| json.to_string())
+    } else {
+        json.to_string()
+    };
+
+    for needle in &needles {
+        // Only replace needles that are valid JSON string fragments so the raw
+        // sweep can never break JSON quotes or escapes.
+        if serde_json::from_str::<String>(&format!("\"{needle}\"")).is_err() {
+            continue;
+        }
+        let hits = current.matches(needle.as_str()).count();
+        if hits > 0 {
+            current = current.replace(needle.as_str(), SECRET_REDACTION);
+            summary.secret_values += hits as u32;
+        }
+    }
+
+    (current, summary)
 }
 
 fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
@@ -2537,6 +2585,15 @@ mod tests {
             "Authorization: Basic RkFLRUJBU0lD",
             "locale sk-SK, sk-SK.utf8, task-12345, Bearer of news",
             "GET https://example.test/watch?v=abc&t=10 200",
+            "relay stream_key=",
+            r#"relay stream_key=""#,
+            "api_key='",
+            r#"x api_key="FAKEunclosed1"#,
+            "api_key='FAKEunclosed2",
+            r#"stream_key="""#,
+            r#"err: {"m":"api_key="}"#,
+            "api_key='' next",
+            r"C:\api_key=\",
         ];
         let mut input = minimal_input(None);
         input.known_secrets = vec![known_query.clone()];
@@ -2579,9 +2636,22 @@ mod tests {
             "RkFLRUJBU0lD",
             known_query.as_str(),
             "OTHERfake99",
+            "FAKEunclosed1",
+            "FAKEunclosed2",
         ] {
             assert!(!text.contains(forbidden), "bundle leaked {forbidden:?}");
         }
+
+        // Trailing key= / quote cases must survive as valid JSON strings.
+        let messages: Vec<&str> = parsed["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["message"].as_str())
+            .collect();
+        assert!(messages.contains(&"relay stream_key="));
+        assert!(messages.contains(&r#"relay stream_key=""#));
+        assert!(messages.contains(&"api_key='"));
 
         // Ordinary text stays intact.
         assert!(text.contains("locale sk-SK, sk-SK.utf8, task-12345, Bearer of news"));
