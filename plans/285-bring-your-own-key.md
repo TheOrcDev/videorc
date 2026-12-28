@@ -160,6 +160,9 @@ goes one step further. That older decision stays for everything else.
   behind; and it dismisses the keyring's own question. It must unlock as `read()`
   does, answer the question, and fail when any match is left. The availability
   probe also has to run again on Save, Check and Remove, not only at start.
+- The Linux client sends the key to the keyring unencrypted over the session bus
+  ("plain" session), where the user's own programs could listen. S1 moves it to the
+  encrypted session the Secret Service offers.
 
 ### Where the key must never appear
 
@@ -361,7 +364,9 @@ approved, with the privacy policy saying so: our compliance answer is updated
 **before** this ships.
 
 **S5. The rest of Sidekick.** Listening and voice commands on the same key's
-speech stream, greetings, the planner, memory. _Done:_ `smoke:buddy-act` on the
+speech stream, greetings, the planner, memory. With captions off, listening uses
+cheap 3 s pieces today; on an own key it opens a stream of its own, which costs
+the person as much as captions do, so the switch says that before it turns on. _Done:_ `smoke:buddy-act` on the
 fake.
 
 **S6. More keys.** Anthropic, Gemini and xAI for text (Gemini
@@ -430,12 +435,12 @@ the graphics chip. Off by itself when Videorc drops frames.
 
 On the Live page, each with choices and a recommendation:
 
-1. What first: captions, Sidekick, or both together? Recommended: captions.
-2. Which companies first? Recommended: Deepgram and Soniox for captions, OpenAI
+1. (`Q3447`) What first: captions, Sidekick, or both together? Recommended: captions.
+2. (`Q3448`) Which companies first? Recommended: Deepgram and Soniox for captions, OpenAI
    and OpenRouter for Sidekick, the rest after that.
-3. Free, part of Premium, or a separate plan? Recommended: free.
-4. A model on your own computer? Recommended: yes, later, Sidekick only.
-5. May Point hear through your own key? Today's decision (Grok through our
+3. (`Q3449`) Free, part of Premium, or a separate plan? Recommended: free.
+4. (`Q3450`) A model on your own computer? Recommended: yes, later, Sidekick only.
+5. (`Q3451`) May Point hear through your own key? Today's decision (Grok through our
    cloud) stands until the owner changes it. Recommended: keep it for now; Point by
    voice then pauses while captions run on an own key.
 
