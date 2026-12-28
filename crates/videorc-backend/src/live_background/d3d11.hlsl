@@ -49,12 +49,10 @@ float sq(float x) { return x * x; }
 // The GLSL's `pcg` and `unit` (Side Rays, Line Waves, Beams, Color Bends, Ghost
 // Fibers): PCG over whole numbers, then the top 24 bits as a value in [0, 1), the
 // same bits on every GPU and API (#987, #1077).
-uint livePcg(uint v)
-{
-    uint state = v * 747796405u + 2891336453u;
-    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
-}
+uint pcgStep(uint v) { return v * 747796405u + 2891336453u; }
+uint pcgWord(uint state) { return ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u; }
+uint pcgLast(uint word) { return (word >> 22u) ^ word; }
+uint livePcg(uint v) { return pcgLast(pcgWord(pcgStep(v))); }
 float liveUnit(uint h) { return float(h >> 8u) * (1.0 / 16777216.0); }
 float2 flipUv(float2 uv) { return float2(uv.x, 1.0 - uv.y); }
 
@@ -73,13 +71,14 @@ float2 hermite2(float2 edge0, float2 edge1, float2 x)
 
 static const float LIVE_PI = 3.141592653589793;
 
-// The number of a cell of the plane, which `pcg` then mixes. A step to the
-// right or up adds 2^32 divided by the golden ratio or by the root of two.
-static const uint CELL_STEP_X = 2654435769u;
-static const uint CELL_STEP_Y = 3037000499u;
-uint cellNumber(float2 cell)
+// A cell of the plane after PCG's first step. A step to the right or up adds
+// 2^32 divided by the golden ratio or by the root of two, times that step's
+// factor: neighbours cost one addition each.
+static const uint CELL_X = 3729788621u;
+static const uint CELL_Y = 3231885327u;
+uint cellState(float2 cell, uint seed)
 {
-    return uint(int(cell.x)) * CELL_STEP_X + uint(int(cell.y)) * CELL_STEP_Y;
+    return uint(int(cell.x)) * CELL_X + uint(int(cell.y)) * CELL_Y + pcgStep(seed);
 }
 
 /**
@@ -91,10 +90,10 @@ float valueNoise(float2 p, uint seed)
     float2 cell = floor(p);
     float2 f = p - cell;
     float2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-    uint at = cellNumber(cell) + seed;
-    float below = lerp(liveUnit(livePcg(at)), liveUnit(livePcg(at + CELL_STEP_X)), w.x);
-    float above = lerp(liveUnit(livePcg(at + CELL_STEP_Y)), liveUnit(livePcg(at + CELL_STEP_X + CELL_STEP_Y)), w.x);
-    return lerp(below, above, w.y);
+    uint at = cellState(cell, seed);
+    float below = lerp(float(pcgWord(at)), float(pcgWord(at + CELL_X)), w.x);
+    float above = lerp(float(pcgWord(at + CELL_Y)), float(pcgWord(at + CELL_X + CELL_Y)), w.x);
+    return lerp(below, above, w.y) * (1.0 / 4294967296.0);
 }
 
 float ditherGrain(float2 fragCoord)
@@ -204,12 +203,12 @@ float motes(float2 p, float cell, float t, float seed)
     float2 grid = p / cell;
     float2 id = floor(grid);
     float2 f = grid - id;
-    uint dice = livePcg(cellNumber(id) + uint(seed));
+    uint dice = pcgLast(pcgWord(cellState(id, uint(seed))));
     float h = liveUnit(dice);
     uint place = livePcg(dice);
     float2 center = 0.25 + 0.5 * float2(uint2(place & 65535u, place >> 16u)) / 65536.0;
     center += 0.1 * float2(sin(t * 0.7 + h * 31.0), cos(t * 0.6 + h * 23.0));
-    float size = lerp(0.035, 0.09, liveUnit(livePcg(place)));
+    float size = lerp(0.035, 0.09, liveUnit(pcgWord(pcgStep(place))));
     float edge = length(fwidth(grid)) * 0.7;
     float twinkle = 0.55 + 0.45 * sin(t * 1.9 + h * 41.0);
     float mote = (1.0 - smoothstep(size - edge, size + edge, length(f - center))) * twinkle;
@@ -333,7 +332,7 @@ float4 LineWavesPs(LiveVsOutput input) : SV_Target
     float cover = saturate(min(dist + width * 0.5, 0.5) - max(dist - width * 0.5, -0.5));
     cover = lerp(cover, min(width * fw, 1.0), crowd);
     float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
-    float threadShade = lerp(1.0, 0.55 + 0.45 * liveUnit(livePcg(uint(int(floor(phi + 0.5))))), 0.45 * (1.0 - crowd));
+    float threadShade = lerp(1.0, 0.55 + 0.45 / 4294967296.0 * float(pcgWord(pcgStep(uint(int(floor(phi + 0.5)))))), 0.45 * (1.0 - crowd));
     float span = 0.5 * sqrt(aspect * aspect + 1.0);
     float sweep = span + 0.6;
     float reveal = 1.0 - smoothstep(sweep - 0.6, sweep, p.x);
