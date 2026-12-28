@@ -13,7 +13,6 @@ use videorc_protocol::ai_keys::{
 };
 
 pub mod copy {
-    pub const TAB: &str = "AI";
     pub const KEYS: &str = "Your keys";
     pub const KEYS_DESCRIPTION: &str = "Free, without Premium. Your computer talks to the company directly. Keys are kept on this computer, and Videorc never shows them again.";
     pub const RECOMMENDED: &str = "Recommended";
@@ -33,6 +32,20 @@ pub mod copy {
     pub const CANCEL: &str = "Cancel";
     pub const SAVE: &str = "Save and check";
     pub const REMOVE_CONFIRM: &str = "Remove key";
+    pub const OPEN_BILLING: &str = "Open Neon billing";
+    pub const USES: &str = "What uses them";
+    pub const USES_DESCRIPTION: &str = "Choose who answers each feature.";
+    pub const VIDEORC_CLOUD: &str = "Videorc's cloud";
+}
+
+/// Neon's own site; the person finds Billing there.
+pub const NEON_CONSOLE_URL: &str = "https://console.neon.tech";
+
+/// The features that will run on an own key. The choice comes with the first
+/// of them; until then the page says so instead of offering a dead control.
+pub fn uses() -> [(&'static str, &'static str); 2] {
+    const NOT_YET: &str = "Your own key isn't connected to this yet.";
+    [("Live captions", NOT_YET), ("Sidekick", NOT_YET)]
 }
 
 /// Whether the tab may be shown at all.
