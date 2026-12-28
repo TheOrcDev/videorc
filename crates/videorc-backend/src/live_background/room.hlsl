@@ -52,7 +52,9 @@ float4 RoomPs(LiveVsOutput input) : SV_Target
         float2 nearEdge = float2(place.x <= 0.0 ? ROOM_BLEND : inside.x, place.y <= 0.0 ? ROOM_BLEND : inside.y);
         float2 farEdge = float2(place.x + place.z >= size.x ? ROOM_BLEND : beyond.x, place.y + place.w >= size.y ? ROOM_BLEND : beyond.y);
         float share = saturate(min(min(nearEdge.x, nearEdge.y), min(farEdge.x, farEdge.y)) / ROOM_BLEND);
-        float start = i < 4 ? u[8][i] : u[9][i - 4];
+        // Never `i < 4 ? … : …`: HLSL reads both sides, one of them outside.
+        uint film = uint(i);
+        float start = u[8 + (film >> 2)][film & 3];
         // One pixel inside its own film, so that no neighbour shines in.
         float2 texel = clamp(inside, 1.0, place.zw - 1.0);
         c = lerp(c, roomFilm(float2(start, 0.0) + texel), share);

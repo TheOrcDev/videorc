@@ -1291,33 +1291,13 @@ impl GlState {
         let scene = &frame.scene;
         let (width, height) = scene.room.strip_size();
         unsafe {
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             if self
                 .room
                 .as_ref()
                 .is_none_or(|held| !Arc::ptr_eq(&held.scene, scene))
             {
                 self.drop_room(gl);
-                let still = &scene.still;
-                let mut lights = Vec::with_capacity(scene.lights.len());
-                let mut bytes = still.rgba.len() as u64 * 4 / 3 + scene.room.strip_bytes() as u64;
-                for light in &scene.lights {
-                    bytes += light.rgba.len() as u64;
-                    let pixels = Some(&light.rgba[..]);
-                    lights.push(picture(gl, RGBA, light.size, pixels, false).map_err(failed)?);
-                }
-                self.room = Some(RoomTextures {
-                    still: picture(gl, RGBA, still.size, Some(&still.rgba), true)
-                        .map_err(failed)?,
-                    strip: [
-                        picture(gl, ONE, (width, height), None, false).map_err(failed)?,
-                        picture(gl, TWO, (width / 2, height / 2), None, false).map_err(failed)?,
-                    ],
-                    scene: Arc::clone(scene),
-                    number: None,
-                    lights,
-                    bytes,
-                });
+                self.room = Some(room_textures(gl, scene).map_err(failed)?);
             }
             let key = ProgramKey::Pass(LivePass::Room);
             let (program, u) = {
@@ -1331,6 +1311,7 @@ impl GlState {
                 && held.number != Some(strip.number)
             {
                 let (bright, colours) = strip.nv12.split_at(width as usize * height as usize);
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
                 for (texture, format, size, bytes) in [
                     (held.strip[0], glow::RED, (width, height), bright),
                     (held.strip[1], glow::RG, (width / 2, height / 2), colours),
@@ -1348,9 +1329,9 @@ impl GlState {
                         glow::PixelUnpackData::Slice(Some(bytes)),
                     );
                 }
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
                 held.number = Some(strip.number);
             }
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             let numbers = frame.uniforms(request.look, request.view, request.phase, request.dim);
             let flat: Vec<f32> = numbers.iter().flatten().copied().collect();
             let target = &self.targets["frame"];
@@ -1894,6 +1875,46 @@ const RGBA: PictureKind = (glow::RGBA8, glow::RGBA);
 const ONE: PictureKind = (glow::R8, glow::RED);
 const TWO: PictureKind = (glow::RG8, glow::RG);
 
+/// All of a room's textures, or none: what was made before a failure goes.
+unsafe fn room_textures(
+    gl: &glow::Context,
+    scene: &Arc<RoomScene>,
+) -> Result<RoomTextures, String> {
+    let (width, height) = scene.room.strip_size();
+    let still = &scene.still;
+    let mut wanted = vec![
+        (RGBA, still.size, Some(&still.rgba[..]), true),
+        (ONE, (width, height), None, false),
+        (TWO, (width / 2, height / 2), None, false),
+    ];
+    let mut bytes = still.rgba.len() as u64 * 4 / 3 + scene.room.strip_bytes() as u64;
+    for light in &scene.lights {
+        bytes += light.rgba.len() as u64;
+        wanted.push((RGBA, light.size, Some(&light.rgba[..]), false));
+    }
+    let mut made = Vec::with_capacity(wanted.len());
+    for (kind, size, pixels, smaller) in wanted {
+        match unsafe { picture(gl, kind, size, pixels, smaller) } {
+            Ok(texture) => made.push(texture),
+            Err(error) => {
+                for texture in made {
+                    unsafe { gl.delete_texture(texture) };
+                }
+                return Err(error);
+            }
+        }
+    }
+    let lights = made.split_off(3);
+    Ok(RoomTextures {
+        still: made[0],
+        strip: [made[1], made[2]],
+        scene: Arc::clone(scene),
+        number: None,
+        lights,
+        bytes,
+    })
+}
+
 /// A picture to read from, smooth between its pixels; `smaller` adds the
 /// smaller copies a view below the picture's own size reads.
 unsafe fn picture(
@@ -1904,6 +1925,14 @@ unsafe fn picture(
     smaller: bool,
 ) -> Result<glow::Texture, String> {
     unsafe {
+        // The chip refuses a size it can't hold without a word, and the
+        // texture stays black.
+        let most = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).max(0) as u32;
+        if size.0 > most || size.1 > most {
+            return Err(format!("{}x{} is more than {most}", size.0, size.1));
+        }
+        // An older mark is not this picture's.
+        gl.get_error();
         let texture = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_image_2d(
@@ -1932,6 +1961,14 @@ unsafe fn picture(
         }
         if smaller {
             gl.generate_mipmap(glow::TEXTURE_2D);
+        }
+        let error = gl.get_error();
+        if error != glow::NO_ERROR {
+            gl.delete_texture(texture);
+            return Err(format!(
+                "a {}x{} picture: GL error {error:#x}",
+                size.0, size.1
+            ));
         }
         Ok(texture)
     }

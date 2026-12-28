@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use super::looks::{LiveLook, Uniforms, uniforms};
+use crate::process_job::spawn_owned_std;
 use crate::protocol::LiveBackgroundId;
 
 /// The room a background is, by the name its files carry; `None` for every
@@ -55,8 +56,11 @@ const CATCH_UP: u64 = 8;
 /// A decoder that ends is started again this often in a row.
 const RESTARTS: u32 = 3;
 const RESTART_WAIT: Duration = Duration::from_secs(2);
+/// Pictures a decoder gives before its end counts as a new fault: a minute,
+/// longer than any film, so that a film broken in the middle ends too.
+const HEALTHY: u64 = 60 * 30;
 /// The widest strip every graphics chip we support takes.
-const MAX_STRIP_WIDTH: u32 = 4096;
+const MAX_STRIP: u32 = 4096;
 
 /// `room-<name>.json`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -124,7 +128,8 @@ impl Room {
         if self.loops.is_empty()
             || self.loops.len() > MAX_LOOPS
             || self.lights.len() > MAX_LIGHTS
-            || self.strip_size().0 > MAX_STRIP_WIDTH
+            || self.strip_size().0 > MAX_STRIP
+            || self.strip_size().1 > MAX_STRIP
         {
             return Err("too many or no films or lights".into());
         }
@@ -461,7 +466,7 @@ fn read_films(shared: &Shared, room: &Room, ffmpeg: &str, folder: &Path) {
             return;
         }
         // Films play round and round: an end is always a fault.
-        failures = if number > before { 1 } else { failures + 1 };
+        failures = failures_after(failures, number - before);
         if failures > RESTARTS {
             tracing::warn!("room films: FFmpeg gives no pictures, the room stands still");
             return;
@@ -472,8 +477,16 @@ fn read_films(shared: &Shared, room: &Room, ffmpeg: &str, folder: &Path) {
     }
 }
 
+fn failures_after(failures: u32, pictures: u64) -> u32 {
+    if pictures >= HEALTHY { 1 } else { failures + 1 }
+}
+
 fn read_decoder(shared: &Shared, room: &Room, ffmpeg: &str, folder: &Path, number: &mut u64) {
-    let mut child = match room.decoder(ffmpeg, folder).spawn() {
+    // The room may have gone while its pictures were read.
+    if shared.lock().stopped {
+        return;
+    }
+    let mut child = match spawn_owned_std(&mut room.decoder(ffmpeg, folder)) {
         Ok(child) => child,
         Err(error) => {
             tracing::warn!("room films: FFmpeg did not start: {error}");
@@ -518,7 +531,10 @@ fn next_buffer(shared: &Shared, bytes: usize) -> Option<Vec<u8>> {
     if shelf.stopped {
         return None;
     }
-    Some(shelf.spare.pop().unwrap_or_else(|| vec![0; bytes]))
+    let spare = shelf.spare.pop();
+    // A new one is made without the lock: a tick may be asking.
+    drop(shelf);
+    Some(spare.unwrap_or_else(|| vec![0; bytes]))
 }
 
 fn end_decoder(shared: &Shared) {
@@ -672,6 +688,26 @@ mod tests {
             assert!(LIST.contains(from), "{from}");
             assert!(Room::parse(&LIST.replacen(from, to, 1)).is_err(), "{to}");
         }
+    }
+
+    #[test]
+    fn a_strip_is_never_higher_than_a_picture_may_be() {
+        let high =
+            LIST.replacen("[1920,1080]", "[1920,9000]", 1)
+                .replacen("\"h\":624", "\"h\":8000", 1);
+        assert!(Room::parse(&high).is_err());
+    }
+
+    #[test]
+    fn a_film_that_breaks_in_the_middle_ends_the_tries() {
+        // It gives 20 s of pictures each time, then FFmpeg ends.
+        let mut failures = 0;
+        for _ in 0..=RESTARTS {
+            failures = failures_after(failures, 600);
+        }
+        assert!(failures > RESTARTS);
+        // After a long healthy run an end is the first fault again.
+        assert_eq!(failures_after(RESTARTS, HEALTHY), 1);
     }
 
     #[test]

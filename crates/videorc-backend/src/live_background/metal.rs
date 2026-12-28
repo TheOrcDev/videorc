@@ -478,7 +478,9 @@ impl LiveBackgroundMetalRenderer {
             return None;
         }
         let Ok(room) = input.room_frame() else {
-            // The room's files are still being read: the poster.
+            // The room's files are still being read, or can't be: the poster,
+            // and nothing kept of the background before.
+            self.drop_targets();
             self.report_status(input.status(LiveBackgroundRendering::Still, None, p95));
             return None;
         };

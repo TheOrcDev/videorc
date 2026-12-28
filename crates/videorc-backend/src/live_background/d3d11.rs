@@ -570,7 +570,9 @@ impl LiveBackgroundD3d11Renderer {
             return self.draw_still(frame_size, poster);
         }
         let Ok(room) = input.room_frame() else {
-            // The room's files are still being read: the poster.
+            // The room's files are still being read, or can't be: the poster,
+            // and nothing kept of the background before.
+            self.drop_targets();
             self.report_status(input.status(LiveBackgroundRendering::Still, None, p95));
             return self.draw_still(frame_size, poster);
         };
@@ -1334,7 +1336,9 @@ impl LiveBackgroundD3d11Renderer {
     /// for every other background nothing is held.
     fn ensure_room(&mut self, room: Option<&RoomFrame>) -> Result<(), DrawError> {
         let Some(room) = room else {
-            self.room = None;
+            if self.room.take().is_some() {
+                self.report_resources();
+            }
             return Ok(());
         };
         let scene = &room.scene;
