@@ -2308,6 +2308,7 @@ mod tests {
             LiveBackgroundId::PixelValley,
             LiveBackgroundId::RainyWindow,
             LiveBackgroundId::Canyon,
+            LiveBackgroundId::Cloudbank,
             LiveBackgroundId::Frost,
         ] {
             for look in looks(id) {

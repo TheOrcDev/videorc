@@ -31,10 +31,14 @@ const vec2 BODY = vec2(512.0, 256.0);
 /** The picture that a frame reads: the shape, the light in it and the billows. */
 const vec2 VOLUME = vec2(1536.0, 512.0);
 
+/** The shape of the whole picture; `frame()` is that of the drawing, and a map has another one. */
+vec2 view() { return u[1].xy / min(u[1].x, u[1].y); }
+
 float eyeLine() { return u[3].y; }
 vec3 lookOf(vec2 uv) { return normalize(vec3((uv - vec2(0.5, eyeLine())) * frame(), LENS)); }
-vec3 sunWay() {
-  vec2 at = (u[4].xy - vec2(0.5, eyeLine())) * frame();
+/** The way to the sun, for a picture of that shape. */
+vec3 sunWay(vec2 shape) {
+  vec2 at = (u[4].xy - vec2(0.5, eyeLine())) * shape;
   return normalize(vec3(at.x, min(at.y, 0.12), mix(-0.6, LENS, u[4].z)));
 }
 
@@ -65,9 +69,6 @@ const vec2 ROOF = vec2(3072.0, 768.0);
 vec4 leafOf(float level) {
   return level < 0.5 ? vec4(0.0, 0.0, 1024.0, 512.0) : level < 1.5 ? vec4(0.0, 512.0, 512.0, 256.0) : vec4(512.0, 512.0, 256.0, 256.0);
 }
-
-/** The shape of the whole picture; `frame()` is that of the drawing, and a map has another one. */
-vec2 view() { return u[1].xy / min(u[1].x, u[1].y); }
 
 /** The slant of the maps. A look that is steeper or flatter than its map meets a little of what a map can't hold. */
 float slant() { return 0.7 * LENS / ((1.0 - eyeLine()) * view().y); }
@@ -131,13 +132,14 @@ vec2 rawBump(vec3 p) { return bumps(t0, p, vec2(0.0), vec2(512.0)); }
 
 /**
  * Two distances as one, without a crease. Closer to each other than `reach`,
- * the smaller one is lowered by `reach * (u^2 + u^3) / 10`, where `u` falls from
- * 1 at the crease to 0 at `reach`. Its slope is a half at the crease, so what
- * comes from both sides meets there in one direction, and 0 at the far end.
+ * the smaller one is lowered by `reach * (close^2 + close^3) / 10`, where
+ * `close` falls from 1 at the crease to 0 at `reach`. Its slope is a half at the
+ * crease, so what comes from both sides meets there in one direction, and 0 at
+ * the far end.
  */
 float joined(float a, float b, float reach) {
-  float u = 1.0 - min(abs(b - a) / reach, 1.0);
-  float lowered = 0.1 * reach * u * u * (1.0 + u);
+  float close = 1.0 - min(abs(b - a) / reach, 1.0);
+  float lowered = 0.1 * reach * close * close * (1.0 + close);
   return min(a, b) - lowered;
 }
 
@@ -225,10 +227,16 @@ void main() {
     outColor = textureLod(t1, (at + 0.5) / 512.0, 0.0);
     return;
   }
+  if (at.y >= BODY.y) {
+    outColor = vec4(0.0);
+    return;
+  }
   vec3 p = placeOf(at);
   vec3 after = p + vec3(0.0, 1.0 / (FLOORS - 1.0), 0.0);
   // The layer is kept upside down: its towers hang from the sky.
-  vec3 way = sunWay() * vec3(1.0, -1.0, 1.0);
+  // Its light comes from further aside than the sun is drawn, the same for each shape of picture: so more of
+  // the undersides is lit.
+  vec3 way = sunWay(vec2(3.0, 1.0)) * vec3(1.0, -1.0, 1.0);
   outColor = vec4(crossed(p, way, 0.05, 0.02), crossed(after, way, 0.05, 0.02), open(p), open(after));
 }
 
@@ -296,8 +304,7 @@ void main() {
   // The light a little inside, where the eye gets it from.
   p += way * pace * 0.006;
   found = outside(p, wide);
-  vec2 sunAt = (u[4].xy - vec2(0.5, eyeLine())) * view();
-  vec3 sun = normalize(vec3(sunAt.x, -min(sunAt.y, 0.12), mix(-0.6, LENS, u[4].z)));
+  vec3 sun = sunWay(view()) * vec3(1.0, -1.0, 1.0);
   vec2 lit = lamp(p);
   float near = 0.02 * ramp(outside(p + sun * 0.015, wide).x, 0.01, -0.02)
     + 0.03 * ramp(outside(p + sun * 0.045, wide).x, 0.01, -0.03);
@@ -438,7 +445,7 @@ vec3 shine(vec4 kept, Walk walk, float t, vec2 glow, float wide, vec3 dull) {
 
 void main() {
   vec2 uv = gl_FragCoord.xy / u[0].xy;
-  vec3 sun = sunWay();
+  vec3 sun = sunWay(view());
   vec3 ahead = lookOf(uv);
   Walk walk = walkOf(uv);
   vec3 look = walk.look;
@@ -463,7 +470,7 @@ void main() {
   // crossed: neighbours on a chip wait for each other.
   float before = t;
   float was = 1.0;
-  float gap = 1.0;
+  float gap = -1.0;
   int tries = 0;
   vec4 kept = vec4(0.0);
   for (int i = 0; i < STEPS && t <= walk.end; i++) {
@@ -487,8 +494,8 @@ void main() {
       if (tries > 7 || t - before <= 0.4 * wide) break;
     }
   }
-  // Beyond the end of the walk there is only haze.
-  vec3 light = 1.0 - exp(-1.35 * (t <= walk.end ? shine(kept, walk, t, glow, pixel * t, dull) : dull));
+  // Where a look met nothing there is only haze.
+  vec3 light = 1.0 - exp(-1.35 * (tries > 0 ? shine(kept, walk, t, glow, pixel * t, dull) : dull));
   outColor = vec4(sqrt(max(light, vec3(0.0))), 1.0);
 }
 

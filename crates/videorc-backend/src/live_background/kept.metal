@@ -405,12 +405,16 @@ constant float2 CLOUDBANK_BODY = float2(512.0, 256.0);
 /** The picture that a frame reads: the shape, the light in it and the billows. */
 constant float2 CLOUDBANK_VOLUME = float2(1536.0, 512.0);
 
+/** The shape of the whole picture; `frame()` is that of the drawing, and a map has another one. */
+inline float2 cloudbankView(constant float4* u) { return u[1].xy / min(u[1].x, u[1].y); }
+
 inline float cloudbankEyeLine(constant float4* u) { return u[3].y; }
 
 inline float3 cloudbankLookOf(float2 uv, constant float4* u) { return normalize(float3((uv - float2(0.5, cloudbankEyeLine(u))) * frame(u), CLOUDBANK_LENS)); }
 
-inline float3 cloudbankSunWay(constant float4* u) {
-  float2 at = (u[4].xy - float2(0.5, cloudbankEyeLine(u))) * frame(u);
+/** The way to the sun, for a picture of that shape. */
+inline float3 cloudbankSunWay(float2 shape, constant float4* u) {
+  float2 at = (u[4].xy - float2(0.5, cloudbankEyeLine(u))) * shape;
   return normalize(float3(at.x, min(at.y, 0.12), mix(-0.6, CLOUDBANK_LENS, u[4].z)));
 }
 
@@ -442,9 +446,6 @@ constant float2 CLOUDBANK_ROOF = float2(3072.0, 768.0);
 inline float4 cloudbankLeafOf(float level) {
   return level < 0.5 ? float4(0.0, 0.0, 1024.0, 512.0) : level < 1.5 ? float4(0.0, 512.0, 512.0, 256.0) : float4(512.0, 512.0, 256.0, 256.0);
 }
-
-/** The shape of the whole picture; `frame()` is that of the drawing, and a map has another one. */
-inline float2 cloudbankView(constant float4* u) { return u[1].xy / min(u[1].x, u[1].y); }
 
 /** The slant of the maps. A look that is steeper or flatter than its map meets a little of what a map can't hold. */
 inline float cloudbankSlant(constant float4* u) { return 0.7 * CLOUDBANK_LENS / ((1.0 - cloudbankEyeLine(u)) * cloudbankView(u).y); }
@@ -498,13 +499,14 @@ inline float2 cloudbankRawBump(float3 p, texture2d<float> t0, sampler smp) { ret
 
 /**
  * Two distances as one, without a crease. Closer to each other than `reach`,
- * the smaller one is lowered by `reach * (u^2 + u^3) / 10`, where `u` falls from
- * 1 at the crease to 0 at `reach`. Its slope is a half at the crease, so what
- * comes from both sides meets there in one direction, and 0 at the far end.
+ * the smaller one is lowered by `reach * (close^2 + close^3) / 10`, where
+ * `close` falls from 1 at the crease to 0 at `reach`. Its slope is a half at the
+ * crease, so what comes from both sides meets there in one direction, and 0 at
+ * the far end.
  */
 inline float cloudbankJoined(float a, float b, float reach) {
-  float u = 1.0 - min(abs(b - a) / reach, 1.0);
-  float lowered = 0.1 * reach * u * u * (1.0 + u);
+  float close = 1.0 - min(abs(b - a) / reach, 1.0);
+  float lowered = 0.1 * reach * close * close * (1.0 + close);
   return min(a, b) - lowered;
 }
 
@@ -587,10 +589,15 @@ inline float4 cloudbankPassVolume(float2 frag, texture2d<float> t0, texture2d<fl
     at.x -= CLOUDBANK_BODY.x;
     return t1.sample(smp, topUv((at + 0.5) / 512.0), level(0.0));
   }
+  if (at.y >= CLOUDBANK_BODY.y) {
+    return float4(0.0);
+  }
   float3 p = cloudbankPlaceOf(at);
   float3 after = p + float3(0.0, 1.0 / (CLOUDBANK_FLOORS - 1.0), 0.0);
   // The layer is kept upside down: its towers hang from the sky.
-  float3 way = cloudbankSunWay(u) * float3(1.0, -1.0, 1.0);
+  // Its light comes from further aside than the sun is drawn, the same for each shape of picture: so more of
+  // the undersides is lit.
+  float3 way = cloudbankSunWay(float2(3.0, 1.0), u) * float3(1.0, -1.0, 1.0);
   return float4(cloudbankCrossed(p, way, 0.05, 0.02, t0, smp), cloudbankCrossed(after, way, 0.05, 0.02, t0, smp), cloudbankOpen(p, t0, smp), cloudbankOpen(after, t0, smp));
 }
 
@@ -657,8 +664,7 @@ inline float4 cloudbankPassRoof(float2 frag, texture2d<float> t0, sampler smp, c
   // The light a little inside, where the eye gets it from.
   p += way * pace * 0.006;
   found = cloudbankOutside(p, wide, t0, smp, u);
-  float2 sunAt = (u[4].xy - float2(0.5, cloudbankEyeLine(u))) * cloudbankView(u);
-  float3 sun = normalize(float3(sunAt.x, -min(sunAt.y, 0.12), mix(-0.6, CLOUDBANK_LENS, u[4].z)));
+  float3 sun = cloudbankSunWay(cloudbankView(u), u) * float3(1.0, -1.0, 1.0);
   float2 lit = cloudbankLamp(p, t0, smp);
   float near = 0.02 * ramp(cloudbankOutside(p + sun * 0.015, wide, t0, smp, u).x, 0.01, -0.02)
     + 0.03 * ramp(cloudbankOutside(p + sun * 0.045, wide, t0, smp, u).x, 0.01, -0.03);
@@ -793,7 +799,7 @@ inline float3 cloudbankShine(float4 kept, CloudbankWalk walk, float t, float2 gl
 
 inline float4 cloudbankPassLook(float2 frag, texture2d<float> t0, texture2d<float> t1, sampler smp, constant float4* u) {
   float2 uv = frag / u[0].xy;
-  float3 sun = cloudbankSunWay(u);
+  float3 sun = cloudbankSunWay(cloudbankView(u), u);
   float3 ahead = cloudbankLookOf(uv, u);
   CloudbankWalk walk = cloudbankWalkOf(uv, u);
   float3 look = walk.look;
@@ -817,7 +823,7 @@ inline float4 cloudbankPassLook(float2 frag, texture2d<float> t0, texture2d<floa
   // crossed: neighbours on a chip wait for each other.
   float before = t;
   float was = 1.0;
-  float gap = 1.0;
+  float gap = -1.0;
   int tries = 0;
   float4 kept = float4(0.0);
   for (int i = 0; i < CLOUDBANK_STEPS && t <= walk.end; i++) {
@@ -841,8 +847,8 @@ inline float4 cloudbankPassLook(float2 frag, texture2d<float> t0, texture2d<floa
       if (tries > 7 || t - before <= 0.4 * wide) break;
     }
   }
-  // Beyond the end of the walk there is only haze.
-  float3 light = 1.0 - exp(-1.35 * (t <= walk.end ? cloudbankShine(kept, walk, t, glow, pixel * t, dull, u) : dull));
+  // Where a look met nothing there is only haze.
+  float3 light = 1.0 - exp(-1.35 * (tries > 0 ? cloudbankShine(kept, walk, t, glow, pixel * t, dull, u) : dull));
   return float4(sqrt(max(light, float3(0.0))), 1.0);
 }
 

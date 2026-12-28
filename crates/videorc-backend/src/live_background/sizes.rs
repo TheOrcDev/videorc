@@ -320,6 +320,7 @@ mod tests {
             (LiveBackgroundId::Smoke, (683, 384)),
             (LiveBackgroundId::RainyWindow, (1707, 960)),
             (LiveBackgroundId::Canyon, (1152, 648)),
+            (LiveBackgroundId::Cloudbank, (1152, 648)),
             (LiveBackgroundId::Frost, (1536, 864)),
         ] {
             assert_eq!(
