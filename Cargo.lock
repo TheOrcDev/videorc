@@ -8411,6 +8411,7 @@ dependencies = [
  "videorc-protocol",
  "videorc-updater",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -8483,6 +8484,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

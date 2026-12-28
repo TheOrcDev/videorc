@@ -11,6 +11,7 @@
 //! the desktop mirrors in `apps/desktop/src/shared/` and the fixtures under
 //! `protocol-fixtures/`.
 
+pub mod ai_keys;
 pub mod backend_proof;
 pub mod buddy_pet;
 pub mod camera_timing;
@@ -1176,6 +1177,7 @@ pub enum LiveBackgroundId {
     Canyon,
     Cloudbank,
     Frost,
+    SeaVilla,
 }
 
 /// Calm runs at half the React Bits speed, Normal at the React Bits speed.
