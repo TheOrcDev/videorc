@@ -68,6 +68,8 @@ uuid = { version = "1.19", features = ["v4"] }
 # RTMPS feed to a Videorc Cloud node checks against (OpenSSL's default paths
 # point nowhere on a user's machine).
 webpki-root-certs = "1"
+# Plan 285 S3: wipes a person's own AI key from memory when it goes.
+zeroize = "1.8"
 
 # Plan 260 S1.8 (D9): the talk show's room from the backend, on the platforms
 # `build.rs` gives `backend_room` (keep the two lists the same).

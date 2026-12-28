@@ -885,6 +885,30 @@ pub fn delete_secrets(secret_refs: &[&str]) -> Result<()> {
     update_secrets(&[], secret_refs)
 }
 
+/// Removes a secret, then reads the store itself again, past the cache, and
+/// fails when the secret is still there. For what a person was told is gone.
+pub fn delete_secret_and_confirm(secret_ref: &str) -> Result<()> {
+    with_loaded_store(|backend, store| {
+        // From the store itself: with a cache that has lost touch with it, a
+        // second try would find nothing to remove and fail for ever.
+        store.secrets = backend.read_all()?;
+        let mut secrets = store.secrets.clone();
+        if secrets.remove(secret_ref).is_some() {
+            backend.write_all(&secrets)?;
+            store.secrets = secrets;
+        }
+        // A write that died before its rename leaves a full second copy.
+        if let Some(path) = backend.path() {
+            remove_stale_temp_file(path)?;
+        }
+        store.secrets = backend.read_all()?;
+        if store.secrets.contains_key(secret_ref) {
+            return Err(anyhow!("The secret is still in the store."));
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1031,6 +1055,48 @@ mod tests {
         };
         assert_eq!(diagnostics.kind, expected);
         assert_eq!(diagnostics.path, Some(path));
+
+        clear_secret_store_env_for_tests();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_confirmed_removal_leaves_no_copy_on_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "videorc-secrets-confirmed-removal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("videorc-secrets.json");
+        scope_secret_store_for_tests(Some(JSON_FILE_SECRET_STORE_KIND), Some(&path));
+        put_secrets(&[("ai.key.deepgram", "canary-gone"), ("other", "stays")]).unwrap();
+        // What a write that died before its rename leaves behind.
+        std::fs::copy(&path, store_temp_path(&path)).unwrap();
+
+        delete_secret_and_confirm("ai.key.deepgram").unwrap();
+
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap().path();
+            let text = std::fs::read_to_string(&entry).unwrap();
+            assert!(!text.contains("canary-gone"), "{}", entry.display());
+        }
+        assert_eq!(try_get_secret("other").unwrap().as_deref(), Some("stays"));
+
+        // A copy the cache knows nothing of goes as well.
+        std::fs::write(
+            &path,
+            r#"{ "ai.key.deepgram": "canary-gone", "other": "stays" }"#,
+        )
+        .unwrap();
+        delete_secret_and_confirm("ai.key.deepgram").unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("canary-gone")
+        );
+        assert_eq!(try_get_secret("other").unwrap().as_deref(), Some("stays"));
+        // Nothing to remove is fine.
+        delete_secret_and_confirm("ai.key.deepgram").unwrap();
 
         clear_secret_store_env_for_tests();
         let _ = std::fs::remove_dir_all(&dir);

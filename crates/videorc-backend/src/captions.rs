@@ -4087,7 +4087,7 @@ pub(crate) async fn configure_marker_voice(
             "room-ownership-lost",
             "Turn listening off and on again after continuing this show here.",
         ))
-    } else if !crate::cohost::premium_entitled() {
+    } else if !crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::SpokenMarkers) {
         Some(CohostListening::blocked(
             "premium-required",
             "Sidekick voice markers require Videorc Premium.",
@@ -4299,7 +4299,7 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
     let block = point_voice_block(
         settings.enabled,
         settings.consent,
-        crate::cohost::premium_entitled(),
+        crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::PointByVoice),
         crate::account::stored_session_token().is_some(),
         crate::service_flags::buddy_voice_commands_enabled(state),
     )
@@ -4411,7 +4411,7 @@ fn point_audio_owned(
         && !coordinator.privacy_teardown_failed
         && session.source_valid()
         && !session.stop.load(Ordering::Acquire)
-        && crate::cohost::premium_entitled()
+        && crate::ai_route::plan_allows(&session.state, crate::ai_route::AiFeature::PointByVoice)
         && crate::account::stored_session_token().is_some()
         && crate::service_flags::buddy_voice_commands_enabled(&session.state)
 }
@@ -4810,7 +4810,7 @@ fn marker_audio_owned(
             .or_else(|| target.map(|target| target.session_id.as_str())),
     ) && session.source_valid()
         && !session.stop.load(Ordering::Acquire)
-        && crate::cohost::premium_entitled()
+        && crate::ai_route::plan_allows(&session.state, crate::ai_route::AiFeature::SpokenMarkers)
         && crate::account::stored_session_token().is_some()
         && crate::service_flags::buddy_voice_commands_enabled(&session.state)
 }

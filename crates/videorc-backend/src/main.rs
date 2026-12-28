@@ -23,6 +23,8 @@ mod agent_room;
 mod agent_setup;
 mod agent_sidekick;
 mod agent_tools;
+mod ai_keys;
+mod ai_route;
 mod atomic_file;
 mod audience;
 mod audio;
@@ -4909,6 +4911,16 @@ async fn prepare_x_native_live(
 }
 
 /// Plan 187: maps a Discord RPC outcome to the wire, refusals by their code.
+fn ai_keys_rpc(
+    id: String,
+    result: Result<ai_keys::AiKeysStatus, ai_keys::KeyError>,
+) -> ServerResponse {
+    match result {
+        Ok(status) => ServerResponse::ok(id, status),
+        Err(error) => ServerResponse::error(id, error.code, error.message),
+    }
+}
+
 fn discord_rpc<T: serde::Serialize>(
     id: String,
     result: Result<T, discord_announce::RpcError>,
@@ -7044,6 +7056,8 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "ui.settings.set"
         | "discord.announce.update"
         | "discord.webhook.remove"
+        | "ai.keys.set"
+        | "ai.keys.remove"
         | "streamReport.email.set"
         | "streamReport.history.set"
         | "streamReport.email.sendLast"
@@ -7134,6 +7148,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "cohost.community.person"
         | "ai.capabilities.get"
         | "ai.quota.get"
+        | "ai.keys.status"
         | "devices.list"
         | "sources.resolve_app_window"
         | "sources.app_previews"
@@ -14450,6 +14465,11 @@ async fn handle_text_message_with_role(
                 ServerResponse::error(command.id, "ai-capabilities-failed", error.to_string())
             }
         },
+        // Plan 285: a person's own AI keys. A key goes in through
+        // `ai.keys.set` and never comes back out, not even in an error.
+        "ai.keys.status" => ServerResponse::ok(command.id, state.ai_keys.status()),
+        "ai.keys.set" => ai_keys_rpc(command.id, state.ai_keys.set(command.params)),
+        "ai.keys.remove" => ai_keys_rpc(command.id, state.ai_keys.remove(command.params)),
         "ai.quota.get" => match get_ai_quota().await {
             Ok(quota) => ServerResponse::ok(command.id, quota),
             Err(error) => ServerResponse::error(command.id, "ai-quota-failed", error.to_string()),
