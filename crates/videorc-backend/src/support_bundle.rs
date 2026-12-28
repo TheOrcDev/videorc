@@ -488,8 +488,16 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
 /// Writes beside `path` and renames once complete, so a file with a bundle's
 /// name is never cut short, whenever the write is given up on or ends.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     let staged = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
-    let written = std::fs::write(&staged, bytes).and_then(|()| std::fs::rename(&staged, path));
+    let written = (|| {
+        let mut file = std::fs::File::create(&staged)?;
+        file.write_all(bytes)?;
+        // On the disk before it takes the bundle's name.
+        file.sync_all()?;
+        drop(file);
+        crate::atomic_file::replace_file(&staged, path)
+    })();
     if written.is_err() {
         let _ = std::fs::remove_file(&staged);
     }

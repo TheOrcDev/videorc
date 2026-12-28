@@ -22603,13 +22603,17 @@ async fn export_support_bundle_from(
         }),
         read.quick("displays", |_| async { screen_capture::display_facts() }),
         parts.read("sessions", limits.quick, {
-            let database = state.database.clone();
+            let state = state.clone();
             async move {
-                database
+                state
+                    .database
                     .list_sessions(20)
                     .inspect_err(|error| {
-                        tracing::warn!(
-                            "[support-bundle] the sessions could not be read: {error:#}"
+                        // Into the backend's log, which this bundle carries:
+                        // it then says why its sessions are missing.
+                        state.emit_log(
+                            "warn",
+                            format!("[support-bundle] the sessions could not be read: {error:#}"),
                         );
                     })
                     .ok()
@@ -32667,6 +32671,12 @@ mod tests {
         assert_eq!(support_bundle_outcome(&bundle, "sessions"), "not-read");
         assert_eq!(bundle["sessions"], json!([]));
         assert_eq!(support_bundle_outcome(&bundle, "devices"), "done");
+        // The bundle says why.
+        let logs = bundle["logs"].to_string();
+        assert!(
+            logs.contains("the sessions could not be read"),
+            "no reason in the bundle's log: {logs}"
+        );
     }
 
     fn no_devices() -> protocol::DeviceList {
