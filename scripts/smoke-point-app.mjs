@@ -63,7 +63,8 @@ import {
   machineAllowance,
   marksFromFrames,
   pointSmokeRefusal,
-  readMark
+  readMark,
+  recordingGates
 } from './lib/point-smoke-gate.mjs'
 import { QUIET_CAMERA } from './lib/blind-spots-capture.mjs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
@@ -476,11 +477,7 @@ async function patternPass() {
     ffprobePath,
     intendedFps: FPS,
     expectAudio: true,
-    gates: {
-      requireMotion: false,
-      frameCountTolerance: MACHINE.frameLoss,
-      cadenceMismatchTolerancePct: MACHINE.frameLoss * 100
-    }
+    gates: recordingGates(MACHINE)
   })
   outputs.recording.failures.push(...quality.verdict.failures)
   outputs.recording.ok &&= quality.verdict.pass

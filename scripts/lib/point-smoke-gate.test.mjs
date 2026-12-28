@@ -16,8 +16,10 @@ import {
   marksFromFrames,
   pointSmokeRefusal,
   readMark,
+  recordingGates,
   ringSize
 } from './point-smoke-gate.mjs'
+import { DEFAULT_GATES, evaluateGates } from './recording-analyzer.mjs'
 
 const WIDTH = 960
 const HEIGHT = 540
@@ -302,6 +304,39 @@ test('only a hosted machine is excused, and only for being slow', () => {
   assert.ok(allowed.frameLoss > 0.087 && allowed.frameLoss < 0.25)
   // A 2 s mark gone after half its time still fails.
   assert.ok(allowed.shortMarkSeconds < 0.5)
+  // A name is said again, but not for ever.
+  assert.equal(allowed.nameTries, 3)
+})
+
+test('the pictures a machine may lose pass every gate they show in, and no more', () => {
+  const failuresAt = (loss, frameLoss) => {
+    const observedFrames = Math.round(900 * (1 - loss))
+    const metrics = {
+      expectedFrames: 900,
+      observedFrames,
+      intendedFps: 30,
+      durationSeconds: 30,
+      frameDerivedDurationSeconds: observedFrames / 30,
+      durationStretchRatio: 900 / observedFrames
+    }
+    const { failures } = evaluateGates(metrics, {
+      ...DEFAULT_GATES,
+      ...recordingGates({ frameLoss })
+    })
+    return failures.filter((line) => /^(frame count|timestamp\/duration stretch)/.test(line)).length
+  }
+  assert.equal(failuresAt(0.02, 0.02), 0)
+  assert.equal(failuresAt(0.03, 0.02), 1)
+  assert.equal(failuresAt(0.15, 0.02), 2)
+  assert.equal(failuresAt(0.15, 0.2), 0)
+  assert.equal(failuresAt(0.2, 0.2), 0)
+  assert.equal(failuresAt(0.25, 0.2), 2)
+  assert.equal(recordingGates({ frameLoss: 0.2 }).cadenceMismatchTolerancePct, 20)
+  // Off a hosted Mac the length keeps the analyzer's own limit.
+  assert.equal(
+    recordingGates(machineAllowance({})).maxDurationStretchRatio,
+    DEFAULT_GATES.maxDurationStretchRatio
+  )
 })
 
 test('the smoke refuses every Mac but a hosted one', () => {

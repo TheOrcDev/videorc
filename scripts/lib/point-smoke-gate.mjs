@@ -10,6 +10,8 @@
 // The measures mirror `overlay_raster/point_ring.rs` and
 // `overlay_raster/point_highlight.rs`; a change there must change them here.
 
+import { DEFAULT_GATES } from './recording-analyzer.mjs'
+
 /** `RING_ACCENT` in point_ring.rs. */
 export const RING_ACCENT = Object.freeze([0xff, 0xc8, 0x3d])
 /** `DIM_ALPHA` in point_highlight.rs: 40 % black, so 60 % of the light stays. */
@@ -48,6 +50,24 @@ export function machineAllowance(env = process.env) {
       ? { hosted, frameLoss: 0.2, shortMarkSeconds: 0.3, nameTries: 3 }
       : { hosted, frameLoss: 0.02, shortMarkSeconds: 0.1, nameTries: 1 }
   )
+}
+
+/**
+ * The analyzer's gates for a file that may miss `frameLoss` of its pictures.
+ * One loss shows in three of them: the count, the rate and the length, which
+ * is then 1 / (1 - loss) of what the pictures alone would fill.
+ */
+export function recordingGates({ frameLoss }) {
+  return {
+    requireMotion: false,
+    frameCountTolerance: frameLoss,
+    cadenceMismatchTolerancePct: frameLoss * 100,
+    maxDurationStretchRatio: Math.max(
+      DEFAULT_GATES.maxDurationStretchRatio,
+      // The counted pictures are whole ones.
+      1 / (1 - frameLoss) + 0.01
+    )
+  }
 }
 
 /** Why the smoke doesn't run here, or null: a Mac only when it is a hosted one. */
