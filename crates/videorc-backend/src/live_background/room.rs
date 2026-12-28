@@ -37,6 +37,7 @@ use crate::protocol::LiveBackgroundId;
 pub fn room_name(id: LiveBackgroundId) -> Option<&'static str> {
     match id {
         LiveBackgroundId::SeaVilla => Some("sea-villa"),
+        LiveBackgroundId::RobotRoom => Some("robot-room"),
         _ => None,
     }
 }

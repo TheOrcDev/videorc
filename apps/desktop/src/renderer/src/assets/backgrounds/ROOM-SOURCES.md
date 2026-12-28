@@ -14,3 +14,12 @@ others, all of it dedicated to the public domain under
 | Couch, orange and green cushions, weave of the curtain | https://polyhaven.com/a/rough_linen            |
 | Large light cushion and rug                            | https://polyhaven.com/a/curly_teddy_natural    |
 | Surface of the vases and of the left wall              | https://polyhaven.com/a/clay_plaster           |
+
+## Robot Room
+
+The night view behind the windows is a picture we had generated for this room.
+
+| Used for                          | Source                                  |
+| --------------------------------- | --------------------------------------- |
+| Vice on the workbench             | https://polyhaven.com/a/bench_vice_01   |
+| Two screwdrivers on the workbench | https://polyhaven.com/a/screwdrivers_02 |
