@@ -509,15 +509,23 @@ async function piecesPass() {
   log('6 "look at this" with the fast stream refused')
   const spot = { x: 0.25, y: 0.75 }
   // The service gives no times, so the place comes from the voice's own.
-  // It answers late: the pointer must be gone before the words are known.
-  fake.state.chunkFinals.push({ text: 'Okay, so look at this', segments: [], delayMs: 1200 })
+  // A piece may end at any moment of the speech, so its answer is held until
+  // the pointer is gone: the mark must still be where it was.
+  let answer
+  const heldUntil = new Promise((release) => (answer = release))
+  fake.state.chunkFinals.push({ text: 'Okay, so look at this', segments: [], heldUntil })
   await pointer(spot)
   await sleep(250)
   const spoken = inject(session.sessionId)
   const saidAt = Date.now()
-  await sleep(POINTER_LEAVES_AFTER_SECONDS * 1000)
-  await pointer(AWAY)
-  assert.equal((await ask('point.get')).marking, false, 'the piece came before the pointer left')
+  try {
+    await sleep(POINTER_LEAVES_AFTER_SECONDS * 1000)
+    await pointer(AWAY)
+    // Two ticks and more, as in `say`.
+    await sleep(80)
+  } finally {
+    answer()
+  }
   await marking(true, '"look at this" to mark from a piece')
   const checks = { markAfterMs: Date.now() - saidAt }
   await spoken
@@ -976,7 +984,8 @@ async function judgeFile(
     `${name}: ${judged.marks.length} marks in ${readings.length} frames, ${judged.ok ? 'PASS' : 'FAIL'}`
   )
   for (const failure of judged.failures) log(`  ${failure}`)
-  if (judged.marks.filter(({ look }) => look === 'highlight').length < highlights.length) {
+  const found = judged.marks.filter(({ look }) => look === 'highlight').length
+  if (!judged.ok && found < highlights.length) {
     for (const [spot, { steps, frame }] of nearest.entries()) {
       log(
         `  nearest to ${highlights[spot].name}: ${steps.toFixed(2)} of its edge, picture ${frame}`
