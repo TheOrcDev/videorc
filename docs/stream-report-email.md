@@ -73,6 +73,24 @@ through Resend and keeps none of the numbers. The privacy policy says so, and
 **the next YouTube compliance report must tell Google** (plan 237, "YouTube
 compliance").
 
+**After a YouTube Disconnect** every report built from then on leaves YouTube's
+numbers out, one that was still waiting included (`finish_report` in
+`stream_report.rs`). The privacy policy promises they go at once.
+
+- The rule is checked when the report is built, right before it is sent: a
+  YouTube account is connected, it was by the time the stream ended, and none
+  was disconnected since the stream began (`youtube_numbers_allowed`). A
+  reconnect, with any channel, brings nothing back, and a Disconnect made in an
+  older version counts too.
+- The other platforms keep their own numbers, and the totals are theirs alone.
+  What can't be split by platform is left out: distinct people, community counts
+  and the change since the last stream. The list of platforms stays.
+- With nothing left the report is the usual one of a stream no platform counted.
+- The web strips the saved streams only after a report already being sent has
+  arrived, so none is saved with YouTube's numbers afterwards.
+- A waiting row never held numbers. The stream's own history on this computer
+  still does after a Disconnect; no report reads them from there.
+
 ## Switches
 
 - **The account's choice** is on videorc.com: on by default (D2). Livestream →

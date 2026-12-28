@@ -18335,6 +18335,7 @@ async fn handle_text_message_with_role(
                         .oauth
                         .highest_pending_account_write_generation(params.platform)
                         .await;
+                    let mut youtube_revoked_for = None;
                     if params.platform == StreamPlatform::Youtube {
                         let credentials = match state.database.list_platform_account_credentials() {
                             Ok(accounts) => accounts.into_iter().find(|account| {
@@ -18374,10 +18375,7 @@ async fn handle_text_message_with_role(
                                                 ),
                                             );
                                         }
-                                        stream_report_email::history::youtube_revoked(
-                                            state,
-                                            history_web,
-                                        );
+                                        youtube_revoked_for = history_web;
                                     }
                                     Err(error) => {
                                         return ServerResponse::error(
@@ -18435,10 +18433,14 @@ async fn handle_text_message_with_role(
                         // the grant still dies with its refresh expiry on Kick's side.
                         tracing::warn!("Kick access revocation failed on disconnect: {error}");
                     }
-                    match state.database.disconnect_platform_account_after_generation(
+                    let disconnected = state.database.disconnect_platform_account_after_generation(
                         params.platform,
                         pending_generation,
-                    ) {
+                    );
+                    // Google has revoked the access, whatever the removal
+                    // above answered.
+                    stream_report_email::history::youtube_revoked(state, youtube_revoked_for);
+                    match disconnected {
                         Ok(account) => {
                             if params.platform == StreamPlatform::X {
                                 // Disconnecting X revokes the local live authorization
