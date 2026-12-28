@@ -645,6 +645,9 @@ fn main() -> Result<()> {
         studio.clone(),
     );
     deep_links.set_account_sink(accounts.clone());
+    // Plan 285: a person's own AI keys go to every engine that comes up. While
+    // they are switched off the system's key store is never opened.
+    app::ai_keys::start(runtime.handle(), supervisor.state());
     // The updater (plan 260 S5.2, WC-4.2): the GPUI app's own feed on macOS
     // and Windows, the changelog notice on Linux; a dev run doesn't update itself.
     let updater = app::updater::start(

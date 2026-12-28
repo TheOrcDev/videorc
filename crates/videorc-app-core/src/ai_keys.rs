@@ -26,6 +26,7 @@ use crate::client::RpcError;
 pub const STATUS: &str = "ai.keys.status";
 pub const SET: &str = "ai.keys.set";
 pub const REMOVE: &str = "ai.keys.remove";
+pub const CHECK: &str = "ai.keys.check";
 
 /// The system's key store, one entry per account name. Calls may block for as
 /// long as a keyring's password prompt: never on the main thread.

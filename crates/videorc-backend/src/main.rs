@@ -249,6 +249,7 @@ mod overlay_layout;
     reason = "plan 260 S1.2: the cue frames and the card, chat and Sidekick painters switch on in S1.2c to S1.2e"
 )]
 mod overlay_raster;
+mod own_key_text;
 mod panic_hook;
 mod performance_check;
 mod pipeline;
@@ -4911,12 +4912,12 @@ async fn prepare_x_native_live(
 }
 
 /// Plan 187: maps a Discord RPC outcome to the wire, refusals by their code.
-fn ai_keys_rpc(
+fn ai_keys_rpc<T: serde::Serialize>(
     id: String,
-    result: Result<ai_keys::AiKeysStatus, ai_keys::KeyError>,
+    result: Result<T, ai_keys::KeyError>,
 ) -> ServerResponse {
     match result {
-        Ok(status) => ServerResponse::ok(id, status),
+        Ok(value) => ServerResponse::ok(id, value),
         Err(error) => ServerResponse::error(id, error.code, error.message),
     }
 }
@@ -6925,6 +6926,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         // of its own.
         | "discord.webhook.save"
         | "discord.webhook.sendTest"
+        | "ai.keys.check"
         | "platformAccounts.youtube.selectChannel" => Some(WebBound {
             max_execution_age: WEBSOCKET_WEB_BOUND_MAX_EXECUTION_AGE,
         }),
@@ -7395,6 +7397,7 @@ fn websocket_isolated_command_lane(text: &str) -> Option<WebSocketIsolatedComman
         | "platformAccounts.youtube.selectChannel"
         | "discord.webhook.save"
         | "discord.webhook.sendTest"
+        | "ai.keys.check"
         // Plan 260 S1.5c: "Add to …" may wait on the `claude` CLI.
         | "agents.config.add"
         | COMMAND_LANE_SMOKE_BLOCK_METHOD => {
@@ -14470,6 +14473,7 @@ async fn handle_text_message_with_role(
         "ai.keys.status" => ServerResponse::ok(command.id, state.ai_keys.status()),
         "ai.keys.set" => ai_keys_rpc(command.id, state.ai_keys.set(command.params)),
         "ai.keys.remove" => ai_keys_rpc(command.id, state.ai_keys.remove(command.params)),
+        "ai.keys.check" => ai_keys_rpc(command.id, state.ai_keys.check(command.params).await),
         "ai.quota.get" => match get_ai_quota().await {
             Ok(quota) => ServerResponse::ok(command.id, quota),
             Err(error) => ServerResponse::error(command.id, "ai-quota-failed", error.to_string()),
@@ -26871,6 +26875,7 @@ mod tests {
                 "cloud.room.token.refresh",
                 "cloud.show.reconnectDestination",
                 "cloud.stage.set",
+                "ai.keys.check",
                 "discord.webhook.save",
                 "discord.webhook.sendTest",
                 "platformAccounts.youtube.selectChannel",
@@ -26917,6 +26922,7 @@ mod tests {
             );
         }
         for method in [
+            "ai.keys.check",
             "discord.webhook.save",
             "discord.webhook.sendTest",
             "platformAccounts.youtube.selectChannel",
