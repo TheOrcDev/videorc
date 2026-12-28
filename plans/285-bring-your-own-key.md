@@ -496,6 +496,31 @@ say to keep keys on a server. No answer after a month: they stay out as direct
 companies, and nothing else waits. _Done:_ a table in `docs/acceptance/`, and a decision
 on which engines ship.
 
+_Neon, tried on 2026-12-28_ with a key of the owner's that may only use the AI Gateway,
+the new Sidekick text and invented chat. A handful of calls, so signs and not
+measurements:
+
+- **`gpt-6-luna` is not open to every account.** It and seven other small models from
+  OpenAI, Google and Anthropic answered 403, "model requires a billing address on file".
+  The model list names only what the account may use (27 here), so the app picks from
+  that list, best known first, and never a fixed name. The message for a person:
+  "Add a billing address at Neon to use more models."
+- **Check can use the model list**: 200 with the right key, 401 with a wrong one. The
+  chat address answers a wrong key with 401 and an unknown model with 400.
+- **The strict answer works** on `deepseek-v4-1-flash-1017-fast` (1.9 s),
+  `qwen3-next-80b-a3b-instruct` (2.3 s), `gpt-oss-120b` (6 s) and `glm-5-3-flash`
+  (14 s, too slow). `kimi-k3` and `gpt-oss-20b` gave nothing usable within 1,500 tokens,
+  `grok-4-6` no answer in 25 s, and one fast model was busy (429). The app must ask for
+  the strict form: a plain "answer in JSON" was refused by one of the two fast ones.
+- **No model obeyed an order written in chat.** All that answered found the insult, the
+  promise and the doubled question.
+- **For the text (S10):** two replies added a small invented detail about the keyboard,
+  one question stayed in Spanish, and one model put the message's words where its id
+  belongs. The app must check ids itself, as planned.
+- **Decision models answer** in about 0.6 s at Neon's own address, with `noul` for a
+  yes-or-no question.
+- **Not seen:** an empty balance and the daily limit.
+
 **S1. The support bundle hides every kind of key.** The wider last pass from section 3.
 _Done:_ keys with and without a known start, inside quotes and in web addresses, are
 gone from the finished file.
