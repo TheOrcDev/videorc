@@ -787,6 +787,15 @@ pub fn normalize_live_settings(id: &str, raw: Option<&Value>) -> LiveBackgroundS
     }
 }
 
+/// The live background and look shown for one that left the catalogue.
+fn live_stand_in(gone: &str, look: &str) -> Option<(&'static str, String)> {
+    let poster = format!("live-{gone}-{look}");
+    let current = current_poster_asset_id(&poster);
+    (current != poster)
+        .then(|| parse_live_poster_asset_id(current))
+        .flatten()
+}
+
 fn normalize_live_state(raw: Option<&Value>) -> LiveBackgroundState {
     let Some(obj) = raw.and_then(Value::as_object) else {
         return LiveBackgroundState::default();
@@ -806,14 +815,18 @@ fn normalize_live_state(raw: Option<&Value>) -> LiveBackgroundState {
     // The active one may be gone from the catalogue: its stand-in keeps the choices.
     if active_id.is_none()
         && let Some(gone) = stored_id
-        && let Some(stored) = obj.get("settings").and_then(|settings| settings.get(gone))
-        && let Some(look) = stored.get("look").and_then(Value::as_str)
-        && let Some((id, look)) =
-            parse_live_poster_asset_id(current_poster_asset_id(&format!("live-{gone}-{look}")))
     {
-        let choices = normalize_live_settings(id, Some(stored));
-        settings.insert(id.to_string(), LiveBackgroundSettings { look, ..choices });
-        active_id = Some(id.to_string());
+        let stored = obj.get("settings").and_then(|settings| settings.get(gone));
+        let look = stored.and_then(|stored| stored.get("look")?.as_str());
+        // Picked but never tuned, it has no look stored: it showed its first one.
+        if let Some((id, look)) = look
+            .and_then(|look| live_stand_in(gone, look))
+            .or_else(|| live_stand_in(gone, "silver-line"))
+        {
+            let choices = normalize_live_settings(id, stored);
+            settings.insert(id.to_string(), LiveBackgroundSettings { look, ..choices });
+            active_id = Some(id.to_string());
+        }
     }
     LiveBackgroundState {
         active_id,
@@ -1584,6 +1597,18 @@ mod tests {
             assert_eq!(live.settings["silk"].look, "midnight");
             assert_eq!(live.settings.len(), 2);
         }
+        // Picked in the first setup and never tuned: no look is stored.
+        for settings in [json!({}), json!({ "horizon": { "dimPercent": 35 } })] {
+            let mut json = create_default_registry().to_json();
+            json["live"] = json!({ "activeId": "horizon", "settings": settings });
+            let live = reconcile_registry(Some(&json)).live;
+            assert_eq!(live.active_id.as_deref(), Some("smoke"));
+            assert_eq!(live.settings["smoke"].look, "wisps");
+        }
+        // An id nobody ever shipped stays unknown.
+        let mut json = create_default_registry().to_json();
+        json["live"] = json!({ "activeId": "silk-x", "settings": {} });
+        assert_eq!(reconcile_registry(Some(&json)).live.active_id, None);
         // One that was not on the scene leaves nothing behind.
         let idle = stored(Value::Null, "orbit");
         assert_eq!(idle.active_id, None);
