@@ -31,6 +31,7 @@ import {
   LIVE_BACKGROUND_MOTION_OPTIONS,
   LIVE_BACKGROUND_OFFERED,
   liveBackgroundEntry,
+  liveBackgroundHasMotion,
   liveBackgroundLook,
   liveBackgroundStillLine,
   liveBackgroundThumbnail
@@ -246,15 +247,17 @@ export function LiveBackgroundStylePopover({
             </Select>
           </Field>
         )}
-        <Field className="gap-1.5">
-          <FieldLabel>Motion</FieldLabel>
-          <SegmentedControl
-            className="w-full"
-            options={LIVE_BACKGROUND_MOTION_OPTIONS}
-            value={settings.motion}
-            onValueChange={(motion) => onChange({ motion })}
-          />
-        </Field>
+        {liveBackgroundHasMotion(id) && (
+          <Field className="gap-1.5">
+            <FieldLabel>Motion</FieldLabel>
+            <SegmentedControl
+              className="w-full"
+              options={LIVE_BACKGROUND_MOTION_OPTIONS}
+              value={settings.motion}
+              onValueChange={(motion) => onChange({ motion })}
+            />
+          </Field>
+        )}
         {LIVE_STYLE_FIELDS.map((field) => (
           <PowerSlider
             key={field.key}

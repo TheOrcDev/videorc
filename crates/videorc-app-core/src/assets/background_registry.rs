@@ -557,6 +557,7 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "canyon" => "sandstone",
         "cloudbank" => "storm-light",
         "frost" => "blue-ice",
+        "sea-villa" => "daylight",
         _ => return None,
     })
 }

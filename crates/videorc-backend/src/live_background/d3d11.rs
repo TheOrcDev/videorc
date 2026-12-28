@@ -64,12 +64,14 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_SAMPLE_DESC,
 };
 use windows::core::{Interface, PCSTR};
 
 use super::glsl::{LivePass, PassBlend, PassKind};
+use super::room::{RoomFrame, RoomScene};
 use super::steps::step_plan;
 use super::{
     BASE_COLOR, GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard,
@@ -85,7 +87,8 @@ use crate::protocol::{
 pub const LIVE_BACKGROUND_HLSL: &str = concat!(
     include_str!("d3d11.hlsl"),
     include_str!("looped.hlsl"),
-    include_str!("kept.hlsl")
+    include_str!("kept.hlsl"),
+    include_str!("room.hlsl")
 );
 
 /// The live frame's format: what the scene compose samples as a picture.
@@ -126,6 +129,9 @@ const BEAMS_MIP_ENTRY: &str = "BeamsMipPs";
 /// Timestamp query sets in flight at most; a composition finding none free
 /// goes unmeasured.
 const MAX_TIMERS: usize = 4;
+
+/// The most pictures a pass reads (a room's).
+const MAX_READS: usize = 6;
 
 /// The backgrounds this renderer has an HLSL port for: every one since plan
 /// 194 S4. The gate sits before any shader compiles, so a background this
@@ -168,6 +174,7 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::PixelValleyField => "PixelValleyFieldPs",
         LivePass::PixelValleyComposite => "PixelValleyCompositePs",
         LivePass::RainyWindow => "RainyWindowPs",
+        LivePass::Room => "RoomPs",
         LivePass::CanyonFirst => "CanyonFirstPs",
         LivePass::CanyonBounce => "CanyonBouncePs",
         LivePass::CanyonWalls => "CanyonWallsPs",
@@ -201,6 +208,7 @@ fn vertex_entry(pass: LivePass) -> &'static str {
 fn texel_bytes(format: DXGI_FORMAT) -> u64 {
     match format {
         DXGI_FORMAT_R8_UNORM => 1,
+        DXGI_FORMAT_R8G8_UNORM => 2,
         DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
         _ => 4,
     }
@@ -225,6 +233,8 @@ pub struct LiveDraw<'a> {
     pub dim: f32,
     pub output: (u32, u32),
     pub level: GuardLevel,
+    /// What a room draws; `None` for every other background.
+    pub room: Option<&'a RoomFrame>,
 }
 
 /// This composition's live frame, at the Full internal size.
@@ -330,6 +340,24 @@ struct Targets {
     /// The kept steps are in their pictures.
     kept: bool,
     bytes: u64,
+}
+
+/// A room's pictures on the chip.
+struct RoomTextures {
+    scene: Arc<RoomScene>,
+    still: Target,
+    /// The strip's brightness and its two colours.
+    strip: [Target; 2],
+    /// The strip's number that is in them.
+    number: Option<u64>,
+    lights: Vec<Target>,
+}
+
+impl RoomTextures {
+    fn bytes(&self) -> u64 {
+        let parts = [&self.still].into_iter().chain(&self.strip);
+        parts.chain(&self.lights).map(|part| part.bytes).sum()
+    }
 }
 
 struct Poster {
@@ -465,6 +493,7 @@ pub struct LiveBackgroundD3d11Renderer {
     /// The live frame the compose samples, at the Full internal size.
     frame: Option<Target>,
     targets: Option<Targets>,
+    room: Option<RoomTextures>,
     poster: Option<Poster>,
     guard: LiveBackgroundGuard,
     timers: GpuTimers,
@@ -495,6 +524,7 @@ impl LiveBackgroundD3d11Renderer {
             failed: HashSet::new(),
             frame: None,
             targets: None,
+            room: None,
             poster: None,
             guard: LiveBackgroundGuard::new(),
             timers: GpuTimers::default(),
@@ -539,6 +569,13 @@ impl LiveBackgroundD3d11Renderer {
             self.report_status(input.status(LiveBackgroundRendering::Still, Some(reason), p95));
             return self.draw_still(frame_size, poster);
         }
+        let Ok(room) = input.room_frame() else {
+            // The room's files are still being read, or can't be: the poster,
+            // and nothing kept of the background before.
+            self.drop_targets();
+            self.report_status(input.status(LiveBackgroundRendering::Still, None, p95));
+            return self.draw_still(frame_size, poster);
+        };
         let draw = LiveDraw {
             id: input.spec.id,
             look: input.look,
@@ -546,6 +583,7 @@ impl LiveBackgroundD3d11Renderer {
             dim: input.dim,
             output,
             level: self.guard.level(),
+            room: room.as_ref(),
         };
         match self.draw(&draw) {
             Ok(frame) => {
@@ -601,6 +639,7 @@ impl LiveBackgroundD3d11Renderer {
         self.ensure_pipeline()?;
         self.ensure_frame(frame_size)?;
         self.ensure_targets(draw.id, draw.look, view, half)?;
+        self.ensure_room(draw.room)?;
         let timer = self.timers.begin(&self.device, &self.context);
         let result = self.encode_draw(draw, view);
         if let Some(timer) = timer {
@@ -632,6 +671,21 @@ impl LiveBackgroundD3d11Renderer {
         let look = draw.look;
         let (phase, dim) = (draw.phase, draw.dim);
         match &targets.scratch {
+            Scratch::None if draw.room.is_some() => {
+                let (Some(room), Some(held)) = (draw.room, self.room.as_ref()) else {
+                    return Err(DrawError::Resources);
+                };
+                let [bright, colours] = &held.strip;
+                let mut reads = vec![&held.still.srv, &bright.srv, &colours.srv];
+                reads.extend(held.lights.iter().map(|light| &light.srv));
+                self.encode(
+                    LivePass::Room,
+                    look,
+                    output,
+                    &room.uniforms(look, view, phase, dim),
+                    &reads,
+                )?;
+            }
             Scratch::Silk { field } => {
                 self.encode(
                     LivePass::SilkField,
@@ -923,6 +977,7 @@ impl LiveBackgroundD3d11Renderer {
         self.additive = None;
         self.frame = None;
         self.targets = None;
+        self.room = None;
         self.poster = None;
         self.timers = GpuTimers::default();
         self.report_resources();
@@ -934,6 +989,7 @@ impl LiveBackgroundD3d11Renderer {
     pub fn resources(&self) -> (u32, u64) {
         let bytes = self.frame.as_ref().map_or(0, |frame| frame.bytes)
             + self.targets.as_ref().map_or(0, |targets| targets.bytes)
+            + self.room.as_ref().map_or(0, RoomTextures::bytes)
             + self.poster.as_ref().map_or(0, |poster| poster.bytes);
         (self.pixels.len() as u32, bytes)
     }
@@ -949,6 +1005,7 @@ impl LiveBackgroundD3d11Renderer {
 
     fn drop_targets(&mut self) {
         self.targets = None;
+        self.room = None;
         self.report_resources();
     }
 
@@ -1249,7 +1306,8 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::Smoke
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField
-            | LiveBackgroundId::RainyWindow => Scratch::None,
+            | LiveBackgroundId::RainyWindow
+            | LiveBackgroundId::SeaVilla => Scratch::None,
             LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
                 let plan = step_plan(id).ok_or(DrawError::Resources)?;
                 let mut pictures = Vec::with_capacity(plan.steps.len());
@@ -1271,6 +1329,80 @@ impl LiveBackgroundD3d11Renderer {
             bytes,
         });
         self.report_resources();
+        Ok(())
+    }
+
+    /// A room's still and lights once, its strip whenever there is a new one;
+    /// for every other background nothing is held.
+    fn ensure_room(&mut self, room: Option<&RoomFrame>) -> Result<(), DrawError> {
+        let Some(room) = room else {
+            if self.room.take().is_some() {
+                self.report_resources();
+            }
+            return Ok(());
+        };
+        let scene = &room.scene;
+        let (width, height) = scene.room.strip_size();
+        if self
+            .room
+            .as_ref()
+            .is_none_or(|held| !Arc::ptr_eq(&held.scene, scene))
+        {
+            self.room = None;
+            let colour = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let still = self.target(colour, scene.still.size, true)?;
+            self.fill(&still, 4, &scene.still.rgba)?;
+            // SAFETY: the view belongs to this device and nothing is bound.
+            unsafe { self.context.GenerateMips(&still.srv) };
+            let mut lights = Vec::with_capacity(scene.lights.len());
+            for light in &scene.lights {
+                let target = self.target(colour, light.size, false)?;
+                self.fill(&target, 4, &light.rgba)?;
+                lights.push(target);
+            }
+            self.room = Some(RoomTextures {
+                scene: Arc::clone(scene),
+                still,
+                strip: [
+                    self.target(DXGI_FORMAT_R8_UNORM, (width, height), false)?,
+                    self.target(DXGI_FORMAT_R8G8_UNORM, (width / 2, height / 2), false)?,
+                ],
+                number: None,
+                lights,
+            });
+            self.report_resources();
+        }
+        if let (Some(held), Some(strip)) = (self.room.as_ref(), room.strip.as_ref())
+            && held.number != Some(strip.number)
+        {
+            let (bright, colours) = strip.nv12.split_at(width as usize * height as usize);
+            self.fill(&held.strip[0], 1, bright)?;
+            self.fill(&held.strip[1], 2, colours)?;
+            if let Some(held) = self.room.as_mut() {
+                held.number = Some(strip.number);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies `bytes`, rows without a gap, into a picture's full size.
+    fn fill(&self, target: &Target, pixel_bytes: u32, bytes: &[u8]) -> Result<(), DrawError> {
+        let row = target.size.0 * pixel_bytes;
+        if bytes.len() < row as usize * target.size.1 as usize {
+            return Err(DrawError::Resources);
+        }
+        // SAFETY: `bytes` holds every row of the picture's first size for the
+        // call, and the texture belongs to this device.
+        unsafe {
+            self.context.UpdateSubresource(
+                &target.texture,
+                0,
+                None,
+                bytes.as_ptr().cast::<c_void>(),
+                row,
+                0,
+            );
+        }
         Ok(())
     }
 
@@ -1523,10 +1655,8 @@ impl LiveBackgroundD3d11Renderer {
                 Some((vertices, instances)),
             ),
         };
-        let views = [
-            textures.first().map(|view| (*view).clone()),
-            textures.get(1).map(|view| (*view).clone()),
-        ];
+        let views: [Option<ID3D11ShaderResourceView>; MAX_READS] =
+            std::array::from_fn(|index| textures.get(index).map(|view| (*view).clone()));
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -1578,7 +1708,8 @@ impl LiveBackgroundD3d11Renderer {
         unsafe {
             self.context
                 .OMSetRenderTargets(None, None::<&ID3D11DepthStencilView>);
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context
+                .PSSetShaderResources(0, Some(&[const { None }; MAX_READS]));
             self.context
                 .OMSetBlendState(None::<&ID3D11BlendState>, None, u32::MAX);
             self.context.RSSetState(None::<&ID3D11RasterizerState>);
@@ -1687,6 +1818,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::live_background::room::for_tests;
     use crate::live_background::runtime::{LiveBackgroundTick, sync};
     use crate::live_background::{ALL_LIVE_BACKGROUNDS, css_id, look_or_first};
     use crate::protocol::{EffectiveSceneBackground, LiveBackgroundMotion, LiveBackgroundSpec};
@@ -1845,6 +1977,30 @@ mod tests {
         out
     }
 
+    #[test]
+    fn a_room_lies_where_its_list_says() {
+        let Some((mut renderer, _board)) = renderer() else {
+            return;
+        };
+        for moving in [false, true] {
+            let room = for_tests::frame(moving);
+            let live = renderer
+                .draw(&LiveDraw {
+                    id: LiveBackgroundId::SeaVilla,
+                    look: look_or_first(LiveBackgroundId::SeaVilla, "daylight").0,
+                    phase: 0.0,
+                    dim: 0.0,
+                    output: for_tests::SIZE,
+                    level: GuardLevel::Full,
+                    room: Some(&room),
+                })
+                .expect("a room");
+            for_tests::check(&read_bgra(&renderer, &live.texture), moving);
+        }
+        renderer.release();
+        assert_eq!(renderer.resources(), (0, 0));
+    }
+
     /// Plan 190 S4 and 194 S4: every golden grid of every background (the
     /// GLSL in WebGL2, 640 × 360 box filtered to 64 × 36) matches the HLSL
     /// within a mean absolute error of 2.0, as the MSL does, and a maximum
@@ -1898,6 +2054,7 @@ mod tests {
                     dim: 0.0,
                     output: (size.0 as u32, size.1 as u32),
                     level: GuardLevel::Full,
+                    room: None,
                 })
                 .expect("the pass renders");
             assert_eq!((live.width as usize, live.height as usize), size);

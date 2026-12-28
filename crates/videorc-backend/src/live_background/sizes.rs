@@ -21,12 +21,13 @@ pub const FERROFLUID_MAX_SHORT_SIDE: f64 = 810.0;
 /// dearest one there is. The looped designs' cost goes with their pixels, so
 /// each one has its own limit. Smoke and Veils are soft enough to be
 /// drawn up a lot. Line Waves' lines, Dither's per-pixel cells and Pixel
-/// Valley's sharp squares are always drawn at full size, Topography's lines and Dot Field's marks up to 1152.
+/// Valley's sharp squares are always drawn at full size, and so is a room's still; Topography's lines and Dot Field's marks up to 1152.
 pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
     match id {
-        LiveBackgroundId::LineWaves | LiveBackgroundId::Dither | LiveBackgroundId::PixelValley => {
-            None
-        }
+        LiveBackgroundId::LineWaves
+        | LiveBackgroundId::Dither
+        | LiveBackgroundId::PixelValley
+        | LiveBackgroundId::SeaVilla => None,
         LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1152.0),
         LiveBackgroundId::Ferrofluid => Some(FERROFLUID_MAX_SHORT_SIDE),
         LiveBackgroundId::Veils => Some(432.0),

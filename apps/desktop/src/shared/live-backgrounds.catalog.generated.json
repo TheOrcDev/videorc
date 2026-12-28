@@ -349,6 +349,17 @@
         }
       ],
       "name": "Frost"
+    },
+    {
+      "id": "sea-villa",
+      "looks": [
+        {
+          "id": "daylight",
+          "name": "Daylight",
+          "posterAssetId": "live-sea-villa-daylight"
+        }
+      ],
+      "name": "Sea Villa"
     }
   ]
 }

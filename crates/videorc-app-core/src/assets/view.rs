@@ -141,6 +141,7 @@ pub fn live_background_name(id: &str) -> &'static str {
         "canyon" => "Canyon",
         "cloudbank" => "Cloudbank",
         "frost" => "Frost",
+        "sea-villa" => "Sea Villa",
         _ => "Live",
     }
 }
@@ -226,6 +227,7 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
         "canyon" => &[("sandstone", "Sandstone")],
         "cloudbank" => &[("storm-light", "Storm Light")],
         "frost" => &[("blue-ice", "Blue Ice")],
+        "sea-villa" => &[("daylight", "Daylight")],
         _ => &[],
     }
 }
@@ -247,6 +249,11 @@ fn look_name(id: &str, look: &str) -> String {
         .find(|(known, _)| *known == look)
         .map(|(_, name)| (*name).to_string())
         .unwrap_or_else(|| look.to_string())
+}
+
+/// `liveBackgroundHasMotion`: a room plays films, which have one speed.
+pub fn live_background_has_motion(id: &str) -> bool {
+    id != "sea-villa"
 }
 
 /// `LIVE_BACKGROUND_MOTION_OPTIONS`: Motion's segments (value, label).
@@ -600,6 +607,9 @@ mod tests {
 
     #[test]
     fn adjust_style_offers_motion_visibility_and_dim_with_their_ranges() {
+        assert!(live_background_has_motion("frost"));
+        // A room's films have one speed.
+        assert!(!live_background_has_motion("sea-villa"));
         assert_eq!(
             LIVE_BACKGROUND_MOTION_OPTIONS,
             [("calm", "Calm"), ("normal", "Normal")]
