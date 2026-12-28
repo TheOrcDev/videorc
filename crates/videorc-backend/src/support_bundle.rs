@@ -310,12 +310,13 @@ pub fn export_support_bundle(input: SupportBundleExportInput) -> Result<SupportB
     let path = directory.join(filename);
     let raw_json = serde_json::to_string_pretty(&bundle)?;
     let (final_json, extra_redactions) = scrub_finished_bundle_json(&raw_json, &known_secrets);
+    let had_extra = extra_redactions != SupportBundleRedactionSummary::default();
     bundle.redaction_summary.merge(extra_redactions);
-    let json = if extra_redactions == SupportBundleRedactionSummary::default() {
-        final_json
-    } else {
+    let json = if had_extra {
         let updated = serde_json::to_string_pretty(&bundle)?;
         scrub_finished_bundle_json(&updated, &known_secrets).0
+    } else {
+        final_json
     };
     std::fs::write(&path, json.as_bytes())
         .with_context(|| format!("Could not write support bundle {}", path.display()))?;
