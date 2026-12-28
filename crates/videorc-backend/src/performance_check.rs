@@ -874,6 +874,7 @@ pub async fn start(state: AppState, params: PerformanceCheckRunParams) -> Result
     tokio::spawn(async move {
         let outcome = {
             let _running = RunningGuard(&state.performance_check);
+            log_machine_power(&state, "check start");
             run_ladder(&state, &params).await
         };
         // Emitted after the guard dropped so `get` never reports running
@@ -888,6 +889,24 @@ pub async fn start(state: AppState, params: PerformanceCheckRunParams) -> Result
         state.emit_event("performance.check.completed", current_state(&state).await);
     });
     Ok(())
+}
+
+/// One line with the computer's power state (#3113): the bundle is often
+/// exported after the charger went back in, so the line says what the run
+/// ran on. The read starts now and logs on its own: no check or session
+/// ever waits for it, and one slower than two seconds logs nothing. Windows
+/// only: nothing is read elsewhere.
+pub(crate) fn log_machine_power(state: &AppState, context: &'static str) {
+    if !cfg!(target_os = "windows") {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let power = crate::machine_facts::sample_power_within(Duration::from_secs(2)).await;
+        if let Some(power) = power {
+            state.emit_log("info", crate::machine_facts::power_summary(context, &power));
+        }
+    });
 }
 
 /// Plan 212 S2: the Preview holds its last program frame from before rung
