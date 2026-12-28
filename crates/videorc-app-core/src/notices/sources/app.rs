@@ -10,6 +10,8 @@
 use super::OPEN_HEALTH_LABEL;
 use crate::notices::Store;
 use crate::notices::types::{Action, ActionKind, Input, Resolution, Tone};
+use crate::updater::rules::flow::UpdatePlatform;
+use crate::updater::rules::kept::{FailedUpdate, KeptBecause};
 
 /// `VIDEORC_CAMERA_KEY`.
 pub const VIDEORC_CAMERA_KEY: &str = "videorc-camera";
@@ -23,6 +25,8 @@ pub const BACKEND_ERROR_TITLE: &str = "Videorc hit a problem";
 /// `APP_CRASH_KEY` and its title (plan 260 S4.M2).
 pub const APP_CRASH_KEY: &str = "app-crash";
 pub const APP_CRASH_TITLE: &str = "Videorc quit unexpectedly";
+/// Windows: the last update did not install (W118).
+pub const UPDATE_FAILED_KEY: &str = "update-failed";
 /// `CAPTIONS_KEY`.
 pub const CAPTIONS_KEY: &str = "captions";
 /// `OUTPUT_TOO_HEAVY_KEY`.
@@ -178,6 +182,70 @@ pub fn app_crashed_previously(_record: &crate::app_crash_log::AppCrashRecord) ->
         actions: vec![open_health()],
         once: true,
         ..Input::default()
+    }
+}
+
+/// Windows and macOS (W118): the last update did not install and the version
+/// before it runs on. Behind the bell at launch, counted, as the crash above: what
+/// Videorc finds on its own never pops up (`policy`). Try again installs the
+/// update when it is downloaded, else looks for it, in Settings, About.
+pub fn update_not_installed(failed: &FailedUpdate) -> Input {
+    let FailedUpdate {
+        version,
+        current,
+        because,
+        platform,
+    } = failed;
+    Input {
+        key: UPDATE_FAILED_KEY.into(),
+        kind: "backend-error".into(),
+        title: format!("Videorc {version} wasn't installed"),
+        detail: Some(match platform {
+            UpdatePlatform::Windows => kept_on_windows(*because, current),
+            UpdatePlatform::MacOs => kept_on_a_mac(*because, current),
+        }),
+        actions: vec![action(
+            "try-update-again",
+            crate::updater::copy::TRY_AGAIN,
+            ActionKind::Door,
+        )],
+        once: true,
+        ..Input::default()
+    }
+}
+
+fn kept_on_windows(because: KeptBecause, current: &str) -> String {
+    match because {
+        KeptBecause::NotCopied => format!(
+            "Videorc couldn't copy the new files, so you still have {current}. Check that your disk has free space, then try again. If it still doesn't work, restart your computer first."
+        ),
+        KeptBecause::NotPutBack => format!(
+            "Windows couldn't replace Videorc's files, and part of {current} may be missing. Restart your computer, then try again. That repairs Videorc."
+        ),
+        // The last two are a Mac's.
+        KeptBecause::NotReplaced | KeptBecause::NotQuit | KeptBecause::NotAccepted => format!(
+            "Windows couldn't replace one of Videorc's files, so you still have {current}. Close other programs, then try again. If it still doesn't work, restart your computer first."
+        ),
+    }
+}
+
+/// A Mac swaps the whole app, so another program holding a file is not the
+/// cause there, and no part of the old version goes missing.
+fn kept_on_a_mac(because: KeptBecause, current: &str) -> String {
+    match because {
+        KeptBecause::NotCopied => format!(
+            "Videorc couldn't copy the new version, so you still have {current}. Check that your disk has free space, then try again. If it still doesn't work, restart your Mac first."
+        ),
+        KeptBecause::NotQuit => format!(
+            "Videorc took too long to quit, so you still have {current}. Try again. If it still doesn't work, restart your Mac first."
+        ),
+        KeptBecause::NotAccepted => format!(
+            "The downloaded update didn't pass Videorc's last check, so you still have {current}. Try again, and Videorc downloads it once more."
+        ),
+        // The last is Windows'.
+        KeptBecause::NotReplaced | KeptBecause::NotPutBack => format!(
+            "macOS couldn't replace Videorc, so you still have {current}. Try again. If it still doesn't work, restart your Mac first."
+        ),
     }
 }
 
@@ -443,6 +511,8 @@ pub enum AppPress {
     OpenRemoteSettings,
     /// The lighter output preset; then the entry is cleared.
     UseLighterPreset,
+    /// The update that did not install: now, or Settings at About.
+    TryUpdateAgain,
 }
 
 /// The press for an entry's button; `None` when it is not this source's.
@@ -456,6 +526,7 @@ pub fn app_press(key: &str, action_id: &str) -> Option<AppPress> {
         (SIDEKICK_KEY, "view-premium") => AppPress::ViewPremium,
         (_, "open-settings") => AppPress::OpenRemoteSettings,
         (OUTPUT_TOO_HEAVY_KEY, "use-preset") => AppPress::UseLighterPreset,
+        (UPDATE_FAILED_KEY, "try-update-again") => AppPress::TryUpdateAgain,
         _ => return None,
     })
 }
@@ -480,6 +551,60 @@ mod tests {
             Tone::Warning,
             "the bell counts a warning, never news"
         );
+    }
+
+    #[test]
+    fn an_update_that_did_not_install_waits_behind_the_bell_with_one_button() {
+        let said_on = |platform, because| {
+            let mut store = Store::new(0, crate::notices::policy::LAUNCH_QUIET_MS);
+            store.publish(
+                update_not_installed(&FailedUpdate {
+                    version: "0.40.2".into(),
+                    current: "0.40.1".into(),
+                    because,
+                    platform,
+                }),
+                1_000,
+            );
+            let entry = store.snapshot()[0].clone();
+            assert_eq!(entry.title, "Videorc 0.40.2 wasn't installed");
+            assert_eq!(entry.tone, Tone::Warning, "the bell counts it");
+            assert_eq!(entry.actions.len(), 1);
+            assert_eq!(entry.actions[0].label, "Try again");
+            assert_eq!(
+                app_press(&entry.key, &entry.actions[0].id),
+                Some(AppPress::TryUpdateAgain)
+            );
+            entry.detail.unwrap()
+        };
+        let said = |because| said_on(UpdatePlatform::Windows, because);
+        assert_eq!(
+            said(KeptBecause::NotReplaced),
+            "Windows couldn't replace one of Videorc's files, so you still have 0.40.1. Close other programs, then try again. If it still doesn't work, restart your computer first."
+        );
+        assert!(said(KeptBecause::NotCopied).contains("free space"));
+        assert!(said(KeptBecause::NotPutBack).contains("Restart your computer"));
+
+        let said = |because| said_on(UpdatePlatform::MacOs, because);
+        assert_eq!(
+            said(KeptBecause::NotReplaced),
+            "macOS couldn't replace Videorc, so you still have 0.40.1. Try again. If it still doesn't work, restart your Mac first."
+        );
+        assert!(said(KeptBecause::NotCopied).contains("free space"));
+        assert!(said(KeptBecause::NotQuit).contains("took too long to quit"));
+        assert!(said(KeptBecause::NotAccepted).contains("downloads it once more"));
+        for because in [
+            KeptBecause::NotCopied,
+            KeptBecause::NotReplaced,
+            KeptBecause::NotPutBack,
+            KeptBecause::NotQuit,
+            KeptBecause::NotAccepted,
+        ] {
+            let detail = said(because);
+            assert!(detail.contains("you still have 0.40.1"), "{detail}");
+            assert!(!detail.contains("Windows"), "{detail}");
+            assert!(!detail.contains("computer"), "{detail}");
+        }
     }
 
     #[test]

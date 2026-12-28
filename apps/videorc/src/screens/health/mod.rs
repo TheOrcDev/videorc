@@ -29,7 +29,10 @@ use videorc_app_core::studio::cloud_program_health::{self as cloud_health, Progr
 use videorc_app_core::studio::health_page::{
     self as h, CameraGroupInputs, Fields, PageInputs, RecordingLog,
 };
-use videorc_app_core::studio::linux_desktop::LinuxKeyringStatus;
+use videorc_app_core::studio::linux_desktop::{
+    GRAPHICS_CARD, LinuxKeyringStatus, graphics_card_copy,
+};
+use videorc_app_core::studio::screen_views::talk_show_room;
 use videorc_app_core::{
     AppPaths, BackendClient, BackendEvent, Logger, Studio,
     crash_log::{self, CrashRecord},
@@ -112,6 +115,8 @@ pub struct HealthScreen {
     pub(super) risk_copied: bool,
     removing: bool,
     confirm: DialogHandle,
+    confirm_graphics_card: DialogHandle,
+    trying_graphics_card: bool,
     /// Plan 257 / P1489: Linux desktop diagnostics + keyring probe.
     linux_keyring: Option<LinuxKeyringStatus>,
     linux_desktop: Option<Value>,
@@ -142,6 +147,7 @@ impl HealthScreen {
             false,
             None,
             None,
+            false,
         );
         let mut snapshots = studio.watch();
         let mut telemetry = studio.telemetry();
@@ -183,9 +189,10 @@ impl HealthScreen {
                     if current.diagnostics_revision() != checked_stats {
                         checked_stats = current.diagnostics_revision();
                         let now = Instant::now();
+                        let capture_sources = sources_in_use(&snapshot.settings.capture_doc);
                         let checks = h::page_checks(
                             &current,
-                            Fields::of(snapshot.settings.capture_doc.get("sources")),
+                            Fields::of(Some(&capture_sources)),
                             cfg!(target_os = "macos"),
                             h::current_platform(),
                             now,
@@ -295,6 +302,8 @@ impl HealthScreen {
             risk_copied: false,
             removing: false,
             confirm: DialogHandle::new(false),
+            confirm_graphics_card: DialogHandle::new(false),
+            trying_graphics_card: false,
             linux_keyring: None,
             linux_desktop: None,
             cloud_room: None,
@@ -393,6 +402,7 @@ impl HealthScreen {
             self.removing,
             self.linux_keyring.as_ref(),
             self.linux_desktop.as_ref(),
+            self.trying_graphics_card,
         );
         let warning_events: Vec<_> = self
             .studio
@@ -657,13 +667,15 @@ fn page_view(
     removing: bool,
     linux_keyring: Option<&LinuxKeyringStatus>,
     linux_desktop: Option<&Value>,
+    trying_graphics_card: bool,
 ) -> h::HealthPageView {
     let snapshot = studio.snapshot();
     let telemetry = studio.telemetry_now();
+    let capture_sources = sources_in_use(&snapshot.settings.capture_doc);
     h::health_page(&PageInputs {
         telemetry: &telemetry,
         summary: &snapshot.health,
-        capture_sources: Fields::of(snapshot.settings.capture_doc.get("sources")),
+        capture_sources: Fields::of(Some(&capture_sources)),
         native_preview_surface_enabled: cfg!(target_os = "macos"),
         platform: h::current_platform(),
         // B11: a packaged build never shows the development hint.
@@ -682,8 +694,16 @@ fn page_view(
         },
         linux_keyring,
         linux_desktop,
+        session_runs: snapshot.session.is_session_active()
+            || talk_show_room(studio.cloud_now().status.as_ref()).open,
+        trying_graphics_card,
         now: Instant::now(),
     })
+}
+
+/// The capture config's sources, a screen its scene hides as Off.
+fn sources_in_use(capture: &Value) -> Value {
+    videorc_app_core::scenes::v2::sources_in_use(&capture["sources"], &capture["layout"])
 }
 
 /// A session's health events in (created_at, id) order, each once, the

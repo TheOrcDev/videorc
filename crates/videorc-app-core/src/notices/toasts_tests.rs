@@ -918,6 +918,14 @@ fn only_the_barrier_timeout_stays_a_session_toast() {
             secs(20),
         ),
         (
+            "sound-missing",
+            warn.clone(),
+            NoticeKind::Warning,
+            "Sound is missing",
+            "sound-missing",
+            secs(20),
+        ),
+        (
             "microphone-capture-worker-fallback",
             warn.clone(),
             NoticeKind::Warning,
@@ -1064,6 +1072,31 @@ fn a_separate_file_says_which_and_why() {
         (
             "Separate file stopped early".to_string(),
             "Videorc couldn't finish this file.".to_string()
+        )
+    );
+    // With several cameras the file is named after its camera (plan 279 M7).
+    for (message, title) in [
+        (
+            "Camera (Desk) capture failed after source recovery",
+            "Desk file stopped",
+        ),
+        (
+            "Camera (FaceTime HD Camera (Built-in)) muxer failed: gone",
+            "FaceTime HD Camera (Built-in) file stopped",
+        ),
+        ("Camera (Desk muxer failed: gone", "Camera file stopped"),
+        ("Camera () muxer failed: gone", "Camera file stopped"),
+    ] {
+        assert_eq!(separate_file_failed_copy(message, true).0, title);
+    }
+    assert_eq!(
+        camera_without_file_copy(
+            "Camera (Desk) has no separate file: this computer can't encode another video at the same time."
+        ),
+        (
+            "Desk gets no separate file".to_string(),
+            "This computer can't encode another video at the same time. Desk is still in your Combined recording when a scene shows it."
+                .to_string()
         )
     );
     let mut notices = SessionNotices::new();

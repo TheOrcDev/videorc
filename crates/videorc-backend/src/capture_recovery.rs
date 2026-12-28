@@ -1081,8 +1081,7 @@ impl CaptureRecoveryDriver for BackendCaptureRecoveryDriver {
                     // it no longer owns the session-start/shutdown mutex.
                     let compositor_run_id = compositor_status(&state).await.run_id;
                     let session_id = state.diagnostics.lock().await.session_id.clone();
-                    let restart =
-                        complete_force_restart_preview_camera(&state, restart_attempt).await;
+                    let restart = complete_force_restart_preview_camera(restart_attempt).await;
 
                     match restart {
                         PreviewCameraForceRestartResult::Restarted { status, generation } => {
@@ -3132,7 +3131,7 @@ async fn handle_capture_health_transition_with_driver(
         } => {
             let (recovery_stage, scope) = match stage {
                 CaptureStage::CameraDelivery => {
-                    if state.preview_camera.lock().await.status.state
+                    if state.cameras.lock_main().await.status.state
                         == PreviewCameraState::Disconnected
                     {
                         return capture_recovery_status(&state).await;

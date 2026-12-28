@@ -33,6 +33,8 @@ use std::path::{Component, Path, PathBuf};
 
 use semver::Version;
 
+use crate::flow::UpdatePlatform;
+pub use crate::kept::{FailedUpdate, KeptBecause};
 use crate::log::UpdaterLog;
 use crate::mirror::UpdateFailure;
 use crate::windows_signature::{
@@ -304,6 +306,32 @@ pub fn quit_install(
     })
 }
 
+/// Where the installer leaves why it kept the installed version (W118): under
+/// HKCU, the names of `INSTALL_REG_KEY`, `UPDATE_FAILURE_CODE_VALUE` and
+/// `UPDATE_FAILURE_VERSION_VALUE` in `scripts/lib/gpui-windows-bundle.mjs`
+/// (its test keeps them equal). The app has quit by then and never sees the
+/// installer's exit code.
+pub const INSTALL_REG_KEY: &str = r"Software\dc132180-0846-56c7-9bcd-5739e177950a";
+pub const UPDATE_FAILURE_CODE_VALUE: &str = "UpdateFailureCode";
+pub const UPDATE_FAILURE_VERSION_VALUE: &str = "UpdateFailureVersion";
+
+/// What the installer left behind, as something to say; `None` when it left
+/// nothing, an unknown code, or a version that is not newer than the one
+/// running (it was installed some other way since).
+pub fn failed_update(
+    code: Option<u32>,
+    version: Option<&str>,
+    current: &str,
+) -> Option<FailedUpdate> {
+    let because = match code? {
+        3 => KeptBecause::NotCopied,
+        4 => KeptBecause::NotReplaced,
+        5 => KeptBecause::NotPutBack,
+        _ => return None,
+    };
+    FailedUpdate::of(UpdatePlatform::Windows, because, version?, current)
+}
+
 /// Spawns the verified NSIS installer detached so it survives Videorc's exit
 /// and upgrades the install directory cleanly once Videorc releases its locks.
 #[cfg(windows)]
@@ -358,6 +386,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_kept_version_is_said_once_with_its_reason() {
+        for (code, because) in [
+            (3, KeptBecause::NotCopied),
+            (4, KeptBecause::NotReplaced),
+            (5, KeptBecause::NotPutBack),
+        ] {
+            assert_eq!(
+                failed_update(Some(code), Some("0.40.2"), "0.40.1"),
+                Some(FailedUpdate {
+                    version: "0.40.2".into(),
+                    current: "0.40.1".into(),
+                    because,
+                    platform: UpdatePlatform::Windows,
+                })
+            );
+        }
+        for (code, version) in [
+            (None, Some("0.40.2")),
+            (Some(4), None),
+            // Installed, aborted before it began, or a code of a later version.
+            (Some(0), Some("0.40.2")),
+            (Some(2), Some("0.40.2")),
+            (Some(9), Some("0.40.2")),
+            // Installed by hand since, or not a version.
+            (Some(4), Some("0.40.1")),
+            (Some(4), Some("0.39.9")),
+            (Some(4), Some("newest")),
+        ] {
+            assert_eq!(
+                failed_update(code, version, "0.40.1"),
+                None,
+                "{code:?} {version:?}"
+            );
+        }
     }
 
     #[test]

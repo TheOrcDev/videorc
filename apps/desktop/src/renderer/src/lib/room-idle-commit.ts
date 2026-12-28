@@ -1,5 +1,6 @@
 import type {
   CompositorStatus,
+  Device,
   LayoutSettings,
   Scene,
   SceneCommitStatus,
@@ -67,13 +68,20 @@ export type IdleCommit = {
  */
 export function idleCommitOutput(
   commit: IdleCommit,
-  settings: Parameters<typeof cameraOutputLayout>[2]
+  settings: Parameters<typeof cameraOutputLayout>[2],
+  devices: readonly Device[]
 ): IdleCommit {
   return {
     ...commit,
     params: {
       ...commit.params,
-      layout: cameraOutputLayout(commit.params.layout, commit.params.sources.cameraId, settings)
+      layout: cameraOutputLayout(
+        commit.params.layout,
+        commit.params.sources.cameraId,
+        settings,
+        devices,
+        commit.params.sources.cameraName
+      )
     }
   }
 }

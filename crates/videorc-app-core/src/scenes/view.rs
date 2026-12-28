@@ -27,7 +27,12 @@ pub const CAPTURE_KEYS: [&str; 7] = [
     "testPattern",
 ];
 /// `CAMERA_KEYS`: the camera every scene shares.
-pub const CAMERA_KEYS: [&str; 3] = ["cameraId", "cameraName", "cameraOff"];
+pub const CAMERA_KEYS: [&str; 4] = [
+    "cameraId",
+    "cameraName",
+    "cameraOff",
+    crate::cameras::close_up::SOURCE_KEY,
+];
 
 fn pick(sources: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
@@ -92,7 +97,8 @@ pub fn saved_scene_view(scene: &Scene, orientation: Orientation, camera: &Value)
 /// layout in the snapshot's orientation, its background and audio. The
 /// other orientation's layout comes from `template` (the scene itself on an
 /// edit, its original on a duplicate, the scene on stream for a new one,
-/// D6). The snapshot's camera is dropped (D9).
+/// D6), and so do the cameras it remembers. The snapshot's camera is dropped
+/// (D9).
 pub fn scene_from_saved(saved: &SavedScene, template: &Scene) -> Scene {
     let layout = saved.visual.get("layout").cloned().unwrap_or(Value::Null);
     let mut scene = Scene {
@@ -110,6 +116,7 @@ pub fn scene_from_saved(saved: &SavedScene, template: &Scene) -> Scene {
             .unwrap_or(Value::Null),
         audio: saved.audio.clone(),
         cloud: saved.cloud.clone(),
+        cameras: template.cameras.clone(),
     };
     scene.set_layout(Orientation::of_layout(&layout), layout);
     scene

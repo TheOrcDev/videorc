@@ -23,6 +23,8 @@ import {
 } from '@/lib/section-doors'
 import {
   separateFileFailedToast,
+  cameraWithoutFileToast,
+  separateFileCameraFromMessage,
   separateFileRoleFromMessage
 } from '@/lib/separate-source-recordings-view'
 import {
@@ -90,14 +92,15 @@ function openInLibrary(sessionId: string | undefined): NotificationAction {
   }
 }
 
-/** The file the message names when only one ended (W135; the backend's
- * `shed_message` in `source_iso.rs` writes it). */
-export function separateFilesShedTitle(message: string): string {
-  const screen = message.includes('Screen file')
-  const camera = message.includes('Camera file')
-  if (screen && !camera) return 'Screen file stopped early'
-  if (camera && !screen) return 'Camera file stopped early'
-  return 'Separate files stopped early'
+/** The file that stopped early, named in the backend's words (`shed_message` in
+ * `source_iso.rs`, W135): Screen, Camera, or the camera's name. */
+export function separateFileShed(message: string): string | null {
+  return / The (.+) file ends at /.exec(message)?.[1] ?? null
+}
+
+export function separateFileShedTitle(message: string): string {
+  const file = separateFileShed(message)
+  return file ? `${file} file stopped early` : 'Separate files stopped early'
 }
 
 export const DISK_FULL_WORDS = {
@@ -192,8 +195,23 @@ export function publishHealthEvent(
       (context.recording.state === 'recording' || context.recording.state === 'streaming')
     const copy = separateFileFailedToast(event.message, takeRunning)
     const role = separateFileRoleFromMessage(event.message) ?? 'file'
+    // One notice per file: a take can have several cameras.
+    const camera = separateFileCameraFromMessage(event.message)
     store.publish({
-      key: `separate-file:${event.sessionId ?? 'take'}:${role}`,
+      key: `separate-file:${event.sessionId ?? 'take'}:${camera ? `${role}:${camera}` : role}`,
+      kind: 'separate-file',
+      title: copy.title,
+      detail: copy.description,
+      actions: [door('health')],
+      once: true
+    })
+    return true
+  }
+  if (event.code === 'separate-source-recordings-encoder-limit') {
+    const copy = cameraWithoutFileToast(event.message)
+    const camera = separateFileCameraFromMessage(event.message) ?? 'camera'
+    store.publish({
+      key: `separate-file:${event.sessionId ?? 'take'}:no-encoder:${camera}`,
       kind: 'separate-file',
       title: copy.title,
       detail: copy.description,
@@ -204,9 +222,10 @@ export function publishHealthEvent(
   }
   if (event.code === 'separate-source-recordings-shed') {
     store.publish({
-      key: `separate-files-shed:${event.sessionId ?? 'take'}`,
+      // One notice per file: they stop one at a time.
+      key: `separate-files-shed:${event.sessionId ?? 'take'}:${separateFileShed(event.message) ?? 'file'}`,
       kind: 'separate-file',
-      title: separateFilesShedTitle(event.message),
+      title: separateFileShedTitle(event.message),
       detail: event.message,
       actions: [door('health')],
       once: true

@@ -145,7 +145,7 @@ impl ScreenFrameView {
         }
         #[cfg(target_os = "macos")]
         {
-            macos::read_capture_buffer(&self.frame, max_side).ok_or(Refused::Unreadable)
+            read_capture_buffer(&self.frame, max_side).ok_or(Refused::Unreadable)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -414,6 +414,9 @@ pub(crate) fn downscale_bgra(
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) use macos::read_capture_buffer;
+
+#[cfg(target_os = "macos")]
 mod macos {
     use objc2_core_video::{
         CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
@@ -424,12 +427,11 @@ mod macos {
 
     use super::{BgraImage, downscale_bgra};
     use crate::frame_store::FrameHandle;
-    use crate::preview_screen::PreviewScreenPixelFormat;
 
     /// A zero-copy frame's pixels: its IOSurface, else its pixel buffer,
     /// each locked read-only for the one pass the box filter makes.
-    pub(super) fn read_capture_buffer(
-        frame: &FrameHandle<PreviewScreenPixelFormat>,
+    pub(crate) fn read_capture_buffer<P>(
+        frame: &FrameHandle<P>,
         max_side: u32,
     ) -> Option<BgraImage> {
         let (width, height) = (frame.width, frame.height);

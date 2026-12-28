@@ -77,6 +77,20 @@ impl Slide {
 /// renderers ignore, and is no animation's index.
 const SLIDES: u32 = u32::MAX - 1;
 
+/// A quad whose color [`Scene::recolor`] can change without the window being
+/// drawn again (Videorc, W199). The quad names its place in the scene's list
+/// of these, plus one, in its background's padding.
+#[derive(Copy, Clone, Debug)]
+struct Recolorable {
+    key: u64,
+    /// The opacity it was painted at.
+    opacity: f32,
+    /// What it shows, at that opacity.
+    shown: Hsla,
+    /// Where [`Scene::finish`] put it; none if it was clipped away.
+    place: Option<usize>,
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -97,6 +111,7 @@ pub struct Scene {
     slide: Option<Slide>,
     /// Layers begun inside the sliding one, which stays one layer.
     layers_in_slide: usize,
+    recolorables: Vec<Recolorable>,
 }
 
 #[expect(missing_docs)]
@@ -118,6 +133,65 @@ impl Scene {
         self.animations.clear();
         self.slide = None;
         self.layers_in_slide = 0;
+        self.recolorables.clear();
+    }
+
+    /// Inserts a quad filled with `color` that [`Self::recolor`] finds by `key`.
+    pub fn insert_recolorable_quad(&mut self, key: u64, quad: Quad, color: Hsla, opacity: f32) {
+        self.insert_recolorable(
+            quad,
+            Recolorable {
+                key,
+                opacity,
+                shown: color.opacity(opacity),
+                place: None,
+            },
+        );
+    }
+
+    fn insert_recolorable(&mut self, mut quad: Quad, recolorable: Recolorable) {
+        self.recolorables.push(Recolorable {
+            place: None,
+            ..recolorable
+        });
+        quad.background = recolorable.shown.into();
+        quad.background.pad = self.recolorables.len() as u32;
+        self.insert_primitive(quad);
+    }
+
+    /// Fills the quads painted under `key` with `colors`, in the order they
+    /// were painted, and says whether any that shows looks different now.
+    /// `None`, changing nothing, unless there is one color for each: a caller
+    /// that gets an answer can rely on the picture showing `colors`.
+    pub fn recolor(&mut self, key: u64, colors: &[Hsla]) -> Option<bool> {
+        let painted = self.recolorables.iter().filter(|quad| quad.key == key);
+        if colors.is_empty() || painted.count() != colors.len() {
+            return None;
+        }
+        let mut changed = false;
+        let painted = self.recolorables.iter_mut().filter(|quad| quad.key == key);
+        for (recolorable, color) in painted.zip(colors) {
+            let shown = color.opacity(recolorable.opacity);
+            if recolorable.shown == shown {
+                continue;
+            }
+            recolorable.shown = shown;
+            if let Some(quad) = recolorable.place.and_then(|place| self.quads.get_mut(place)) {
+                quad.background.solid = shown;
+                changed = true;
+            }
+        }
+        Some(changed)
+    }
+
+    /// Test support (Videorc): what the finished scene holds for `key`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recolorable_colors(&self, key: u64) -> Vec<Hsla> {
+        self.recolorables
+            .iter()
+            .filter(|quad| quad.key == key)
+            .filter_map(|quad| self.quads.get(quad.place?)?.background.as_solid())
+            .collect()
     }
 
     /// Starts a layer whose sprites [`Self::slide`] can move. It covers all
@@ -406,6 +480,13 @@ impl Scene {
                             prev_scene.animations.get(sprite.animation.0 as usize)
                     {
                         self.insert_animated_sprite(*sprite, *animation);
+                    } else if let Primitive::Quad(quad) = primitive
+                        && let Some(recolorable) = prev_scene
+                            .recolorables
+                            .get(quad.background.pad.wrapping_sub(1) as usize)
+                    {
+                        // As it shows now, not as it was painted.
+                        self.insert_recolorable(*quad, *recolorable);
                     } else {
                         let mut primitive = primitive.clone();
                         // Where it is now; replayed text no longer slides.
@@ -447,6 +528,15 @@ impl Scene {
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
                     animation.sprite_index = index;
+                }
+            }
+        }
+        // And recolorable quads where theirs did.
+        if !self.recolorables.is_empty() {
+            for (place, quad) in self.quads.iter().enumerate() {
+                let index = quad.background.pad.wrapping_sub(1) as usize;
+                if let Some(recolorable) = self.recolorables.get_mut(index) {
+                    recolorable.place = Some(place);
                 }
             }
         }

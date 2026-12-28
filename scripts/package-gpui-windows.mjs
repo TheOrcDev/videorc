@@ -53,6 +53,7 @@ import {
   isWindowsPe,
   isWindowsVersion,
   matchesFilter,
+  renameWhenFree,
   renderNsisScript,
   unswappedStagedEntries,
   windowsInstallerFilename
@@ -301,7 +302,9 @@ function main() {
   }
 
   fs.rmSync(stageDir, { recursive: true, force: true })
-  fs.renameSync(partial, stageDir)
+  // The backend just ran in there (`probeBackendRoom`): Windows can hold it a
+  // moment longer.
+  renameWhenFree(partial, stageDir)
 
   const installerName = windowsInstallerFilename(version)
   const installerPath = path.join(out, installerName)

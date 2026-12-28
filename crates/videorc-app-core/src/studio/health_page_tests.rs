@@ -739,6 +739,8 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
         camera: Default::default(),
         linux_keyring: None,
         linux_desktop: None,
+        session_runs: false,
+        trying_graphics_card: false,
         now,
     });
     assert_eq!(view.checks.len(), 14);
@@ -820,6 +822,34 @@ fn an_idle_test_pattern_reads_as_the_electron_baseline_does() {
 }
 
 #[test]
+fn overview_says_what_a_slow_computer_left_out_of_the_video() {
+    let skipped = |stats: Value| {
+        overview_metrics(f(&stats), f(&Value::Null))
+            .into_iter()
+            .filter(|metric| {
+                metric.label.starts_with("Skipped, ") || metric.label.contains("stall")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        skipped(json!({"encoderBridgeOutputPreEncodeSkippedFrames": 43,
+            "encoderBridgeScheduleSkippedMs": 2016})),
+        [
+            metric("Skipped, encoder busy", "43 frames"),
+            metric("Skipped after a stall", "2016 ms"),
+        ]
+    );
+    // Never an unmeasured zero.
+    assert_eq!(
+        skipped(json!({})),
+        [
+            metric("Skipped, encoder busy", NO_VALUE),
+            metric("Skipped after a stall", NO_VALUE),
+        ]
+    );
+}
+
+#[test]
 fn windows_without_preview_yet_is_neutral_and_not_counted_by_health() {
     let now = Instant::now();
     for preview_payload in [
@@ -850,6 +880,8 @@ fn windows_without_preview_yet_is_neutral_and_not_counted_by_health() {
             camera: Default::default(),
             linux_keyring: None,
             linux_desktop: None,
+            session_runs: false,
+            trying_graphics_card: false,
             now,
         });
         let attention: Vec<(&str, &str)> = view
@@ -909,6 +941,8 @@ fn a_missing_recorder_says_so_and_opens_its_group() {
         camera: Default::default(),
         linux_keyring: None,
         linux_desktop: None,
+        session_runs: false,
+        trying_graphics_card: false,
         now,
     });
     assert_eq!(view.ffmpeg_missing, Some(copy::FFMPEG_MISSING_PACKAGED));
@@ -1109,7 +1143,7 @@ fn every_field_the_page_reads_is_one_the_backend_writes() {
         include_str!("../../../videorc-protocol/src/source_status.rs"),
     ];
     /// Read from outside the protocol, each with where it comes from.
-    const ELSEWHERE: [(&str, &str); 5] = [
+    const ELSEWHERE: [(&str, &str); 6] = [
         (
             "firstFrameContract",
             "Electron main's first-frame contract, on the surface status (Linux app window)",
@@ -1117,6 +1151,10 @@ fn every_field_the_page_reads_is_one_the_backend_writes() {
         (
             "cameraName",
             "the capture config's sources (`lib/capture.ts`)",
+        ),
+        (
+            "captureOff",
+            "the capture config's sources: Screen is Off, or its scene hides it (`sources_in_use`)",
         ),
         (
             "nativePreviewHostKind",
@@ -1239,6 +1277,8 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         camera: Default::default(),
         linux_keyring: Some(&keyring),
         linux_desktop: Some(&desktop),
+        session_runs: false,
+        trying_graphics_card: false,
         now,
     };
     let view = health_page(&inputs("linux"));
@@ -1262,6 +1302,34 @@ fn linux_adds_its_desktop_rows_alerts_and_app_window_numbers() {
         .iter()
         .find(|group| group.id == "preview")
         .unwrap();
+    assert_eq!(preview.action, None);
+    // The way back to a graphics card that was left alone: Linux only, in its
+    // alert, and never while a recording or stream runs or a try is on its way.
+    let locked_out = json!({
+        "groups": [],
+        "portal": {"frontend": "running", "screenCastVersion": 5},
+        "graphicsCardLockedOut": true
+    });
+    let page = |platform, session_runs, trying_graphics_card| {
+        health_page(&PageInputs {
+            linux_desktop: Some(&locked_out),
+            session_runs,
+            trying_graphics_card,
+            ..inputs(platform)
+        })
+    };
+    let linux = page("linux", false, false);
+    assert_eq!(linux.linux_issues.len(), 1);
+    assert_eq!(linux.linux_issues[0].id, GRAPHICS_CARD);
+    assert!(!linux.graphics_card_waits);
+    assert!(page("linux", true, false).graphics_card_waits);
+    assert!(page("linux", false, true).graphics_card_waits);
+    // The verdict above that alert names it, and only there.
+    assert_ne!(linux.verdict.variant, VerdictVariant::Success);
+    assert!(linux.verdict.title.contains("attention: Graphics card"));
+    assert!(!view.verdict.title.contains("Graphics card"));
+    let mac = page("darwin", false, false);
+    assert!(mac.linux_issues.is_empty() && mac.unchecked.is_empty());
     let first: Vec<(&str, &str)> = preview.metrics[..3]
         .iter()
         .map(|m| (m.label.as_str(), m.value.as_str()))
@@ -1672,6 +1740,8 @@ fn the_verdict_follows_the_recorder() {
             camera: Default::default(),
             linux_keyring: None,
             linux_desktop: None,
+            session_runs: false,
+            trying_graphics_card: false,
             now,
         })
     };

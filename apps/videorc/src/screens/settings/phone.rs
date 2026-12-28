@@ -10,7 +10,7 @@ use videorc_app_core::settings_page::remote::{
 };
 use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
-    alert::Alert,
+    alert::{Alert, AlertVariant},
     button::{Button, ButtonVariant},
     dialog::{Dialog, DialogSize},
     icon::{IconName, icon},
@@ -384,7 +384,18 @@ impl SettingsScreen {
             );
         }
 
-        if show_trouble {
+        let firewall = self
+            .phone
+            .as_ref()
+            .and_then(videorc_app_core::settings_page::phone_firewall::firewall_warning)
+            .filter(|_| !expired);
+        if let Some(words) = firewall {
+            body = body.child(
+                Alert::new("pair-firewall")
+                    .variant(AlertVariant::Warning)
+                    .title(words),
+            );
+        } else if show_trouble {
             body = body.child(
                 Alert::new("pair-trouble").title(
                     "Nothing connected yet. Check that the phone is on the same Wi-Fi (guest and office networks often block devices from seeing each other), and allow incoming connections if your firewall asked.",

@@ -146,7 +146,7 @@ impl Producer {
                 else {
                     return self.unavailable("native-camera-not-running");
                 };
-                let Some((frame, _)) = source.latest_frame_blocking() else {
+                let Some(frame) = source.newest_frame_blocking() else {
                     return self.unavailable("native-camera-no-frame-yet");
                 };
                 if frame.bytes.is_empty() {
@@ -192,8 +192,8 @@ pub(crate) async fn current_logical(state: &AppState) -> Result<(u32, u32), &'st
     let source = crate::preview_camera::preview_camera_frame_source(state)
         .await
         .ok_or("Native camera is not running")?;
-    let (frame, _) = source
-        .latest_frame_blocking()
+    let frame = source
+        .newest_frame_blocking()
         .ok_or("Native camera has no frame yet")?;
     logical_size_for(frame.width, frame.height).ok_or("Camera size outside S10 limits")
 }

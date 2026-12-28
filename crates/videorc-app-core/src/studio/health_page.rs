@@ -29,7 +29,8 @@ use videorc_protocol::{
 use super::camera_frame_rate::{CameraLowFrameRate, camera_low_frame_rate_line};
 use super::health::{HealthSummary, HealthTelemetry};
 use super::linux_desktop::{
-    LinuxKeyringStatus, LinuxSetupIssue, linux_desktop_checks, linux_desktop_issues,
+    GRAPHICS_CARD, LinuxKeyringStatus, LinuxSetupIssue, graphics_card_copy, linux_desktop_checks,
+    linux_desktop_issues,
 };
 use super::virtual_camera::{VIDEORC_CAMERA, camera_copy, camera_hidden};
 use crate::crash_log::CrashRecord;
@@ -2035,6 +2036,10 @@ pub struct PageInputs<'a> {
     /// Plan 257 S18, Linux only: the backend's `diagnostics.linuxDesktop`
     /// answer, `None` until it arrives.
     pub linux_desktop: Option<&'a Value>,
+    /// A recording or stream runs, so the graphics card stays as it is.
+    pub session_runs: bool,
+    /// Try the graphics card again runs.
+    pub trying_graphics_card: bool,
     pub now: Instant,
 }
 
@@ -2047,6 +2052,12 @@ pub struct HealthPageView {
     /// Plan 257 S18: one alert per Linux setup problem, above the checks
     /// (`LinuxSetupAlert`); empty off Linux.
     pub linux_issues: Vec<LinuxSetupIssue>,
+    /// Problems with an alert but no check of their own, for the verdict:
+    /// it must not say all is well above a warning.
+    pub unchecked: Vec<String>,
+    /// The graphics card alert's button waits: a recording or stream runs,
+    /// or a try is on its way.
+    pub graphics_card_waits: bool,
     pub groups: Vec<MetricGroupView>,
 }
 
@@ -2095,8 +2106,11 @@ fn preview_inputs<'a>(
     PreviewInputs {
         stats: Fields::of(telemetry.diagnostics.as_ref()),
         expects_camera: sources.text("cameraId").is_some_and(|id| !id.is_empty()),
-        expects_screen: sources.text("screenId").is_some_and(|id| !id.is_empty())
-            || sources.text("windowId").is_some_and(|id| !id.is_empty()),
+        // W162: `captureOff` is also how a screen its scene hides reads here
+        // (`sources_in_use`).
+        expects_screen: !sources.flag("captureOff")
+            && (sources.text("screenId").is_some_and(|id| !id.is_empty())
+                || sources.text("windowId").is_some_and(|id| !id.is_empty())),
         native_preview_surface_enabled,
         platform,
         camera: Fields::of(telemetry.preview_camera.as_ref()),
@@ -2204,7 +2218,12 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
                 .flag("recordingAtRisk")
                 .then(|| RECORDING_AT_RISK_ADVICE.to_string())
         });
-    let verdict = health_verdict(&checks, &[], advice);
+    let unchecked: Vec<String> = linux_issues
+        .iter()
+        .filter(|issue| issue.id == GRAPHICS_CARD)
+        .map(|_| graphics_card_copy::NAME.to_string())
+        .collect();
+    let verdict = health_verdict(&checks, &unchecked, advice);
     let needs = |ids: &[&str]| {
         checks
             .iter()
@@ -2316,6 +2335,8 @@ pub fn health_page(inputs: &PageInputs) -> HealthPageView {
         checks,
         ffmpeg_missing: ffmpeg_missing.then_some(ffmpeg_missing_copy(inputs.development, mac)),
         linux_issues,
+        unchecked,
+        graphics_card_waits: inputs.session_runs || inputs.trying_graphics_card,
         groups,
     }
 }
@@ -2375,6 +2396,17 @@ fn overview_metrics(stats: Fields, stream: Fields) -> Vec<Metric> {
         metric(
             "Dropped frames",
             format_dropped_frames(dropped_or_health(stats, stream)),
+        ),
+        // What a computer that can't keep up leaves out of the video: frames
+        // skipped while the encoder is full (one by one or many in a row),
+        // then everything owed once the recording is 2 s behind.
+        metric(
+            "Skipped, encoder busy",
+            format_frame_lag(stats.num("encoderBridgeOutputPreEncodeSkippedFrames")),
+        ),
+        metric(
+            "Skipped after a stall",
+            format_ms(stats.num("encoderBridgeScheduleSkippedMs")),
         ),
         metric(
             "Encoder speed",

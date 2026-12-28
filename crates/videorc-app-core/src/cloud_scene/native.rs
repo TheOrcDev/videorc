@@ -7,6 +7,7 @@ use super::parse::{default_scene_guests, parse_cloud_scene_extension, scene_cont
 use super::types::{
     CloudScene, SceneCrop, SceneFit, SceneItem, SceneMask, SceneOrientation, SceneRect, SceneRole,
 };
+use crate::cameras::options::other_camera_of;
 use crate::editor::stage::{
     PictureFit, StageRect, background_stage_margin, effective_camera_mask_shape, layer_fit,
     scene_camera_on_stage, scene_stage_rect,
@@ -17,6 +18,8 @@ use crate::editor::stage::{
 pub enum CloudSceneSkipReason {
     TestPattern,
     Hidden,
+    /// The host has one camera in the room: the main one (plan 279).
+    OtherCamera,
 }
 
 /// A source the room cannot show, named, never silently dropped.
@@ -97,6 +100,13 @@ pub fn cloud_scene_from_native(
             skipped.push(CloudSceneSkip {
                 source_id: source.id.clone(),
                 reason: CloudSceneSkipReason::TestPattern,
+            });
+            continue;
+        }
+        if other_camera_of(source).is_some() {
+            skipped.push(CloudSceneSkip {
+                source_id: source.id.clone(),
+                reason: CloudSceneSkipReason::OtherCamera,
             });
             continue;
         }

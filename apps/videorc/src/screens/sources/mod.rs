@@ -69,7 +69,7 @@ use videorc_kit::tokens::{Theme, size, text};
 
 use crate::app::permissions::Permissions;
 use crate::app::shell::Shell;
-use crate::screens::studio::audio::meter::segmented_meter;
+use crate::screens::studio::audio::meter::{DrawnMeter, segmented_meter};
 
 mod srt_camera;
 
@@ -84,7 +84,7 @@ pub const KEY_CONTEXT: &str = "SourcesAudio";
 /// through its title.
 const ROOM_MICROPHONE_ALERT_ID: &str = "sources-room-microphone";
 
-/// How often a falling meter redraws while nothing new arrives.
+/// How often a falling meter moves while nothing new arrives.
 const METER_TICK: Duration = Duration::from_millis(33);
 
 /// Binds ⌘/Ctrl+↑/↓ for the Sources Audio column; call once at start.
@@ -199,7 +199,7 @@ fn tag_badge(label: impl Into<SharedString>) -> Badge {
 
 /// `SourceItem`'s body indent (`pl-10.5`): the row's 12 px padding, the
 /// 20 px icon tile and the 10 px gap, so the body starts under the title.
-const ITEM_INDENT: f32 = 42.0;
+pub(crate) const ITEM_INDENT: f32 = 42.0;
 
 /// `SourceItem`'s header: the ListRow at `h-auto min-h-10 py-1.5`, so the
 /// row (and its hover) is the whole 40 px header.
@@ -213,9 +213,9 @@ fn item_header(row: ListRow) -> gpui::Div {
 /// no Tab stop and no node of its own; the More button stays the named
 /// control. Its controls sit in [`header_control`], which keeps their
 /// clicks to themselves.
-fn item_header_more(
+pub(crate) fn item_header_more(
     row: ListRow,
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Div {
     div()
@@ -235,7 +235,10 @@ fn item_header_more(
 
 /// A control in an [`item_header_more`] header: on top of the header's
 /// click, which never hears it (Electron's `relative` control slot).
-fn header_control(id: &'static str, control: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn header_control(
+    id: impl Into<gpui::ElementId>,
+    control: impl IntoElement,
+) -> gpui::Stateful<gpui::Div> {
     div().id(id).flex().items_center().occlude().child(control)
 }
 
@@ -267,7 +270,7 @@ fn item_body() -> gpui::Div {
 }
 
 /// `source-item-more`: `flex min-w-0 flex-col gap-3 border-t py-3 pr-3 pl-10.5`.
-fn item_more(t: &Theme) -> gpui::Div {
+pub(crate) fn item_more(t: &Theme) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -331,7 +334,7 @@ fn labelled_switch(
 
 /// A control row's readout: `font-mono text-xs text-muted-foreground
 /// tabular-nums`.
-fn value_text(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
+pub(crate) fn value_text(t: &Theme, words: impl Into<SharedString>) -> gpui::Div {
     div()
         .font_family(videorc_kit::FONT_MONO)
         .type_scale(text::META)
@@ -429,7 +432,7 @@ fn mute_button(
 
 /// A strip's More toggle. Its name stays the same open or shut, as
 /// Electron's `aria-label={moreLabel}` (P438, P447); the tooltip says which.
-fn more_button(
+pub(crate) fn more_button(
     id: impl Into<gpui::ElementId>,
     label: &'static str,
     open: bool,
@@ -591,6 +594,9 @@ pub struct SourcesPanel {
     room_open: bool,
     meters: AudioMeters,
     meters_view: AudioMetersView,
+    mic_drawn: DrawnMeter,
+    sys_drawn: DrawnMeter,
+    sounds_drawn: DrawnMeter,
     settling: bool,
     mic_gain: Entity<SliderState>,
     sys_gain: Entity<SliderState>,
@@ -620,6 +626,11 @@ impl SourcesPanel {
         local_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
+        let mut telemetry_rx = studio.telemetry();
+        let mut levels_rx = studio.mic_levels();
+        let mut cloud_rx = studio.cloud();
         let snap = studio.watch().borrow().clone();
         let levels_now = studio.mic_levels().borrow().clone();
         let room_open = talk_show_room(studio.cloud_now().status.as_ref()).open;
@@ -734,6 +745,11 @@ impl SourcesPanel {
         })
         .detach();
         cx.subscribe(&sync_ms, |this, state, event: &SliderEvent, cx| {
+            // The Sync check set it while it was still under the finger.
+            if this.model.audio.microphone.sync_locked {
+                this.ui.sync_live = false;
+                return;
+            }
             let value = match event {
                 SliderEvent::Change(v) | SliderEvent::Release(v) => v.end() as i32,
             };
@@ -748,12 +764,7 @@ impl SourcesPanel {
         })
         .detach();
 
-        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut telemetry_rx = studio_watch.telemetry();
-            let mut levels_rx = studio_watch.mic_levels();
-            let mut cloud_rx = studio_watch.cloud();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
@@ -836,6 +847,9 @@ impl SourcesPanel {
             room_open,
             meters,
             meters_view,
+            mic_drawn: DrawnMeter::default(),
+            sys_drawn: DrawnMeter::default(),
+            sounds_drawn: DrawnMeter::default(),
             settling: false,
             mic_gain,
             sys_gain,
@@ -999,13 +1013,27 @@ impl SourcesPanel {
         // The telemetry (about 12 a second) and `audio.levels` (about 20)
         // land here even while the page is hidden, and the Shell redraws the
         // whole window on this panel's notify: only a page that looks
-        // different (its model or a meter) notifies.
-        let changed = self.model != next || self.meters_view != meters_view;
+        // different notifies, and a meter alone moves in the window's picture.
+        let changed = self.model != next;
         self.model = next;
-        self.meters_view = meters_view;
         if changed {
+            self.meters_view = meters_view;
+            cx.notify();
+        } else if !self.show_levels(meters_view, cx) {
             cx.notify();
         }
+    }
+
+    /// As the Studio's: false when the page has to be drawn for the levels.
+    fn show_levels(&mut self, levels: AudioMetersView, cx: &mut Context<Self>) -> bool {
+        if levels == self.meters_view {
+            return true;
+        }
+        let shown = self.mic_drawn.show(levels.microphone, cx)
+            && self.sys_drawn.show(levels.system_audio, cx)
+            && self.sounds_drawn.show(levels.sounds, cx);
+        self.meters_view = levels;
+        shown
     }
 
     fn ensure_meter_ticks(&mut self, cx: &mut Context<Self>) {
@@ -1021,8 +1049,7 @@ impl SourcesPanel {
                         if !panel.active {
                             return true;
                         }
-                        // As the Studio's meters: borrows, and a redraw only
-                        // when the meter looks different.
+                        // As the Studio's meters: borrows, and no draw.
                         let snapshot = panel.studio.watch();
                         let levels = panel.studio.mic_levels();
                         let view =
@@ -1030,8 +1057,7 @@ impl SourcesPanel {
                                 .meters
                                 .step(&snapshot.borrow(), &levels.borrow(), Instant::now());
                         let done = panel.meters.settled();
-                        if view != panel.meters_view {
-                            panel.meters_view = view;
+                        if !panel.show_levels(view, cx) {
                             cx.notify();
                         }
                         done
@@ -1092,12 +1118,13 @@ impl SourcesPanel {
 
     fn level_meter(
         &self,
+        drawn: &DrawnMeter,
         label: &'static str,
         meter: videorc_app_core::studio::audio_mixer::MeterView,
         muted: bool,
         theme: &videorc_kit::tokens::Theme,
     ) -> AnyElement {
-        segmented_meter(label, meter, muted, theme).into_any_element()
+        segmented_meter(drawn, label, meter, muted, theme).into_any_element()
     }
 
     fn report_meter_shown(&self, shown: bool) {
@@ -1139,7 +1166,9 @@ impl SourcesPanel {
         let sync = self.model.audio.microphone.sync_ms as f32;
         if !self.ui.sync_live {
             self.sync_ms.update(cx, |state, cx| {
-                if (state.value().end() - sync).abs() >= 5.0 {
+                // A measured one lies between the slider's steps, up to half
+                // a step from where the slider puts it.
+                if (state.value().end() - sync).abs() > 5.0 {
                     state.set_value(sync, window, cx);
                 }
             });
@@ -1281,6 +1310,17 @@ impl SourcesPanel {
         self.with_shell(window, cx, |shell, window, cx| {
             shell.open_settings(
                 Some(videorc_app_core::settings_page::SettingsTab::Permissions),
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Ready cameras' Set keys (plan 279).
+    fn open_shortcuts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_shell(window, cx, |shell, window, cx| {
+            shell.open_settings(
+                Some(videorc_app_core::settings_page::SettingsTab::Shortcuts),
                 window,
                 cx,
             );
@@ -1657,6 +1697,7 @@ impl SourcesPanel {
             body = body.child(facts_line(t, audio_copy::NO_MICROPHONE));
         }
         body = body.child(self.level_meter(
+            &self.mic_drawn,
             audio_mixer::copy::MICROPHONE_LEVEL,
             self.meters_view.microphone,
             muted || !mic.selected,
@@ -1717,7 +1758,7 @@ impl SourcesPanel {
         let more_area = more.then(|| {
             let sync = mic.sync_ms;
             let mut readout = div().flex().items_center().gap(px(4.));
-            if sync != 0 {
+            if sync != 0 && !mic.sync_locked {
                 let entity = cx.entity();
                 readout = readout.child(
                     Button::new("sync-reset")
@@ -1734,7 +1775,12 @@ impl SourcesPanel {
                         }),
                 );
             }
-            readout = readout.child(value_text(t, format!("{sync:+} ms")));
+            let value = if mic.sync_locked {
+                videorc_app_core::cameras::sync_copy::signed_ms(sync)
+            } else {
+                format!("{sync:+} ms")
+            };
+            readout = readout.child(value_text(t, value));
             let mut area = item_more(t).child(
                 div()
                     .flex()
@@ -1756,7 +1802,9 @@ impl SourcesPanel {
                             .child(readout),
                     )
                     .child(
-                        Slider::new(&self.sync_ms).accessibility_label(audio_copy::MICROPHONE_SYNC),
+                        Slider::new(&self.sync_ms)
+                            .accessibility_label(audio_copy::MICROPHONE_SYNC)
+                            .disabled(mic.sync_locked),
                     )
                     .child(facts_line(t, mic.sync_description.clone())),
             );
@@ -1864,6 +1912,7 @@ impl SourcesPanel {
         let mut body = item_body().child(facts_line(t, system.facts.clone()));
         if system.row.show_level {
             body = body.child(self.level_meter(
+                &self.sys_drawn,
                 audio_mixer::copy::SYSTEM_AUDIO_LEVEL,
                 self.meters_view.system_audio,
                 false,
@@ -2006,6 +2055,7 @@ impl SourcesPanel {
         let mut body = item_body();
         if sounds.show_level {
             body = body.child(self.level_meter(
+                &self.sounds_drawn,
                 audio_copy::SOUNDS_LEVEL,
                 self.meters_view.sounds,
                 false,
@@ -2084,6 +2134,9 @@ impl SourcesPanel {
 
 impl Render for SourcesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mic_drawn.forget();
+        self.sys_drawn.forget();
+        self.sounds_drawn.forget();
         self.sync_sliders(window, cx);
         self.sync_srt_port(window, cx);
         let t = theme::current(window, cx).theme();
@@ -2158,6 +2211,19 @@ impl Render for SourcesPanel {
                     )),
             );
 
+        // Plan 279: the cameras that stay open for a cut, right under it.
+        let keys_panel = cx.entity();
+        let ready_cameras = crate::cameras::ready::section(
+            move |window, cx| {
+                keys_panel.update(cx, |panel, cx| panel.open_shortcuts(window, cx));
+            },
+            t,
+            cx,
+        );
+
+        // Plan 279 M8: one clock for two or more of them, right under them.
+        let camera_sync = crate::cameras::sync::section(t, window, cx);
+
         // The Audio column: Microphone, System audio, then Sounds, one
         // grouped list inside the mixer's key map.
         let mut channels =
@@ -2224,13 +2290,86 @@ impl Render for SourcesPanel {
                                         .min_w(px(0.))
                                         .border_r_1()
                                         .border_color(hsla(t.border))
-                                        .child(video),
+                                        .child(video)
+                                        .children(ready_cameras)
+                                        .children(camera_sync),
                                 )
                                 .child(div().flex_1().min_w(px(0.)).child(audio_mixer)),
                         ),
                 ),
             )
             .child(self.render_srt_renew_dialog(cx))
+            .children(crate::cameras::sync::dialog(t, cx))
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use videorc_app_core::studio::StudioConfig;
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio};
+
+    use super::*;
+    use crate::screens::studio::audio::meter::testing::{draws, shown};
+
+    /// As the Studio's (`a_moving_level_moves_the_meter_and_draws_nothing`).
+    #[gpui::test]
+    fn a_moving_level_draws_nothing_here_either(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let permissions = Permissions::for_tests(runtime.handle());
+        let mut snapshot = studio.snapshot();
+        snapshot.settings.capture.sources.microphone_id = Some("mic:test".into());
+        let telemetry = studio.telemetry().borrow().clone();
+        let media = permissions.snapshot();
+        let dir = std::env::temp_dir().join(format!("videorc-w199-sources-{}", std::process::id()));
+        let handle = runtime.handle().clone();
+        let panel = cx.new(|cx| {
+            let mut panel = SourcesPanel::new(studio, permissions, handle, dir, cx);
+            panel.active = true;
+            panel
+        });
+        let (counted, window) = shown(panel.clone(), cx);
+
+        let hear = |peak_db: f64, window: &mut VisualTestContext| {
+            std::thread::sleep(Duration::from_millis(25));
+            let levels = MicLevels {
+                at: Some(Instant::now()),
+                microphone_peak_db: Some(peak_db),
+                ..MicLevels::default()
+            };
+            panel.update(window, |panel, cx| {
+                panel.rebuild(&snapshot, &telemetry, &levels, &media, cx)
+            });
+            window.run_until_parked();
+            panel.read_with(window, |panel, _| panel.meters_view.microphone)
+        };
+        for _ in 0..6 {
+            hear(-12., window);
+        }
+        let before = draws(&counted, window);
+        let mut seen = std::collections::HashSet::new();
+        for peak_db in [-50., -50., -50., -50., -50., -3., -3., -3.] {
+            let meter = hear(peak_db, window);
+            seen.insert(meter.lit);
+            window.update(|window, cx| {
+                let drawn = &panel.read(cx).mic_drawn;
+                // Muted: the page's device list doesn't have the microphone.
+                assert_eq!(drawn.picture(window), drawn.expected(meter, true));
+            });
+        }
+        assert!(seen.len() > 2, "the level has to move: {seen:?}");
+        assert_eq!(draws(&counted, window), before);
     }
 }
 
@@ -2270,6 +2409,35 @@ mod tests {
             ]
         );
         assert_eq!(picker_lines("", None, Some("")), Vec::new());
+    }
+
+    /// The room opens after the page's first look and before its task's first
+    /// turn, and nothing changes after that. Showing the page doesn't read it.
+    #[gpui::test]
+    fn a_room_opened_before_the_page_listened_still_shows(cx: &mut gpui::TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (_backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let panel = SourcesPanel::new(
+                studio.clone(),
+                Permissions::for_tests(runtime.handle()),
+                runtime.handle().clone(),
+                std::env::temp_dir().join("videorc-sources-listen"),
+                cx,
+            );
+            assert!(!panel.room_open);
+            let status = BackendEvent::Untyped {
+                event: "cloud.state".into(),
+                payload: json!({ "phase": "live", "room": { "phase": "open" } }),
+            };
+            test_backend::land(&studio, status);
+            panel
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.room_open));
     }
 }
 

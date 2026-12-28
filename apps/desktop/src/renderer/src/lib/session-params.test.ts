@@ -33,7 +33,8 @@ describe('buildStartSessionParams', () => {
         replayBuffer: { enabled: true, explicit: false }
       },
       scene: null,
-      settings: { outputDirectory: '', keepOriginalRecording: false }
+      settings: { outputDirectory: '', keepOriginalRecording: false },
+      devices: []
     }
     expect(buildStartSessionParams(base)).not.toHaveProperty('replay')
     expect(buildStartSessionParams({ ...base, replayArmed: false })).not.toHaveProperty('replay')
@@ -62,6 +63,7 @@ describe('buildStartSessionParams', () => {
         captureConfig: { ...defaultCaptureConfig, replayBuffer },
         scene: null,
         settings: { outputDirectory: '', keepOriginalRecording: false },
+        devices: [],
         replayArmed: true
       }).replay?.seconds
     expect(ring({ enabled: true, explicit: true })).toBe(60)
@@ -84,7 +86,8 @@ describe('buildStartSessionParams', () => {
       settings: {
         outputDirectory: '   ',
         keepOriginalRecording: false
-      }
+      },
+      devices: []
     })
 
     expect(params.output.outputDirectory).toBeUndefined()
@@ -102,7 +105,8 @@ describe('buildStartSessionParams', () => {
         outputDirectory: '  /tmp/videos  ',
         keepOriginalRecording: false,
         ffmpegPath: '  /opt/bin/ffmpeg  '
-      } as { outputDirectory: string; keepOriginalRecording: boolean; ffmpegPath: string }
+      } as { outputDirectory: string; keepOriginalRecording: boolean; ffmpegPath: string },
+      devices: []
     })
 
     expect(params.output.outputDirectory).toBeUndefined()
@@ -116,7 +120,12 @@ describe('buildStartSessionParams', () => {
 
   it('passes the system audio switch and level through on session.start', () => {
     const settings = { outputDirectory: '', keepOriginalRecording: false }
-    const off = buildStartSessionParams({ captureConfig: captureConfig(), scene, settings })
+    const off = buildStartSessionParams({
+      captureConfig: captureConfig(),
+      scene,
+      settings,
+      devices: []
+    })
     expect(off.audio).toMatchObject({ systemAudioEnabled: false, systemAudioGainDb: -6 })
 
     const on = buildStartSessionParams({
@@ -128,7 +137,8 @@ describe('buildStartSessionParams', () => {
         }
       }),
       scene,
-      settings
+      settings,
+      devices: []
     })
     expect(on.audio).toStrictEqual({
       ...defaultCaptureConfig.audio,
@@ -144,7 +154,8 @@ describe('buildStartSessionParams', () => {
       settings: {
         outputDirectory: '',
         keepOriginalRecording: false
-      }
+      },
+      devices: []
     })
 
     expect(params.scene).toBeUndefined()
@@ -158,7 +169,8 @@ describe('buildStartSessionParams', () => {
       settings: {
         outputDirectory: '',
         keepOriginalRecording: false
-      }
+      },
+      devices: []
     })
 
     expect(params.scene).toBe(scene)
@@ -185,7 +197,8 @@ describe('buildStartSessionParams', () => {
     const params = buildStartSessionParams({
       captureConfig: captureConfig(),
       scene: withBackground,
-      settings: { outputDirectory: '', keepOriginalRecording: false }
+      settings: { outputDirectory: '', keepOriginalRecording: false },
+      devices: []
     })
 
     expect(params.scene).toBe(withBackground)
@@ -209,7 +222,8 @@ describe('buildStartSessionParams', () => {
       settings: {
         outputDirectory: '',
         keepOriginalRecording: false
-      }
+      },
+      devices: []
     })
 
     expect(params.output.recordEnabled).toBe(false)
@@ -232,7 +246,8 @@ describe('buildStartSessionParams', () => {
     const params = buildStartSessionParams({
       captureConfig: config,
       scene,
-      settings: { outputDirectory: '', keepOriginalRecording: false }
+      settings: { outputDirectory: '', keepOriginalRecording: false },
+      devices: []
     })
 
     expect(params.captions).toEqual({ ...config.captions, suppressedForSession: false })
@@ -246,6 +261,7 @@ describe('buildStartSessionParams', () => {
       captureConfig: config,
       scene,
       settings: { outputDirectory: '', keepOriginalRecording: false },
+      devices: [],
       suppressCaptionsForSession: true
     })
 
@@ -267,7 +283,8 @@ describe('buildStartSessionParams', () => {
     const params = buildStartSessionParams({
       captureConfig: config,
       scene,
-      settings: { outputDirectory: '', keepOriginalRecording: false }
+      settings: { outputDirectory: '', keepOriginalRecording: false },
+      devices: []
     })
 
     expect(params.captions).toMatchObject({
@@ -290,7 +307,8 @@ describe('buildStartSessionParams', () => {
     const params = buildStartSessionParams({
       captureConfig: config,
       scene,
-      settings: { outputDirectory: '', keepOriginalRecording: false }
+      settings: { outputDirectory: '', keepOriginalRecording: false },
+      devices: []
     })
 
     expect(params.captions).toMatchObject({
@@ -320,7 +338,8 @@ describe('buildStartSessionParams', () => {
       settings: {
         outputDirectory: '',
         keepOriginalRecording: false
-      }
+      },
+      devices: []
     })
 
     expect(params.output.video).toEqual(videoPresets['record-4k30'])
@@ -353,7 +372,8 @@ describe('buildStartSessionParams', () => {
       settings: {
         outputDirectory: '',
         keepOriginalRecording: false
-      }
+      },
+      devices: []
     })
 
     expect(params.output.video).toEqual(videoPresets['record-4k30'])

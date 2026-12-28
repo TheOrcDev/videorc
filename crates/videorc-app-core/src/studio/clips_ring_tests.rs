@@ -11,7 +11,7 @@ fn facts() -> StudioFacts {
         start_pending: false,
         stop_pending: false,
         layout_awaiting_proof: false,
-        performance_check_hold: false,
+        check_hold: false,
         room_holds_camera: false,
         record_blocked: false,
         wait: None,
@@ -112,6 +112,31 @@ fn waits_without_trying_while_record_is_blocked_or_a_source_isnt_ready() {
         [ClipsCommand::Schedule(PASS_DELAY)]
     );
     assert!(ring.note_gate(false, None, true).is_empty(), "no change");
+    assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+}
+
+/// Plan 279: a scene the ring can't record at this setting. It stays off, the
+/// bell says why once, and it starts by itself with one plain camera again.
+#[test]
+fn a_scene_it_cannot_record_keeps_it_off_and_says_why_once() {
+    let mut ring = armed();
+    let refused = StudioFacts {
+        wait: Some(ClipsWait::Reason(clips::copy::RECORDS_ONE_CAMERA)),
+        ..facts()
+    };
+    ring.note_gate(false, refused.wait, true);
+    assert_eq!(
+        ring.pass(&refused),
+        Some(ClipsCommand::NotifyCouldNotStart(
+            clips::copy::RECORDS_ONE_CAMERA.to_string()
+        ))
+    );
+    assert_eq!(ring.pass(&refused), None, "once");
+    assert!(!ring.start_in_flight());
+    assert_eq!(
+        ring.note_gate(false, None, true),
+        [ClipsCommand::Schedule(PASS_DELAY)]
+    );
     assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
 }
 
@@ -341,6 +366,62 @@ fn a_ring_that_died_disarms_until_a_session_ends() {
     assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
 }
 
+/// Clips died, but Record was already on its way with a ring of its own, so
+/// the state went on and off again before the recording ended.
+fn record_after_a_ring_that_died(ring: &mut ClipsRing) {
+    ring.on_recording_status(&RecordingState::Recording, true, false, true);
+    ring.on_replay_state(state(ReplayBufferState::On, true));
+    ring.on_replay_state(state(ReplayBufferState::Error, false));
+    ring.on_recording_status(&RecordingState::Failed, true, false, true);
+    ring.on_replay_state(state(ReplayBufferState::Starting, false));
+    ring.on_recording_status(&RecordingState::Starting, false, false, true);
+    ring.on_replay_state(state(ReplayBufferState::On, false));
+    ring.on_recording_status(&RecordingState::Recording, false, false, true);
+}
+
+#[test]
+fn a_ring_that_died_comes_back_after_a_recording_that_carried_its_own() {
+    let mut ring = armed();
+    record_after_a_ring_that_died(&mut ring);
+    assert!(!ring.armed(), "not before the recording ends");
+    ring.on_replay_state(state(ReplayBufferState::Off, false));
+    ring.on_recording_status(&RecordingState::Idle, false, true, true);
+    assert!(ring.armed());
+    assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+}
+
+/// One start per recording: a ring that dies every time never starts itself
+/// again.
+#[test]
+fn a_ring_that_keeps_dying_starts_once_per_recording() {
+    let mut ring = armed();
+    for _ in 0..5 {
+        record_after_a_ring_that_died(&mut ring);
+        ring.on_replay_state(state(ReplayBufferState::Off, false));
+        ring.on_recording_status(&RecordingState::Idle, false, true, true);
+        assert_eq!(ring.pass(&facts()), Some(ClipsCommand::Start));
+        ring.on_recording_status(&RecordingState::Recording, true, false, true);
+        ring.start_answered(StartOutcome::Started, &no_camera(), None);
+        ring.on_replay_state(state(ReplayBufferState::Error, false));
+        for _ in 0..3 {
+            ring.on_recording_status(&RecordingState::Failed, true, false, true);
+            assert!(!ring.armed());
+            assert_eq!(ring.pass(&facts()), None);
+        }
+    }
+}
+
+#[test]
+fn a_ring_switched_off_after_it_died_stays_off() {
+    let mut ring = armed();
+    record_after_a_ring_that_died(&mut ring);
+    ring.set_enabled(false);
+    ring.on_replay_state(state(ReplayBufferState::Off, false));
+    ring.on_recording_status(&RecordingState::Idle, false, true, false);
+    assert!(!ring.armed());
+    assert_eq!(ring.pass(&facts()), None);
+}
+
 #[test]
 fn a_source_change_restarts_a_buffer_only_ring_and_reloads_the_scene() {
     let mut ring = armed();
@@ -435,6 +516,48 @@ fn a_layout_change_during_a_fixed_rings_start_restarts_it_once_it_answers() {
     );
 }
 
+/// Plan 279 M8: the ring's own start may have taken the old one.
+#[test]
+fn a_new_camera_clock_during_a_start_restarts_the_ring_once_it_answers() {
+    let mut ring = armed();
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::default(), &facts())
+            .is_empty()
+    );
+    ring.pass(&facts());
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(120), &facts())
+            .is_empty()
+    );
+    let restart = [ClipsCommand::RestartForSources {
+        stop_ring: true,
+        reload_scene: false,
+    }];
+    assert_eq!(
+        ring.start_answered(StartOutcome::Started, &no_camera(), None),
+        restart
+    );
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(120), &ring_only())
+            .is_empty()
+    );
+    // A recording has its own clock; the ring's next start takes the new one.
+    let recording = StudioFacts {
+        recording_replay_only: false,
+        ..ring_only()
+    };
+    assert!(
+        ring.note_camera_clock(MicrophoneMove::To(160), &recording)
+            .is_empty()
+    );
+    // The next backend starts without one.
+    ring.forget_camera_clock();
+    assert_eq!(
+        ring.note_camera_clock(MicrophoneMove::To(160), &ring_only()),
+        restart
+    );
+}
+
 #[test]
 fn a_visual_change_between_sessions_reloads_before_the_ring_comes_back() {
     let mut ring = armed();
@@ -514,7 +637,7 @@ fn the_room_and_a_performance_check_hold_the_ring() {
     };
     assert_eq!(ring.pass(&room), None);
     let check = StudioFacts {
-        performance_check_hold: true,
+        check_hold: true,
         ..facts()
     };
     assert_eq!(ring.pass(&check), None);

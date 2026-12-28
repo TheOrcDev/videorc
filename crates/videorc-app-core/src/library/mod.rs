@@ -7,7 +7,8 @@
 //!   capture starts or ends (`recording.status`: the live row shows at once,
 //!   the finished one settles), after a quality event, a saved clip, and
 //!   after each of the page's own changes. Deletions a crash left half-done
-//!   are finished first (`sessions.delete.pending`).
+//!   are finished first (`sessions.delete.pending`). Reading again keeps
+//!   what Load more brought in: it reads as far down as the page had come.
 //! - **Rows follow `recording.finalization`**: the export's progress, the
 //!   MP4 and its size are patched in place; a finished take not loaded yet
 //!   reads the list again, and the totals are read again at its end. A page
@@ -67,6 +68,10 @@ use view::FinalizationJournal;
 
 /// `SESSION_LIST_PAGE_LIMIT`.
 pub const PAGE_LIMIT: usize = 50;
+
+/// The most the backend answers in one page (`list_session_items_page`): what
+/// a refresh asks for when more than a page is loaded.
+const PAGE_MAX: usize = 200;
 
 /// The marker events the Markers dialog follows.
 pub const MARKER_CREATED_EVENT: &str = "session.marker.created";
@@ -191,6 +196,28 @@ impl LibraryData {
             logs: &self.logs,
         }
     }
+
+    /// How many more rows a list read again needs before it can replace the
+    /// loaded one: the loaded rows it has not come to yet.
+    fn still_to_read(&self, read: &SessionListPage) -> usize {
+        let (Some(end), true) = (read.items.last(), read.next_cursor.is_some()) else {
+            return 0;
+        };
+        // The backend's order: by start, then by id, the newest first.
+        let seen: BTreeSet<&str> = read.items.iter().map(|row| row.id.as_str()).collect();
+        let older = self
+            .sessions
+            .iter()
+            .filter(|row| (&row.started_at, &row.id) < (&end.started_at, &end.id))
+            .filter(|row| !seen.contains(row.id.as_str()))
+            .count();
+        // A list that was there to its end stays so, also when an import went
+        // in below its last row.
+        if older == 0 && !self.sessions.is_empty() && self.next_cursor.is_none() {
+            return PAGE_LIMIT;
+        }
+        older
+    }
 }
 
 /// A delete's answer for one recording (`SessionDeletionOperation`).
@@ -254,11 +281,8 @@ pub struct Library<B: LibraryBackend, F: LibraryFiles> {
     files: Arc<F>,
     data: watch::Sender<LibraryData>,
     inner: Mutex<Inner>,
-    /// The latest first-page read; an older answer is dropped.
+    /// The latest refresh; an older one's answers are dropped.
     refresh_token: AtomicU64,
-    /// Bumped by every first-page read: a next page begun before it is
-    /// dropped.
-    list_generation: AtomicU64,
     totals_read: AtomicU64,
     marker_sequence: AtomicU64,
     cloud_downloads: Mutex<cloud::CloudDownloadsStore>,
@@ -278,7 +302,6 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
             data: watch::Sender::new(LibraryData::default()),
             inner: Mutex::new(Inner::default()),
             refresh_token: AtomicU64::new(0),
-            list_generation: AtomicU64::new(0),
             totals_read: AtomicU64::new(0),
             marker_sequence: AtomicU64::new(0),
             cloud_downloads: Mutex::new(cloud::CloudDownloadsStore::default()),
@@ -564,88 +587,124 @@ impl<B: LibraryBackend, F: LibraryFiles> Library<B, F> {
         }
     }
 
-    /// `refreshSessions`: the first page and the totals, the newest read
-    /// winning.
+    async fn list_page(
+        &self,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> Result<SessionListPage, RpcError> {
+        let params = match cursor {
+            Some(cursor) => json!({ "cursor": cursor, "limit": limit }),
+            None => json!({ "limit": limit }),
+        };
+        read(
+            "sessions.list",
+            self.request("sessions.list", params).await?,
+        )
+    }
+
+    /// `refreshSessions`: the list and the totals, the newest read winning.
+    /// It reads as far down as the page had loaded (the first page, at
+    /// first), so the rows Load more brought in stay.
     pub async fn refresh(&self) -> Result<(), RpcError> {
         let token = self.refresh_token.fetch_add(1, Ordering::SeqCst) + 1;
         let checkpoint = self.lock().journal.checkpoint();
-        self.list_generation.fetch_add(1, Ordering::SeqCst);
-        self.data.send_if_modified(|data| {
-            let was = data.loading_more;
-            data.loading_more = false;
-            was
-        });
         self.resume_pending_deletions().await;
-        let list = self.request("sessions.list", json!({ "limit": PAGE_LIMIT }));
+        let loaded = self.data.borrow().sessions.len();
+        let list = self.list_page(None, loaded.clamp(PAGE_LIMIT, PAGE_MAX));
         let totals = self.request("sessions.storage", Value::Null);
         let (list, totals) = tokio::join!(list, totals);
-        let page: SessionListPage = read("sessions.list", list?)?;
-        let totals: Value = totals?;
-        if self.refresh_token.load(Ordering::SeqCst) != token {
-            return Ok(());
+        let mut list = list?;
+        let totals = read_totals(&totals?);
+        loop {
+            // Asked and answered in one step: Load more may add its page
+            // while this one is read, and those rows stay too.
+            let mut missing = 0;
+            let mut newest = true;
+            self.data.send_if_modified(|data| {
+                newest = self.refresh_token.load(Ordering::SeqCst) == token;
+                missing = data.still_to_read(&list);
+                if !newest || missing > 0 {
+                    return false;
+                }
+                let mut rows = std::mem::take(&mut list.items);
+                let mut inner = self.lock();
+                inner.journal.reconcile(&mut rows, checkpoint);
+                // A refused row's logs go when the row leaves the list: kept,
+                // every failed take's logs stayed for the life of the app.
+                let listed: BTreeSet<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+                inner.logs_asked.retain(|id| listed.contains(id.as_str()));
+                data.logs.retain(|id, _| listed.contains(id.as_str()));
+                data.sessions = rows;
+                data.next_cursor = list.next_cursor.take();
+                data.totals = totals.or(data.totals);
+                data.loaded = true;
+                true
+            });
+            if !newest {
+                return Ok(());
+            }
+            if missing == 0 {
+                break;
+            }
+            let next = self
+                .list_page(list.next_cursor.as_deref(), missing.min(PAGE_MAX))
+                .await?;
+            list.items.extend(next.items);
+            list.next_cursor = next.next_cursor;
         }
-        self.list_generation.fetch_add(1, Ordering::SeqCst);
-        let mut rows = page.items;
-        self.lock().journal.reconcile(&mut rows, checkpoint);
-        let totals = read_totals(&totals);
-        // A refused row's logs go when the row leaves the list (deleted, or
-        // past the first page until it loads again): kept, every failed
-        // take's logs stayed for the life of the app.
-        let listed: BTreeSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-        self.lock().logs_asked.retain(|id| listed.contains(id));
-        self.data.send_modify(|data| {
-            data.logs.retain(|id, _| listed.contains(id));
-            data.sessions = rows;
-            data.next_cursor = page.next_cursor;
-            data.totals = totals.or(data.totals);
-            data.loaded = true;
-            data.loading_more = false;
-        });
         self.load_start_failed_logs().await;
         Ok(())
     }
 
     /// `loadMoreSessions`: the next page, appended once.
     pub async fn load_more(&self) -> Result<(), RpcError> {
-        let (cursor, busy) = {
-            let data = self.data.borrow();
-            (data.next_cursor.clone(), data.loading_more)
-        };
-        let Some(cursor) = cursor else {
-            return Ok(());
-        };
-        if busy {
-            return Ok(());
-        }
-        let generation = self.list_generation.load(Ordering::SeqCst);
-        let checkpoint = self.lock().journal.checkpoint();
-        self.data.send_modify(|data| data.loading_more = true);
-        let answer = self
-            .request(
-                "sessions.list",
-                json!({ "cursor": cursor, "limit": PAGE_LIMIT }),
-            )
-            .await;
-        if self.list_generation.load(Ordering::SeqCst) != generation {
-            return Ok(());
-        }
-        let page: SessionListPage = match answer.and_then(|value| read("sessions.list", value)) {
-            Ok(page) => page,
-            Err(error) => {
-                self.data.send_modify(|data| data.loading_more = false);
-                return Err(error);
-            }
-        };
-        let mut rows = page.items;
-        self.lock().journal.reconcile(&mut rows, checkpoint);
-        self.data.send_modify(|data| {
-            let seen: BTreeSet<String> = data.sessions.iter().map(|s| s.id.clone()).collect();
-            data.sessions
-                .extend(rows.into_iter().filter(|row| !seen.contains(&row.id)));
-            data.next_cursor = page.next_cursor;
-            data.loading_more = false;
+        // Asked and taken in one step: two presses at once load one page.
+        let mut free = false;
+        self.data.send_if_modified(|data| {
+            free = !data.loading_more && data.next_cursor.is_some();
+            data.loading_more |= free;
+            free
         });
-        self.load_start_failed_logs().await;
+        if !free {
+            return Ok(());
+        }
+        loop {
+            let Some(cursor) = self.data.borrow().next_cursor.clone() else {
+                break;
+            };
+            let checkpoint = self.lock().journal.checkpoint();
+            let page = match self.list_page(Some(&cursor), PAGE_LIMIT).await {
+                Ok(page) => page,
+                Err(error) => {
+                    self.data.send_modify(|data| data.loading_more = false);
+                    return Err(error);
+                }
+            };
+            // A refresh meanwhile may have moved the end of the list: then
+            // the next page is the one after its new end.
+            let mut next = false;
+            self.data.send_if_modified(|data| {
+                next = data.next_cursor.as_ref() == Some(&cursor);
+                if next {
+                    let mut rows = page.items;
+                    self.lock().journal.reconcile(&mut rows, checkpoint);
+                    let seen: BTreeSet<String> =
+                        data.sessions.iter().map(|s| s.id.clone()).collect();
+                    data.sessions
+                        .extend(rows.into_iter().filter(|row| !seen.contains(&row.id)));
+                    data.next_cursor = page.next_cursor;
+                    data.loading_more = false;
+                }
+                next
+            });
+            if next {
+                self.load_start_failed_logs().await;
+                return Ok(());
+            }
+        }
+        // A refresh meanwhile read to the end: there is nothing older left.
+        self.data
+            .send_if_modified(|data| std::mem::take(&mut data.loading_more));
         Ok(())
     }
 

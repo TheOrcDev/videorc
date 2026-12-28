@@ -82,6 +82,8 @@ pub struct Hub {
     studio: Arc<Studio<BackendClient>>,
     runtime: tokio::runtime::Handle,
     quality: HashSet<String>,
+    /// The refused start the bell already lists.
+    start_refused_at: Option<std::time::Instant>,
     targets: BTreeMap<String, videorc_app_core::protocol::streaming::StreamTargetState>,
     legacy_actions: HashMap<(String, String), NoticeAction>,
     /// A saved clip's file by its entry key (`clip:<saveId>`), for the
@@ -224,6 +226,7 @@ impl Hub {
             studio,
             runtime,
             quality: HashSet::new(),
+            start_refused_at: None,
             targets: BTreeMap::new(),
             legacy_actions: HashMap::new(),
             clip_paths: HashMap::new(),
@@ -568,6 +571,7 @@ impl Hub {
         matches!(id, "open-permissions" | "open-shortcuts" | "open-settings")
             || (id == "reveal" && self.clip_paths.contains_key(key))
             || (self.too_heavy_press(key, id) && self.too_heavy.offer.is_some())
+            || Self::update_press(key, id)
             || thumbnail_retry(key, id).is_some()
             || self.watchdog_job(key, id).is_some()
             || self.action(key, id).as_ref().is_some_and(Self::supported)
@@ -614,6 +618,7 @@ impl Hub {
                 }
             }
             _ if self.too_heavy_press(key, id) => self.use_lighter_preset(key, cx),
+            _ if Self::update_press(key, id) => Self::try_update_again(cx),
             _ if thumbnail_retry(key, id).is_some() => {
                 if let Some(retry) = thumbnail_retry(key, id) {
                     self.retry_thumbnail(key, retry, cx);
@@ -692,6 +697,37 @@ impl Hub {
             });
         })
         .detach();
+    }
+    /// The last update did not install (Windows and macOS, W118): its bell
+    /// entry.
+    #[cfg(any(target_os = "windows", target_os = "macos", test))]
+    pub fn update_not_installed(
+        &mut self,
+        failed: &videorc_app_core::updater::rules::kept::FailedUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        self.store
+            .publish(sources::app::update_not_installed(failed), now());
+        self.flush(cx);
+    }
+    /// Its Try again: installs the update when it is downloaded and nothing
+    /// records or streams; else looks for it, where About shows how far it is.
+    fn try_update_again(cx: &mut Context<Self>) {
+        use crate::app::updater;
+        if videorc_app_core::updater::is_update_installable(
+            &updater::status(cx),
+            updater::capture_active(cx),
+        ) {
+            updater::install_update(cx);
+        } else {
+            updater::check(cx);
+            cx.emit(Navigate::Settings(
+                videorc_app_core::settings_page::SettingsTab::About,
+            ));
+        }
+    }
+    fn update_press(key: &str, id: &str) -> bool {
+        sources::app::app_press(key, id) == Some(sources::app::AppPress::TryUpdateAgain)
     }
     /// The "too heavy" entry's "Use …" (`AppPress::UseLighterPreset`).
     fn too_heavy_press(&self, key: &str, id: &str) -> bool {
@@ -1084,12 +1120,76 @@ fn opens_studio_audio(id: &str, action: &NoticeAction) -> bool {
 }
 
 #[cfg(test)]
+mod long_text_tests;
+#[cfg(test)]
 mod tests {
     use super::{hub_reads, opens_studio_audio, thumbnail_retry, with_error_copy};
     use std::time::Duration;
     use videorc_app_core::nav::PageId;
     use videorc_app_core::notices::NoticeAction;
     use videorc_kit::toast::{ToastData, ToastKind};
+
+    /// W259: a refused start said so in a toast that the next press took
+    /// away, and the bell knew nothing of it.
+    #[gpui::test]
+    fn a_refused_start_is_one_toast_and_stays_in_the_bell(cx: &mut gpui::TestAppContext) {
+        use super::{Delivery, Hub};
+        use gpui::AppContext as _;
+        use std::{cell::RefCell, rc::Rc};
+        use videorc_app_core::StartOutcome;
+        use videorc_app_core::notices::Effect;
+        use videorc_app_core::studio::session::SESSION_START_FAILED_TOAST_ID as REFUSED;
+
+        // The backend answers on threads of its own.
+        cx.executor().allow_parking();
+        // Refuses `session.start`, as everything else.
+        let backend = crate::test_backend::Counting::start("session.start", "none");
+        let hub = {
+            let _entered = backend.runtime.enter();
+            let handle = backend.runtime.handle().clone();
+            let (studio, state) = (backend.studio.clone(), backend.state.subscribe());
+            cx.new(|cx| Hub::new(studio, handle, state, None, cx))
+        };
+        let toasts = Rc::new(RefCell::new((0, 0)));
+        let counted = toasts.clone();
+        cx.update(|cx| {
+            cx.subscribe(&hub, move |_, delivery: &Delivery, _| match delivery {
+                Delivery::Press(notice) if notice.id.as_deref() == Some(REFUSED) => {
+                    counted.borrow_mut().0 += 1;
+                }
+                Delivery::Store(Effect::Show { entry, .. }) if entry.key == REFUSED => {
+                    counted.borrow_mut().1 += 1;
+                }
+                _ => {}
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        for tries in 1..=2 {
+            let outcome = backend
+                .runtime
+                .block_on(backend.studio.start_livestream(None));
+            assert!(matches!(outcome, StartOutcome::Refused { .. }));
+            cx.run_until_parked();
+            assert_eq!(
+                *toasts.borrow(),
+                (tries, 0),
+                "one toast a try, from the press"
+            );
+        }
+        backend.studio.dismiss_start_failure();
+        cx.run_until_parked();
+        hub.read_with(cx, |hub, _| {
+            let listed: Vec<_> = hub
+                .store
+                .snapshot()
+                .iter()
+                .map(|entry| entry.title.as_str())
+                .filter(|title| title.starts_with("Couldn't"))
+                .collect();
+            assert_eq!(listed, ["Couldn't go live"]);
+        });
+    }
 
     /// Bug hunt 2026-12-19 #12: the bell hears a failed thumbnail upload,
     /// and its entry's Retry is a press the bell runs.

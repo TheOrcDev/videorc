@@ -7,6 +7,7 @@ import type {
   SourceSelection
 } from './backend'
 import {
+  cameraAlternateIdMatches,
   defaultCaptureConfig,
   findRememberedSource,
   isOldWindowsScreenSourceId,
@@ -17,6 +18,7 @@ import {
   layoutPresetNeedsScreen,
   normalizeLayoutSettings,
   normalizeSourceVisibility,
+  storedLayoutPreset,
   WINDOWS_SCREEN_GONE,
   wantedSourceSelection
 } from './capture'
@@ -24,7 +26,7 @@ import { BUILTIN_LAYOUTS } from './layout-framing-memory'
 import { canonicalJson } from './scene-visibility-identity'
 import { sceneSourceOffBlockedReason } from './start-blocked-copy'
 import { BUNDLED_BACKGROUND_MANIFEST } from '../../../shared/background-import'
-import { parseLivePosterAssetId } from '../../../shared/live-background-ids'
+import { currentPosterAssetId, parseLivePosterAssetId } from '../../../shared/live-background-ids'
 
 export const SCENE_LIBRARY_KEY = 'videorc.scene-presets.v1'
 export const WORKING_SCENE_KEY = 'videorc.working-scene.v1'
@@ -257,14 +259,15 @@ export function normalizeSavedBackground(raw: unknown): SavedSceneBackground | n
   const data = raw as SavedSceneBackground
   if (typeof data.assetId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(data.assetId))
     throw new Error('Invalid background identity')
+  const assetId = currentPosterAssetId(data.assetId)
   // Plan 190: a live background's poster is bundled; its shader rides along.
-  const livePoster = parseLivePosterAssetId(data.assetId)
+  const livePoster = parseLivePosterAssetId(assetId)
   const builtin =
-    BUNDLED_BACKGROUND_MANIFEST.some((entry) => entry.id === data.assetId) || livePoster !== null
+    BUNDLED_BACKGROUND_MANIFEST.some((entry) => entry.id === assetId) || livePoster !== null
   if (
     !builtin &&
     (typeof data.fileName !== 'string' ||
-      !['png', 'jpg', 'jpeg', 'webp'].some((ext) => data.fileName === `${data.assetId}.${ext}`))
+      !['png', 'jpg', 'jpeg', 'webp'].some((ext) => data.fileName === `${assetId}.${ext}`))
   )
     throw new Error('Invalid managed background descriptor')
   const clamp = (value: unknown, fallback: number, min: number, max: number): number =>
@@ -272,7 +275,7 @@ export function normalizeSavedBackground(raw: unknown): SavedSceneBackground | n
       ? Math.max(min, Math.min(max, value))
       : fallback
   return {
-    assetId: data.assetId,
+    assetId,
     ...(!builtin ? { fileName: data.fileName } : {}),
     fit: data.fit === 'fit' || data.fit === 'stretch' ? data.fit : 'fill',
     scale: clamp(data.scale, 100, 50, 200),
@@ -316,7 +319,7 @@ export function normalizeSceneVisual(raw: unknown): SceneVisual {
   const data = raw as SceneVisual
   if (
     !data.layout ||
-    !BUILTIN_LAYOUTS.some(({ id }) => id === data.layout.layoutPreset) ||
+    !BUILTIN_LAYOUTS.some(({ id }) => id === storedLayoutPreset(data.layout.layoutPreset)) ||
     !data.sources ||
     typeof data.sources !== 'object'
   )
@@ -550,8 +553,28 @@ export function sceneSourceGaps(visual: SceneVisual, devices: readonly Device[])
     visual.layout.arrangementMode === 'freeform'
       ? Boolean(visual.sources.cameraId)
       : layoutPresetNeedsCamera(visual.layout.layoutPreset)
-  )
-    check(visual.sources.cameraId, 'camera', 'camera')
+  ) {
+    const cameraId = visual.sources.cameraId
+    if (!cameraId) {
+      gaps.push({ source: 'camera', state: 'off' })
+    } else {
+      const exact = devices.some(
+        (device) =>
+          device.id === cameraId && device.kind === 'camera' && device.status === 'available'
+      )
+      const uniqueAlternate =
+        !exact &&
+        devices.filter(
+          (device) =>
+            device.kind === 'camera' &&
+            device.status === 'available' &&
+            cameraAlternateIdMatches(device, cameraId, visual.sources.cameraName)
+        ).length === 1
+      if (!exact && !uniqueAlternate) {
+        gaps.push({ source: 'camera', state: 'unavailable' })
+      }
+    }
+  }
   const baseId = visual.sources.windowId ?? visual.sources.screenId
   if (
     (visual.layout.arrangementMode === 'freeform' ||

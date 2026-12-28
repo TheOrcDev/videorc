@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{AnyElement, ClipboardItem, SharedString};
-use videorc_app_core::settings_page::phone_role;
 use videorc_app_core::settings_page::{agents, remote as r};
+use videorc_app_core::settings_page::{phone_firewall, phone_role};
 use videorc_kit::label::{static_text, static_text_with_id};
 use videorc_kit::theme::TypeScale as _;
 use videorc_kit::{
@@ -416,6 +416,16 @@ impl SettingsScreen {
                     .filter(|s| s.enabled && (s.bind_error.is_some() || s.addresses.is_empty()))
                     .map(|status| {
                         Alert::new("phone-blocked").title(r::phone_remote_summary(status).1)
+                    }),
+            )
+            .children(
+                self.phone
+                    .as_ref()
+                    .and_then(phone_firewall::firewall_warning)
+                    .map(|words| {
+                        Alert::new("phone-firewall")
+                            .variant(AlertVariant::Warning)
+                            .title(words)
                     }),
             )
             .when(phone_enabled, |section| section.child(phones))

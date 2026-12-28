@@ -67,9 +67,9 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          rustup default stable
+          rustup default 1.100.1
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@401aff9a7a08acb9d27b64936a90db81024cff97

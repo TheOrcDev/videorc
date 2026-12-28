@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use videorc_protocol::ui_settings::{UiSettingsChange, UiSettingsSetParams, UiSettingsSnapshot};
 
-use super::camera_background::normalize_camera_background;
+use super::camera_background::{
+    ResolvedCameraBackground, decode_windows_dshow_camera_name, read_camera_background,
+};
 use super::capture_config::normalize_camera_look;
 pub use super::capture_config::{CaptureConfig, CaptureConfigView};
 use super::js_value::{finite_number, get, json_parse, spread_into, stored_text, truthy};
@@ -538,11 +540,25 @@ impl StudioSettings {
         normalize_camera_look(camera_id.and_then(|id| get(looks, id)))
     }
 
-    /// Plan 258 S1: the camera's background (`cameraBackgrounds?.[cameraId]`,
-    /// normalized), `None` when none is stored (Off).
-    pub fn camera_background(&self, camera_id: Option<&str>) -> Option<Value> {
-        let backgrounds = self.field("cameraBackgrounds");
-        normalize_camera_background(camera_id.and_then(|id| get(backgrounds, id)))
+    /// Plan 258 S1 / 279 M1: the camera's resolved background (plain, stripped
+    /// of stored metadata), `None` when nothing is saved.
+    pub fn camera_background(
+        &self,
+        camera_id: Option<&str>,
+        camera_name: Option<&str>,
+        devices: &[videorc_protocol::Device],
+    ) -> Option<Value> {
+        match read_camera_background(
+            camera_id,
+            camera_name,
+            devices,
+            self.field("cameraBackgrounds"),
+        ) {
+            ResolvedCameraBackground::Effect(bg) | ResolvedCameraBackground::CoveredOff(bg) => {
+                Some(bg)
+            }
+            ResolvedCameraBackground::NothingSaved => None,
+        }
     }
 
     /// Plan 258 D4: `cameraBackgroundMigrated(cameraBackgroundMigration)`,
@@ -552,11 +568,179 @@ impl StudioSettings {
         finite_number(self.field("cameraBackgroundMigration"))
             .is_some_and(|version| version >= CAMERA_BACKGROUND_MIGRATION_VERSION)
     }
+
+    /// Plan 279 M1: carries [`PER_CAMERA_SETTINGS`] across a reconciled `cameraId`
+    /// change. (`cameraBackgrounds` resolves directly through
+    /// [`read_camera_background`] / [`save_camera_background`] without moving
+    /// entries on reconcile.)
+    ///
+    /// Returns `true` when any setting changed.
+    pub fn move_camera_settings_on_reconcile(
+        &mut self,
+        before_sources: &Value,
+        next_sources: &Value,
+        devices: &[videorc_protocol::Device],
+    ) -> bool {
+        let Some(before_id) =
+            super::js_value::string(before_sources.get("cameraId")).filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let Some(next_id) =
+            super::js_value::string(next_sources.get("cameraId")).filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        if before_id == next_id {
+            return false;
+        }
+        let Some(next_device) = devices.iter().find(|device| {
+            device.kind == videorc_protocol::DeviceKind::Camera && device.id == next_id
+        }) else {
+            return false;
+        };
+        // The camera in use when it is this one under its other id, else the
+        // pick behind a stand-in.
+        let text = |key: &str| {
+            super::js_value::string(before_sources.get(key)).filter(|text| !text.is_empty())
+        };
+        let in_use = text("cameraName");
+        let (before_id, before_name) = match text("wantedCameraId") {
+            Some(wanted)
+                if !crate::scenes::model::camera_alternate_id_matches(
+                    next_device,
+                    before_id,
+                    in_use,
+                ) =>
+            {
+                (wanted, text("wantedCameraName"))
+            }
+            _ => (before_id, in_use),
+        };
+        if before_id == next_id {
+            return false;
+        }
+
+        let is_linked_move =
+            crate::scenes::model::camera_alternate_id_matches(next_device, before_id, before_name);
+
+        // A linked move takes the value along; the next camera of the same name
+        // borrows it, unless it has its own.
+        if !is_linked_move
+            && !camera_base_name_matches_missing_pick(before_id, before_name, next_device)
+        {
+            return false;
+        }
+        let mut moved = false;
+        for (key, normalize) in PER_CAMERA_SETTINGS {
+            let Some(existing) = self.doc.get(key).and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(value) = normalize(existing.get(before_id)) else {
+                continue;
+            };
+            let mut map = existing.clone();
+            if is_linked_move {
+                map.remove(before_id);
+            } else if normalize(existing.get(next_id)).is_some() {
+                continue;
+            }
+            map.insert(next_id.to_string(), value);
+            self.doc.insert(key.to_string(), Value::Object(map));
+            moved = true;
+        }
+        moved
+    }
+
+    /// Plan 279 M1: returns a read-only view of `StudioSettings` where every
+    /// camera carrying `alternate_id` resolves `cameraLooks` under both its
+    /// listed `id` and its `alternate_id`. (`cameraBackgrounds` resolves
+    /// directly through [`read_camera_background`] with the device list.)
+    /// Never persists back to disk.
+    pub fn with_camera_aliases_resolved(&self, devices: &[videorc_protocol::Device]) -> Self {
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for device in devices {
+            if device.kind != videorc_protocol::DeviceKind::Camera {
+                continue;
+            }
+            let Some(alt) = device
+                .alternate_id
+                .as_deref()
+                .filter(|alt| !alt.is_empty() && *alt != device.id)
+            else {
+                continue;
+            };
+            pairs.push((device.id.as_str(), alt));
+        }
+        if pairs.is_empty() {
+            return self.clone();
+        }
+
+        let mut resolved = self.clone();
+
+        if let Some(existing) = self.doc.get("cameraLooks").and_then(Value::as_object) {
+            let mut next_looks: Option<Map<String, Value>> = None;
+            for &(id_a, id_b) in &pairs {
+                let look_a = normalize_camera_look(existing.get(id_a));
+                let look_b = normalize_camera_look(existing.get(id_b));
+                let fill = match (look_a, look_b) {
+                    (Some(a), None) => Some((id_b, a)),
+                    (None, Some(b)) if !crate::scenes::model::is_linux_by_path_camera_id(id_b) => {
+                        Some((id_a, b))
+                    }
+                    _ => None,
+                };
+                if let Some((target_id, look)) = fill {
+                    let map = next_looks.get_or_insert_with(|| existing.clone());
+                    map.insert(target_id.to_string(), look);
+                }
+            }
+            if let Some(map) = next_looks {
+                resolved
+                    .doc
+                    .insert("cameraLooks".to_string(), Value::Object(map));
+            }
+        }
+
+        resolved
+    }
 }
+
+/// How a stored value reads: in range, or none.
+type Normalize = fn(Option<&Value>) -> Option<Value>;
+
+/// The settings kept by camera id that move with a camera.
+pub(crate) const PER_CAMERA_SETTINGS: [(&str, Normalize); 3] = [
+    ("cameraLooks", normalize_camera_look),
+    (
+        crate::cameras::close_up::CLOSE_UPS_KEY,
+        crate::cameras::close_up::normalize,
+    ),
+    (
+        crate::cameras::sync::SYNC_KEY,
+        crate::cameras::sync::normalize,
+    ),
+];
 
 /// The menu bar item's switch in the Studio's settings
 /// ([`StudioSettings::show_menu_bar_item`]).
 pub const SHOW_MENU_BAR_ITEM_KEY: &str = "showMenuBarItem";
+
+fn camera_base_name_matches_missing_pick(
+    before_id: &str,
+    before_name: Option<&str>,
+    next_device: &videorc_protocol::Device,
+) -> bool {
+    let next_base = crate::scenes::model::camera_base_name(&next_device.name);
+    if next_base.is_empty() {
+        return false;
+    }
+    if let Some(before_name) = before_name.map(str::trim).filter(|name| !name.is_empty()) {
+        return crate::scenes::model::camera_base_name(before_name) == next_base;
+    }
+    decode_windows_dshow_camera_name(before_id)
+        .is_some_and(|decoded| crate::scenes::model::camera_base_name(&decoded) == next_base)
+}
 
 /// `CAMERA_BACKGROUND_MIGRATION_VERSION`: the D4 migration's version, stored
 /// once it settles.
@@ -834,11 +1018,11 @@ mod tests {
             r#"{"cameraBackgrounds":{"cam":{"mode":"blur","blurPct":30}},"cameraBackgroundMigration":1,"quietWhileLive":false}"#
         )));
         assert_eq!(
-            settings.camera_background(Some("cam")),
+            settings.camera_background(Some("cam"), None, &[]),
             Some(json!({"mode": "blur", "blurPct": 30, "edges": "balanced"}))
         );
-        assert_eq!(settings.camera_background(Some("other")), None);
-        assert_eq!(settings.camera_background(None), None);
+        assert_eq!(settings.camera_background(Some("other"), None, &[]), None);
+        assert_eq!(settings.camera_background(None, None, &[]), None);
         assert!(settings.camera_background_migrated());
         let defaults = StudioSettings::default();
         assert!(!defaults.camera_background_migrated());

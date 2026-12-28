@@ -252,6 +252,9 @@ pub struct MicrophoneChannelView {
     pub sync_ms: i32,
     pub sync_tag: Option<String>,
     pub sync_description: String,
+    /// Camera sync sets it (plan 279 M8): `sync_ms` is what it measured, and
+    /// the streamer's own value comes back with it.
+    pub sync_locked: bool,
     pub keep_ready: Option<KeepReadyView>,
     /// Where "Open Sources" on a microphone notification lands.
     pub focus: &'static str,
@@ -397,8 +400,11 @@ impl SourcesAudioView {
         } else {
             None
         };
-        let sync_ms = audio.microphone_sync_offset_ms;
-        let sync_user_set = microphone_sync_user_set(&snapshot.settings.capture_doc);
+        let camera_sync =
+            super::camera_sync::microphone_ms(&snapshot.settings.studio, &sources, devices);
+        let sync_ms = camera_sync.unwrap_or(audio.microphone_sync_offset_ms);
+        let sync_user_set =
+            camera_sync.is_none() && microphone_sync_user_set(&snapshot.settings.capture_doc);
         let microphone = MicrophoneChannelView {
             row: section.microphone,
             chip,
@@ -407,14 +413,19 @@ impl SourcesAudioView {
             noise_reduction: noise_reduction_view(audio.microphone_noise_suppression, selected),
             sync_ms,
             sync_tag: sync_offset_tag(sync_ms, sync_user_set),
-            sync_description: format!(
-                "Moves your voice later (+) or earlier (−) to line up with the video.{}",
-                if session_active {
-                    copy::SYNC_SESSION
-                } else {
-                    ""
-                }
-            ),
+            sync_description: if camera_sync.is_some() {
+                crate::cameras::sync_copy::SETS_MICROPHONE.to_string()
+            } else {
+                format!(
+                    "Moves your voice later (+) or earlier (−) to line up with the video.{}",
+                    if session_active {
+                        copy::SYNC_SESSION
+                    } else {
+                        ""
+                    }
+                )
+            },
+            sync_locked: camera_sync.is_some(),
             keep_ready: microphone_id
                 .is_some_and(is_core_audio_microphone_id)
                 .then(|| KeepReadyView {

@@ -1,5 +1,13 @@
 import { windowsBridgeEnvelopeRefusal } from './bridge-envelope'
-import { normalizeCameraBackground } from './camera-background'
+import {
+  cameraAlternateIdMatches,
+  cameraBaseName,
+  isLinuxByPathCameraId,
+  normalizeCameraBackground,
+  type StoredCameraBackground
+} from './camera-background'
+
+export { cameraAlternateIdMatches, cameraBaseName, isLinuxByPathCameraId }
 import { normalizeCameraLook } from './camera-look'
 import type { GlobalShortcutsConfig } from '../../../shared/backend'
 import { formatBitrate, formatResolution, formatVideoQuality, resolutionName } from './format-video'
@@ -10,7 +18,6 @@ import type {
   CaptionStyleId,
   AutomaticSourceFallbackEvent,
   AutomaticSourceFallbackSourceKind,
-  CameraBackground,
   CameraKeyEdges,
   CameraLook,
   CameraTransform,
@@ -54,7 +61,7 @@ export type SettingsState = {
    * green or blue screen), kept in every scene. Absent for a camera that
    * never had one: Off.
    */
-  cameraBackgrounds?: Record<string, CameraBackground>
+  cameraBackgrounds?: Record<string, StoredCameraBackground>
   /** The D4 migration (scenes' keys to the camera) this profile has run. */
   cameraBackgroundMigration?: number
   /** Human-readable picker label only; never a filesystem path. */
@@ -244,7 +251,9 @@ export type SeparateSourceRecordingsIneligibility =
  * start before any Library row exists.
  */
 export function separateSourceRecordingsSupported(platform: string | undefined): boolean {
-  return platform === undefined || platform === 'darwin' || platform === 'win32'
+  return (
+    platform === undefined || platform === 'darwin' || platform === 'win32' || platform === 'linux'
+  )
 }
 
 /**
@@ -271,7 +280,7 @@ export function separateSourceRecordingsIneligibilityCopy(
 ): string {
   switch (reason) {
     case 'unsupported-platform':
-      return 'Works on Mac and Windows only for now. On this computer every recording is the Combined file.'
+      return "This computer can't save separate files. Every recording is the Combined file."
     case 'record-disabled':
       return 'Turn on local recording to save separate source files.'
     case 'missing-camera':
@@ -1623,7 +1632,17 @@ export function loadCaptureConfig(): CaptureConfig {
     STORAGE_KEYS.captureConfig,
     defaultCaptureConfig
   ) as Partial<CaptureConfig>
-  const { testPattern: _loadedTestPattern, ...loadedSources } = loaded.sources ?? {}
+  const {
+    testPattern: _loadedTestPattern,
+    // The GPUI app's second cameras and close-ups (plan 279). This app has one
+    // camera and shows it whole.
+    cameras: _loadedCameras,
+    cameraCloseUp: _loadedCloseUp,
+    ...loadedSources
+  } = (loaded.sources ?? {}) as Partial<CaptureConfig['sources']> & {
+    cameras?: unknown
+    cameraCloseUp?: unknown
+  }
   const layout = normalizeLayoutSettings(loaded.layout)
 
   return {
@@ -1909,9 +1928,19 @@ function isLayoutPreset(value: unknown): value is LayoutPreset {
  * Pre-split wire names for presets that were renamed. 'vertical' never
  * shipped in a release, but dev-era persisted configs carry it — mirror the
  * backend's serde alias instead of silently resetting those to the default.
+ * The GPUI app's two-camera layouts (plan 279) show their first camera here.
  */
-const LEGACY_LAYOUT_PRESET_ALIASES: Record<string, LayoutPreset> = {
-  vertical: 'vertical-camera-top'
+const LAYOUT_PRESET_ALIASES = new Map<unknown, LayoutPreset>([
+  ['vertical', 'vertical-camera-top'],
+  ['dual-split', 'camera-only'],
+  ['camera-pip', 'camera-only'],
+  ['vertical-dual-split', 'vertical-camera-only'],
+  ['vertical-camera-pip', 'vertical-camera-only']
+])
+
+/** A stored layout preset as this app draws it, or null for an unknown one. */
+export function storedLayoutPreset(value: unknown): LayoutPreset | null {
+  return isLayoutPreset(value) ? value : (LAYOUT_PRESET_ALIASES.get(value) ?? null)
 }
 
 /** A persisted per-mode scene memory must belong to its mode's class. */
@@ -1996,8 +2025,14 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     cameraBackground: storedBackground,
     cameraChromaKeyEdges: storedKeyEdges,
     verticalCameraFraming: storedCameraFraming,
+    // The other cameras' own settings (plan 279, the GPUI app only).
+    cameraOptions: _storedCameraOptions,
+    cameraCloseUp: _storedCloseUp,
     ...candidate
-  } = layout && typeof layout === 'object' ? (layout as Partial<LayoutSettings>) : {}
+  } = (layout && typeof layout === 'object' ? layout : {}) as Partial<LayoutSettings> & {
+    cameraOptions?: unknown
+    cameraCloseUp?: unknown
+  }
   const cameraLook = normalizeCameraLook(storedLook)
   const cameraBackground = normalizeCameraBackground(storedBackground)
   const cameraChromaKeyEdges = normalizeCameraKeyEdges(storedKeyEdges)
@@ -2014,11 +2049,8 @@ export function normalizeLayoutSettings(layout: unknown): LayoutSettings {
     // Portrait camera plan, Slice 2: kept only while Fit, like the backend
     // and the GPUI app, so a GPUI-saved scene keeps its framing here.
     ...(storedCameraFraming === 'fit' ? { verticalCameraFraming: 'fit' as const } : {}),
-    layoutPreset: isLayoutPreset(candidate.layoutPreset)
-      ? candidate.layoutPreset
-      : (typeof candidate.layoutPreset === 'string' &&
-          LEGACY_LAYOUT_PRESET_ALIASES[candidate.layoutPreset]) ||
-        defaultCaptureConfig.layout.layoutPreset,
+    layoutPreset:
+      storedLayoutPreset(candidate.layoutPreset) ?? defaultCaptureConfig.layout.layoutPreset,
     cameraTransformMode,
     cameraTransform: cameraTransformMode === 'custom' ? cameraTransform : null,
     cameraMargin: clampNumber(
@@ -2686,6 +2718,34 @@ export function preparedXCompletionTargets(streaming: StreamingSettings): Stream
   )
 }
 
+function isWindowsTwinCameraId(id: string): boolean {
+  const prefix = 'camera:windows-dshow:'
+  return id.startsWith(prefix) && id.slice(prefix.length).includes('~')
+}
+
+export function removableCameraAliasFor(
+  cameraId: string | undefined,
+  devices: readonly Device[]
+): string | undefined {
+  if (!cameraId) return undefined
+  const direct = devices.find((device) => device.kind === 'camera' && device.id === cameraId)
+  if (direct) {
+    return direct.alternateId &&
+      direct.alternateId !== cameraId &&
+      !isLinuxByPathCameraId(direct.alternateId)
+      ? direct.alternateId
+      : undefined
+  }
+  const byAlt = devices.filter(
+    (device) =>
+      device.kind === 'camera' &&
+      device.alternateId === cameraId &&
+      device.id.length > 0 &&
+      device.id !== cameraId
+  )
+  return byAlt.length === 1 ? byAlt[0].id : undefined
+}
+
 export function findRememberedSource(
   sourceId: string | undefined,
   sourceName: string | undefined,
@@ -2717,6 +2777,18 @@ export function findRememberedSource(
     if (exact) {
       return exact
     }
+    // Plan 279 M1: when a single camera's twin is plugged in or unplugged,
+    // its listed id switches between its legacy/by-id id and its twin/by-path
+    // id while carrying the other as `alternateId`.
+    const alternateMatches = candidates.filter((device) =>
+      cameraAlternateIdMatches(device, sourceId, sourceName)
+    )
+    if (alternateMatches.length === 1) {
+      return alternateMatches[0]
+    }
+    if (isWindowsTwinCameraId(sourceId) || isLinuxByPathCameraId(sourceId)) {
+      return undefined
+    }
   }
 
   const normalizedName = sourceName?.trim()
@@ -2724,17 +2796,28 @@ export function findRememberedSource(
     return undefined
   }
 
-  return (
-    candidates.find(
-      (device) => !isWindowsScreenSourceId(device.id) && device.name.trim() === normalizedName
-    ) ??
-    // 0.18.0 saved this tag even when the name already said iPhone. Keep
-    // those picks working after an id change, behind id and exact-name matches.
-    candidates.find(
-      (device) =>
-        device.kind === 'camera' && `${device.name.trim()} · iPhone camera` === normalizedName
-    )
+  const exactByName = candidates.filter(
+    (device) => !isWindowsScreenSourceId(device.id) && device.name.trim() === normalizedName
   )
+  if (exactByName.length === 1) {
+    return exactByName[0]
+  }
+  if (exactByName.length > 1) {
+    // Only refuse duplicate-name fallback for cameras (plan 279 M1); windows,
+    // screens, and microphones keep first-match behavior.
+    if (exactByName.some((device) => device.kind === 'camera')) {
+      return undefined
+    }
+    return exactByName[0]
+  }
+
+  // 0.18.0 saved this tag even when the name already said iPhone. Keep
+  // those picks working after an id change, behind id and exact-name matches.
+  const iphoneMatches = candidates.filter(
+    (device) =>
+      device.kind === 'camera' && `${device.name.trim()} · iPhone camera` === normalizedName
+  )
+  return iphoneMatches.length === 1 ? iphoneMatches[0] : undefined
 }
 
 function sourceIdentityFor(device: Device | undefined): { id?: string; name?: string } {

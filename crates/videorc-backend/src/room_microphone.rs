@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 static CLAIMED: AtomicBool = AtomicBool::new(false);
-struct Claim;
+pub(crate) struct Claim;
 impl Drop for Claim {
     fn drop(&mut self) {
         CLAIMED.store(false, Ordering::Release);
@@ -23,6 +23,14 @@ impl Drop for Claim {
 }
 pub(crate) fn claimed() -> bool {
     CLAIMED.load(Ordering::Acquire)
+}
+/// The microphone outside a session, for one owner at a time: the room, or the
+/// Sync check. The standby microphone stays closed meanwhile.
+pub(crate) fn claim() -> Option<Claim> {
+    CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| Claim)
 }
 
 // Transport callers cannot bypass the device picker with a Pulse default alias
@@ -171,13 +179,9 @@ impl Bridge {
                 self.tap.is_none() && command.generation > self.generation,
                 "Stale microphone generation"
             );
-            anyhow::ensure!(
-                CLAIMED
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok(),
-                "Room microphone already owned"
-            );
-            let claim = Claim;
+            let Some(claim) = claim() else {
+                anyhow::bail!("Room microphone already owned");
+            };
             let work = state.ffmpeg_work.snapshot();
             anyhow::ensure!(
                 !work.capture_active

@@ -39,7 +39,7 @@ macro_rules! thumb {
 
 /// Every live background's every look (`LIVE_BACKGROUND_THUMBNAILS`), in
 /// `LIVE_BACKGROUND_IDS` order with each id's looks in catalogue order.
-const THUMBS: [(&str, &str, &[u8]); 30] = [
+const THUMBS: &[(&str, &str, &[u8])] = &[
     thumb!("silk", "satin"),
     thumb!("silk", "champagne"),
     thumb!("silk", "midnight"),
@@ -70,6 +70,23 @@ const THUMBS: [(&str, &str, &[u8]); 30] = [
     thumb!("ghost-fibers", "violet"),
     thumb!("ghost-fibers", "fiber"),
     thumb!("ghost-fibers", "ember"),
+    thumb!("veils", "cold-veil"),
+    thumb!("veils", "ember"),
+    thumb!("veils", "paper"),
+    thumb!("smoke", "wisps"),
+    thumb!("smoke", "low-fog"),
+    thumb!("smoke", "incense"),
+    thumb!("topography", "night-lines"),
+    thumb!("topography", "guide-glow"),
+    thumb!("topography", "graphite"),
+    thumb!("dot-field", "night-relief"),
+    thumb!("dot-field", "reeds"),
+    thumb!("dot-field", "drum-skin"),
+    thumb!("pixel-valley", "dusk"),
+    thumb!("rainy-window", "evening"),
+    thumb!("canyon", "sandstone"),
+    thumb!("cloudbank", "storm-light"),
+    thumb!("frost", "blue-ice"),
 ];
 
 /// The app icon (`assets/videorc-logo.png`).
@@ -147,15 +164,17 @@ mod tests {
 
     #[test]
     fn every_catalogue_look_has_its_own_thumbnail() {
+        let mut looks = 0;
         for id in live_backgrounds_offered() {
             for (look, _) in live_background_looks(id) {
                 assert!(
                     THUMBS.iter().any(|(i, l, _)| i == id && l == look),
                     "{id} {look}"
                 );
+                looks += 1;
             }
         }
-        assert_eq!(THUMBS.len(), 30);
+        assert_eq!(THUMBS.len(), looks);
     }
 
     #[test]

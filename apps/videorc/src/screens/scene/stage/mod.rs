@@ -28,6 +28,7 @@ use gpui::{
     Subscription, Task, Window,
 };
 use serde_json::{Value, json};
+use videorc_app_core::cameras::options::layout_for_source;
 use videorc_app_core::editor::inspector::{
     InspectorSelection, overlay_layout_for_display, scene_camera_controls,
     scene_position_lock_reason, source_croppable,
@@ -37,16 +38,17 @@ use videorc_app_core::editor::stage::{
     GestureStart, Ghost, HandleId, HitTarget, KeyChord, Modifiers as StageModifiers, OVERLAY_ITEMS,
     PictureInput, PixelSize, PresetCameraLayout, SelectionHit, Settled, StageCrop, StageEdits,
     StageGesture, StageHit, StageItemBadge, StageMapping, StageRect, background_stage_margin,
-    banner_fills_canvas, banner_fit_rect, banner_stage_id, buddy_pet_box, clamp_overlay_rect,
-    draft_params, effective_camera_mask_shape, hold_params, layer_fit, output_badge,
-    overlay_item_label, overlay_orientation_key, overlay_stage_id, preset_camera_corner_rect,
-    round_crop_for_commit, round_rect_for_commit, same_stage_rect, scene_camera_on_stage,
-    scene_frame_rect, scene_picture_rect, screen_box_is_picture, snap_corner_of, stage_crop_of,
-    stage_handle_offset, stage_hit, stage_nudge_for_key, stage_pixel_size, stage_point,
-    stage_snap_targets, visible_stage_handles,
+    banner_fills_canvas, banner_fit_rect, banner_stage_id, buddy_pet_box, camera_aspect_locked,
+    clamp_overlay_rect, draft_params, effective_camera_mask_shape, hold_params, layer_fit,
+    output_badge, overlay_item_label, overlay_orientation_key, overlay_stage_id,
+    preset_camera_corner_rect, round_crop_for_commit, round_rect_for_commit, same_stage_rect,
+    scene_camera_on_stage, scene_frame_rect, scene_picture_rect, screen_box_is_picture,
+    snap_corner_of, stage_crop_of, stage_handle_offset, stage_hit, stage_nudge_for_key,
+    stage_pixel_size, stage_point, stage_snap_targets, visible_stage_handles,
 };
 use videorc_app_core::livestream::plan;
 use videorc_app_core::studio::Connection;
+use videorc_app_core::studio::cameras::sources_with_camera_names;
 use videorc_app_core::studio::scene_editor::commit_outcome;
 use videorc_app_core::studio::transport::transport_active;
 use videorc_protocol::{Banner, SceneSource, SceneSourceKind};
@@ -113,6 +115,30 @@ struct Entry {
     /// The item itself on the schematic (`StageItemPicture`): a banner's
     /// image, the avatar's still in its pet's square.
     picture: Option<ItemPicture>,
+    /// A camera's own mask.
+    mask: Option<CameraMask>,
+}
+
+/// A camera's mask on the schematic, each camera's its own (plan 279 M5).
+#[derive(Debug, Clone, PartialEq)]
+struct CameraMask {
+    shape: String,
+    corner_radius_pct: f64,
+    /// A shaped camera's aspect is law (`cameraAspectLocked`).
+    aspect_locked: bool,
+}
+
+impl CameraMask {
+    fn of(layout: &Value) -> Self {
+        Self {
+            shape: effective_camera_mask_shape(layout),
+            corner_radius_pct: layout
+                .get("cameraCornerRadiusPct")
+                .and_then(Value::as_f64)
+                .unwrap_or(12.0),
+            aspect_locked: camera_aspect_locked(layout),
+        }
+    }
 }
 
 /// An item's picture file.
@@ -198,7 +224,7 @@ impl Geometry {
         scene_picture_rect(PictureInput {
             frame,
             kind: &source.kind,
-            fit: layer_fit(&source.kind, &self.layout),
+            fit: layer_fit(&source.kind, &layout_for_source(&self.layout, source)),
             source: None,
             crop: crop.unwrap_or_else(|| stage_crop_of(&source.transform)),
             stage_margin: self.stage_margin,
@@ -217,10 +243,10 @@ impl Geometry {
         )
     }
 
-    /// `cornerDropRect`: the preset's camera box at `corner`.
-    fn corner_box(&self, corner: CameraCorner) -> StageRect {
+    /// `cornerDropRect`: the preset's box for this camera at `corner`.
+    fn corner_box(&self, source: &SceneSource, corner: CameraCorner) -> StageRect {
         preset_camera_corner_rect(
-            &PresetCameraLayout::of(&self.layout),
+            &PresetCameraLayout::of(&layout_for_source(&self.layout, source)),
             corner,
             self.canvas.width,
             self.canvas.height,
@@ -240,11 +266,6 @@ struct StageView {
     overlays_editable: bool,
     freeform: bool,
     position_locked: bool,
-    /// The camera's mask on the schematic.
-    camera_shape: String,
-    corner_radius_pct: f64,
-    /// A shaped camera's aspect is law (`cameraAspectLocked`).
-    camera_aspect_locked: bool,
     geometry: Geometry,
 }
 
@@ -426,14 +447,6 @@ impl Stage {
     }
 }
 
-fn text(value: &Value, key: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
-}
-
 /// An `overlays.layout` rect (`{x, y, w, h}`) on the stage.
 fn overlay_rect(value: &Value) -> StageRect {
     let number = |key: &str| value.get(key).and_then(Value::as_f64).unwrap_or(0.0);
@@ -557,6 +570,19 @@ impl ScenePage {
         } else {
             scene.map(|scene| scene.sources.clone()).unwrap_or_default()
         };
+        #[cfg(debug_assertions)]
+        let sources = self
+            .smoke_scene_banners_seed
+            .as_ref()
+            .and_then(|seed| seed.sources.clone())
+            .unwrap_or(sources);
+        let sources = sources_with_camera_names(
+            &sources,
+            &capture["sources"],
+            &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
+        )
+        .into_owned();
         let background = scene
             .and_then(|scene| scene.background.as_ref())
             .and_then(|background| serde_json::to_value(background).ok());
@@ -579,21 +605,19 @@ impl ScenePage {
         let precise_pending = self.editor_state.precise_pending;
         let switch_pending =
             snapshot.scenes.pending_layout.is_some() || snapshot.scenes.pending_scene_id.is_some();
+        // Picture in picture (plan 279 M5) has its box on the small camera.
+        let inset = controls.inset
+            || sources
+                .iter()
+                .any(|source| scene_camera_controls(&layout_for_source(&layout, source)).inset);
         let drag_enabled = !vertical_view
-            && (controls.inset || freeform)
+            && (inset || freeform)
             && !position_locked
             && !precise_pending
             && !switch_pending;
         let resize_enabled = drag_enabled;
         let crop_enabled = freeform && !position_locked;
         let overlays_editable = connected && !precise_pending && !switch_pending;
-        let camera_shape = effective_camera_mask_shape(&layout);
-        let camera_aspect_locked =
-            camera_shape == "circle" || text(&layout, "cameraAspect") != "source";
-        let corner_radius_pct = layout
-            .get("cameraCornerRadiusPct")
-            .and_then(Value::as_f64)
-            .unwrap_or(12.0);
         let orientation = overlay_orientation_key(self.editor.vertical_overlays);
 
         // A landed commit's draft goes once the scene shows it; a corner
@@ -658,8 +682,11 @@ impl ScenePage {
                 aspect_locked: false,
                 grabs_body: true,
                 picture: None,
+                mask: (source.kind == SceneSourceKind::Camera)
+                    .then(|| CameraMask::of(&layout_for_source(&layout, source))),
             });
         }
+        let masks: Vec<_> = entries.iter().map(|entry| entry.mask.clone()).collect();
         let item_rect = |id: &str, place: StageRect| {
             ghost_of(id).unwrap_or_else(|| {
                 self.stage
@@ -715,6 +742,7 @@ impl ScenePage {
                         opacity: banner.opacity.clamp(0.0, 1.0) as f32,
                     }
                 }),
+                mask: None,
             });
         }
         if let Some(saved) = &self.editor_state.overlay_layout {
@@ -734,6 +762,7 @@ impl ScenePage {
                     editable: overlays_editable,
                     aspect_locked: false,
                     grabs_body: false,
+                    mask: None,
                     // The highlight card and the caption bar have no picture
                     // until a comment or a caption exists: their zone is the
                     // truth.
@@ -753,7 +782,7 @@ impl ScenePage {
         // sources, or other editing rules drop the gesture, the landing
         // commit and the Make freeform hint.
         let identity = format!(
-            "{}|{}|{drag_enabled}|{resize_enabled}|{freeform}|{:.6}|{camera_shape}|{camera_aspect_locked}",
+            "{}|{}|{drag_enabled}|{resize_enabled}|{freeform}|{:.6}|{masks:?}",
             scene.map(|scene| scene.id.as_str()).unwrap_or_default(),
             sources
                 .iter()
@@ -800,9 +829,6 @@ impl ScenePage {
             overlays_editable,
             freeform,
             position_locked,
-            camera_shape,
-            corner_radius_pct,
-            camera_aspect_locked,
             geometry,
         }
     }
@@ -1063,8 +1089,8 @@ impl ScenePage {
                         layer_fit(&source.kind, &view.geometry.layout),
                         None,
                     );
-                let forced = (source.kind == SceneSourceKind::Camera && view.camera_aspect_locked)
-                    || box_is_picture;
+                let forced =
+                    entry.mask.as_ref().is_some_and(|mask| mask.aspect_locked) || box_is_picture;
                 // ⌥ down on an edge of a screen crops it, from the crop the
                 // stage shows now.
                 let crop = (matches!(kind, GestureKind::Handle(_))
@@ -1191,7 +1217,7 @@ impl ScenePage {
             None
         };
         if let (Some(corner), Target::Source(source)) = (active.corner, &active.target) {
-            let frame = active.geometry.corner_box(corner);
+            let frame = active.geometry.corner_box(source, corner);
             ghost = Ghost {
                 rect: active.geometry.picture_of(source, frame, None),
                 guides: Vec::new(),
@@ -1260,7 +1286,7 @@ impl ScenePage {
                 // What is committed is the FRAME: the released picture back
                 // through the stage margin, or the preset's box.
                 let frame = match corner {
-                    Some(corner) => active.geometry.corner_box(corner),
+                    Some(corner) => active.geometry.corner_box(source, corner),
                     None => active.geometry.frame_of(source, final_rect),
                 };
                 if changed {

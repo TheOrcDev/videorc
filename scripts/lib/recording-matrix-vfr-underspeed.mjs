@@ -22,8 +22,9 @@
 // pattern can be near-static), so freezes and repeated-frame bursts are
 // WARNINGS there on every contract, this one included; on this VFR path a
 // stall shows up in the frame-gap and held-tail checks above instead. Every
-// other profile, and every other platform (macOS and Windows CFR-fill with
-// `fps=`), keeps the full contract.
+// other profile, and every other platform, keeps the full contract: macOS and
+// Windows CFR-fill with `fps=`, except a Mac at 4K60, which writes one picture
+// per captured picture. A Mac too slow for that fails the CFR laws here.
 
 export const LINUX_VFR_ENCODE_BACKENDS = Object.freeze(['hardware-vaapi', 'software-open-h264'])
 export const VFR_UNDERSPEED_PRESET = 'record-4k60-experimental'

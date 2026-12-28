@@ -31,6 +31,8 @@
 //! - `macos_apply` (macOS): what the helper does once the app has quit: it
 //!   waits for the app to be gone, checks the unpacked app once more, swaps
 //!   it in and opens the app again.
+//! - [`kept`]: an update that did not install, as the version that still
+//!   runs says it.
 //! - [`linux_notice`]: Linux never updates itself; it learns from the
 //!   public changelog that a newer release is out
 //!   (`linux-update-notice.ts`).
@@ -56,6 +58,7 @@ pub mod chip;
 pub mod feed;
 pub mod flow;
 pub mod install;
+pub mod kept;
 pub mod launch;
 pub mod linux_notice;
 pub mod log;

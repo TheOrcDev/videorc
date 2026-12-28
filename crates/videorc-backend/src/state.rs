@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tokio::sync::{Notify, broadcast, watch};
 
+use crate::camera_pool::CameraPool;
 use crate::capture_health::{CaptureHealthStageLatchesSlot, new_capture_health_stage_latches_slot};
 use crate::capture_interruption::CaptureInterruptionCoordinator;
 use crate::capture_recovery::{
@@ -23,7 +24,6 @@ use crate::ffmpeg_work::FfmpegWorkCoordinator;
 use crate::live_chat::{LiveChatCoordinator, LiveChatSlot};
 use crate::live_chat_persistence::LiveChatPersistence;
 use crate::oauth::OAuthSessions;
-use crate::preview_camera::{PreviewCameraSlot, initial_preview_camera_state};
 use crate::preview_screen::{PreviewScreenSlot, initial_preview_screen_state};
 use crate::preview_surface::{PreviewSurfaceSlot, initial_preview_surface_state};
 use crate::protocol::{
@@ -1168,7 +1168,15 @@ pub struct AppState {
     pub preview_frames: broadcast::Sender<Vec<u8>>,
     pub preview_latest_frame: Arc<tokio::sync::RwLock<Option<PreviewFrame>>>,
     pub preview_metrics: Arc<tokio::sync::Mutex<PreviewMetricsState>>,
-    pub preview_camera: PreviewCameraSlot,
+    pub cameras: CameraPool,
+    pub camera_sync_check: Arc<StdMutex<crate::camera_sync_check::SyncCheck>>,
+    /// Plan 279 M4: cached per-camera USB bus topology (populated off the open
+    /// path; per-AppState overrides take precedence over the process cache in
+    /// tests).
+    pub camera_topology: Arc<crate::camera_topology::TopologyCache>,
+    /// Plan 279 M4: per-slot USB bandwidth reservations and monotonic revision
+    /// for shared-bus planning and `UsbFull` keeper pause.
+    pub camera_reservations: Arc<crate::camera_topology::BucketReservationTable>,
     pub preview_screen: PreviewScreenSlot,
     /// Hide screen (plan 210 S7): the gate every screen capture publishes
     /// through. In memory only; a launch starts visible.
@@ -1603,7 +1611,10 @@ impl AppState {
             preview_frames: broadcast::channel(PREVIEW_FRAME_CHANNEL_CAPACITY).0,
             preview_latest_frame: Arc::new(tokio::sync::RwLock::new(None)),
             preview_metrics: Arc::new(tokio::sync::Mutex::new(PreviewMetricsState::default())),
-            preview_camera: Arc::new(tokio::sync::Mutex::new(initial_preview_camera_state())),
+            cameras: CameraPool::default(),
+            camera_sync_check: Arc::default(),
+            camera_topology: Arc::new(crate::camera_topology::TopologyCache::new()),
+            camera_reservations: Arc::new(crate::camera_topology::BucketReservationTable::new()),
             preview_screen: Arc::new(tokio::sync::Mutex::new(initial_preview_screen_state())),
             screen_privacy: Arc::new(crate::screen_privacy::ScreenPrivacyGate::default()),
             protected_windows: Arc::new(crate::protected_windows::ProtectedWindows::default()),
@@ -1762,6 +1773,39 @@ impl AppState {
         self.oauth_callback_port.unwrap_or(self.port)
     }
 
+    /// Non-blocking cached USB topology lookup for `camera_id` (plan 279 M4).
+    /// Checks per-state test overrides first, then the process cache populated
+    /// off the open path during device enumeration, falling back to `Unknown`.
+    pub fn camera_topology_for(
+        &self,
+        camera_id: &str,
+    ) -> crate::camera_topology::CameraBusTopology {
+        // Per-state test overrides take precedence (even for fixture cameras
+        // in M4 integration tests).
+        if let Some(topo) = self.camera_topology.get(camera_id) {
+            return topo;
+        }
+        let alt = crate::camera_capture::camera_alternate_id_for(camera_id);
+        if let Some(alt_id) = alt.as_deref()
+            && let Some(topo) = self.camera_topology.get(alt_id)
+        {
+            return topo;
+        }
+        if crate::camera_topology::is_non_usb_virtual_camera_id(camera_id) {
+            return crate::camera_topology::CameraBusTopology::NonUsb;
+        }
+        let global = crate::camera_topology::global_topology_cache();
+        if let Some(topo) = global.get(camera_id) {
+            return topo;
+        }
+        if let Some(alt_id) = alt.as_deref()
+            && let Some(topo) = global.get(alt_id)
+        {
+            return topo;
+        }
+        crate::camera_topology::CameraBusTopology::Unknown
+    }
+
     pub(crate) fn publish_latest_layout_intent_id(&self, intent_id: u64) {
         self.latest_layout_intent_id
             .store(intent_id, Ordering::Release);
@@ -1819,6 +1863,17 @@ impl AppState {
             .as_ref()
             .expect("AppState process runtime was not captured")
             .spawn(future)
+    }
+
+    /// The same for work that may be left out: nothing without a runtime.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn try_spawn_process_task(
+        &self,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if let Some(runtime) = &self.process_runtime {
+            runtime.spawn(future);
+        }
     }
 
     /// Drop paths cannot await, but cancellation/error must still reconcile a

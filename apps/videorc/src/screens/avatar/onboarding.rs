@@ -54,6 +54,8 @@ use videorc_kit::textarea::{Textarea, TextareaState};
 use videorc_kit::theme::{self, TypeScale, hsla, with_alpha};
 use videorc_kit::tokens::{Theme, radius, text};
 
+use crate::app::thumbnails::thumbnail;
+
 use super::files::{self, ChooseError, ChosenPicture, LookPictureError};
 use super::gate::{self, Gate};
 use super::look::DRAFT_PREVIEW_PX;
@@ -72,6 +74,9 @@ pub(super) const PRIMARY_KEYS: &str = if cfg!(target_os = "macos") {
 const CARD_WIDTH: f32 = 144.;
 /// A pose tile's picture.
 const TILE_PX: f32 = 120.;
+/// The chosen picture is drawn at 64 px and at 40: the copy the app keeps of
+/// the streamer's own file, for both.
+const PICTURE_EDGE: u32 = 128;
 
 /// The fields' text, kept while the dialog is closed.
 struct Fields {
@@ -1353,7 +1358,7 @@ fn describe_step(
         .bg(hsla(t.muted));
     let thumb = match (&onboarding.picture, onboarding.preparing) {
         (Some(picture), _) => thumb.child(
-            img(picture.path.clone())
+            img(thumbnail(picture.path.clone(), PICTURE_EDGE))
                 .size_full()
                 .object_fit(ObjectFit::Contain),
         ),
@@ -1527,7 +1532,7 @@ fn summary_row(
             .border_1()
             .border_color(hsla(t.border))
             .child(
-                img(picture.path.clone())
+                img(thumbnail(picture.path.clone(), PICTURE_EDGE))
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             )

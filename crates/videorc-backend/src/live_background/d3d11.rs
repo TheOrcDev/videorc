@@ -70,18 +70,23 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::{Interface, PCSTR};
 
 use super::glsl::{LivePass, PassBlend, PassKind};
+use super::steps::step_plan;
 use super::{
     BASE_COLOR, GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard,
     LiveLook, UNIFORM_VEC4_COUNT, Uniforms, beams_field_size, dither_field_size, ferrofluid_grid,
-    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, plasma_sizes, silk_field_size,
-    uniforms,
+    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, pixel_valley_field_size,
+    plasma_sizes, silk_field_size, uniforms,
 };
 use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
 };
 
-/// The HLSL for every pass of the five backgrounds and the present pass.
-pub const LIVE_BACKGROUND_HLSL: &str = include_str!("d3d11.hlsl");
+/// The HLSL for every pass and the present pass.
+pub const LIVE_BACKGROUND_HLSL: &str = concat!(
+    include_str!("d3d11.hlsl"),
+    include_str!("looped.hlsl"),
+    include_str!("kept.hlsl")
+);
 
 /// The live frame's format: what the scene compose samples as a picture.
 pub const FRAME_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -110,6 +115,9 @@ const FERROFLUID_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const GHOST_SCENE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const GHOST_BLOOM_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
 
+/// The pictures of a background's steps: light and distances, half-float.
+const STEP_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
 const VERTEX_ENTRY: &str = "LiveFullScreenVs";
 const PRESENT_ENTRY: &str = "LivePresentPs";
 /// Box-filters Beams' field mips; WARP's `GenerateMips` on RGBA16F does not
@@ -119,7 +127,7 @@ const BEAMS_MIP_ENTRY: &str = "BeamsMipPs";
 /// goes unmeasured.
 const MAX_TIMERS: usize = 4;
 
-/// The backgrounds this renderer has an HLSL port for: all ten since plan
+/// The backgrounds this renderer has an HLSL port for: every one since plan
 /// 194 S4. The gate sits before any shader compiles, so a background this
 /// renderer couldn't draw would never fail the others.
 pub fn ported(_id: LiveBackgroundId) -> bool {
@@ -153,6 +161,28 @@ fn pass_entry(pass: LivePass) -> &'static str {
         LivePass::GhostFibersDown => "GhostFibersDownPs",
         LivePass::GhostFibersUp => "GhostFibersUpPs",
         LivePass::GhostFibersComposite => "GhostFibersCompositePs",
+        LivePass::Veils => "VeilsPs",
+        LivePass::Smoke => "SmokePs",
+        LivePass::Topography => "TopographyPs",
+        LivePass::DotField => "DotFieldPs",
+        LivePass::PixelValleyField => "PixelValleyFieldPs",
+        LivePass::PixelValleyComposite => "PixelValleyCompositePs",
+        LivePass::RainyWindow => "RainyWindowPs",
+        LivePass::CanyonFirst => "CanyonFirstPs",
+        LivePass::CanyonBounce => "CanyonBouncePs",
+        LivePass::CanyonWalls => "CanyonWallsPs",
+        LivePass::CanyonShape => "CanyonShapePs",
+        LivePass::Canyon => "CanyonPs",
+        LivePass::CloudbankBump => "CloudbankBumpPs",
+        LivePass::CloudbankMass => "CloudbankMassPs",
+        LivePass::CloudbankVolume => "CloudbankVolumePs",
+        LivePass::CloudbankRoof => "CloudbankRoofPs",
+        LivePass::CloudbankShape => "CloudbankShapePs",
+        LivePass::CloudbankLook => "CloudbankLookPs",
+        LivePass::Cloudbank => "CloudbankPs",
+        LivePass::FrostPaper => "FrostPaperPs",
+        LivePass::FrostFingers => "FrostFingersPs",
+        LivePass::Frost => "FrostPs",
     }
 }
 
@@ -244,6 +274,10 @@ enum Scratch {
     Dither {
         wave: Target,
     },
+    /// One texel per square.
+    PixelValley {
+        field: Target,
+    },
     /// The spike grid and its 9 × 9 bound (plan 194).
     Ferrofluid {
         field: Target,
@@ -256,6 +290,8 @@ enum Scratch {
         down: Vec<Target>,
         up: Vec<Target>,
     },
+    /// One picture for each step (`steps`).
+    Steps(Vec<Target>),
 }
 
 /// How one pass draws: its vertex shader, what it draws and whether its target
@@ -287,9 +323,12 @@ impl Geometry {
 /// level, the half-size frame its passes end in.
 struct Targets {
     id: LiveBackgroundId,
+    look: &'static str,
     view: (u32, u32),
     half: Option<Target>,
     scratch: Scratch,
+    /// The kept steps are in their pictures.
+    kept: bool,
     bytes: u64,
 }
 
@@ -569,6 +608,9 @@ impl LiveBackgroundD3d11Renderer {
         }
         self.unbind();
         result?;
+        if let Some(targets) = self.targets.as_mut() {
+            targets.kept = true;
+        }
         let frame = self.frame.as_ref().ok_or(DrawError::Resources)?;
         Ok(LiveFrame {
             texture: frame.texture.clone(),
@@ -640,6 +682,22 @@ impl LiveBackgroundD3d11Renderer {
                     output,
                     &uniforms(look, view, view, phase, dim),
                     &[&wave.srv],
+                )?;
+            }
+            Scratch::PixelValley { field } => {
+                self.encode(
+                    LivePass::PixelValleyField,
+                    look,
+                    field,
+                    &uniforms(look, field.size, view, phase, dim),
+                    &[],
+                )?;
+                self.encode(
+                    LivePass::PixelValleyComposite,
+                    look,
+                    output,
+                    &uniforms(look, view, view, phase, dim),
+                    &[&field.srv],
                 )?;
             }
             Scratch::Ferrofluid { field, bound } => {
@@ -765,13 +823,34 @@ impl LiveBackgroundD3d11Renderer {
                     &[&fine.srv, &up[2].srv],
                 )?;
             }
+            Scratch::Steps(pictures) => {
+                let plan = step_plan(draw.id).ok_or(DrawError::Resources)?;
+                for (step, picture) in plan.steps.iter().zip(pictures) {
+                    if step.kept && targets.kept {
+                        continue;
+                    }
+                    let reads: Vec<_> =
+                        step.reads.iter().map(|from| &pictures[*from].srv).collect();
+                    self.encode(
+                        step.pass,
+                        look,
+                        picture,
+                        &uniforms(look, picture.size, view, phase, dim),
+                        &reads,
+                    )?;
+                }
+                let reads: Vec<_> = plan.reads.iter().map(|from| &pictures[*from].srv).collect();
+                self.encode(
+                    plan.last,
+                    look,
+                    output,
+                    &uniforms(look, view, view, phase, dim),
+                    &reads,
+                )?;
+            }
             Scratch::None => {
-                let pass = match draw.id {
-                    LiveBackgroundId::SideRays => LivePass::SideRays,
-                    LiveBackgroundId::LiquidChrome => LivePass::LiquidChrome,
-                    LiveBackgroundId::ColorBends => LivePass::ColorBends,
-                    _ => LivePass::LineWaves,
-                };
+                // A background without scratch is one pass.
+                let pass = super::glsl::passes(draw.id)[0];
                 self.encode(
                     pass,
                     look,
@@ -1072,7 +1151,10 @@ impl LiveBackgroundD3d11Renderer {
         half: bool,
     ) -> Result<(), DrawError> {
         if self.targets.as_ref().is_some_and(|targets| {
-            targets.id == id && targets.view == view && targets.half.is_some() == half
+            targets.id == id
+                && targets.look == look.id
+                && targets.view == view
+                && targets.half.is_some() == half
         }) {
             return Ok(());
         }
@@ -1128,6 +1210,11 @@ impl LiveBackgroundD3d11Renderer {
                 bytes += wave.bytes;
                 Scratch::Dither { wave }
             }
+            LiveBackgroundId::PixelValley => {
+                let field = self.target(FRAME_FORMAT, pixel_valley_field_size(view), false)?;
+                bytes += field.bytes;
+                Scratch::PixelValley { field }
+            }
             LiveBackgroundId::Ferrofluid => {
                 let grid = ferrofluid_grid(&ferrofluid_look_camera(look), view);
                 let field = self.target(FERROFLUID_FORMAT, grid.size, false)?;
@@ -1157,13 +1244,30 @@ impl LiveBackgroundD3d11Renderer {
             LiveBackgroundId::SideRays
             | LiveBackgroundId::LiquidChrome
             | LiveBackgroundId::LineWaves
-            | LiveBackgroundId::ColorBends => Scratch::None,
+            | LiveBackgroundId::ColorBends
+            | LiveBackgroundId::Veils
+            | LiveBackgroundId::Smoke
+            | LiveBackgroundId::Topography
+            | LiveBackgroundId::DotField
+            | LiveBackgroundId::RainyWindow => Scratch::None,
+            LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
+                let plan = step_plan(id).ok_or(DrawError::Resources)?;
+                let mut pictures = Vec::with_capacity(plan.steps.len());
+                for step in plan.steps {
+                    let picture = self.target(STEP_FORMAT, step.size.of(view), false)?;
+                    bytes += picture.bytes;
+                    pictures.push(picture);
+                }
+                Scratch::Steps(pictures)
+            }
         };
         self.targets = Some(Targets {
             id,
             view,
             half,
             scratch,
+            look: look.id,
+            kept: false,
             bytes,
         });
         self.report_resources();
@@ -1592,7 +1696,7 @@ mod tests {
         "/tests/fixtures/live-background-golden.json"
     );
 
-    /// Every entry point of all ten backgrounds compiles (D3DCompile needs no
+    /// Every entry point of every background compiles (D3DCompile needs no
     /// device), the instanced passes' vertex shaders included, and the
     /// constant buffer is the sixteen float4s the HLSL reads.
     #[test]
@@ -1741,7 +1845,7 @@ mod tests {
         out
     }
 
-    /// Plan 190 S4 and 194 S4: every golden grid of all ten backgrounds (the
+    /// Plan 190 S4 and 194 S4: every golden grid of every background (the
     /// GLSL in WebGL2, 640 × 360 box filtered to 64 × 36) matches the HLSL
     /// within a mean absolute error of 2.0, as the MSL does, and a maximum
     /// cell error of 16 (0–255 units). The cell bound is wider than Metal's
@@ -1988,8 +2092,8 @@ mod tests {
     /// it all. Ghost Fibers is the one instanced draw: a renderer that
     /// couldn't make its blend or rasterizer state would show the poster.
     #[test]
-    fn plan_194_backgrounds_render_with_their_own_scratch() {
-        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 5] = [
+    fn later_backgrounds_render_with_their_own_scratch() {
+        let cases: [(LiveBackgroundId, &str, u32, (u64, u64)); 14] = [
             // 1440 × 810 × 8 bytes, with its mip chain (4/3). Three pixel
             // shaders: field, the 2×2 mip box, and composite.
             (
@@ -2021,6 +2125,37 @@ mod tests {
                 6,
                 (22_000_000, 22_200_000),
             ),
+            // The looped designs: one pass, nothing beside the live frame.
+            (LiveBackgroundId::Veils, "cold-veil", 1, (0, 0)),
+            (LiveBackgroundId::Smoke, "wisps", 1, (0, 0)),
+            (LiveBackgroundId::Topography, "night-lines", 1, (0, 0)),
+            (LiveBackgroundId::DotField, "night-relief", 1, (0, 0)),
+            (LiveBackgroundId::RainyWindow, "evening", 1, (0, 0)),
+            // 214 × 120 squares × 4 bytes.
+            (LiveBackgroundId::PixelValley, "dusk", 2, (102_720, 102_720)),
+            // Three maps of 192 x 96, one of 512 x 768 and a quarter of
+            // 1152 x 648, all x 8 bytes.
+            (
+                LiveBackgroundId::Canyon,
+                "sandstone",
+                5,
+                (3_961_344, 3_961_344),
+            ),
+            // 512 x 512, 512 x 256, 1536 x 512, 3072 x 768, 1152 x 648 and a
+            // quarter of that, all x 8 bytes.
+            (
+                LiveBackgroundId::Cloudbank,
+                "storm-light",
+                7,
+                (34_656_768, 34_656_768),
+            ),
+            // The paper at 1536 x 864 and the fingers at 768 x 656, x 8 bytes.
+            (
+                LiveBackgroundId::Frost,
+                "blue-ice",
+                3,
+                (14_647_296, 14_647_296),
+            ),
         ];
         for (id, look, programs, (scratch_min, scratch_max)) in cases {
             let Some((mut renderer, board)) = renderer() else {
@@ -2037,7 +2172,7 @@ mod tests {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: the output is initialized local storage.
             unsafe { texture.GetDesc(&mut desc) };
-            // Ferrofluid renders at most 810 on its short side.
+            // Ferrofluid, Veils and Smoke render smaller than 1080p.
             let size = internal_size(id, (1920, 1080), GuardLevel::Full);
             assert_eq!((desc.Width, desc.Height), size, "{id:?}");
             let frame_bytes = u64::from(size.0) * u64::from(size.1) * 4;
@@ -2208,6 +2343,7 @@ mod tests {
                     transform: WindowsD3d11NormalizedTransform::full_canvas(),
                     crop: WindowsD3d11Crop::none(),
                     fit: WindowsD3d11SceneFit::Cover,
+                    pan: [0.0; 2],
                     mirror_x: false,
                     mask: WindowsD3d11SceneMask::None,
                     effects: WindowsD3d11LayerEffects::default(),
@@ -2226,6 +2362,7 @@ mod tests {
                     },
                     crop: WindowsD3d11Crop::none(),
                     fit: WindowsD3d11SceneFit::Contain,
+                    pan: [0.0; 2],
                     mirror_x: false,
                     mask: WindowsD3d11SceneMask::None,
                     effects: WindowsD3d11LayerEffects::default(),

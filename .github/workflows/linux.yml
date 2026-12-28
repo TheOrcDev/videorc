@@ -48,7 +48,12 @@ jobs:
           node-version: 24
 
       - name: Cache pinned Linux FFmpeg
-        uses: actions/cache@v4
+        # Only main saves it (the step after the fetch). Every pull request
+        # used to store its own 355 MB copy when main's was gone: four at once
+        # on 2026-12-24, which pushed the repository over GitHub's 10 GB limit
+        # and main's Windows build cache out.
+        id: linux-ffmpeg
+        uses: actions/cache/restore@v4
         with:
           path: |
             vendor/ffmpeg/_build
@@ -62,6 +67,15 @@ jobs:
         # This executes the staged Linux binary and fails closed unless its
         # configure flags and encoder table prove LGPL-only VAAPI + OpenH264.
         run: node scripts/fetch-ffmpeg-linux.mjs
+
+      - name: Cache pinned Linux FFmpeg for later runs (main only)
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.linux-ffmpeg.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/ffmpeg/_build
+            vendor/ffmpeg/linux-x64
+          key: ${{ steps.linux-ffmpeg.outputs.cache-primary-key }}
 
       - name: Install backend and GPUI platform headers
         # The Plan 260 workspace gate compiles GPUI as well as the backend.
@@ -79,7 +93,7 @@ jobs:
             libglib2.0-dev
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -170,7 +184,46 @@ jobs:
           # here; elsewhere a missing runtime skips that one test.
           VIDEORC_REQUIRE_ONNXRUNTIME: '1'
           VIDEORC_REQUIRE_POINT_OCR: '1'
+          # The runner has no FFmpeg of its own. Without the pinned one, the
+          # tests that need it (posters, sounds, video takeovers, clips, freeze
+          # search) returned at once and still counted as passed. Required, so a
+          # missing FFmpeg or encoder fails here.
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
         run: cargo test -p videorc-backend
+
+      - name: Long FFmpeg tests (run by name)
+        # They start several FFmpegs and write whole recordings, so they are
+        # #[ignore]d in the suite above. No hosted job ran them before. Some
+        # start plain `ffmpeg` and `ffprobe`, so the pinned ones go on PATH.
+        # A renamed test, or one that cannot run, fails this step.
+        env:
+          VIDEORC_BUNDLED_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_REQUIRE_FFMPEG: '1'
+        run: |
+          set -o pipefail
+          export PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/linux-x64/bin:$PATH"
+          cargo test -p videorc-backend --bin videorc-backend -- --ignored --exact --nocapture \
+            live_pipeline::tests::pipeline_runs_and_applies_a_live_edit \
+            live_render::tests::fake_recording_encodes_a_moving_source \
+            live_render::tests::capture_composite_encode_pipeline_applies_a_live_edit \
+            live_render::tests::two_source_capture_composite_encode_pipeline \
+            recording::tests::an_unindexed_interrupted_take_is_recovered_as_a_playable_mp4 \
+            recording::tests::camera_look_ffmpeg_lut_agrees_with_float_law \
+            recording::tests::plan200_real_export_has_chapters_and_one_timecode_per_take \
+            recording::tests::plan200_real_export_has_equal_frame_durations \
+            recording::tests::quick_sync_probe_shape_opens_its_tee_output_on_a_real_ffmpeg \
+            recording::tests::real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output \
+            recording::tests::real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock \
+            recording::tests::the_scene_canvas_is_black_and_follows_the_capture \
+            repair::tests::gate_leaves_a_long_hole_and_fills_short_ones \
+            repair::tests::gate_passes_a_clean_recording \
+            repair::tests::gate_repairs_a_one_sided_recording \
+            repair::tests::repairs_a_one_sided_recording_end_to_end \
+            replay_buffer::runtime_tests::real_ffmpeg_clip_keeps_every_frame_at_segment_joins \
+            replay_buffer::runtime_tests::real_ffmpeg_ring_saves_a_probed_replay_with_a_library_row \
+            session_ops::tests::real_ffmpeg_mov_import_stays_quicktime_and_probes 2>&1 | tee ffmpeg-tests.log
+          grep -q 'test result: ok\. 19 passed' ffmpeg-tests.log
 
       - name: Point word reading budget (run alone)
         # Plan 274 S5: a time limit means nothing beside the parallel suite, so
@@ -204,6 +257,25 @@ jobs:
             | tail -1)
           test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
           node scripts/check-linux-pipewire-wrap.mjs --binary "$bin"
+
+      - name: Separate source fixture smoke (OpenH264)
+        # Plan 279 M12: prove Linux ISO legs (Combined, Screen, Camera, Camera 2)
+        # encode cleanly with the staged LGPL FFmpeg (OpenH264) and pass every
+        # take, audio-source, pixel-identity, and analyzer gate. Reuses the
+        # already-linked test binary without recompiling Cargo.
+        env:
+          CARGO_BUILD_JOBS: '1'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          VIDEORC_SMOKE_FFMPEG_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg
+          VIDEORC_SMOKE_FFPROBE_PATH: ${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffprobe
+          VIDEORC_SMOKE_HOST_LOCK: '0'
+          VIDEORC_SMOKE_MEMORY_CHECK: '0'
+        run: |
+          bin=$(cargo test -p videorc-backend --bin videorc-backend --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .executable != null and .target.name == "videorc-backend" and .profile.test == true) | .executable' \
+            | tail -1)
+          test -n "$bin" || { echo "no linked videorc-backend test binary found"; exit 1; }
+          VIDEORC_BACKEND_TEST_EXECUTABLE="$bin" node scripts/smoke-separate-source-fixture.mjs
 
   gates-skip:
     name: Linux gates (FFmpeg policy + Rust compile/test)

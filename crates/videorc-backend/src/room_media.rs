@@ -649,7 +649,7 @@ pub(crate) async fn run_camera(
                 continue;
             };
             let generation = frame_source.generation();
-            frame_source.latest_frame_blocking().and_then(|(frame, _)| {
+            frame_source.newest_frame_blocking().and_then(|frame| {
                 let key = (generation, frame.sequence);
                 // A zero-copy frame has no CPU bytes; the capture keeps them
                 // while the room keeps the camera.

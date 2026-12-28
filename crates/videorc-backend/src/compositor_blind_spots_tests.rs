@@ -84,6 +84,7 @@ impl Case {
         layout.camera_shape = CameraShape::Rectangle;
         change(&mut layout);
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: window.is_none().then(|| "screen:test:1".to_string()),
             window_id: window.map(|_| "window:test:1".to_string()),
             camera_id: Some("camera:test:1".to_string()),
@@ -309,6 +310,7 @@ impl Case {
                 active_image_source: None,
                 background_image_source: self.background.then_some(&grey),
                 camera_frame: Some(&camera),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -1015,7 +1017,13 @@ fn the_windows_path_draws_the_same_boxes() {
             (192, 108, 1536, 864),
         ] {
             for contain in [false, true] {
-                for crop in [[0.0; 4], [0.25, 0.25, 0.25, 0.25], [0.1, 0.33, 0.21, 0.07]] {
+                for (crop, pan) in [
+                    ([0.0; 4], (0.0, 0.0)),
+                    ([0.25, 0.25, 0.25, 0.25], (0.0, 0.0)),
+                    ([0.1, 0.33, 0.21, 0.07], (0.0, 0.0)),
+                    ([0.0; 4], (1.0, -0.4)),
+                    ([0.1, 0.33, 0.21, 0.07], (-0.6, 1.0)),
+                ] {
                     let rect = SignedPixelRect {
                         x: rect.0,
                         y: rect.1,
@@ -1033,10 +1041,10 @@ fn the_windows_path_draws_the_same_boxes() {
                             right: crop[2],
                             bottom: crop[3],
                         },
-                        (0.0, 0.0),
+                        pan,
                     )
                     .unwrap();
-                    let theirs = fit_for_parity_test(source, rect, contain, crop);
+                    let theirs = fit_for_parity_test(source, rect, contain, crop, pan);
                     let ours = [
                         ours.x as f64,
                         ours.y as f64,
@@ -1055,5 +1063,5 @@ fn the_windows_path_draws_the_same_boxes() {
             }
         }
     }
-    assert_eq!(compared, 150);
+    assert_eq!(compared, 250);
 }

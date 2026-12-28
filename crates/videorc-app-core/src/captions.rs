@@ -30,8 +30,16 @@ pub const RETRY: &str = "Retry";
 /// The switch is off and the caption service still hears the microphone.
 pub const STILL_ON_TITLE: &str = "Captions aren't off yet";
 pub const STILL_ON_DETAIL: &str = "Your microphone is still being transcribed. Videorc keeps trying to stop it. To stop it now, mute your microphone.";
-pub const ROOM_TITLE: &str = "Host microphone only";
-pub const ROOM_DESCRIPTION: &str = "Captions and Sidekick hear your published microphone. Muting it stops speech uploads. Guests and soundboard audio are excluded. Cloud caption timing and program delivery have not been qualified.";
+/// A talk-show room is open. The engine holds the host's seat there and feeds
+/// captions the guests on stage only (`room_guest_speech.rs`), the same on
+/// macOS, Windows and Linux. Nothing hands it the host's microphone
+/// (`cloud.speech.sync` and `.audio` are the Electron renderer's), and
+/// Sidekick listens through that same missing source.
+pub const ROOM_TITLE: &str = "Captions can't hear you during a talk show";
+pub const ROOM_DESCRIPTION: &str = "Live captions show what your guests on stage say while the talk show is live, and send their audio to the transcription service. Your microphone isn't captioned yet, and Sidekick can't hear you either.";
+/// The switch's line in a room, in place of "Ready to listen to your
+/// microphone.".
+pub const ROOM_READY: &str = "Ready to caption your guests on stage.";
 pub const BLOCKER_TITLE: &str = "Captions can't go out on your next livestream";
 pub const OUTPUTS_LABEL: &str = "Show captions on";
 /// `SESSION_LOCK_REASON`: a session keeps the outputs and language it
@@ -706,7 +714,9 @@ pub fn page(inputs: &PageInputs<'_>) -> PageView {
     let can_toggle = (inputs.gate.allowed() && !platform_unavailable) || enabled;
     let show_retry =
         enabled && speech_active && matches!(inputs.status.state.as_str(), "blocked" | "error");
-    let switch_line = if enabled {
+    let switch_line = if enabled && inputs.room_open && inputs.status.state == "ready" {
+        ROOM_READY.to_string()
+    } else if enabled {
         inputs.status.detail(speech_active)
     } else {
         OFF_HINT.to_string()
@@ -897,6 +907,59 @@ mod tests {
         let recording = view("listening", true);
         assert!(recording.language_locked);
         assert_eq!(recording.language_description, SESSION_LOCK_REASON);
+    }
+
+    /// In a room the engine captions the guests and never the host, so the
+    /// page must not promise the microphone on any platform.
+    #[test]
+    fn a_talk_show_room_never_says_captions_hear_the_microphone() {
+        let gate = EntitlementGate::Allowed;
+        let view = |platform: &str, enabled: bool, state: &str, room_open: bool| {
+            let capture = json!({ "captions": { "enabled": enabled } });
+            let status = status(json!({ "state": state }));
+            page(&PageInputs {
+                capture: &capture,
+                status: &status,
+                session_active: true,
+                room_open,
+                gate: &gate,
+                platform,
+                microphone_device: None,
+                placement_bottom: None,
+                stop_overdue: false,
+            })
+        };
+        for platform in ["darwin", "win32", "linux"] {
+            let room = view(platform, true, "ready", true);
+            assert!(room.room_open, "{platform}");
+            assert_eq!(room.switch_line, ROOM_READY, "{platform}");
+            // Guests are captioned on Linux too, so the switch works there.
+            assert!(room.can_toggle && !room.platform_unavailable, "{platform}");
+            assert!(view(platform, false, "idle", true).can_toggle, "{platform}");
+            // Outside a room the microphone is what captions hear.
+            assert_eq!(
+                view(platform, true, "ready", false).switch_line,
+                "Ready to listen to your microphone.",
+                "{platform}"
+            );
+            // A problem keeps its own words, and off keeps the hint.
+            assert_eq!(
+                view(platform, true, "error", true).switch_line,
+                "Captions stopped unexpectedly.",
+                "{platform}"
+            );
+            assert_eq!(
+                view(platform, false, "ready", true).switch_line,
+                OFF_HINT,
+                "{platform}"
+            );
+        }
+        assert!(view("linux", false, "idle", false).platform_unavailable);
+
+        assert!(ROOM_TITLE.contains("can't hear you"));
+        assert!(ROOM_DESCRIPTION.contains("guests on stage"));
+        assert!(ROOM_DESCRIPTION.contains("Your microphone isn't captioned"));
+        assert!(ROOM_DESCRIPTION.contains("Sidekick can't hear you"));
     }
 
     fn line(session: &str, seq: u64, kind: &str, text: &str) -> Value {

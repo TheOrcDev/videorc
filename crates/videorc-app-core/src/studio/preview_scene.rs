@@ -21,6 +21,8 @@ use videorc_protocol::{
 
 use super::settings::{CaptureConfig, StudioSettings};
 use super::{Connection, StudioSnapshot};
+use crate::cameras::ids::say_off_at_start;
+use crate::cameras::options::with_camera_looks;
 
 /// The renderer's 250 ms between a change and the reload it runs.
 pub const SCENE_RELOAD_DELAY: Duration = Duration::from_millis(250);
@@ -72,7 +74,7 @@ pub fn layout_preset_needs_camera(preset: &LayoutPreset) -> bool {
             | LayoutPreset::VerticalSplit
             | LayoutPreset::VerticalScreenCamera
             | LayoutPreset::VerticalCameraOnly
-    )
+    ) || preset.shows_two_cameras()
 }
 
 /// `layoutPresetNeedsScreen`.
@@ -98,6 +100,7 @@ pub fn smoke_preview_compositor_sources(
     preset: &LayoutPreset,
 ) -> SourceSelection {
     SourceSelection {
+        cameras: Vec::new(),
         screen_id: None,
         window_id: None,
         camera_id: layout_preset_needs_camera(preset).then(|| SMOKE_PREVIEW_CAMERA_ID.to_string()),
@@ -131,13 +134,27 @@ pub fn camera_look_layout(
 /// and the Preview's idle reload both send this.
 pub fn camera_output_layout(
     layout: &LayoutSettings,
-    camera_id: Option<&str>,
+    sources: &SourceSelection,
+    camera_name: Option<&str>,
+    in_close_up: bool,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
 ) -> LayoutSettings {
+    let camera_id = sources.camera_id.as_deref();
     let looked = camera_look_layout(layout, camera_id, studio);
     serde_json::to_value(&looked)
         .ok()
-        .map(|layout| super::camera_background::camera_output_layout(&layout, camera_id, studio))
+        .map(|layout| {
+            super::camera_background::camera_output_layout(
+                &layout,
+                camera_id,
+                camera_name,
+                in_close_up,
+                studio,
+                devices,
+            )
+        })
+        .map(|layout| with_camera_looks(&layout, &sources.cameras, studio, devices))
         .and_then(|layout| serde_json::from_value(layout).ok())
         .unwrap_or(looked)
 }
@@ -153,13 +170,17 @@ pub fn camera_output_layout(
 pub fn studio_scene_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
     smoke_preview: bool,
     protected: &[u32],
 ) -> SceneConfigParams {
     let layout = camera_output_layout(
         &capture.layout,
-        capture.sources.camera_id.as_deref(),
+        &capture.sources,
+        capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
+        devices,
     );
     let sources = if smoke_preview {
         smoke_preview_compositor_sources(&capture.sources, &layout.layout_preset)
@@ -205,8 +226,15 @@ pub fn preview_scene_request(
         let mut params = studio_scene_params(
             &snapshot.settings.capture,
             &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
             smoke_preview,
             &snapshot.capture_exclusion.wanted,
+        );
+        say_off_at_start(
+            &mut params.layout,
+            &snapshot.settings.capture.sources,
+            &snapshot.sources.devices.devices,
+            &snapshot.settings.studio,
         );
         params.background = snapshot
             .scenes
@@ -436,6 +464,7 @@ mod tests {
         PreviewReload {
             request: SceneConfigParams {
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: None,
                     window_id: Some(window.to_string()),
                     camera_id: None,
@@ -541,6 +570,7 @@ mod tests {
     #[test]
     fn a_preview_smoke_shows_the_test_pattern_and_the_synthetic_camera() {
         let picks = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:1".into()),
             window_id: Some("window:2".into()),
             camera_id: Some("camera:real".into()),
@@ -599,7 +629,7 @@ mod tests {
             })
             .to_string(),
         )));
-        let params = studio_scene_params(&capture, &studio, false, &[]);
+        let params = studio_scene_params(&capture, &studio, &[], false, &[]);
         assert!(params.layout.camera_background.is_some());
         assert!(params.layout.camera_chroma_key_enabled);
         assert_eq!(params.layout.camera_chroma_key_color, "#0000FF");
@@ -696,7 +726,7 @@ mod tests {
         let mut capture = CaptureConfig::default();
         capture.sources.camera_id = Some("camera:1".into());
         capture.sources.test_pattern = true;
-        let request = studio_scene_params(&capture, &StudioSettings::default(), false, &[]);
+        let request = studio_scene_params(&capture, &StudioSettings::default(), &[], false, &[]);
         let reload = PreviewReload {
             request: request.clone(),
             layout: doc["layout"].clone(),

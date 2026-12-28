@@ -17,17 +17,25 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use videorc_protocol::{Scene, SceneSource, SceneSourceKind};
+use videorc_protocol::cameras::is_other_camera_source_id;
+use videorc_protocol::{DeviceKind, PreviewScreenState, Scene, SceneSource, SceneSourceKind};
 
+use super::cameras::camera_ids;
 use super::capture_config;
 use super::families::{PrivacySettings, save_privacy_settings};
 use super::js_value::string;
 use super::scene_switch::{ApplyOptions, PresetOptions, SwitchRefusal, TransactionOptions};
 use super::settings::{SettingWrite, keys};
-use super::{Connection, Inner, Studio, StudioBackend};
+use super::source_selection::{
+    PICK_SCREEN_AGAIN, SourceKind, SourceStandIn, WINDOWS_SCREEN_GONE, source_stand_in,
+};
+use super::{Connection, Inner, StartOutcome, Studio, StudioBackend};
+use crate::cameras::options::{box_id, camera_reset_patch, patch_for_camera, patch_for_main};
 use crate::client::RpcError;
+use crate::editor::inspector::copy::VISIBILITY_LOCK_REASON;
 use crate::editor::inspector::normalize_camera_look;
 use crate::editor::stage::{CommitOutcome, StageRect};
 use crate::log::Logger;
@@ -53,6 +61,18 @@ pub const BANNERS_SHOW_METHOD: &str = "banners.show";
 pub const BANNERS_HIDE_METHOD: &str = "banners.hide";
 pub const BANNERS_REORDER_METHOD: &str = "banners.reorder";
 pub const VISIBILITY_UPDATE_METHOD: &str = "scene.source.visibility.update";
+/// Show was pressed for a screen that is gone.
+pub const SCREEN_NOT_SHOWN: &str = "Couldn't show the screen";
+
+fn screen_gone_line(stand_in: &SourceStandIn) -> &'static str {
+    if stand_in.pick_again {
+        PICK_SCREEN_AGAIN
+    } else if stand_in.kind == DeviceKind::Window {
+        "That screen or window is gone. Choose another."
+    } else {
+        WINDOWS_SCREEN_GONE
+    }
+}
 pub const TRANSFORM_RESET_METHOD: &str = "scene.source.transform.reset";
 /// The backend's code for a draft refused while a session runs.
 pub const DRAFT_REFUSED_CODE: &str = "editor-draft-refused";
@@ -230,12 +250,20 @@ pub fn freeform_entry_overrides(
     sources
         .iter()
         .map(|source| {
+            let id = box_id(source);
             let value = remembered
-                .and_then(|overrides| overrides.get(&source.id))
+                .and_then(|overrides| overrides.get(&id))
                 .cloned()
                 .unwrap_or_else(|| seed(source));
-            (source.id.clone(), value)
+            (id, value)
         })
+        .chain(remembered.into_iter().flatten().filter_map(|(id, value)| {
+            // Cameras that were added to the canvas (plan 279 M6) come back
+            // with it.
+            let added = is_other_camera_source_id(id)
+                && !sources.iter().any(|source| &box_id(source) == id);
+            added.then(|| (id.clone(), value.clone()))
+        }))
         .collect()
 }
 
@@ -289,6 +317,48 @@ pub fn scene_visibility_identity(scene: Option<&Scene>, source_id: &str) -> Valu
         }
     }
     value
+}
+
+const SCREEN_STATUS_METHOD: &str = "preview.screen.status";
+/// W133: how long a Show waits for the first picture of a capture that runs.
+const SCREEN_FIRST_PICTURE_WAIT: Duration = Duration::from_secs(2);
+const SCREEN_FIRST_PICTURE_POLL: Duration = Duration::from_millis(50);
+
+/// What became of the capture a Show opens first (W133).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenOpened {
+    /// Nothing was sent: a start or a newer press has it, or no screen is
+    /// chosen.
+    NotAsked,
+    Open,
+    Failed,
+    /// It was opened, and is not wanted any more.
+    GaveWay,
+}
+
+/// `screen_opening` for as long as its Show runs, also when it is dropped.
+struct ScreenOpening<'a, B: StudioBackend> {
+    studio: &'a Studio<B>,
+    press: u64,
+}
+
+impl<B: StudioBackend> Drop for ScreenOpening<'_, B> {
+    fn drop(&mut self) {
+        let mut inner = self.studio.lock();
+        let opening = &mut inner.scenes.switch.screen_opening;
+        if *opening == Some(self.press) {
+            *opening = None;
+        }
+    }
+}
+
+/// A screen's Show or Hide on its way to the scene.
+struct ScreenTurn<'a> {
+    press: u64,
+    /// A Show's place before the starts that wait for it.
+    showing: Option<tokio::sync::MutexGuard<'a, ()>>,
+    /// Its capture was asked for and did not start.
+    capture_failed: bool,
 }
 
 /// What a Show or Hide was checked against when its answer came
@@ -366,15 +436,32 @@ pub fn layout_patch_for(
         let overrides: Map<String, Value> = scene
             .sources
             .iter()
-            .map(|source| (source.id.clone(), source_override(source)))
+            .map(|source| (box_id(source), source_override(source)))
             .collect();
+        // A camera that isn't running has no box in the scene, but keeps its
+        // place for when it is back.
+        let away = layout
+            .get("sourceTransformOverrides")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| is_other_camera_source_id(id) && !overrides.contains_key(*id))
+            .map(|(id, place)| (id.clone(), place.clone()))
+            .collect::<Vec<_>>();
+        let overrides = overrides.into_iter().chain(away).collect();
         patch.insert("sourceTransformOverrides".into(), Value::Object(overrides));
         return Some(patch);
     }
-    let camera = scene
-        .sources
-        .iter()
-        .find(|source| source.kind == SceneSourceKind::Camera)?;
+    // The layout's camera box: the main camera's, and in Picture in picture
+    // the small one's (plan 279 M5). Dual split has none.
+    let preset = string(layout.get("layoutPreset")).unwrap_or_default();
+    let small = matches!(preset, "camera-pip" | "vertical-camera-pip");
+    if matches!(preset, "dual-split" | "vertical-dual-split") {
+        return None;
+    }
+    let camera = scene.sources.iter().find(|source| {
+        source.kind == SceneSourceKind::Camera && is_other_camera_source_id(&source.id) == small
+    })?;
     if changed.is_some_and(|id| id != camera.id) {
         return None;
     }
@@ -417,6 +504,8 @@ pub fn source_visibility_from_scene(scene: &Scene, current: Option<&Value>) -> V
     }
     for source in &scene.sources {
         match source.kind {
+            // The switch is for every camera; the main one says which way.
+            SceneSourceKind::Camera if is_other_camera_source_id(&source.id) => {}
             SceneSourceKind::Camera => visibility["camera"] = json!(source.visible),
             SceneSourceKind::Screen | SceneSourceKind::Window | SceneSourceKind::TestPattern => {
                 visibility["capture"] = json!(source.visible);
@@ -561,8 +650,9 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner.with_own_ids(scene);
             let patch = layout_patch_for(&inner.capture.config["layout"], &scene, changed);
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             patch.map(|patch| {
                 let now = (self.config.clock)();
                 inner.commit_editor_layout(patch, &now, &self.config.logger)
@@ -956,25 +1046,66 @@ impl<B: StudioBackend> Studio<B> {
             .await
     }
 
+    /// [`Self::apply_layout_patch`] for one camera of the scene on stream
+    /// (plan 279 M5): the main one (`None`) or another by its id. The patch
+    /// is written as the main camera's; the other cameras keep what they show.
+    pub async fn apply_camera_patch(
+        self: &Arc<Self>,
+        camera_id: Option<&str>,
+        patch: Map<String, Value>,
+    ) -> bool {
+        let others = self.other_cameras_shown();
+        if camera_id.is_some() || !others.is_empty() {
+            // The cameras' options are written as one, on the last that landed.
+            self.wait_for_layout_proof().await;
+        }
+        let layout = self.current_layout();
+        let patch = match camera_id {
+            Some(id) => patch_for_camera(&layout, id, patch),
+            None => patch_for_main(&layout, &others, patch),
+        };
+        self.apply_layout_patch(patch).await
+    }
+
+    /// The cameras the scene on stream shows beside the main one.
+    fn other_cameras_shown(&self) -> Vec<String> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        camera_ids(inner.capture.config["sources"].get("cameras"))
+    }
+
+    /// Reset camera settings for one camera of the scene on stream.
+    pub async fn reset_camera(self: &Arc<Self>, camera_id: Option<&str>) -> bool {
+        let patch = camera_reset_patch(&self.current_layout(), camera_id);
+        self.apply_camera_patch(camera_id, patch).await
+    }
+
     /// `applyCameraLook`: the chosen camera's look into `settings.cameraLooks`
     /// (gone when neutral), then a quiet look-only transaction, so a drag
-    /// never reopens the camera.
-    pub async fn apply_camera_look(self: &Arc<Self>, look: Value) -> bool {
-        if self.refuse_fixed_picture() {
-            return false;
-        }
-        let camera_id = {
+    /// never reopens the camera. `camera_id` is another camera than the main
+    /// one.
+    pub async fn apply_camera_look(self: &Arc<Self>, camera_id: Option<&str>, look: Value) -> bool {
+        let other = camera_id.is_some();
+        let camera_id = camera_id.map(str::to_string).or_else(|| {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
             string(inner.capture.config["sources"].get("cameraId"))
                 .filter(|id| !id.is_empty())
                 .map(str::to_string)
-        };
+        });
         let Some(camera_id) = camera_id else {
             return false;
         };
+        if other {
+            self.wait_for_layout_proof().await;
+        }
+        if self.refuse_fixed_picture() {
+            return false;
+        }
         let normalized = normalize_camera_look(&look);
+        let devices = self.lock().sources.devices.devices.clone();
         let written = self
             .update_studio_settings(|settings| {
                 let mut looks = settings
@@ -982,14 +1113,7 @@ impl<B: StudioBackend> Studio<B> {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                match normalized {
-                    Some(look) => {
-                        looks.insert(camera_id, look);
-                    }
-                    None => {
-                        looks.remove(&camera_id);
-                    }
-                }
+                crate::cameras::ids::put_setting(&mut looks, &devices, &camera_id, normalized);
                 settings.set("cameraLooks", Value::Object(looks));
             })
             .await;
@@ -1016,7 +1140,213 @@ impl<B: StudioBackend> Studio<B> {
     /// that lands after a newer Show or Hide, a layout intent, another edit
     /// of the scene or a newer committed scene is dropped quietly; one that
     /// doesn't show the request is reported, unless it was overtaken.
+    ///
+    /// W162: hiding the screen ends its capture, and showing it starts the
+    /// same screen again. A screen that is gone stays hidden, never replaced
+    /// by the one that stands in for it. One Show or Hide of the screen at a
+    /// time, and none once a start has read what it captures.
+    ///
+    /// W133: a Show opens the capture first and puts the screen in the scene
+    /// once it has a picture, so its place is never black in between. A Hide
+    /// pressed meanwhile doesn't wait, and wins.
     pub async fn set_source_visible(&self, source_id: &str, visible: bool) -> bool {
+        let is_screen = self.lock().sources.scene.as_ref().is_some_and(|scene| {
+            scene.sources.iter().any(|source| {
+                source.id == source_id
+                    && matches!(
+                        source.kind,
+                        SceneSourceKind::Screen | SceneSourceKind::Window
+                    )
+            })
+        });
+        let press = is_screen.then(|| {
+            let mut inner = self.lock();
+            inner.scenes.switch.screen_press += 1;
+            inner.scenes.switch.screen_press
+        });
+        if is_screen && visible {
+            // It may be gone, or back, since the last look.
+            self.reconcile_working_sources().await;
+            if let Some(stand_in) = self.screen_stand_in() {
+                self.post(vec![NoticeCommand::Show(
+                    ToastRequest::warning(SCREEN_NOT_SHOWN)
+                        .id("screen-not-shown")
+                        .description(screen_gone_line(&stand_in))
+                        .finish(),
+                )]);
+                // A Show before this one may have opened a capture before it
+                // gave way to this press.
+                if let Some(press) = press {
+                    self.end_capture_of_hidden_screen(press).await;
+                }
+                return false;
+            }
+        }
+        let Some(press) = press else {
+            return self.change_source_visible(source_id, visible, None).await;
+        };
+        if !visible {
+            let turn = ScreenTurn {
+                press,
+                showing: None,
+                capture_failed: false,
+            };
+            let hidden = self
+                .change_source_visible(source_id, visible, Some(turn))
+                .await;
+            if !hidden {
+                self.end_capture_of_hidden_screen(press).await;
+            }
+            return hidden;
+        }
+        let showing = self.screen_show_lock.lock().await;
+        let scene_before = {
+            let mut inner = self.lock();
+            inner.scenes.switch.screen_opening = Some(press);
+            inner.scenes.on_stream.clone()
+        };
+        let opening = ScreenOpening {
+            studio: self,
+            press,
+        };
+        let opened = self.open_screen_to_show(press, &scene_before).await;
+        let shown = opened != ScreenOpened::GaveWay && {
+            let turn = ScreenTurn {
+                press,
+                showing: Some(showing),
+                capture_failed: opened == ScreenOpened::Failed,
+            };
+            self.change_source_visible(source_id, visible, Some(turn))
+                .await
+        };
+        drop(opening);
+        if !shown {
+            self.end_capture_of_hidden_screen(press).await;
+        }
+        shown
+    }
+
+    /// After a Show or Hide that changed nothing: a capture opened for a
+    /// screen that is still hidden ends. A newer press sees to its own.
+    async fn end_capture_of_hidden_screen(&self, press: u64) {
+        let _one_at_a_time = self.exclusion_lock.lock().await;
+        if self.lock().scenes.switch.screen_press == press {
+            self.end_capture_when_off().await;
+        }
+    }
+
+    /// A start left the capture of a screen shown or hidden meanwhile to its
+    /// recording. When nothing started, the scene decides about it.
+    pub(super) async fn settle_screen_after_start(&self, outcome: &StartOutcome) {
+        let changed = std::mem::take(&mut self.lock().scenes.switch.screen_changed_in_start);
+        if changed && *outcome != StartOutcome::Started {
+            self.start_picked_screen_capture().await;
+        }
+    }
+
+    /// Opens the capture of the screen the scene hides, and waits for its
+    /// first picture: as long as it is starting (a share dialog waits for a
+    /// person), and [`SCREEN_FIRST_PICTURE_WAIT`] once it runs, because a
+    /// window that stands still may send none. Nothing opens beside a
+    /// recording or stream. A start pressed meanwhile never waits for a
+    /// person here: it gets the screen as it is. The Show gives way to a newer
+    /// press, another scene and Screen Off.
+    async fn open_screen_to_show(&self, press: u64, scene_before: &Option<String>) -> ScreenOpened {
+        let answer = {
+            let _one_at_a_time = self.exclusion_lock.lock().await;
+            drop(self.screen_stop_lock.lock().await);
+            let request = {
+                let mut guard = self.lock();
+                let inner = &mut *guard;
+                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+                let idle = !inner.session.start_pending()
+                    && (!inner.session.is_active()
+                        || super::session_is_replay_only(inner.session.status()));
+                match inner.connection {
+                    Connection::Connected { pid }
+                        if idle && inner.scenes.switch.screen_press == press =>
+                    {
+                        super::picked_screen_params(inner).map(|params| (pid, params))
+                    }
+                    _ => None,
+                }
+            };
+            let Some((pid, params)) = request else {
+                return ScreenOpened::NotAsked;
+            };
+            self.send_exclusion(pid, params, "screen-show").await
+        };
+        let Some(mut status) = answer else {
+            return ScreenOpened::Failed;
+        };
+        let mut running_since = None;
+        loop {
+            let start_pending = {
+                let mut guard = self.lock();
+                let inner = &mut *guard;
+                inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+                if inner.scenes.switch.screen_press != press
+                    || inner.scenes.on_stream != *scene_before
+                    || super::picked_screen_params(inner).is_none()
+                {
+                    return ScreenOpened::GaveWay;
+                }
+                inner.session.start_pending()
+            };
+            match status.state {
+                PreviewScreenState::Starting => {}
+                PreviewScreenState::Live => {
+                    let since = *running_since.get_or_insert_with(tokio::time::Instant::now);
+                    if status.frames_captured > 0
+                        || status.sequence.is_some()
+                        || since.elapsed() >= SCREEN_FIRST_PICTURE_WAIT
+                    {
+                        return ScreenOpened::Open;
+                    }
+                }
+                _ => return ScreenOpened::Failed,
+            }
+            if start_pending {
+                return ScreenOpened::Open;
+            }
+            tokio::time::sleep(SCREEN_FIRST_PICTURE_POLL).await;
+            let answer = self
+                .backend
+                .scene_request(SCREEN_STATUS_METHOD, Value::Null)
+                .await;
+            match answer.map(serde_json::from_value) {
+                Ok(Ok(next)) => status = next,
+                _ => return ScreenOpened::Open,
+            }
+        }
+    }
+
+    async fn change_source_visible(
+        &self,
+        source_id: &str,
+        visible: bool,
+        turn: Option<ScreenTurn<'_>>,
+    ) -> bool {
+        let is_screen = turn.is_some();
+        let capture_failed = turn.as_ref().is_some_and(|turn| turn.capture_failed);
+        let in_turn = match turn {
+            Some(turn) => {
+                let in_turn = self.screen_visibility_lock.lock().await;
+                drop(turn.showing);
+                if visible && self.lock().scenes.switch.screen_press != turn.press {
+                    return false;
+                }
+                Some(in_turn)
+            }
+            None => None,
+        };
+        if is_screen && self.session_holds_captures() && !self.lock().session.start_waits() {
+            self.report_scene_error(Failure::Sentence {
+                text: VISIBILITY_LOCK_REASON,
+                warning: true,
+            });
+            return false;
+        }
         let before = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -1062,7 +1392,9 @@ impl<B: StudioBackend> Studio<B> {
             }
         }
         let applied = status.get("applied").and_then(Value::as_bool) == Some(true);
-        let scene = serde_json::from_value::<Scene>(status["scene"].clone()).ok();
+        let scene = serde_json::from_value::<Scene>(status["scene"].clone())
+            .ok()
+            .map(|scene| self.lock().with_own_ids(scene));
         let Some(scene) = scene.filter(|scene| {
             applied
                 && scene_visibility_identity(Some(scene), source_id) == before.scene
@@ -1086,17 +1418,43 @@ impl<B: StudioBackend> Studio<B> {
                 &scene,
                 inner.capture.config["layout"].get("sourceVisibility"),
             );
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             let mut patch = Map::new();
             patch.insert("sourceVisibility".into(), visibility);
             let now = (self.config.clock)();
             inner.commit_editor_layout(patch, &now, &self.config.logger)
         };
+        // Before the capture: a share dialog can hold that for minutes.
+        drop(in_turn);
         self.publish();
-        if kept {
-            let _ = self.flush_settings().await;
-        }
+        let saved = async {
+            if kept {
+                let _ = self.flush_settings().await;
+            }
+        };
+        let captured = async {
+            // One that just failed is not asked for again: on Linux that
+            // would bring the share dialog back.
+            if is_screen && self.session_holds_captures() {
+                self.lock().scenes.switch.screen_changed_in_start = true;
+            } else if is_screen && !capture_failed {
+                self.start_picked_screen_capture().await;
+            }
+        };
+        tokio::join!(saved, captured);
         true
+    }
+
+    /// The screen or window that stands in for the pick, if one does.
+    fn screen_stand_in(&self) -> Option<SourceStandIn> {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        source_stand_in(
+            &inner.capture.config["sources"],
+            SourceKind::Capture,
+            &inner.sources.devices.devices,
+        )
     }
 
     /// `resetSceneSource`: the source back to its layout's box. Freeform
@@ -1120,6 +1478,7 @@ impl<B: StudioBackend> Studio<B> {
             let mut guard = self.lock();
             let inner = &mut *guard;
             inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+            let scene = inner.with_own_ids(scene);
             let freeform =
                 string(inner.capture.config["layout"].get("arrangementMode")) == Some("freeform");
             let camera = scene
@@ -1137,7 +1496,7 @@ impl<B: StudioBackend> Studio<B> {
             } else {
                 None
             };
-            inner.sources.set_scene(scene);
+            inner.land_scene(scene);
             patch.map(|patch| {
                 let now = (self.config.clock)();
                 inner.commit_editor_layout(patch, &now, &self.config.logger)

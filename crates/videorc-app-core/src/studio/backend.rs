@@ -10,7 +10,8 @@ use videorc_protocol::{
     AudioProcessingUpdateParams, AudioProcessingUpdateResult, BackendHealth, DeviceList,
     PreviewScreenStartParams, PreviewScreenStatus, RecordingStatus, Scene, SessionDetailListParams,
     SessionHealthEventsPage, SessionListPage, SessionListParams, SessionLogsPage,
-    SessionStartReadiness, SessionStopParams, SoundboardState, StartSessionParams, StreamScreen,
+    SessionStartReadiness, SessionStartReadyParams, SessionStopParams, SoundboardState,
+    StartSessionParams, StreamScreen,
 };
 
 use crate::client::methods::Method;
@@ -53,6 +54,7 @@ pub trait StudioBackend: Send + Sync + 'static {
     /// ready.
     fn session_start_ready(
         &self,
+        _params: SessionStartReadyParams,
     ) -> impl Future<Output = Result<SessionStartReadiness, RpcError>> + Send {
         async {
             Ok(SessionStartReadiness {
@@ -418,8 +420,11 @@ impl StudioBackend for BackendClient {
         )
     }
 
-    async fn session_start_ready(&self) -> Result<SessionStartReadiness, RpcError> {
-        self.call::<SessionStartReady>(&()).await
+    async fn session_start_ready(
+        &self,
+        params: SessionStartReadyParams,
+    ) -> Result<SessionStartReadiness, RpcError> {
+        self.call::<SessionStartReady>(&params).await
     }
 
     async fn session_start(&self, params: StartSessionParams) -> Result<RecordingStatus, RpcError> {

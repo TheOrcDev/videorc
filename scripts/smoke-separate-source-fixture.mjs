@@ -22,6 +22,8 @@
 //     (Screen = system tone, Camera = microphone tone, Combined = both),
 //   - every decoded frame of every file matches the compositor reference
 //     (the Screen file has no camera inset; the Camera file is camera-only),
+//   - a second camera that is in no scene has its own file, with the same
+//     microphone (plan 279 M7),
 //   - each file passes the honest recording analyzer,
 //   - a swapped title pairing is rejected by the take gate, and swapped
 //     samples under the right titles are rejected by the audio source gate.
@@ -42,6 +44,7 @@ import { assertSceneSwitchPixels } from './lib/scene-switch-pixels.mjs'
 import {
   ROLE_AUDIO_TITLES,
   TAKE_ROLES,
+  roleOfFile,
   evaluateRoleAudioSources,
   evaluateTake,
   summarizeRoleProbe,
@@ -74,8 +77,15 @@ const EXPECTED_LEVELS = { microphone: 0.5, system: 0.3 }
 // The fixture's steady second (bus frames 48000..96000): whole cycles of
 // both tones, past the system attach ramp.
 const ANALYSIS_FRAMES = { start: 48000, end: 96000 }
+// Plan 279 M7: a second camera, in no scene, with a file of its own.
+const FILES = [...TAKE_ROLES, 'camera-2']
 const canvas = { width: WIDTH, height: HEIGHT, fps: FPS }
 const cameraVideo = { width: CAMERA_WIDTH, height: CAMERA_HEIGHT }
+const expected = {
+  roles: FILES,
+  video: canvas,
+  cameraVideos: { camera: cameraVideo, 'camera-2': { width: WIDTH, height: HEIGHT } }
+}
 /** The raster each role's frames were dumped at. */
 const roleSize = (role) =>
   role === 'camera'
@@ -98,33 +108,33 @@ await runSmokeCargoTest(
   ],
   { cwd: root, env: { ...process.env, VIDEORC_SOURCE_ISO_ARTIFACT_DIR: directory } }
 )
-for (const role of TAKE_ROLES) {
+for (const role of FILES) {
   if (!existsSync(audioPcm(role))) {
     throw new Error(`the backend audio fixture did not dump ${audioPcm(role)}`)
   }
 }
 
 for (const mode of process.platform === 'darwin' ? ['cpu', 'metal'] : ['cpu']) {
-  const paths = takeSiblingPaths(join(directory, `${mode}-take.mp4`))
-  for (const role of TAKE_ROLES) {
+  const paths = takeSiblingPaths(join(directory, `${mode}-take.mp4`), FILES)
+  for (const role of FILES) {
     await encodeRole(mode, role, role, paths[role])
   }
 
   // 1. The take gate on the real files.
-  const take = evaluateTake(probeTake(paths), { video: canvas, cameraVideo })
+  const take = evaluateTake(probeTake(paths), expected)
   if (!take.pass) throw new Error(`${mode}: take gate failed: ${take.failures.join('; ')}`)
-  console.log(`${mode}: take gate PASS (${TAKE_ROLES.length} roles)`)
+  console.log(`${mode}: take gate PASS (${FILES.length} files)`)
 
   // 2. Each file's samples carry its role's source, whatever its title says.
-  const levels = Object.fromEntries(TAKE_ROLES.map((role) => [role, sourceLevels(paths[role])]))
-  const sources = evaluateRoleAudioSources(levels, EXPECTED_LEVELS)
+  const levels = Object.fromEntries(FILES.map((role) => [role, sourceLevels(paths[role])]))
+  const sources = evaluateRoleAudioSources(levels, EXPECTED_LEVELS, { roles: FILES })
   if (!sources.pass) {
     throw new Error(`${mode}: audio source gate failed: ${sources.failures.join('; ')}`)
   }
   console.log(`${mode}: audio source gate PASS ${describeLevels(levels)}`)
 
   // 3. Every decoded frame matches the compositor reference per role.
-  for (const role of TAKE_ROLES) {
+  for (const role of FILES) {
     const decoded = spawnSync(
       ffmpeg,
       [
@@ -177,7 +187,7 @@ for (const mode of process.platform === 'darwin' ? ['cpu', 'metal'] : ['cpu']) {
   renameSync(paths.screen, swapped)
   renameSync(paths.camera, paths.screen)
   renameSync(swapped, paths.camera)
-  const swappedTake = evaluateTake(probeTake(paths), { video: canvas, cameraVideo })
+  const swappedTake = evaluateTake(probeTake(paths), expected)
   if (
     swappedTake.pass ||
     !swappedTake.failures.some((line) => /screen file carries the camera audio track/.test(line))
@@ -316,9 +326,9 @@ function encodeRole(mode, videoRole, audioRole, output) {
     // Both tags, exactly as source_iso.rs writes them: `title` for MKV
     // players, `handler_name` so the MP4 export keeps the role.
     '-metadata:s:a:0',
-    `title=${ROLE_AUDIO_TITLES[videoRole]}`,
+    `title=${ROLE_AUDIO_TITLES[roleOfFile(videoRole)]}`,
     '-metadata:s:a:0',
-    `handler_name=${ROLE_AUDIO_TITLES[videoRole]}`,
+    `handler_name=${ROLE_AUDIO_TITLES[roleOfFile(videoRole)]}`,
     '-shortest',
     output
   ])

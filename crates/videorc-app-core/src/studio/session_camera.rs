@@ -139,8 +139,13 @@ impl<B: StudioBackend> Studio<B> {
                 None
             };
             // A request that can't be built is refused where it is built.
-            let Ok(mut params) = build_start_params(&view.capture, &view.studio, intent, streaming)
-            else {
+            let Ok(mut params) = build_start_params(
+                &view.capture,
+                &view.studio,
+                &inner.sources.devices.devices,
+                intent,
+                streaming,
+            ) else {
                 return true;
             };
             if let Some(video) = output_video {
@@ -339,6 +344,7 @@ mod tests {
         crate::studio::build_start_params(
             &snapshot.settings.capture,
             &snapshot.settings.studio,
+            &snapshot.sources.devices.devices,
             SessionStartIntent::RECORD,
             None,
         )

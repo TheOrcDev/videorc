@@ -1073,7 +1073,7 @@ function LibraryRow({
             // Plan 157: a take's Screen or Camera file says its role where a
             // Combined file says its scene.
             <Badge data-recording-role={session.recordingRole} variant="outline">
-              {recordingRoleLabel(session.recordingRole)}
+              {session.sourceLabel ?? recordingRoleLabel(session.recordingRole)}
             </Badge>
           ) : session.processingKind === 'noise-cleanup' ? (
             <Badge variant="outline">Noise cleaned</Badge>

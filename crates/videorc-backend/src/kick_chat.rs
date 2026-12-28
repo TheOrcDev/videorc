@@ -1509,8 +1509,9 @@ fn relay_event_to_message(
         "follow" => {
             let payload: RelayFollowPayload = serde_json::from_value(event.payload).ok()?;
             let mut message = base(non_empty(Some(event.message_id))?);
+            // A follow that names nobody makes no row.
             let handle = non_empty(payload.follower_username);
-            let name = handle.clone().unwrap_or_else(|| "Kick viewer".to_string());
+            let name = handle.clone()?;
             message.author_id = non_empty(payload.follower_id);
             message.author_avatar_url =
                 non_empty(payload.follower_avatar_url).filter(|url| url.starts_with("https://"));
@@ -2392,6 +2393,12 @@ mod tests {
         assert_eq!(message.author_name, "fan");
         // An older relay sends no avatar: the row shows initials.
         assert!(message.author_avatar_url.is_none());
+
+        let nameless: RelayEvent = serde_json::from_value(json!({
+            "kind": "follow", "messageId": "f0", "payload": { "followerId": "9" }
+        }))
+        .unwrap();
+        assert!(relay_event_to_message(nameless, "s1", None).is_none());
 
         // Plan 071, S3: the follower's avatar, https only.
         for (avatar, expected) in [

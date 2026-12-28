@@ -27,6 +27,7 @@ use crate::banners::{
     banner_thumbnail_file_name,
 };
 use crate::chat_commands::{ChatCommand, ChatCommandDraft, ChatCommandsState};
+use crate::command_clock::{BusyClock, BusyGuard};
 use crate::diagnostics::permission_pane_for_log;
 use crate::live_chat::{
     CommentsSendOperation, CommentsSendOperationPhase, LiveChatAuthorVerified,
@@ -72,6 +73,29 @@ const SCREEN_IMAGE_OPTIMIZER_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
+    /// How long the connection was held or waited for (`command_clock`).
+    busy: Arc<BusyClock>,
+}
+
+/// The connection, while its holder counts as busy with the disk.
+pub(crate) struct ConnectionGuard<'a> {
+    // Dropped in this order: the connection is free before the clock stops.
+    conn: std::sync::MutexGuard<'a, Connection>,
+    _busy: BusyGuard<'a>,
+}
+
+impl std::ops::Deref for ConnectionGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for ConnectionGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 
 /// The `app_settings` namespace of the UI settings store (plan 220 S1.4a):
@@ -334,27 +358,23 @@ fn purge_stored_stream_credentials(conn: &mut Connection) -> Result<StoredCreden
 }
 
 /// A database this open created has nothing to scrub or purge, so it gets
-/// both markers, in one transaction, and never runs the scrub, the `VACUUM`
-/// or the checkpoint: every unit test and every new install opens one, and
-/// the purge's disk work there was pure load. The schema itself is not
-/// created in one transaction (`PRAGMA foreign_keys` and the community
-/// schema run outside one), so this runs right after it; a first open cut
-/// off in between leaves no markers, and the next open runs the purge once
-/// on a database that is still all but empty.
-fn mark_new_database_purged(conn: &mut Connection) -> Result<()> {
-    let transaction = conn.transaction()?;
+/// both markers, in the transaction that creates its schema, and never runs
+/// the scrub, the `VACUUM` or the checkpoint: every unit test and every new
+/// install opens one, and the purge's disk work there was pure load. A first
+/// open cut off before that commit leaves an empty file, which the next open
+/// creates again.
+fn mark_new_database_purged(conn: &Connection) -> Result<()> {
     let now = Utc::now().to_rfc3339();
     for key in [
         STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY,
         STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
     ] {
-        transaction.execute(
+        conn.execute(
             "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, '1', ?2)
              ON CONFLICT(key) DO NOTHING",
             params![key, now],
         )?;
     }
-    transaction.commit()?;
     Ok(())
 }
 
@@ -951,6 +971,10 @@ struct ChatContribution {
     gift_parent: bool,
     gift_child: bool,
 }
+
+/// `app_settings` key: when YouTube was last disconnected. Written with the
+/// account's removal, read by [`Database::youtube_numbers_allowed`].
+const YOUTUBE_DISCONNECTED_AT: &str = "youtubeDisconnectedAt";
 
 const MAX_CHAT_TOTAL: u64 = 9_007_199_254_740_991;
 const MAX_CHAT_CURRENCIES: usize = 256;
@@ -1975,7 +1999,10 @@ fn enable_write_ahead_log(conn: &Connection, path: &Path) {
 }
 
 impl Database {
-    pub fn open_default() -> Result<Self> {
+    /// `file_opened` runs once the file is open and in WAL mode, before the
+    /// schema: a start-up step of its own, so that on a slow disk neither
+    /// half has to fit the supervisor's stall limit together with the other.
+    pub fn open_default(file_opened: impl FnOnce()) -> Result<Self> {
         let path = default_database_path();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -1985,9 +2012,11 @@ impl Database {
         let conn = Connection::open(&path)
             .with_context(|| format!("Could not open SQLite database {}", path.display()))?;
         enable_write_ahead_log(&conn, &path);
+        file_opened();
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
+            busy: BusyClock::of_process().clone(),
         };
         database.migrate()?;
         if let Err(error) = database.recover_cloud_recording_library() {
@@ -2001,6 +2030,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -2016,6 +2046,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -2099,6 +2130,7 @@ impl Database {
         )?;
         if let Some((show, room)) = active {
             let sources = SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -2280,6 +2312,7 @@ impl Database {
             container: None,
             stream_preset: Some("stream-safe-1080p30".to_string()),
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -2333,6 +2366,7 @@ impl Database {
         )?;
         let recorded: SourceSelection = serde_json::from_str(&sources_json)?;
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: recorded.screen_id.or_else(|| joined.screen_id.clone()),
             window_id: recorded.window_id.or_else(|| joined.window_id.clone()),
             camera_id: recorded.camera_id.or_else(|| joined.camera_id.clone()),
@@ -3351,7 +3385,7 @@ impl Database {
     pub fn reserve_source_iso_sessions(
         &self,
         take_id: &str,
-        roles: &[(&str, &str, String)],
+        files: &[crate::source_iso::SourceIsoReservation],
     ) -> Result<()> {
         let mut conn = self.lock()?;
         let transaction = conn.transaction()?;
@@ -3362,18 +3396,38 @@ impl Database {
         if tagged != 1 {
             bail!("No running Combined session for take {take_id}");
         }
-        for (role, suffix, output_path) in roles {
-            let id = format!("{take_id}-{role}");
+        for crate::source_iso::SourceIsoReservation { file, label, path } in files {
+            let id = file.session_id(take_id);
+            let title = label.as_deref().unwrap_or(file.role.title_suffix());
             transaction.execute(
                 "INSERT INTO sessions (id, title, started_at, status, mode, output_path, container,
-                 sources_json, layout_json, output_json, take_id, recording_role)
+                 sources_json, layout_json, output_json, take_id, recording_role, source_label)
                  SELECT ?2, title || ': ' || ?3, started_at, 'running', mode, NULL, 'mkv',
-                 sources_json, layout_json, json_set(output_json, '$.sourceIsoPublicationPath', ?4), ?1, ?5 FROM sessions WHERE id = ?1",
-                params![take_id, id, suffix, output_path, role],
+                 sources_json, layout_json, json_set(output_json, '$.sourceIsoPublicationPath', ?4), ?1, ?5, ?6
+                 FROM sessions WHERE id = ?1",
+                params![take_id, id, title, path.display().to_string(), file.role.as_str(), label],
             )?;
             transaction.execute(
                 "INSERT INTO session_chat_totals (session_id, totals_json) VALUES (?1, ?2)",
                 params![id, serde_json::to_string(&SessionChatTotals::empty(&id))?],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The row of a separate file that never started (plan 279 M7, M12).
+    pub fn drop_refused_source_iso_session(&self, session_id: &str) -> Result<()> {
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        let dropped = transaction.execute(
+            "DELETE FROM sessions WHERE id = ?1 AND recording_role IN ('screen', 'camera') AND status = 'running'",
+            params![session_id],
+        )?;
+        if dropped == 1 {
+            transaction.execute(
+                "DELETE FROM session_chat_totals WHERE session_id = ?1",
+                params![session_id],
             )?;
         }
         transaction.commit()?;
@@ -4772,6 +4826,90 @@ impl Database {
         }))
     }
 
+    /// Takes YouTube's part out of a session's support totals: the members,
+    /// tips and anything else its own messages added. YouTube's gifts carry
+    /// no gift group, so each message's part is the whole of what it added.
+    pub fn remove_youtube_support(
+        &self,
+        session_id: &str,
+        totals: &mut SessionChatTotals,
+    ) -> Result<()> {
+        let SessionChatTotals::Available {
+            platforms,
+            supporters,
+            bits,
+            tips,
+            raids,
+            ..
+        } = totals
+        else {
+            return Ok(());
+        };
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT contributions.contribution_json
+             FROM live_chat_messages AS messages
+             JOIN live_chat_contributions AS contributions
+               ON contributions.message_id = messages.id
+             WHERE messages.session_id = ?1 AND messages.platform = ?2",
+        )?;
+        let rows = statement.query_map(
+            params![session_id, stream_platform_id(StreamPlatform::Youtube)],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let part: ChatContribution = serde_json::from_str(&row?)?;
+            *supporters = supporters.saturating_sub(part.supporters.unsigned_abs());
+            *bits = bits.saturating_sub(part.bits.unsigned_abs());
+            *raids = raids.saturating_sub(part.raids.unsigned_abs());
+            if let Some(tip) = tips
+                .iter_mut()
+                .find(|tip| Some(&tip.currency) == part.currency.as_ref())
+            {
+                tip.amount_micros = tip
+                    .amount_micros
+                    .saturating_sub(part.amount_micros.unsigned_abs());
+            }
+        }
+        tips.sort_by_key(|tip| std::cmp::Reverse(tip.amount_micros));
+        platforms.retain(|platform| *platform != StreamPlatform::Youtube);
+        Ok(())
+    }
+
+    /// Whether YouTube's numbers of a stream may still be sent anywhere: a
+    /// YouTube account is connected, it was by the time the stream ended, and
+    /// none was disconnected since the stream began. Disconnecting deletes the
+    /// account row, so a reconnect, with the same channel or another, starts a
+    /// new `connected_at` and brings no earlier stream's numbers back. That
+    /// also covers a disconnect made in a version before
+    /// [`YOUTUBE_DISCONNECTED_AT`].
+    pub fn youtube_numbers_allowed(
+        &self,
+        started_at: chrono::DateTime<Utc>,
+        ended_at: chrono::DateTime<Utc>,
+    ) -> Result<bool> {
+        let at = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
+        let connected_at = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT connected_at FROM platform_accounts WHERE platform = ?1",
+                params![stream_platform_id(StreamPlatform::Youtube)],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        };
+        if !connected_at
+            .as_deref()
+            .and_then(at)
+            .is_some_and(|connected_at| connected_at <= ended_at)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .load_setting::<String>(YOUTUBE_DISCONNECTED_AT)?
+            .is_none_or(|value| at(&value).is_some_and(|disconnected| disconnected < started_at)))
+    }
+
     /// Every row of a session, oldest first (the memory pass reads a
     /// stream's chat after it ends, plan 225 D10; tests read it back).
     pub fn list_live_chat_messages(&self, session_id: &str) -> Result<Vec<LiveChatMessage>> {
@@ -5338,9 +5476,13 @@ impl Database {
         }
     }
 
+    /// Stores one note. A note without a session (Clips, live captions, a
+    /// talk show) goes with no session's delete, so storing one also removes
+    /// the oldest beyond [`SESSIONLESS_HEALTH_EVENTS_MAX_ROWS`].
     pub fn insert_health_event(&self, event: &HealthEvent) -> Result<()> {
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let transaction = conn.transaction()?;
+        transaction.execute(
             "INSERT INTO health_events (id, session_id, level, code, message, permission_pane, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -5357,6 +5499,10 @@ impl Database {
                 event.created_at,
             ],
         )?;
+        if event.session_id.is_none() {
+            prune_sessionless_health_events_locked(&transaction)?;
+        }
+        transaction.commit()?;
         Ok(())
     }
 
@@ -5630,7 +5776,7 @@ impl Database {
                            stream_preset, container, duration_ms, layout_json, file_size_bytes,
                            derived_from_session_id, source_title, processing_kind,
                            finalization_state, finalization_error, sources_json,
-                           take_id, recording_role, interruption_recovery
+                           take_id, recording_role, interruption_recovery, source_label
                     FROM sessions
                     WHERE library_hidden = 0
                       AND (
@@ -5785,7 +5931,7 @@ impl Database {
                     clean_cut_outputs.source_session_id, clean_cut_outputs.mode,
                     page_sessions.sources_json,
                     page_sessions.take_id, page_sessions.recording_role,
-                    page_sessions.interruption_recovery,
+                    page_sessions.interruption_recovery, page_sessions.source_label,
                     (
                         SELECT EXISTS (
                             SELECT 1 FROM sessions AS main
@@ -5910,7 +6056,11 @@ impl Database {
                     source_title: row.get(14)?,
                     processing_kind: normalized_processing_kind(row.get(15)?),
                     clean_cut_of_session_id: row.get(24)?,
-                    clean_cut_mode: row.get(25)?,
+                    // Electron knows these as closed sets: a value a newer app
+                    // wrote into the shared profile lists as none.
+                    clean_cut_mode: row
+                        .get::<_, Option<String>>(25)?
+                        .filter(|value| matches!(value.as_str(), "clean" | "condensed")),
                     finalization_state:
                         crate::recording_finalization::finalization_state_from_column(
                             row.get::<_, Option<String>>(22)?.as_deref(),
@@ -5918,13 +6068,16 @@ impl Database {
                     finalization_progress_percent: None,
                     finalization_error: row.get(23)?,
                     take_id: row.get(27)?,
-                    recording_role: row.get(28)?,
+                    recording_role: row
+                        .get::<_, Option<String>>(28)?
+                        .filter(|value| matches!(value.as_str(), "combined" | "screen" | "camera")),
+                    source_label: row.get(30)?,
                     interruption_recovery: row
                         .get::<_, Option<String>>(29)?
                         .filter(|value| matches!(value.as_str(), "recovered" | "failed")),
                     voice_only,
                     ended_early: row
-                        .get::<_, Option<bool>>(30)?
+                        .get::<_, Option<bool>>(31)?
                         .map(
                             |main_recording_complete| crate::protocol::SeparateFileEndedEarly {
                                 main_recording_complete,
@@ -7727,6 +7880,15 @@ impl Database {
             "DELETE FROM platform_accounts WHERE platform = ?1",
             params![platform_id],
         )?;
+        if platform == StreamPlatform::Youtube {
+            let now = Utc::now().to_rfc3339();
+            transaction.execute(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![YOUTUBE_DISCONNECTED_AT, serde_json::to_string(&now)?, now],
+            )?;
+        }
         self.set_platform_account_generation_locked(
             &transaction,
             platform,
@@ -9122,17 +9284,54 @@ impl Database {
         self.migrate().unwrap();
     }
 
+    /// Creates the schema, or brings an older one up to date, in ONE
+    /// transaction (W238). Every statement on its own is a commit, and every
+    /// commit waits for the disk (`synchronous = FULL`): a new database took
+    /// more than 100 of those waits. On Windows just after a boot, with the
+    /// disk busy, that was a minute or more of a first start, and past 90 s
+    /// the supervisor ended the engine as hung in the middle of it. One transaction waits
+    /// once, and a start cut off leaves the database as it was.
     fn migrate(&self) -> Result<()> {
         let mut conn = self.lock()?;
+        // SQLite ignores this one inside a transaction.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let transaction =
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         // Asked before anything is created: a database with no schema yet is
         // one this open creates, which no older build ever wrote to.
         let created_by_this_open =
-            !conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master)", [], |row| {
+            !transaction.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master)", [], |row| {
                 row.get::<_, bool>(0)
             })?;
+        Self::write_schema(&transaction)?;
+        if created_by_this_open {
+            mark_new_database_purged(&transaction)?;
+        }
+        transaction.commit()?;
+        if created_by_this_open {
+            return Ok(());
+        }
+        // A privacy cleanup never keeps the app from opening its data: what
+        // did not finish leaves its marker unwritten, and the next launch
+        // tries again.
+        match purge_stored_stream_credentials(&mut conn) {
+            Ok(StoredCredentialsPurge::CheckpointBusy) => tracing::warn!(
+                "Stream credentials older builds stored are scrubbed, but the write-ahead log could not be emptied (busy); the next launch retries"
+            ),
+            Ok(StoredCredentialsPurge::AlreadyDone | StoredCredentialsPurge::Done) => {}
+            Err(error) => tracing::warn!(
+                "Could not purge stream credentials older builds stored; the next launch retries: {error:#}"
+            ),
+        }
+        Ok(())
+    }
+
+    /// The schema's statements. Only [`Self::migrate`] runs them, inside its
+    /// transaction: nothing here may need to be outside one (`VACUUM`, a
+    /// `PRAGMA` that changes the connection).
+    fn write_schema(conn: &Connection) -> Result<()> {
         conn.execute_batch(
             "
-            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS scheduled_stream_events (
                 id TEXT PRIMARY KEY, provider TEXT NOT NULL, account_id TEXT NOT NULL,
                 provider_event_id TEXT, start_utc TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -9522,11 +9721,11 @@ impl Database {
             // every mark made before it, which reads as 30 s.
             ("lookback_seconds", "lookback_seconds INTEGER"),
         ] {
-            ensure_column(&conn, "clip_marks", column, definition)?;
+            ensure_column(conn, "clip_marks", column, definition)?;
         }
-        ensure_column(&conn, "sessions", "container", "container TEXT")?;
+        ensure_column(conn, "sessions", "container", "container TEXT")?;
         // Plan 268: a video takeover's video (JSON), NULL for a picture.
-        ensure_column(&conn, "stream_screens", "video_json", "video_json TEXT")?;
+        ensure_column(conn, "stream_screens", "video_json", "video_json TEXT")?;
         // Noise-cleanup derivatives used to store their literal mp4-family
         // extension as the container, which the session protocol enum rejects —
         // one such row broke sessions.list (and with it recording) for every
@@ -9540,45 +9739,45 @@ impl Database {
              WHERE container IN ('mp4', 'mov', 'm4v')",
             [],
         )?;
-        ensure_column(&conn, "sessions", "duration_ms", "duration_ms INTEGER")?;
+        ensure_column(conn, "sessions", "duration_ms", "duration_ms INTEGER")?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "file_size_bytes",
             "file_size_bytes INTEGER",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "diagnostics_json",
             "diagnostics_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "session_file_operations",
             "published_identity_json",
             "published_identity_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "session_file_operations",
             "staging_cleanup_path",
             "staging_cleanup_path TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "session_file_operations",
             "staging_object_identity_json",
             "staging_object_identity_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "library_hidden",
             "library_hidden INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "derived_from_session_id",
             "derived_from_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL",
@@ -9589,33 +9788,33 @@ impl Database {
         conn.execute_batch(include_str!("storage/cloud_source_iso.sql"))?;
         conn.execute_batch(include_str!("storage/cloud_clips.sql"))?;
         conn.execute_batch(include_str!("storage/cloud_latency.sql"))?;
-        ensure_column(&conn, "sessions", "source_title", "source_title TEXT")?;
-        ensure_column(&conn, "sessions", "processing_kind", "processing_kind TEXT")?;
+        ensure_column(conn, "sessions", "source_title", "source_title TEXT")?;
+        ensure_column(conn, "sessions", "processing_kind", "processing_kind TEXT")?;
         // Stream Manager (plan 055): structured event facts, reply context and
         // the first-message flag travel with each persisted chat row.
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "details_json",
             "details_json TEXT",
         )?;
-        ensure_column(&conn, "live_chat_messages", "reply_json", "reply_json TEXT")?;
+        ensure_column(conn, "live_chat_messages", "reply_json", "reply_json TEXT")?;
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "first_message",
             "first_message INTEGER NOT NULL DEFAULT 0",
         )?;
         // Plan 086: the author's organization badge (X affiliation).
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "author_affiliation_json",
             "author_affiliation_json TEXT",
         )?;
         // Plan 167: the author's verified check (X `verified_type`).
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "author_verified",
             "author_verified TEXT",
@@ -9628,22 +9827,22 @@ impl Database {
         // Plan 225: a returning person's arrival facts, so History shows
         // the chip; and the community store's own tables.
         ensure_column(
-            &conn,
+            conn,
             "live_chat_messages",
             "arrival_json",
             "arrival_json TEXT",
         )?;
-        crate::community_store::create_community_schema(&conn)?;
+        crate::community_store::create_community_schema(conn)?;
         // Background MP4 finalization (instant-record P2). Never write into
         // `container` (the 0.9.55 "mp4" row bricked sessions.list).
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "finalization_state",
             "finalization_state TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "finalization_error",
             "finalization_error TEXT",
@@ -9651,28 +9850,31 @@ impl Database {
         // Plan 157: separate source recordings. Every file of one take shares
         // `take_id` (the Combined session's id); `recording_role` names the
         // file (`combined`, `screen`, `camera`). Both NULL on ordinary rows.
-        ensure_column(&conn, "sessions", "take_id", "take_id TEXT")?;
+        ensure_column(conn, "sessions", "take_id", "take_id TEXT")?;
         // An interrupted take's automatic recovery: `pending` | `recovered` |
         // `failed` | `none`. NULL on every row Videorc did not stop mid-take.
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "interruption_recovery",
             "interruption_recovery TEXT",
         )?;
-        ensure_column(&conn, "sessions", "recording_role", "recording_role TEXT")?;
+        ensure_column(conn, "sessions", "recording_role", "recording_role TEXT")?;
+        // Plan 279 M7: the camera's name, on the Camera files of a take with
+        // more than one. Every one of them has the role `camera`.
+        ensure_column(conn, "sessions", "source_label", "source_label TEXT")?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_take_id ON sessions(take_id)",
             [],
         )?;
         ensure_column(
-            &conn,
+            conn,
             "noise_cleanup_jobs",
             "source_object_identity_json",
             "source_object_identity_json TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "noise_cleanup_jobs",
             "source_full_sha256",
             "source_full_sha256 TEXT",
@@ -9776,15 +9978,15 @@ impl Database {
         // Plan 119 S13: the render's staging and final paths. A column on
         // Clean cut's own table, never a new `session_file_operations` kind:
         // older readers name their columns and never see it.
-        ensure_column(&conn, "clean_cut_jobs", "render_json", "render_json TEXT")?;
+        ensure_column(conn, "clean_cut_jobs", "render_json", "render_json TEXT")?;
         ensure_column(
-            &conn,
+            conn,
             "health_events",
             "permission_pane",
             "permission_pane TEXT",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "repair_jobs",
             "pipeline_reported_audio_loss",
             "pipeline_reported_audio_loss INTEGER NOT NULL DEFAULT 0",
@@ -9793,13 +9995,13 @@ impl Database {
         // Check quality and a resumed job answer as the post-recording gate
         // did. Older readers name their columns and never see these.
         ensure_column(
-            &conn,
+            conn,
             "repair_jobs",
             "pipeline_reported_freezes",
             "pipeline_reported_freezes INTEGER NOT NULL DEFAULT 0",
         )?;
         ensure_column(
-            &conn,
+            conn,
             "repair_jobs",
             "still_source_json",
             "still_source_json TEXT",
@@ -9808,7 +10010,7 @@ impl Database {
         // picture comes from after the join. Older readers name their columns
         // and never see it.
         ensure_column(
-            &conn,
+            conn,
             "sessions",
             "sources_joined_at_ms",
             "sources_joined_at_ms INTEGER",
@@ -9818,7 +10020,7 @@ impl Database {
         // its columns and never sees this one (it would draw nothing for an
         // HTML overlay, whose stored image may not exist yet).
         ensure_column(
-            &conn,
+            conn,
             "banners",
             "kind",
             "kind TEXT NOT NULL DEFAULT 'image'",
@@ -9849,22 +10051,6 @@ impl Database {
                 updated_at_ms INTEGER NOT NULL
             );",
         )?;
-        if created_by_this_open {
-            mark_new_database_purged(&mut conn)?;
-            return Ok(());
-        }
-        // A privacy cleanup never keeps the app from opening its data: what
-        // did not finish leaves its marker unwritten, and the next launch
-        // tries again.
-        match purge_stored_stream_credentials(&mut conn) {
-            Ok(StoredCredentialsPurge::CheckpointBusy) => tracing::warn!(
-                "Stream credentials older builds stored are scrubbed, but the write-ahead log could not be emptied (busy); the next launch retries"
-            ),
-            Ok(StoredCredentialsPurge::AlreadyDone | StoredCredentialsPurge::Done) => {}
-            Err(error) => tracing::warn!(
-                "Could not purge stream credentials older builds stored; the next launch retries: {error:#}"
-            ),
-        }
         Ok(())
     }
 
@@ -10157,20 +10343,35 @@ impl Database {
         )
     }
 
-    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> Result<ConnectionGuard<'_>> {
+        // Busy from here on: whoever waits for the connection waits for the
+        // disk under its holder.
+        let busy = self.busy.enter();
         // A panic on another thread while it held the connection must not
         // turn every later database call into a permanent error for the rest
         // of the process (chat persistence terminal, session rows unwritable).
         // rusqlite rolls an open transaction back when its guard drops, so the
         // connection behind a poisoned lock is still consistent.
         // Clearing the flag makes one panic one warning, not one per query.
-        Ok(self.conn.lock().unwrap_or_else(|poisoned| {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| {
             tracing::warn!(
                 "[storage] SQLite connection lock was poisoned by a panic; recovering the connection"
             );
             self.conn.clear_poison();
             poisoned.into_inner()
-        }))
+        });
+        Ok(ConnectionGuard { conn, _busy: busy })
+    }
+
+    /// How long, in total, the connection was held or waited for.
+    pub(crate) fn busy_for(&self) -> Duration {
+        self.busy.busy_for()
+    }
+
+    /// How many hold or wait for the connection right now.
+    #[cfg(test)]
+    pub(crate) fn users_for_tests(&self) -> usize {
+        self.busy.users()
     }
 }
 
@@ -11222,10 +11423,14 @@ fn preset_naming_both_sources(
 ) -> crate::protocol::LayoutPreset {
     use crate::protocol::LayoutPreset;
     match preset {
-        LayoutPreset::ScreenOnly | LayoutPreset::CameraOnly => LayoutPreset::ScreenCamera,
-        LayoutPreset::VerticalScreenOnly | LayoutPreset::VerticalCameraOnly => {
-            LayoutPreset::VerticalScreenCamera
-        }
+        LayoutPreset::ScreenOnly
+        | LayoutPreset::CameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip => LayoutPreset::ScreenCamera,
+        LayoutPreset::VerticalScreenOnly
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => LayoutPreset::VerticalScreenCamera,
         shows_both => shows_both,
     }
 }
@@ -11288,6 +11493,10 @@ pub fn session_scene_label(
             crate::protocol::LayoutPreset::VerticalScreenCamera => "Vertical · Screen + Camera",
             crate::protocol::LayoutPreset::VerticalScreenOnly => "Vertical · Screen only",
             crate::protocol::LayoutPreset::VerticalCameraOnly => "Vertical · Camera only",
+            crate::protocol::LayoutPreset::DualSplit => "Dual split",
+            crate::protocol::LayoutPreset::CameraPip => "Picture in picture",
+            crate::protocol::LayoutPreset::VerticalDualSplit => "Vertical · Dual split",
+            crate::protocol::LayoutPreset::VerticalCameraPip => "Vertical · Picture in picture",
         }
         .to_string(),
     )
@@ -11408,6 +11617,28 @@ fn prune_agent_activity_locked(conn: &Connection, now: chrono::DateTime<Utc>) ->
             SELECT id FROM agent_activity ORDER BY at DESC, id DESC LIMIT ?1
         )",
         params![i64::try_from(AGENT_ACTIVITY_MAX_ROWS).unwrap_or(1_000)],
+    )?;
+    Ok(())
+}
+
+/// Notes without a session that are kept. Nothing in the app lists them;
+/// they are there for reading a database by hand after a problem.
+const SESSIONLESS_HEALTH_EVENTS_MAX_ROWS: usize = 500;
+/// The most one new note removes. An older version kept them all, and
+/// removing 100,000 at once holds the only database lock for half a second.
+const SESSIONLESS_HEALTH_EVENTS_PRUNE_ROWS: usize = 1_000;
+
+/// Never touches a note that has a session.
+fn prune_sessionless_health_events_locked(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM health_events WHERE id IN (
+            SELECT id FROM health_events WHERE session_id IS NULL
+            ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2
+        )",
+        params![
+            i64::try_from(SESSIONLESS_HEALTH_EVENTS_PRUNE_ROWS).unwrap_or(1_000),
+            i64::try_from(SESSIONLESS_HEALTH_EVENTS_MAX_ROWS).unwrap_or(500),
+        ],
     )?;
     Ok(())
 }
@@ -12135,6 +12366,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         {
@@ -12200,6 +12432,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         {
@@ -12248,6 +12481,39 @@ mod tests {
                 item.id
             );
         }
+    }
+
+    /// W137: what the engine really lists for a voice take. The Electron
+    /// contract test reads the same page from the shared file.
+    #[test]
+    fn a_voice_take_lists_as_the_shared_page() {
+        let database = Database::open_in_memory_for_tests();
+        let mut take = sample_session("voice-take");
+        take.title = "Voice take".to_string();
+        take.started_at = "2026-12-24T09:00:00Z".to_string();
+        take.output_path = None;
+        take.sources.screen_id = None;
+        database.create_session(&take).unwrap();
+
+        let page = database.list_session_items_page(None, 10).unwrap();
+        let shared: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocol-fixtures/session-list.json"))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&page).unwrap(),
+            shared["voiceTakePage"]
+        );
+
+        // A role a newer app wrote into the shared profile.
+        let role = |value: &str| {
+            database
+                .set_session_take_role("voice-take", "voice-take", value)
+                .unwrap();
+            let page = database.list_session_items_page(None, 10).unwrap();
+            page.items[0].recording_role.clone()
+        };
+        assert_eq!(role("camera").as_deref(), Some("camera"));
+        assert_eq!(role("from-a-newer-app"), None);
     }
 
     #[test]
@@ -12811,6 +13077,7 @@ mod tests {
     fn scene_labels_say_what_was_recorded_when_a_source_was_off() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let sources = |screen: bool, window: bool, camera: bool| SourceSelection {
+            cameras: Vec::new(),
             screen_id: screen.then(|| "screen:portal:monitor".to_string()),
             window_id: window.then(|| "window:portal:window".to_string()),
             camera_id: camera.then(|| "camera:1".to_string()),
@@ -12859,6 +13126,7 @@ mod tests {
     fn w50_a_voice_take_joined_by_a_camera_then_a_screen_names_both() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let voice = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -12885,11 +13153,16 @@ mod tests {
         let vertical_screen = (&screen, LayoutPreset::VerticalScreenOnly, "");
         for (first, second, both) in [
             (camera_only.clone(), screen_only.clone(), "Screen + Camera"),
-            (screen_only, camera_only.clone(), "Screen + Camera"),
+            (screen_only.clone(), camera_only.clone(), "Screen + Camera"),
             (
                 vertical_camera,
                 vertical_screen,
                 "Vertical · Screen + Camera",
+            ),
+            (
+                screen_only,
+                (&camera, LayoutPreset::DualSplit, ""),
+                "Screen + Camera",
             ),
             (
                 camera_only,
@@ -12928,6 +13201,7 @@ mod tests {
     fn w50_a_take_with_no_camera_and_no_screen_is_a_voice_take() {
         use crate::protocol::{LayoutPreset, SourceSelection};
         let voice = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -13016,6 +13290,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -13751,6 +14026,22 @@ mod tests {
         assert!(database.list_clip_marks("s-2").unwrap().is_empty());
     }
 
+    fn reserved(
+        slug: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> crate::source_iso::SourceIsoReservation {
+        use crate::source_iso::RecordingRole;
+        let role = match slug {
+            "screen" => RecordingRole::Screen,
+            _ => RecordingRole::Camera,
+        };
+        crate::source_iso::SourceIsoReservation {
+            file: role.into(),
+            label: None,
+            path: path.as_ref().to_path_buf(),
+        }
+    }
+
     #[test]
     fn source_iso_sibling_rows_copy_the_take_and_list_their_role() {
         // Plan 157: the ISO rows are born beside the Combined row, inherit its
@@ -13845,6 +14136,82 @@ mod tests {
         );
     }
 
+    /// Plan 279 M7: two Camera files of one take, told apart by their label.
+    #[test]
+    fn every_camera_file_of_a_take_is_listed_recovered_and_cleaned_up() {
+        use crate::source_iso::SourceIsoPlan;
+        let database = Database::open_in_memory_for_tests();
+        let folder = std::env::temp_dir().join(format!("videorc-files-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let combined = folder.join("show.mkv");
+        let rows = |database: &Database| {
+            let mut rows: Vec<_> = database
+                .list_session_items_page(None, 10)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|row| (row.id, row.title, row.recording_role, row.source_label))
+                .collect();
+            rows.sort();
+            rows
+        };
+        let files = SourceIsoPlan::of_cameras(true, &["Face", "Desk"]).reservations(&combined);
+        database.create_session(&sample_session("take")).unwrap();
+        database
+            .reserve_source_iso_sessions("take", &files)
+            .unwrap();
+        let row = |id: &str, title: &str, role: &str, label: Option<&str>| {
+            let own = |text: &str| text.to_string();
+            (own(id), own(title), Some(own(role)), label.map(own))
+        };
+        assert_eq!(
+            rows(&database),
+            [
+                row("take", "Test session", "combined", None),
+                row("take-camera", "Test session: Face", "camera", Some("Face")),
+                row(
+                    "take-camera-2",
+                    "Test session: Desk",
+                    "camera",
+                    Some("Desk")
+                ),
+                row("take-screen", "Test session: Screen", "screen", None),
+            ]
+        );
+        // One without an encoder leaves; the others stay.
+        database
+            .drop_refused_source_iso_session("take-camera-2")
+            .unwrap();
+        assert_eq!(rows(&database).len(), 3);
+        // A start that fails takes every reservation along.
+        database
+            .fail_uncommitted_source_iso_sessions("take")
+            .unwrap();
+        assert_eq!(rows(&database).len(), 1);
+
+        // A crash in the middle of a take keeps what each camera recorded.
+        database.create_session(&sample_session("lost")).unwrap();
+        database
+            .reserve_source_iso_sessions("lost", &files)
+            .unwrap();
+        for file in &files {
+            let id = file.file.session_id("lost");
+            let capture = folder.join(format!("{id}.mkv"));
+            std::fs::write(&capture, id.as_bytes()).unwrap();
+            database.set_source_iso_capture_path(&id, &capture).unwrap();
+            database.bind_source_iso_capture(&id, &capture).unwrap();
+        }
+        database
+            .fail_uncommitted_source_iso_sessions("lost")
+            .unwrap();
+        for file in &files {
+            let id = file.file.session_id("lost");
+            let owned = database.source_iso_recovery_ownership(&id).unwrap();
+            assert!(owned.flatten().is_some(), "{id}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     #[test]
     fn a_take_refused_before_any_iso_media_leaves_one_ordinary_failed_row() {
         // Release test 146, plan 0003: a Separate source take refused before
@@ -13860,8 +14227,8 @@ mod tests {
             .reserve_source_iso_sessions(
                 "take-refused",
                 &[
-                    ("screen", "Screen", "/tmp/take-refused-screen.mkv".into()),
-                    ("camera", "Camera", "/tmp/take-refused-camera.mkv".into()),
+                    reserved("screen", "/tmp/take-refused-screen.mkv"),
+                    reserved("camera", "/tmp/take-refused-camera.mkv"),
                 ],
             )
             .unwrap();
@@ -13898,16 +14265,8 @@ mod tests {
             .reserve_source_iso_sessions(
                 "take-bound",
                 &[
-                    (
-                        "screen",
-                        "Screen",
-                        dir.join("screen.mkv").display().to_string(),
-                    ),
-                    (
-                        "camera",
-                        "Camera",
-                        dir.join("camera.mkv").display().to_string(),
-                    ),
+                    reserved("screen", dir.join("screen.mkv")),
+                    reserved("camera", dir.join("camera.mkv")),
                 ],
             )
             .unwrap();
@@ -13956,16 +14315,8 @@ mod tests {
                 .reserve_source_iso_sessions(
                     "take-restart",
                     &[
-                        (
-                            "screen",
-                            "Screen",
-                            dir.join("screen.mkv").display().to_string(),
-                        ),
-                        (
-                            "camera",
-                            "Camera",
-                            dir.join("camera.mkv").display().to_string(),
-                        ),
+                        reserved("screen", dir.join("screen.mkv")),
+                        reserved("camera", dir.join("camera.mkv")),
                     ],
                 )
                 .unwrap();
@@ -14019,10 +14370,7 @@ mod tests {
                 .create_session(&sample_session("take-publish"))
                 .unwrap();
             database
-                .reserve_source_iso_sessions(
-                    "take-publish",
-                    &[("screen", "Screen", public.display().to_string())],
-                )
+                .reserve_source_iso_sessions("take-publish", &[reserved("screen", &public)])
                 .unwrap();
             assert!(
                 database
@@ -14128,8 +14476,8 @@ mod tests {
                 .reserve_source_iso_sessions(
                     "take-rollback",
                     &[
-                        ("screen", "Screen", "/tmp/a.mkv".into()),
-                        ("screen", "Screen", "/tmp/b.mkv".into()),
+                        reserved("screen", "/tmp/a.mkv"),
+                        reserved("screen", "/tmp/b.mkv"),
                     ]
                 )
                 .is_err()
@@ -14559,6 +14907,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database
             .conn
@@ -14659,6 +15008,7 @@ mod tests {
             container: Some("mkv".to_string()),
             stream_preset: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:avfoundation:1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -14666,6 +15016,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,
@@ -14690,6 +15041,7 @@ mod tests {
                 source_visibility: Default::default(),
                 camera_look: Default::default(),
                 camera_background: None,
+                camera_close_up: None,
                 camera_chroma_key_enabled: false,
                 camera_chroma_key_color: "#00FF00".to_string(),
                 camera_chroma_key_similarity_pct: 40,
@@ -15101,6 +15453,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// The commits in the write-ahead log beside `path`. Each one waited for
+    /// the disk (`synchronous = FULL`). The file format is SQLite's own
+    /// (<https://www.sqlite.org/fileformat2.html#walformat>).
+    fn commits_in_wal(path: &Path) -> usize {
+        // No log, or an empty one: nothing was committed since the open.
+        let wal = std::fs::read(path.with_extension("sqlite3-wal")).unwrap_or_default();
+        if wal.len() < 32 {
+            return 0;
+        }
+        let number = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
+        let frame = 24 + number(8) as usize;
+        (32..wal.len())
+            .step_by(frame)
+            .take_while(|at| at + frame <= wal.len())
+            // Frames of this log, not leftovers from before a restart of it.
+            .take_while(|at| wal[at + 8..at + 16] == wal[16..24])
+            // Only a commit's last frame holds the database's size.
+            .filter(|at| number(at + 4) != 0)
+            .count()
+    }
+
+    /// W238: a first start on Windows spent a minute or more here, one wait
+    /// for a busy disk per statement; past 90 s it was ended as hung.
+    #[test]
+    fn a_new_database_is_created_in_one_commit() {
+        let directory = TestTempDir::new("schema-one-commit");
+        let path = directory.join("videorc.sqlite3");
+        let database = Database::open_file_for_tests(&path);
+        assert_eq!(
+            commits_in_wal(&path),
+            1,
+            "the whole schema and its markers are one wait for the disk"
+        );
+        let foreign_keys: bool = database
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap();
+        assert!(foreign_keys, "switched on outside the transaction");
+        // The count sees each single write.
+        for code in ["one", "two"] {
+            database
+                .add_health_event(None, HealthLevel::Info, code, "An autocommit write.")
+                .unwrap();
+        }
+        assert_eq!(commits_in_wal(&path), 3);
+        drop(database);
+
+        // A later start brings the schema up to date in one commit too.
+        let database = Database::open_file_for_tests(&path);
+        assert!(commits_in_wal(&path) <= 1);
+        drop(database);
+    }
+
+    /// A start that is cut off or fails leaves no half-made schema behind.
+    #[test]
+    fn a_schema_that_cannot_be_finished_leaves_the_database_as_it_was() {
+        let database = Database {
+            conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
+            path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
+        };
+        let names = |database: &Database| -> Vec<String> {
+            let conn = database.lock().unwrap();
+            let mut query = conn.prepare("SELECT name FROM sqlite_master").unwrap();
+            query
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // One of the last steps puts an index on this name; a view takes none.
+        database
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE VIEW agent_activity AS SELECT 1 AS at")
+            .unwrap();
+        assert!(database.migrate().is_err());
+        assert_eq!(names(&database), ["agent_activity"]);
+
+        database
+            .lock()
+            .unwrap()
+            .execute_batch("DROP VIEW agent_activity")
+            .unwrap();
+        database.migrate().unwrap();
+        assert!(names(&database).iter().any(|name| name == "sessions"));
+        assert!(
+            setting_text(&database, STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY).is_some(),
+            "still a new database to the credential purge"
+        );
+    }
+
     #[test]
     fn wal_database_keeps_committed_rows_across_a_reopen() {
         let directory =
@@ -15145,6 +15590,7 @@ mod tests {
     #[test]
     fn session_payload_round_trips_through_json() {
         let layout = LayoutSettings {
+            camera_options: Default::default(),
             layout_preset: LayoutPreset::ScreenOnly,
             camera_transform_mode: CameraTransformMode::Preset,
             camera_transform: None,
@@ -15169,6 +15615,7 @@ mod tests {
             source_visibility: Default::default(),
             camera_look: Default::default(),
             camera_background: None,
+            camera_close_up: None,
             camera_chroma_key_enabled: false,
             camera_chroma_key_color: "#00FF00".to_string(),
             camera_chroma_key_similarity_pct: 40,
@@ -15177,6 +15624,7 @@ mod tests {
             camera_chroma_key_edges: Default::default(),
         };
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:avfoundation:1".to_string()),
             window_id: None,
             camera_id: Some("camera:avfoundation:0".to_string()),
@@ -15578,6 +16026,97 @@ mod tests {
         );
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// How many notes there are without a session, the oldest one's code and
+    /// the newest one's.
+    fn sessionless_notes(database: &Database) -> (usize, String, String) {
+        let conn = database.lock().unwrap();
+        let codes: Vec<String> = conn
+            .prepare(
+                "SELECT code FROM health_events WHERE session_id IS NULL
+                 ORDER BY created_at, id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (
+            codes.len(),
+            codes.first().cloned().unwrap_or_default(),
+            codes.last().cloned().unwrap_or_default(),
+        )
+    }
+
+    fn numbered_note(session_id: Option<&str>, number: usize) -> HealthEvent {
+        let mut note = Database::new_health_event(
+            session_id,
+            HealthLevel::Info,
+            &format!("note-{number}"),
+            "Health fixture.",
+        );
+        note.created_at = (chrono::DateTime::UNIX_EPOCH
+            + chrono::Duration::seconds(i64::try_from(number).unwrap()))
+        .to_rfc3339();
+        note
+    }
+
+    #[test]
+    fn only_the_newest_notes_without_a_session_are_kept() {
+        let database = test_database();
+        database
+            .create_session(&sample_session("session-beside-clips"))
+            .unwrap();
+        for number in 0..600 {
+            for session_id in [None, Some("session-beside-clips")] {
+                database
+                    .insert_health_event(&numbered_note(session_id, number))
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(
+            sessionless_notes(&database),
+            (500, "note-100".to_string(), "note-599".to_string())
+        );
+        let of_session = database.list_health_events("session-beside-clips").unwrap();
+        assert_eq!(of_session.len(), 600, "a session keeps every note");
+    }
+
+    /// An older version kept every note. They go in steps, so that no single
+    /// note holds the database for long.
+    #[test]
+    fn notes_an_older_version_kept_go_in_steps() {
+        let database = test_database();
+        {
+            let mut conn = database.lock().unwrap();
+            let transaction = conn.transaction().unwrap();
+            for number in 0..2_700 {
+                let note = numbered_note(None, number);
+                transaction
+                    .execute(
+                        "INSERT INTO health_events (id, session_id, level, code, message, created_at)
+                         VALUES (?1, NULL, '\"info\"', ?2, ?3, ?4)",
+                        params![note.id, note.code, note.message, note.created_at],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+
+        let mut left = Vec::new();
+        for number in 2_700..2_704 {
+            database
+                .insert_health_event(&numbered_note(None, number))
+                .unwrap();
+            left.push(sessionless_notes(&database).0);
+        }
+        assert_eq!(left, [1_701, 702, 500, 500]);
+        assert_eq!(
+            sessionless_notes(&database),
+            (500, "note-2204".to_string(), "note-2703".to_string())
+        );
     }
 
     #[test]
@@ -16835,6 +17374,7 @@ mod tests {
         let reopened = Database {
             conn: Arc::new(Mutex::new(Connection::open(&database_path).unwrap())),
             path: database_path.clone(),
+            busy: Arc::default(),
         };
         reopened.migrate().unwrap();
         let summary = reopened
@@ -18035,6 +18575,7 @@ mod tests {
         let reopened = Database {
             conn: Arc::new(Mutex::new(Connection::open(&database_path).unwrap())),
             path: database_path.clone(),
+            busy: Arc::default(),
         };
         reopened.migrate().unwrap();
 
@@ -19715,18 +20256,15 @@ mod tests {
     /// Plan 268: the FFmpeg the import would use, with the encoders a test
     /// needs to make its own fixture; `None` (and why) otherwise.
     fn video_fixture_ffmpeg(encoders: &[&str]) -> Option<String> {
-        let path = crate::ffmpeg::resolve_ffmpeg_path(None);
-        let Ok(output) = Command::new(&path)
+        let path = crate::ffmpeg::for_tests::real_ffmpeg()?;
+        let output = Command::new(&path)
             .args(["-hide_banner", "-encoders"])
             .output()
-        else {
-            eprintln!("skipping: no FFmpeg at {path} on this machine");
-            return None;
-        };
+            .unwrap();
         let listed = String::from_utf8_lossy(&output.stdout).to_string();
         for encoder in encoders {
             if !listed.contains(&format!(" {encoder} ")) {
-                eprintln!("skipping: FFmpeg at {path} has no {encoder} encoder");
+                crate::ffmpeg::for_tests::skip(&format!("{path} has no {encoder} encoder"));
                 return None;
             }
         }
@@ -19734,7 +20272,7 @@ mod tests {
     }
 
     /// A lavfi test video with a 1 kHz tone, made at test time.
-    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[&str]) {
+    fn make_video_fixture(ffmpeg: &str, path: &Path, seconds: &str, codecs: &[String]) {
         let status = Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-y"])
             .args([
@@ -19763,17 +20301,17 @@ mod tests {
 
     #[test]
     fn a_video_takeover_imports_with_its_still_sound_and_level() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["aac"]) else {
             return;
         };
+        let Some(mut codecs) = crate::repair::test_h264_encode_args(&ffmpeg, "video takeover")
+        else {
+            return;
+        };
+        codecs.extend(["-c:a", "aac"].map(String::from));
         let dir = TestTempDir::new("video-takeover");
         let source = dir.join("my-intro.mp4");
-        make_video_fixture(
-            &ffmpeg,
-            &source,
-            "2",
-            &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"],
-        );
+        make_video_fixture(&ffmpeg, &source, "2", &codecs);
         let database = test_database();
 
         let screen = database
@@ -19826,7 +20364,11 @@ mod tests {
     /// MP4 edit list included).
     #[test]
     fn a_video_takeovers_sound_lines_up_with_its_picture() {
-        let Some(ffmpeg) = video_fixture_ffmpeg(&["libx264", "aac"]) else {
+        let Some(ffmpeg) = video_fixture_ffmpeg(&["aac"]) else {
+            return;
+        };
+        let Some(h264) = crate::repair::test_h264_encode_args(&ffmpeg, "video takeover sync")
+        else {
             return;
         };
         let dir = TestTempDir::new("video-takeover-sync");
@@ -19846,7 +20388,8 @@ mod tests {
                 "[0:v][1:v]overlay=enable='gte(t,1)'[v];[2:a]volume=enable='lt(t,1)':volume=0[a]",
             ])
             .args(["-map", "[v]", "-map", "[a]"])
-            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(h264)
+            .args(["-c:a", "aac"])
             .arg(&source)
             .status()
             .unwrap();
@@ -19918,7 +20461,8 @@ mod tests {
                 "realtime",
                 "-c:a",
                 "libopus",
-            ],
+            ]
+            .map(String::from),
         );
         let database = test_database();
         let screen = database

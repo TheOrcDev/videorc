@@ -220,29 +220,32 @@ export function LiveBackgroundStylePopover({
         <TooltipContent>Adjust style</TooltipContent>
       </Tooltip>
       <PopoverContent align="end" className="w-80" data-videorc-live-background-style={id}>
-        <Field className="gap-1.5">
-          <FieldLabel>Look</FieldLabel>
-          <Select
-            items={looks.map((entry) => ({ value: entry.id, label: entry.name }))}
-            value={look.id}
-            onValueChange={(next) => {
-              if (next !== null) onChange({ look: next })
-            }}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {looks.map((entry) => (
-                  <SelectItem key={entry.id} value={entry.id}>
-                    {entry.name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </Field>
+        {/* A single look leaves nothing to choose. */}
+        {looks.length > 1 && (
+          <Field className="gap-1.5">
+            <FieldLabel>Look</FieldLabel>
+            <Select
+              items={looks.map((entry) => ({ value: entry.id, label: entry.name }))}
+              value={look.id}
+              onValueChange={(next) => {
+                if (next !== null) onChange({ look: next })
+              }}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {looks.map((entry) => (
+                    <SelectItem key={entry.id} value={entry.id}>
+                      {entry.name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
+        )}
         <Field className="gap-1.5">
           <FieldLabel>Motion</FieldLabel>
           <SegmentedControl

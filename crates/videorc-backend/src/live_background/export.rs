@@ -21,14 +21,15 @@ use super::glsl::{PassBlend, PassKind, VERTEX, fragment_source, passes, vertex_s
 use super::guard::GuardLevel;
 use super::looks::{
     ALL_LIVE_BACKGROUNDS, BASE_COLOR, UNIFORM_VEC4_COUNT, css_id, display_name,
-    ferrofluid_look_camera, ghost_fibers_instances, is_soft, looks, poster_asset_id,
+    ferrofluid_look_camera, ghost_fibers_instances, looks, poster_asset_id,
 };
 use super::sizes::{
     BEAMS_FIELD_SCALE, BEAMS_MAX_FIELD_PIXELS, FERROFLUID_BOUND_CELL, FERROFLUID_CELL,
-    FERROFLUID_MAX_SHORT_SIDE, PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size,
-    dither_cell, dither_field_size, ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size,
-    plasma_sizes, silk_field_size,
+    PLASMA_MAX_LIGHT_PIXELS, SOFT_MAX_SHORT_SIDE, beams_field_size, dither_cell, dither_field_size,
+    ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size, max_short_side, min_half_short_side,
+    pixel_valley_field_size, plasma_sizes, silk_field_size,
 };
+use super::steps::{StepSize, step_plan};
 use crate::protocol::LiveBackgroundId;
 
 fn desktop_shared(file: &str) -> PathBuf {
@@ -66,6 +67,15 @@ fn size_cases() -> Value {
         LiveBackgroundId::LineWaves,
         LiveBackgroundId::Dither,
         LiveBackgroundId::Ferrofluid,
+        LiveBackgroundId::Veils,
+        LiveBackgroundId::Smoke,
+        LiveBackgroundId::Topography,
+        LiveBackgroundId::DotField,
+        LiveBackgroundId::PixelValley,
+        LiveBackgroundId::RainyWindow,
+        LiveBackgroundId::Canyon,
+        LiveBackgroundId::Cloudbank,
+        LiveBackgroundId::Frost,
     ] {
         for output in outputs {
             for (level, name) in [(GuardLevel::Full, "full"), (GuardLevel::Half, "half")] {
@@ -130,6 +140,13 @@ fn size_cases() -> Value {
         })
     })
     .collect::<Vec<_>>();
+    let pixel_valley = [(1920, 1080), (1080, 1920), (1366, 768), (1440, 1080)]
+        .iter()
+        .map(|view| {
+            let field = pixel_valley_field_size(*view);
+            json!({ "view": [view.0, view.1], "field": [field.0, field.1] })
+        })
+        .collect::<Vec<_>>();
     let ferrofluid = views
         .iter()
         .flat_map(|view| {
@@ -162,6 +179,7 @@ fn size_cases() -> Value {
         "beamsField": beams,
         "dither": dither,
         "ferrofluid": ferrofluid,
+        "pixelValleyField": pixel_valley,
         "ghostFibersBloom": ghost_fibers,
     })
 }
@@ -190,13 +208,37 @@ fn pass_entry(pass: super::glsl::LivePass, look: &super::looks::LiveLook) -> Val
     entry
 }
 
+/// A step's size as the JS runner reads it: `[w, h]`, `"view"` or `"quarter"`.
+fn step_size(size: StepSize) -> Value {
+    match size {
+        StepSize::Fixed(width, height) => json!([width, height]),
+        StepSize::View => json!("view"),
+        StepSize::Quarter => json!("quarter"),
+    }
+}
+
+/// The steps of a background that keeps pictures between frames, else null.
+fn steps(id: LiveBackgroundId) -> Value {
+    step_plan(id).map_or(Value::Null, |plan| {
+        json!({
+            "steps": plan.steps.iter().map(|step| json!({
+                "pass": step.pass.key(),
+                "size": step_size(step.size),
+                "kept": step.kept,
+                "reads": step.reads,
+            })).collect::<Vec<_>>(),
+            "last": plan.last.key(),
+            "reads": plan.reads,
+        })
+    })
+}
+
 fn render() -> Value {
     json!({
         "_generated": "By crates/videorc-backend/src/live_background/export.rs. Do not edit.",
         "uniformVec4Count": UNIFORM_VEC4_COUNT,
         "baseColor": BASE_COLOR,
         "softMaxShortSide": SOFT_MAX_SHORT_SIDE,
-        "ferrofluidMaxShortSide": FERROFLUID_MAX_SHORT_SIDE,
         "plasmaMaxLightPixels": PLASMA_MAX_LIGHT_PIXELS,
         "beamsFieldScale": BEAMS_FIELD_SCALE,
         "beamsMaxFieldPixels": BEAMS_MAX_FIELD_PIXELS,
@@ -205,7 +247,9 @@ fn render() -> Value {
         "vertex": VERTEX,
         "backgrounds": ALL_LIVE_BACKGROUNDS.iter().map(|id| json!({
             "id": css_id(*id),
-            "soft": is_soft(*id),
+            "maxShortSide": max_short_side(*id),
+            "minHalfShortSide": min_half_short_side(*id),
+            "plan": steps(*id),
             "shaders": passes(*id).iter().map(|pass| (
                 pass.key().to_string(),
                 Value::String(fragment_source(*pass).into_owned()),
@@ -218,6 +262,7 @@ fn render() -> Value {
                 let mut entry = json!({
                     "id": look.id,
                     "rate": look.rate,
+                    "period": look.period,
                     "posterPhase": look.poster_phase,
                     "statics": look.statics,
                 });
@@ -282,6 +327,15 @@ fn uniform_cases() -> Value {
             (1080, 1920),
             (1080, 1920),
             3.0,
+            0.0,
+        ),
+        // Two and a half loops in: the shader gets the half.
+        (
+            LiveBackgroundId::Veils,
+            "cold-veil",
+            (1920, 1080),
+            (1920, 1080),
+            75.0,
             0.0,
         ),
     ];

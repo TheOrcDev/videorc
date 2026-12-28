@@ -861,6 +861,8 @@ pub async fn close(state: &AppState) -> PlaybackStatus {
     if let Some(player) = player {
         // Joining waits for FFmpeg to be reaped: off the async runtime.
         let _ = tokio::task::spawn_blocking(move || drop(player)).await;
+        #[cfg(target_os = "linux")]
+        crate::linux_memory::give_back_soon(state);
     }
     #[cfg(target_os = "macos")]
     {
@@ -1438,6 +1440,36 @@ mod tests {
         assert_eq!(out, [0.0; 4]);
         assert_eq!(shared.audio.lock().unwrap().samples.len(), 4);
         assert_eq!(shared.audio_frames_played.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn closing_a_player_asks_for_its_memory_back() {
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState::new(
+            "test-token".to_string(),
+            1234,
+            events,
+            crate::storage::Database::open_in_memory_for_tests(),
+        );
+        close(&state).await;
+        assert_eq!(crate::linux_memory::requests(&state), 0, "nothing was open");
+
+        let (control, _messages) = mpsc::channel();
+        *state.playback.player.lock().unwrap() = Some(Player {
+            playback_id: "playback-1".to_string(),
+            shared: Arc::new(Shared {
+                status: StdMutex::new(PlaybackStatus::closed(now())),
+                playing: AtomicBool::new(false),
+                muted: AtomicBool::new(false),
+                audio: StdMutex::new(AudioBuffer::default()),
+                audio_frames_played: AtomicU64::new(0),
+            }),
+            control,
+            thread: None,
+        });
+        close(&state).await;
+        assert_eq!(crate::linux_memory::requests(&state), 1);
     }
 
     #[test]

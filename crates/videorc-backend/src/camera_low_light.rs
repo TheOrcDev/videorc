@@ -110,10 +110,24 @@ fn load_prefs(database: &Database) -> anyhow::Result<LowLightPrefs> {
 }
 
 /// The user's choice for this camera (off unless they turned it on).
+/// Checks the camera's current `alternate_id` alias (legacy <-> twin) when no
+/// direct entry exists so low-light settings survive twin plug/unplug.
 pub fn stored_compensation(database: &Database, camera_id: &str) -> anyhow::Result<bool> {
-    Ok(load_prefs(database)?
-        .get(camera_id)
-        .copied()
+    let alias = crate::camera_capture::camera_alternate_id_for(camera_id);
+    stored_compensation_with_alias(database, camera_id, alias.as_deref())
+}
+
+fn stored_compensation_with_alias(
+    database: &Database,
+    camera_id: &str,
+    alternate_id: Option<&str>,
+) -> anyhow::Result<bool> {
+    let prefs = load_prefs(database)?;
+    if let Some(&value) = prefs.get(camera_id) {
+        return Ok(value);
+    }
+    Ok(alternate_id
+        .and_then(|alias| prefs.get(alias).copied())
         .unwrap_or(false))
 }
 
@@ -142,8 +156,23 @@ pub fn save_compensation(
     camera_id: &str,
     compensation: bool,
 ) -> anyhow::Result<()> {
+    let alias = crate::camera_capture::camera_alternate_id_for(camera_id);
+    save_compensation_with_alias(database, camera_id, alias.as_deref(), compensation)
+}
+
+fn save_compensation_with_alias(
+    database: &Database,
+    camera_id: &str,
+    alternate_id: Option<&str>,
+    compensation: bool,
+) -> anyhow::Result<()> {
     let _serialized = PREF_SAVES.lock().unwrap_or_else(PoisonError::into_inner);
-    let prefs = load_prefs(database)?;
+    let mut prefs = load_prefs(database)?;
+    if let Some(alias) = alternate_id
+        && alias != camera_id
+    {
+        prefs.remove(alias);
+    }
     if compensation && !prefs.contains_key(camera_id) && prefs.len() >= CAMERA_LOW_LIGHT_MAX_CAMERAS
     {
         anyhow::bail!(
@@ -547,7 +576,8 @@ pub async fn set(
 pub fn apply_stored_on_open(database: &Database, camera_id: &str) {
     // Unit tests start cameras with made-up dshow names; they must never
     // write to a real camera on the machine running them.
-    if cfg!(test) || crate::camera_capture::parse_windows_dshow_camera_id(camera_id).is_none() {
+    if cfg!(test) || crate::camera_capture::parse_windows_dshow_camera_identity(camera_id).is_none()
+    {
         return;
     }
     request_device_work(
@@ -567,10 +597,11 @@ fn device_control(_camera_id: &str, _write: Option<bool>) -> DeviceLowLight {
 /// Reads or writes the control of the Windows camera `camera_id` names.
 #[cfg(target_os = "windows")]
 fn device_control(camera_id: &str, write: Option<bool>) -> DeviceLowLight {
-    let Some(device_name) = crate::camera_capture::parse_windows_dshow_camera_id(camera_id) else {
+    let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id)
+    else {
         return DeviceLowLight::Unsupported("Not a Windows camera.".to_string());
     };
-    windows_device::control(&device_name, write)
+    windows_device::control(&identity, write)
 }
 
 #[cfg(target_os = "windows")]
@@ -578,6 +609,10 @@ pub(crate) mod windows_device {
     use super::{
         DeviceLowLight, auto_exposure_priority_value, compensation_from_priority,
         ks_get_error_means_unsupported,
+    };
+    use crate::camera_capture::{
+        MediaFoundationCameraEntry, WindowsDshowCameraIdentity, WindowsMfMatchError,
+        select_windows_mf_camera_index_with_owner, windows_in_run_legacy_owner_context,
     };
     use windows::Win32::Media::KernelStreaming::{
         IKsControl, KSIDENTIFIER, KSIDENTIFIER_0, KSIDENTIFIER_0_0,
@@ -588,12 +623,13 @@ pub(crate) mod windows_device {
     use windows::Win32::Media::MediaFoundation::{
         IMFActivate, IMFMediaSource, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-        MF_VERSION, MFCreateAttributes, MFEnumDeviceSources, MFSTARTUP_FULL, MFShutdown, MFStartup,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_VERSION, MFCreateAttributes,
+        MFEnumDeviceSources, MFSTARTUP_FULL, MFShutdown, MFStartup,
     };
     use windows::Win32::System::Com::{
         COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
     };
-    use windows::core::Interface;
+    use windows::core::{GUID, Interface};
 
     /// Uninitializes COM on drop when this thread's initialization succeeded.
     struct ComScope(bool);
@@ -617,21 +653,24 @@ pub(crate) mod windows_device {
         }
     }
 
-    /// Every camera whose DirectShow friendly name is `device_name` (the name
-    /// FFmpeg opens). Two identical cameras share a name; both get the write.
+    /// The camera matching `identity` (by PnP device instance path hash for
+    /// twin ids, or by unambiguous friendly name for legacy ids).
     /// Media Foundation and driver errors are failures worth retrying; a
-    /// camera that is missing or has no such control is unsupported.
-    pub(super) fn control(device_name: &str, write: Option<bool>) -> DeviceLowLight {
-        enumerate_and_control(device_name, write).unwrap_or_else(|device| device)
+    /// camera that is missing, ambiguous, or has no such control is unsupported.
+    pub(super) fn control(
+        identity: &WindowsDshowCameraIdentity,
+        write: Option<bool>,
+    ) -> DeviceLowLight {
+        enumerate_and_control(identity, write).unwrap_or_else(|device| device)
     }
 
     /// The body of [`control`]; `Err` carries the unsupported or failed answer.
     fn enumerate_and_control(
-        device_name: &str,
+        identity: &WindowsDshowCameraIdentity,
         write: Option<bool>,
     ) -> Result<DeviceLowLight, DeviceLowLight> {
         let failed = DeviceLowLight::Failed;
-        let cameras = MatchingCameras::open(device_name).map_err(|error| match error {
+        let cameras = MatchingCameras::open(identity).map_err(|error| match error {
             CameraLookupError::NotConnected(reason) => DeviceLowLight::Unsupported(reason),
             CameraLookupError::Failed(reason) => failed(reason),
         })?;
@@ -680,9 +719,12 @@ pub(crate) mod windows_device {
     }
 
     impl MatchingCameras {
-        /// Enumerates the video capture devices and keeps those named
-        /// `device_name`. Two identical cameras share a name; both are kept.
-        pub(crate) fn open(device_name: &str) -> Result<Self, CameraLookupError> {
+        /// Enumerates the video capture devices and keeps the unique match for
+        /// `identity`: by symbolic-link PnP instance path hash for twin ids, or
+        /// by unambiguous friendly name for legacy ids (plan 279 M1).
+        pub(crate) fn open(
+            identity: &WindowsDshowCameraIdentity,
+        ) -> Result<Self, CameraLookupError> {
             let failed = CameraLookupError::Failed;
             let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let com = ComScope(com.is_ok());
@@ -706,47 +748,59 @@ pub(crate) mod windows_device {
             let mut count = 0;
             unsafe { MFEnumDeviceSources(&attributes, &mut activates, &mut count) }
                 .map_err(|error| failed(format!("Camera enumeration failed: {error}")))?;
-            let mut matches = Vec::new();
+            let mut owned: Vec<Option<IMFActivate>> = Vec::with_capacity(count as usize);
+            let mut entries: Vec<MediaFoundationCameraEntry> = Vec::with_capacity(count as usize);
             for index in 0..count {
                 // Reading takes ownership, so every activate is released.
-                if let Some(activate) = unsafe { activates.add(index as usize).read() }
-                    && friendly_name(&activate).as_deref() == Some(device_name)
-                {
-                    matches.push(activate);
+                if let Some(activate) = unsafe { activates.add(index as usize).read() } {
+                    let friendly_name = mf_string(&activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+                        .unwrap_or_default();
+                    let symbolic_link = mf_string(
+                        &activate,
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                    );
+                    entries.push(MediaFoundationCameraEntry {
+                        friendly_name,
+                        symbolic_link,
+                    });
+                    owned.push(Some(activate));
                 }
             }
             unsafe { CoTaskMemFree(Some(activates.cast())) };
 
-            if matches.is_empty() {
-                return Err(CameraLookupError::NotConnected(format!(
-                    "No camera named `{device_name}` is connected."
-                )));
-            }
+            let owner_ctx = windows_in_run_legacy_owner_context(&identity.friendly_name);
+            let matched_index = select_windows_mf_camera_index_with_owner(
+                identity, &entries, &owner_ctx,
+            )
+            .map_err(|error| match error {
+                WindowsMfMatchError::NotConnected(reason)
+                | WindowsMfMatchError::Ambiguous(reason) => CameraLookupError::NotConnected(reason),
+            })?;
+            let matched = owned
+                .get_mut(matched_index)
+                .and_then(Option::take)
+                .ok_or_else(|| {
+                    CameraLookupError::NotConnected(format!(
+                        "No camera named `{}` is connected.",
+                        identity.friendly_name
+                    ))
+                })?;
             Ok(Self {
-                activates: matches,
+                activates: vec![matched],
                 _media_foundation: media_foundation,
                 _com: com,
             })
         }
     }
 
-    /// The camera's friendly name, the one DirectShow (and FFmpeg) shows.
-    fn friendly_name(activate: &IMFActivate) -> Option<String> {
-        let len =
-            unsafe { activate.GetStringLength(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) }.ok()?;
+    fn mf_string(activate: &IMFActivate, key: &GUID) -> Option<String> {
+        let len = unsafe { activate.GetStringLength(key) }.ok()?;
         let mut buffer = vec![0u16; len as usize + 1];
         let mut written = 0;
-        unsafe {
-            activate.GetString(
-                &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
-                &mut buffer,
-                Some(&mut written),
-            )
-        }
-        .ok()?;
-        let name = String::from_utf16_lossy(&buffer[..written as usize]);
-        let name = name.trim();
-        (!name.is_empty()).then(|| name.to_string())
+        unsafe { activate.GetString(key, &mut buffer, Some(&mut written)) }.ok()?;
+        let value = String::from_utf16_lossy(&buffer[..written as usize]);
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
     }
 
     /// Reads one camera's control and writes it when `write` differs.
@@ -1444,5 +1498,47 @@ mod tests {
         // An AVFoundation or V4L2 id has no dshow name; the Windows path
         // refuses it and other platforms refuse every id.
         assert!(!read_device("camera:avfoundation:0").supported());
+    }
+
+    #[test]
+    fn low_light_matches_each_windows_twin_camera_by_its_instance_path() {
+        use crate::camera_capture::{
+            MediaFoundationCameraEntry, parse_windows_dshow_camera_identity,
+            select_windows_mf_camera_index, windows_cameras_from_media_foundation,
+        };
+
+        let entries = vec![
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(
+                    r"\\?\USB#VID_046D&PID_0892&MI_00#6&2800B706&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL"
+                        .to_string(),
+                ),
+            },
+            MediaFoundationCameraEntry {
+                friendly_name: "USB Camera".to_string(),
+                symbolic_link: Some(
+                    r"\\?\USB#VID_046D&PID_0892&MI_00#6&3A11C902&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\GLOBAL"
+                        .to_string(),
+                ),
+            },
+        ];
+        let devices = windows_cameras_from_media_foundation(entries.clone());
+        let twin_1 = parse_windows_dshow_camera_identity(&devices[0].id).unwrap();
+        let twin_2 = parse_windows_dshow_camera_identity(&devices[1].id).unwrap();
+        assert_eq!(select_windows_mf_camera_index(&twin_1, &entries), Ok(0));
+        assert_eq!(select_windows_mf_camera_index(&twin_2, &entries), Ok(1));
+
+        // Low-light setting saved under the legacy id follows twin 1 via its
+        // alternate_id without leaking onto twin 2, and turning twin 1 off
+        // clears the legacy alias too.
+        let database = Database::open_in_memory_for_tests();
+        let legacy = crate::camera_capture::windows_dshow_camera_device_id("USB Camera");
+        save_compensation_with_alias(&database, &legacy, Some(&devices[0].id), true).unwrap();
+        assert!(stored_compensation_with_alias(&database, &devices[0].id, Some(&legacy)).unwrap());
+        assert!(!stored_compensation_with_alias(&database, &devices[1].id, None).unwrap());
+        save_compensation_with_alias(&database, &devices[0].id, Some(&legacy), false).unwrap();
+        assert!(!stored_compensation_with_alias(&database, &devices[0].id, Some(&legacy)).unwrap());
+        assert!(!stored_compensation_with_alias(&database, &legacy, Some(&devices[0].id)).unwrap());
     }
 }

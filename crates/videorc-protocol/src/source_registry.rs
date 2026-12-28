@@ -66,6 +66,8 @@ pub enum SourceConsumerReason {
     Recording,
     Streaming,
     Diagnostics,
+    /// Kept open by the ready list, off air (plan 279 M2b).
+    Ready,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

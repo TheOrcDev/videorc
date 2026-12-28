@@ -412,6 +412,7 @@ mod tests {
             }),
             window_title: Some("Design".into()),
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             only_known_display: None,
             id: id.into(),

@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EventEmitter, KeyboardButton, Window, div, prelude::*,
@@ -223,6 +224,8 @@ pub struct Transport {
     /// Go Live's checks running (`goLiveConfirmationPending`): Go Live reads
     /// "Checking…" and Record waits (P150).
     go_live_pending: Entity<Mirror<bool>>,
+    /// Record was pressed here and its start has not answered yet.
+    record_pressed: bool,
     /// Audit U20: the reason the docked Preview's empty state says now; the
     /// line under the buttons leaves out that same reason (Record keeps it
     /// on its hover and focus).
@@ -251,6 +254,7 @@ impl Transport {
             controls,
             talk_show,
             go_live_pending,
+            record_pressed: false,
             reason_in_preview: None,
         }
     }
@@ -281,7 +285,12 @@ impl Transport {
             }
             return TransportView::from_snapshot(&snapshot, &gates, true);
         }
-        self.controls.read(cx).value().transport.clone()
+        let view = self.controls.read(cx).value().transport.clone();
+        if self.record_pressed {
+            view.with_record_pressed()
+        } else {
+            view
+        }
     }
 
     pub fn talk_show(&self, cx: &gpui::App) -> TalkShowRoomView {
@@ -296,12 +305,31 @@ impl Transport {
 
     /// Starts a recording. The log line names what pressed Record, so a
     /// recording nobody meant to start says where it came from (#2512 item 2).
-    pub fn record(&self, origin: RecordOrigin) {
+    ///
+    /// The button answers the press before the Studio does (W259): on a busy
+    /// computer the start itself can take seconds to begin, and a Record that
+    /// still reads idle looks like a press that was lost.
+    pub fn record(&mut self, origin: RecordOrigin, cx: &mut Context<Self>) {
+        if self.record_pressed {
+            return;
+        }
+        let pressed = Instant::now();
         let studio = self.studio.clone();
-        self.runtime.spawn(async move {
-            let outcome = studio.start_recording().await;
+        let start = self.runtime.spawn(async move {
+            let outcome = studio.record_pressed(pressed).await;
             eprintln!("[videorc-app] Record: {outcome:?} (from {origin})");
         });
+        self.record_pressed = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // However it ended, a panic included, the button is free again.
+            let _ = start.await;
+            let _ = this.update(cx, |this, cx| {
+                this.record_pressed = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn go_live(&self) {
@@ -402,13 +430,13 @@ impl Transport {
                     .tooltip(reason.clone())
                     .accessibility_description(reason)
             })
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 if stops_cloud {
                     this.stop_cloud_recording();
                 } else if stops {
                     this.stop(StopOrigin::Button);
                 } else {
-                    this.record(RecordOrigin::of_click(event));
+                    this.record(RecordOrigin::of_click(event), cx);
                 }
             }));
         let mut buttons = div()
@@ -736,6 +764,40 @@ mod tests {
         let face = RecordFace::of(&view, None);
         assert_eq!(face.label, "Record");
         assert!(face.shortcut && face.lit && face.disabled && !face.stops);
+    }
+
+    /// W259: on a busy computer the button read "Record", idle, for seconds
+    /// after the press.
+    #[gpui::test]
+    fn record_is_lit_from_the_press_until_its_start_answered(cx: &mut gpui::TestAppContext) {
+        // Runs nothing by itself, so the start stays on its way.
+        let runtime = crate::test_backend::runtime();
+        let transport = {
+            let _entered = runtime.enter();
+            let (_state, studio) = crate::test_backend::studio_alone();
+            let handle = runtime.handle().clone();
+            cx.update(|cx| {
+                let controls = crate::app::bridge::mirror(cx, studio.watch(), SessionControls::of);
+                let talk_show = crate::app::bridge::mirror(cx, studio.cloud(), talk_show_of);
+                cx.new(|cx| Transport::new(studio, handle, controls, talk_show, cx))
+            })
+        };
+        let face = |cx: &mut gpui::TestAppContext| {
+            transport.read_with(cx, |transport, cx| {
+                RecordFace::of(&transport.view(cx), None)
+            })
+        };
+        assert!(!face(cx).lit);
+        transport.update(cx, |transport, cx| {
+            transport.record(RecordOrigin::Space, cx);
+        });
+        let pressed = face(cx);
+        assert!(pressed.lit && pressed.disabled && !pressed.stops);
+        assert_eq!(pressed.label, "Record");
+        // The start ends without a session (here its runtime goes away).
+        drop(runtime);
+        cx.run_until_parked();
+        assert!(!face(cx).lit, "Record is free again");
     }
 
     #[test]

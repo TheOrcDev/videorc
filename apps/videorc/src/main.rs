@@ -53,6 +53,7 @@ macro_rules! secondary {
 
 mod app;
 mod blind_spots;
+mod cameras;
 mod focus_zoom;
 mod platform;
 mod point;
@@ -286,6 +287,23 @@ fn main() -> Result<()> {
                 "[videorc-app] previous app crash recorded at {}: {}",
                 crash.at,
                 videorc_app_core::app_crash_log::describe_app_crash_record(crash)
+            ),
+        );
+    }
+    // W118: an update the installer could not finish says so, once. Only the
+    // installed app reads it, never a development run on the same computer.
+    #[cfg(target_os = "windows")]
+    let failed_update = app::update_feed::installed_version()
+        .and_then(|current| platform::windows::take_failed_update(&current));
+    #[cfg(target_os = "macos")]
+    let failed_update = app::update_feed::take_failed_update(&paths.user_data_dir);
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    if let Some(failed) = &failed_update {
+        logger.log(
+            Level::Warn,
+            &format!(
+                "[updater] {} was not installed, {} kept: {:?}",
+                failed.version, failed.current, failed.because
             ),
         );
     }
@@ -706,6 +724,9 @@ fn main() -> Result<()> {
     // Taken by the quit: the shutdown handshake runs once.
     let supervisor = Rc::new(RefCell::new(Some(supervisor)));
     let quit_supervisor = supervisor.clone();
+    // What the quit sent and Linux still waits for, after its windows closed.
+    let sent_at_quit = Rc::new(RefCell::new(app::undo::Sent::default()));
+    let quit_sent = sent_at_quit.clone();
     let runtime_handle = runtime.handle().clone();
     let core_handle = runtime.handle().clone();
     let quit_after = args.quit_after;
@@ -845,6 +866,10 @@ fn main() -> Result<()> {
             )
         });
         notices.update(cx, |hub, cx| hub.attach_library(library.notices(), cx));
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        if let Some(failed) = &failed_update {
+            notices.update(cx, |hub, cx| hub.update_not_installed(failed, cx));
+        }
         cx.set_global(screens::notifications::Shared(notices.clone()));
 
         // Hide from stream: content protection and the capture filter's
@@ -898,6 +923,8 @@ fn main() -> Result<()> {
         focus_zoom::install(studio.clone(), &core_handle, cx);
         // Point (plan 274): the backend holds it; the control follows.
         point::install(studio.clone(), &core_handle, cx);
+        // Several cameras (plan 279): the strip and Sources' ready list.
+        cameras::install(studio.clone(), &core_handle, cx);
         // Blind spots (plan 283): what the camera covers, outlined on the
         // real screen while recording or live.
         blind_spots::install(
@@ -930,6 +957,9 @@ fn main() -> Result<()> {
         // here, on the main thread, as Electron's `before-quit` holds the
         // quit until the backend confirms.
         cx.on_app_quit(move |cx| {
+            // A removal still waiting for its Undo goes out while the
+            // backend can take it; the answer is waited for without windows.
+            let sent = app::undo::send_waiting(cx);
             // The ring light's panel goes at once, before anything slower.
             ring_light::quit(cx);
             blind_spots::quit(cx);
@@ -949,7 +979,10 @@ fn main() -> Result<()> {
             // `removeStatusItem:`, which would forget its ⌘-drag position
             // (plan 265).
             sleep::release(&quit_guard);
-            if !cfg!(target_os = "linux") {
+            if cfg!(target_os = "linux") {
+                *quit_sent.borrow_mut() = sent;
+            } else {
+                sent.wait(&runtime_handle);
                 let backend_stopped = stop_backend(&quit_supervisor, &runtime_handle);
                 quit_instance.borrow_mut().take();
                 quit_permissions.relaunch_if_requested();
@@ -1753,6 +1786,7 @@ fn main() -> Result<()> {
     // Where the platform's run loop returns (not on macOS, which exits from
     // `terminate:`), stop the backend if the quit hook didn't.
     sleep::release(&sleep_guard);
+    sent_at_quit.take().wait(runtime.handle());
     let backend_stopped = stop_backend(&supervisor, runtime.handle());
     instance.borrow_mut().take();
     permissions_after_run.relaunch_if_requested();
@@ -1831,6 +1865,8 @@ fn backend_events() -> Vec<&'static str> {
         .chain(point::EVENTS)
         // Plan 283: what the camera covers, as it changes.
         .chain(blind_spots::EVENTS)
+        // Plan 279: the ready cameras, as they change.
+        .chain(cameras::EVENTS)
         // The Videorc account and its plan (S1.6f).
         .chain(videorc_app_core::accounts::EVENTS)
         // The notification bell's own reads (a failed YouTube thumbnail,

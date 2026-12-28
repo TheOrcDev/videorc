@@ -88,6 +88,8 @@ pub mod camera_background_migration;
 pub mod camera_background_view;
 pub mod camera_frame_rate;
 pub mod camera_low_light;
+pub mod camera_sync;
+pub mod cameras;
 pub mod captions_readiness;
 pub mod capture_config;
 pub mod chat_commands_store;
@@ -196,10 +198,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, broadcast, watch};
 use videorc_protocol::streaming::StreamingSettings;
 use videorc_protocol::{
-    ClipMarkedEvent, OutputSettings, PreviewScreenStartParams, PreviewScreenState,
-    RecordingFinalizationEvent, RecordingState, RecordingStatus, ReplaySaveFailedEvent,
-    ReplaySavedEvent, ReplayStateEvent, SessionDetailListParams, SessionListParams, SessionPurpose,
-    SessionStopParams, SourceSelection, StartSessionParams, VideoSettings,
+    ClipMarkedEvent, LayoutSettings, OutputSettings, PreviewScreenStartParams, PreviewScreenState,
+    PreviewScreenStatus, RecordingFinalizationEvent, RecordingState, RecordingStatus,
+    ReplaySaveFailedEvent, ReplaySavedEvent, ReplayStateEvent, SessionDetailListParams,
+    SessionListParams, SessionPurpose, SessionStopParams, SourceSelection, StartSessionParams,
+    VideoSettings,
 };
 
 use videorc_protocol::ui_settings::{UiSettingsGetParams, UiSettingsSnapshot};
@@ -638,6 +641,9 @@ pub struct SmokeSceneBannersParitySeed {
     /// Seed 10 background slots and open the "Replace which background?"
     /// dialog on ImagesPanel without blocking on the OS file picker (P588).
     pub open_replace_background: Option<bool>,
+    /// Plan 279: the scene's sources, for a scene with several cameras before
+    /// a backend builds one.
+    pub sources: Option<Vec<videorc_protocol::SceneSource>>,
 }
 
 /// Everything the Studio knows, as one value. The other areas add their
@@ -1097,6 +1103,8 @@ struct Inner {
     performance: performance_check::PerformanceView,
     /// S1.6b part 4c-2: the vertical stream's live sends.
     vertical_leg: vertical_leg::VerticalLeg,
+    /// The backend was last told that the camera is off.
+    ready_cameras_off: bool,
 }
 
 /// [`Studio::declare_protected_windows`]'s request.
@@ -1119,6 +1127,11 @@ struct Exclusion {
     /// The sources and video the current session's screen capture started
     /// with (`None` when it captures no screen or window).
     session_capture: Option<(SourceSelection, VideoSettings)>,
+    /// W162: the current session records the screen to its own file, whatever
+    /// its scene shows.
+    session_screen_file: bool,
+    /// The current session has a vertical stream beside its program.
+    session_vertical_leg: bool,
     /// The current session's video, whatever it captures (plan 263 R3): a
     /// screen it switches to mid-session runs at it.
     session_video: Option<VideoSettings>,
@@ -1217,6 +1230,7 @@ impl Inner {
             ));
         }
         let (_, studio, families) = self.views.clone().expect("set above");
+        let studio = studio.with_camera_aliases_resolved(&self.sources.devices.devices);
         SettingsView {
             hydrated: self.settings.hydrated(),
             revision: self.settings.revision(),
@@ -1228,6 +1242,13 @@ impl Inner {
             families,
             pending: self.journal.keys().into_iter().collect(),
         }
+    }
+
+    /// The Studio's settings with every linked twin camera's `alternate_id`
+    /// pair resolved read-only in `cameraBackgrounds` and `cameraLooks`.
+    pub(super) fn aligned_studio_settings(&self) -> StudioSettings {
+        StudioSettings::load(self.settings.get(keys::SETTINGS))
+            .with_camera_aliases_resolved(&self.sources.devices.devices)
     }
 
     /// The start's vertical leg (`buildSimulcastParams`): the 9:16 layout of
@@ -1247,7 +1268,10 @@ impl Inner {
             camera_background::camera_output_layout(
                 &view.capture_doc["layout"],
                 view.capture.sources.camera_id.as_deref(),
+                view.capture.camera_name.as_deref(),
+                view.capture.camera_in_close_up,
                 &view.studio,
+                &self.sources.devices.devices,
             ),
         );
         let scene_on_stream = self
@@ -1255,7 +1279,19 @@ impl Inner {
             .on_stream
             .clone()
             .and_then(|id| self.stored_scene(&id));
-        vertical_stream::start_simulcast(&session, scene_on_stream.as_ref())
+        let mut leg = vertical_stream::start_simulcast(&session, scene_on_stream.as_ref())?;
+        let others = self.other_cameras_of(
+            &leg["layout"],
+            &view.capture_doc["sources"],
+            scene_on_stream.as_ref(),
+        );
+        leg["layout"] = crate::cameras::options::with_camera_looks(
+            &leg["layout"],
+            &others,
+            &view.studio,
+            &self.sources.devices.devices,
+        );
+        Some(leg)
     }
 
     /// Stages `writes` (S3.0d): refused as a whole before the snapshot is in
@@ -1350,6 +1386,49 @@ fn captures_screen(sources: &SourceSelection) -> bool {
     sources.screen_id.is_some() || sources.window_id.is_some()
 }
 
+/// Screen is Off, or the scene in use hides it: no capture runs for it while
+/// nothing records.
+fn screen_is_put_away(config: &Value) -> bool {
+    config["sources"]["captureOff"] == Value::Bool(true)
+        || crate::scenes::v2::layout_hides_screen(&config["layout"])
+}
+
+/// No output of this start draws the screen, because its scene hides it. A
+/// separate Screen file still records it.
+fn session_hides_screen(params: &StartSessionParams) -> bool {
+    let layout = |layout: &LayoutSettings| serde_json::to_value(layout).unwrap_or(Value::Null);
+    !records_screen_file(params)
+        && crate::scenes::v2::layout_hides_screen(&layout(&params.layout))
+        && params
+            .simulcast
+            .as_ref()
+            .is_none_or(|leg| !crate::scenes::v2::layout_draws_screen(&layout(&leg.layout)))
+}
+
+fn records_screen_file(params: &StartSessionParams) -> bool {
+    params
+        .output
+        .separate_source_recordings
+        .as_ref()
+        .is_some_and(|separate| separate.enabled)
+}
+
+/// Whether the session's scene hides the screen in every output it has, so its
+/// capture ended with the switch to that scene.
+fn session_put_screen_away(inner: &Inner) -> bool {
+    let vertical_shows_it = || {
+        inner
+            .scenes
+            .on_stream
+            .as_deref()
+            .and_then(|id| inner.stored_scene(id))
+            .is_some_and(|scene| crate::scenes::v2::layout_draws_screen(&scene.vertical))
+    };
+    crate::scenes::v2::layout_hides_screen(&inner.capture.config["layout"])
+        && !inner.exclusion.session_screen_file
+        && !(inner.exclusion.session_vertical_leg && vertical_shows_it())
+}
+
 /// The driver. See the module docs.
 pub struct Studio<B: StudioBackend> {
     backend: Arc<B>,
@@ -1388,11 +1467,22 @@ pub struct Studio<B: StudioBackend> {
     /// `exclusion_lock`) before any screen start: a late stop never ends the
     /// capture that On or a recording started after it.
     screen_stop_lock: tokio::sync::Mutex<()>,
+    /// W162: held from a screen's Show or Hide until its scene landed, and
+    /// while a start reads what it sends.
+    screen_visibility_lock: tokio::sync::Mutex<()>,
+    /// W133: held while a Show opens the screen's capture, before
+    /// `screen_visibility_lock`. A start waits for it; a Hide never does.
+    screen_show_lock: tokio::sync::Mutex<()>,
     /// The same for [`PROTECTED_WINDOWS_METHOD`], which never waits for a
     /// filter.
     protected_windows_lock: tokio::sync::Mutex<()>,
     /// Idle camera requests run in order, each reading the newest pick.
     camera_pick_lock: tokio::sync::Mutex<()>,
+    /// Plan 279: cuts in the order they were pressed. Its own lock: a camera
+    /// that is opening holds the one above for seconds.
+    camera_cut_lock: tokio::sync::Mutex<()>,
+    /// Plan 279: ready lists, each built and sent before the next.
+    ready_list_lock: tokio::sync::Mutex<()>,
     /// Hide screen and Show screen go out in the order they were pressed.
     screen_privacy_presses: screen_privacy_press::ScreenPrivacyPresses,
     /// One settings batch in flight at a time.
@@ -1587,6 +1677,7 @@ impl<B: StudioBackend> Studio<B> {
             banners_revision: 0,
             performance: Default::default(),
             vertical_leg: vertical_leg::VerticalLeg::default(),
+            ready_cameras_off: false,
         };
         // Writes a previous run journaled wait in the cache until the
         // snapshot is in; then they are sent.
@@ -1643,8 +1734,12 @@ impl<B: StudioBackend> Studio<B> {
             stop_lock: tokio::sync::Mutex::new(()),
             exclusion_lock: tokio::sync::Mutex::new(()),
             screen_stop_lock: tokio::sync::Mutex::new(()),
+            screen_visibility_lock: tokio::sync::Mutex::new(()),
+            screen_show_lock: tokio::sync::Mutex::new(()),
             protected_windows_lock: tokio::sync::Mutex::new(()),
             camera_pick_lock: tokio::sync::Mutex::new(()),
+            camera_cut_lock: tokio::sync::Mutex::new(()),
+            ready_list_lock: tokio::sync::Mutex::new(()),
             screen_privacy_presses: Default::default(),
             settings_flush: tokio::sync::Mutex::new(()),
             settings_retry: Notify::new(),
@@ -1702,6 +1797,14 @@ impl<B: StudioBackend> Studio<B> {
     }
 
     /// The state, as it changes.
+    ///
+    /// Make the receiver before the first look at the state, and before the
+    /// task that waits on it: this one, [`Self::cloud`]'s and every other. A
+    /// receiver counts all that came before it as seen. Made inside
+    /// `cx.spawn(async move …)`, it misses what changes between the first look
+    /// and the task's first turn, and with nothing after that the screen keeps
+    /// showing what was (seen as an endless "Starting Videorc…", #3474). A task
+    /// that looks first and waits then is fine as it is.
     pub fn watch(&self) -> watch::Receiver<StudioSnapshot> {
         self.snapshot.subscribe()
     }
@@ -1948,6 +2051,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.connection = Connection::Connected {
                         pid: connection.pid,
                     };
+                    inner.scenes.switch.follow_backend(connection.pid);
                     inner.bootstrapped = false;
                     // #2786: this backend's bootstrap reconciles again.
                     inner.sources.working_sources_reconciled = false;
@@ -2034,7 +2138,7 @@ impl<B: StudioBackend> Studio<B> {
                 }
             }
             BackendEvent::SceneChanged(scene) => {
-                self.lock().sources.set_scene(*scene);
+                self.lock().land_scene(*scene);
                 self.publish();
             }
             BackendEvent::DevicesChanged(devices) => {
@@ -2103,6 +2207,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.sources.forget_devices();
                     inner.srt_input.forget();
                     inner.models.forget();
+                    inner.clips.forget_backend();
                 }
                 self.forget_remote_connection();
                 self.agent_lock().forget_connection();
@@ -2170,6 +2275,12 @@ impl<B: StudioBackend> Studio<B> {
             // Plan 268: the countdown ended on a scene; it goes on stream.
             BackendEvent::Untyped { event, payload } if event == countdown::FINISHED_EVENT => {
                 self.countdown_finished(&payload);
+            }
+            // Plan 279 M8: Clips stay off while a Sync check runs.
+            BackendEvent::Untyped { event, payload }
+                if event == crate::cameras::sync::CHECK_CHANGED_EVENT =>
+            {
+                self.sync_check_changed(&payload);
             }
             // A takeover went on air or ended: its microphone mute follows.
             BackendEvent::Untyped { event, payload }
@@ -2426,10 +2537,6 @@ impl<B: StudioBackend> Studio<B> {
                 Ok(devices) => inner.sources.set_devices(devices),
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
-            match scene {
-                Ok(scene) => inner.sources.set_scene(scene),
-                Err(error) => self.note_error(&mut inner, "scene.get", &error),
-            }
             match settings {
                 Ok(snapshot) => {
                     let pending = inner.journal.keys();
@@ -2442,6 +2549,11 @@ impl<B: StudioBackend> Studio<B> {
                         self.schedule_settings_retry(&mut inner);
                     }
                 }
+            }
+            // After the settings: they say by which ids the app knows the cameras.
+            match scene {
+                Ok(scene) => inner.land_scene(scene),
+                Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             match status {
                 Ok(status) => {
@@ -2846,7 +2958,7 @@ impl<B: StudioBackend> Studio<B> {
                 Err(error) => self.note_error(&mut inner, "devices.list", &error),
             }
             match scene {
-                Ok(scene) => inner.sources.set_scene(scene),
+                Ok(scene) => inner.land_scene(scene),
                 Err(error) => self.note_error(&mut inner, "scene.get", &error),
             }
             effects
@@ -2873,7 +2985,7 @@ impl<B: StudioBackend> Studio<B> {
         let result = {
             let mut inner = self.lock();
             let devices = devices.map(|devices| inner.sources.set_devices(devices));
-            let scene = scene.map(|scene| inner.sources.set_scene(scene));
+            let scene = scene.map(|scene| inner.land_scene(scene));
             if let Err(error) = &devices {
                 self.note_error(&mut inner, "devices.list", error);
             }
@@ -2918,6 +3030,29 @@ impl<B: StudioBackend> Studio<B> {
     /// a local session then.
     pub async fn start_recording(&self) -> StartOutcome {
         self.start_recording_shown(false).await
+    }
+
+    /// [`Self::start_recording`] for a press of the Studio's Record button
+    /// or Space at `pressed`: the latency clock and the request's
+    /// `requestedAtMs` count from the press itself (W259).
+    pub async fn record_pressed(&self, pressed: Instant) -> StartOutcome {
+        if !self.talk_show_room_open() {
+            let ago = u64::try_from(pressed.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.lock().latency.mark(
+                LatencyKind::Start,
+                latency::LatencyOrigin::Click,
+                pressed,
+                epoch_ms().saturating_sub(ago),
+            );
+        }
+        let outcome = self.start_recording().await;
+        if matches!(
+            outcome,
+            StartOutcome::Refused { .. } | StartOutcome::Cancelled
+        ) {
+            self.lock().latency.forget_start_click();
+        }
+        outcome
     }
 
     /// [`Self::start_recording`] for a caller that shows a refusal in its
@@ -3164,6 +3299,7 @@ impl<B: StudioBackend> Studio<B> {
         drop(scene_hold);
         drop(clear);
         answer.send_replace(Some(outcome.clone()));
+        self.settle_screen_after_start(&outcome).await;
         outcome
     }
 
@@ -3176,7 +3312,12 @@ impl<B: StudioBackend> Studio<B> {
         let asked_from = tokio::time::Instant::now();
         let ended = async {
             loop {
-                let message = match self.backend.session_start_ready().await {
+                // This start is somebody's press: a performance check that
+                // runs makes way.
+                let pressed = videorc_protocol::SessionStartReadyParams {
+                    start_pressed: true,
+                };
+                let message = match self.backend.session_start_ready(pressed).await {
                     Ok(answer) if !answer.ready => answer.message,
                     // Ended, or a backend that can't say: the start's own
                     // answer tells the rest.
@@ -3293,6 +3434,10 @@ impl<B: StudioBackend> Studio<B> {
             self.publish();
             return StartOutcome::Cancelled;
         }
+        // W162: a Show or Hide on its way is in the request; a later one is
+        // refused, so what the request says is what this start captures.
+        drop(self.screen_show_lock.lock().await);
+        let screen_settled = self.screen_visibility_lock.lock().await;
         let (params, start_sources) = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3325,6 +3470,8 @@ impl<B: StudioBackend> Studio<B> {
             });
             // Plan 231 D4 (S1.6b part 4c-2): the vertical stream starts on
             // the 9:16 layout of the scene on stream.
+            inner.vertical_leg.cameras = None;
+            inner.note_second_camera(intent.stream);
             let simulcast = inner
                 .start_simulcast(
                     &view,
@@ -3347,30 +3494,46 @@ impl<B: StudioBackend> Studio<B> {
                     },
                 );
             (
-                build_start_params(&view.capture, &view.studio, intent, streaming).map(
-                    |mut params| {
-                        // Go Live's settled output: the recording rides the
-                        // stream's one encode, or the stepped-down profile.
-                        if let Some(video) = output_video {
-                            params.output.video = video;
-                        }
-                        params.requested_at_ms = Some(requested_at_ms);
-                        params.scene = scene;
-                        params.simulcast = simulcast;
-                        // Electron's replayArmed: the replacement session
-                        // carries the ring when Record or Go Live takes over
-                        // from buffer-only capture. The saved switch alone
-                        // must not rearm a ring that failed or was disarmed.
-                        params.replay = inner
-                            .clips
-                            .session_replay_params(view.capture.replay_buffer.explicit);
-                        params
-                    },
-                ),
+                build_start_params(
+                    &view.capture,
+                    &view.studio,
+                    &inner.sources.devices.devices,
+                    intent,
+                    streaming,
+                )
+                .map(|mut params| {
+                    crate::cameras::ids::say_off_at_start(
+                        &mut params.layout,
+                        &view.capture.sources,
+                        &inner.sources.devices.devices,
+                        &view.studio,
+                    );
+                    // Go Live's settled output: the recording rides the
+                    // stream's one encode, or the stepped-down profile.
+                    if let Some(video) = output_video {
+                        params.output.video = video;
+                    }
+                    params.requested_at_ms = Some(requested_at_ms);
+                    params.scene = scene;
+                    // The session's sources serve both streams.
+                    if let Some(leg) = &simulcast {
+                        inner.add_vertical_cameras(&mut params.sources, &params.layout, leg);
+                    }
+                    params.simulcast = simulcast;
+                    // Electron's replayArmed: the replacement session
+                    // carries the ring when Record or Go Live takes over
+                    // from buffer-only capture. The saved switch alone
+                    // must not rearm a ring that failed or was disarmed.
+                    params.replay = inner
+                        .clips
+                        .session_replay_params(view.capture.replay_buffer.explicit);
+                    params
+                }),
                 // `sessionCaptureConfig.sources`: what the window rebind reads.
                 view.capture_doc["sources"].clone(),
             )
         };
+        drop(screen_settled);
         if let Some(message) = still_finishing {
             return self.refuse_start(message, shown);
         }
@@ -3391,8 +3554,7 @@ impl<B: StudioBackend> Studio<B> {
         if let Some(window_id) = self.rebind_window_before_start(&start_sources).await {
             params.sources.window_id = Some(window_id);
         }
-        self.prepare_session_capture(&params.sources, &params.output.video)
-            .await;
+        self.prepare_session_capture(&params).await;
         if self.lock().session.stop_pending() {
             self.lock().session.abandon_start();
             self.publish();
@@ -3595,10 +3757,10 @@ impl<B: StudioBackend> Studio<B> {
                 phase,
                 SessionPhase::Starting | SessionPhase::Recording | SessionPhase::Live
             );
-            // The status that the capture ended comes a moment after Off: a
-            // "live" from before it must not start the capture again.
-            let off = !session_holds_captures
-                && inner.capture.config["sources"]["captureOff"] == Value::Bool(true);
+            // The status that the capture ended comes a moment after Off (or
+            // after the scene hid the screen): a "live" from before it must
+            // not start the capture again.
+            let off = !session_holds_captures && screen_is_put_away(&inner.capture.config);
             let running = running.filter(|_| !off);
             let Some(params) = running_screen_params(&inner, running.as_ref(), in_session && !off)
             else {
@@ -3623,13 +3785,19 @@ impl<B: StudioBackend> Studio<B> {
     /// capture is built with the list, so a hidden window is out of the
     /// first frame. An already running capture of the same source is reused
     /// (and takes a changed list in place).
-    async fn prepare_session_capture(&self, sources: &SourceSelection, video: &VideoSettings) {
+    ///
+    /// W162: nothing opens for a screen the scene hides. A scene change in
+    /// the session starts it when a scene shows it.
+    async fn prepare_session_capture(&self, params: &StartSessionParams) {
+        let (sources, video) = (&params.sources, &params.output.video);
         let _one_at_a_time = self.exclusion_lock.lock().await;
         drop(self.screen_stop_lock.lock().await);
         let request = {
             let mut inner = self.lock();
             inner.exclusion.session_video = Some(video.clone());
-            if !captures_screen(sources) {
+            inner.exclusion.session_screen_file = records_screen_file(params);
+            inner.exclusion.session_vertical_leg = params.simulcast.is_some();
+            if !captures_screen(sources) || session_hides_screen(params) {
                 inner.exclusion.session_capture = None;
                 return;
             }
@@ -3654,6 +3822,8 @@ impl<B: StudioBackend> Studio<B> {
     /// list). The idle scene reload (`scene.load_from_capture_config`) draws
     /// the new scene but starts no capture, so without this the preview kept
     /// showing the screen captured before the pick. Off ends the capture.
+    /// So does a scene that hides its screen (W162), and showing it starts the
+    /// same screen again.
     /// Nothing is sent for a layout that draws no screen: the running capture
     /// is left alone for the switch back (plan 231 D18). An already running
     /// capture of the same source is reused.
@@ -3704,9 +3874,9 @@ impl<B: StudioBackend> Studio<B> {
         self.session_owns_transport() || self.lock().session.start_pending()
     }
 
-    /// Ends the screen or window capture when Screen is Off and no recording
-    /// or stream runs (a session ends its own once its switch to Off is
-    /// confirmed). Answers whether that was so.
+    /// Ends the screen or window capture when Screen is Off, or the scene
+    /// hides it, and no recording or stream runs (a session ends its own once
+    /// its switch is confirmed). Answers whether that was so.
     async fn end_capture_when_off(&self) -> bool {
         let _before_any_start = self.screen_stop_lock.lock().await;
         if self.session_holds_captures() {
@@ -3715,11 +3885,13 @@ impl<B: StudioBackend> Studio<B> {
         let off = {
             let inner = self.lock();
             matches!(inner.connection, Connection::Connected { .. })
-                && inner.capture.config["sources"]["captureOff"] == Value::Bool(true)
+                && screen_is_put_away(&inner.capture.config)
+                && (inner.capture.config["sources"]["captureOff"] == Value::Bool(true)
+                    || !inner.scenes.switch.opens_hidden_screen())
         };
         if off && let Err(error) = self.backend.preview_screen_stop().await {
             self.config.logger.warn(format!(
-                "Studio: Screen is Off, but its capture did not end: {} ({})",
+                "Studio: Screen is Off or hidden, but its capture did not end: {} ({})",
                 error.message, error.code
             ));
         }
@@ -3731,9 +3903,10 @@ impl<B: StudioBackend> Studio<B> {
         pid: u32,
         params: PreviewScreenStartParams,
         reason: &'static str,
-    ) {
+    ) -> Option<PreviewScreenStatus> {
         let ids = params.protected_overlay_window_ids.clone();
         let answer = self.backend.preview_screen_start(params).await;
+        let status = answer.as_ref().ok().cloned();
         {
             let mut inner = self.lock();
             let last = match answer {
@@ -3769,6 +3942,7 @@ impl<B: StudioBackend> Studio<B> {
             inner.exclusion.last = Some(last);
         }
         self.publish();
+        status
     }
 
     /// A start refused once it ran: back to Idle, and the "Couldn't start"
@@ -4568,6 +4742,7 @@ impl<B: StudioBackend> Studio<B> {
                     let pending = inner.journal.keys();
                     inner.settings.hydrate_keeping(snapshot, &pending);
                     inner.settings_retry_step = 0;
+                    inner.name_scene_again();
                     true
                 }
                 Err(error) => {
@@ -5146,8 +5321,17 @@ fn session_context(session: &SessionState) -> SessionContext<'_> {
 
 /// The idle capture's `preview.screen.start` (the picked screen or window,
 /// with the list), or `None` for Off, a source that is no screen and a
-/// layout that draws none.
+/// layout that draws none or hides it.
 fn idle_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
+    if screen_is_put_away(&inner.capture.config) {
+        return None;
+    }
+    picked_screen_params(inner)
+}
+
+/// [`idle_screen_params`], also for a screen the scene hides: a Show opens its
+/// capture first (W133).
+fn picked_screen_params(inner: &Inner) -> Option<PreviewScreenStartParams> {
     let doc = &inner.capture.config;
     let config = &inner.capture.view.config;
     if doc["sources"]["captureOff"] == Value::Bool(true)
@@ -5181,8 +5365,10 @@ fn running_screen_params(
     });
     let Some(status) = running else {
         // No status says a capture runs: a session that started on a
-        // screen still holds its capture, as before.
-        return match (&inner.exclusion.session_capture, in_session) {
+        // screen still holds its capture, as before, unless its scene hides
+        // the screen now: that ended it.
+        let holds_it = in_session && !session_put_screen_away(inner);
+        return match (&inner.exclusion.session_capture, holds_it) {
             (Some((sources, video)), true) => Some(PreviewScreenStartParams {
                 sources: sources.clone(),
                 video: video.clone(),
@@ -5302,6 +5488,7 @@ fn epoch_ms() -> u64 {
 pub fn build_start_params(
     capture: &CaptureConfig,
     studio: &StudioSettings,
+    devices: &[videorc_protocol::Device],
     intent: SessionStartIntent,
     streaming: Option<StreamingSettings>,
 ) -> Result<StartSessionParams, String> {
@@ -5328,8 +5515,11 @@ pub fn build_start_params(
     // the D4 migration settled (`cameraOutputLayout`).
     let layout = preview_scene::camera_output_layout(
         &capture.layout,
-        capture.sources.camera_id.as_deref(),
+        &capture.sources,
+        capture.camera_name.as_deref(),
+        capture.camera_in_close_up,
         studio,
+        devices,
     );
     // `buildSimulcastParams` (the vertical leg from the on-stream scene's
     // 9:16 layout, #1543) is `start_once`'s, with the scene on stream.
@@ -5379,15 +5569,16 @@ mod tests {
             enabled: true,
             ..point::PointPrefs::default()
         };
-        studio.keep_point_prefs(prefs).unwrap();
+        let asked = tokio::sync::Notify::new();
+        studio.keep_point_prefs(prefs, &asked).unwrap();
         let older = studio.take_snapshot();
         prefs.enabled = false;
-        studio.keep_point_prefs(prefs).unwrap();
+        studio.keep_point_prefs(prefs, &asked).unwrap();
         studio.send_snapshot(older);
         assert!(!studio.point_prefs().enabled);
         // The next one goes out again.
         prefs.enabled = true;
-        studio.keep_point_prefs(prefs).unwrap();
+        studio.keep_point_prefs(prefs, &asked).unwrap();
         assert!(studio.point_prefs().enabled);
     }
 
@@ -5513,7 +5704,7 @@ mod tests {
         let mut studio = StudioSettings::default();
         studio.set("keepOriginalRecording", Value::Bool(true));
         let params =
-            build_start_params(&capture, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&capture, &studio, &[], SessionStartIntent::RECORD, None).unwrap();
         assert!(params.output.record_enabled);
         assert!(!params.output.stream_enabled);
         assert!(params.streaming.is_none());
@@ -5529,12 +5720,14 @@ mod tests {
             json!({"cam-1": {"brightness": 0.2, "contrast": 1.1, "saturation": 0.9}}),
         );
         let looked =
-            build_start_params(&with_camera, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&with_camera, &studio, &[], SessionStartIntent::RECORD, None)
+                .unwrap();
         assert_eq!(looked.layout.camera_look.brightness, 0.2);
         assert_eq!(looked.layout.camera_look.contrast, 1.1);
         with_camera.sources.camera_id = Some("cam-2".to_string());
         let other =
-            build_start_params(&with_camera, &studio, SessionStartIntent::RECORD, None).unwrap();
+            build_start_params(&with_camera, &studio, &[], SessionStartIntent::RECORD, None)
+                .unwrap();
         assert!(
             other.layout.camera_look.is_neutral(),
             "another camera's look stays"
@@ -5561,9 +5754,12 @@ mod tests {
         let capture = CaptureConfig::default();
         let studio = StudioSettings::default();
         let intent = SessionStartIntent::livestream(false);
-        assert!(build_start_params(&capture, &studio, intent, None).is_err());
-        assert!(build_start_params(&capture, &studio, intent, Some(streaming(false))).is_err());
-        let params = build_start_params(&capture, &studio, intent, Some(streaming(true))).unwrap();
+        assert!(build_start_params(&capture, &studio, &[], intent, None).is_err());
+        assert!(
+            build_start_params(&capture, &studio, &[], intent, Some(streaming(false))).is_err()
+        );
+        let params =
+            build_start_params(&capture, &studio, &[], intent, Some(streaming(true))).unwrap();
         assert!(params.output.stream_enabled);
         assert!(!params.output.record_enabled);
         assert!(params.streaming.is_some());
@@ -5574,6 +5770,7 @@ mod tests {
         let both = build_start_params(
             &capture,
             &studio,
+            &[],
             SessionStartIntent::livestream(true),
             Some(streaming(true)),
         )
@@ -5583,6 +5780,7 @@ mod tests {
             build_start_params(
                 &capture,
                 &studio,
+                &[],
                 SessionStartIntent {
                     record: false,
                     stream: false

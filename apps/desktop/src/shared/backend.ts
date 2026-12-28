@@ -463,6 +463,11 @@ export interface Device {
    * macOS can hand the same display a new id.
    */
   displayUuid?: string
+  /**
+   * Plan 279 M1: a camera's other stable id (`~<hash>` / `by-path` when alone,
+   * or the legacy id it previously held in this run when a twin plugged in).
+   */
+  alternateId?: string
   id: string
   name: string
   kind: DeviceKind
@@ -4015,6 +4020,7 @@ export interface DiagnosticStats {
   encoderBridgeDeadlineLagMaxMs?: number
   /** Cumulative bridge writer ticks that started late against their CFR deadline. */
   encoderBridgeLateDeadlineTicks: number
+  /** Milliseconds of video the schedule left out after falling 2 s or more behind. */
   encoderBridgeScheduleSkippedMs: number
   /** Recording-leg bridge input FPS for split-output sessions. */
   encoderBridgeRecordingInputFps?: number
@@ -4875,6 +4881,9 @@ export interface SessionListItem {
   takeId?: string
   /** Which file of the take this row is (plan 157); absent on ordinary rows. */
   recordingRole?: RecordingRole
+  /** The camera's name on a camera row, when the take has more than one
+   * (plan 279 M7). */
+  sourceLabel?: string
   /** A take that ended early (a crash, a killed backend, a power loss, or a
    * recording that failed mid-take): `recovered` once its MKV became an MP4,
    * `failed` when that did not work. Absent on every other row. */
@@ -4882,6 +4891,9 @@ export interface SessionListItem {
   /** W135: a take's Screen or Camera file that ended before Stop because the
    * computer couldn't keep up; `durationMs` is where it ended. */
   endedEarly?: SeparateFileEndedEarly
+  /** W50: recorded with the camera and the screen both off. Absent on every
+   * other row. */
+  voiceOnly?: boolean
 }
 
 export interface SeparateFileEndedEarly {
@@ -5270,6 +5282,8 @@ export interface LinuxDesktopCheck {
   groups: LinuxDeviceGroupCheck[]
   /** `XDG_CURRENT_DESKTOP`. */
   currentDesktop?: string
+  /** Left alone since a probe of it never came back; absent when it is not. */
+  graphicsCardLockedOut?: boolean
 }
 
 export interface RuntimeInfo {
@@ -7024,6 +7038,9 @@ export interface RemoteLanStatus {
   addresses: string[]
   devices: RemoteLanDevice[]
   bindError?: string
+  /** Windows' firewall blocks the engine, so no phone gets through. Absent
+   * when nothing says so. */
+  firewallBlocks?: boolean
   pairingExpiresAt?: string
   notesEnabled?: boolean
 }
@@ -10928,6 +10945,8 @@ export interface SourceSwitchParams {
   kind: SessionSourceKind
   deviceId: string | null
   protectedOverlayWindowIds?: number[]
+  /** Kind `camera`, plan 279: the picked camera's own background; `{}` when none is saved. */
+  camera?: { background?: CameraBackground }
 }
 export interface SourceSwitchOperation {
   requestId: string

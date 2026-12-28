@@ -21,7 +21,7 @@ use videorc_kit::tokens::{Theme, radius, text};
 use videorc_protocol::{SceneSource, SceneSourceKind};
 
 use super::super::ScenePage;
-use super::{Entry, GUTTER, PictureFile, StageView, Target};
+use super::{Entry, GUTTER, PictureFile, Target};
 use crate::screens::avatar::pictures;
 use videorc_preview::LayerRect;
 use videorc_preview::chrome::{ChromeScene, ChromeShape, Rgba};
@@ -219,8 +219,7 @@ impl ScenePage {
                 Target::Source(source) => {
                     // On the live canvas the picture is the video itself.
                     if !live {
-                        canvas_box =
-                            canvas_box.child(source_paint(entry, source, &view, pixels, t));
+                        canvas_box = canvas_box.child(source_paint(entry, source, pixels, t));
                     }
                     if let Some(pixels) = pixels
                         && view.drag_enabled
@@ -565,13 +564,7 @@ impl ScenePage {
 
 /// A source on the schematic: its painted shape (the camera's mask) and
 /// its name, dimmed and dashed while hidden.
-fn source_paint(
-    entry: &Entry,
-    source: &SceneSource,
-    view: &StageView,
-    pixels: Option<PixelSize>,
-    t: &Theme,
-) -> Div {
+fn source_paint(entry: &Entry, source: &SceneSource, pixels: Option<PixelSize>, t: &Theme) -> Div {
     let camera = source.kind == SceneSourceKind::Camera;
     let share = if entry.off { OFF_SHARE } else { 1.0 };
     let fill = if camera {
@@ -580,19 +573,11 @@ fn source_paint(
         faded(hsla(t.muted_foreground), 0.05 * share)
     };
     let stroke = faded(hsla(t.muted_foreground), 0.4 * share);
-    let shape = if camera {
-        view.camera_shape.as_str()
-    } else {
-        "rectangle"
-    };
+    let (shape, radius_pct) = entry.mask.as_ref().map_or(("rectangle", 0.0), |mask| {
+        (mask.shape.as_str(), mask.corner_radius_pct)
+    });
     let painted = match pixels.map(|pixels| {
-        stage_source_shape(
-            entry.rect,
-            pixels.width,
-            pixels.height,
-            shape,
-            view.corner_radius_pct,
-        )
+        stage_source_shape(entry.rect, pixels.width, pixels.height, shape, radius_pct)
     }) {
         Some(SourceShape::Circle { r, .. }) => {
             let diameter = (r * 2.0) as f32;

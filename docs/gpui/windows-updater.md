@@ -52,6 +52,20 @@ Windows 11 machine.
      `videorc://` scheme are written, and Settings > Apps' `DisplayVersion`
      changes.
 
+### What the app says
+
+The installer runs after the app quit, so the app never sees its exit code. An
+update (`/UPDATED`) that ends with 3, 4 or 5 writes `UpdateFailureCode` and
+`UpdateFailureVersion` under `HKCU\Software\dc132180-0846-56c7-9bcd-5739e177950a`
+before it opens the kept version again. The next launch of the installed app
+reads both, removes them, and puts one entry behind the bell: what happened,
+what to do, and **Try again** (Restart & install when the update is downloaded,
+else a check, with Settings, About open). An update that installs removes both
+values. Exit 2 (a refused folder, another setup running) leaves nothing.
+
+The new version's installer writes the values and the old version reads them, so
+the first update that can say this is the one after the version that ships it.
+
 Why stage-and-swap, not a backup that is copied back: a backup copy needs
 the space of a whole second install and a copy back can fail for the same
 reason the first copy did. Renaming moves nothing on disk, and the installed
@@ -152,6 +166,6 @@ end. `--dry-run` prints the plan anywhere.
 - Restart & install (`/LAUNCH`) reopening the kept version after a failed
   swap: it needs a click in the app; the installer's macro is pinned by
   `gpui-windows-bundle.test.mjs`.
-- The installer's exit code is not seen by the app (the installer runs
-  detached after the app quit), so a kept version is not reported in the
-  app yet.
+- The bell entry of a kept version ("What the app says" above) in a signed
+  build: it needs an update that fails on a real install, from a version that
+  already reads what the installer left.

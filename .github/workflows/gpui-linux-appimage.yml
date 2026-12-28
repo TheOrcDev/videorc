@@ -64,8 +64,8 @@ jobs:
 
       - name: Set up Rust
         run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
 
       - name: Cache cargo build
         # Swatinem/rust-cache v2.9.3, pinned from the verified upstream tag.

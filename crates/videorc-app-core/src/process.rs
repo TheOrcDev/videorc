@@ -1012,7 +1012,7 @@ pub struct BackendProcess {
 /// `CREATE_NO_WINDOW`: a console program the app starts gets no console
 /// window. The shipped app is a GUI-subsystem binary (W199), so Windows would
 /// otherwise open a console window for each console child it starts (the
-/// backend, `taskkill`, `tasklist`, PowerShell). Piped stdio still works, and
+/// backend, `taskkill`). Piped stdio still works, and
 /// the backend's own console children (FFmpeg) share its hidden console.
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1654,13 +1654,14 @@ pub fn process_is_alive(pid: u32) -> bool {
         }
         std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        hide_console_window(&mut std::process::Command::new("tasklist"))
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-            .unwrap_or(true)
+        crate::process_windows::is_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
     }
 }
 

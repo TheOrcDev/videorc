@@ -8419,6 +8419,7 @@ dependencies = [
  "coreaudio-rs",
  "dispatch2",
  "ed25519-dalek",
+ "embed-resource",
  "fontique",
  "futures-util",
  "glow 0.16.0",

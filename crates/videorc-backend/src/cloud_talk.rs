@@ -1888,7 +1888,10 @@ impl TalkShowState {
     pub(crate) fn status(&self, runner_room: Option<&RunnerRoomState>) -> CloudRoomStatus {
         CloudRoomStatus {
             phase: self.phase,
-            invite_url: self.invite.as_ref().map(|invite| invite.url.clone()),
+            invite_url: self
+                .invite
+                .as_ref()
+                .map(|invite| videorc_protocol::web_hosts::guest_link(&invite.url)),
             invite_expires_at: self
                 .invite
                 .as_ref()

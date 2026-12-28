@@ -24,11 +24,12 @@ use crate::scenes::model::{GapSource, GapState, SourceGap, scene_gallery_reason}
 use crate::scenes::v2::{Scene, SceneShows, layout_preset_label};
 
 /// `PROGRAM_SOURCE_KEYS`: what the vertical stream takes from the program,
-/// not from its scene: the camera's look, background, mirror and key, and
-/// which sources are shown.
-pub const PROGRAM_SOURCE_KEYS: [&str; 10] = [
+/// not from its scene: the camera's look, background, close-up, mirror and
+/// key, and which sources are shown.
+pub const PROGRAM_SOURCE_KEYS: [&str; 11] = [
     "cameraLook",
     "cameraBackground",
+    "cameraCloseUp",
     "cameraMirror",
     "cameraChromaKeyEnabled",
     "cameraChromaKeyColor",
@@ -57,7 +58,9 @@ pub fn simulcast_leg_layout(scene_vertical: &Value, program: &Value) -> Value {
             None => leg.remove(key),
         };
     }
-    Value::Object(leg)
+    let mut leg = Value::Object(leg);
+    crate::cameras::options::with_program_mirrors(&mut leg, program);
+    leg
 }
 
 /// `buildSimulcastParams`: the vertical leg's session params on the
@@ -251,6 +254,8 @@ fn needs_camera(preset: &str) -> bool {
             | "vertical-split"
             | "vertical-screen-camera"
             | "vertical-camera-only"
+            | "vertical-dual-split"
+            | "vertical-camera-pip"
     )
 }
 
@@ -287,8 +292,9 @@ pub fn vertical_stream_layout_view(
     let has_screen = scene.shows != SceneShows::None && (chosen("screenId") || chosen("windowId"));
     let mut blocked: Vec<(String, Vec<SourceGap>)> = Vec::new();
     let choices = VERTICAL_LAYOUT_PRESETS
-        .iter()
-        .map(|&id| {
+        .into_iter()
+        .chain(capture_config::two_camera_layouts_beside(&preset))
+        .map(|id| {
             let mut gaps = Vec::new();
             if needs_camera(id) && !has_camera {
                 gaps.push(SourceGap {
@@ -385,6 +391,7 @@ impl<B: StudioBackend> Studio<B> {
                     inner.capture.replace_config(next);
                 }
             }
+            inner.note_second_camera(true);
             true
         };
         self.publish();

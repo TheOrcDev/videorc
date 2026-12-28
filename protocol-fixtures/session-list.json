@@ -1,0 +1,75 @@
+{
+  "everyField": {
+    "id": "session-every-field",
+    "title": "Every field",
+    "startedAt": "2026-12-24T09:00:00Z",
+    "endedAt": "2026-12-24T09:01:00Z",
+    "status": "completed",
+    "mode": "record",
+    "outputPath": "recordings/every-field.mkv",
+    "mp4Path": "recordings/every-field.mp4",
+    "streamPreset": "youtube-1080p30",
+    "container": "mkv",
+    "durationMs": 60000,
+    "fileSizeBytes": 1048576,
+    "sceneLabel": "Voice only",
+    "qualityStatus": {
+      "status": "not-hundred-percent",
+      "path": "recordings/every-field.mp4",
+      "reasons": ["A reason"],
+      "needs_attention": true,
+      "sampled": true
+    },
+    "healthEventCount": 1,
+    "sessionLogCount": 2,
+    "aiArtifactCount": 3,
+    "readyAiArtifactKinds": [
+      "audio-extract",
+      "transcript",
+      "title-description",
+      "summary",
+      "chapters",
+      "highlights",
+      "social-posts",
+      "smart-zoom",
+      "noise-cleanup",
+      "silence-removal",
+      "health-assistant"
+    ],
+    "commentCount": 4,
+    "derivedFromSessionId": "session-source",
+    "sourceTitle": "Source",
+    "processingKind": "noise-cleanup",
+    "cleanCutOfSessionId": "session-source",
+    "cleanCutMode": "condensed",
+    "finalizationState": "finalizing",
+    "finalizationProgressPercent": 42,
+    "finalizationError": "An error",
+    "takeId": "session-take",
+    "recordingRole": "combined",
+    "sourceLabel": "Desk camera",
+    "interruptionRecovery": "recovered",
+    "voiceOnly": true,
+    "endedEarly": {
+      "mainRecordingComplete": true
+    }
+  },
+  "voiceTakePage": {
+    "items": [
+      {
+        "id": "voice-take",
+        "title": "Voice take",
+        "startedAt": "2026-12-24T09:00:00Z",
+        "status": "running",
+        "mode": "record",
+        "container": "mkv",
+        "sceneLabel": "Voice only",
+        "healthEventCount": 0,
+        "sessionLogCount": 0,
+        "aiArtifactCount": 0,
+        "commentCount": 0,
+        "voiceOnly": true
+      }
+    ]
+  }
+}

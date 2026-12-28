@@ -1154,17 +1154,6 @@ mod tests {
         );
     }
 
-    fn ffmpeg_for_tests() -> Option<String> {
-        let path = crate::ffmpeg::resolve_ffmpeg_path(None);
-        match std::process::Command::new(&path).arg("-version").output() {
-            Ok(output) if output.status.success() => Some(path),
-            _ => {
-                eprintln!("skipping: no FFmpeg at {path} on this machine");
-                None
-            }
-        }
-    }
-
     fn clip_rows(db: &Database) -> i64 {
         db.lock()
             .unwrap()
@@ -1174,6 +1163,7 @@ mod tests {
 
     /// Real 2 s HLS segments (picture + tone) the fake API serves.
     fn fixture_segments(ffmpeg: &str, dir: &Path) -> Option<(Vec<Segment>, Vec<Vec<u8>>)> {
+        let h264 = crate::repair::test_h264_encode_args(ffmpeg, "cloud clip fixture")?;
         std::fs::create_dir_all(dir).unwrap();
         let made = std::process::Command::new(ffmpeg)
             .args([
@@ -1190,14 +1180,11 @@ mod tests {
                 "sine=frequency=440:sample_rate=48000",
                 "-t",
                 "6",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "ultrafast",
+            ])
+            .args(h264)
+            .args([
                 "-g",
                 "30",
-                "-pix_fmt",
-                "yuv420p",
                 "-c:a",
                 "aac",
                 "-f",
@@ -1212,13 +1199,11 @@ mod tests {
             .arg(dir.join("index.m3u8"))
             .output()
             .unwrap();
-        if !made.status.success() {
-            eprintln!(
-                "skipping: this FFmpeg cannot make H.264/AAC HLS: {}",
-                String::from_utf8_lossy(&made.stderr)
-            );
-            return None;
-        }
+        assert!(
+            made.status.success(),
+            "H.264/AAC HLS fixture: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
         let playlist = std::fs::read_to_string(dir.join("index.m3u8")).unwrap();
         let (mut segments, mut data, mut cursor) = (vec![], vec![], 0.0);
         let mut lines = playlist.lines();
@@ -1250,7 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn twenty_clips_in_a_row_each_save_video() {
         let temp = crate::test_temp_dir::TestTempDir::new("cloud-clips-twenty");
-        let Some(ffmpeg) = ffmpeg_for_tests() else {
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
         };
         let Some((segments, data)) = fixture_segments(&ffmpeg, &temp.join("media")) else {

@@ -93,6 +93,9 @@ fn with_store_cache<R>(f: impl FnOnce(&mut Option<StoreCache>) -> R) -> R {
     if TEST_STORE_SCOPE.with(|scope| scope.borrow().is_some()) {
         return TEST_STORE_CACHE.with(|cache| f(&mut cache.borrow_mut()));
     }
+    // A first read, a write, or the wait for another one's: time the disk
+    // takes, not the command (`command_clock`).
+    let _busy = crate::command_clock::BusyClock::of_process().enter();
     let mut guard = STORE_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

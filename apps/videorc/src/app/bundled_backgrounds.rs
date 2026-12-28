@@ -213,6 +213,7 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
 #[cfg(test)]
 mod tests {
     use super::*;
+    use videorc_app_core::assets::{live_background_looks, live_backgrounds_offered};
 
     #[test]
     fn the_checkout_has_the_ten_presets_then_every_live_poster() {
@@ -222,8 +223,11 @@ mod tests {
         assert_eq!(ids[9], "builtin-bg-10");
         assert!(ids.contains(&"live-silk-satin"));
         assert!(ids[10..].iter().all(|id| id.starts_with("live-")));
-        // Ten backgrounds with three looks each.
-        assert_eq!(ids.len(), 10 + 30);
+        let looks: usize = live_backgrounds_offered()
+            .iter()
+            .map(|id| live_background_looks(id).len())
+            .sum();
+        assert_eq!(ids.len(), 10 + looks);
     }
 
     /// Plan 264 C1: imports register under their stem; thumbnails, bad

@@ -728,23 +728,47 @@ impl EdgeSnowMetrics {
     }
 }
 
+thread_local! {
+    static ON_OWN_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is one of [`in_own_rayon_pool`]'s: its blits stay here.
+pub(super) fn on_own_pool() -> bool {
+    ON_OWN_POOL.get()
+}
+
 /// Runs a CPU oracle in a rayon pool of its own, as wide as the global one.
 ///
 /// The oracles key 4K frames through the CPU blit, whose `par_iter`s split
 /// into many jobs. Rayon workers drain their own split jobs before they take
-/// a job injected from outside the pool, so on the global pool every other
-/// test's `rayon::join` (each compositor tick's blits) waited behind them. At
+/// a job injected from outside the pool, so on the compositor's shared pool
+/// every other test's blits (each compositor tick's) waited behind them. At
 /// CI's opt-level 0 that wait outran the 2 s camera staleness cutoff
-/// (`COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER`), and scene-switch tests on
-/// the Linux runner drew a black camera.
+/// (`COMPOSITOR_MISSING_SOURCE_PLACEHOLDER_AFTER`), and scene-switch and
+/// camera-cut tests drew a black camera. So the blits must not leave this pool
+/// for the shared one either (`on_compositor_cpu_pool`).
 fn in_own_rayon_pool<R: Send>(oracle: impl FnOnce() -> R + Send) -> R {
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get());
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("edge-snow-oracle-{index}"))
+        .start_handler(|_| ON_OWN_POOL.set(true))
         .build()
         .expect("a rayon pool for the CPU oracle")
         .install(oracle)
+}
+
+/// The oracles' blits stay off the pool every other test's ticks draw on.
+#[test]
+fn an_oracles_blits_stay_on_its_own_pool() {
+    let drawn_on = || {
+        super::on_compositor_cpu_pool(|| std::thread::current().name().map(str::to_string))
+            .unwrap_or_default()
+    };
+    let oracle = in_own_rayon_pool(drawn_on);
+    assert!(oracle.starts_with("edge-snow-oracle-"), "{oracle}");
+    let tick = drawn_on();
+    assert!(tick.starts_with("videorc-cpu-comp-"), "{tick}");
 }
 
 /// Plan 233 S0 on the CPU blit: the 4K synthetic camera in the Large slot
@@ -1625,6 +1649,7 @@ fn shadowed_head_with_block_chroma_noise_keeps_a_tight_edge_on_cpu_and_metal() {
                 crate::protocol::CameraLook::default(),
                 0,
                 previous.as_ref(),
+                true,
             );
             previous = matte;
             let alpha: Vec<f32> = plane.texels.iter().map(|texel| texel[3]).collect();
@@ -1721,7 +1746,7 @@ fn cpu_alphas(
                 format: SourcePixelFormat::Rgba,
             };
             let (plane, matte) =
-                KeyedLevelPlane::build_after(&source, spec, look, 0, previous.as_ref());
+                KeyedLevelPlane::build_after(&source, spec, look, 0, previous.as_ref(), in_turn);
             if in_turn {
                 previous = matte;
             }

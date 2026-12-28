@@ -14,6 +14,8 @@ export const RECORDING_STARTUP_CADENCE_UNSTEADY_CODE = 'recording-startup-cadenc
 export const RECORDING_OUTPUT_STEPPED_DOWN_CODE = 'recording-output-stepped-down'
 /** The recording leg is producing far fewer frames than the selected fps (fires once per session). */
 export const RECORDING_DEGRADED_CODE = 'recording-degraded'
+/** A slow computer cost the take sound; sent again when it gets worse. */
+export const SOUND_MISSING_CODE = 'sound-missing'
 /**
  * Windows (plan 065): the capture worker could not open the microphone, so the
  * session records it directly and it can't be swapped until the session ends.
@@ -79,6 +81,15 @@ export function recordingStartupHealthToast(
       variant: 'warning',
       id: RECORDING_DEGRADED_CODE,
       title: 'Recording is falling behind',
+      description: event.message,
+      duration: 20000
+    }
+  }
+  if (event.code === SOUND_MISSING_CODE) {
+    return {
+      variant: 'warning',
+      id: SOUND_MISSING_CODE,
+      title: 'Sound is missing',
       description: event.message,
       duration: 20000
     }

@@ -1,4 +1,4 @@
-# gpui-pre 0.3.14, ten Videorc patches. Drop each when a gpui-pre release
+# gpui-pre 0.3.14, eleven Videorc patches. Drop each when a gpui-pre release
 # carries the same lines upstream.
 # 1. Print AccessKit node bounds in debug_a11y_tree_json (plan 260 S2.5 UI
 #    driver gap 1), and its disabled and read-only states (#2704).
@@ -55,6 +55,11 @@
 #    `Scene::slide`), and `ForegroundExecutor::timer` waits without a
 #    background task around it: the teleprompter's 30 steps a second (plan
 #    281).
+# 11. Rectangles a window painted get new colors without the window being
+#    drawn again (`Window::paint_recolorable_quad`, `Window::recolor_painted`,
+#    `Scene::recolor`): a level meter's segments, about ten changes a second
+#    while somebody speaks (W199). A quad is marked in its background's
+#    padding, which every renderer ignores.
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
 @@ -96,6 +96,19 @@
@@ -603,7 +608,7 @@
          });
      }
  
-@@ -4971,6 +5075,57 @@
+@@ -4971,6 +5075,109 @@
          result
      }
  
@@ -652,16 +657,68 @@
 +        {
 +            return false;
 +        }
++        self.present_again();
++        true
++    }
++
++    /// Shows the scene of the last draw again, with what was changed in it.
++    fn present_again(&mut self) {
 +        self.needs_present.set(true);
 +        self.platform_window.schedule_frame();
 +        self.invalidator.wake_platform();
++    }
++
++    /// Paints a rectangle filled with `color` that [`Self::recolor_painted`]
++    /// can fill anew without the window being drawn again. `key` names it,
++    /// and all others painted with it, in this window.
++    ///
++    /// This method should only be called as part of the paint phase of element drawing.
++    pub fn paint_recolorable_quad(&mut self, key: u64, bounds: Bounds<Pixels>, color: Hsla) {
++        self.invalidator.debug_assert_paint();
++
++        let quad = Quad {
++            bounds: self.snap_bounds(bounds),
++            content_mask: self.snapped_content_mask(),
++            ..Default::default()
++        };
++        let opacity = self.element_opacity();
++        self.next_frame
++            .scene
++            .insert_recolorable_quad(key, quad, color, opacity);
++    }
++
++    /// Fills what [`Self::paint_recolorable_quad`] painted under `key` with
++    /// `colors`, in the order it was painted, and presents the window again
++    /// without drawing it. Elements aren't told: a color that comes from their
++    /// state has to be in that state too, for the next draw.
++    ///
++    /// Returns false, changing nothing, when the window has to be drawn
++    /// instead: it is about to be anyway, or the last draw didn't paint one
++    /// rectangle for each color.
++    pub fn recolor_painted(&mut self, key: u64, colors: &[Hsla]) -> bool {
++        if self.invalidator.is_dirty() {
++            return false;
++        }
++        let Some(changed) = self.rendered_frame.scene.recolor(key, colors) else {
++            return false;
++        };
++        if changed {
++            self.present_again();
++        }
 +        true
++    }
++
++    /// Test support (Videorc): the colors the rectangles under `key` show, as
++    /// far as they aren't clipped away.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn recolorable_colors(&self, key: u64) -> Vec<Hsla> {
++        self.rendered_frame.scene.recolorable_colors(key)
 +    }
 +
      /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
      /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
      /// after the element's background so they layer on top of the fill.
-@@ -7547,6 +7702,18 @@
+@@ -7547,6 +7754,18 @@
          self.a11y.is_active()
      }
  
@@ -680,7 +737,7 @@
      /// Debug representation of the last frame's accessibility information.
      pub fn debug_a11y_tree_json(&self) -> Option<String> {
          self.a11y.debug_tree_json()
-@@ -7570,6 +7737,36 @@
+@@ -7570,6 +7789,36 @@
              .push((action, Box::new(listener)));
      }
  
@@ -717,7 +774,7 @@
      #[cfg(not(target_family = "wasm"))]
      pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
          // Take listeners out temporarily so the closures can borrow Window
-@@ -8409,6 +8606,65 @@
+@@ -8409,6 +8658,65 @@
      }
  }
  
@@ -1249,14 +1306,14 @@
          lock.appearance = appearance;
 --- a/src/scene.rs
 +++ b/src/scene.rs
-@@ -46,8 +46,37 @@
+@@ -46,6 +46,49 @@
      /// Whether a native view was painted in the layer, which then can't be
      /// drawn as one: what was painted after the view has to cover it.
      has_native_view: bool,
 +    /// Whether what is painted here can slide (Videorc, plan 281).
 +    slides: bool,
- }
- 
++}
++
 +/// Text that was painted once and then moves by whole device pixels without
 +/// the window being drawn again (Videorc, plan 281). One to a scene.
 +#[derive(Copy, Clone, Debug)]
@@ -1284,25 +1341,97 @@
 +/// renderers ignore, and is no animation's index.
 +const SLIDES: u32 = u32::MAX - 1;
 +
++/// A quad whose color [`Scene::recolor`] can change without the window being
++/// drawn again (Videorc, W199). The quad names its place in the scene's list
++/// of these, plus one, in its background's padding.
++#[derive(Copy, Clone, Debug)]
++struct Recolorable {
++    key: u64,
++    /// The opacity it was painted at.
++    opacity: f32,
++    /// What it shows, at that opacity.
++    shown: Hsla,
++    /// Where [`Scene::finish`] put it; none if it was clipped away.
++    place: Option<usize>,
+ }
+ 
  #[derive(Default)]
- #[expect(missing_docs)]
- pub struct Scene {
-@@ -65,6 +94,9 @@
+@@ -65,6 +108,10 @@
      pub surfaces: Vec<PaintSurface>,
      pub native_views: Vec<PaintNativeView>,
      animations: Vec<SpriteAnimation>,
 +    slide: Option<Slide>,
 +    /// Layers begun inside the sliding one, which stays one layer.
 +    layers_in_slide: usize,
++    recolorables: Vec<Recolorable>,
  }
  
  #[expect(missing_docs)]
-@@ -84,6 +116,58 @@
+@@ -84,6 +131,117 @@
          self.surfaces.clear();
          self.native_views.clear();
          self.animations.clear();
 +        self.slide = None;
 +        self.layers_in_slide = 0;
++        self.recolorables.clear();
++    }
++
++    /// Inserts a quad filled with `color` that [`Self::recolor`] finds by `key`.
++    pub fn insert_recolorable_quad(&mut self, key: u64, quad: Quad, color: Hsla, opacity: f32) {
++        self.insert_recolorable(
++            quad,
++            Recolorable {
++                key,
++                opacity,
++                shown: color.opacity(opacity),
++                place: None,
++            },
++        );
++    }
++
++    fn insert_recolorable(&mut self, mut quad: Quad, recolorable: Recolorable) {
++        self.recolorables.push(Recolorable {
++            place: None,
++            ..recolorable
++        });
++        quad.background = recolorable.shown.into();
++        quad.background.pad = self.recolorables.len() as u32;
++        self.insert_primitive(quad);
++    }
++
++    /// Fills the quads painted under `key` with `colors`, in the order they
++    /// were painted, and says whether any that shows looks different now.
++    /// `None`, changing nothing, unless there is one color for each: a caller
++    /// that gets an answer can rely on the picture showing `colors`.
++    pub fn recolor(&mut self, key: u64, colors: &[Hsla]) -> Option<bool> {
++        let painted = self.recolorables.iter().filter(|quad| quad.key == key);
++        if colors.is_empty() || painted.count() != colors.len() {
++            return None;
++        }
++        let mut changed = false;
++        let painted = self.recolorables.iter_mut().filter(|quad| quad.key == key);
++        for (recolorable, color) in painted.zip(colors) {
++            let shown = color.opacity(recolorable.opacity);
++            if recolorable.shown == shown {
++                continue;
++            }
++            recolorable.shown = shown;
++            if let Some(quad) = recolorable.place.and_then(|place| self.quads.get_mut(place)) {
++                quad.background.solid = shown;
++                changed = true;
++            }
++        }
++        Some(changed)
++    }
++
++    /// Test support (Videorc): what the finished scene holds for `key`.
++    #[cfg(any(test, feature = "test-support"))]
++    pub fn recolorable_colors(&self, key: u64) -> Vec<Hsla> {
++        self.recolorables
++            .iter()
++            .filter(|quad| quad.key == key)
++            .filter_map(|quad| self.quads.get(quad.place?)?.background.as_solid())
++            .collect()
 +    }
 +
 +    /// Starts a layer whose sprites [`Self::slide`] can move. It covers all
@@ -1356,7 +1485,7 @@
      }
  
      /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
-@@ -132,7 +216,21 @@
+@@ -132,7 +290,21 @@
          self.paint_operations.len()
      }
  
@@ -1378,7 +1507,7 @@
          self.layer_stack.push(self.layers.len());
          self.layers.push_back(Layer {
              primitives: SmallVec::new(),
-@@ -140,11 +238,16 @@
+@@ -140,11 +312,16 @@
              max_kind: PrimitiveKind::Shadow,
              max_shared_kind: PrimitiveKind::NativeView,
              has_native_view: false,
@@ -1395,7 +1524,7 @@
          self.layer_stack.pop();
          if self.layer_stack.is_empty() {
              while let Some(layer) = self.layers.pop_front() {
-@@ -222,12 +325,22 @@
+@@ -222,12 +399,22 @@
      }
  
      /// Returns whether the primitive was kept, rather than clipped away.
@@ -1419,9 +1548,17 @@
          let kind = primitive.kind();
          if let Some(&layer) = self.layer_stack.last()
              && let Some(layer) = self.layers.get_mut(layer)
-@@ -294,7 +407,12 @@
+@@ -293,8 +480,20 @@
+                             prev_scene.animations.get(sprite.animation.0 as usize)
                      {
                          self.insert_animated_sprite(*sprite, *animation);
++                    } else if let Primitive::Quad(quad) = primitive
++                        && let Some(recolorable) = prev_scene
++                            .recolorables
++                            .get(quad.background.pad.wrapping_sub(1) as usize)
++                    {
++                        // As it shows now, not as it was painted.
++                        self.insert_recolorable(*quad, *recolorable);
                      } else {
 -                        self.insert_primitive(primitive.clone());
 +                        let mut primitive = primitive.clone();
@@ -1433,7 +1570,23 @@
                      }
                  }
                  PaintOperation::StartLayer => self.push_layer(),
-@@ -504,6 +622,44 @@
+@@ -332,6 +531,15 @@
+                 }
+             }
+         }
++        // And recolorable quads where theirs did.
++        if !self.recolorables.is_empty() {
++            for (place, quad) in self.quads.iter().enumerate() {
++                let index = quad.background.pad.wrapping_sub(1) as usize;
++                if let Some(recolorable) = self.recolorables.get_mut(index) {
++                    recolorable.place = Some(place);
++                }
++            }
++        }
+     }
+ 
+     /// Drops every occurrence of a native view but the one painted first,
+@@ -504,6 +712,44 @@
  
  #[expect(missing_docs)]
  impl Primitive {
@@ -1496,3 +1649,17 @@
      /// Creates a new ForegroundExecutor from the given PlatformDispatcher.
      pub fn new(dispatcher: Arc<dyn PlatformDispatcher>) -> Self {
          #[cfg(any(test, feature = "test-support"))]
+--- a/src/color.rs
++++ b/src/color.rs
+@@ -782,8 +782,9 @@
+     pub(crate) solid: Hsla,
+     pub(crate) gradient_angle_or_pattern_height: f32,
+     pub(crate) colors: [LinearColorStop; 2],
+-    /// Padding for alignment for repr(C) layout.
+-    pad: u32,
++    /// Padding for alignment for repr(C) layout. Renderers ignore it; a scene
++    /// marks a quad it can recolor here (Videorc, W199).
++    pub(crate) pad: u32,
+ }
+ 
+ impl std::fmt::Debug for Background {

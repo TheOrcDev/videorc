@@ -348,6 +348,8 @@ impl AvatarScreen {
         let events = screen.studio.backend().subscribe();
         screen.refresh(cx);
         screen.watch(events, cx);
+        cx.on_release(|screen, cx| screen.release_creator_sheet(cx))
+            .detach();
         screen
     }
 

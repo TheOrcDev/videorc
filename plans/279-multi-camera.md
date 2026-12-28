@@ -23,6 +23,13 @@
   on two cameras on Mac and one elsewhere, fold B-cam's B1 in, and build
   Linux ISO files last (see [Owner decisions](#owner-decisions)). The
   slices are written for these answers.
+- **The look, answered 2026-12-23** on its own Live page (W125, Q488 to
+  Q491): small live pictures in the Cameras strip; **Ready cameras lives in
+  Sources → Camera, not in a Cameras tab in Settings** (read "Settings →
+  Cameras" below as Sources); **each scene remembers its camera**, so a cut
+  saves into the scene on stream and the scene keys switch cameras too; the
+  rest as shown. A scene that never had a cut shows the camera picked in
+  Sources, and with one ready camera nothing changes.
 - **Base:** `origin/main` `d19eb914e` (2026-12-21).
 - **Starting point:** Neon's multi-camera audit on main `d19eb914e`
   (Live page `170a6125…`, thread S4z:P7998:G15sa). Every claim it made
@@ -252,11 +259,25 @@ Re-verified on `d19eb914e`.
   far less than 1080p), never above `camera_capture_box`'s cap. A camera
   with a crop angle (M11) is sized for the angle's crop, so a close-up
   keeps its headroom.
-- **Catch what the plan missed.** A start that fails the way a full bus
+- **Catch what the plan missed.** Until W148 measures real cameras, every
+  camera (on air or ready) opens with today's normal first try so
+  calculated numbers alone never lower or close a working camera and hot
+  cuts stay instant and full-size. A start that fails the way a full bus
   fails (Linux `VIDIOC_STREAMON` `ENOSPC`; a Windows dshow or Media
   Foundation start error; a macOS session that delivers nothing within its
-  warm-up) is retried one tier down, then two; the existing step-down
-  (`capture_health.rs:543`) covers a camera that slows later.
+  warm-up) is retried one tier down, then two, with the smallest useful
+  compressed size (e.g. 640×360) guaranteed as the last try; any
+  non-refusal failure continues with today's normal tries within the
+  single start time limit. The existing step-down (`capture_health.rs:543`)
+  covers a camera that slows later. On macOS, a main or on-air camera that
+  gets no pictures on a full port is left alone with today's capture
+  recovery; the warm-up step-down and pause apply only to ready off-air
+  cameras on shared USB 1/2 ports. When the camera going on air is refused
+  on a full port at its smallest size too (Linux and Windows say so; a Mac
+  never does), cameras that are only ready give way to it one at a time,
+  from the end of the ready list (`camera_room.rs`, W151). They come back
+  when the port has room, or at once if the start came to nothing. A camera
+  on air, or one a file records, never gives way.
 - **Say so.** Studio status and Settings → Cameras: "Camera 3 shares a USB
   port's bandwidth with Camera 1, so it runs at 720p. Plug it into another
   port for full quality." Never a toast per retry; one line per camera.
@@ -273,6 +294,10 @@ Re-verified on `d19eb914e`.
   (`videorc-app-core` `studio/camera_background.rs`). The layout values
   stay as the default for a camera with none of its own, so old layouts
   load unchanged.
+- **A camera that is away keeps its box** (24 December 2026): unplugged,
+  opening or failed, a ready camera's box is black, without words, in its own
+  shape. Nothing under it shows, no other camera takes it, and it fills by
+  itself when the picture is there. One off the ready list has no box.
 - **Freeform (M6):** the scene editor's "Add camera" picks any Ready
   camera; each camera source has its own inspector (Lens, shape, effects).
   Plan 269's transitions already glide two cameras by id.
@@ -902,12 +927,19 @@ path.
 **Depends on:** M5.
 **Touches:** `windows_d3d11_session.rs` (N camera inputs in the scene
 plan; "multi-camera" leaves the unmapped list).
+**Decided (2026-12-24):** a session that starts in a scene without a screen
+(Camera only, Dual split, Picture in picture) stays on the CPU path. The
+D3D11 session starts from a display capture, and Videorc never captures a
+screen nobody shows. A session that starts with a screen stays on the D3D11
+path when it switches to those layouts.
 **Done when:** Windows CI tests draw two and four cameras through the
 D3D11 plan; per `AGENTS.md`, process tests 25 times and the full Windows
 suite three times.
 **Prove it:** `pnpm smoke:multi-camera -- --layouts` on a Windows box
-reports the D3D11 media path; `pnpm perf:gpui` better than M5's CPU
-bridge numbers.
+reports the D3D11 media path; there it starts in Screen + Camera, not in
+Dual split, and then goes through the same layouts. `pnpm perf:gpui`
+better than M5's CPU bridge numbers. Both need a PC whose graphics card
+runs the D3D11 path.
 **Out of scope:** ISO on the D3D11 path (#1631).
 
 ## Slice M11 — Crop angles (plan 277 B1)
@@ -936,18 +968,44 @@ and one crop angle; the owner cuts between them from the strip.
 camera file.
 **Depends on:** M7 and M13's first pass (D6 decided: built in this plan,
 last, so its risk never holds up M1-M11).
-**Architecture: (a), FFmpeg per ISO leg.** Each ISO leg (the Screen file
-and every camera file) gets its own FFmpeg encoder process fed CFR-paced
-raw YUV420p, as Combined is today (`recording.rs:1942`), encoding with
-`select_linux_h264_encoder` (`recording.rs:18200`: `h264_vaapi` under the
-render-node policy and quarantine, `libopenh264` otherwise) and writing
-its own timestamped file, instead of the macOS and Windows `-c:v copy`
-from MPEG-TS (`source_iso.rs:519-535`). No new encoder FFI. The in-process
-alternative (b) (libva or openh264 bindings writing MPEG-TS, SPS VUI
-rewriting, rate control, glibc and licence checks) is a plan of its own
-and is not part of this slice.
+**Architecture: (a), FFmpeg per ISO leg.** Each file (the Screen and every
+camera) has its own FFmpeg that encodes raw YUV420p with the encoder
+Combined's render-node policy chose (`h264_vaapi`, or `libopenh264` with its
+reason). No new encoder FFI. The in-process alternative (b) (libva or openh264
+bindings writing MPEG-TS, SPS VUI rewriting, rate control, glibc and licence
+checks) is a plan of its own and is not part of this slice.
+**The rule above all: a separate file never shortens, slows or stops the main
+recording.** So on Linux the files only follow it (`source_iso_linux.rs`):
+
+- Combined takes the path it takes with the setting off: no start barrier, no
+  shared batches, wall-clock stamps, its own Stop.
+- A file starts at Combined's epoch and shows, tick for tick, the pictures
+  Combined shows. Its time is its frame count, so no tick is ever skipped.
+  Pictures it owes wait in a queue of at most 128 MB; past that the last one
+  repeats.
+- Encoders open one after the other, Combined's first, then the Screen's, then
+  the cameras' in their order. Record waits for none of them.
+- An encoder that can't open is known by FFmpeg's own line for it, never by a
+  driver's words: that file is left out, with the encoder-limit notice.
+- A file more than 1 s behind ends alone when it falls back further than it
+  began, or has gained nothing in 3 s. One that opened late and catches up is
+  left alone.
+- When a fifth of Combined's pictures are not new two seconds in a row, files
+  end one at a time, the last camera first (plan 200 D1). A computer that misses
+  that many with the setting off too therefore loses all its files. The files'
+  FFmpegs run at a lower CPU priority, so Combined is served first.
+- After Stop a file has 2 s to finish, then keeps what it has. One that ends
+  before its first picture is not kept; when that is because the computer
+  couldn't keep up, its notice says 0:00.
+- 128 MB hold about 1.4 s of 1080p30 but only 0.3 s of 4K30, so a 4K file may
+  open on a still. A picture from just before Hide screen can stand there until
+  the queue has room, then the hidden still follows at once; nothing captured
+  while hidden gets in.
+- No trouble of a separate file fails the take, also not at the start: a file
+  that can't start is left out, with a notice.
+
 **Touches:** the Linux arm of `source_iso.rs` (per-leg encoder args from
-`select_linux_h264_encoder`, the CFR pacing, the FIFO per leg),
+`select_linux_h264_encoder`), the new `source_iso_linux.rs`,
 `SEPARATE_SOURCE_RECORDINGS_SUPPORTED` on Linux, the per-leg microphone
 taps from M7, `smoke:separate-source-fixture` on Linux.
 **Done when:** the fixture smoke passes on the Linux CI job (openh264);

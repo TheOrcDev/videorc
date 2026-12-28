@@ -75,23 +75,14 @@ pub enum ExportClass {
 }
 
 impl ExportClass {
-    /// Separate files are rows `<take_id>-screen` / `<take_id>-camera`
+    /// Separate files are rows `<take_id>-screen` / `<take_id>-camera[-n]`
     /// (`source_iso::commit_finished_source_iso_roles`); every other session
     /// id is a primary export.
     pub fn for_session(session_id: &str) -> Self {
-        for role in [
-            crate::source_iso::RecordingRole::Screen,
-            crate::source_iso::RecordingRole::Camera,
-        ] {
-            if let Some(take_id) = session_id
-                .strip_suffix(role.as_str())
-                .and_then(|rest| rest.strip_suffix('-'))
-                .filter(|take_id| !take_id.is_empty())
-            {
-                return Self::SeparateFile {
-                    take_id: take_id.to_string(),
-                };
-            }
+        if let Some(take_id) = crate::source_iso::SourceIsoFile::take_of(session_id) {
+            return Self::SeparateFile {
+                take_id: take_id.to_string(),
+            };
         }
         Self::Primary
     }

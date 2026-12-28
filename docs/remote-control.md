@@ -560,7 +560,7 @@ Chat text is attacker-controlled — render it as text, never as markup.
 `remote.lan.notes.set {enabled}`, `remote.lan.devices.notes {id, allowed}`,
 `remote.lan.notes.publish {text, fontScale, prompter?}`.
 Pushed: `remote.lan.status` `{ enabled, port?, addresses, devices[{id,name,
-createdAt,lastSeenAt?,connected,role,notesAllowed}], bindError?, pairingExpiresAt?, notesEnabled }` (never any
+createdAt,lastSeenAt?,connected,role,notesAllowed}], bindError?, firewallBlocks?, pairingExpiresAt?, notesEnabled }` (never any
 key material and never any note text) and `remote.lan.paired {deviceId, deviceName}` (the renderer
 toasts it — a new device on the control surface is never silent).
 
@@ -588,7 +588,11 @@ adapters are excluded so the QR never encodes an address a phone cannot reach.
 
 - Same network only. Guest/office Wi-Fi with client isolation cannot work.
 - macOS with the firewall on asks once to allow incoming connections for the
-  backend; Windows Defender asks on first bind.
+  backend; Windows Defender asks on first bind. Cancel there (or any answer
+  without administrator rights) leaves Block rules for `videorc-backend.exe`;
+  `firewallBlocks` is true while those rules stop every phone
+  (`remote_lan_firewall.rs`). Absent means nothing was found, not that a phone
+  gets through.
 - No wake lock on an `http://` page — disable auto-lock on the phone while
   streaming. (A native app solves this.)
 - IPv4 only; no mDNS discovery; no sending chat from the phone.

@@ -26,6 +26,8 @@ use crate::screens::{captions, notes, stream_manager};
 pub const WINDOW_COMMANDS: &[&str] = &[
     "blind-spots-set",
     "blind-spots-state",
+    #[cfg(debug_assertions)]
+    "cameras-parity-seed",
     "captions-window-close",
     "captions-window-open",
     "captions-window-set-bounds",
@@ -105,6 +107,8 @@ fn run(command: &str, params: &Map<String, Value>, cx: &mut App) -> Result<Value
         // Plan 283: the outline, in the launch's presentation.
         "blind-spots-set" => crate::blind_spots::smoke_set(params, cx),
         "blind-spots-state" => crate::blind_spots::smoke_state(cx),
+        #[cfg(debug_assertions)]
+        "cameras-parity-seed" => crate::cameras::smoke_seed(params, cx),
         "ring-light-set" => crate::ring_light::smoke_set(params, cx),
         "ring-light-state" => crate::ring_light::smoke_state(cx),
         // The Captions reader (⇧⌘C), as Electron's smoke opens it.

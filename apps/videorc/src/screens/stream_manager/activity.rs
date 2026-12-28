@@ -47,6 +47,7 @@ use videorc_kit::toggle_group::{ToggleGroup, ToggleItem};
 use videorc_kit::tooltip::tooltip;
 
 use super::chat::HighlightAnchor;
+use super::chat_rows::moved_on;
 use super::layout::MEDIUM_MIN;
 
 const OVERLAY_LAYOUT_EVENT: &str = "overlays.layout";
@@ -104,6 +105,8 @@ pub struct ActivityPane {
     runtime: Option<tokio::runtime::Handle>,
     session_id: Option<String>,
     items: Vec<ActivityItem>,
+    /// The platforms the filter offers ([`ActivityPane::platforms_now`]).
+    platforms: Vec<&'static str>,
     providers: Vec<LiveChatProviderState>,
     messages: Vec<Arc<LiveChatMessage>>,
     destination_events: Vec<DestinationEvent>,
@@ -117,6 +120,10 @@ pub struct ActivityPane {
     overlay_layout: Option<Value>,
     /// The rows' relative-time timer ([`ActivityPane::schedule_time_tick`]).
     time_tick: Option<Task<()>>,
+    /// What the pane listens to. It ends with the pane: detached, each
+    /// opening of the window left its listeners behind, reading every
+    /// backend event until one they wanted came.
+    _follows: Vec<Task<()>>,
 }
 
 impl EventEmitter<ActivityEvent> for ActivityPane {}
@@ -141,10 +148,11 @@ impl ActivityPane {
         let messages: Vec<Arc<LiveChatMessage>> = chat.messages.iter().cloned().collect();
         let destination_events = board.destination_events.clone();
         let audience = board.audience.clone();
-        let items = activity_items(&messages, &destination_events, audience.as_ref());
+        let items = activity_items(&messages, &destination_events);
+        let mut follows = Vec::new();
         if let Some(studio) = studio.as_ref() {
             let mut events = studio.backend().subscribe();
-            cx.spawn(async move |this, cx| {
+            follows.push(cx.spawn(async move |this, cx| {
                 loop {
                     let event = match events.recv().await {
                         Ok(event) => event,
@@ -167,12 +175,11 @@ impl ActivityPane {
                         break;
                     }
                 }
-            })
-            .detach();
+            }));
             #[cfg(debug_assertions)]
             {
                 let mut smoke_highlight = studio.smoke_chat_highlight();
-                cx.spawn(async move |this, cx| {
+                follows.push(cx.spawn(async move |this, cx| {
                     while smoke_highlight.changed().await.is_ok() {
                         let seed = smoke_highlight.borrow_and_update().clone();
                         if this
@@ -182,11 +189,10 @@ impl ActivityPane {
                             break;
                         }
                     }
-                })
-                .detach();
+                }));
             }
         }
-        cx.spawn(async move |this, cx| {
+        follows.push(cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
                     changed = live_chat.changed() => {
@@ -194,12 +200,7 @@ impl ActivityPane {
                             break;
                         }
                         let chat = live_chat.borrow().clone();
-                        let alive = this.update(cx, |pane, cx| {
-                            pane.session_id = chat.session_id.clone();
-                            pane.providers = chat.providers.clone();
-                            pane.messages = chat.messages.iter().cloned().collect();
-                            pane.rebuild(cx);
-                        });
+                        let alive = this.update(cx, |pane, cx| pane.apply_chat(&chat, cx));
                         if alive.is_err() {
                             break;
                         }
@@ -220,13 +221,13 @@ impl ActivityPane {
                     }
                 }
             }
-        })
-        .detach();
+        }));
         let mut pane = Self {
             studio,
             runtime,
             session_id,
             items,
+            platforms: Vec::new(),
             providers,
             messages,
             destination_events,
@@ -237,7 +238,9 @@ impl ActivityPane {
             highlight: ChatHighlight::default(),
             overlay_layout: None,
             time_tick: None,
+            _follows: follows,
         };
+        pane.platforms = pane.platforms_now();
         pane.read_backend(cx);
         pane.schedule_time_tick(cx);
         pane
@@ -403,7 +406,7 @@ impl ActivityPane {
 
     /// The platforms chat reads (providers, plus any event platform), in
     /// `PlatformFilter` order.
-    fn platforms(&self) -> Vec<&'static str> {
+    fn platforms_now(&self) -> Vec<&'static str> {
         PLATFORM_ORDER
             .iter()
             .copied()
@@ -422,14 +425,40 @@ impl ActivityPane {
             .collect()
     }
 
+    /// A chat update. Most are one viewer's message, which is no row here:
+    /// the pane then has nothing new to draw. Anything but new messages (a
+    /// removal, a destination's state) redraws whatever the rows say: the
+    /// window reads those too.
+    fn apply_chat(&mut self, chat: &LiveChat, cx: &mut Context<Self>) {
+        let only_new = moved_on(self.messages.iter(), &chat.messages).is_some()
+            && self.providers == chat.providers
+            && self.session_id == chat.session_id;
+        self.session_id = chat.session_id.clone();
+        self.providers = chat.providers.clone();
+        self.messages = chat.messages.iter().cloned().collect();
+        if self.read_rows(cx) || !only_new {
+            cx.notify();
+        }
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.items = activity_items(
-            &self.messages,
-            &self.destination_events,
-            self.audience.as_ref(),
-        );
-        self.schedule_time_tick(cx);
+        self.read_rows(cx);
         cx.notify();
+    }
+
+    /// The rows and the filter's platforms, from what the pane was last told.
+    /// True when either changed. Rows that stay keep their timer.
+    fn read_rows(&mut self, cx: &mut Context<Self>) -> bool {
+        let items = activity_items(&self.messages, &self.destination_events);
+        let platforms = self.platforms_now();
+        let rows_changed = self.items != items;
+        let changed = rows_changed || self.platforms != platforms;
+        self.items = items;
+        self.platforms = platforms;
+        if rows_changed {
+            self.schedule_time_tick(cx);
+        }
+        changed
     }
 
     /// One timer for the rows' "N min ago": it sleeps until the soonest
@@ -751,18 +780,7 @@ fn activity_capability_note(
 ) -> Option<String> {
     let mut notes: Vec<&str> = Vec::new();
     if platforms.contains(&"x") {
-        let named = audience.is_some_and(|a| {
-            a.platforms.iter().any(|entry| {
-                entry.platform == "x"
-                    && entry.named_follows_since.is_some()
-                    && entry.named_follows_until.is_none()
-            })
-        });
-        notes.push(if named {
-            "X doesn't share tips."
-        } else {
-            "X doesn't share tips. New X followers show as a count."
-        });
+        notes.push("X doesn't share tips.");
     }
     if platforms.contains(&"kick") {
         notes.push("Kick shows each new follow but doesn't share a follower total.");
@@ -800,7 +818,6 @@ fn copy_activity_text(item: &ActivityItem) -> String {
 enum ActivityRowActionKind {
     ShowOnStream,
     ThankInChat,
-    ReconnectTwitch,
     Copy,
 }
 
@@ -823,12 +840,6 @@ fn activity_row_action_specs(
     }
     if !destination && item.kind != ActivityKind::Announcement {
         actions.push((ActivityRowActionKind::ThankInChat, "Thank in chat"));
-    }
-    if item.unnamed && item.platform == "twitch" {
-        actions.push((
-            ActivityRowActionKind::ReconnectTwitch,
-            TWITCH_RECONNECT_LABEL,
-        ));
     }
     actions.push((ActivityRowActionKind::Copy, "Copy"));
     actions
@@ -878,9 +889,7 @@ fn parse_filter(id: &str) -> Option<ActivityFilter> {
 /// Gold") is the row's one line; its sentence ("Redeemed Hydrate the Orc ·
 /// 500 Orc Gold") says the same thing again, so it is the fact's tooltip
 /// and never a second line (coordinator call, owner list item 5). A row
-/// with no short fact (a count of followers nobody named) shows what its
-/// sentence adds to the name under it ("X didn't say who followed."),
-/// because that is where its reason lives.
+/// with no short fact shows its sentence under the name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RowTextLayout {
     body: Option<String>,
@@ -889,18 +898,8 @@ struct RowTextLayout {
 
 fn row_text_layout(item: &ActivityItem) -> RowTextLayout {
     if item.short.is_empty() {
-        // A count row's sentence opens with its count ("1 new follower.",
-        // "3 new followers."), which the name already says.
-        let rest = match item.line.strip_prefix(item.name.as_str()) {
-            Some(rest) => rest.trim_start_matches(['.', ' ']),
-            None if item.unnamed => item
-                .line
-                .split_once(". ")
-                .map_or(item.line.as_str(), |(_, reason)| reason),
-            None => item.line.as_str(),
-        };
         return RowTextLayout {
-            body: (!rest.is_empty()).then(|| rest.to_string()),
+            body: (!item.line.is_empty()).then(|| item.line.clone()),
             hint: None,
         };
     }
@@ -948,7 +947,6 @@ fn activity_row(
             let (id, icon_name) = match kind {
                 ActivityRowActionKind::ShowOnStream => ("show", IconName::Broadcast),
                 ActivityRowActionKind::ThankInChat => ("thank", IconName::PaperPlaneRight),
-                ActivityRowActionKind::ReconnectTwitch => ("follow-names", IconName::UserCircle),
                 ActivityRowActionKind::Copy => ("copy", IconName::Copy),
             };
             let copy_payload = copy_payload.clone();
@@ -960,9 +958,6 @@ fn activity_row(
             KebabMenuItem::new(id, label, move |_, app| match kind {
                 ActivityRowActionKind::Copy => {
                     app.write_to_clipboard(ClipboardItem::new_string(copy_payload.clone()));
-                }
-                ActivityRowActionKind::ReconnectTwitch => {
-                    crate::app::shell::open_destination_in_main("twitch".to_string(), app);
                 }
                 ActivityRowActionKind::ShowOnStream => {
                     if let Some(msg_id) = message_id.as_deref() {
@@ -1131,7 +1126,7 @@ impl Render for ActivityPane {
         let muted = hsla(t.muted_foreground);
         let border = hsla(t.border);
         let narrow = f32::from(window.viewport_size().width) < MEDIUM_MIN;
-        let platforms = self.platforms();
+        let platforms = self.platforms.clone();
         let shown = self.shown();
         let filtering = self.filter.is_some() || self.platform.is_some();
         let needs_bits_points = twitch_needs_bits_points(&platforms, self.audience.as_ref());
@@ -1254,7 +1249,7 @@ mod tests {
     use super::*;
     use videorc_app_core::stream_manager::dashboard::PlatformAudience;
 
-    fn sample_item(kind: ActivityKind, platform: &str, unnamed: bool) -> ActivityItem {
+    fn sample_item(kind: ActivityKind, platform: &str) -> ActivityItem {
         ActivityItem {
             id: "item-1".into(),
             kind,
@@ -1269,21 +1264,18 @@ mod tests {
             at: "2026-11-30T00:05:00Z".into(),
             message_id: Some("msg-1".into()),
             gift: false,
-            unnamed,
-            follows: 0,
         }
     }
 
     /// Item 5: a redeem says its reward and cost once; the sentence that
-    /// repeats them is the fact's tooltip. A count nobody named keeps its
-    /// reason under the name, without saying the count twice.
+    /// repeats them is the fact's tooltip.
     #[test]
     fn a_row_says_its_fact_once() {
         let redeem = ActivityItem {
             kind: ActivityKind::Redemption,
             short: "Hydrate the Orc · 500 Orc Gold".into(),
             line: "Redeemed Hydrate the Orc · 500 Orc Gold".into(),
-            ..sample_item(ActivityKind::Redemption, "twitch", false)
+            ..sample_item(ActivityKind::Redemption, "twitch")
         };
         assert_eq!(
             row_text_layout(&redeem),
@@ -1295,31 +1287,9 @@ mod tests {
         let same = ActivityItem {
             short: "Announcement".into(),
             line: "Announcement".into(),
-            ..sample_item(ActivityKind::Announcement, "twitch", false)
+            ..sample_item(ActivityKind::Announcement, "twitch")
         };
         assert_eq!(row_text_layout(&same).hint, None);
-        let unnamed = ActivityItem {
-            name: "3 new followers".into(),
-            short: String::new(),
-            line: "3 new followers. X didn't say who followed.".into(),
-            ..sample_item(ActivityKind::Follow, "x", true)
-        };
-        assert_eq!(
-            row_text_layout(&unnamed),
-            RowTextLayout {
-                body: Some("X didn't say who followed.".into()),
-                hint: None,
-            }
-        );
-        let one = ActivityItem {
-            name: "New follower".into(),
-            line: "1 new follower. X didn't say who followed.".into(),
-            ..unnamed.clone()
-        };
-        assert_eq!(
-            row_text_layout(&one).body.as_deref(),
-            Some("X didn't say who followed.")
-        );
         assert_eq!(
             row_words(&redeem, "2 min ago"),
             "ViewerOne, Redeemed Hydrate the Orc · 500 Orc Gold, 2 min ago, Twitch"
@@ -1332,7 +1302,7 @@ mod tests {
     fn the_time_tick_sleeps_until_the_soonest_label_changes() {
         let at = |at: &str| ActivityItem {
             at: at.into(),
-            ..sample_item(ActivityKind::Follow, "twitch", false)
+            ..sample_item(ActivityKind::Follow, "twitch")
         };
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T10:00:30Z")
             .unwrap()
@@ -1372,24 +1342,20 @@ mod tests {
         assert!(!twitch_needs_bits_points(&["youtube"], Some(&audience)));
         let note = activity_capability_note(&["twitch"], Some(&audience)).unwrap();
         assert!(note.contains("Twitch names each follower once you allow it."));
+        assert_eq!(
+            activity_capability_note(&["x"], None).as_deref(),
+            Some("X doesn't share tips.")
+        );
     }
 
     #[test]
     fn row_actions_and_copy_text_match_electron_contract() {
-        let item = sample_item(ActivityKind::Follow, "twitch", true);
+        let item = sample_item(ActivityKind::Follow, "twitch");
         let actions: Vec<&str> = activity_row_action_specs(&item, RowPhase::Idle)
             .into_iter()
             .map(|(_, label)| label)
             .collect();
-        assert_eq!(
-            actions,
-            vec![
-                "Show on stream",
-                "Thank in chat",
-                "Reconnect Twitch",
-                "Copy"
-            ]
-        );
+        assert_eq!(actions, vec!["Show on stream", "Thank in chat", "Copy"]);
         let live_actions: Vec<&str> = activity_row_action_specs(&item, RowPhase::Live)
             .into_iter()
             .map(|(_, label)| label)
@@ -1402,12 +1368,86 @@ mod tests {
 
         let dest = ActivityItem {
             message_id: None,
-            ..sample_item(ActivityKind::DestinationFailed, "youtube", false)
+            ..sample_item(ActivityKind::DestinationFailed, "youtube")
         };
         let dest_actions: Vec<&str> = activity_row_action_specs(&dest, RowPhase::Idle)
             .into_iter()
             .map(|(_, label)| label)
             .collect();
         assert_eq!(dest_actions, vec!["Copy"]);
+    }
+
+    /// A viewer's message is no row here: it redrew the window all the same
+    /// before W207. What the pane or the window around it says still does.
+    #[gpui::test]
+    fn only_what_the_pane_shows_redraws_it(cx: &mut gpui::TestAppContext) {
+        use serde_json::json;
+        let runtime = crate::test_backend::runtime();
+        let _entered = runtime.enter();
+        cx.update(videorc_kit::init);
+        let (_backend, studio) = crate::test_backend::studio_alone();
+        let made = studio.clone();
+        let (pane, window) = cx.add_window_view(move |_, cx| {
+            ActivityPane::new(made.live_chat(), made.dashboard(), cx)
+        });
+        let redraws = std::rc::Rc::new(std::cell::Cell::new(0));
+        window.update(|_, cx| {
+            let redraws = redraws.clone();
+            cx.observe(&pane, move |_, _| redraws.set(redraws.get() + 1))
+                .detach();
+        });
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let say = |id: usize, extra: Value| {
+            let mut message = json!({
+                "id": format!("m{id}"),
+                "platform": "twitch",
+                "sessionId": "s",
+                "authorName": "Ada",
+                "messageText": "hello",
+                "eventType": "message",
+                "receivedAt": now,
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                message[key] = value.clone();
+            }
+            ("liveChat.message", message)
+        };
+        let land = |(event, payload): (&str, Value)| {
+            let event = BackendEvent::Untyped {
+                event: event.into(),
+                payload,
+            };
+            crate::test_backend::land(&studio, event);
+            window.run_until_parked();
+            redraws.replace(0)
+        };
+        land((
+            "liveChat.snapshot",
+            json!({ "sessionId": "s", "providers": [], "messages": [] }),
+        ));
+        land(say(1, json!({})));
+        assert_eq!(land(say(2, json!({}))), 0);
+        let follow = json!({ "eventType": "follow", "details": { "kind": "follow" } });
+        assert_eq!(land(say(3, follow)), 1);
+        assert_eq!(land(say(4, json!({}))), 0);
+        // Its platform joins the filter.
+        assert_eq!(land(say(5, json!({ "platform": "kick" }))), 1);
+        // Neither is a row, but the status bar and Sidekick's cards read them.
+        let removed = json!({ "isDeleted": true, "eventType": "deleted" });
+        assert_eq!(land(say(4, removed)), 1);
+        let provider = json!({
+            "id": "tw", "platform": "twitch", "state": "connected",
+            "read": "ready", "write": "ready", "message": ""
+        });
+        assert_eq!(land(("liveChat.providerStatus", provider)), 1);
+        assert_eq!(land(say(6, json!({}))), 0);
+        assert_eq!(
+            pane.read_with(window, |pane, _| (pane.items.len(), pane.messages.len())),
+            (1, 6)
+        );
+        // The follow's "just now" still turns into "1 min ago".
+        window.executor().advance_clock(Duration::from_secs(61));
+        window.run_until_parked();
+        assert!(redraws.get() >= 1);
     }
 }

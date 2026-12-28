@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -32,7 +33,7 @@ use crate::color::{
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
     GpuCameraLook, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
-    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor, releases,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -44,6 +45,9 @@ use leg_cost::{CompositorLeg, LegCost, LegCostWindow, TickLegCosts};
 #[path = "compositor_preview_frame_lease.rs"]
 pub(crate) mod preview_frame_lease;
 use preview_frame_lease::presented_frame_store_unguarded;
+#[cfg(test)]
+#[path = "compositor_camera_cut_tests.rs"]
+mod camera_cut_tests;
 #[cfg(test)]
 #[path = "compositor_scene_switch_tests.rs"]
 mod scene_switch_tests;
@@ -65,8 +69,8 @@ use crate::editor_chrome::{ChromeQuad, editor_chrome_quads};
 use crate::frame_store::{FrameHandle, FrameStore};
 use crate::preview_camera::{
     PreviewCameraFrameInfo, PreviewCameraFrameSource, PreviewCameraPixelFormat,
-    preview_camera_frame_source, preview_camera_recovery_evidence, preview_camera_restart_snapshot,
-    preview_camera_restart_snapshot_is_frameless_zombie, try_preview_camera_frame_source,
+    camera_frame_source_showing, preview_camera_recovery_evidence, preview_camera_restart_snapshot,
+    preview_camera_restart_snapshot_is_frameless_zombie, try_camera_frame_source_showing,
 };
 use crate::preview_screen::{
     ConfirmedScreenFrame, PreviewScreenFrameInfo, PreviewScreenFrameSource,
@@ -84,15 +88,17 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyMatte,
-    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop, SceneFit, SceneMask,
-    SceneMaskTester, SignedPixelRect, background_stage_margin, background_zoom_crop,
-    camera_chroma_key, camera_mask, chroma_key_alpha_rgb, chroma_key_edge_despill_rgb,
-    chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8, chroma_key_matte_cell,
-    chroma_key_reduction_level, chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels,
-    scene_crop_from_transform, scene_source_fit, scene_source_rect_pixels,
-    scene_source_render_transform,
+    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CellTap, ChromaKeyJudge, ChromaKeyMatte,
+    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, KeyedAlphas, MatteTile, PixelRect,
+    SceneCrop, SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
+    background_zoom_crop, camera_box_layout, camera_chroma_key, camera_mask,
+    chroma_key_edge_despill_keeps, chroma_key_edge_despill_rgb_with, chroma_key_guide_chroma_u8,
+    chroma_key_guide_luma_u8, chroma_key_matte_cell, chroma_key_reduction_level,
+    chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform,
+    scene_source_fit, scene_source_rect_pixels, scene_source_render_transform,
 };
+#[cfg(test)]
+use crate::scene_geometry::{CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, chroma_key_edge_despill_rgb};
 #[cfg(target_os = "macos")]
 pub use crate::source_mask::SourceMask;
 use crate::source_registry::SourceKey;
@@ -102,6 +108,8 @@ use crate::windows_d3d11_device::{
     WindowsD3d11TextureLeaseTicket,
 };
 pub(crate) use preview_frame_lease::{CompositorPreviewFrameLease, acquire_preview_frame};
+pub(crate) use unchanged_tick::{HeldTotal, always_compose as unchanged_hold_disabled};
+use videorc_protocol::cameras::is_other_camera_source_id;
 
 #[cfg(test)]
 use crate::protocol::LayoutPreset;
@@ -161,6 +169,10 @@ pub struct CompositorFrameExportHandle {
     /// picture: looked up in the evidence, a busy compositor lock lost it, and
     /// the Preview took the held second for a slow frame.
     held_total_ms: u32,
+    /// When the picture's source was last known to look like this
+    /// ([`content_current_at`]), for the Preview's CPU ring: its reader measures
+    /// the Preview's delay from here. `None` is the capture time.
+    content_current_at: Option<Instant>,
     #[cfg(target_os = "macos")]
     pub(crate) metal_target: Option<Arc<crate::metal_compositor::MetalCompositorTargetPixelBuffer>>,
     d3d11_texture: Option<WindowsD3d11TextureLeaseTicket>,
@@ -188,6 +200,15 @@ impl CompositorFrameExportHandle {
         self.held_total_ms
     }
 
+    pub(crate) fn with_content_current_at(mut self, at: Instant) -> Self {
+        self.content_current_at = Some(at);
+        self
+    }
+
+    pub(crate) fn content_current_at(&self) -> Option<Instant> {
+        self.content_current_at
+    }
+
     pub(crate) fn is_benchmark(&self) -> bool {
         self.benchmark
     }
@@ -211,6 +232,7 @@ impl CompositorFrameExportHandle {
             benchmark: false,
             test_pattern_scene: false,
             held_total_ms: 0,
+            content_current_at: None,
         }
     }
 
@@ -224,6 +246,7 @@ impl CompositorFrameExportHandle {
             benchmark: false,
             test_pattern_scene: false,
             held_total_ms: 0,
+            content_current_at: None,
         }
     }
 
@@ -482,6 +505,13 @@ impl Drop for NativeSourceOutputLease {
     }
 }
 
+#[derive(Debug, Clone)]
+struct IsoCamera {
+    camera_id: String,
+    /// The take it belongs to.
+    take: Arc<source_iso_batch::SourceIsoBatchStore>,
+}
+
 #[derive(Debug)]
 pub struct CompositorRuntime {
     pub status: CompositorStatus,
@@ -493,6 +523,12 @@ pub struct CompositorRuntime {
     /// a rescale of) the primary snapshot.
     simulcast_scene: Option<CompositorSceneSnapshot>,
     source_edit_receipt: Option<SourceEditReceipt>,
+    /// The camera last cut to, as read while the cut held it (plan 279 M3):
+    /// the tick that first draws it never has to wait for its entry.
+    cut_camera: Option<PreviewCameraFrameSource>,
+    /// The camera the running take's Camera file records, set by the first cut
+    /// away from it. The file keeps its camera; the scene does not.
+    iso_camera: Option<IsoCamera>,
     native_source_output_authority: Arc<NativeSourceOutputAuthority>,
     /// Process-local arrival order for scene updates. External revisions can
     /// intentionally repeat, so equal-revision prepares need this second
@@ -751,15 +787,15 @@ impl CompositorFrameConsumer {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CompositorStartParams {
     pub target_fps: u32,
     pub width: u32,
     pub height: u32,
     pub frame_consumer: CompositorFrameConsumer,
     pub stream_output: Option<CompositorAuxiliaryOutput>,
-    /// Plan 157: Screen/Camera ISO legs; `None` on every ordinary run.
-    pub source_iso_output: Option<CompositorSourceIsoOutput>,
+    /// Plan 157: the separate files' legs; `None` on every ordinary run.
+    pub source_iso_output: Option<CompositorSourceIsoTake>,
     /// Per-leg caption overlay plan (R1): `primary` is the recording (or the
     /// stream when stream-only); `aux` is the split stream leg.
     pub caption_overlay_on_primary: bool,
@@ -795,29 +831,91 @@ pub struct CompositorStartParams {
 }
 
 /// Plan 157: the separate-source (ISO) legs. The Screen leg renders at the
-/// recording profile canvas (fit/contain); the Camera leg at the camera's own
-/// size fitted inside that canvas (plan 200 D2), or the canvas when the
-/// camera's format was unknown at arm time. Each publishes into its own frame
-/// store, which the Screen/Camera encoder bridges read. Neither leg carries
-/// captions, highlight cards, backgrounds or scene geometry.
+/// recording profile canvas (fit/contain); a camera's leg at that camera's own
+/// size fitted inside the canvas (plan 200 D2), or the canvas when its format
+/// was unknown at arm time. Each publishes into its own frame store, which that
+/// file's encoder bridge reads. No leg carries captions, highlight cards,
+/// backgrounds or scene geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompositorSourceIsoOutput {
     pub width: u32,
     pub height: u32,
-    pub camera_width: u32,
-    pub camera_height: u32,
     pub frame_consumer: CompositorFrameConsumer,
 }
 
-/// The per-role ISO frame stores of a live run.
+/// The separate files a run is started for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositorSourceIsoTake {
+    pub output: CompositorSourceIsoOutput,
+    pub screen: bool,
+    /// One file each. The first is the selected camera's, and follows a change
+    /// of the selection; the others keep the camera named here.
+    pub cameras: Vec<SourceIsoCameraLeg>,
+}
+
+/// One camera's file: whose it is, and its raster, fixed at arm time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceIsoCameraLeg {
+    pub camera_id: String,
+    pub size: (u32, u32),
+}
+
+/// The ISO frame stores of a live run, one per file.
 #[derive(Debug, Clone)]
 pub struct CompositorSourceIsoFrameStores {
     pub screen: CompositorFrameStore,
-    pub camera: CompositorFrameStore,
-    /// The Camera leg's raster, fixed at arm time (plan 200 D2). The Camera
-    /// encoder reads it from here, so it always matches what the leg draws.
-    pub camera_size: (u32, u32),
+    pub cameras: Arc<[SourceIsoCameraStore]>,
     pub(crate) batches: Arc<source_iso_batch::SourceIsoBatchStore>,
+}
+
+/// The encoder reads the raster from here, so it always matches what the leg
+/// draws.
+#[derive(Debug)]
+pub struct SourceIsoCameraStore {
+    pub leg: SourceIsoCameraLeg,
+    pub store: CompositorFrameStore,
+}
+
+impl CompositorSourceIsoFrameStores {
+    pub fn new(screen: bool, cameras: Vec<SourceIsoCameraLeg>) -> Self {
+        let store = || Arc::new(StdMutex::new(FrameStore::new(2)));
+        Self {
+            batches: Arc::new(source_iso_batch::SourceIsoBatchStore::new(
+                screen,
+                cameras.len(),
+            )),
+            screen: store(),
+            cameras: cameras
+                .into_iter()
+                .take(source_iso_batch::MAX_CAMERA_FILES)
+                .map(|leg| SourceIsoCameraStore {
+                    leg,
+                    store: store(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The camera each file that still records shows, with the file's place.
+    /// `selected` is the first file's: the selection, or the camera a cut took
+    /// off the scene. `same` tells whether two ids name one camera.
+    fn cameras_recorded<'a>(
+        &'a self,
+        selected: Option<&'a str>,
+        same: impl Fn(&str, &str) -> bool,
+    ) -> impl Iterator<Item = (usize, &'a str)> {
+        let active = self.batches.membership().active;
+        let own = |place: usize| Some(self.cameras.get(place)?.leg.camera_id.as_str());
+        // A selection that moved to a camera with a file of its own leaves the
+        // first file where it was: no two files of one camera.
+        let doubled = (1..self.cameras.len())
+            .filter_map(own)
+            .any(|other| selected.is_some_and(|selected| same(selected, other)));
+        let first = selected.and_then(|selected| if doubled { own(0) } else { Some(selected) });
+        (0..self.cameras.len())
+            .filter(move |place| active[source_iso_batch::CAMERA + place])
+            .filter_map(move |place| Some((place, if place == 0 { first? } else { own(place)? })))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1545,6 +1643,18 @@ struct CompositorLiveSources {
     #[cfg(target_os = "linux")]
     linux_gl: LinuxGlCompositorSlot,
     camera: Option<PreviewCameraFrameSource>,
+    /// The camera the scene's main camera box names (plan 279 M2b): `camera`
+    /// is read from that camera's pool entry. `None` reads the main camera.
+    scene_camera: Option<String>,
+    /// Further cameras the scenes name, each read like `camera`. Empty while
+    /// scenes show one camera: a camera that is only ready is never read, so
+    /// it costs no upload.
+    other_cameras: Vec<OtherLiveCamera>,
+    cut_camera: Option<PreviewCameraFrameSource>,
+    /// The scene's camera took another one's place: its first frame is read
+    /// even if the capture has to be waited for, so no tick draws the box
+    /// empty between the two.
+    camera_after_another: bool,
     screen: Option<PreviewScreenFrameSource>,
     last_camera_frame: Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)>,
     /// Plan 210 S3: the screen frame on air. It survives a source change
@@ -1576,6 +1686,136 @@ struct CompositorLiveSources {
     /// Plan 261 S2: the last published picture's inputs, to hold it while
     /// they do not change.
     unchanged: unchanged_tick::UnchangedTicks,
+}
+
+/// One camera and the newest frame read from it.
+#[derive(Debug, Clone)]
+pub(crate) struct OtherLiveCamera {
+    /// What the scene or the file calls it: a camera that was plugged in
+    /// elsewhere may run under its other id.
+    pub(crate) camera_id: String,
+    pub(crate) source: PreviewCameraFrameSource,
+    pub(crate) last_frame: Option<FrameHandle<PreviewCameraPixelFormat>>,
+}
+
+impl OtherLiveCamera {
+    /// Read the newest frame. The one held stays when the camera has none, or
+    /// while the next is being put in; only the very first read waits for that,
+    /// so no box, and no Camera file, is drawn without a picture.
+    pub(crate) fn read_frame(&mut self) {
+        match self.source.try_latest_frame_result() {
+            Ok(Some((frame, _))) => self.last_frame = Some(frame),
+            Err(()) if self.last_frame.is_none() => {
+                self.last_frame = self.source.latest_frame_blocking().map(|(frame, _)| frame);
+            }
+            Ok(None) | Err(()) => {}
+        }
+        if let Some(frame) = self.last_frame.as_mut() {
+            crate::preview_camera::guard::hide_if_plain(frame);
+        }
+    }
+}
+
+/// The cameras `named` beside `main`, each once and read for this tick. One
+/// that is not running is left out, and its box is drawn black. `held` is what
+/// the last tick had, and `left_main` the main camera it had: one a cut has
+/// just taken off the main box keeps its handle and its frame in the box it
+/// moved to. One the last tick did not have, held by a reader right now, is read
+/// through the handle its scene came with, so its box never appears without a
+/// picture.
+pub(crate) fn bind_other_cameras<'a>(
+    state: &AppState,
+    named: impl Iterator<Item = &'a str>,
+    main: Option<&str>,
+    held: &[OtherLiveCamera],
+    left_main: impl Fn() -> Option<OtherLiveCamera>,
+) -> Vec<OtherLiveCamera> {
+    let mut others: Vec<OtherLiveCamera> = Vec::new();
+    for camera_id in named {
+        let is_it = |source: &PreviewCameraFrameSource| {
+            source
+                .source_key()
+                .is_some_and(|key| state.cameras.same_camera(&key.id, camera_id))
+        };
+        if Some(camera_id) == main || others.iter().any(|other| other.camera_id == camera_id) {
+            continue;
+        }
+        let held = held
+            .iter()
+            .find(|other| other.camera_id == camera_id)
+            .cloned()
+            .or_else(|| left_main().filter(|left| is_it(&left.source)));
+        let source = match try_camera_frame_source_showing(state, Some(camera_id)) {
+            Ok(source) => source.filter(is_it),
+            Err(()) => held
+                .as_ref()
+                .map(|held| held.source.clone())
+                .filter(PreviewCameraFrameSource::publication_unchanged)
+                .or_else(|| state.cameras.scene_handle(camera_id)),
+        };
+        let Some(source) = source else { continue };
+        let last_frame = held
+            .filter(|held| held.source.generation() == source.generation())
+            .and_then(|held| held.last_frame);
+        let mut other = OtherLiveCamera {
+            camera_id: camera_id.to_string(),
+            source,
+            last_frame,
+        };
+        other.read_frame();
+        others.push(other);
+    }
+    others
+}
+
+/// One camera's frame for this tick, and which camera it is.
+#[derive(Debug, Clone)]
+struct LiveCameraFrame {
+    key: SourceKey,
+    identity: u64,
+    frame: FrameHandle<PreviewCameraPixelFormat>,
+}
+
+/// How a leg's camera sources find their frames (plan 279 M2b): the leg's own
+/// `camera_frame` belongs to `main`, every other camera is looked up by the
+/// device the source names. A source never draws a camera it does not name.
+#[derive(Debug, Clone, Copy, Default)]
+struct CameraBinding<'a> {
+    /// The camera `camera_frame` is from. `None` (tests) draws that frame for
+    /// every camera source.
+    main: Option<(&'a SourceKey, u64)>,
+    others: &'a [LiveCameraFrame],
+}
+
+impl<'a> CameraBinding<'a> {
+    fn frame_for(
+        self,
+        source: &SceneSource,
+        main_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    ) -> Option<(&'a FrameHandle<PreviewCameraPixelFormat>, u64)> {
+        if let Some(other) = self
+            .others
+            .iter()
+            .find(|other| source_matches_key(source, Some(&other.key)))
+        {
+            return Some((&other.frame, other.identity));
+        }
+        match self.main {
+            Some((key, _)) if !source_matches_key(source, Some(key)) => None,
+            Some((_, identity)) => main_frame.map(|frame| (frame, identity)),
+            None => main_frame.map(|frame| (frame, 0)),
+        }
+    }
+}
+
+/// One capture of one camera. Two cameras can be at the same generation
+/// number, so the number alone would mix their chroma-key histories.
+fn camera_capture_identity(source: &PreviewCameraFrameSource) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    source.source_key().map(|key| &key.id).hash(&mut hasher);
+    source.generation().hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1699,6 +1939,9 @@ struct CompositorRenderCache {
     /// Plan 272: see `CompositorRuntime::display_demand`.
     display_demand: crate::preview_cpu_ring::DisplayDemand,
     source_iso_frame_stores: Option<CompositorSourceIsoFrameStores>,
+    /// See `CompositorRuntime`.
+    cut_camera: Option<PreviewCameraFrameSource>,
+    iso_camera: Option<String>,
     snapshot: Option<CompositorSceneSnapshot>,
     simulcast_snapshot: Option<CompositorSceneSnapshot>,
     transition: Option<SceneTransition>,
@@ -1741,6 +1984,16 @@ struct CompositorRenderCache {
 }
 
 impl CompositorRenderCache {
+    /// The cameras the take's own files record now, by their files' places. A
+    /// selection turned Off ends the first file, whatever a cut made of it.
+    fn recorded_cameras(&self, state: &AppState) -> impl Iterator<Item = (usize, &str)> {
+        let first = selected_camera_id(self.snapshot.as_ref())
+            .map(|selected| self.iso_camera.as_deref().unwrap_or(selected));
+        self.source_iso_frame_stores.iter().flat_map(move |stores| {
+            stores.cameras_recorded(first, |one, other| state.cameras.same_camera(one, other))
+        })
+    }
+
     fn capture_source_needs(&self) -> crate::live_layout::SceneSourceNeeds {
         let iso = active_source_iso_capture_needs(
             self.snapshot.as_ref(),
@@ -1827,6 +2080,8 @@ impl CompositorRenderCache {
             pixel_demand: compositor.pixel_demand.clone(),
             display_demand: compositor.display_demand.clone(),
             source_iso_frame_stores: compositor.source_iso_frame_stores.clone(),
+            cut_camera: compositor.cut_camera.clone(),
+            iso_camera: compositor.iso_camera_id().map(ToString::to_string),
             snapshot: snapshot.cloned(),
             simulcast_snapshot: compositor.simulcast_scene.clone(),
             transition: compositor.scene_transition.clone().filter(|_| !benchmark),
@@ -1889,7 +2144,7 @@ impl CompositorLiveSources {
 
     async fn refresh_sources(mut self, state: &AppState) -> Self {
         let (camera, screen) = tokio::join!(
-            preview_camera_frame_source(state),
+            camera_frame_source_showing(state, self.scene_camera.as_deref()),
             preview_screen_frame_source(state)
         );
         if !same_camera_source(self.camera.as_ref(), camera.as_ref()) {
@@ -1933,7 +2188,12 @@ impl CompositorLiveSources {
         &mut self,
         state: &AppState,
     ) -> Option<CompositorCameraSourceChange> {
-        let Ok(camera) = try_preview_camera_frame_source(state) else {
+        let camera = try_camera_frame_source_showing(state, self.scene_camera.as_deref());
+        let camera = match camera {
+            Err(()) => self.cut_camera_source().map(Some).ok_or(()),
+            read => read,
+        };
+        let Ok(camera) = camera else {
             // The runtime is held by someone else this tick. Most holders
             // only read it (status, cadence evidence, diagnostics); dropping
             // the camera for their tick put one black camera frame into the
@@ -2020,6 +2280,7 @@ impl CompositorLiveSources {
     /// contended authority is retried next frame, never waited on and never
     /// allowed to prove that retained camera pixels are still eligible.
     fn adopt_for_scene(&mut self, state: &AppState, cache: &CompositorRenderCache) {
+        self.bind_scene_cameras(state, cache);
         let revisions = (
             cache.snapshot.as_ref().map(|s| s.revision),
             cache.simulcast_snapshot.as_ref().map(|s| s.revision),
@@ -2041,6 +2302,8 @@ impl CompositorLiveSources {
             .flat_map(|s| &s.sources)
             .filter(|s| s.visible)
             .any(|source| match source.kind {
+                // The other cameras are bound one by one below.
+                SceneSourceKind::Camera if is_other_camera_source_id(&source.id) => false,
                 SceneSourceKind::Camera => !source_matches_key(
                     source,
                     self.camera
@@ -2081,6 +2344,50 @@ impl CompositorLiveSources {
         *self = refreshed;
     }
 
+    /// Which cameras this tick's scenes name (plan 279 M2b): the main one is
+    /// the program's first camera source, else the vertical scene's.
+    fn bind_scene_cameras(&mut self, state: &AppState, cache: &CompositorRenderCache) {
+        let mut named = scene_camera_ids(cache.snapshot.as_ref())
+            .chain(scene_camera_ids(cache.simulcast_snapshot.as_ref()))
+            .chain(
+                cache
+                    .recorded_cameras(state)
+                    .map(|(_, camera_id)| camera_id),
+            );
+        let main = named.next();
+        if self.scene_camera.as_deref() != main {
+            let replaces = self.scene_camera.is_some() && main.is_some();
+            self.scene_camera = main.map(ToString::to_string);
+            // Read the camera the scene names now in this same tick.
+            self.camera_binding_verified = false;
+            self.adopted_scene_revisions = None;
+            self.camera_after_another = replaces;
+        }
+        let others = bind_other_cameras(state, named, main, &self.other_cameras, || {
+            let source = self.camera.clone()?;
+            Some(OtherLiveCamera {
+                camera_id: source.source_key()?.id.clone(),
+                source,
+                last_frame: (self.last_camera_frame.as_ref()).map(|(frame, _)| frame.clone()),
+            })
+        });
+        self.other_cameras = others;
+        self.cut_camera = cache.cut_camera.clone();
+    }
+
+    /// The scene's camera, when its entry is held by a reader on the very tick
+    /// that has to show it: the handle the cut read, as long as nothing has
+    /// happened to that camera since.
+    fn cut_camera_source(&self) -> Option<PreviewCameraFrameSource> {
+        self.cut_camera
+            .as_ref()
+            .filter(|source| {
+                source.source_key().map(|key| key.id.as_str()) == self.scene_camera.as_deref()
+                    && source.publication_unchanged()
+            })
+            .cloned()
+    }
+
     /// Whether this tick drew without the newest frame of either source, held
     /// or not: an unread frame can't tell a held tick that it is out of date.
     fn take_late_read(&mut self) -> bool {
@@ -2107,14 +2414,25 @@ impl CompositorLiveSources {
     fn latest_camera_frame(
         &mut self,
     ) -> Option<(FrameHandle<PreviewCameraPixelFormat>, LayoutSettings)> {
+        self.read_camera_frame();
+        let (frame, _layout) = self.last_camera_frame.as_mut()?;
+        crate::preview_camera::guard::hide_if_plain(frame);
+        self.last_camera_frame.clone()
+    }
+
+    fn read_camera_frame(&mut self) {
         let Some(source) = self.camera.clone() else {
-            return self.last_camera_frame.clone();
+            return;
         };
         if self.last_camera_frame.is_none() {
-            if let Ok(Some(frame)) = source.try_latest_frame_result() {
-                self.last_camera_frame = Some(frame);
+            match source.try_latest_frame_result() {
+                Ok(Some(frame)) => self.last_camera_frame = Some(frame),
+                Err(()) if self.camera_after_another => {
+                    self.last_camera_frame = source.latest_frame_blocking();
+                }
+                Ok(None) | Err(()) => {}
             }
-            return self.last_camera_frame.clone();
+            return;
         }
 
         match source.try_latest_frame_result() {
@@ -2147,7 +2465,6 @@ impl CompositorLiveSources {
                 frame.captured_at.elapsed().as_millis() as u64,
             );
         }
-        self.last_camera_frame.clone()
     }
 
     /// Read Hide screen once for the tick, before anything is drawn. The
@@ -2306,6 +2623,104 @@ fn should_blocking_refresh_live_source<P, M>(
             || (consecutive_try_lock_misses >= COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_MISSES
                 && age >= COMPOSITOR_LIVE_SOURCE_CONTENDED_RECOVERY_AFTER)
     })
+}
+
+/// The device of every visible camera source, in the scene's order.
+/// The main camera box; every camera source that is not one of the scene's
+/// other cameras (plan 279 M5).
+pub(crate) fn is_main_camera_source(source: &SceneSource) -> bool {
+    source.kind == SceneSourceKind::Camera && !is_other_camera_source_id(&source.id)
+}
+
+fn scene_camera_ids(snapshot: Option<&CompositorSceneSnapshot>) -> impl Iterator<Item = &str> {
+    snapshot
+        .and_then(|snapshot| snapshot.scene.as_ref())
+        .into_iter()
+        .flat_map(visible_camera_ids)
+}
+
+/// The main camera first, wherever its box is in the stack.
+fn visible_camera_ids(scene: &Scene) -> impl Iterator<Item = &str> {
+    let named = |others: bool| {
+        scene
+            .sources
+            .iter()
+            .filter(move |source| {
+                source.visible
+                    && source.kind == SceneSourceKind::Camera
+                    && is_other_camera_source_id(&source.id) == others
+            })
+            .filter_map(|source| source.device_id.as_deref())
+    };
+    named(false).chain(named(true))
+}
+
+/// The camera in the scene's main camera box.
+pub(crate) fn scene_camera_id(scene: &Scene) -> Option<String> {
+    visible_camera_ids(scene).next().map(ToString::to_string)
+}
+
+/// The cameras something reads now, by the ids they are named by.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CamerasInUse {
+    /// The program and the vertical scene show them.
+    pub on_air: Vec<String>,
+    /// These, then the ones only a file of the take records.
+    pub all: Vec<String>,
+}
+
+/// The camera the take's file at `place` records now.
+pub(crate) async fn recorded_camera(state: &AppState, place: usize) -> Option<String> {
+    let compositor = state.compositor.lock().await;
+    let selected = selected_camera_id(compositor.scene.as_ref());
+    let first = compositor.iso_camera_id().or(selected);
+    compositor
+        .source_iso_frame_stores
+        .as_ref()?
+        .cameras_recorded(first, |one, other| state.cameras.same_camera(one, other))
+        .find(|(at, _)| *at == place)
+        .map(|(_, camera_id)| camera_id.to_string())
+}
+
+pub(crate) async fn cameras_in_use(state: &AppState) -> CamerasInUse {
+    let compositor = state.compositor.lock().await;
+    let mut shown: Vec<String> = Vec::new();
+    for camera_id in scene_camera_ids(compositor.scene.as_ref())
+        .chain(scene_camera_ids(compositor.simulcast_scene.as_ref()))
+    {
+        if !shown.iter().any(|known| known == camera_id) {
+            shown.push(camera_id.to_string());
+        }
+    }
+    let on_air = shown.clone();
+    // The files' own cameras: the one a cut took off the scene (M3), and the
+    // ones standing by (M7).
+    if let Some(stores) = compositor.source_iso_frame_stores.as_ref() {
+        let same = |one: &str, other: &str| state.cameras.same_camera(one, other);
+        for (_, recorded) in stores.cameras_recorded(compositor.iso_camera_id(), same) {
+            if !shown.iter().any(|known| known == recorded) {
+                shown.push(recorded.to_string());
+            }
+        }
+    }
+    // A Camera file keeps recording a camera the scene hides (plan 157).
+    if compositor.source_iso_capture_needs().camera
+        && let Some(hidden) = compositor
+            .scene
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref())
+            .and_then(|scene| {
+                scene
+                    .sources
+                    .iter()
+                    .find(|source| is_main_camera_source(source))
+            })
+            .and_then(|source| source.device_id.clone())
+        && !shown.contains(&hidden)
+    {
+        shown.push(hidden);
+    }
+    CamerasInUse { on_air, all: shown }
 }
 
 fn scene_needs_live_camera_frame(
@@ -2862,6 +3277,62 @@ fn apply_focus_zoom_for_tick(
     (legs.primary, legs.simulcast)
 }
 
+/// Plan 279 M11: the scene's main camera box, narrowed to the layout's
+/// close-up ([`crate::camera_close_up`]). `None` for any other box, and without
+/// a close-up. It takes the camera's and the canvas's real sizes, because a box
+/// of another shape shows only a slice of the camera, and the close-up must be
+/// of what viewers see.
+pub(crate) fn main_camera_close_up(
+    source: &SceneSource,
+    transform: &SceneTransform,
+    layout: &LayoutSettings,
+    (camera_width, camera_height): (u32, u32),
+    (canvas_width, canvas_height): (u32, u32),
+) -> Option<SceneTransform> {
+    let close_up = layout.camera_close_up.as_ref()?;
+    if !source.visible || !is_main_camera_source(source) {
+        return None;
+    }
+    let fit = source_fit(
+        camera_width,
+        camera_height,
+        scene_source_rect_pixels(transform, canvas_width, canvas_height)?,
+        matches!(scene_source_fit(&source.kind, layout), SceneFit::Contain),
+        scene_crop_from_transform(transform),
+        source_cover_pan(&source.kind, layout),
+    )?;
+    Some(crate::camera_close_up::close_up_transform(
+        transform,
+        crate::focus_zoom::VisibleArea {
+            left: fit.source_x / f64::from(camera_width),
+            top: fit.source_y / f64::from(camera_height),
+            width: fit.source_width / f64::from(camera_width),
+            height: fit.source_height / f64::from(camera_height),
+        },
+        close_up,
+        layout.camera_mirror,
+    ))
+}
+
+/// This tick's scene with its main camera in the layout's close-up. Without a
+/// camera frame there is nothing to frame.
+fn with_camera_close_up(
+    mut snapshot: CompositorSceneSnapshot,
+    camera: Option<(u32, u32)>,
+    canvas: (u32, u32),
+) -> CompositorSceneSnapshot {
+    if let (Some(camera), Some(scene)) = (camera, snapshot.scene.as_mut()) {
+        for source in &mut scene.sources {
+            if let Some(close) =
+                main_camera_close_up(source, &source.transform, &snapshot.layout, camera, canvas)
+            {
+                source.transform = close;
+            }
+        }
+    }
+    snapshot
+}
+
 /// Plan 274 S3: what Point asks of this tick's zoom. Point ticked first, so
 /// this is this tick's mark (Neon review, #3280).
 #[derive(Debug, Clone, Copy, Default)]
@@ -3341,6 +3812,29 @@ fn point_mark_draw(
     })
 }
 
+/// The camera of a Camera file's scene has no picture to give (plan 279 M7).
+/// `false` while its entry or its frames are in someone else's hands: that is
+/// over by the next tick.
+fn leg_camera_is_not_running(state: &AppState, leg: &CompositorSceneSnapshot) -> bool {
+    let camera_id = leg
+        .scene
+        .as_ref()
+        .and_then(|scene| scene.sources.first()?.device_id.as_deref());
+    let Some(camera_id) = camera_id else {
+        return false;
+    };
+    match try_camera_frame_source_showing(state, Some(camera_id)) {
+        Err(()) => false,
+        Ok(source) => source
+            .filter(|source| {
+                source
+                    .source_key()
+                    .is_some_and(|key| state.cameras.same_camera(&key.id, camera_id))
+            })
+            .is_none_or(|source| matches!(source.try_latest_frame_result(), Ok(None))),
+    }
+}
+
 /// What an ISO leg draws: its one source, alone. A source take is the
 /// source alone: no captions, no Buddy, no banners and no Point mark (plan
 /// 157, plan 274 D6), whatever the Combined legs carry.
@@ -3350,6 +3844,7 @@ fn source_iso_render_inputs<'a>(
     snapshot: Option<&'a CompositorSceneSnapshot>,
     image_source: Option<&'a CompositorImageSource>,
     camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    cameras: CameraBinding<'a>,
     screen_frame: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
 ) -> CompositorRenderInputs<'a> {
     CompositorRenderInputs {
@@ -3360,6 +3855,7 @@ fn source_iso_render_inputs<'a>(
         active_image_source: image_source,
         background_image_source: None,
         camera_frame,
+        cameras,
         screen_frame,
         caption_overlay: None,
         highlight_overlay: None,
@@ -4928,6 +5424,7 @@ mod editor_draft_tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -5305,6 +5802,8 @@ pub fn initial_compositor_state() -> CompositorRuntime {
         scene: None,
         simulcast_scene: None,
         source_edit_receipt: None,
+        cut_camera: None,
+        iso_camera: None,
         native_source_output_authority: Arc::default(),
         scene_request_token: 0,
         pending_scene_request: None,
@@ -5457,15 +5956,10 @@ async fn start_synthetic_compositor_with_lifecycle(
     let stream_frame_store = params
         .stream_output
         .map(|_| Arc::new(StdMutex::new(FrameStore::new(2))));
-    let source_iso_frame_stores =
-        params
-            .source_iso_output
-            .map(|output| CompositorSourceIsoFrameStores {
-                batches: Arc::new(source_iso_batch::SourceIsoBatchStore::default()),
-                screen: Arc::new(StdMutex::new(FrameStore::new(2))),
-                camera: Arc::new(StdMutex::new(FrameStore::new(2))),
-                camera_size: (output.camera_width, output.camera_height),
-            });
+    let source_iso_frame_stores = params
+        .source_iso_output
+        .clone()
+        .map(|take| CompositorSourceIsoFrameStores::new(take.screen, take.cameras));
     let render_dimensions = Arc::new(AtomicU64::new(pack_render_dimensions(
         status.width,
         status.height,
@@ -5514,7 +6008,7 @@ async fn start_synthetic_compositor_with_lifecycle(
                 render_dimensions,
                 config: loop_config_rx.clone(),
                 stream_output: params.stream_output,
-                source_iso_output: params.source_iso_output,
+                source_iso_output: params.source_iso_output.map(|take| take.output),
             },
             stop_rx.clone(),
             previous_scene_status.6,
@@ -5817,6 +6311,9 @@ async fn stop_compositor_if_run_id_with_lifecycle(
         "compositor-stopped",
     )
     .await;
+    // Closing the Preview ends here, with every camera still open.
+    #[cfg(target_os = "linux")]
+    crate::linux_memory::give_back_soon(state);
     Some(status)
 }
 
@@ -6788,12 +7285,11 @@ pub async fn compositor_source_iso_frame_stores(
 pub(crate) async fn test_install_source_iso_frame_stores(
     state: &AppState,
 ) -> CompositorSourceIsoFrameStores {
-    let stores = CompositorSourceIsoFrameStores {
-        screen: Arc::new(StdMutex::new(FrameStore::new(2))),
-        camera: Arc::new(StdMutex::new(FrameStore::new(2))),
-        camera_size: (64, 36),
-        batches: Arc::new(source_iso_batch::SourceIsoBatchStore::default()),
+    let leg = SourceIsoCameraLeg {
+        camera_id: "camera:test".to_string(),
+        size: (64, 36),
     };
+    let stores = CompositorSourceIsoFrameStores::new(true, vec![leg]);
     state.compositor.lock().await.source_iso_frame_stores = Some(stores.clone());
     stores
 }
@@ -6828,6 +7324,11 @@ pub(crate) async fn pixel_demand(state: &AppState) -> crate::virtual_camera::Pix
 /// for the runtime, like the pixel demand.
 pub(crate) async fn display_demand(state: &AppState) -> crate::preview_cpu_ring::DisplayDemand {
     state.compositor.lock().await.display_demand.clone()
+}
+
+/// How long pictures were held on purpose, for the Preview ring to add to.
+pub(crate) async fn held_total(state: &AppState) -> HeldTotal {
+    state.compositor.lock().await.held_total.clone()
 }
 
 /// The newest program frame's sequence, without reading its pixels.
@@ -6989,6 +7490,7 @@ pub(crate) async fn test_show_live_screen(
     let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
         transition_ms: None,
         sources: crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some(screen_id.to_string()),
             window_id: None,
             camera_id: None,
@@ -7617,6 +8119,22 @@ impl CompositorSourceEdit {
         }
     }
 
+    /// The camera full on both legs, in a close-up.
+    #[cfg(all(target_os = "windows", test))]
+    pub(crate) fn test_camera_close_up(
+        close_up: Option<videorc_protocol::cameras::CameraCloseUp>,
+    ) -> Self {
+        let mut snapshot =
+            tests::test_scene_snapshot(LayoutPreset::CameraOnly, None, Some("camera-1"));
+        snapshot.layout.camera_fit = crate::protocol::CameraFit::Fill;
+        snapshot.layout.camera_mirror = false;
+        snapshot.layout.camera_close_up = close_up;
+        Self {
+            primary: snapshot.clone(),
+            auxiliary: Some(snapshot),
+        }
+    }
+
     pub(crate) fn primary(&self) -> &Scene {
         self.primary.scene.as_ref().expect("source edit scene")
     }
@@ -7630,7 +8148,7 @@ impl CompositorSourceEdit {
                 .filter_map(|snapshot| snapshot.scene.as_ref()),
         )
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn legs(&self) -> impl Iterator<Item = (&Scene, &LayoutSettings)> {
         std::iter::once(&self.primary)
             .chain(self.auxiliary.iter())
@@ -7641,6 +8159,82 @@ impl CompositorSourceEdit {
                     .map(|scene| (scene, &snapshot.layout))
             })
     }
+    /// The cut on both scenes: each main camera box (its first visible camera
+    /// source) names `camera_id`; its geometry and layout stay. Whether that
+    /// changed anything.
+    pub(crate) fn cut_main_camera(
+        &mut self,
+        camera_id: &str,
+    ) -> Result<bool, videorc_protocol::cameras::CameraCutRefusal> {
+        use videorc_protocol::cameras::CameraCutRefusal;
+        let is_box = |source: &SceneSource| {
+            source.visible && source.device_id.is_some() && is_main_camera_source(source)
+        };
+        let mut boxes = 0;
+        for scene in self.scenes() {
+            let main = scene.sources.iter().position(is_box);
+            boxes += usize::from(main.is_some());
+            let shown_elsewhere = scene.sources.iter().enumerate().any(|(index, source)| {
+                Some(index) != main
+                    && source.visible
+                    && source.kind == SceneSourceKind::Camera
+                    && source.device_id.as_deref() == Some(camera_id)
+            });
+            if shown_elsewhere {
+                return Err(CameraCutRefusal::AlreadyInScene);
+            }
+        }
+        if boxes == 0 {
+            return Err(CameraCutRefusal::SceneHasNoCamera);
+        }
+        let mut changed = false;
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            if let Some(source) = snapshot
+                .scene
+                .as_mut()
+                .and_then(|scene| scene.sources.iter_mut().find(|source| is_box(source)))
+                && source.device_id.as_deref() != Some(camera_id)
+            {
+                source.device_id = Some(camera_id.to_string());
+                changed = true;
+            }
+            if let Some(selected) = snapshot.selected_sources.as_mut() {
+                selected.camera_id = Some(camera_id.to_string());
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Both layouts were the camera's before; `camera_id`'s own background and
+    /// green or blue screen from now on ([`crate::camera_pool::CameraPool::dress`]).
+    pub(crate) fn dress(&mut self, cameras: &crate::camera_pool::CameraPool, camera_id: &str) {
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            cameras.dress(camera_id, &mut snapshot.layout);
+        }
+    }
+
+    /// Plan 279 M11: the main camera box in `close_up`, or as the Lens frames
+    /// it, in both scenes. Whether that changed anything.
+    pub(crate) fn set_close_up(
+        &mut self,
+        close_up: Option<videorc_protocol::cameras::CameraCloseUp>,
+    ) -> bool {
+        let mut changed = false;
+        for snapshot in std::iter::once(&mut self.primary).chain(self.auxiliary.iter_mut()) {
+            changed |= snapshot.layout.camera_close_up != close_up;
+            snapshot.layout.camera_close_up = close_up;
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_ups(&self) -> Vec<Option<videorc_protocol::cameras::CameraCloseUp>> {
+        std::iter::once(&self.primary)
+            .chain(self.auxiliary.iter())
+            .map(|snapshot| snapshot.layout.camera_close_up)
+            .collect()
+    }
+
     pub(crate) fn patch(
         &mut self,
         kind: crate::live_source_switch::SourceKind,
@@ -7676,9 +8270,7 @@ impl CompositorSourceEdit {
                     scene.sources.clear();
                 }
                 let matches_kind = |source: &crate::protocol::SceneSource| match kind {
-                    crate::live_source_switch::SourceKind::Camera => {
-                        source.kind == SceneSourceKind::Camera
-                    }
+                    crate::live_source_switch::SourceKind::Camera => is_main_camera_source(source),
                     crate::live_source_switch::SourceKind::Capture => matches!(
                         source.kind,
                         SceneSourceKind::Screen
@@ -7717,7 +8309,7 @@ impl CompositorSourceEdit {
                 for source in &mut scene.sources {
                     let matches = match kind {
                         crate::live_source_switch::SourceKind::Camera => {
-                            source.kind == SceneSourceKind::Camera
+                            is_main_camera_source(source)
                         }
                         crate::live_source_switch::SourceKind::Capture => matches!(
                             source.kind,
@@ -8041,6 +8633,91 @@ impl CompositorRuntime {
     pub(crate) fn source_edit_is_current(&self, original: &CompositorSourceEdit) -> bool {
         self.scene.as_ref() == Some(&original.primary) && self.simulcast_scene == original.auxiliary
     }
+    fn keep_scene_source_statuses(&mut self, primary: &CompositorSceneSnapshot) {
+        // Only the selected device changes. Layer geometry/background caches,
+        // layout, encoder dimensions and an in-flight geometry glide survive.
+        let mut sources = compositor_scene_sources(primary, None, None);
+        for source in &mut sources {
+            if !primary
+                .scene
+                .iter()
+                .flat_map(|scene| &scene.sources)
+                .any(|layer| layer.id == source.id)
+                && let Some(cached) = self
+                    .status
+                    .scene_sources
+                    .iter()
+                    .find(|cached| cached.id == source.id)
+            {
+                *source = cached.clone();
+            }
+        }
+        self.status.scene_sources = sources;
+    }
+
+    /// The camera the running take's Camera file keeps recording, once a cut
+    /// took it off the scene.
+    fn iso_camera_id(&self) -> Option<&str> {
+        let take = &self.source_iso_frame_stores.as_ref()?.batches;
+        self.iso_camera
+            .as_ref()
+            .filter(|camera| Arc::ptr_eq(&camera.take, take))
+            .map(|camera| camera.camera_id.as_str())
+    }
+
+    /// Install both scenes of a cut at once (plan 279 M3). A scene motion in
+    /// flight goes on: it glides toward these scenes, now with the new camera.
+    pub(crate) fn commit_camera_cut(
+        &mut self,
+        state: &AppState,
+        mut edit: CompositorSourceEdit,
+        revision: u64,
+        camera: PreviewCameraFrameSource,
+    ) -> CompositorStatus {
+        if self.iso_camera_id().is_none() {
+            self.iso_camera = self
+                .source_iso_frame_stores
+                .as_ref()
+                .filter(|_| self.source_iso_capture_needs().camera)
+                .zip(
+                    self.scene
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.selected_sources.as_ref())
+                        .and_then(|selected| selected.camera_id.clone()),
+                )
+                // Into or out of its close-up the camera itself goes on.
+                .filter(|(_, camera_id)| {
+                    let next = edit.primary.selected_sources.as_ref();
+                    next.and_then(|selected| selected.camera_id.as_ref()) != Some(camera_id)
+                })
+                .map(|(stores, camera_id)| IsoCamera {
+                    camera_id,
+                    take: Arc::clone(&stores.batches),
+                });
+        }
+        edit.primary.revision = revision;
+        if let Some(auxiliary) = edit.auxiliary.as_mut() {
+            auxiliary.revision = revision;
+        }
+        self.scene_request_token = self
+            .scene_request_token
+            .checked_add(1)
+            .expect("scene token exhausted");
+        self.pending_scene_request = None;
+        // A source change still waiting for its proof is carried or closed the
+        // way a scene commit does it.
+        self.simulcast_scene = edit.auxiliary;
+        self.carry_source_edit_proof(state, &edit.primary, false);
+        self.status.scene_revision = Some(revision);
+        // The next edit of a box starts from this layout.
+        self.status.scene_layout = Some(edit.primary.layout.clone());
+        self.keep_scene_source_statuses(&edit.primary);
+        self.status.updated_at = Utc::now().to_rfc3339();
+        self.scene = Some(edit.primary);
+        self.cut_camera = Some(camera);
+        self.status.clone()
+    }
+
     pub(crate) fn commit_source_edit(
         &mut self,
         mut edit: CompositorSourceEdit,
@@ -8059,25 +8736,8 @@ impl CompositorRuntime {
             .expect("scene token exhausted");
         self.pending_scene_request = None;
         self.status.scene_revision = Some(revision);
-        // Only the selected device changes. Layer geometry/background caches,
-        // layout, encoder dimensions and an in-flight geometry glide survive.
-        let mut sources = compositor_scene_sources(&edit.primary, None, None);
-        for source in &mut sources {
-            if !edit
-                .primary()
-                .sources
-                .iter()
-                .any(|layer| layer.id == source.id)
-                && let Some(cached) = self
-                    .status
-                    .scene_sources
-                    .iter()
-                    .find(|cached| cached.id == source.id)
-            {
-                *source = cached.clone();
-            }
-        }
-        self.status.scene_sources = sources;
+        self.status.scene_layout = Some(edit.primary.layout.clone());
+        self.keep_scene_source_statuses(&edit.primary);
         self.status.updated_at = Utc::now().to_rfc3339();
         self.scene = Some(edit.primary);
         self.simulcast_scene = edit.auxiliary;
@@ -8107,6 +8767,8 @@ fn source_edit_bindings_preserved(
         };
         for source in &scene.sources {
             let kind = match source.kind {
+                // A camera switch changes the main box alone.
+                SceneSourceKind::Camera if is_other_camera_source_id(&source.id) => continue,
                 SceneSourceKind::Camera => SourceKind::Camera,
                 SceneSourceKind::Screen | SceneSourceKind::Window => SourceKind::Capture,
                 _ => continue,
@@ -8685,7 +9347,6 @@ async fn run_synthetic_compositor_loop(
     // recording leg so a 1:1 screen stays pixel-exact (scaled draws read
     // linear, plan 200 D3).
     let mut iso_screen_gpu_compositor = source_iso_output.and_then(|_| new_gpu_compositor(false));
-    let mut iso_camera_gpu_compositor = source_iso_output.and_then(|_| new_gpu_compositor(false));
     // Plan 205 S6: the Preview's program leg. Its compositor is `None`
     // until the leg first composes (nothing is allocated before that), is
     // kept while the plan wants a program leg, and is dropped the first
@@ -8731,6 +9392,16 @@ async fn run_synthetic_compositor_loop(
     }
     let mut observed_camera_mutation_epoch = state.capture_recovery_camera_mutation_epoch();
     let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
+    let mut iso_camera_gpu_compositors: Vec<_> = source_iso_output
+        .and(render_cache.source_iso_frame_stores.as_ref())
+        .map(|stores| {
+            stores
+                .cameras
+                .iter()
+                .map(|_| new_gpu_compositor(false))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut next_live_source_refresh_at = Instant::now() + COMPOSITOR_LIVE_SOURCE_REFRESH_INTERVAL;
 
     let mut frames_rendered = 0_u64;
@@ -8931,7 +9602,7 @@ async fn run_synthetic_compositor_loop(
                         stream_gpu_compositor.as_mut(),
                         source_iso_output,
                         iso_screen_gpu_compositor.as_mut(),
-                        iso_camera_gpu_compositor.as_mut(),
+                        &mut iso_camera_gpu_compositors,
                         caption_overlay_on_primary,
                         caption_overlay_on_aux,
                         highlight_overlay_on_primary,
@@ -9988,16 +10659,6 @@ enum GpuCompositor {}
 /// W282: which camera capture this tick's camera frames come from, so a
 /// keyed camera's matte history never carries over to another camera (a
 /// switch, a reconnect, a recovery: each starts a new capture generation).
-#[cfg(target_os = "macos")]
-fn note_gpu_camera_identity(gpu: Option<&mut GpuCompositor>, identity: Option<u64>) {
-    if let Some(gpu) = gpu {
-        gpu.note_camera_identity(identity);
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn note_gpu_camera_identity(_gpu: Option<&mut GpuCompositor>, _identity: Option<u64>) {}
-
 /// Plan 190: the primary leg's live background renderer. Owned by the run
 /// beside its GPU compositor, made the first tick a live background shows,
 /// and holding nothing while none does.
@@ -11372,9 +12033,12 @@ fn try_gpu_compose_with_chrome(
         let source_crop = scene_crop_from_transform(&transform);
         match source.kind {
             SceneSourceKind::Camera => {
-                if let Some(frame) = inputs
-                    .camera_frame
-                    .filter(|frame| !source_frame_is_too_stale(frame.captured_at))
+                let box_layout = camera_box_layout(layout, source);
+                let layout = box_layout.as_ref();
+                if let Some((frame, identity)) = inputs
+                    .cameras
+                    .frame_for(source, inputs.camera_frame)
+                    .filter(|(frame, _)| !source_frame_is_too_stale(frame.captured_at))
                 {
                     let (dest, crop) = gpu_source_placement(
                         frame.width,
@@ -11396,7 +12060,8 @@ fn try_gpu_compose_with_chrome(
                         content_key: Some(crate::metal_compositor::GpuSourceContentKey {
                             namespace: CAMERA_CAPTURE_STORAGE_CONTENT_NAMESPACE,
                             revision: frame.storage_identity(),
-                            variant: 0,
+                            // The keyed camera's history is this capture's.
+                            variant: identity,
                         }),
                         iosurface: frame.source_iosurface.as_ref(),
                         pixel_buffer: frame.source_pixel_buffer.as_ref(),
@@ -12526,6 +13191,7 @@ struct UnchangedTickInputs<'a> {
     canvas: (u32, u32),
     snapshot: Option<&'a CompositorSceneSnapshot>,
     camera: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    other_cameras: &'a [LiveCameraFrame],
     screen: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
     active_image: Option<&'a CompositorImageSource>,
     background_image: Option<&'a CompositorImageSource>,
@@ -12570,14 +13236,20 @@ fn unchanged_tick_key(inputs: UnchangedTickInputs<'_>) -> unchanged_tick::Unchan
         // change.
         banners.push(draws.banners.iter().map(BannerIdentity::of).collect());
     }
+    let camera_frame = |frame: &FrameHandle<PreviewCameraPixelFormat>| SourceFrameIdentity {
+        sequence: frame.sequence,
+        captured_at: frame.captured_at,
+        stale: source_frame_is_too_stale(frame.captured_at),
+    };
     UnchangedTickKey {
         canvas: inputs.canvas,
         snapshot: inputs.snapshot.cloned(),
-        camera: inputs.camera.map(|frame| SourceFrameIdentity {
-            sequence: frame.sequence,
-            captured_at: frame.captured_at,
-            stale: source_frame_is_too_stale(frame.captured_at),
-        }),
+        camera: inputs.camera.map(camera_frame),
+        other_cameras: inputs
+            .other_cameras
+            .iter()
+            .map(|other| (other.identity, camera_frame(&other.frame)))
+            .collect(),
         // A screen frame draws at any age (`evidence_fingerprint`).
         screen: inputs.screen.map(|frame| SourceFrameIdentity {
             sequence: frame.sequence,
@@ -12608,10 +13280,10 @@ fn publish_compositor_frame(
     mut gpu: Option<&mut GpuCompositor>,
     frame_consumer: CompositorFrameConsumer,
     stream_output: Option<CompositorAuxiliaryOutput>,
-    mut stream_gpu: Option<&mut GpuCompositor>,
+    stream_gpu: Option<&mut GpuCompositor>,
     source_iso_output: Option<CompositorSourceIsoOutput>,
-    mut iso_screen_gpu: Option<&mut GpuCompositor>,
-    mut iso_camera_gpu: Option<&mut GpuCompositor>,
+    iso_screen_gpu: Option<&mut GpuCompositor>,
+    iso_camera_gpus: &mut [Option<GpuCompositor>],
     caption_overlay_on_primary: bool,
     caption_overlay_on_aux: bool,
     highlight_overlay_on_primary: bool,
@@ -12631,15 +13303,6 @@ fn publish_compositor_frame(
     render_cache.refresh_nonblocking(state);
     live_sources.observe_privacy(state.screen_privacy.view());
     live_sources.adopt_for_scene(state, render_cache);
-    let camera_identity = live_sources
-        .camera
-        .as_ref()
-        .map(PreviewCameraFrameSource::generation);
-    note_gpu_camera_identity(gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(stream_gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(iso_screen_gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(iso_camera_gpu.as_deref_mut(), camera_identity);
-    note_gpu_camera_identity(program_leg.state.gpu.as_mut(), camera_identity);
     let frame_store = render_cache.frame_store.clone();
     let stream_frame_store = render_cache.stream_frame_store.clone();
     let snapshot = snapshot_with_transition(
@@ -12680,9 +13343,17 @@ fn publish_compositor_frame(
     let iso_screen_snapshot = source_iso_frame_stores
         .as_ref()
         .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Screen));
-    let iso_camera_snapshot = source_iso_frame_stores
-        .as_ref()
-        .and_then(|_| source_iso_snapshot(snapshot.as_ref(), SourceIsoRole::Camera));
+    // A camera's file shows that camera, on air or standing by (plan 279 M7).
+    // After a cut the first one keeps the camera it started with (M3); the
+    // scene's camera is on the Combined file.
+    let iso_camera_snapshots: Vec<(usize, CompositorSceneSnapshot)> = source_iso_output
+        .into_iter()
+        .flat_map(|_| render_cache.recorded_cameras(state))
+        .filter_map(|(place, camera_id)| {
+            let leg = source_iso_camera_snapshot(state, snapshot.as_ref(), camera_id)?;
+            Some((place, leg))
+        })
+        .collect();
     // Plan 274 S1: Point's mark for this tick. It ticks before Focus zoom
     // so a Zoom-look mark placed, moved or ended this tick (the key, a
     // scene switch, a takeover) steers this tick's zoom, never the next
@@ -12728,7 +13399,7 @@ fn publish_compositor_frame(
     let draws_camera =
         scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
             || scene_needs_live_camera_frame(simulcast_snapshot.as_ref(), None)
-            || scene_needs_live_camera_frame(iso_camera_snapshot.as_ref(), None);
+            || !iso_camera_snapshots.is_empty();
     live_sources.draws_camera = draws_camera;
     let (camera_frame, camera_frame_fetch_ms) = if draws_camera {
         let camera_fetch_started_at = Instant::now();
@@ -12741,6 +13412,21 @@ fn publish_compositor_frame(
         )
     } else {
         (None, 0.0)
+    };
+    // Plan 279 M11: also after the ISO legs, so the Camera file stays whole.
+    let (snapshot, simulcast_snapshot) = {
+        let camera = camera_frame
+            .as_ref()
+            .map(|(frame, _)| (frame.width, frame.height));
+        (
+            snapshot.map(|leg| with_camera_close_up(leg, camera, (width, height))),
+            simulcast_snapshot.map(|leg| {
+                let canvas = stream_output
+                    .as_ref()
+                    .map_or((width, height), |output| (output.width, output.height));
+                with_camera_close_up(leg, camera, canvas)
+            }),
+        )
     };
     // Plan 210 S3: a frame of the adopted capture replaces the frame on air
     // only once a leg's scene names that capture; until then (and while the
@@ -12785,6 +13471,24 @@ fn publish_compositor_frame(
         .camera
         .as_ref()
         .and_then(PreviewCameraFrameSource::source_key);
+    let other_camera_frames: Vec<LiveCameraFrame> = live_sources
+        .other_cameras
+        .iter()
+        .filter_map(|other| {
+            Some(LiveCameraFrame {
+                key: SourceKey::camera(&other.camera_id),
+                identity: camera_capture_identity(&other.source),
+                frame: other.last_frame.clone()?,
+            })
+        })
+        .collect();
+    let camera_binding = CameraBinding {
+        main: live_sources
+            .camera
+            .as_ref()
+            .and_then(|source| Some((source.source_key()?, camera_capture_identity(source)))),
+        others: &other_camera_frames,
+    };
     let screen_key = live_sources
         .screen
         .as_ref()
@@ -13142,9 +13846,6 @@ fn publish_compositor_frame(
         .is_some_and(|draws| draws.buddy.is_some());
     #[cfg(not(target_os = "macos"))]
     let program_buddy = false;
-    let live_source =
-        scene_needs_live_camera_frame(snapshot.as_ref(), active_image_source.as_ref())
-            || scene_needs_live_screen_frame(snapshot.as_ref(), active_image_source.as_ref());
     let hold_key = live_sources
         .unchanged
         .enabled
@@ -13165,7 +13866,6 @@ fn publish_compositor_frame(
                         .unwrap_or_else(|p| p.into_inner())
                         .is_empty(),
                     display_demanded: display.demanded,
-                    live_source,
                 },
                 unchanged_tick::TickMotion {
                     live_background: render_cache.live_background.is_some(),
@@ -13191,6 +13891,7 @@ fn publish_compositor_frame(
                         canvas: (width, height),
                         snapshot: snapshot.as_ref(),
                         camera: primary_camera_frame,
+                        other_cameras: &other_camera_frames,
                         screen: primary_screen_frame,
                         active_image: active_image_source.as_ref(),
                         background_image: background_image_source.as_ref(),
@@ -13247,6 +13948,7 @@ fn publish_compositor_frame(
             active_image_source: active_image_source.as_ref(),
             background_image_source: background_image_source.as_ref(),
             camera_frame: primary_camera_frame,
+            cameras: camera_binding,
             screen_frame: primary_screen_frame,
             caption_overlay: primary_draws.caption,
             highlight_overlay: primary_draws.highlight,
@@ -13425,7 +14127,8 @@ fn publish_compositor_frame(
                         render_cache.benchmark,
                         scene_shows_test_pattern_source(snapshot.as_ref()),
                     )
-                    .with_held_total_ms(held_total_ms),
+                    .with_held_total_ms(held_total_ms)
+                    .with_content_current_at(current_at),
                 captured_at,
                 bytes,
             );
@@ -13463,56 +14166,62 @@ fn publish_compositor_frame(
     if let (Some(iso_output), Some(iso_stores)) = (source_iso_output, source_iso_frame_stores) {
         let batch_store = iso_stores.batches.clone();
         let membership = batch_store.membership();
-        let batch_frames = [
-            frame_store.clone(),
-            iso_stores.screen.clone(),
-            iso_stores.camera.clone(),
-        ];
-        // Plan 200 D2: the Camera leg at the camera's own size fills it
-        // exactly (no bars from rounding to even). A camera whose format
-        // changed mid-take keeps the arm-time size and fits, as before.
-        let iso_camera_snapshot = iso_camera_snapshot.map(|mut leg| {
-            if let Some((frame, _)) = camera_frame.as_ref()
-                && source_iso_camera_fills(
-                    (frame.width, frame.height),
-                    (iso_output.camera_width, iso_output.camera_height),
-                )
+        // Screen leg: the Screen/Window source alone (image stand-ins apply,
+        // they are screen-like). Camera legs: that camera alone. A committed
+        // source removal is handled by the role supervisor; never publish
+        // black filler as if its selected source were still present.
+        let mut legs = vec![SourceIsoLeg {
+            role: source_iso_batch::SCREEN,
+            snapshot: iso_screen_snapshot,
+            store: iso_stores.screen.clone(),
+            gpu: iso_screen_gpu,
+            image_source: active_image_source.as_ref(),
+            size: (iso_output.width, iso_output.height),
+            camera_frame: None,
+        }];
+        let mut camera_snapshots = iso_camera_snapshots.into_iter().peekable();
+        let mut camera_gpus = iso_camera_gpus.iter_mut();
+        for (place, camera) in iso_stores.cameras.iter().enumerate() {
+            let mut leg_snapshot = camera_snapshots
+                .next_if(|(at, _)| *at == place)
+                .map(|(_, snapshot)| snapshot);
+            let leg_camera_frame = leg_snapshot
+                .as_ref()
+                .and_then(|leg| leg.scene.as_ref()?.sources.first())
+                .and_then(|source| {
+                    let main_frame = camera_frame.as_ref().map(|(frame, _)| frame);
+                    camera_binding.frame_for(source, main_frame)
+                })
+                .map(|(frame, _)| frame);
+            // Plan 200 D2: a camera's leg at its own size fills it exactly (no
+            // bars from rounding to even). A camera whose format changed
+            // mid-take keeps the arm-time size and fits, as before.
+            if let (Some(leg), Some(frame)) = (leg_snapshot.as_mut(), leg_camera_frame)
+                && source_iso_camera_fills((frame.width, frame.height), camera.leg.size)
             {
                 leg.layout.camera_fit = crate::protocol::CameraFit::Fill;
             }
-            leg
-        });
-        // Screen leg: the Screen/Window source alone (image stand-ins apply,
-        // they are screen-like). Camera leg: the camera alone. A committed
-        // source removal is handled by the role supervisor; never publish
-        // black filler as if its selected source were still present.
-        let legs: [SourceIsoLeg<'_>; 2] = [
-            SourceIsoLeg {
-                snapshot: iso_screen_snapshot.as_ref(),
-                store: iso_stores.screen,
-                gpu: iso_screen_gpu,
-                image_source: active_image_source.as_ref(),
-                size: (iso_output.width, iso_output.height),
-            },
-            SourceIsoLeg {
-                snapshot: iso_camera_snapshot.as_ref(),
-                store: iso_stores.camera,
-                gpu: iso_camera_gpu,
-                image_source: None,
-                size: (iso_output.camera_width, iso_output.camera_height),
-            },
-        ];
-        for (
-            leg_index,
-            SourceIsoLeg {
+            legs.push(SourceIsoLeg {
+                role: source_iso_batch::CAMERA + place,
                 snapshot: leg_snapshot,
-                store,
-                gpu,
-                image_source,
-                size: (leg_width, leg_height),
-            },
-        ) in legs.into_iter().enumerate()
+                store: camera.store.clone(),
+                gpu: camera_gpus.next().and_then(Option::as_mut),
+                image_source: None,
+                size: camera.leg.size,
+                camera_frame: leg_camera_frame,
+            });
+        }
+        for SourceIsoLeg {
+            role,
+            snapshot: leg_snapshot,
+            store,
+            gpu,
+            image_source,
+            size: (leg_width, leg_height),
+            camera_frame: leg_camera_frame,
+        } in legs
         {
+            let leg_snapshot = leg_snapshot.as_ref();
             // A leg whose file ended (shed under encoder pressure, its source
             // removed, or Stop) no longer renders: after a shed the GPU work
             // goes back to the Combined recording (plan 200 D1), and so do
@@ -13520,17 +14229,13 @@ fn publish_compositor_frame(
             // is one of the capture's three buffers for good, and macOS can
             // then stop sending pictures when a window is left out of the
             // capture (Notes, the ring light, Hide from stream).
-            if leg_snapshot.is_none() || !membership.active[leg_index + 1] {
+            if leg_snapshot.is_none() || !membership.active[role] {
                 #[cfg(target_os = "macos")]
                 if let Some(gpu) = gpu {
                     gpu.release_capture_imports();
                 }
                 continue;
             }
-            let leg_camera_frame = camera_frame
-                .as_ref()
-                .filter(|_| scene_accepts_source(leg_snapshot, camera_key))
-                .map(|(frame, _)| frame);
             // The ISO legs derive from the program's scene, so they share
             // its hold.
             let leg_screen_frame = leg_screen_frame(
@@ -13543,8 +14248,16 @@ fn publish_compositor_frame(
             // A contended capture authority cannot prove current source pixels.
             // Keep the last published ISO frame instead of encoding a black
             // frame; the supervisor owns committed removal/terminal failure.
-            if (scene_needs_live_camera_frame(leg_snapshot, image_source)
-                && leg_camera_frame.is_none())
+            // In a take with several cameras, one that is not running (unplugged,
+            // or opening again) leaves its own file dark instead: without this
+            // leg's frame the tick is not complete, and Combined would stand
+            // still until the camera is back. The same with one file, once a
+            // cut has put another camera on air.
+            let camera_is_missing = scene_needs_live_camera_frame(leg_snapshot, image_source)
+                && leg_camera_frame.is_none()
+                && !((iso_stores.cameras.len() > 1 || render_cache.iso_camera.is_some())
+                    && leg_snapshot.is_some_and(|leg| leg_camera_is_not_running(state, leg)));
+            if camera_is_missing
                 || (scene_needs_live_screen_frame(leg_snapshot, image_source)
                     && leg_screen_frame.is_none())
             {
@@ -13564,10 +14277,9 @@ fn publish_compositor_frame(
                 leg_snapshot,
                 image_source,
                 leg_camera_frame,
+                camera_binding,
                 leg_screen_frame,
             );
-            #[cfg(test)]
-            let trace_role = leg_index + 1;
             let iso_leg_started_at = Instant::now();
             let iso_timings = publish_auxiliary_compositor_frame(
                 sequence,
@@ -13579,10 +14291,10 @@ fn publish_compositor_frame(
                 iso_output.frame_consumer,
                 &[],
                 #[cfg(test)]
-                trace_role,
+                role,
             );
             timings.record_auxiliary_leg(
-                if leg_index == 0 {
+                if role == source_iso_batch::SCREEN {
                     CompositorLeg::IsoScreen
                 } else {
                     CompositorLeg::IsoCamera
@@ -13592,13 +14304,18 @@ fn publish_compositor_frame(
             );
         }
         let frames = std::array::from_fn(|role| {
+            let store = match role {
+                source_iso_batch::COMBINED => &frame_store,
+                source_iso_batch::SCREEN => &iso_stores.screen,
+                _ => {
+                    &iso_stores
+                        .cameras
+                        .get(role - source_iso_batch::CAMERA)?
+                        .store
+                }
+            };
             membership.active[role]
-                .then(|| {
-                    batch_frames[role]
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .latest()
-                })
+                .then(|| store.lock().unwrap_or_else(|p| p.into_inner()).latest())
                 .flatten()
         });
         batch_store.publish(membership, sequence, frames);
@@ -13695,6 +14412,7 @@ fn publish_compositor_frame(
                 .as_ref()
                 .filter(|_| scene_accepts_source(aux_snapshot, camera_key))
                 .map(|(frame, _)| frame),
+            cameras: camera_binding,
             screen_frame: if stream_output.composes_simulcast_scene {
                 simulcast_screen_frame
             } else {
@@ -13866,6 +14584,7 @@ fn publish_compositor_frame(
                     active_image_source: active_image_source.as_ref(),
                     background_image_source: background_image_source.as_ref(),
                     camera_frame: primary_camera_frame,
+                    cameras: camera_binding,
                     screen_frame: primary_screen_frame,
                     caption_overlay: program.caption,
                     highlight_overlay: program.highlight,
@@ -14166,7 +14885,7 @@ fn compositor_frame_content_captured_at(
     fallback: Instant,
 ) -> Instant {
     camera_frame
-        .map(|frame| frame.captured_at)
+        .map(|frame| frame.content_at())
         .or_else(|| screen_frame.map(|frame| frame.captured_at))
         .unwrap_or(fallback)
 }
@@ -14174,8 +14893,9 @@ fn compositor_frame_content_captured_at(
 /// When the picture was last known to be what its source shows. A screen that
 /// doesn't change sends no new picture, so the age of its last one is no
 /// delay: the capture's own word that nothing changed is. A capture that hangs
-/// says nothing, so its picture keeps ageing and still reads as late. Only
-/// ScreenCaptureKit gives that word; everywhere else this is the capture time.
+/// says nothing, so its picture keeps ageing and still reads as late.
+/// ScreenCaptureKit gives that word itself, and on Windows the capture thread
+/// checks a quiet display (`QuietDisplay`); on Linux this is the capture time.
 fn content_current_at(
     captured_at: Instant,
     from_screen: bool,
@@ -14272,6 +14992,7 @@ struct CompositorRenderInputs<'a> {
     active_image_source: Option<&'a CompositorImageSource>,
     background_image_source: Option<&'a CompositorImageSource>,
     camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+    cameras: CameraBinding<'a>,
     screen_frame: Option<&'a FrameHandle<PreviewScreenPixelFormat>>,
     /// Burn-in caption bar composited topmost into THIS render (stream leg,
     /// or the primary render for stream-only sessions). None = no captions.
@@ -14487,6 +15208,8 @@ struct LinuxGlCompositorSlot {
     devices: [Option<SourceKey>; 2],
     present: [bool; 2],
     privacy_generation: u64,
+    /// [`releases`] when the worker was opened.
+    releases: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -14518,6 +15241,12 @@ impl LinuxGlCompositorSlot {
             {
                 self.disable(reason);
             }
+        }
+        // The user asked for the chip that was locked out.
+        if matches!(self.worker, Some(Err(GpuFallbackReason::Quarantined)))
+            && self.releases != releases()
+        {
+            self.worker = None;
         }
     }
 
@@ -14703,7 +15432,11 @@ fn linux_scene_layers(
             ),
             SceneSourceKind::Camera => (
                 &mut camera_device,
-                linux_frame_texture(4, inputs.camera_frame?, true)?,
+                linux_frame_texture(
+                    4,
+                    inputs.cameras.frame_for(source, inputs.camera_frame)?.0,
+                    true,
+                )?,
             ),
             SceneSourceKind::TestPattern => return None,
         };
@@ -14718,7 +15451,7 @@ fn linux_scene_layers(
             rect,
             scene_blit_options(
                 &source.kind,
-                &snapshot.layout,
+                &camera_box_layout(&snapshot.layout, source),
                 scene_crop_from_transform(&transform),
             ),
         )?);
@@ -14744,6 +15477,7 @@ fn try_linux_gl_compose(
         return LinuxGlComposeOutcome::UseCpu;
     };
     let worker = match slot.worker.get_or_insert_with(|| {
+        slot.releases = releases();
         let worker = LinuxGlCompositor::open();
         match &worker {
             Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
@@ -15114,6 +15848,7 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
         active_image_source,
         background_image_source,
         camera_frame,
+        cameras,
         screen_frame,
         caption_overlay: _,
         highlight_overlay: _,
@@ -15220,7 +15955,9 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                     )
                 })
             }
-            SceneSourceKind::Camera => camera_frame
+            SceneSourceKind::Camera => cameras
+                .frame_for(source, camera_frame)
+                .map(|(frame, _)| frame)
                 .filter(|frame| !source_frame_is_too_stale(frame.captured_at))
                 .is_some_and(|frame| {
                     blit_rgba_to_yuv420p(
@@ -15237,7 +15974,7 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                         needs_base,
                         scene_blit_options(
                             &source.kind,
-                            &snapshot.layout,
+                            &camera_box_layout(&snapshot.layout, source),
                             scene_crop_from_transform(&transform),
                         ),
                     )
@@ -15254,7 +15991,7 @@ fn render_compositor_yuv420p_scene(inputs: CompositorRenderInputs<'_>, bytes: &m
                     height,
                     rect,
                     if matches!(source.kind, SceneSourceKind::Camera) {
-                        camera_mask(&snapshot.layout)
+                        camera_mask(&camera_box_layout(&snapshot.layout, source))
                     } else {
                         SceneMask::None
                     },
@@ -15556,7 +16293,7 @@ fn try_compositor_source_statuses(
     state: &AppState,
     live_sources: &CompositorLiveSources,
 ) -> Option<Vec<CompositorSourceStatus>> {
-    let camera = state.preview_camera.try_lock().ok()?.status.clone();
+    let camera = state.cameras.try_lock_main().ok()?.status.clone();
     let camera_frame = live_sources
         .last_camera_frame
         .as_ref()
@@ -15666,7 +16403,7 @@ struct SourceRenderOptions {
     camera_look: crate::protocol::CameraLook,
     /// Plan 200 D3: a scaled draw reads bilinear, like the Metal compositor's
     /// linear sampler for scaled draws; a 1:1 draw stays point-sampled. Only
-    /// the camera asks for it: the CPU compositor is the production path on
+    /// the camera and a live background's frame ask for it: the CPU compositor is the production path on
     /// Windows and Linux, and a full-frame bilinear screen would spend the
     /// per-pixel budget Linux plan 0014 won back (see `map_source_axis`).
     linear: bool,
@@ -15761,6 +16498,7 @@ pub(crate) fn render_camera_overlay_bgra(
     overlay_height: u32,
     crop: SceneCrop,
     contain: bool,
+    pan: (f64, f64),
     mirror_x: bool,
     mask: SceneMask,
     look: crate::protocol::CameraLook,
@@ -15781,7 +16519,7 @@ pub(crate) fn render_camera_overlay_bgra(
         width: overlay_width,
         height: overlay_height,
     };
-    let Some(fit) = source_fit(source_width, source_height, rect, contain, crop, (0.0, 0.0)) else {
+    let Some(fit) = source_fit(source_width, source_height, rect, contain, crop, pan) else {
         return false;
     };
     let Some(byte_len) = usize::try_from(overlay_width)
@@ -15800,7 +16538,7 @@ pub(crate) fn render_camera_overlay_bgra(
     let row_len = overlay_width as usize * 4;
     // Mask geometry, once per overlay instead of per pixel (plan 191).
     let mask_tester = source_mask_tester(mask, &fit);
-    compositor_cpu_pool().install(|| {
+    on_compositor_cpu_pool(|| {
         output
             .par_chunks_mut(row_len)
             .enumerate()
@@ -15875,6 +16613,11 @@ fn render_scene_background_with_cache(
     };
     let crop = background_zoom_crop(Some(background));
     let contain = matches!(background.fit, BackgroundFit::Fit);
+    // A live frame is often drawn smaller than the canvas (`sizes.rs`, the
+    // guard's half size), so it scales up smoothly, as on Metal and D3D11.
+    // Point sampling shows its pixels as blocks. A 1:1 frame stays a copy.
+    let linear = background_image_source
+        .is_some_and(|source| source.image_path == LIVE_BACKGROUND_FRAME_IMAGE_PATH);
     let cache_key = background_image_source
         .and_then(|source| BackgroundYuvKey::new(source, width, height, crop, contain));
     if let Some(key) = cache_key.as_ref()
@@ -15901,7 +16644,10 @@ fn render_scene_background_with_cache(
             height,
         },
         true,
-        image_blit_options(crop, contain),
+        SourceRenderOptions {
+            linear,
+            ..image_blit_options(crop, contain)
+        },
     );
     if drawn && let Some(key) = cache_key {
         cache.store(key, bytes);
@@ -16403,7 +17149,7 @@ fn composite_straight_alpha_at(
     let u_rows = &mut u_plane[uv_top * uv_width..uv_bottom * uv_width];
     let v_rows = &mut v_plane[uv_top * uv_width..uv_bottom * uv_width];
     if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             rayon::join(
                 || {
                     y_rows
@@ -16488,7 +17234,7 @@ fn composite_solid_at(
         }
     };
     if width * height >= CPU_PARALLEL_BLIT_PIXELS {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             rayon::join(
                 || y_rows.par_chunks_mut(canvas_width).for_each(luma_row),
                 || {
@@ -16545,6 +17291,15 @@ fn compositor_cpu_pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("build bounded CPU compositor thread pool")
     })
+}
+
+/// Runs `op` on the CPU compositor's workers ([`compositor_cpu_pool`]).
+fn on_compositor_cpu_pool<R: Send>(op: impl FnOnce() -> R + Send) -> R {
+    #[cfg(test)]
+    if edge_snow_oracle::on_own_pool() {
+        return op();
+    }
+    compositor_cpu_pool().install(op)
 }
 
 /// Draws `source` fitted into `rect` (plan 215 E2: the UNCUT box, which may
@@ -16610,7 +17365,7 @@ fn blit_rgba_to_yuv420p(
     let draw_right = draw_left + cut.visible.width as usize;
     let draw_bottom = draw_top + cut.visible.height as usize;
     if fit.uses_untransformed_blit(source.width, source.height, options) {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_untransformed_rgba_to_yuv420p(
                 source,
                 dest,
@@ -16627,7 +17382,7 @@ fn blit_rgba_to_yuv420p(
     // of two to the level just above its drawn size and drawn with one
     // bilinear tap, whatever its scale (the oracle of the Metal key pass).
     if let Some(spec) = options.chroma_key.as_ref() {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_keyed_rgba_to_yuv420p(
                 source,
                 spec,
@@ -16641,7 +17396,7 @@ fn blit_rgba_to_yuv420p(
         return true;
     }
     if options.linear && cpu_fit_is_scaled(&fit) {
-        compositor_cpu_pool().install(|| {
+        on_compositor_cpu_pool(|| {
             blit_linear_rgba_to_yuv420p(
                 source,
                 dest,
@@ -16675,13 +17430,37 @@ fn blit_rgba_to_yuv420p(
             map_source_column(dest_x as u32, source, &fit, options.mirror_x)
         })
         .collect::<Vec<_>>();
+    let draw_width = draw_right - draw_left;
+    let draw_height = draw_bottom - draw_top;
+    let plain = !masked && options.camera_look.is_neutral();
+    let repeats_rows = (source.height as usize) * 2 <= draw_height;
+    // A screen that is not the canvas's size: nothing to decide per pixel, so
+    // its rows take the 1:1 copy's loops.
+    if plain
+        && !repeats_rows
+        && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
+        && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
+    {
+        #[cfg(test)]
+        RESIZED_ROW_DRAWS.with(|draws| draws.set(draws.get() + 1));
+        on_compositor_cpu_pool(|| {
+            blit_resized_rgba_to_yuv420p(
+                source,
+                dest,
+                (canvas_width, canvas_height),
+                &fit,
+                (draw_left, draw_top, draw_right, draw_bottom),
+                (&luma_columns, &chroma_columns),
+                write_black,
+            );
+        });
+        return true;
+    }
     let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
     // A nearest-neighbour upscale repeats source rows. Reuse complete rows
     // within each band so workers can write their slices independently.
-    let draw_width = draw_right - draw_left;
-    let draw_height = draw_bottom - draw_top;
-    if !masked && options.camera_look.is_neutral() && (source.height as usize) * 2 <= draw_height {
+    if plain && repeats_rows {
         let draw_luma_band = |band_top: usize, band: &mut [u8]| {
             let mut previous_source_y = None;
             for row_index in 0..band.len() / canvas_width {
@@ -16758,7 +17537,7 @@ fn blit_rgba_to_yuv420p(
         if draw_width * draw_height >= CPU_PARALLEL_BLIT_PIXELS {
             const LUMA_BAND_ROWS: usize = 16;
             const CHROMA_BAND_ROWS: usize = LUMA_BAND_ROWS / 2;
-            compositor_cpu_pool().install(|| {
+            on_compositor_cpu_pool(|| {
                 rayon::join(
                     || {
                         y_rows
@@ -16785,7 +17564,7 @@ fn blit_rgba_to_yuv420p(
         }
         return true;
     }
-    compositor_cpu_pool().install(|| {
+    on_compositor_cpu_pool(|| {
         rayon::join(
             || {
                 y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
@@ -16881,11 +17660,17 @@ struct LinearTap {
 /// shared by the luma and chroma passes. Separable: `[1 4 6 4 1]` across,
 /// then down, as integer sums over 256 (at most 255 × 256, so they fit a
 /// `u16`). Texels past the frame's edge repeat the edge.
+///
+/// The keyed picture judges the same sums a row at a time
+/// (`keyed_rows::JudgedRows`); this whole picture of them is what tests
+/// compare with.
+#[cfg(test)]
 struct KeyJudgedPlane {
     width: usize,
     sums: Vec<[u16; 3]>,
 }
 
+#[cfg(test)]
 impl KeyJudgedPlane {
     fn build(source: &RgbaSource<'_>) -> Self {
         let (width, height) = (source.width as usize, source.height as usize);
@@ -16941,8 +17726,8 @@ impl KeyJudgedPlane {
 /// One axis of bilinear source mapping (plan 200 D3), the GPU sampler's
 /// rule: the destination pixel's centre maps into the source, the sample
 /// stays half a texel inside the crop (the Metal crop clamp), so a scaled
-/// draw never blends in pixels the crop removed. Mirroring flips both taps
-/// across the source, exactly as `map_source_column` flips its one texel.
+/// draw never blends in pixels the crop removed. A mirrored draw turns the
+/// crop around, exactly as `map_source_column` does ([`mirrored_origin`]).
 fn linear_source_tap(
     dest: u32,
     fit_origin: i64,
@@ -16959,6 +17744,11 @@ fn linear_source_tap(
     if local < 0.0 || local >= f64::from(fit_extent) {
         return None;
     }
+    let source_origin = if mirror {
+        mirrored_origin(source_origin, source_extent, source_len)
+    } else {
+        source_origin
+    };
     let last = f64::from(source_len - 1);
     let centre = source_origin + (local + 0.5) * source_extent / f64::from(fit_extent) - 0.5;
     let low = source_origin.clamp(0.0, last);
@@ -16987,62 +17777,67 @@ fn linear_source_tap(
     })
 }
 
-// Per-pixel: see `read_source_rgba`.
-#[inline(always)]
-fn read_source_rgba_linear(
-    source: &RgbaSource<'_>,
-    column: LinearTap,
-    row: LinearTap,
-) -> (u8, u8, u8, u8) {
-    let top_left = read_source_rgba(source, column.first, row.first);
-    let top_right = read_source_rgba(source, column.second, row.first);
-    let bottom_left = read_source_rgba(source, column.first, row.second);
-    let bottom_right = read_source_rgba(source, column.second, row.second);
-    let (wx, wy) = (u32::from(column.weight), u32::from(row.weight));
-    let channel = |tl: u8, tr: u8, bl: u8, br: u8| -> u8 {
-        let top = u32::from(tl) * (256 - wx) + u32::from(tr) * wx;
-        let bottom = u32::from(bl) * (256 - wx) + u32::from(br) * wx;
-        ((top * (256 - wy) + bottom * wy + (1 << 15)) >> 16) as u8
-    };
-    (
-        channel(top_left.0, top_right.0, bottom_left.0, bottom_right.0),
-        channel(top_left.1, top_right.1, bottom_left.1, bottom_right.1),
-        channel(top_left.2, top_right.2, bottom_left.2, bottom_right.2),
-        channel(top_left.3, top_right.3, bottom_left.3, bottom_right.3),
-    )
-}
-
 /// The bilinear twin of `blit_rgba_to_yuv420p`'s general path (plan 200 D3):
 /// the same fit, mask, alpha threshold and plane layout, with every sample
 /// read bilinear instead of from one texel. A keyed camera takes
 /// `blit_keyed_rgba_to_yuv420p` instead (plan 233).
+///
+/// It draws in whole rows (W211): a camera row is mixed across
+/// ([`mix_across`]), two of those are mixed down ([`mix_down`]), and the 1:1
+/// copy's row loops write the result. The mix rounds once, at the very end,
+/// so the split gives the bytes a mix of four texels per pixel gave.
 fn blit_linear_rgba_to_yuv420p(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    canvas: (usize, usize),
+    fit: &SourceFit,
+    options: SourceRenderOptions,
+    draw: (usize, usize, usize, usize),
+    write_black: bool,
+) {
+    let blit = match (source.format, write_black) {
+        (SourcePixelFormat::Bgra, false) => blit_linear_ordered_to_yuv420p::<2, 0, false>,
+        (SourcePixelFormat::Bgra, true) => blit_linear_ordered_to_yuv420p::<2, 0, true>,
+        (SourcePixelFormat::Rgba, false) => blit_linear_ordered_to_yuv420p::<0, 2, false>,
+        (SourcePixelFormat::Rgba, true) => blit_linear_ordered_to_yuv420p::<0, 2, true>,
+    };
+    blit(source, dest, canvas, fit, options, draw);
+}
+
+/// A band shorter than this is not worth a task of its own.
+const LINEAR_BAND_MIN_ROWS: usize = 16;
+
+fn blit_linear_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
     source: &RgbaSource<'_>,
     dest: &mut [u8],
     (canvas_width, canvas_height): (usize, usize),
     fit: &SourceFit,
     options: SourceRenderOptions,
     (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
-    write_black: bool,
 ) {
-    let y_len = canvas_width * canvas_height;
     let uv_width = canvas_width.div_ceil(2);
     let uv_height = canvas_height.div_ceil(2);
-    let graded = |r: u8, g: u8, b: u8| camera_look_rgb(r, g, b, options.camera_look);
     let uv_top = draw_top / 2;
     let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
-    let masked = options.mask != SceneMask::None;
     let mask_tester = source_mask_tester(options.mask, fit);
-    let column_tap = |dest_x: usize| {
-        linear_source_tap(
-            dest_x as u32,
-            fit.x,
-            fit.width,
-            fit.source_x,
-            fit.source_width,
-            source.width,
-            options.mirror_x,
-        )
+    let look = options.camera_look;
+    // Every column of the drawn box has its tap; without a source there is
+    // none, and nothing to draw.
+    let Some(columns) = (draw_left..draw_right)
+        .map(|dest_x| {
+            linear_source_tap(
+                dest_x as u32,
+                fit.x,
+                fit.width,
+                fit.source_x,
+                fit.source_width,
+                source.width,
+                options.mirror_x,
+            )
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
     };
     let row_tap = |dest_y: usize| {
         linear_source_tap(
@@ -17055,57 +17850,192 @@ fn blit_linear_rgba_to_yuv420p(
             false,
         )
     };
-    let luma_columns = (draw_left..draw_right).map(column_tap).collect::<Vec<_>>();
-    let (y_plane, chroma_planes) = dest.split_at_mut(y_len);
+    // A task draws many rows, so an enlarged camera's mixed rows are used
+    // again. It starts on an even row: a chroma row belongs to one task.
+    let top = uv_top * 2;
+    let band_rows = (draw_bottom - top)
+        .div_ceil(4 * rayon::current_num_threads())
+        .max(LINEAR_BAND_MIN_ROWS)
+        .next_multiple_of(2);
+    let (y_plane, chroma_planes) = dest.split_at_mut(canvas_width * canvas_height);
     let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
-    // Legacy chroma samples the even canvas coordinate. If the fitted box
-    // starts on an odd coordinate, that first block's sample is outside it
-    // and must keep its original chroma.
-    y_plane[uv_top * 2 * canvas_width..draw_bottom * canvas_width]
-        .par_chunks_mut(2 * canvas_width)
-        .zip(u_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
-        .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+    y_plane[top * canvas_width..draw_bottom * canvas_width]
+        .par_chunks_mut(band_rows * canvas_width)
+        .zip(
+            u_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(band_rows / 2 * uv_width),
+        )
+        .zip(
+            v_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(band_rows / 2 * uv_width),
+        )
         .enumerate()
-        .for_each(|(row_pair, ((luma_rows, u_row), v_row))| {
-            let pair_top = (uv_top + row_pair) * 2;
-            for (row_offset, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
-                let dest_y = pair_top + row_offset;
+        .for_each(|(band, ((luma_rows, u_rows), v_rows))| {
+            let mut mixed_across = MixedAcross::new(source, &columns);
+            // One texel longer than a row: `chroma_row` reads whole pairs.
+            let mut mixed = vec![0_u8; (columns.len() + 1) * 4];
+            for (row, y_row) in luma_rows.chunks_mut(canvas_width).enumerate() {
+                let dest_y = top + band * band_rows + row;
                 if dest_y < draw_top {
                     continue;
                 }
-                let Some(source_row) = row_tap(dest_y) else {
+                let Some(tap) = row_tap(dest_y) else {
                     continue;
                 };
-                for (column, (output, source_column)) in y_row[draw_left..draw_right]
-                    .iter_mut()
-                    .zip(&luma_columns)
-                    .enumerate()
-                {
-                    let dest_x = draw_left + column;
-                    if masked && !mask_tester.allows(dest_x, dest_y) {
-                        continue;
+                // A circle and a rounded box leave one unbroken run per row.
+                let allowed = |dest_x: &usize| mask_tester.allows(*dest_x, dest_y);
+                let Some(left) = (draw_left..draw_right).find(allowed) else {
+                    continue;
+                };
+                let right = (left..draw_right)
+                    .rfind(allowed)
+                    .map_or(left, |last| last + 1);
+                let run = (left - draw_left) * 4..(right - draw_left) * 4;
+                let length = run.len();
+                let (first, second) = mixed_across.rows(tap);
+                mix_down(
+                    &mut mixed[..length],
+                    &first[run.clone()],
+                    &second[run],
+                    tap.weight,
+                );
+                if !look.is_neutral() {
+                    for pixel in mixed[..length].as_chunks_mut::<4>().0 {
+                        (pixel[R], pixel[1], pixel[B]) =
+                            camera_look_rgb(pixel[R], pixel[1], pixel[B], look);
                     }
-                    let Some(source_column) = *source_column else {
-                        continue;
-                    };
-                    let (r, g, b, a) = read_source_rgba_linear(source, source_column, source_row);
-                    let writes_chroma = row_offset == 0 && dest_x.is_multiple_of(2);
-                    if a >= 16 {
-                        let (r, g, b) = graded(r, g, b);
-                        *output = rgb_to_y(r, g, b);
-                        if writes_chroma {
-                            (u_row[dest_x / 2], v_row[dest_x / 2]) = rgb_to_uv(r, g, b);
-                        }
-                    } else if write_black {
-                        *output = 16;
-                        if writes_chroma {
-                            (u_row[dest_x / 2], v_row[dest_x / 2]) = (128, 128);
-                        }
-                    }
+                }
+                luma_row::<R, B, BLACK>(&mut y_row[left..right], &mixed[..length]);
+                // Chroma samples the even canvas coordinate. Where the drawn
+                // run starts on an odd one, that block's sample is outside it
+                // and keeps its chroma.
+                if dest_y.is_multiple_of(2) {
+                    let skipped = left % 2;
+                    let uv = left.div_ceil(2)..right.div_ceil(2);
+                    let uv_row = row / 2 * uv_width;
+                    chroma_row::<R, B, BLACK>(
+                        &mut u_rows[uv_row..][uv.clone()],
+                        &mut v_rows[uv_row..][uv],
+                        &mixed[skipped * 4..length + 4],
+                    );
                 }
             }
         });
 }
+
+/// The camera rows one task has mixed across, kept until a later row of the
+/// picture needs other ones.
+struct MixedAcross<'a> {
+    texels: &'a [[u8; 4]],
+    source_width: usize,
+    columns: &'a [LinearTap],
+    rows: [Vec<u16>; 2],
+    held: [Option<u32>; 2],
+}
+
+impl<'a> MixedAcross<'a> {
+    fn new(source: &RgbaSource<'a>, columns: &'a [LinearTap]) -> Self {
+        Self {
+            texels: source.bytes.as_chunks::<4>().0,
+            source_width: source.width as usize,
+            columns,
+            rows: [(); 2].map(|()| vec![0; columns.len() * 4]),
+            held: [None; 2],
+        }
+    }
+
+    /// The two rows `tap` mixes, mixed across.
+    fn rows(&mut self, tap: LinearTap) -> (&[u16], &[u16]) {
+        let first = self.slot(tap.first, tap.second);
+        let second = self.slot(tap.second, tap.first);
+        (&self.rows[first], &self.rows[second])
+    }
+
+    /// Where camera row `wanted` is, mixed now unless it is held; `needed`
+    /// stays.
+    fn slot(&mut self, wanted: u32, needed: u32) -> usize {
+        if let Some(slot) = self.held.iter().position(|held| *held == Some(wanted)) {
+            return slot;
+        }
+        let slot = usize::from(self.held[0] == Some(needed));
+        let texels = &self.texels[wanted as usize * self.source_width..][..self.source_width];
+        mix_across(&mut self.rows[slot], texels, self.columns);
+        self.held[slot] = Some(wanted);
+        slot
+    }
+}
+
+/// One camera row mixed to the width it is drawn at, in 1/256ths and not
+/// rounded: at most 255 x 256, which fits. With AVX2 where the CPU has it, as
+/// `luma_row`.
+fn mix_across(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { mix_across_avx2(output, texels, columns) };
+    }
+    mix_across_portable(output, texels, columns);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_across_avx2(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    mix_across_portable(output, texels, columns);
+}
+
+#[inline(always)]
+fn mix_across_portable(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
+    for (output, column) in output.as_chunks_mut::<4>().0.iter_mut().zip(columns) {
+        let left = texels[column.first as usize];
+        let right = texels[column.second as usize];
+        *output = std::array::from_fn(|channel| {
+            u16::from(left[channel]) * (256 - column.weight)
+                + u16::from(right[channel]) * column.weight
+        });
+    }
+}
+
+/// Two rows from [`mix_across`] mixed into finished pixels: the only place
+/// the bilinear mix rounds.
+fn mix_down(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the CPU reports AVX2.
+        return unsafe { mix_down_avx2(output, first, second, weight) };
+    }
+    mix_down_portable(output, first, second, weight);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn mix_down_avx2(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    mix_down_portable(output, first, second, weight);
+}
+
+#[inline(always)]
+fn mix_down_portable(output: &mut [u8], first: &[u16], second: &[u16], weight: u16) {
+    let weight = u32::from(weight);
+    for ((output, first), second) in output.iter_mut().zip(first).zip(second) {
+        let mixed = u32::from(*first) * (256 - weight) + u32::from(*second) * weight;
+        *output = ((mixed + (1 << 15)) >> 16) as u8;
+    }
+}
+
+#[cfg(test)]
+#[path = "compositor_keyed_plane_reference.rs"]
+#[allow(dead_code)]
+mod keyed_plane_reference;
+#[cfg(test)]
+#[path = "compositor_keyed_plane_tests.rs"]
+mod keyed_plane_tests;
+#[path = "compositor_keyed_rows.rs"]
+mod keyed_rows;
+#[cfg(test)]
+#[path = "compositor_linear_blit_reference.rs"]
+mod linear_blit_reference;
+#[cfg(test)]
+#[path = "compositor_linear_blit_tests.rs"]
+mod linear_blit_tests;
 
 /// Plan 233: the keyed camera, keyed per camera texel and reduced to the
 /// level it is drawn from.
@@ -17140,6 +18070,199 @@ struct KeyedLevelPlane {
     texels: Vec<[f32; 4]>,
 }
 
+/// Camera rows one task keys at a time. It sums four rows more than it keys,
+/// so not too few.
+const KEYED_BAND_CAMERA_ROWS: usize = 64;
+
+/// How many of a row's texels each `block` wide block has: the last may have
+/// fewer.
+fn block_widths(width: usize, block: usize) -> impl Iterator<Item = usize> {
+    (0..width).step_by(block).map(move |x| block.min(width - x))
+}
+
+/// The mean of `of` over block (`level_x`, `level_y`)'s camera texels, added
+/// left to right and top to bottom.
+#[inline]
+fn block_mean<const N: usize>(
+    source: &RgbaSource<'_>,
+    block: usize,
+    level_x: usize,
+    level_y: usize,
+    of: impl Fn([u8; 3]) -> [f32; N],
+) -> [f32; N] {
+    let at = |x: usize, y: usize| {
+        let (r, g, b, _) = read_source_rgba(source, x as u32, y as u32);
+        of([r, g, b])
+    };
+    if block == 1 {
+        return at(level_x, level_y);
+    }
+    let (width, height) = (source.width as usize, source.height as usize);
+    let rows = level_y * block..((level_y + 1) * block).min(height);
+    let columns = level_x * block..((level_x + 1) * block).min(width);
+    let mut sum = [0.0f32; N];
+    for y in rows.clone() {
+        for x in columns.clone() {
+            for (sum, value) in sum.iter_mut().zip(at(x, y)) {
+                *sum += value;
+            }
+        }
+    }
+    let count = (rows.len() * columns.len()) as f32;
+    sum.map(|sum| sum / count)
+}
+
+/// The keyed camera averaged over its blocks, before the matte and the colour
+/// treatment.
+struct KeyedBlocks<'a> {
+    /// Blocks a row.
+    width: usize,
+    of: Keyed<'a>,
+}
+
+enum Keyed<'a> {
+    /// One camera texel a block: the camera's colours and the key's alphas.
+    Texels {
+        source: &'a RgbaSource<'a>,
+        alphas: Vec<u8>,
+    },
+    /// `[r × a, g × a, b × a, a]`.
+    Means(Vec<[f32; 4]>),
+}
+
+impl<'a> KeyedBlocks<'a> {
+    fn build(source: &'a RgbaSource<'a>, spec: &ChromaKeySpec, block: usize) -> Self {
+        let (width, height) = (source.width as usize, source.height as usize);
+        let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
+        let judge = ChromaKeyJudge::new(spec);
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(source.width, source.height);
+        let key_row = |judged: &mut keyed_rows::JudgedRows<'_>, y: usize, alphas: &mut [u8]| {
+            let sums = judged.row(y);
+            if !kept_rows[y] {
+                alphas.fill(0);
+                return;
+            }
+            keyed_rows::judge_row(&judge, source.format, sums, alphas);
+            // The capture alpha threshold every CPU blit applies, and Hide
+            // edges (plan 227 B).
+            let texels = source.bytes[y * width * 4..][..width * 4]
+                .as_chunks::<4>()
+                .0;
+            for ((alpha, texel), &kept) in alphas.iter_mut().zip(texels).zip(&kept_columns) {
+                if texel[3] < 16 || !kept {
+                    *alpha = 0;
+                }
+            }
+        };
+        // A band of rows at a time: the key judges a texel by the rows around
+        // it, and the next row needs most of the same ones.
+        if block == 1 {
+            let mut alphas = vec![0u8; width * height];
+            alphas
+                .par_chunks_mut((width * KEYED_BAND_CAMERA_ROWS).max(1))
+                .enumerate()
+                .for_each(|(band, alphas)| {
+                    let first = band * KEYED_BAND_CAMERA_ROWS;
+                    let mut judged = keyed_rows::JudgedRows::starting_at(source, first);
+                    for (offset, alphas) in alphas.chunks_exact_mut(width).enumerate() {
+                        key_row(&mut judged, first + offset, alphas);
+                    }
+                });
+            return Self {
+                width,
+                of: Keyed::Texels { source, alphas },
+            };
+        }
+        let mut means = vec![[0.0f32; 4]; level_width * level_height];
+        let band_rows = (KEYED_BAND_CAMERA_ROWS / block).max(1);
+        means
+            .par_chunks_mut((level_width * band_rows).max(1))
+            .enumerate()
+            .for_each(|(band, means)| {
+                let first = band * band_rows * block;
+                let mut judged = keyed_rows::JudgedRows::starting_at(source, first);
+                let mut alphas = vec![0u8; width];
+                for (offset, sums) in means.chunks_exact_mut(level_width).enumerate() {
+                    let rows = first + offset * block..(first + (offset + 1) * block).min(height);
+                    for y in rows.clone() {
+                        key_row(&mut judged, y, &mut alphas);
+                        let texels = &source.bytes[y * width * 4..][..width * 4];
+                        keyed_rows::add_keyed_row(texels, source.format, &alphas, block, sums);
+                    }
+                    for (sum, columns) in sums.iter_mut().zip(block_widths(width, block)) {
+                        let count = (rows.len() * columns) as f32;
+                        *sum = sum.map(|channel| channel / count);
+                    }
+                }
+            });
+        Self {
+            width: level_width,
+            of: Keyed::Means(means),
+        }
+    }
+
+    /// Key out these rectangles of blocks.
+    fn drop_cells(&mut self, cells: impl Iterator<Item = (Range<usize>, Range<usize>)>) {
+        let width = self.width;
+        for (columns, rows) in cells {
+            for y in rows {
+                let row = y * width + columns.start..y * width + columns.end;
+                match &mut self.of {
+                    Keyed::Texels { alphas, .. } => alphas[row].fill(0),
+                    Keyed::Means(means) => means[row].fill([0.0; 4]),
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn texel(&self, index: usize) -> [f32; 4] {
+        match &self.of {
+            Keyed::Texels { source, alphas } => {
+                let alpha = keyed_rows::share(alphas[index]);
+                // The frame as one long row.
+                let (r, g, b, _) = read_source_rgba(source, index as u32, 0);
+                [
+                    f32::from(r) * alpha,
+                    f32::from(g) * alpha,
+                    f32::from(b) * alpha,
+                    alpha,
+                ]
+            }
+            Keyed::Means(means) => means[index],
+        }
+    }
+}
+
+impl KeyedAlphas for KeyedBlocks<'_> {
+    #[inline(always)]
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let index = y * self.width + x;
+        match &self.of {
+            Keyed::Texels { alphas, .. } => keyed_rows::share(alphas[index]),
+            Keyed::Means(means) => means[index][3],
+        }
+    }
+
+    fn same_in(&self, columns: Range<usize>, mut rows: Range<usize>) -> Option<f32> {
+        let row = |y: usize| y * self.width + columns.start..y * self.width + columns.end;
+        match &self.of {
+            Keyed::Texels { alphas, .. } => {
+                let first = alphas[row(rows.start).start];
+                rows.all(|y| keyed_rows::all_are(first, &alphas[row(y)]))
+                    .then(|| keyed_rows::share(first))
+            }
+            Keyed::Means(means) => {
+                let first = means[row(rows.start).start][3];
+                rows.all(|y| means[row(y)].iter().all(|mean| mean[3] == first))
+                    .then_some(first)
+            }
+        }
+    }
+}
+
 impl KeyedLevelPlane {
     /// One camera frame on its own: the CPU blit keeps no state between
     /// frames, so its guided matte has no temporal average (the Metal key
@@ -17150,117 +18273,72 @@ impl KeyedLevelPlane {
         look: crate::protocol::CameraLook,
         level: u32,
     ) -> Self {
-        Self::build_after(source, spec, look, level, None).0
+        Self::build_after(source, spec, look, level, None, false).0
     }
 
     /// [`Self::build`] for the camera's next frame after the one whose guided
     /// matte is `previous`, as the Metal key pass keys a camera's frames in
-    /// turn; also returns this frame's matte for the frame after.
+    /// turn; also returns this frame's matte, for the frame after when
+    /// `keep_history`.
     fn build_after(
         source: &RgbaSource<'_>,
         spec: &ChromaKeySpec,
         look: crate::protocol::CameraLook,
         level: u32,
         previous: Option<&ChromaKeyMatte>,
+        keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
-        let judged = KeyJudgedPlane::build(source);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
-        let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
-        let mut guide_luma = vec![0.0f32; level_width * level_height];
-        let mut guide_chroma = vec![[0.0f32; 2]; level_width * level_height];
-        // Pass 1: key every camera texel and average each block, premultiplied,
-        // while keeping the block's unkeyed BT.601 luma and CbCr for the
-        // guided matte refinement pass.
-        raw_texels
-            .par_chunks_mut(level_width.max(1))
-            .zip(guide_luma.par_chunks_mut(level_width.max(1)))
-            .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
-            .enumerate()
-            .for_each(|(level_y, ((row, luma_row), chroma_row))| {
-                let rows = level_y * block..((level_y + 1) * block).min(height);
-                for (level_x, ((out, out_luma), out_chroma)) in row
-                    .iter_mut()
-                    .zip(luma_row.iter_mut())
-                    .zip(chroma_row.iter_mut())
-                    .enumerate()
-                {
-                    let columns = level_x * block..((level_x + 1) * block).min(width);
-                    let mut sum = [0.0f32; 4];
-                    let mut luma_sum = 0.0f32;
-                    let mut chroma_sum = [0.0f32; 2];
-                    for y in rows.clone() {
-                        for x in columns.clone() {
-                            let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
-                            luma_sum += chroma_key_guide_luma_u8(r, g, b);
-                            let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
-                            chroma_sum[0] += cb;
-                            chroma_sum[1] += cr;
-                            // The capture alpha threshold every CPU blit
-                            // applies, and Hide edges (plan 227 B).
-                            if a < 16
-                                || !spec.edges.keeps_texel(
-                                    x as u32,
-                                    y as u32,
-                                    source.width,
-                                    source.height,
-                                )
-                            {
-                                continue;
-                            }
-                            let alpha = f32::from(chroma_key_alpha_rgb(
-                                spec,
-                                judged.rgb(x as u32, y as u32),
-                            )) / 255.0;
-                            sum[0] += f32::from(r) * alpha;
-                            sum[1] += f32::from(g) * alpha;
-                            sum[2] += f32::from(b) * alpha;
-                            sum[3] += alpha;
-                        }
-                    }
-                    let count = (rows.len() * columns.len()) as f32;
-                    *out = sum.map(|channel| channel / count.max(1.0));
-                    *out_luma = luma_sum / count.max(1.0);
-                    *out_chroma = chroma_sum.map(|channel| channel / count.max(1.0));
-                }
-            });
+        let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
+        // Pass 1: key every camera texel and average each block, premultiplied.
+        let mut keyed = KeyedBlocks::build(source, spec, block);
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
-        let specks = ChromaKeySpecks::find(
+        let specks = ChromaKeySpecks::find_in(
             level_width,
             level_height,
             chroma_key_speck_cell(source.width, source.height, block as u32),
-            |x, y| raw_texels[y * level_width + x][3],
+            &keyed,
         );
         // How near the keyed-out area each level texel is: the spill zone's
         // cells, a share of the camera frame (the Metal pass's two spill
         // kernels). The despill is stronger where that is high.
-        let spill_zone = ChromaKeySpillZone::find(
+        let spill_zone = ChromaKeySpillZone::find_in(
             level_width,
             level_height,
             chroma_key_spill_cell(source.width, source.height, block as u32),
-            |x, y| raw_texels[y * level_width + x][3],
+            &keyed,
         );
+        // From here on a dropped texel is keyed out like any other.
+        keyed.drop_cells(specks.dropped_cells(level_width, level_height));
+        let keyed = keyed;
         // Guided luma matte refinement on 1:1 / lightly reduced draws (the
         // Metal pass's three matte kernels): suppresses shadow-edge boiling
         // while keeping edges snapped to the camera's full-resolution luma.
-        let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
+        // A block's unkeyed BT.601 luma, which the matte follows (and CbCr, for
+        // its temporal average).
+        let guide_luma = |x: usize, y: usize| {
+            let [luma] = block_mean(source, block, x, y, |[r, g, b]| {
+                [chroma_key_guide_luma_u8(r, g, b)]
+            });
+            luma
+        };
         let matte = (matte_cell > 0).then(|| {
-            ChromaKeyMatte::find_after(
+            ChromaKeyMatte::find_after_in(
                 level_width,
                 level_height,
                 matte_cell,
-                |x, y| guide_luma[y * level_width + x],
-                |x, y| guide_chroma[y * level_width + x],
+                guide_luma,
                 |x, y| {
-                    if specks.drops(x, y) {
-                        0.0
-                    } else {
-                        raw_texels[y * level_width + x][3]
-                    }
+                    block_mean(source, block, x, y, |[r, g, b]| {
+                        chroma_key_guide_chroma_u8(r, g, b)
+                    })
                 },
+                &keyed,
                 previous,
+                keep_history,
             )
         });
         // Pass 2: matte refinement, kept-neighbour foreground recovery for
@@ -17270,25 +18348,41 @@ impl KeyedLevelPlane {
         let mut texels = vec![[0.0f32; 4]; level_width * level_height];
         let gather_radius = CHROMA_KEY_MATTE_RADIUS as isize;
         let gather_step = matte_cell.max(1) as isize;
-        texels.par_iter_mut().enumerate().for_each(|(index, out)| {
-            let (x, y) = (index % level_width.max(1), index / level_width.max(1));
+        let spill_columns: Vec<_> = (0..level_width).map(|x| spill_zone.column(x)).collect();
+        // Hide edges again after the matte, which reaches across them.
+        let hide_edges = matte.is_some() && !spec.edges.is_none();
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(level_width as u32, level_height as u32);
+        let neutral = look.is_neutral();
+        let treat = |x: usize, spill_row: CellTap, colour: [f64; 3], alpha: f32| {
+            let colour = chroma_key_edge_despill_rgb_with(
+                spill_is_blue,
+                spec.spill,
+                || f64::from(spill_zone.proximity_at(spill_columns[x], spill_row)),
+                colour,
+            );
+            let colour = camera_look_rgb_f64(colour, look);
+            [
+                colour[0] as f32 * alpha,
+                colour[1] as f32 * alpha,
+                colour[2] as f32 * alpha,
+                alpha,
+            ]
+        };
+        let finish = |x: usize, y: usize, spill_row: CellTap, out: &mut [f32; 4]| {
+            let index = y * level_width + x;
             if specks.drops(x, y) {
                 return;
             }
-            if matte.is_some()
-                && !spec.edges.is_none()
-                && !spec.edges.keeps_uv(
-                    (x as f64 + 0.5) / level_width.max(1) as f64,
-                    (y as f64 + 0.5) / level_height.max(1) as f64,
-                )
-            {
+            if hide_edges && !kept_columns[x] {
                 return;
             }
-            let raw = raw_texels[index];
+            let raw = keyed.texel(index);
             let raw_alpha = raw[3];
             let alpha = matte
                 .as_ref()
-                .map_or(raw_alpha, |m| m.alpha_at(x, y, guide_luma[index]));
+                .map_or(raw_alpha, |m| m.alpha_at(x, y, guide_luma(x, y)));
             if alpha <= 0.0 {
                 return;
             }
@@ -17302,10 +18396,7 @@ impl KeyedLevelPlane {
                     for dx in -gather_radius..=gather_radius {
                         let nx = (x as isize + dx * gather_step).clamp(0, level_width as isize - 1)
                             as usize;
-                        if specks.drops(nx, ny) {
-                            continue;
-                        }
-                        let sample = raw_texels[ny * level_width + nx];
+                        let sample = keyed.texel(ny * level_width + nx);
                         for c in 0..4 {
                             nbr[c] += sample[c];
                         }
@@ -17316,20 +18407,54 @@ impl KeyedLevelPlane {
                 }
                 [nbr[0], nbr[1], nbr[2]].map(|channel| f64::from(channel / nbr[3]))
             };
-            let colour = chroma_key_edge_despill_rgb(
-                spill_is_blue,
-                spec.spill,
-                f64::from(spill_zone.proximity(x, y)),
-                colour,
-            );
-            let colour = camera_look_rgb_f64(colour, look);
-            *out = [
-                colour[0] as f32 * alpha,
-                colour[1] as f32 * alpha,
-                colour[2] as f32 * alpha,
-                alpha,
-            ];
-        });
+            *out = treat(x, spill_row, colour, alpha);
+        };
+        texels
+            .par_chunks_mut(level_width.max(1))
+            .enumerate()
+            .for_each(|(y, row)| {
+                if hide_edges && !kept_rows[y] {
+                    return;
+                }
+                let spill_row = spill_zone.row(y);
+                let Some(matte) = &matte else {
+                    for (x, out) in row.iter_mut().enumerate() {
+                        finish(x, y, spill_row, out);
+                    }
+                    return;
+                };
+                for (tile, columns) in matte.runs(y) {
+                    let start = columns.start;
+                    let texels = row[columns].iter_mut().enumerate();
+                    match tile {
+                        MatteTile::KeyedOut => {}
+                        // Kept before the matte and after it: the camera's own
+                        // colour, treated.
+                        MatteTile::Kept => {
+                            for (at, out) in texels {
+                                let x = start + at;
+                                if hide_edges && !kept_columns[x] {
+                                    continue;
+                                }
+                                let texel = keyed.texel(y * level_width + x);
+                                let colour = [texel[0], texel[1], texel[2]].map(f64::from);
+                                *out = if neutral
+                                    && chroma_key_edge_despill_keeps(spill_is_blue, colour)
+                                {
+                                    texel
+                                } else {
+                                    treat(x, spill_row, colour, 1.0)
+                                };
+                            }
+                        }
+                        MatteTile::Mixed => {
+                            for (at, out) in texels {
+                                finish(start + at, y, spill_row, out);
+                            }
+                        }
+                    }
+                }
+            });
         (
             Self {
                 width: level_width,
@@ -17348,6 +18473,10 @@ impl KeyedLevelPlane {
     /// One bilinear tap of the premultiplied plane.
     #[inline(always)]
     fn sample(&self, column: LinearTap, row: LinearTap) -> [f32; 4] {
+        // Drawn 1:1, a tap sits on one texel: nothing to mix.
+        if column.weight == 0 && row.weight == 0 {
+            return self.texel(column.first, row.first);
+        }
         let (top_left, top_right) = (
             self.texel(column.first, row.first),
             self.texel(column.second, row.first),
@@ -17366,6 +18495,15 @@ impl KeyedLevelPlane {
             top * (1.0 - wy) + bottom * wy
         })
     }
+}
+
+/// `value.round().clamp(0.0, 255.0) as u8` without the library call `round`
+/// is where the processor is not known to have the instruction.
+#[inline(always)]
+fn round_to_u8(value: f32) -> u8 {
+    let value = value.clamp(0.0, 255.0);
+    let whole = value as i32;
+    (whole + i32::from(value - whole as f32 >= 0.5)) as u8
 }
 
 /// Plan 233: the keyed camera's blit. The keyed plane at this draw's
@@ -17428,11 +18566,18 @@ fn blit_keyed_rgba_to_yuv420p(
     // camera keys fully out.
     let sample = |column: LinearTap, row: LinearTap| -> Option<(u8, u8, u8, u16)> {
         let [r, g, b, alpha] = plane.sample(column, row);
-        let key_alpha = (alpha * 255.0).round() as u16;
+        // Most of a picture is one or the other: nothing to divide by.
+        if alpha == 0.0 {
+            return None;
+        }
+        if alpha == 1.0 {
+            return Some((round_to_u8(r), round_to_u8(g), round_to_u8(b), 255));
+        }
+        let key_alpha = u16::from(round_to_u8(alpha * 255.0));
         if key_alpha == 0 {
             return None;
         }
-        let channel = |premultiplied: f32| (premultiplied / alpha).round().clamp(0.0, 255.0) as u8;
+        let channel = |premultiplied: f32| round_to_u8(premultiplied / alpha);
         Some((channel(r), channel(g), channel(b), key_alpha))
     };
     let luma_columns = (draw_left..draw_right.max(draw_left))
@@ -17510,6 +18655,110 @@ fn blit_keyed_rgba_to_yuv420p(
                         }
                     }
                 });
+        },
+    );
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The draws this thread sent to the resized row loops.
+    static RESIZED_ROW_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A nearest-neighbour draw with no mask, key or camera look: each row's
+/// source pixels are gathered in order, then converted by the 1:1 copy's row
+/// loops. `columns` are the source columns of the drawn luma and chroma texels.
+fn blit_resized_rgba_to_yuv420p(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    canvas: (usize, usize),
+    fit: &SourceFit,
+    draw: (usize, usize, usize, usize),
+    columns: (&[u32], &[u32]),
+    write_black: bool,
+) {
+    let blit = match (source.format, write_black) {
+        (SourcePixelFormat::Bgra, false) => blit_resized_ordered_to_yuv420p::<2, 0, false>,
+        (SourcePixelFormat::Bgra, true) => blit_resized_ordered_to_yuv420p::<2, 0, true>,
+        (SourcePixelFormat::Rgba, false) => blit_resized_ordered_to_yuv420p::<0, 2, false>,
+        (SourcePixelFormat::Rgba, true) => blit_resized_ordered_to_yuv420p::<0, 2, true>,
+    };
+    blit(source, dest, canvas, fit, draw, columns);
+}
+
+fn blit_resized_ordered_to_yuv420p<const R: usize, const B: usize, const BLACK: bool>(
+    source: &RgbaSource<'_>,
+    dest: &mut [u8],
+    (canvas_width, canvas_height): (usize, usize),
+    fit: &SourceFit,
+    (draw_left, draw_top, draw_right, draw_bottom): (usize, usize, usize, usize),
+    (luma_columns, chroma_columns): (&[u32], &[u32]),
+) {
+    let uv_width = canvas_width.div_ceil(2);
+    let uv_height = canvas_height.div_ceil(2);
+    let uv_left = draw_left / 2;
+    let uv_top = draw_top / 2;
+    let uv_right = uv_left + chroma_columns.len();
+    let uv_bottom = draw_bottom.div_ceil(2).min(uv_height);
+    let source_row = |dest_y: usize| {
+        let source_y = map_source_row(dest_y as u32, source, fit)? as usize;
+        let stride = source.width as usize * 4;
+        Some(
+            source.bytes[source_y * stride..][..stride]
+                .as_chunks::<4>()
+                .0,
+        )
+    };
+    let (y_plane, chroma_planes) = dest.split_at_mut(canvas_width * canvas_height);
+    let (u_plane, v_plane) = chroma_planes.split_at_mut(uv_width * uv_height);
+    rayon::join(
+        || {
+            y_plane[draw_top * canvas_width..draw_bottom * canvas_width]
+                .par_chunks_mut(canvas_width)
+                .enumerate()
+                .for_each_init(
+                    || vec![0_u8; luma_columns.len() * 4],
+                    |gathered, (relative_y, row)| {
+                        let Some(pixels) = source_row(draw_top + relative_y) else {
+                            return;
+                        };
+                        for (pixel, column) in
+                            gathered.as_chunks_mut::<4>().0.iter_mut().zip(luma_columns)
+                        {
+                            *pixel = pixels[*column as usize];
+                        }
+                        luma_row::<R, B, BLACK>(&mut row[draw_left..draw_right], gathered);
+                    },
+                );
+        },
+        || {
+            u_plane[uv_top * uv_width..uv_bottom * uv_width]
+                .par_chunks_mut(uv_width)
+                .zip(v_plane[uv_top * uv_width..uv_bottom * uv_width].par_chunks_mut(uv_width))
+                .enumerate()
+                .for_each_init(
+                    // `chroma_row` reads the first of each pair.
+                    || vec![0_u8; chroma_columns.len() * 8],
+                    |gathered, (relative_y, (u_row, v_row))| {
+                        let dest_y = ((uv_top + relative_y) * 2).min(draw_bottom - 1);
+                        let Some(pixels) = source_row(dest_y) else {
+                            return;
+                        };
+                        for (pair, column) in gathered
+                            .as_chunks_mut::<8>()
+                            .0
+                            .iter_mut()
+                            .zip(chroma_columns)
+                        {
+                            pair[..4].copy_from_slice(&pixels[*column as usize]);
+                        }
+                        chroma_row::<R, B, BLACK>(
+                            &mut u_row[uv_left..uv_right],
+                            &mut v_row[uv_left..uv_right],
+                            gathered,
+                        );
+                    },
+                );
         },
     );
 }
@@ -17768,7 +19017,7 @@ impl SourceFit {
 /// every other source keeps the centered default. The mapping mirrors the
 /// legacy FFmpeg `crop_offset_expr`, keeping the three render paths in
 /// parity.
-fn source_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> (f64, f64) {
+pub(crate) fn source_cover_pan(kind: &SceneSourceKind, layout: &LayoutSettings) -> (f64, f64) {
     match kind {
         SceneSourceKind::Camera => (
             f64::from(layout.camera_offset_x.clamp(-100, 100)) / 100.0,
@@ -17890,6 +19139,15 @@ fn map_source_axis(
     )
 }
 
+/// Where a crop starts once the whole source is flipped. A crop is of the
+/// camera's own picture, and Mirror turns only what is left of it: the Metal
+/// and D3D11 shaders' order (`cl + (1 - u) * kept`). The CPU and Linux GL draws
+/// reach it by flipping the crop with the picture, so an uncropped camera keeps
+/// the exact texels it always had.
+fn mirrored_origin(origin: f64, extent: f64, source_len: u32) -> f64 {
+    f64::from(source_len) - origin - extent
+}
+
 fn map_source_column(
     dest_x: u32,
     source: &RgbaSource<'_>,
@@ -17903,7 +19161,11 @@ fn map_source_column(
         dest_x,
         fit.x,
         fit.width,
-        fit.source_x,
+        if mirror_x {
+            mirrored_origin(fit.source_x, fit.source_width, source.width)
+        } else {
+            fit.source_x
+        },
         fit.source_width,
         source.width,
     )?;
@@ -18310,7 +19572,8 @@ fn compositor_scene_sources(
             scene
                 .sources
                 .iter()
-                .map(|source| CompositorSceneSourceStatus {
+                .map(|source| (source, camera_box_layout(&snapshot.layout, source)))
+                .map(|(source, layout)| CompositorSceneSourceStatus {
                     id: source.id.clone(),
                     name: source.name.clone(),
                     kind: compositor_scene_source_kind(&source.kind),
@@ -18318,14 +19581,12 @@ fn compositor_scene_sources(
                     device_id: source.device_id.clone(),
                     visible: source.visible,
                     transform: source.transform.clone(),
-                    fit: compositor_scene_source_fit(&source.kind, &snapshot.layout),
-                    mirror: matches!(source.kind, SceneSourceKind::Camera)
-                        && snapshot.layout.camera_mirror,
+                    fit: compositor_scene_source_fit(&source.kind, &layout),
+                    mirror: matches!(source.kind, SceneSourceKind::Camera) && layout.camera_mirror,
                     shape: if matches!(source.kind, SceneSourceKind::Camera) {
-                        Some(if camera_circle_mask_applies(&snapshot.layout) {
+                        Some(if camera_circle_mask_applies(&layout) {
                             CameraShape::Circle
-                        } else if matches!(camera_mask(&snapshot.layout), SceneMask::Rounded { .. })
-                        {
+                        } else if matches!(camera_mask(&layout), SceneMask::Rounded { .. }) {
                             CameraShape::Rounded
                         } else {
                             CameraShape::Rectangle
@@ -18496,13 +19757,63 @@ fn camera_circle_mask_applies(layout: &LayoutSettings) -> bool {
 
 /// One ISO leg's inputs for a single publish tick.
 struct SourceIsoLeg<'a> {
-    snapshot: Option<&'a CompositorSceneSnapshot>,
+    /// Its place in the batch.
+    role: usize,
+    snapshot: Option<CompositorSceneSnapshot>,
     store: CompositorFrameStore,
     gpu: Option<&'a mut GpuCompositor>,
     image_source: Option<&'a CompositorImageSource>,
     /// The leg's raster: the canvas for Screen, the arm-time camera size for
     /// Camera (plan 200 D2).
     size: (u32, u32),
+    camera_frame: Option<&'a FrameHandle<PreviewCameraPixelFormat>>,
+}
+
+/// The camera selected for capture, in a scene with no selection the one in its
+/// main camera box.
+fn selected_camera_id(snapshot: Option<&CompositorSceneSnapshot>) -> Option<&str> {
+    let snapshot = snapshot?;
+    match snapshot.selected_sources.as_ref() {
+        Some(selected) => selected.camera_id.as_deref(),
+        None => snapshot
+            .scene
+            .as_ref()?
+            .sources
+            .iter()
+            .filter(|source| is_main_camera_source(source))
+            .find_map(|source| source.device_id.as_deref()),
+    }
+}
+
+/// The leg of `camera_id`'s own file. The selected camera has the layout's
+/// picture settings; another one its own, from the scene that shows it, or
+/// while it stands by its mirror from the ready list.
+fn source_iso_camera_snapshot(
+    state: &AppState,
+    snapshot: Option<&CompositorSceneSnapshot>,
+    camera_id: &str,
+) -> Option<CompositorSceneSnapshot> {
+    if selected_camera_id(snapshot) == Some(camera_id) {
+        return source_iso_snapshot(snapshot, SourceIsoRole::Camera);
+    }
+    let mut own = snapshot?.clone();
+    let has_options = own.layout.camera_options.contains_key(camera_id);
+    own.layout = own.layout.for_other_camera(camera_id);
+    if !has_options {
+        own.layout.camera_mirror = state.cameras.mirror_of(camera_id);
+    }
+    let selected = own
+        .selected_sources
+        .get_or_insert_with(|| crate::protocol::SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            cameras: Vec::new(),
+            microphone_id: None,
+            test_pattern: false,
+        });
+    selected.camera_id = Some(camera_id.to_string());
+    source_iso_snapshot(Some(&own), SourceIsoRole::Camera)
 }
 
 /// Plan 200 D2: the Camera leg fills its raster when the camera's aspect is
@@ -18602,7 +19913,7 @@ fn source_iso_snapshot(
                             source.kind,
                             SceneSourceKind::Screen | SceneSourceKind::Window
                         ),
-                        SourceIsoRole::Camera => matches!(source.kind, SceneSourceKind::Camera),
+                        SourceIsoRole::Camera => is_main_camera_source(source),
                     }
             })?
             .clone()
@@ -18721,6 +20032,7 @@ mod tests {
 
     use super::*;
     use crate::captions::OverlayPlacement;
+    use crate::preview_camera::preview_camera_frame_source;
     use crate::protocol::{
         SceneConfigParams, SourceSelection, StreamScreenStatus, VideoPreset, VideoSettings,
     };
@@ -18904,6 +20216,7 @@ mod tests {
         test_scene_snapshot_with_selection(
             layout_preset,
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: screen_id.map(ToString::to_string),
                 window_id: None,
                 camera_id: camera_id.map(ToString::to_string),
@@ -19007,6 +20320,7 @@ mod tests {
 
     fn picked(screen: Option<&str>, window: Option<&str>) -> SourceSelection {
         SourceSelection {
+            cameras: Vec::new(),
             screen_id: screen.map(ToString::to_string),
             window_id: window.map(ToString::to_string),
             camera_id: None,
@@ -19110,12 +20424,11 @@ mod tests {
     fn source_iso_capture_health_demand_tracks_selection_and_live_membership() {
         for preset in [LayoutPreset::CameraOnly, LayoutPreset::ScreenOnly] {
             let snapshot = test_scene_snapshot(preset.clone(), Some("screen-1"), Some("camera-1"));
-            let stores = CompositorSourceIsoFrameStores {
-                screen: Arc::new(StdMutex::new(FrameStore::new(2))),
-                camera: Arc::new(StdMutex::new(FrameStore::new(2))),
-                camera_size: (64, 36),
-                batches: Arc::new(source_iso_batch::SourceIsoBatchStore::default()),
+            let leg = SourceIsoCameraLeg {
+                camera_id: "camera-1".into(),
+                size: (64, 36),
             };
+            let stores = CompositorSourceIsoFrameStores::new(true, vec![leg]);
             let mut cache = CompositorRenderCache {
                 drafts_follow_capture: false,
                 capture_leased: false,
@@ -19127,6 +20440,8 @@ mod tests {
                 pixel_demand: Arc::default(),
                 display_demand: Default::default(),
                 source_iso_frame_stores: Some(stores.clone()),
+                cut_camera: None,
+                iso_camera: None,
                 snapshot: Some(snapshot),
                 simulcast_snapshot: None,
                 transition: None,
@@ -19751,7 +21066,15 @@ mod tests {
         );
         for role in [SourceIsoRole::Screen, SourceIsoRole::Camera] {
             let iso = source_iso_snapshot(Some(&snapshot), role).expect("iso snapshot");
-            let inputs = source_iso_render_inputs(7, (1920, 1080), Some(&iso), None, None, None);
+            let inputs = source_iso_render_inputs(
+                7,
+                (1920, 1080),
+                Some(&iso),
+                None,
+                None,
+                CameraBinding::default(),
+                None,
+            );
             assert!(
                 inputs.banners.is_empty(),
                 "{role:?} carries no banner and no mark"
@@ -19774,6 +21097,7 @@ mod tests {
         let mut pattern = test_scene_snapshot_with_selection(
             LayoutPreset::ScreenOnly,
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -19923,6 +21247,7 @@ mod tests {
         );
         let mut selected = cropped.clone();
         selected.selected_sources = Some(SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen-1".to_string()),
             window_id: None,
             camera_id: None,
@@ -20030,6 +21355,7 @@ mod tests {
         let snapshot = test_scene_snapshot_with_selection(
             LayoutPreset::CameraOnly,
             SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-saved".to_string()),
                 window_id: Some("window:42".to_string()),
                 camera_id: Some("camera-1".to_string()),
@@ -20940,6 +22266,210 @@ mod tests {
         );
     }
 
+    /// The per-pixel form a resized draw had, as the oracle for its row loops.
+    fn blit_resized_per_pixel_reference(
+        source: &RgbaSource<'_>,
+        dest: &mut [u8],
+        (width, height): (usize, usize),
+        fit: &SourceFit,
+        mirror_x: bool,
+        write_black: bool,
+    ) {
+        let cut = fit
+            .rect()
+            .intersect_canvas(width as u32, height as u32)
+            .unwrap()
+            .visible;
+        let (left, top) = (cut.x as usize, cut.y as usize);
+        let (right, bottom) = (left + cut.width as usize, top + cut.height as usize);
+        let sample = |x: usize, y: usize| {
+            let source_x = map_source_column(x as u32, source, fit, mirror_x)?;
+            let source_y = map_source_row(y as u32, source, fit)?;
+            let (r, g, b, a) = read_source_rgba(source, source_x, source_y);
+            if a >= 16 {
+                let (u, v) = rgb_to_uv(r, g, b);
+                Some((rgb_to_y(r, g, b), u, v))
+            } else {
+                write_black.then_some((16, 128, 128))
+            }
+        };
+        for y in top..bottom {
+            for x in left..right {
+                if let Some((luma, ..)) = sample(x, y) {
+                    dest[y * width + x] = luma;
+                }
+            }
+        }
+        let (uv_width, uv_height) = (width.div_ceil(2), height.div_ceil(2));
+        for uv_y in top / 2..bottom.div_ceil(2) {
+            for uv_x in left / 2..right.div_ceil(2) {
+                if let Some((_, u, v)) =
+                    sample((uv_x * 2).min(right - 1), (uv_y * 2).min(bottom - 1))
+                {
+                    let at = width * height + uv_y * uv_width + uv_x;
+                    dest[at] = u;
+                    dest[at + uv_width * uv_height] = v;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resized_row_loops_match_the_per_pixel_form() {
+        let crop = SceneCrop {
+            left: 0.1,
+            top: 0.2,
+            right: 0.05,
+            bottom: 0.0,
+        };
+        // Canvas, source, and the box: smaller, larger and squeezed, at odd
+        // and even places, and hanging off each side of the canvas.
+        let cases = [
+            ((40, 24), (32, 18), (0, 0, 40, 24)),
+            ((41, 25), (50, 31), (0, 0, 41, 25)),
+            ((40, 24), (33, 19), (3, 5, 21, 13)),
+            ((40, 24), (33, 19), (4, 2, 20, 12)),
+            ((41, 25), (30, 20), (-7, -3, 37, 27)),
+            ((41, 25), (30, 20), (11, 9, 43, 29)),
+            ((40, 24), (9, 40), (5, 3, 30, 20)),
+        ];
+        let mut resized = 0;
+        for (index, ((canvas_w, canvas_h), (source_w, source_h), (x, y, width, height))) in
+            cases.into_iter().enumerate()
+        {
+            // The first chroma texel of a box at an odd left edge starts
+            // outside it, so that draw keeps the per-pixel loops.
+            let odd_left = x > 0 && x % 2 == 1;
+            let pixels = noisy_rgba(source_w, source_h, 0x51_7cc1 + index as u64);
+            let canvas = noisy_rgba(canvas_w, canvas_h, 11 + index as u64);
+            let before = canvas[..raw_yuv420p_len(canvas_w, canvas_h)].to_vec();
+            let rect = SignedPixelRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            for (format, needs_base) in [
+                (SourcePixelFormat::Bgra, false),
+                (SourcePixelFormat::Rgba, false),
+                (SourcePixelFormat::Bgra, true),
+                (SourcePixelFormat::Rgba, true),
+            ] {
+                for (crop, contain, mirror_x) in [
+                    (SceneCrop::none(), false, false),
+                    (SceneCrop::none(), true, false),
+                    (crop, false, true),
+                ] {
+                    let source = RgbaSource {
+                        bytes: &pixels,
+                        width: source_w,
+                        height: source_h,
+                        format,
+                    };
+                    let options = SourceRenderOptions {
+                        crop,
+                        pan: (0.0, 0.0),
+                        contain,
+                        mirror_x,
+                        mask: SceneMask::None,
+                        chroma_key: None,
+                        camera_look: crate::protocol::CameraLook::default(),
+                        linear: false,
+                    };
+                    let fit =
+                        source_fit(source_w, source_h, rect, contain, crop, (0.0, 0.0)).unwrap();
+                    let (w, h) = (canvas_w as usize, canvas_h as usize);
+                    let mut expected = before.clone();
+                    if needs_base {
+                        fill_yuv420p(&mut expected, canvas_w, canvas_h, 16, 128, 128);
+                    }
+                    resized += usize::from(cpu_fit_is_scaled(&fit));
+                    blit_resized_per_pixel_reference(
+                        &source,
+                        &mut expected,
+                        (w, h),
+                        &fit,
+                        mirror_x,
+                        needs_base,
+                    );
+                    let mut actual = before.clone();
+                    let draws = RESIZED_ROW_DRAWS.get();
+                    assert!(blit_rgba_to_yuv420p(
+                        &source,
+                        &mut actual,
+                        canvas_w,
+                        canvas_h,
+                        rect,
+                        needs_base,
+                        options,
+                    ));
+                    assert_eq!(
+                        RESIZED_ROW_DRAWS.get() - draws,
+                        u64::from(!odd_left),
+                        "case {index} contain {contain} mirror {mirror_x}"
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "case {index} {format:?} base {needs_base} contain {contain} mirror {mirror_x}"
+                    );
+                }
+            }
+        }
+        assert!(resized > 60, "{resized}");
+    }
+
+    /// `cargo test -p videorc-backend --bin videorc-backend resized_1080p_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn resized_1080p_cost() {
+        let (width, height) = (1920_u32, 1080_u32);
+        for (source_w, source_h) in [(1600, 900), (2560, 1440)] {
+            let pixels = noisy_rgba(source_w, source_h, 42);
+            let source = RgbaSource {
+                bytes: &pixels,
+                width: source_w,
+                height: source_h,
+                format: SourcePixelFormat::Bgra,
+            };
+            let rect = SignedPixelRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            // A look too small to see keeps a draw on the per-pixel loops. It
+            // costs more than they did without one, which nothing takes any
+            // more, so it is an upper bound on them and not the "before".
+            for (label, contrast) in [("row loops", 1.0), ("per pixel, with a look", 1.000_01)] {
+                let options = SourceRenderOptions {
+                    crop: SceneCrop::none(),
+                    pan: (0.0, 0.0),
+                    contain: false,
+                    mirror_x: false,
+                    mask: SceneMask::None,
+                    chroma_key: None,
+                    camera_look: crate::protocol::CameraLook {
+                        contrast,
+                        ..Default::default()
+                    },
+                    linear: false,
+                };
+                let mut bytes = vec![0; raw_yuv420p_len(width, height)];
+                let mut frames = Vec::new();
+                for _ in 0..200 {
+                    let started = Instant::now();
+                    blit_rgba_to_yuv420p(&source, &mut bytes, width, height, rect, true, options);
+                    frames.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                frames.sort_by(f64::total_cmp);
+                eprintln!(
+                    "{source_w}x{source_h} {label}: {:.3} ms/frame wall",
+                    frames[100]
+                );
+            }
+        }
+    }
+
     /// Even and odd canvases, the degenerate 0x0 (sized as 1x1), and 1080p.
     const DIRTY_CHECKOUT_SIZES: [(u32, u32); 11] = [
         (0, 0),
@@ -21118,7 +22648,8 @@ mod tests {
                             source.height,
                             false,
                         )?;
-                        let (r, g, b, a) = read_source_rgba_linear(&source, column, row);
+                        let (r, g, b, a) =
+                            linear_blit_reference::read_source_rgba_linear(&source, column, row);
                         if a < 16 {
                             return None;
                         }
@@ -21339,6 +22870,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: Some(&overlay),
                 highlight_overlay: None,
@@ -21416,6 +22948,7 @@ mod tests {
             height,
             snapshot: Some(&snapshot),
             camera_frame: Some(&camera),
+            cameras: CameraBinding::default(),
             active_image_source: None,
             background_image_source: None,
             screen_frame: None,
@@ -22575,6 +24108,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: Some(screen_frame),
             caption_overlay: None,
             highlight_overlay: None,
@@ -22709,6 +24243,39 @@ mod tests {
                     LinuxGlComposeOutcome::UseCpu
                 ));
             }
+        }
+
+        #[test]
+        fn a_locked_out_chip_is_opened_again_only_when_the_user_asks() {
+            let off = |reason, pressed| {
+                let mut slot = LinuxGlCompositorSlot::default();
+                slot.disable(reason);
+                // What the button does to a slot: the count it opened at is behind.
+                slot.releases = releases().wrapping_sub(u64::from(pressed));
+                slot.observe_sources([None, None], None, None);
+                slot
+            };
+            assert!(off(GpuFallbackReason::Quarantined, false).worker.is_some());
+            assert!(
+                off(GpuFallbackReason::SoftwareRenderer, true)
+                    .worker
+                    .is_some()
+            );
+            assert!(off(GpuFallbackReason::ContextLost, true).worker.is_some());
+            let mut slot = off(GpuFallbackReason::Quarantined, true);
+            assert!(slot.worker.is_none());
+
+            // One press is one try: the next picture opens the chip and counts.
+            // Without the pin no chip is opened, so there is nothing to guard.
+            let _hardware = std::env::var_os(crate::live_background::gl::COMPOSITOR_DEVICE_PIN)
+                .map(|_| crate::linux_gl_compositor::hardware_test_guard());
+            let scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            let screen = screen_frame(Instant::now());
+            let inputs = screen_crop_inputs(&scene, &screen, 16, 8);
+            let mut bytes = vec![0; raw_yuv420p_len(16, 8)];
+            let _ = try_linux_gl_compose(&mut slot, inputs, &[], &mut bytes);
+            assert!(slot.worker.is_some());
+            assert_eq!(slot.releases, releases());
         }
 
         #[test]
@@ -23684,6 +25251,7 @@ mod tests {
             2,
             SceneCrop::none(),
             false,
+            (0.0, 0.0),
             true,
             SceneMask::None,
             crate::protocol::CameraLook::default(),
@@ -23705,6 +25273,7 @@ mod tests {
             4,
             SceneCrop::none(),
             false,
+            (0.0, 0.0),
             false,
             SceneMask::Circle,
             crate::protocol::CameraLook::default(),
@@ -23763,6 +25332,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -23799,6 +25369,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -23823,6 +25394,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -23869,6 +25441,7 @@ mod tests {
         let mut scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -23920,6 +25493,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -23991,6 +25565,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-1".to_string()),
                 window_id: None,
                 camera_id: Some("camera-1".to_string()),
@@ -24057,6 +25632,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -24089,6 +25665,7 @@ mod tests {
         let mut scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -24165,6 +25742,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: Some(&background_image_source),
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -24207,7 +25785,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                &mut [],
                 false,
                 false,
                 false,
@@ -24260,7 +25838,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                &mut [],
                 false,
                 false,
                 false,
@@ -24313,7 +25891,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                &mut [],
                 false,
                 false,
                 false,
@@ -24379,7 +25957,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -24418,6 +25996,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -24505,6 +26084,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -24550,7 +26130,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -24603,6 +26183,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -24648,7 +26229,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -25235,6 +26816,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -25290,7 +26872,7 @@ mod tests {
                 None,
                 None,
                 None,
-                None,
+                &mut [],
                 false,
                 false,
                 false,
@@ -25366,6 +26948,7 @@ mod tests {
                     camera_id: None,
                     microphone_id: None,
                     test_pattern: true,
+                    cameras: Vec::new(),
                 },
                 layout: layout.clone(),
                 video: Some(tiny_video()),
@@ -25395,37 +26978,42 @@ mod tests {
                 };
             let mut live_sources = CompositorLiveSources::default();
             let mut render_cache = CompositorRenderCache::refresh_initial(&state).await;
-            publish_compositor_frame(
-                &state,
-                "point-own-run-test",
-                1,
-                16,
-                8,
-                &mut live_sources,
-                &mut render_cache,
-                None,
-                consumer,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                ChatOverlayLegs::OFF,
-                LiveBackgroundLeg::unmeasured(&mut None),
-                ProgramLeg::off(&mut ProgramLegState::default()),
-            );
-            let now = Instant::now();
-            assert_eq!(
-                point.hear(PointCommand::Point(None), now, now),
-                heard,
-                "{consumer:?}"
-            );
+            // A phrase finds the pointer within 100 ms of its word. On a busy
+            // machine one tick can end later than that, so the next is heard.
+            let mut last = None;
+            for sequence in 1..=50 {
+                publish_compositor_frame(
+                    &state,
+                    "point-own-run-test",
+                    sequence,
+                    16,
+                    8,
+                    &mut live_sources,
+                    &mut render_cache,
+                    None,
+                    consumer,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &mut [],
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    ChatOverlayLegs::OFF,
+                    LiveBackgroundLeg::unmeasured(&mut None),
+                    ProgramLeg::off(&mut ProgramLegState::default()),
+                );
+                let now = Instant::now();
+                last = Some(point.hear(PointCommand::Point(None), now, now));
+                if last == Some(heard) || heard == Heard::NoPointer {
+                    break;
+                }
+            }
+            assert_eq!(last, Some(heard), "{consumer:?}");
         }
     }
 
@@ -25449,7 +27037,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -25460,6 +27048,95 @@ mod tests {
             LiveBackgroundLeg::unmeasured(&mut None),
             ProgramLeg::off(&mut ProgramLegState::default()),
         )
+    }
+
+    /// Two cameras in the picture (plan 279) and only the second one moves:
+    /// the Preview shows its every picture, and holds only while neither has a
+    /// new one. The whole tick can't show this off macOS, where a scene with a
+    /// camera is never held, so the test asks for macOS's answer by name.
+    #[test]
+    fn a_new_picture_from_the_second_camera_alone_is_never_held_back() {
+        use unchanged_tick::{HoldEligibility, HoldPlatform, PublishedEcho, TickMotion, tick_key};
+        let at = Instant::now();
+        let picture = |sequence: u64, captured_at: Instant| {
+            FrameStore::new(0).publish(
+                sequence,
+                2,
+                2,
+                PreviewCameraPixelFormat::Bgra8,
+                captured_at,
+                vec![0; 16],
+            )
+        };
+        let main = picture(1, at);
+        let second = |identity: u64, sequence: u64, captured_at: Instant| {
+            [LiveCameraFrame {
+                key: SourceKey::camera("camera-2"),
+                identity,
+                frame: picture(sequence, captured_at),
+            }]
+        };
+        let key = |others: &[LiveCameraFrame]| {
+            let eligibility = HoldEligibility {
+                native_preview_only: true,
+                capture_leased: false,
+                benchmark: false,
+                pixel_demanded: false,
+                picture_waiters: false,
+                display_demanded: false,
+            };
+            tick_key(
+                HoldPlatform::MacOs,
+                eligibility,
+                TickMotion::default(),
+                || {
+                    unchanged_tick_key(UnchangedTickInputs {
+                        canvas: (16, 8),
+                        snapshot: None,
+                        camera: Some(&main),
+                        other_cameras: others,
+                        screen: None,
+                        active_image: None,
+                        background_image: None,
+                        primary: LegOverlayDraws {
+                            caption: None,
+                            highlight: None,
+                            chat: None,
+                            bubble: None,
+                            pet: None,
+                            banners: &[],
+                        },
+                        program: None,
+                        program_leg_planned: false,
+                        presenting: true,
+                        display_opens: 0,
+                        screen_privacy: (false, 0),
+                    })
+                },
+            )
+        };
+        let mut ticks = unchanged_tick::UnchangedTicks::enabled_for_test();
+        ticks.published(
+            key(&second(7, 1, at)),
+            at,
+            PublishedEcho {
+                compositor_backend: CompositorBackend::Metal,
+                compositor_fallback_reason: None,
+                metal_target_handoff: None,
+                program_leg_published: false,
+                program_leg_source: ProgramLegSource::Off,
+            },
+        );
+        let next = Duration::from_millis(33);
+        let mut held =
+            |others: &[LiveCameraFrame]| ticks.hold(key(others).as_ref(), at + next).is_some();
+        assert!(held(&second(7, 1, at)), "neither camera has a new picture");
+        assert!(!held(&second(7, 2, at + next)), "the second one moved");
+        // A restarted camera counts its pictures from the start again, and
+        // another camera can be at the same number.
+        assert!(!held(&second(7, 1, at + next)), "it restarted");
+        assert!(!held(&second(8, 1, at)), "another camera took its place");
+        assert!(!held(&[]), "it is gone");
     }
 
     /// A live source that hangs sends the same picture for ever, just like a
@@ -25756,7 +27433,7 @@ mod tests {
                     None,
                     None,
                     None,
-                    None,
+                    &mut [],
                     false,
                     false,
                     false,
@@ -25847,11 +27524,10 @@ mod tests {
         drop(camera);
         ticks.publishes_once("the camera's release").await;
 
-        // A screen in the scene, even one with no frame yet: never held.
+        // A screen in the scene holds too, until its next frame.
         let live = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
         ticks.scene(|snapshot| snapshot.scene = live.scene).await;
-        assert!(!ticks.held(33));
-        assert!(!ticks.held(33));
+        ticks.publishes_once("a screen in the scene").await;
     }
 
     #[tokio::test]
@@ -25885,7 +27561,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -25920,7 +27596,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -25968,6 +27644,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some(portal_id.to_string()),
                 window_id: None,
                 camera_id: None,
@@ -26013,7 +27690,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -26056,6 +27733,7 @@ mod tests {
         let mut scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera-device-1".to_string()),
@@ -26104,6 +27782,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -26163,6 +27842,7 @@ mod tests {
                 active_image_source: Some(&active_image_source),
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -27635,6 +29315,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -27734,6 +29415,7 @@ mod tests {
         )
         .await;
         let sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -27893,6 +29575,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -27946,7 +29629,7 @@ mod tests {
             Some(&mut stream_gpu),
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -29285,6 +30968,7 @@ mod tests {
 
     fn test_pattern_scene(width: u32, height: u32) -> (Scene, crate::protocol::SourceSelection) {
         let sources = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -29649,6 +31333,8 @@ mod tests {
             .expect("preview run arms in place");
         assert!(stop_compositor_if_run_id(&state, &run_id).await.is_some());
         assert!(compositor_capture_lease_run_id(&state).await.is_none());
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 1, "closed Preview");
         assert!(
             release_compositor_capture_lease(&state, "session-arm")
                 .await
@@ -30619,6 +32305,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -30670,6 +32357,7 @@ mod tests {
                 active_image_source: Some(&active_image_source),
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -30755,6 +32443,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: caption,
                 highlight_overlay: None,
@@ -30855,6 +32544,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -31181,6 +32871,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -31241,6 +32932,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: highlight,
@@ -31378,6 +33070,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -31443,6 +33136,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: highlight,
@@ -31572,6 +33266,7 @@ mod tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: None,
             highlight_overlay: None,
@@ -31715,6 +33410,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: Some(&overlay),
                 highlight_overlay: None,
@@ -31740,6 +33436,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -31781,6 +33478,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: Some(&overlay),
                 highlight_overlay: None,
@@ -31813,6 +33511,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -31836,6 +33535,7 @@ mod tests {
         let mut scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -31912,6 +33612,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: Some(&background_image_source),
                 camera_frame: None,
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -31952,6 +33653,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -32019,6 +33721,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -32083,6 +33786,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:screencapturekit:1".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -32134,6 +33838,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: Some(&screen_frame),
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -32461,6 +34166,7 @@ mod tests {
                     active_image_source: None,
                     background_image_source: Some(&background_image_source),
                     camera_frame: Some(&camera_frame),
+                    cameras: CameraBinding::default(),
                     screen_frame: None,
                     caption_overlay: None,
                     highlight_overlay: None,
@@ -32524,6 +34230,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -32575,6 +34282,7 @@ mod tests {
                 active_image_source: None,
                 background_image_source: None,
                 camera_frame: Some(&camera_frame),
+                cameras: CameraBinding::default(),
                 screen_frame: None,
                 caption_overlay: None,
                 highlight_overlay: None,
@@ -32719,6 +34427,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -32787,7 +34496,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -32826,6 +34535,7 @@ mod tests {
         let video = tiny_video();
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some(PUBLICATION_CAMERA_ID.into()),
@@ -32901,7 +34611,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -32949,6 +34659,7 @@ mod tests {
             let snapshot = compositor.scene.as_mut().unwrap();
             let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
                 sources: crate::protocol::SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: None,
                     window_id: None,
                     camera_id: Some(camera_b.into()),
@@ -33118,7 +34829,7 @@ mod tests {
             installed_camera_publication_fixture().await;
         let pending_change = sources.pending_camera_change.clone();
         // A status/cadence reader holds the runtime across the ticks.
-        let slot = state.preview_camera.lock().await;
+        let slot = state.cameras.lock_main().await;
         let mut published = Vec::new();
         for sequence in 2..5 {
             published.push(
@@ -33152,7 +34863,7 @@ mod tests {
         // Match the existing preview-camera -> admission lock order. A changed
         // owner is unverified while its runtime authority cannot be read: a
         // stop admission clears the key while the runtime stays held.
-        let mut slot = state.preview_camera.lock().await;
+        let mut slot = state.cameras.lock_main().await;
         let mutation = state.begin_capture_recovery_explicit_camera_mutation();
         let admitted_key = slot.take_source_key_for_test();
         let published = tokio::time::timeout(
@@ -33254,6 +34965,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some(screen_id.into()),
                 window_id: None,
                 camera_id: None,
@@ -33302,7 +35014,7 @@ mod tests {
                     None,
                     None,
                     None,
-                    None,
+                    &mut [],
                     false,
                     false,
                     false,
@@ -33387,6 +35099,7 @@ mod tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -33539,6 +35252,7 @@ mod buddy_sprite_tests {
             active_image_source: None,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: caption,
             highlight_overlay: highlight,
@@ -34257,6 +35971,7 @@ mod banner_tests {
             active_image_source,
             background_image_source: None,
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: None,
             caption_overlay: caption,
             highlight_overlay: highlight,
@@ -34509,6 +36224,7 @@ mod banner_tests {
         let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -35448,6 +37164,7 @@ mod program_leg_tests {
         let scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -35550,7 +37267,7 @@ mod program_leg_tests {
             tick.stream_gpu,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -35597,7 +37314,7 @@ mod program_leg_tests {
             None,
             None,
             None,
-            None,
+            &mut [],
             false,
             false,
             false,
@@ -36719,6 +38436,7 @@ mod live_background_metal_tests {
         let mut scene = crate::scene::scene_from_capture_config(SceneConfigParams {
             transition_ms: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen-1".to_string()),
                 window_id: None,
                 camera_id: None,
@@ -36815,6 +38533,7 @@ mod live_background_metal_tests {
             active_image_source: None,
             background_image_source: Some(poster),
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: Some(screen),
             caption_overlay: None,
             highlight_overlay: None,
@@ -37253,7 +38972,7 @@ mod live_background_metal_tests {
                 Some(&mut self.stream_gpu),
                 None,
                 None,
-                None,
+                &mut [],
                 false,
                 false,
                 false,
@@ -37693,6 +39412,7 @@ mod live_background_metal_tests {
             active_image_source: None,
             background_image_source: Some(&poster),
             camera_frame: None,
+            cameras: CameraBinding::default(),
             screen_frame: Some(&screen),
             caption_overlay: None,
             highlight_overlay: None,
@@ -37996,20 +39716,19 @@ mod per_pixel_inline_tests {
     #[test]
     fn per_pixel_source_reads_are_forced_inline() {
         let source = include_str!("compositor.rs");
-        for function in ["fn read_source_rgba(", "fn read_source_rgba_linear("] {
-            let (before, _) = source
-                .split_once(&format!("\n{function}"))
-                .unwrap_or_else(|| panic!("{function} is defined"));
-            let attributes: Vec<&str> = before
-                .lines()
-                .rev()
-                .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
-                .collect();
-            assert!(
-                attributes.contains(&"#[inline(always)]"),
-                "{function} must stay #[inline(always)]: it runs once per pixel"
-            );
-        }
+        let function = "fn read_source_rgba(";
+        let (before, _) = source
+            .split_once(&format!("\n{function}"))
+            .unwrap_or_else(|| panic!("{function} is defined"));
+        let attributes: Vec<&str> = before
+            .lines()
+            .rev()
+            .take_while(|line| line.starts_with("#[") || line.starts_with("//"))
+            .collect();
+        assert!(
+            attributes.contains(&"#[inline(always)]"),
+            "{function} must stay #[inline(always)]: it runs once per pixel"
+        );
     }
 }
 
@@ -38222,7 +39941,7 @@ mod live_background_cpu_tests {
     fn a_cpu_live_frame_draws_through_the_picture_resample() {
         let blue = solid_frame([255, 0, 0, 255]);
         let live = draw(&live_frame_image_source(&blue));
-        // Exactly what a picture with the same pixels draws.
+        // One colour everywhere: exactly what a picture with it draws.
         let picture = CompositorImageSource {
             image_path: "poster".to_string(),
             ..live_frame_image_source(&blue)
@@ -38232,6 +39951,159 @@ mod live_background_cpu_tests {
             live,
             draw(&live_frame_image_source(&solid_frame([0, 0, 255, 255])))
         );
+    }
+
+    /// A frame smaller than the canvas is enlarged smoothly: a hard edge in
+    /// it becomes a ramp, never two flat blocks. A picture keeps its blocks.
+    #[test]
+    fn a_small_live_frame_scales_up_without_blocks() {
+        let mut edge = solid_frame([0, 0, 0, 255]);
+        let pixels: Vec<u8> = (0..32 * 18)
+            .flat_map(|index| {
+                let level = if index % 32 < 16 { 0 } else { 255 };
+                [level, level, level, 255]
+            })
+            .collect();
+        edge.bgra = Arc::new(pixels);
+        let levels = |bytes: &[u8]| {
+            let mut row = bytes[64 * 18..64 * 19].to_vec();
+            assert!(row.is_sorted(), "{row:?}");
+            row.dedup();
+            row.len()
+        };
+        let live = live_frame_image_source(&edge);
+        let picture = CompositorImageSource {
+            image_path: "poster".to_string(),
+            ..live.clone()
+        };
+        assert_eq!(levels(&draw(&picture)), 2);
+        assert_eq!(levels(&draw(&live)), 4);
+    }
+
+    /// Only a live frame is smoothed: a screen, a window, a picture and a
+    /// takeover keep their hard pixels when they are scaled, so text stays
+    /// as sharp as it was.
+    #[test]
+    fn screens_windows_and_pictures_stay_point_sampled() {
+        let layout = crate::protocol::default_layout_settings();
+        let none = SceneCrop::none();
+        let draws = [
+            (
+                "screen",
+                scene_blit_options(&SceneSourceKind::Screen, &layout, none),
+            ),
+            (
+                "window",
+                scene_blit_options(&SceneSourceKind::Window, &layout, none),
+            ),
+            ("picture", image_blit_options(none, false)),
+            ("takeover", takeover_blit_options()),
+        ];
+        // Text on a screen: black and white columns, enlarged and reduced.
+        let pixels: Vec<u8> = (0..32 * 18)
+            .flat_map(|index| {
+                let level = if index % 32 % 2 == 0 { 0 } else { 255 };
+                [level, level, level, 255]
+            })
+            .collect();
+        for (name, options) in draws {
+            for (width, height) in [(64_u32, 36_u32), (80, 46), (24, 14)] {
+                let mut bytes = vec![0; raw_yuv420p_len(width, height)];
+                assert!(blit_rgba_to_yuv420p(
+                    &RgbaSource {
+                        bytes: &pixels,
+                        width: 32,
+                        height: 18,
+                        format: SourcePixelFormat::Bgra,
+                    },
+                    &mut bytes,
+                    width,
+                    height,
+                    PixelRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    true,
+                    options,
+                ));
+                let mut luma = bytes[..(width * height) as usize].to_vec();
+                luma.sort_unstable();
+                luma.dedup();
+                assert!(luma.len() <= 2, "{name} at {width}x{height}: {luma:?}");
+            }
+        }
+    }
+
+    /// `cargo test -p videorc-backend --bin videorc-backend live_frame_scale_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn live_frame_scale_cost() {
+        let hd: &[(u32, u32)] = &[
+            (341, 192),
+            (683, 384),
+            (960, 540),
+            (1440, 810),
+            (1920, 1080),
+        ];
+        let uhd: &[(u32, u32)] = &[
+            (341, 192),
+            (683, 384),
+            (960, 540),
+            (1440, 810),
+            (1920, 1080),
+            (2048, 1152),
+        ];
+        for ((width, height), sizes) in [((1920_u32, 1080_u32), hd), ((3840, 2160), uhd)] {
+            let mut bytes = vec![0u8; raw_yuv420p_len(width, height)];
+            for &(w, h) in sizes {
+                let live = live_frame_image_source(&CpuLiveFrame {
+                    bgra: Arc::new((0..w * h * 4).map(|i| (i * 31 % 251) as u8).collect()),
+                    width: w,
+                    height: h,
+                    ..solid_frame([0; 4])
+                });
+                // Both ways in turn, so a load that passes hits both. The
+                // old way is the picture's; a new revision per frame keeps
+                // it out of the picture cache, as a live frame is.
+                let mut times = [Vec::new(), Vec::new()];
+                for revision in 0..100 {
+                    for (path, times) in ["poster", LIVE_BACKGROUND_FRAME_IMAGE_PATH]
+                        .into_iter()
+                        .zip(&mut times)
+                    {
+                        let source = CompositorImageSource {
+                            image_path: path.to_string(),
+                            content_revision: revision,
+                            ..live.clone()
+                        };
+                        let started = Instant::now();
+                        render_scene_background(
+                            Some(&background()),
+                            Some(&source),
+                            width,
+                            height,
+                            &mut bytes,
+                        );
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let [before, after] = times.map(|mut times| {
+                    times.sort_by(f64::total_cmp);
+                    (times[50], times[95])
+                });
+                eprintln!(
+                    "{w}x{h} to {width}x{height}: median {:.2} -> {:.2} ms, p95 {:.2} -> {:.2} ms, {:.1} % of a frame at 30, {:.1} % at 60",
+                    before.0,
+                    after.0,
+                    before.1,
+                    after.1,
+                    after.0 * 3.0,
+                    after.0 * 6.0,
+                );
+            }
+        }
     }
 
     #[test]

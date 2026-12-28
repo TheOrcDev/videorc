@@ -184,7 +184,8 @@ pub fn release() {
     }
 }
 
-/// Give back what `malloc` holds free, after a model was loaded or dropped.
+/// Give back what `malloc` holds free, after a model was loaded or dropped or
+/// a camera or session ended (`linux_memory`).
 /// It takes a millisecond or two on its caller's thread. Other threads can
 /// go on: with 3 GB of freed memory in twelve busy threads, none of their
 /// allocations waited longer than half a millisecond.

@@ -52,11 +52,12 @@ use objc2_metal::{
 };
 
 use super::glsl::LivePass;
+use super::steps::step_plan;
 use super::{
     GuardLevel, LiveBackgroundBoard, LiveBackgroundFrameInput, LiveBackgroundGuard, LiveLook,
     PassBlend, PassKind, Uniforms, beams_field_size, dither_field_size, ferrofluid_grid,
-    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, plasma_sizes, silk_field_size,
-    uniforms,
+    ferrofluid_look_camera, ghost_fibers_bloom_sizes, internal_size, pixel_valley_field_size,
+    plasma_sizes, silk_field_size, uniforms,
 };
 use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
@@ -89,17 +90,23 @@ pub const DITHER_WAVE_FORMAT: MTLPixelFormat = FRAME_FORMAT;
 /// Ferrofluid's grid (the field and its bound): a few hundred texels whose
 /// thresholds (`a < 0.002`) want the reference's half-float precision.
 pub const FERROFLUID_GRID_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
+/// The pictures of a background's steps: light and distances, half-float.
+const STEP_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 /// Ghost Fibers' scene: tens of thousands of dim quads add into it, which
 /// the packed format's 5–6-bit mantissas would round away.
 pub const GHOST_FIBERS_SCENE_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 
-/// The MSL for every pass of the ten backgrounds, compiled at runtime the
+/// The MSL for every pass, compiled at runtime the
 /// first time a leg needs a live background (this Mac has no offline Metal
 /// toolchain; `metal_compositor.rs` does the same for the scene shader). It
-/// is a file of its own because the GPUI app compiles it too: first-run
-/// setup's backdrop draws the Liquid Chrome pass from this very text
+/// is in files of its own because the GPUI app compiles the first too: first-run
+/// setup's backdrop draws the Liquid Chrome pass from that very text
 /// (`apps/videorc/src/screens/first_run/backdrop.rs`).
-pub const LIVE_BACKGROUND_MSL: &str = include_str!("live_background.metal");
+pub const LIVE_BACKGROUND_MSL: &str = concat!(
+    include_str!("live_background.metal"),
+    include_str!("looped.metal"),
+    include_str!("kept.metal")
+);
 
 /// The MSL vertex function of a pass: the full-screen triangle, or an
 /// instanced pass's own.
@@ -137,6 +144,28 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::GhostFibersDown => "ghost_fibers_down",
         LivePass::GhostFibersUp => "ghost_fibers_up",
         LivePass::GhostFibersComposite => "ghost_fibers_composite",
+        LivePass::Veils => "veils_main",
+        LivePass::Smoke => "smoke_main",
+        LivePass::Topography => "topography_main",
+        LivePass::DotField => "dot_field_main",
+        LivePass::PixelValleyField => "pixel_valley_field",
+        LivePass::PixelValleyComposite => "pixel_valley_composite",
+        LivePass::RainyWindow => "rainy_window_main",
+        LivePass::CanyonFirst => "canyon_first",
+        LivePass::CanyonBounce => "canyon_bounce",
+        LivePass::CanyonWalls => "canyon_walls",
+        LivePass::CanyonShape => "canyon_shape",
+        LivePass::Canyon => "canyon_main",
+        LivePass::CloudbankBump => "cloudbank_bump",
+        LivePass::CloudbankMass => "cloudbank_mass",
+        LivePass::CloudbankVolume => "cloudbank_volume",
+        LivePass::CloudbankRoof => "cloudbank_roof",
+        LivePass::CloudbankShape => "cloudbank_shape",
+        LivePass::CloudbankLook => "cloudbank_look",
+        LivePass::Cloudbank => "cloudbank_main",
+        LivePass::FrostPaper => "frost_paper",
+        LivePass::FrostFingers => "frost_fingers",
+        LivePass::Frost => "frost_main",
     }
 }
 
@@ -156,6 +185,18 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         LivePass::DitherWave => DITHER_WAVE_FORMAT,
         LivePass::FerrofluidField | LivePass::FerrofluidBound => FERROFLUID_GRID_FORMAT,
         LivePass::GhostFibersDots | LivePass::GhostFibersDust => GHOST_FIBERS_SCENE_FORMAT,
+        LivePass::CanyonFirst
+        | LivePass::CanyonBounce
+        | LivePass::CanyonWalls
+        | LivePass::CanyonShape
+        | LivePass::CloudbankBump
+        | LivePass::CloudbankMass
+        | LivePass::CloudbankVolume
+        | LivePass::CloudbankRoof
+        | LivePass::CloudbankShape
+        | LivePass::CloudbankLook
+        | LivePass::FrostPaper
+        | LivePass::FrostFingers => STEP_FORMAT,
         LivePass::SilkComposite
         | LivePass::SideRays
         | LivePass::PlasmaComposite
@@ -165,7 +206,17 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::ColorBends
         | LivePass::DitherComposite
         | LivePass::FerrofluidRender
-        | LivePass::GhostFibersComposite => FRAME_FORMAT,
+        | LivePass::GhostFibersComposite
+        | LivePass::Veils
+        | LivePass::Smoke
+        | LivePass::Topography
+        | LivePass::DotField
+        | LivePass::PixelValleyField
+        | LivePass::PixelValleyComposite
+        | LivePass::RainyWindow
+        | LivePass::Canyon
+        | LivePass::Cloudbank
+        | LivePass::Frost => FRAME_FORMAT,
     }
 }
 
@@ -228,6 +279,10 @@ enum Scratch {
         /// One texel per cell.
         wave: Retained<MetalTexture>,
     },
+    PixelValley {
+        /// One texel per square.
+        field: Retained<MetalTexture>,
+    },
     Ferrofluid {
         field: Retained<MetalTexture>,
         bound: Retained<MetalTexture>,
@@ -239,6 +294,8 @@ enum Scratch {
         /// Levels 3, 2, 1 and 0 of the up chain, in that order.
         up: Vec<Retained<MetalTexture>>,
     },
+    /// One picture for each step (`steps`).
+    Steps(Vec<Retained<MetalTexture>>),
 }
 
 /// The textures a background holds at one internal size: its live frame and
@@ -250,6 +307,8 @@ struct Targets {
     view: (u32, u32),
     frame: Retained<MetalTexture>,
     scratch: Scratch,
+    /// The kept steps are in their pictures.
+    kept: bool,
     bytes: u64,
 }
 
@@ -419,25 +478,47 @@ impl LiveBackgroundMetalRenderer {
         command_buffer.setLabel(Some(&NSString::from_str("videorc-live-background")));
         // Retained clones of the targets, so the passes below can borrow the
         // renderer mutably (a clone is one retain).
-        let (frame, scratch) = {
+        let (frame, scratch, kept) = {
             let targets = self.targets.as_ref().ok_or(DrawError::Resources)?;
-            (targets.frame.clone(), targets.scratch.clone())
+            (targets.frame.clone(), targets.scratch.clone(), targets.kept)
         };
         let (phase, dim) = (draw.phase, draw.dim);
         match scratch {
             Scratch::None => {
-                let pass = match draw.id {
-                    LiveBackgroundId::SideRays => LivePass::SideRays,
-                    LiveBackgroundId::LiquidChrome => LivePass::LiquidChrome,
-                    LiveBackgroundId::ColorBends => LivePass::ColorBends,
-                    _ => LivePass::LineWaves,
-                };
+                // A background without scratch is one pass.
+                let pass = super::glsl::passes(draw.id)[0];
                 self.encode(
                     &command_buffer,
                     pass,
                     &frame,
                     &uniforms(look, view, view, phase, dim),
                     &[],
+                )?;
+            }
+            Scratch::Steps(pictures) => {
+                let plan = step_plan(draw.id).ok_or(DrawError::Resources)?;
+                for (step, picture) in plan.steps.iter().zip(&pictures) {
+                    if step.kept && kept {
+                        continue;
+                    }
+                    let reads: Vec<&MetalTexture> =
+                        step.reads.iter().map(|from| &*pictures[*from]).collect();
+                    self.encode(
+                        &command_buffer,
+                        step.pass,
+                        picture,
+                        &uniforms(look, step.size.of(view), view, phase, dim),
+                        &reads,
+                    )?;
+                }
+                let reads: Vec<&MetalTexture> =
+                    plan.reads.iter().map(|from| &*pictures[*from]).collect();
+                self.encode(
+                    &command_buffer,
+                    plan.last,
+                    &frame,
+                    &uniforms(look, view, view, phase, dim),
+                    &reads,
                 )?;
             }
             Scratch::Silk { field } => {
@@ -553,6 +634,23 @@ impl LiveBackgroundMetalRenderer {
                     &[&wave],
                 )?;
             }
+            Scratch::PixelValley { field } => {
+                let squares = pixel_valley_field_size(view);
+                self.encode(
+                    &command_buffer,
+                    LivePass::PixelValleyField,
+                    &field,
+                    &uniforms(look, squares, view, phase, dim),
+                    &[],
+                )?;
+                self.encode(
+                    &command_buffer,
+                    LivePass::PixelValleyComposite,
+                    &frame,
+                    &uniforms(look, view, view, phase, dim),
+                    &[&field],
+                )?;
+            }
             Scratch::Ferrofluid { field, bound } => {
                 let grid = ferrofluid_grid(&ferrofluid_look_camera(look), view);
                 self.encode(
@@ -629,6 +727,9 @@ impl LiveBackgroundMetalRenderer {
         }
         command_buffer.commit();
         self.pending = Some(PendingCommandBuffer(command_buffer));
+        if let Some(targets) = self.targets.as_mut() {
+            targets.kept = true;
+        }
         Ok(LiveFrame {
             texture: frame,
             width: view.0,
@@ -889,6 +990,11 @@ impl LiveBackgroundMetalRenderer {
                 bytes += wave.allocatedSize() as u64;
                 Scratch::Dither { wave }
             }
+            LiveBackgroundId::PixelValley => {
+                let field = self.texture(FRAME_FORMAT, pixel_valley_field_size(view), false)?;
+                bytes += field.allocatedSize() as u64;
+                Scratch::PixelValley { field }
+            }
             LiveBackgroundId::Ferrofluid => {
                 let grid = ferrofluid_grid(&ferrofluid_look_camera(look), view);
                 let field = self.texture(FERROFLUID_GRID_FORMAT, grid.size, false)?;
@@ -918,7 +1024,22 @@ impl LiveBackgroundMetalRenderer {
             LiveBackgroundId::SideRays
             | LiveBackgroundId::LiquidChrome
             | LiveBackgroundId::LineWaves
-            | LiveBackgroundId::ColorBends => Scratch::None,
+            | LiveBackgroundId::ColorBends
+            | LiveBackgroundId::Veils
+            | LiveBackgroundId::Smoke
+            | LiveBackgroundId::Topography
+            | LiveBackgroundId::DotField
+            | LiveBackgroundId::RainyWindow => Scratch::None,
+            LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
+                let plan = step_plan(id).ok_or(DrawError::Resources)?;
+                let mut pictures = Vec::with_capacity(plan.steps.len());
+                for step in plan.steps {
+                    let picture = self.texture(STEP_FORMAT, step.size.of(view), false)?;
+                    bytes += picture.allocatedSize() as u64;
+                    pictures.push(picture);
+                }
+                Scratch::Steps(pictures)
+            }
         };
         self.targets = Some(Targets {
             id,
@@ -926,6 +1047,7 @@ impl LiveBackgroundMetalRenderer {
             view,
             frame,
             scratch,
+            kept: false,
             bytes,
         });
         self.report_resources();
@@ -1214,8 +1336,8 @@ mod tests {
         frames: Vec<GoldenFrame>,
     }
 
-    /// The fixture: the 60 grids rendered from the GLSL in WebGL2 (three
-    /// looks at two phases for each of the ten backgrounds).
+    /// The fixture: the grids rendered from the GLSL in WebGL2, every look of
+    /// every background at two phases.
     fn load_golden() -> Golden {
         let fixture: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(GOLDEN).expect("golden fixture"))
@@ -1250,7 +1372,8 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        assert_eq!(frames.len(), 60);
+        let looks: usize = ALL_LIVE_BACKGROUNDS.map(|id| looks(id).len()).iter().sum();
+        assert_eq!(frames.len(), 2 * looks);
         Golden { size, grid, frames }
     }
 
@@ -1741,6 +1864,111 @@ mod tests {
         assert!(!renderer.holds_resources());
         assert_eq!(board.snapshot().1, 0);
         assert_eq!(board.snapshot().2, 0);
+    }
+
+    /// The looped designs without kept steps: a pipeline for each pass and, but
+    /// for Pixel Valley's landscape, nothing but the live frame,
+    /// the same picture for the same phase, another one half a loop later,
+    /// and the first one again when the loop is over, also after a day.
+    #[test]
+    fn the_looped_designs_close_their_loop_and_hold_only_the_frame() {
+        let Some((mut renderer, _board)) = renderer() else {
+            return;
+        };
+        let looped = ALL_LIVE_BACKGROUNDS
+            .into_iter()
+            .filter(|id| looks(*id)[0].period > 0.0 && step_plan(*id).is_none())
+            .collect::<Vec<_>>();
+        assert_eq!(looped.len(), 6);
+        let mut pipelines = 0;
+        for id in looped {
+            pipelines += passes(id).len() as u32;
+            let look = &looks(id)[0];
+            let mut read = |phase: f64| {
+                let frame = renderer
+                    .draw(&LiveDraw {
+                        id,
+                        look,
+                        phase,
+                        dim: 0.0,
+                        output: (320, 180),
+                        level: GuardLevel::Full,
+                    })
+                    .expect("renders");
+                let (programs, bytes) = renderer.resources();
+                assert_eq!(programs, pipelines, "{id:?}");
+                let scratch = bytes - frame_bytes(&renderer);
+                assert_eq!(scratch > 0, id == LiveBackgroundId::PixelValley, "{id:?}");
+                renderer.read_frame_bgra(&frame).unwrap()
+            };
+            let period = look.period;
+            let first = read(1.0);
+            assert_eq!(first, read(1.0), "{id:?} is not deterministic");
+            assert_eq!(first, read(1.0 + period), "{id:?} has a seam");
+            assert_eq!(first, read(1.0 + 5000.0 * period), "{id:?} drifts");
+            let changed = first
+                .iter()
+                .zip(read(1.0 + period / 2.0))
+                .filter(|(a, b)| a.abs_diff(*b) > 2)
+                .count();
+            eprintln!("{}: {changed} of {} bytes moved", css_id(id), first.len());
+            assert!(changed > first.len() / 50, "{id:?}: {changed}");
+        }
+        renderer.release();
+        assert_eq!(renderer.resources(), (0, 0));
+    }
+
+    /// Canyon, Cloudbank and Frost: their kept steps give the same picture
+    /// whether they were drawn with this frame or long before it, at any
+    /// moment of the loop, which closes; another size draws them anew.
+    #[test]
+    fn kept_steps_never_change_the_picture_and_the_loop_closes() {
+        for id in ALL_LIVE_BACKGROUNDS {
+            if step_plan(id).is_none() {
+                continue;
+            }
+            let look = &looks(id)[0];
+            let read = |renderer: &mut LiveBackgroundMetalRenderer, phase: f64, output| {
+                let frame = renderer
+                    .draw(&LiveDraw {
+                        id,
+                        look,
+                        phase,
+                        dim: 0.0,
+                        output,
+                        level: GuardLevel::Full,
+                    })
+                    .expect("renders");
+                renderer.wait_last_draw();
+                renderer.read_frame_bgra(&frame).unwrap()
+            };
+            let Some((mut renderer, _board)) = renderer() else {
+                return;
+            };
+            let small = (320, 180);
+            let first = read(&mut renderer, 1.0, small);
+            assert!(renderer.targets.as_ref().is_some_and(|held| held.kept));
+            let later = read(&mut renderer, 1.0 + look.period / 3.0, small);
+            assert_ne!(first, later, "{id:?} stands still");
+            assert_eq!(
+                first,
+                read(&mut renderer, 1.0 + look.period, small),
+                "{id:?} has a seam"
+            );
+            assert_eq!(
+                first,
+                read(&mut renderer, 1.0 + 5000.0 * look.period, small),
+                "{id:?} drifts"
+            );
+            let _ = read(&mut renderer, 1.0, (180, 320));
+            assert_eq!(
+                first,
+                read(&mut renderer, 1.0, small),
+                "{id:?} after a turn"
+            );
+            renderer.release();
+            assert_eq!(renderer.resources(), (0, 0));
+        }
     }
 
     /// Plan 193 with an instanced background: on a record-and-stream split

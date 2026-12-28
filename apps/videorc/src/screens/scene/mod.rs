@@ -22,7 +22,7 @@ pub mod dialogs;
 pub mod editor;
 mod hide_screen;
 mod inspector;
-mod layout;
+pub(crate) mod layout;
 mod list;
 pub mod model;
 mod stage;
@@ -206,6 +206,9 @@ impl ScenePage {
     ) -> Self {
         // The canvas follows the preview between docked and its own window.
         cx.observe(&preview, |_, _, cx| cx.notify()).detach();
+        // Before the first look ([`Studio::watch`] says why).
+        let mut states = studio.cloud();
+        let mut snapshots = studio.watch();
         let model = SceneModel::of(
             &studio.watch().borrow(),
             platform(),
@@ -226,12 +229,13 @@ impl ScenePage {
             &studio.watch().borrow(),
             &editor_state,
             talk_show_room(studio.cloud_now().status.as_ref()).open,
+            crate::cameras::background_limit,
             platform(),
         );
+        // So does a computer that runs no more of them.
+        crate::cameras::on_background_limits(cx, |page, cx| page.refresh_editor(cx));
         // The room's phase turns the Background's effects off (P580).
-        let cloud = studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut states = cloud.cloud();
             while states.changed().await.is_ok() {
                 if this.update(cx, |page, cx| page.refresh_editor(cx)).is_err() {
                     break;
@@ -239,9 +243,7 @@ impl ScenePage {
             }
         })
         .detach();
-        let watch = studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut snapshots = watch.watch();
             while snapshots.changed().await.is_ok() {
                 let snapshot = snapshots.borrow_and_update().clone();
                 if this
@@ -256,9 +258,8 @@ impl ScenePage {
 
         #[cfg(debug_assertions)]
         {
-            let smoke_studio = studio.clone();
+            let mut seeds = studio.smoke_scene_banners_parity();
             cx.spawn(async move |this, cx| {
-                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this
@@ -364,7 +365,13 @@ impl ScenePage {
         }
         let room_open = talk_show_room(self.studio.cloud_now().status.as_ref()).open;
         let previous_selection = self.editor.selection.clone();
-        let editor = EditorModel::of(snapshot, &self.editor_state, room_open, platform());
+        let editor = EditorModel::of(
+            snapshot,
+            &self.editor_state,
+            room_open,
+            crate::cameras::background_limit,
+            platform(),
+        );
         // The default selection sticks (`layout-tab.tsx` 530-547); "Overlays
         // on" goes back to Horizontal once the vertical leg is gone.
         self.editor_state.selection = Some(editor.selection.clone());
@@ -798,6 +805,7 @@ mod camera_frame_tests {
 #[cfg(test)]
 mod scroll_tests {
     use super::*;
+    use crate::test_backend;
     use gpui::{
         Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
         TouchPhase, VisualTestContext, size,
@@ -869,6 +877,22 @@ mod scroll_tests {
         Entity<ScenePage>,
         VisualTestContext,
     ) {
+        mount_scene_then(cx, runtime, width, height, |_, _| {})
+    }
+
+    /// [`mount_scene`], with `then` run after the page's first look and
+    /// before its tasks' first turn.
+    fn mount_scene_then(
+        cx: &mut TestAppContext,
+        runtime: &tokio::runtime::Runtime,
+        width: f32,
+        height: f32,
+        then: impl FnOnce(&AppStudio, &mut ScenePage) + 'static,
+    ) -> (
+        tokio::sync::watch::Sender<BackendState>,
+        Entity<ScenePage>,
+        VisualTestContext,
+    ) {
         cx.update(videorc_kit::init);
         let (backend_state, backend) = tokio::sync::watch::channel(BackendState::Starting {
             generation: 0,
@@ -886,7 +910,17 @@ mod scroll_tests {
             let user_data_dir =
                 std::env::temp_dir().join(format!("videorc-scene-scroll-{}", std::process::id()));
             let folders = crate::app::managed_folders::ManagedFolders::fixed(user_data_dir);
-            ScenePage::new(studio, handle, hotkeys, preview, folders, window, cx)
+            let mut page = ScenePage::new(
+                studio.clone(),
+                handle,
+                hotkeys,
+                preview,
+                folders,
+                window,
+                cx,
+            );
+            then(&studio, &mut page);
+            page
         });
         let view = window_handle.root(cx).unwrap();
         let mut window = VisualTestContext::from_window(window_handle.into(), cx);
@@ -922,6 +956,48 @@ mod scroll_tests {
         .expect("scene-canvas-box should be in the accessibility tree");
         let rect = node.bounds.expect("scene-canvas-box should have bounds");
         [rect.x, rect.y, rect.width, rect.height]
+    }
+
+    /// The scene changes before the page's task had a turn, and nothing
+    /// changes after it.
+    #[gpui::test]
+    fn a_scene_changed_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+        let source = |id: &str| InspectorSelection::Source(id.into());
+        let camera = source("source:camera");
+        let (_backend, page, window) =
+            mount_scene_then(cx, &runtime, 1280.0, 600.0, move |studio, page| {
+                assert_eq!(page.editor.selection, camera);
+                let mut scene = camera_and_screen_scene();
+                scene.sources.remove(0);
+                test_backend::land(studio, BackendEvent::SceneChanged(Box::new(scene)));
+            });
+        page.read_with(&window, |page, _| {
+            assert_eq!(page.editor.selection, source("source:screen"));
+        });
+    }
+
+    /// A room's status turns the Background's effects off. Off the Mac its
+    /// reason sits behind the platform's own, so this looks for the read
+    /// itself: the editor drops a word that no read would give it.
+    #[gpui::test]
+    fn a_cloud_status_sent_before_the_page_listened_is_read(cx: &mut TestAppContext) {
+        let runtime = test_runtime();
+        let _entered = runtime.enter();
+        let (_backend, page, window) =
+            mount_scene_then(cx, &runtime, 1280.0, 600.0, |studio, page| {
+                page.editor.canvas_description = "Not read again".into();
+                let status = BackendEvent::Untyped {
+                    event: "cloud.state".into(),
+                    payload: serde_json::json!({ "phase": "off", "entitled": true }),
+                };
+                test_backend::land(studio, status);
+                assert!(studio.cloud_now().status.is_some());
+            });
+        page.read_with(&window, |page, _| {
+            assert_ne!(page.editor.canvas_description, "Not read again");
+        });
     }
 
     #[gpui::test]

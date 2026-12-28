@@ -16,8 +16,8 @@ use gpui_base::input::InputEvent;
 use serde::Deserialize;
 use serde_json::json;
 use videorc_app_core::buddy::community::{
-    self, BUDDY_REMEMBERS_LOCK_REASON, COMMUNITY_UPDATE, X_SELF_LINK_REASON, account_label,
-    bot_update_params, forget_copy, forget_memory_label, has_x, link_search_params,
+    self, BUDDY_REMEMBERS_LOCK_REASON, COMMUNITY_UPDATE, RowPerson, X_SELF_LINK_REASON,
+    account_label, bot_update_params, forget_copy, forget_memory_label, has_x, link_search_params,
     memory_forget_copy, note_to_save, note_update_params, nothing_remembered_line,
     person_load_failed_line, person_stats_line, support_line,
 };
@@ -77,6 +77,16 @@ pub struct PersonCardTarget {
     pub platform: String,
     pub author_id: String,
     pub name: String,
+}
+
+impl PersonCardTarget {
+    pub fn of(person: &RowPerson) -> Self {
+        Self {
+            platform: person.platform.clone(),
+            author_id: person.author_id.clone(),
+            name: person.name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

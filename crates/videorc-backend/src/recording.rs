@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -29,9 +28,10 @@ use crate::camera_capture::{
     native_camera_name_for_id, parse_native_camera_id, parse_windows_dshow_camera_id,
 };
 use crate::capture_input::{
-    MicrophoneInput, VideoInput, WindowsScreenCaptureBackend, append_avfoundation_video_input,
-    append_microphone_input, append_windows_dshow_video_input, append_windows_screen_video_input,
-    microphone_channels, microphone_needs_graph_gain,
+    MicrophoneInput, SafeAvFoundationCameraName, VideoInput, WindowsScreenCaptureBackend,
+    append_avfoundation_camera_input, append_avfoundation_video_input, append_microphone_input,
+    append_windows_dshow_video_input, append_windows_screen_video_input, microphone_channels,
+    microphone_needs_graph_gain,
 };
 use crate::capture_interruption::SessionStartAdmission;
 use crate::compositor::{
@@ -44,7 +44,7 @@ use crate::compositor::{
 };
 use crate::devices::{
     AvFoundationCameraTarget, AvFoundationScreenResolveError, AvFoundationScreenTarget,
-    AvFoundationTopologySnapshot, ResolvedAvFoundationVideoBinding,
+    AvFoundationTopologySnapshot, ResolvedAvFoundationCamera, ResolvedAvFoundationVideoBinding,
     current_macos_avfoundation_topology, find_avfoundation_microphone_uid_for_native_name,
     resolve_avfoundation_video_binding, verify_resolved_avfoundation_video_binding_unchanged,
 };
@@ -155,6 +155,10 @@ use crate::windows_d3d11_session::{
     select_windows_d3d11_session, validate_windows_d3d11_startup_evidence,
 };
 use crate::windows_displays::WindowsScreenId;
+#[cfg(target_os = "windows")]
+use crate::windows_encoder_recheck::{
+    CheckedEncoder, EncoderAnswer, EncoderCheck, EncoderRechecks,
+};
 #[cfg(target_os = "windows")]
 use crate::windows_media_foundation_encoder::{
     MediaFoundationEncoderConfig, probe_hardware_encoder,
@@ -758,7 +762,7 @@ impl Drop for SourceIsoCaptureStartupGuard {
             return;
         };
         if let Some(batches) = self.batches.take() {
-            for role in 0..3 {
+            for role in 0..crate::compositor::source_iso_batch::MEMBERS {
                 batches.retire(role, None);
             }
         }
@@ -1982,6 +1986,21 @@ const fn defers_ffmpeg_output_startup_proof(output: EncoderBridgeVideoOutput) ->
     }
 }
 
+/// W259: whether a start gives a slow FFmpeg more time to open its pipes.
+/// Windows only, where a busy computer was seen to need more than 5 s. Not
+/// with separate files: their members set the take's clock before they open
+/// their pipes, so a long wait would cost the take its first seconds. Not for
+/// Clips or the performance check either, which nobody waits for and which
+/// would hold up a Record.
+const fn start_waits_for_slow_ffmpeg(
+    windows: bool,
+    separate_files: bool,
+    replay_only: bool,
+    performance_check: bool,
+) -> bool {
+    windows && !separate_files && !replay_only && !performance_check
+}
+
 /// `deadline` is absolute from `started_at` (the process spawn); see
 /// [`ffmpeg_output_startup_deadline`] for its value per input topology.
 async fn wait_for_ffmpeg_output_startup(
@@ -2579,6 +2598,9 @@ pub struct ActiveRecording {
     /// Plan 283: held while FFmpeg grabs a Mac's display itself, so the blind
     /// spots outline stays dark.
     _display_grab: Option<crate::compositor::blind_spots::DisplayGrab>,
+    /// Plan 279 M8: held so the cameras' delays stay what the microphone was
+    /// set to match at the start.
+    _camera_clock: Option<Arc<crate::camera_pool::clock::SessionClock>>,
     pub mode: String,
     pub audio_tracks: Vec<AudioTrack>,
     pub pipeline: RecordingPipeline,
@@ -2691,7 +2713,7 @@ pub struct ActiveRecording {
     /// Signals the process monitor at the exact user-stop edge. The monitor
     /// orders this against FFmpeg exit readiness before it touches the shared
     /// recording slot, so a late Stop cannot legitimize an earlier clean exit.
-    stop_intent_sender: Option<oneshot::Sender<()>>,
+    stop_intent_sender: Option<oneshot::Sender<StopIntent>>,
     /// Renderer/status hint only. Successful finalization uses the ordered
     /// monitor result above rather than sampling this flag after process exit.
     pub stop_requested: bool,
@@ -2921,6 +2943,7 @@ pub(crate) fn test_active_recording_stub(session_id: &str) -> ActiveRecording {
         capture_started_fallback: Instant::now(),
         voice_take: None,
         _display_grab: None,
+        _camera_clock: None,
         mode: "record".to_string(),
         audio_tracks: Vec::new(),
         pipeline: RecordingPipeline::new(false, true, &[]),
@@ -3745,6 +3768,36 @@ pub async fn active_session_accepts_banners(state: &AppState) -> Option<bool> {
     recording.as_ref().map(ActiveRecording::accepts_banners)
 }
 
+/// Do `job` on a thread of its own while nothing is recorded or streamed,
+/// here or through a talk show's room; `None` otherwise, and then `job` is
+/// never begun. A session that starts or stops holds the fence, for minutes
+/// when a long file is written, so this gives up after a second: the command
+/// that asked has a deadline. One that wants to start meanwhile waits for
+/// `job`, which keeps the fence even when nobody waits for its answer. The
+/// Clips ring alone is none.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn while_nothing_records<T: Send + 'static>(
+    state: &AppState,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let fence = state.session_start_publication_fence.clone();
+    let no_start = tokio::time::timeout(Duration::from_secs(1), fence.lock_owned())
+        .await
+        .ok()?;
+    let runs = {
+        let recording = state.recording.lock().await;
+        recording.as_ref().is_some_and(|active| !active.replay_only)
+    };
+    if runs || state.process_shutdown_requested() || crate::cloud_talk_show_open(state) {
+        return None;
+    }
+    let done = tokio::task::spawn_blocking(move || {
+        let _no_start = no_start;
+        job()
+    });
+    Some(done.await)
+}
+
 /// Plan 232 D9: `Some(accepts)` for the recording or livestream that runs,
 /// `None` when nothing runs or only the replay-only Clips ring does (the
 /// user is idle then, and the Preview is what they watch). An HTML overlay
@@ -3915,6 +3968,27 @@ pub const CAMERA_BACKGROUND_UNAVAILABLE_LEGACY: &str = "Background effects can't
 /// What a refused legacy start says after the exact copy.
 pub const CAMERA_BACKGROUND_LEGACY_START_DETAIL: &str = "This profile records through the legacy FFmpeg capture path, which opens the camera itself and never sees the background effect.";
 
+/// `params` with the effect the camera has under its other id (plan 279): the
+/// app leaves the background out for an id it does not know, and the legacy
+/// graph must not take that for Off. For the check only: the session's own
+/// layouts keep what the app sent.
+fn with_kept_camera_background(
+    state: &AppState,
+    params: &StartSessionParams,
+) -> StartSessionParams {
+    let mut params = params.clone();
+    if let Some(camera_id) = params.sources.camera_id.clone() {
+        let kept = |layout: &mut crate::protocol::LayoutSettings| {
+            layout.camera_background = state.cameras.background_for(&camera_id, layout);
+        };
+        kept(&mut params.layout);
+        if let Some(simulcast) = params.simulcast.as_mut() {
+            kept(&mut simulcast.layout);
+        }
+    }
+    params
+}
+
 /// Plan 258 S3 (D8, privacy invariant 4): the legacy FFmpeg graph opens the
 /// camera itself, outside the camera store the effect stage gates, so a
 /// session that would take it while a camera's background is an effect is
@@ -3966,6 +4040,14 @@ pub const CHOSEN_CAMERA_NOT_FOUND_MESSAGE: &str =
 /// W98: plain user-facing message when macOS video devices change during a
 /// camera-only legacy FFmpeg start, so an old camera index could open a screen.
 pub const CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE: &str = "Your cameras changed while Videorc was starting, so it couldn't confirm the camera you chose. Try again, or pick it again in Sources.";
+
+/// W98 follow-up: plain user-facing message when a chosen macOS camera cannot
+/// be passed safely by name to FFmpeg's `avfoundation` demuxer (e.g., duplicate
+/// camera name, shared prefix, colon, or leading digit/sign/space) in a
+/// camera-only legacy layout.
+pub const CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE: &str = "Videorc can't safely open the camera you chose with this recording setting because its name can't be matched uniquely by macOS capture. Choose 30 fps, or pick a different camera in Sources.";
+
+const CAMERA_UNSAFE_NAME_OVERLAY_NOTICE: &str = "Selected camera couldn't be matched uniquely by name on this recording setting; continuing without the camera.";
 
 /// W98: plain user-facing message when a window source is selected on a profile
 /// that takes the legacy FFmpeg path (which can only capture whole screens).
@@ -4042,6 +4124,38 @@ fn refuse_legacy_start_with_srt_camera(
             SRT_CAMERA_UNAVAILABLE_LEGACY,
             SRT_CAMERA_LEGACY_START_DETAIL
         );
+    }
+    Ok(())
+}
+
+/// Plan 279: what a session refused for its cameras says. The app's Clips say
+/// the same (`studio::clips::copy::RECORDS_ONE_CAMERA`).
+pub const SEVERAL_CAMERAS_UNAVAILABLE_LEGACY: &str =
+    "Two cameras or a close-up can't be recorded with this setting. Choose 30 fps.";
+
+/// Plan 279: the legacy FFmpeg graph opens one camera and shows it whole, so
+/// a scene with a second one, or with the camera in its close-up, would be
+/// recorded as something else than the Preview shows. Cameras that are only
+/// ready, and boxes the scene hides, don't count.
+fn refuse_legacy_start_with_several_cameras(
+    use_encoder_bridge: bool,
+    params: &StartSessionParams,
+) -> Result<()> {
+    if use_encoder_bridge {
+        return Ok(());
+    }
+    let scene = requested_session_scene(params);
+    let shows = |main: bool| {
+        scene.sources.iter().any(|source| {
+            source.kind == SceneSourceKind::Camera
+                && scene_source_draws_live_frames(source)
+                && crate::compositor::is_main_camera_source(source) == main
+        })
+    };
+    let two_cameras = params.layout.layout_preset.shows_two_cameras() || shows(false);
+    let close_up = params.layout.camera_close_up.is_some() && shows(true);
+    if two_cameras || close_up {
+        bail!(SEVERAL_CAMERAS_UNAVAILABLE_LEGACY);
     }
     Ok(())
 }
@@ -4722,6 +4836,32 @@ struct RecordingStartupSceneLease {
     _scene_commit: OwnedMutexGuard<()>,
 }
 
+/// Commits the scene the D3D11 pump draws from its first tick: the app's, or
+/// with other cameras the one the capture config gives, because only a scene
+/// names them (plan 279 M10). Without the commit the pump would start with what
+/// the idle Preview showed. `None`: the pump starts from the layout alone.
+#[cfg(any(target_os = "windows", test))]
+async fn commit_d3d11_startup_scene(
+    state: &AppState,
+    params: &StartSessionParams,
+    active_screen: Option<StreamScreen>,
+) -> Option<RecordingStartupSceneLease> {
+    if params.scene.is_none() && params.sources.cameras.is_empty() {
+        return None;
+    }
+    Some(
+        commit_recording_startup_scene_at_time(
+            state,
+            &requested_session_scene(params),
+            params.layout.clone(),
+            active_screen,
+            u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
+            Some(&params.sources),
+        )
+        .await,
+    )
+}
+
 async fn commit_recording_startup_scene_at_time(
     state: &AppState,
     scene: &Scene,
@@ -4840,7 +4980,8 @@ async fn suspend_preview_compositor_then_reset_session_diagnostics(
 }
 
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
-    if !params.purpose.is_performance_check() {
+    let performance_check = params.purpose.is_performance_check();
+    if !performance_check {
         // The user's Record always wins over a background benchmark.
         crate::performance_check::yield_to_capture(&state).await;
     }
@@ -4879,6 +5020,11 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
     let snapshot = timeline.snapshot(outcome);
     let summary = timeline.summary_line(outcome);
     let publish_state = state.clone();
+    // Every session the user's app starts, the Replay buffer's own included;
+    // a check's rungs share the line the check logged.
+    if result.is_ok() && !performance_check {
+        crate::performance_check::log_machine_power(&state, "session start");
+    }
     tokio::spawn(async move {
         publish_recording_timeline(
             &publish_state,
@@ -4982,6 +5128,7 @@ impl VoiceTakeJoin {
         };
         let device = |kind| live(kind).and_then(|source| source.device_id.clone());
         let joined = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: device(SceneSourceKind::Screen),
             window_id: device(SceneSourceKind::Window),
             camera_id: device(SceneSourceKind::Camera),
@@ -5139,6 +5286,26 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
+    let renamed =
+        crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
+    renamed.in_layout(&mut params.layout);
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
+    // The app's word about this session's camera, noted once, as it arrives.
+    // The start takes seconds and opens the camera again on its way: what the
+    // app says meanwhile stays. A performance check records nobody's camera.
+    if !params.purpose.is_performance_check()
+        && let Some(camera_id) = params.sources.camera_id.as_deref()
+    {
+        crate::preview_camera::note_camera_background(&state, camera_id, &params.layout).await;
+    }
     // Held until this start has run or failed, so a Record or Go Live that
     // lands meanwhile waits in `hand_over_replay_only_session`.
     let _replay_start_in_flight =
@@ -5236,6 +5403,17 @@ async fn start_session_with_timeline(
         bail!("A capture session is already running");
     }
 
+    // Plan 279 M8: the cameras' common delay, and the microphone's, from here to
+    // the end of the session. The legacy graph opens its camera itself, so it
+    // has nothing to match.
+    let camera_clock = if compositor_encoder_bridge_ruled_out(&params) {
+        None
+    } else {
+        let clock = state.cameras.start_session_clock(&state, replay_only).await;
+        clock.move_microphone(&mut params.audio);
+        Some(clock)
+    };
+
     // Linux L1 is a compile/test target only. Fail before creating session
     // state or touching capture devices until the VAAPI + OpenH264 encoder
     // decision is implemented in a later port phase.
@@ -5278,6 +5456,9 @@ async fn start_session_with_timeline(
     }
     timeline.mark(RecordingStartPhase::FfmpegWorkPermit);
     validate_outputs(&params)?;
+    // Plan 157: separate source recordings. `Some` means the session must carry
+    // these files or fail to start.
+    let source_iso_plan = crate::source_iso::armed_plan(&state, &params).await?;
     refuse_voice_take(&state, &params, replay_only)?;
     if let Some(scene) = params.scene.as_ref()
         && let Err(message) = validate_scene_background(scene)
@@ -5344,9 +5525,6 @@ async fn start_session_with_timeline(
     // stored `started_at` (RFC3339 UTC) and the output filename stay UTC.
     let output_path = (params.output.record_enabled && !replay_only)
         .then(|| recording_output_path(&output_dir, &started_at, &session_id));
-    // Plan 157: separate source recordings. Validated above; `Some` means the
-    // session must carry Screen + Camera ISO legs or fail to start.
-    let source_iso_plan = crate::source_iso::armed_plan(&params.output);
     let mut source_iso_capture_startup = SourceIsoCaptureStartupGuard {
         state: source_iso_plan.as_ref().map(|_| state.clone()),
         batches: None,
@@ -5431,27 +5609,17 @@ async fn start_session_with_timeline(
             output: params.output.clone(),
         })?;
         if let (Some(plan), Some(path)) = (source_iso_plan.as_ref(), output_path.as_deref()) {
-            let roles = plan
-                .iso_roles()
-                .map(|role| {
-                    (
-                        role.as_str(),
-                        role.title_suffix(),
-                        crate::source_iso::recording_role_mkv_path(path, role)
-                            .display()
-                            .to_string(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            for (_, _, path) in &roles {
+            let files = plan.reservations(path);
+            for file in &files {
                 anyhow::ensure!(
-                    !Path::new(path).exists(),
-                    "Separate recording path already exists: {path}"
+                    !file.path.exists(),
+                    "Separate recording path already exists: {}",
+                    file.path.display()
                 );
             }
             state
                 .database
-                .reserve_source_iso_sessions(&session_id, &roles)?;
+                .reserve_source_iso_sessions(&session_id, &files)?;
         }
         if params.purpose.is_performance_check() {
             // Benchmark rows never reach the Library and must not replace the
@@ -5514,8 +5682,9 @@ async fn start_session_with_timeline(
         (
             output_dir.clone(),
             params.output.video.bitrate_kbps,
-            crate::source_iso::armed_plan(&params.output)
-                .map_or(0, |plan| plan.iso_roles().count()),
+            source_iso_plan
+                .as_ref()
+                .map_or(0, |plan| plan.files().count()),
         )
     });
 
@@ -5806,14 +5975,20 @@ async fn start_session_with_timeline(
     // outside the gated frame store. Starting it while the screen is hidden
     // would record the live screen under a "Screen hidden" chip: refuse.
     refuse_legacy_start_while_hidden(use_encoder_bridge, state.screen_privacy.view().hidden)?;
-    refuse_legacy_start_with_camera_effect(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_camera_effect(
+        use_encoder_bridge,
+        &with_kept_camera_background(&state, &params),
+    )?;
     refuse_legacy_start_with_srt_camera(use_encoder_bridge, &params)?;
+    refuse_legacy_start_with_several_cameras(use_encoder_bridge, &params)?;
     // Plan 283: FFmpeg's own display grab leaves no window out on macOS.
     let display_grab = (cfg!(target_os = "macos") && !use_encoder_bridge)
         .then(|| crate::compositor::blind_spots::hold_for_display_grab(&state));
-    // Plan 258 S3: the session's layout carries the camera's background; the
-    // live camera's stage takes it before the session reads a frame.
-    crate::preview_camera::apply_camera_background(&state, &params.layout).await;
+    // Plan 258 S3: the live camera's stage takes the camera's background before
+    // the session reads a frame.
+    if let Some(camera_id) = params.sources.camera_id.as_deref() {
+        crate::preview_camera::renew_camera_background(&state, camera_id, &params.layout).await;
+    }
     if legacy_graph_lacks_ffmpeg_devices(use_encoder_bridge, ffmpeg_devices_resolved) {
         // The bridge decision says "legacy" only for a request ruled out
         // above, so this does not run today. It keeps a later change to
@@ -5855,14 +6030,24 @@ async fn start_session_with_timeline(
                 | LayoutPreset::VerticalScreenCamera
         )
         && params.sources.camera_id.is_some()
-        && capture.camera_index.is_none()
+        && capture.camera_device_name.is_none()
     {
+        let message = if matches!(
+            macos_video_binding
+                .as_ref()
+                .and_then(|binding| binding.camera.as_ref()),
+            Some(ResolvedAvFoundationCamera::UnsafeName { .. })
+        ) {
+            CAMERA_UNSAFE_NAME_OVERLAY_NOTICE
+        } else {
+            "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera."
+        };
         emit_health_event(
             &state,
             Some(&session_id),
             HealthLevel::Warn,
             "camera-source-unavailable",
-            "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera.",
+            message,
         )?;
     }
     if !use_encoder_bridge {
@@ -5896,10 +6081,7 @@ async fn start_session_with_timeline(
                 );
             }
             let taps = crate::source_iso::prepare_source_audio_taps(&session_id, plan)?;
-            if let Some(tap) = taps.microphone.as_ref() {
-                startup_resources.track_fifo(tap.path());
-            }
-            if let Some(tap) = taps.system.as_ref() {
+            for tap in taps.iter() {
                 startup_resources.track_fifo(tap.path());
             }
             Some(Arc::new(taps))
@@ -6161,12 +6343,15 @@ async fn start_session_with_timeline(
         let media_mode = windows_d3d11_media_mode;
         let (layout_capability, camera_required) = windows_d3d11_camera_needs(&params);
         let camera_input = if camera_required {
-            preview_camera_frame_source(&state)
-                .await
-                .map(|source| WindowsD3d11CameraInput {
-                    source,
-                    layout: params.layout.clone(),
-                })
+            crate::preview_camera::camera_frame_source_showing(
+                &state,
+                params.sources.camera_id.as_deref(),
+            )
+            .await
+            .map(|source| WindowsD3d11CameraInput {
+                source,
+                layout: params.layout.clone(),
+            })
         } else {
             None
         };
@@ -6372,24 +6557,14 @@ async fn start_session_with_timeline(
                 // so an idle reload cannot replace it meanwhile.
                 let live_sources =
                     crate::windows_d3d11_session::WindowsLiveSources::new(&state, &session_id);
-                let (_d3d11_startup_scene, live_sources) = match params.scene.as_ref() {
-                    Some(scene) => (
-                        Some(
-                            commit_recording_startup_scene_at_time(
-                                &state,
-                                scene,
-                                params.layout.clone(),
-                                active_screen.clone(),
-                                u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
-                                Some(&params.sources),
-                            )
-                            .await,
-                        ),
-                        live_sources
-                            .with_startup_scene(params.sources.clone())
-                            .await,
-                    ),
-                    None => (None, live_sources),
+                let d3d11_startup_lease =
+                    commit_d3d11_startup_scene(&state, &params, active_screen.clone()).await;
+                let live_sources = if d3d11_startup_lease.is_some() {
+                    live_sources
+                        .with_startup_scene(params.sources.clone())
+                        .await
+                } else {
+                    live_sources
                 };
                 // Without the app's scene the pump draws the compositor's own
                 // committed scene, and its camera failure names that side.
@@ -6893,6 +7068,10 @@ async fn start_session_with_timeline(
                             scene_source_fit(&SceneSourceKind::Camera, &params.layout),
                             SceneFit::Contain
                         ),
+                        pan: crate::compositor::source_cover_pan(
+                            &SceneSourceKind::Camera,
+                            &params.layout,
+                        ),
                         mirror_x: params.layout.camera_mirror,
                         mask: camera_mask(&params.layout),
                     })
@@ -7082,18 +7261,16 @@ async fn start_session_with_timeline(
                         height: params.output.video.height,
                         frame_consumer: compositor_frame_consumer,
                         stream_output: encoder_bridge_stream_output,
-                        source_iso_output: source_iso_plan.as_ref().map(|_| {
-                            let (camera_width, camera_height) = crate::source_iso::camera_leg_size(
+                        source_iso_output: source_iso_plan.as_ref().map(|plan| {
+                            crate::source_iso::compositor_take(
+                                plan,
+                                crate::compositor::CompositorSourceIsoOutput {
+                                    width: params.output.video.width,
+                                    height: params.output.video.height,
+                                    frame_consumer: compositor_frame_consumer,
+                                },
                                 source_iso_camera_format,
-                                (params.output.video.width, params.output.video.height),
-                            );
-                            crate::compositor::CompositorSourceIsoOutput {
-                                width: params.output.video.width,
-                                height: params.output.video.height,
-                                camera_width,
-                                camera_height,
-                                frame_consumer: compositor_frame_consumer,
-                            }
+                            )
                         }),
                         // Per-leg overlay plan (R1): primary is the clean source
                         // recording (or the stream when stream-only); aux is the
@@ -7416,6 +7593,7 @@ async fn start_session_with_timeline(
     // turns Clips off and leaves the take running.
     let mut replay_tee_slave = None;
     if !use_encoder_bridge {
+        let had_camera_overlay = capture.camera_device_name.is_some();
         refresh_macos_legacy_video_binding_before_args(
             &ffmpeg_path,
             &params,
@@ -7423,6 +7601,25 @@ async fn start_session_with_timeline(
             &mut macos_video_binding,
         )
         .await?;
+        if had_camera_overlay && capture.camera_device_name.is_none() {
+            let message = if matches!(
+                macos_video_binding
+                    .as_ref()
+                    .and_then(|binding| binding.camera.as_ref()),
+                Some(ResolvedAvFoundationCamera::UnsafeName { .. })
+            ) {
+                CAMERA_UNSAFE_NAME_OVERLAY_NOTICE
+            } else {
+                "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera."
+            };
+            emit_health_event(
+                &state,
+                Some(&session_id),
+                HealthLevel::Warn,
+                "camera-source-unavailable",
+                message,
+            )?;
+        }
     }
     let mut args = if use_encoder_bridge {
         let fifo_path = encoder_bridge_fifo
@@ -7490,7 +7687,10 @@ async fn start_session_with_timeline(
     if source_iso_plan.is_some() {
         crate::source_iso::stamp_combined_audio_metadata(&mut args);
         crate::source_iso::bound_combined_iso_pcm_packets(&mut args);
-        if let Some(output) = output_path.as_deref() {
+        // On Linux Combined is written as it is without separate files.
+        if let Some(output) = output_path.as_deref()
+            && !cfg!(target_os = "linux")
+        {
             crate::source_iso::configure_iso_local_muxer(
                 &mut args,
                 output,
@@ -7813,6 +8013,16 @@ async fn start_session_with_timeline(
         // only: the recording file when one is written (plan 218 S2), and
         // nothing at all (`N/A`) when that output is a fifo leg.
         let progress_describes_recording = params.output.record_enabled;
+        let mut legacy_pictures = (progress_describes_recording && !use_encoder_bridge)
+            .then(|| {
+                LegacyPictureMeter::for_capture(
+                    &capture.video,
+                    params.sources.screen_id.as_deref(),
+                    target_fps,
+                )
+            })
+            .flatten();
+        let streaming = params.output.stream_enabled;
         let stream_targets_snapshot = stream_targets_snapshot.clone();
         let ffmpeg_audio_reply_sender = ffmpeg_audio_reply_sender;
         let ffmpeg_live_audio_session = ffmpeg_live_audio_stderr_session;
@@ -7837,6 +8047,7 @@ async fn start_session_with_timeline(
             let mut last_stream_health_published_at = Instant::now();
             let mut encoded_video_meter = EncodedVideoMeter::default();
             let mut encoder_pace = MediaPaceSinceFirstOutput::default();
+            let mut progress_frames = 0_u64;
             let mut direct_pulse_microphone_loss_seen = false;
             let mut direct_pulse_microphone_loss_reported = false;
             let stderr_reached_eof = loop {
@@ -7965,9 +8176,21 @@ async fn start_session_with_timeline(
                 if let Some(delta) = parse_ffmpeg_stream_health(trimmed) {
                     pending_stream_health.merge(delta);
                 }
+                if let Some(frames) = parse_ffmpeg_progress_frames(trimmed) {
+                    progress_frames = frames;
+                }
                 let progress_report_ended = is_ffmpeg_progress_report_boundary(trimmed);
                 if progress_report_ended {
                     encoder_pace.observe(Instant::now(), progress_beacon.media_micros());
+                    if let Some(meter) = legacy_pictures.as_mut() {
+                        meter.watch(
+                            &log_state,
+                            &log_session_id,
+                            streaming,
+                            Instant::now(),
+                            progress_frames,
+                        );
+                    }
                 }
                 let publish_stream_health = progress_report_ended
                     && (trimmed == "progress=end"
@@ -8120,9 +8343,13 @@ async fn start_session_with_timeline(
     .map_or(params.audio.microphone_sync_offset_ms, |split| {
         split.track_shift_ms
     });
-    let source_iso_start_barrier = source_iso_plan.as_ref().map(|_| {
+    // On Linux the files follow Combined and it waits for none of them.
+    let barrier_plan = source_iso_plan
+        .as_ref()
+        .filter(|_| !cfg!(target_os = "linux"));
+    let source_iso_start_barrier = barrier_plan.map(|plan| {
         crate::encoder_bridge::RecordingStartBarrier::new(
-            3 + usize::from(encoder_bridge_stream_profile.is_some()),
+            1 + plan.files().count() + usize::from(encoder_bridge_stream_profile.is_some()),
             encoder_bridge_frame_store.clone(),
             params.output.video.fps,
             source_iso_track_shift_ms,
@@ -8153,6 +8380,8 @@ async fn start_session_with_timeline(
                         ffmpeg_path: &ffmpeg_path,
                         video: &params.output.video,
                         video_output: encoder_bridge_video_output,
+                        #[cfg(target_os = "linux")]
+                        linux_encoder: &windows_encoded_bridge_decision.fallback_ffmpeg_encoder,
                         frame_stores,
                         video_epoch: video_epoch.clone(),
                         bitrate_kbps: encoder_bridge_recording_bitrate_kbps,
@@ -8171,7 +8400,7 @@ async fn start_session_with_timeline(
                         Some(&session_id),
                         HealthLevel::Info,
                         crate::source_iso::HEALTH_STARTED,
-                        "Separate source recordings armed: Screen and Camera files record beside the Combined recording.",
+                        "Separate source recordings armed: the separate files record beside the Combined recording.",
                     );
                     // Cleanup-owned until `pending_active` takes it: the
                     // startup-failure and overlay-failure returns below, and
@@ -8289,6 +8518,15 @@ async fn start_session_with_timeline(
                 return Err(error);
             }
         };
+        let waits_for_slow_ffmpeg = start_waits_for_slow_ffmpeg(
+            cfg!(target_os = "windows"),
+            source_iso_start_barrier.is_some(),
+            replay_only,
+            params.purpose.is_performance_check(),
+        );
+        if waits_for_slow_ffmpeg && let Some(bridge) = recording_bridge.as_mut() {
+            bridge.wait_for_slow_ffmpeg();
+        }
         let mut stream_bridge = None;
         let bridge_startup = async {
             stream_bridge = match (
@@ -8351,6 +8589,10 @@ async fn start_session_with_timeline(
                 .as_mut()
                 .expect("recording bridge was just started");
             if let Some(stream_bridge) = stream_bridge.as_mut() {
+                // FFmpeg opens this pipe after the recording's.
+                if waits_for_slow_ffmpeg {
+                    stream_bridge.wait_for_slow_ffmpeg();
+                }
                 let _ = tokio::try_join!(
                     recording_bridge.wait_until_ready(),
                     stream_bridge.wait_until_ready()
@@ -8359,6 +8601,8 @@ async fn start_session_with_timeline(
                 recording_bridge.wait_until_ready().await?;
             }
             if let Some(iso) = source_iso_runtime.as_mut() {
+                #[cfg(target_os = "linux")]
+                iso.follow_main(recording_bridge.startup_trace(), &ffmpeg_progress);
                 iso.wait_until_ready().await?;
             }
             Result::<()>::Ok(())
@@ -8598,6 +8842,7 @@ async fn start_session_with_timeline(
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
         _display_grab: display_grab,
+        _camera_clock: camera_clock,
         mode: mode.to_string(),
         audio_tracks,
         pipeline,
@@ -9565,7 +9810,7 @@ async fn stop_recording_serialized(state: AppState) -> Result<RecordingStatus> {
         // process exit priority over this signal, closing the old wait -> lock
         // window where a late Stop changed an unsolicited exit into success.
         if let Some(stop_intent_sender) = active.stop_intent_sender.take() {
-            let _ = stop_intent_sender.send(());
+            let _ = stop_intent_sender.send(StopIntent::of(active.replay_only));
         }
         active.stop_requested = true;
         state.invalidate_layout_source_work();
@@ -12473,6 +12718,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                             observation.output_stalls,
                             observation.silence_events,
                             observation.denoise_events,
+                            observation
+                                .sound_missing_ms
+                                .and_then(|ms| sound_missing_message(active, ms, false)),
                             active.stop_requested,
                         )
                     })
@@ -12497,6 +12745,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             output_stalls,
             silence_events,
             denoise_events,
+            sound_missing,
             stop_requested,
         )) = counters
         else {
@@ -12535,6 +12784,9 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
         }
         for report in &output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -12810,6 +13062,60 @@ fn audio_output_stalled_message(report: &crate::session_audio::OutputStallReport
     )
 }
 
+/// W162: sound is missing because this computer is too slow. The app shows it
+/// during the take, beside "Recording is falling behind".
+const SOUND_MISSING_CODE: &str = "sound-missing";
+
+fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: &str) {
+    let _ = emit_health_event(
+        state,
+        Some(session_id),
+        HealthLevel::Warn,
+        SOUND_MISSING_CODE,
+        message,
+    );
+}
+
+/// `None` for a session nobody keeps: Clips alone, or the performance check.
+fn sound_missing_message(
+    active: &ActiveRecording,
+    missing_ms: u64,
+    finished: bool,
+) -> Option<String> {
+    (!active.replay_only && !active.performance_check).then(|| {
+        sound_missing_words(
+            missing_ms,
+            active.output_path.is_some(),
+            active.stream_url.is_some(),
+            finished,
+        )
+    })
+}
+
+/// Free of device words, so the health row links no permission pane.
+fn sound_missing_words(missing_ms: u64, records: bool, streams: bool, finished: bool) -> String {
+    let seconds = ((missing_ms + 500) / 1_000).max(1);
+    let sound = if seconds == 1 {
+        "1 second of sound is".to_string()
+    } else {
+        format!("{seconds} seconds of sound are")
+    };
+    let take = match (records, streams) {
+        (true, true) => "your stream and its recording",
+        (false, true) => "your stream",
+        _ => "this recording",
+    };
+    if finished {
+        format!(
+            "This computer couldn't keep up, so about {sound} missing from {take}. Next time, close other apps or choose a lower resolution in Output settings."
+        )
+    } else {
+        format!(
+            "This computer can't keep up, so about {sound} missing from {take} so far. Close other apps, or choose a lower resolution in Output settings."
+        )
+    }
+}
+
 /// Plan 076: the microphone's timeline loss ended; it never stopped.
 fn emit_microphone_recovered_health_event(
     state: &AppState,
@@ -13022,6 +13328,7 @@ async fn reopen_stopped_microphone(
             kind: crate::live_source_switch::SourceKind::Microphone,
             device_id: Some(device_id),
             protected_overlay_window_ids: Vec::new(),
+            camera: None,
         };
         let reopened = crate::live_source_switch::reopen_microphone(&state, request)
             .await
@@ -13484,22 +13791,49 @@ fn persist_finalization_or_recovery_with_fault(
     Ok(())
 }
 
+/// What a planned Stop ends, told to the session's monitor before anything
+/// touches FFmpeg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopIntent {
+    /// A session with a file or a stream of its own.
+    Recording,
+    /// Plan 181: the Clips buffer alone, which keeps nothing.
+    ClipsBuffer,
+}
+
+impl StopIntent {
+    const fn of(replay_only: bool) -> Self {
+        if replay_only {
+            Self::ClipsBuffer
+        } else {
+            Self::Recording
+        }
+    }
+}
+
 async fn wait_for_process_exit_ordered<F>(
     process_exit: F,
-    stop_intent: oneshot::Receiver<()>,
+    mut stop_intent: oneshot::Receiver<StopIntent>,
 ) -> (F::Output, bool)
 where
     F: std::future::Future,
 {
     tokio::pin!(process_exit);
-    tokio::pin!(stop_intent);
 
     tokio::select! {
         // Fail closed when both are ready in the same scheduler turn. This also
         // covers a monitor that was descheduled after FFmpeg exited and resumed
         // only after the user clicked Stop.
         biased;
-        status = &mut process_exit => (status, false),
+        status = &mut process_exit => {
+            // The Clips buffer has no file such an exit could cut short, and
+            // Record ends its FFmpeg at once: the exit is often there before
+            // this task runs again. The stop is told before FFmpeg is touched,
+            // so a planned end always finds it waiting here. A crash in that
+            // same instant reads as planned too: the buffer was ending anyway.
+            let planned = stop_intent.try_recv() == Ok(StopIntent::ClipsBuffer);
+            (status, planned)
+        }
         intent = &mut stop_intent => {
             let stop_intent_preceded_exit = intent.is_ok();
             let status = process_exit.await;
@@ -13538,7 +13872,7 @@ async fn abort_ffmpeg_preview_monitor(monitor: Option<tokio::task::JoinHandle<()
 async fn monitor_session(
     state: AppState,
     mut child: tokio::process::Child,
-    stop_intent: oneshot::Receiver<()>,
+    stop_intent: oneshot::Receiver<StopIntent>,
     session_id: String,
     context: SessionMonitorContext,
 ) {
@@ -13621,6 +13955,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
+                    unreported_sound_missing: observation
+                        .sound_missing_ms
+                        .and_then(|ms| sound_missing_message(active, ms, true)),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14005,6 +14342,9 @@ async fn monitor_session(
         }
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
+        }
+        if let Some(message) = &native_audio_stats.unreported_sound_missing {
+            emit_sound_missing_health_event(&state, &session_id, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -14803,6 +15143,8 @@ async fn monitor_session(
             .withdraw_primary_export(&stop_timeline_session_id);
     }
     state.capture_interruption.capture_finished();
+    #[cfg(target_os = "linux")]
+    let clips_only = terminal_status.replay_only;
     state.emit_event("recording.status", terminal_status);
     publish_stop_timeline(&state, &stop_timeline_session_id, terminal_outcome).await;
     if let Some(job) = pending_finalization_job.take() {
@@ -14819,6 +15161,10 @@ async fn monitor_session(
         recover_interrupted_takes(&state, Some(&failed_session_id));
     }
     drop(finalizing_permit);
+    #[cfg(target_os = "linux")]
+    if !clips_only {
+        crate::linux_memory::give_back_soon(&state);
+    }
 
     restart_idle_live_preview_if_desired(state).await;
 }
@@ -15681,7 +16027,7 @@ fn enqueue_post_recording_gate(
             pipeline_reported_freezes: freeze_evidence.pipeline_reported_freezes,
             still_source: freeze_evidence.still_source,
         };
-        let mut job = RepairJob::pending(
+        let job = RepairJob::pending(
             Uuid::new_v4().to_string(),
             path_str.clone(),
             &expectations,
@@ -15694,142 +16040,239 @@ fn enqueue_post_recording_gate(
             format!("Queued post-recording quality check for {path_str}."),
         );
 
-        sleep(POST_RECORDING_GATE_IDLE_DELAY).await;
-        let _maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-        let cancel_token = _maintenance.cancel_token();
-        // A user deleting a test recording before the idle gate runs is
-        // routine, not a failure (2026-08-28: six WARNs in one second for
-        // deliberately deleted test files). Cancel quietly.
-        if cancel_deleted_quality_check(&mut job, &final_path, Utc::now().to_rfc3339()) {
-            let _ = state.database.upsert_repair_job(&job);
+        run_quality_check_when_idle(
+            state,
+            Some(session_id),
+            ffmpeg_path,
+            job,
+            duration_ms,
+            POST_RECORDING_GATE_IDLE_DELAY,
+        )
+        .await;
+    });
+}
+
+/// How one turn at a quality check ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityCheckTurn {
+    /// A verdict, a failure, or the recording is gone.
+    Finished,
+    /// Something that goes first (a recording, a live, a poster) stopped it.
+    Interrupted,
+}
+
+/// Works a queued quality check off in the idle maintenance slot. A recording
+/// or a live stops it at once; it starts over once Videorc is idle again,
+/// instead of waiting for the next launch (W162).
+async fn run_quality_check_when_idle(
+    state: AppState,
+    session_id: Option<String>,
+    ffmpeg_path: String,
+    mut job: RepairJob,
+    duration_ms: Option<u64>,
+    idle_delay: Duration,
+) {
+    // What the user was already told, so a check that starts over does not
+    // say it twice.
+    let mut reported = None;
+    loop {
+        sleep(idle_delay).await;
+        let maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
+        if state.process_shutdown_requested() {
+            // The job stays queued for the next launch.
+            return;
+        }
+        // A check was once seen starting beside an FFmpeg five minutes old
+        // (0.39.16): most likely the Clips buffer's, not proven. So the running
+        // session itself is asked too, and the log says which it was.
+        let (take_runs, clips_run) = {
+            let recording = state.recording.lock().await;
+            let replay_only = recording.as_ref().map(|active| active.replay_only);
+            (replay_only == Some(false), replay_only == Some(true))
+        };
+        if take_runs {
+            drop(maintenance);
+            state.emit_log(
+                "warn",
+                "The quality check's turn came while a recording or stream runs; it waits.",
+            );
+            continue;
+        }
+        if clips_run {
             state.emit_log(
                 "info",
-                format!("Skipped quality check for deleted recording {path_str}."),
+                "The quality check runs beside the Clips buffer; nothing is recording or live.",
             );
+        }
+        let turn = run_quality_check_turn(
+            &state,
+            session_id.as_deref(),
+            &ffmpeg_path,
+            &mut job,
+            duration_ms,
+            maintenance.cancel_token(),
+            &mut reported,
+        )
+        .await;
+        if turn == QualityCheckTurn::Interrupted {
+            job.defer(
+                "quality check interrupted; it starts over when Videorc is idle".to_string(),
+                Utc::now().to_rfc3339(),
+            );
+        }
+        let _ = state.database.upsert_repair_job(&job);
+        drop(maintenance);
+        // On quit the job stays pending, and the next launch takes it up.
+        if turn == QualityCheckTurn::Finished || state.process_shutdown_requested() {
             return;
         }
-        job.mark_running(Utc::now().to_rfc3339());
-        let _ = state.database.upsert_repair_job(&job);
-
         state.emit_log(
             "info",
-            format!("Running idle post-recording quality check on {path_str}."),
-        );
-
-        let assessment_budget = post_recording_assessment_timeout(duration_ms);
-        let fast_assessment = timeout(
-            assessment_budget,
-            run_quality_assessment(
-                ffmpeg_path.clone(),
-                path_str.clone(),
-                expectations,
-                cancel_token.clone(),
+            format!(
+                "Stopped the quality check on {}; it starts over when Videorc is idle.",
+                job.file_path
             ),
+        );
+    }
+}
+
+/// Emits a verdict's health event unless it is the one already reported.
+fn report_gate_health(
+    state: &AppState,
+    session_id: Option<&str>,
+    status: &GateStatus,
+    reported: &mut Option<serde_json::Value>,
+) {
+    let value = serde_json::to_value(status).ok();
+    if value.is_none() || *reported != value {
+        emit_gate_health(state, session_id, status);
+        *reported = value;
+    }
+}
+
+async fn run_quality_check_turn(
+    state: &AppState,
+    session_id: Option<&str>,
+    ffmpeg_path: &str,
+    job: &mut RepairJob,
+    duration_ms: Option<u64>,
+    cancel_token: MaintenanceCancelToken,
+    reported: &mut Option<serde_json::Value>,
+) -> QualityCheckTurn {
+    let path = job.file_path.clone();
+    // A user deleting a test recording before the idle gate runs is
+    // routine, not a failure (2026-08-28: six WARNs in one second for
+    // deliberately deleted test files). Cancel quietly.
+    if cancel_deleted_quality_check(job, Path::new(&path), Utc::now().to_rfc3339()) {
+        state.emit_log(
+            "info",
+            format!("Skipped quality check for deleted recording {path}."),
+        );
+        return QualityCheckTurn::Finished;
+    }
+    job.mark_running(Utc::now().to_rfc3339());
+    let _ = state.database.upsert_repair_job(job);
+    state.emit_log(
+        "info",
+        format!("Running idle post-recording quality check on {path}."),
+    );
+
+    let expectations = job.expectations();
+    let assessment_budget = post_recording_assessment_timeout(duration_ms);
+    let assessment = timeout(
+        assessment_budget,
+        run_quality_assessment(
+            ffmpeg_path.to_string(),
+            path.clone(),
+            expectations,
+            cancel_token.clone(),
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "quality assessment timed out after {}s",
+            assessment_budget.as_secs()
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "quality assessment timed out after {}s",
-                assessment_budget.as_secs()
-            )
-        })
-        .and_then(|result| result);
-
-        let should_attempt_repair = match fast_assessment {
-            Ok(status) => match post_recording_gate_step(&status) {
-                PostRecordingGateStep::Complete => {
-                    job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    emit_gate_health(&state, Some(&session_id), &status);
-                    return;
-                }
-                PostRecordingGateStep::AttemptRepair => {
-                    record_running_quality_snapshot(&mut job, &status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    emit_gate_health(&state, Some(&session_id), &status);
-                    true
-                }
-            },
-            Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                job.defer(
-                    "quality check deferred because capture started".to_string(),
-                    Utc::now().to_rfc3339(),
-                );
-                let _ = state.database.upsert_repair_job(&job);
-                return;
-            }
-            Err(error) => {
-                state.emit_log(
-                    "warn",
-                    format!("Fast post-recording quality assessment could not run: {error}"),
-                );
-                if expectations.pipeline_reported_freezes {
-                    emit_unverified_frozen_recording_health(&state, Some(&session_id), &error);
-                }
-                job.fail(
-                    format!("quality assessment task failed: {error}"),
-                    Utc::now().to_rfc3339(),
-                );
-                let _ = state.database.upsert_repair_job(&job);
-                let failed = GateStatus::Failed {
-                    path: path_str.clone(),
-                    reason: error,
-                };
-                emit_gate_health(&state, Some(&session_id), &failed);
-                return;
-            }
-        };
-
-        if !should_attempt_repair {
-            return;
+    })
+    .and_then(|result| result);
+    let status = match assessment {
+        Ok(status) => status,
+        Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
+            return QualityCheckTurn::Interrupted;
         }
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Fast post-recording quality assessment could not run: {error}"),
+            );
+            if expectations.pipeline_reported_freezes {
+                emit_unverified_frozen_recording_health(state, session_id, &error);
+            }
+            job.fail(
+                format!("quality assessment task failed: {error}"),
+                Utc::now().to_rfc3339(),
+            );
+            let failed = GateStatus::Failed {
+                path,
+                reason: error,
+            };
+            report_gate_health(state, session_id, &failed, reported);
+            return QualityCheckTurn::Finished;
+        }
+    };
+    if post_recording_gate_step(&status) == PostRecordingGateStep::Complete {
+        job.complete_with_gate(&status, Utc::now().to_rfc3339());
+        report_gate_health(state, session_id, &status, reported);
+        return QualityCheckTurn::Finished;
+    }
+    record_running_quality_snapshot(job, &status, Utc::now().to_rfc3339());
+    let _ = state.database.upsert_repair_job(job);
+    report_gate_health(state, session_id, &status, reported);
 
-        let repair_budget = post_recording_repair_timeout(duration_ms);
-        match timeout(
-            repair_budget,
-            run_quality_gate(ffmpeg_path, path_str, expectations, cancel_token),
+    let repair_budget = post_recording_repair_timeout(duration_ms);
+    let repair = timeout(
+        repair_budget,
+        run_quality_gate(
+            ffmpeg_path.to_string(),
+            path.clone(),
+            expectations,
+            cancel_token,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "quality repair timed out after {}s",
+            repair_budget.as_secs()
         )
-        .await
-        .map_err(|_| {
-            format!(
-                "quality repair timed out after {}s",
-                repair_budget.as_secs()
-            )
-        })
-        .and_then(|result| result)
-        {
-            Ok(status) => {
-                let changed = job.outcome.as_ref() != serde_json::to_value(&status).ok().as_ref();
-                job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                let _ = state.database.upsert_repair_job(&job);
-                if changed {
-                    emit_gate_health(&state, Some(&session_id), &status);
-                }
-            }
-            Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                job.defer(
-                    "quality check deferred because capture started".to_string(),
-                    Utc::now().to_rfc3339(),
-                );
-            }
-            Err(error) => {
-                state.emit_log(
-                    "warn",
-                    format!("Post-recording quality check could not run: {error}"),
-                );
-                job.fail(
-                    format!("quality check task failed: {error}"),
-                    Utc::now().to_rfc3339(),
-                );
-                let failed = GateStatus::Failed {
-                    path: job.file_path.clone(),
-                    reason: error,
-                };
-                emit_gate_health(&state, Some(&session_id), &failed);
-            }
+    })
+    .and_then(|result| result);
+    match repair {
+        Ok(status) => {
+            job.complete_with_gate(&status, Utc::now().to_rfc3339());
+            report_gate_health(state, session_id, &status, reported);
         }
-        let _ = state.database.upsert_repair_job(&job);
-    });
+        Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
+            return QualityCheckTurn::Interrupted;
+        }
+        Err(error) => {
+            state.emit_log(
+                "warn",
+                format!("Post-recording quality check could not run: {error}"),
+            );
+            job.fail(
+                format!("quality check task failed: {error}"),
+                Utc::now().to_rfc3339(),
+            );
+            let failed = GateStatus::Failed {
+                path,
+                reason: error,
+            };
+            report_gate_health(state, session_id, &failed, reported);
+        }
+    }
+    QualityCheckTurn::Finished
 }
 
 /// Runs the strict read-only quality assessment on a blocking thread so the app can
@@ -16098,154 +16541,17 @@ pub async fn resume_pending_repair_jobs(state: AppState) {
     );
     let ffmpeg_path = resolve_ffmpeg_path(None);
 
-    for mut job in resumable_jobs {
-        let state = state.clone();
-        let ffmpeg_path = ffmpeg_path.clone();
-        tokio::spawn(async move {
-            sleep(POST_RECORDING_GATE_IDLE_DELAY).await;
-            let _maintenance = state.ffmpeg_work.begin_maintenance_when_idle().await;
-            let cancel_token = _maintenance.cancel_token();
-            let job_path = job.file_path.clone();
-            if cancel_deleted_quality_check(&mut job, Path::new(&job_path), Utc::now().to_rfc3339())
-            {
-                let _ = state.database.upsert_repair_job(&job);
-                state.emit_log(
-                    "info",
-                    format!(
-                        "Skipped quality check for deleted recording {}.",
-                        job.file_path
-                    ),
-                );
-                return;
-            }
-            job.mark_running(Utc::now().to_rfc3339());
-            let _ = state.database.upsert_repair_job(&job);
-
-            // A boot-resumed job has no session duration on hand; the capped
-            // budget applies (see post_recording_assessment_timeout).
-            let assessment_budget = post_recording_assessment_timeout(None);
-            let fast_assessment = timeout(
-                assessment_budget,
-                run_quality_assessment(
-                    ffmpeg_path.clone(),
-                    job.file_path.clone(),
-                    job.expectations(),
-                    cancel_token.clone(),
-                ),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "quality assessment timed out after {}s",
-                    assessment_budget.as_secs()
-                )
-            })
-            .and_then(|result| result);
-
-            let should_attempt_repair = match fast_assessment {
-                Ok(status) => match post_recording_gate_step(&status) {
-                    PostRecordingGateStep::Complete => {
-                        job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                        let _ = state.database.upsert_repair_job(&job);
-                        emit_gate_health(&state, None, &status);
-                        return;
-                    }
-                    PostRecordingGateStep::AttemptRepair => {
-                        record_running_quality_snapshot(&mut job, &status, Utc::now().to_rfc3339());
-                        let _ = state.database.upsert_repair_job(&job);
-                        emit_gate_health(&state, None, &status);
-                        true
-                    }
-                },
-                Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                    job.defer(
-                        "repair job deferred because capture started".to_string(),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let _ = state.database.upsert_repair_job(&job);
-                    return;
-                }
-                Err(error) => {
-                    state.emit_log(
-                        "warn",
-                        format!(
-                            "Could not resume quality assessment for {}: {error}",
-                            job.file_path
-                        ),
-                    );
-                    if job.expectations().pipeline_reported_freezes {
-                        emit_unverified_frozen_recording_health(&state, None, &error);
-                    }
-                    job.fail(
-                        format!("resume assessment failed: {error}"),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let failed = GateStatus::Failed {
-                        path: job.file_path.clone(),
-                        reason: error,
-                    };
-                    emit_gate_health(&state, None, &failed);
-                    let _ = state.database.upsert_repair_job(&job);
-                    return;
-                }
-            };
-
-            if !should_attempt_repair {
-                return;
-            }
-
-            let repair_budget = post_recording_repair_timeout(None);
-            let gate = timeout(
-                repair_budget,
-                run_quality_gate(
-                    ffmpeg_path,
-                    job.file_path.clone(),
-                    job.expectations(),
-                    cancel_token,
-                ),
-            )
-            .await
-            .map_err(|_| {
-                format!(
-                    "quality repair timed out after {}s",
-                    repair_budget.as_secs()
-                )
-            })
-            .and_then(|result| result);
-            match gate {
-                Ok(status) => {
-                    let changed =
-                        job.outcome.as_ref() != serde_json::to_value(&status).ok().as_ref();
-                    job.complete_with_gate(&status, Utc::now().to_rfc3339());
-                    let _ = state.database.upsert_repair_job(&job);
-                    if changed {
-                        emit_gate_health(&state, None, &status);
-                    }
-                }
-                Err(error) if error.contains(MAINTENANCE_CANCELLED) => {
-                    job.defer(
-                        "repair job deferred because capture started".to_string(),
-                        Utc::now().to_rfc3339(),
-                    );
-                }
-                Err(error) => {
-                    state.emit_log(
-                        "warn",
-                        format!("Could not resume repair for {}: {error}", job.file_path),
-                    );
-                    job.fail(
-                        format!("resume task failed: {error}"),
-                        Utc::now().to_rfc3339(),
-                    );
-                    let failed = GateStatus::Failed {
-                        path: job.file_path.clone(),
-                        reason: error,
-                    };
-                    emit_gate_health(&state, None, &failed);
-                }
-            }
-            let _ = state.database.upsert_repair_job(&job);
-        });
+    for job in resumable_jobs {
+        // A boot-resumed job has no session duration on hand; the capped
+        // budgets apply (see post_recording_assessment_timeout).
+        tokio::spawn(run_quality_check_when_idle(
+            state.clone(),
+            None,
+            ffmpeg_path.clone(),
+            job,
+            None,
+            POST_RECORDING_GATE_IDLE_DELAY,
+        ));
     }
 }
 
@@ -16608,6 +16914,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
+    /// What the take's missing sound came to, when the sampler last said less.
+    unreported_sound_missing: Option<String>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -16829,7 +17137,9 @@ fn recording_duration_ms(started_at: &str, ended_at: &str) -> Option<i64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CaptureInputs {
     video: VideoInput,
-    camera_index: Option<usize>,
+    /// Validated macOS `avfoundation` camera device name for legacy overlay
+    /// layouts (`-i "<name>:none"`). Never an integer index.
+    camera_device_name: Option<SafeAvFoundationCameraName>,
     microphone: Option<MicrophoneInput>,
 }
 
@@ -16946,13 +17256,13 @@ async fn session_start_capture_inputs(
 fn capture_inputs_without_ffmpeg_devices(params: &StartSessionParams) -> CaptureInputs {
     CaptureInputs {
         video: VideoInput::TestPattern,
-        camera_index: None,
+        camera_device_name: None,
         microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
     }
 }
 
 /// The legacy graph was chosen for a start that skipped FFmpeg's device
-/// lookup: its screen and camera indexes are still owed.
+/// lookup: its screen and camera inputs are still owed.
 fn legacy_graph_lacks_ffmpeg_devices(
     use_encoder_bridge: bool,
     ffmpeg_devices_resolved: bool,
@@ -16969,7 +17279,7 @@ async fn resolve_ffmpeg_devices(
 ) -> Result<Option<ResolvedAvFoundationVideoBinding>> {
     let resolved = resolve_capture_inputs(ffmpeg_path, params).await?;
     capture.video = resolved.capture.video;
-    capture.camera_index = resolved.capture.camera_index;
+    capture.camera_device_name = resolved.capture.camera_device_name;
     Ok(resolved.macos_video_binding)
 }
 
@@ -16999,28 +17309,52 @@ fn requested_macos_camera_target(camera_id: Option<&str>) -> Option<OwnedMacCame
     native_camera_name_for_id(camera_id).map(OwnedMacCameraTarget::NativeName)
 }
 
+/// Whether FFmpeg's own graph captures a camera and no screen for this layout.
+/// That graph opens one camera, so a two-camera layout never starts on it
+/// ([`refuse_legacy_start_with_several_cameras`]).
+fn ffmpeg_graph_is_camera_only(preset: &LayoutPreset) -> bool {
+    preset.shows_two_cameras()
+        || matches!(
+            preset,
+            LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
+        )
+}
+
 /// Pure core for refreshing a macOS `avfoundation` binding after a display or
-/// camera topology change during startup. Always updates BOTH screen and camera
-/// indices together from the same fresh probe (or refuses) so a stale camera
-/// index can never open `Capture screen 0`.
+/// camera topology change during startup. Always updates BOTH screen index and
+/// validated camera device name together from the same fresh probe (or refuses)
+/// so a stale or ambiguous camera can never open an unintended screen or device.
 fn apply_refreshed_avfoundation_video_binding(
     layout_preset: &LayoutPreset,
     capture: &mut CaptureInputs,
     macos_video_binding: &mut Option<ResolvedAvFoundationVideoBinding>,
     fresh: Result<ResolvedAvFoundationVideoBinding, AvFoundationScreenResolveError>,
 ) -> Result<()> {
-    let camera_only = matches!(
-        layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    );
+    let camera_only = ffmpeg_graph_is_camera_only(layout_preset);
     match fresh {
         Ok(binding) => {
             if camera_only {
-                let Some(cam_index) = binding.camera_index else {
-                    bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+                let device_name = match binding.camera.as_ref() {
+                    Some(ResolvedAvFoundationCamera::SafeName { device_name }) => {
+                        device_name.clone()
+                    }
+                    Some(ResolvedAvFoundationCamera::UnsafeName {
+                        device_name,
+                        reason,
+                    }) => {
+                        tracing::warn!(
+                            camera_name = %device_name,
+                            ?reason,
+                            "Refusing macOS camera-only startup refresh because camera name is unsafe or ambiguous"
+                        );
+                        bail!(CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE);
+                    }
+                    Some(ResolvedAvFoundationCamera::NotFound) | None => {
+                        bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+                    }
                 };
-                capture.video = VideoInput::MacCamera { index: cam_index };
-                capture.camera_index = None;
+                capture.video = VideoInput::MacCamera { device_name };
+                capture.camera_device_name = None;
                 *macos_video_binding = Some(binding);
                 Ok(())
             } else if matches!(capture.video, VideoInput::MacScreen { .. }) {
@@ -17030,22 +17364,21 @@ fn apply_refreshed_avfoundation_video_binding(
                 capture.video = VideoInput::MacScreen {
                     index: screen_index,
                 };
-                // Unconditionally replace `camera_index` from the SAME fresh
-                // probe (shifted index or `None` if removed) so an old camera
-                // index can never end up opening `Capture screen 0`.
-                capture.camera_index = binding.camera_index;
+                // Unconditionally replace `camera_device_name` from the SAME
+                // fresh probe (validated name, or `None` if removed/unsafe).
+                capture.camera_device_name = binding.safe_camera_name().cloned();
                 *macos_video_binding = Some(binding);
                 Ok(())
             } else {
                 // Screen Off + Camera On: never open a display; only refresh
-                // (or clear) the camera overlay index from the fresh probe.
-                capture.camera_index = binding.camera_index;
-                *macos_video_binding = binding.camera_index.map(|_| binding);
+                // (or clear) the validated camera overlay name from the probe.
+                capture.camera_device_name = binding.safe_camera_name().cloned();
+                *macos_video_binding = capture.camera_device_name.is_some().then_some(binding);
                 Ok(())
             }
         }
         Err(error) => {
-            if camera_only {
+            if camera_only || !matches!(capture.video, VideoInput::MacScreen { .. }) {
                 bail!(avfoundation_camera_resolve_error_message(&error))
             } else {
                 bail!(avfoundation_screen_resolve_error_message(&error))
@@ -17068,14 +17401,14 @@ async fn refresh_macos_legacy_video_binding_before_args(
     let Some(existing) = macos_video_binding.as_ref() else {
         return Ok(());
     };
+    if existing.screen_index.is_none() && existing.safe_camera_name().is_none() {
+        return Ok(());
+    }
     let current_topology = current_macos_avfoundation_topology();
     if verify_resolved_avfoundation_video_binding_unchanged(existing, &current_topology).is_ok() {
         return Ok(());
     }
-    let camera_only = matches!(
-        params.layout.layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    );
+    let camera_only = ffmpeg_graph_is_camera_only(&params.layout.layout_preset);
     let wants_camera = camera_only
         || !matches!(
             params.layout.layout_preset,
@@ -17110,7 +17443,7 @@ async fn refresh_macos_legacy_video_binding_before_args(
         screen_id = ?params.sources.screen_id,
         camera_id = ?params.sources.camera_id,
         previous_screen_index = existing.screen_index,
-        previous_camera_index = existing.camera_index,
+        previous_camera = ?existing.camera,
         previous_topology = ?existing.topology,
         current_topology = ?current_topology,
         "macOS display or video device topology changed during legacy session startup; re-resolving bound sources together"
@@ -17138,12 +17471,15 @@ fn verify_macos_legacy_video_binding_against_topology(
     let Some(binding) = binding else {
         return Ok(());
     };
+    if binding.screen_index.is_none() && binding.safe_camera_name().is_none() {
+        return Ok(());
+    }
     if let Err(error) =
         verify_resolved_avfoundation_video_binding_unchanged(binding, current_topology)
     {
         tracing::warn!(
             screen_index = binding.screen_index,
-            camera_index = binding.camera_index,
+            camera = ?binding.camera,
             ?error,
             "Refusing legacy FFmpeg spawn because macOS display or video device topology changed"
         );
@@ -17186,7 +17522,7 @@ async fn resolve_capture_inputs(
         return Ok(ResolvedCaptureInputs {
             capture: CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: resolve_microphone_input(params.sources.microphone_id.as_deref()),
             },
             macos_video_binding: None,
@@ -17195,11 +17531,9 @@ async fn resolve_capture_inputs(
     let microphone = resolve_microphone_input(params.sources.microphone_id.as_deref());
 
     // Camera-only makes the camera the primary input. No screen is enumerated or
-    // captured, so macOS Screen Recording permission is never requested.
-    if matches!(
-        params.layout.layout_preset,
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly
-    ) {
+    // captured, so macOS Screen Recording permission is never requested. FFmpeg's
+    // own graph opens one camera and refuses a two-camera scene once it is chosen.
+    if ffmpeg_graph_is_camera_only(&params.layout.layout_preset) {
         let (video, macos_video_binding) = resolve_primary_camera_video_input(
             ffmpeg_path,
             params.sources.camera_id.as_deref(),
@@ -17209,7 +17543,7 @@ async fn resolve_capture_inputs(
         return Ok(ResolvedCaptureInputs {
             capture: CaptureInputs {
                 video,
-                camera_index: None,
+                camera_device_name: None,
                 microphone,
             },
             macos_video_binding,
@@ -17235,78 +17569,52 @@ async fn resolve_capture_inputs(
         None
     };
 
-    let (video, camera_index, macos_video_binding) =
-        if let Some(screen_id) = params.sources.screen_id.as_deref() {
-            // The user explicitly chose a screen: match that exact display (and
-            // any macOS camera overlay from the same probe) or refuse to start.
-            // Never silently fall back to Capture screen 0 or a test pattern (W98).
-            resolve_primary_screen_video_input(ffmpeg_path, screen_id, mac_camera_target.as_ref())
-                .await?
-        } else if params.sources.test_pattern {
-            (VideoInput::TestPattern, None, None)
-        } else if let Some(camera_target) = mac_camera_target.as_ref() {
-            // Screen Off + Camera On: never list or open a display; use a
-            // plain black canvas (never test bars) and resolve only the camera
-            // overlay (bound to topology so it cannot shift onto Capture screen 0).
-            match camera_target {
-                OwnedMacCameraTarget::ExplicitIndex(index) => {
-                    #[cfg(all(target_os = "macos", not(test)))]
-                    {
-                        match resolve_avfoundation_video_binding(
-                            ffmpeg_path,
-                            None,
-                            Some(AvFoundationCameraTarget::ExplicitIndex(*index)),
-                        )
-                        .await
-                        {
-                            Ok(binding) => {
-                                let camera_index = binding.camera_index;
-                                (
-                                    VideoInput::BlankCanvas,
-                                    camera_index,
-                                    camera_index.map(|_| binding),
-                                )
-                            }
-                            Err(_) => (VideoInput::BlankCanvas, None, None),
-                        }
-                    }
-                    #[cfg(any(not(target_os = "macos"), test))]
-                    {
-                        (VideoInput::BlankCanvas, Some(*index), None)
-                    }
-                }
-                OwnedMacCameraTarget::NativeName(name) => match resolve_avfoundation_video_binding(
-                    ffmpeg_path,
-                    None,
-                    Some(AvFoundationCameraTarget::NativeName(name)),
+    let (video, camera_device_name, macos_video_binding) = if let Some(screen_id) =
+        params.sources.screen_id.as_deref()
+    {
+        // The user explicitly chose a screen: match that exact display (and
+        // any macOS camera overlay from the same probe) or refuse to start.
+        // Never silently fall back to Capture screen 0 or a test pattern (W98).
+        resolve_primary_screen_video_input(ffmpeg_path, screen_id, mac_camera_target.as_ref())
+            .await?
+    } else if params.sources.test_pattern {
+        (VideoInput::TestPattern, None, None)
+    } else if let Some(camera_target) = mac_camera_target.as_ref() {
+        // Screen Off + Camera On: never list or open a display; use a
+        // plain black canvas (never test bars) and resolve only the camera
+        // overlay by validated device name (never an integer index).
+        match resolve_avfoundation_video_binding(ffmpeg_path, None, Some(camera_target.as_target()))
+            .await
+        {
+            Ok(binding) => {
+                let camera_device_name = binding.safe_camera_name().cloned();
+                let keep_binding = camera_device_name.is_some()
+                    || matches!(
+                        binding.camera,
+                        Some(ResolvedAvFoundationCamera::UnsafeName { .. })
+                    );
+                (
+                    VideoInput::BlankCanvas,
+                    camera_device_name,
+                    keep_binding.then_some(binding),
                 )
-                .await
-                {
-                    Ok(binding) => {
-                        let camera_index = binding.camera_index;
-                        (
-                            VideoInput::BlankCanvas,
-                            camera_index,
-                            camera_index.map(|_| binding),
-                        )
-                    }
-                    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
-                        bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
-                    }
-                    Err(_) => (VideoInput::BlankCanvas, None, None),
-                },
             }
-        } else {
-            // Screen Off and Camera Off: never list or open any display and
-            // never emit moving test bars — record a plain solid black canvas
-            // matching the 1080p compositor (W98).
-            (VideoInput::BlankCanvas, None, None)
-        };
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+                bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
+            }
+            Err(_) => (VideoInput::BlankCanvas, None, None),
+        }
+    } else {
+        // Screen Off and Camera Off: never list or open any display and
+        // never emit moving test bars — record a plain solid black canvas
+        // matching the 1080p compositor (W98).
+        (VideoInput::BlankCanvas, None, None)
+    };
 
     Ok(ResolvedCaptureInputs {
         capture: CaptureInputs {
             video,
-            camera_index,
+            camera_device_name,
             microphone,
         },
         macos_video_binding,
@@ -17324,7 +17632,7 @@ async fn duplicate_capture_sources_for_capture(
     capture: &CaptureInputs,
     selected_camera_id: Option<&str>,
 ) -> Vec<String> {
-    let camera_status = state.preview_camera.lock().await.status.clone();
+    let camera_status = state.cameras.lock_main().await.status.clone();
     let screen_status = state.preview_screen.lock().await.status.clone();
     let mut sources = duplicate_capture_sources_for_statuses(
         capture,
@@ -17349,7 +17657,7 @@ fn duplicate_capture_sources_for_statuses(
     screen_source_id: Option<&str>,
 ) -> Vec<String> {
     let mut sources = Vec::new();
-    let recording_uses_camera = capture.camera_index.is_some()
+    let recording_uses_camera = capture.camera_device_name.is_some()
         || matches!(
             capture.video,
             VideoInput::MacCamera { .. } | VideoInput::WindowsCamera { .. }
@@ -17417,7 +17725,7 @@ fn resolve_microphone_input(microphone_id: Option<&str>) -> Option<MicrophoneInp
 fn test_pattern_fallback_warning(
     params: &StartSessionParams,
 ) -> Option<(&'static str, &'static str)> {
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
+    if ffmpeg_graph_is_camera_only(&params.layout.layout_preset) {
         return Some((
             "camera-capture-fallback",
             "Using FFmpeg test pattern because the selected camera was not available for camera-only capture.",
@@ -17430,6 +17738,35 @@ fn test_pattern_fallback_warning(
         "screen-capture-fallback",
         "Using FFmpeg test pattern because no screen or window source was available.",
     ))
+}
+
+fn finish_camera_only_avfoundation_binding(
+    camera_id: &str,
+    binding: ResolvedAvFoundationVideoBinding,
+) -> Result<(VideoInput, Option<ResolvedAvFoundationVideoBinding>)> {
+    match binding.camera.as_ref() {
+        Some(ResolvedAvFoundationCamera::SafeName { device_name }) => Ok((
+            VideoInput::MacCamera {
+                device_name: device_name.clone(),
+            },
+            Some(binding),
+        )),
+        Some(ResolvedAvFoundationCamera::UnsafeName {
+            device_name,
+            reason,
+        }) => {
+            tracing::warn!(
+                camera_id,
+                camera_name = %device_name,
+                ?reason,
+                "Refusing macOS legacy camera-only start because camera name cannot be passed safely by name"
+            );
+            bail!(CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE);
+        }
+        Some(ResolvedAvFoundationCamera::NotFound) | None => {
+            bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+        }
+    }
 }
 
 async fn resolve_primary_camera_video_input(
@@ -17445,34 +17782,70 @@ async fn resolve_primary_camera_video_input(
         };
         return Ok((fallback, None));
     };
-    if let Some(device_name) = parse_windows_dshow_camera_id(camera_id) {
-        return Ok((VideoInput::WindowsCamera { device_name }, None));
+    if let Some(identity) = crate::camera_capture::parse_windows_dshow_camera_identity(camera_id) {
+        if identity.instance_hash.is_none() {
+            return Ok((
+                VideoInput::WindowsCamera {
+                    device_name: identity.friendly_name,
+                },
+                None,
+            ));
+        }
+        // Plan 279 M1: a Windows twin id must never become a bare friendly
+        // name (`-i video=USB Camera`), which cannot tell twins apart. Resolve
+        // its exact DirectShow `@device_pnp_...` moniker on Windows, or refuse.
+        #[cfg(target_os = "windows")]
+        {
+            let ffmpeg = ffmpeg_path.to_string();
+            let target = tokio::task::spawn_blocking(move || {
+                let output = crate::process_job::output_owned_std_with_timeout(
+                    std::process::Command::new(ffmpeg).args([
+                        "-hide_banner",
+                        "-list_devices",
+                        "true",
+                        "-f",
+                        "dshow",
+                        "-i",
+                        "dummy",
+                    ]),
+                    Duration::from_secs(5),
+                )
+                .ok()?;
+                crate::audio_capture_adapter::resolve_dshow_video_identity(
+                    &String::from_utf8_lossy(&output.stderr),
+                    &identity,
+                )
+                .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(target) = target else {
+                bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+            };
+            return Ok((
+                VideoInput::WindowsCamera {
+                    device_name: target,
+                },
+                None,
+            ));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+        }
     }
     if let Some(index) = parse_avfoundation_id(camera_id) {
-        #[cfg(all(target_os = "macos", not(test)))]
+        return match resolve_avfoundation_video_binding(
+            ffmpeg_path,
+            None,
+            Some(AvFoundationCameraTarget::ExplicitIndex(index)),
+        )
+        .await
         {
-            match resolve_avfoundation_video_binding(
-                ffmpeg_path,
-                None,
-                Some(AvFoundationCameraTarget::ExplicitIndex(index)),
-            )
-            .await
-            {
-                Ok(binding) => {
-                    let Some(cam_index) = binding.camera_index else {
-                        bail!(CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
-                    };
-                    return Ok((VideoInput::MacCamera { index: cam_index }, Some(binding)));
-                }
-                Err(error) => {
-                    bail!(avfoundation_camera_resolve_error_message(&error));
-                }
-            }
-        }
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
-            return Ok((VideoInput::MacCamera { index }, None));
-        }
+            Ok(binding) => finish_camera_only_avfoundation_binding(camera_id, binding),
+            Err(error) => bail!(avfoundation_camera_resolve_error_message(&error)),
+        };
     }
 
     let Some(camera_name) = native_camera_name_for_id(camera_id) else {
@@ -17485,13 +17858,7 @@ async fn resolve_primary_camera_video_input(
     )
     .await
     {
-        Ok(binding) => {
-            if let Some(index) = binding.camera_index {
-                Ok((VideoInput::MacCamera { index }, Some(binding)))
-            } else {
-                Ok((VideoInput::TestPattern, None))
-            }
-        }
+        Ok(binding) => finish_camera_only_avfoundation_binding(camera_id, binding),
         Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
             bail!(CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE)
         }
@@ -17515,46 +17882,39 @@ async fn resolve_primary_screen_video_input(
     mac_camera_target: Option<&OwnedMacCameraTarget>,
 ) -> Result<(
     VideoInput,
-    Option<usize>,
+    Option<SafeAvFoundationCameraName>,
     Option<ResolvedAvFoundationVideoBinding>,
 )> {
     if let Some(index) = parse_avfoundation_id(screen_id) {
-        #[cfg(all(target_os = "macos", not(test)))]
-        {
-            if let Some(camera_target) = mac_camera_target {
-                match resolve_avfoundation_video_binding(
-                    ffmpeg_path,
-                    Some(AvFoundationScreenTarget::ExplicitIndex(index)),
-                    Some(camera_target.as_target()),
-                )
-                .await
-                {
-                    Ok(binding) => {
-                        let camera_index = binding.camera_index;
-                        return Ok((VideoInput::MacScreen { index }, camera_index, Some(binding)));
-                    }
-                    Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
-                        bail!(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE)
-                    }
-                    Err(_) => {}
+        if let Some(camera_target) = mac_camera_target {
+            match resolve_avfoundation_video_binding(
+                ffmpeg_path,
+                Some(AvFoundationScreenTarget::ExplicitIndex(index)),
+                Some(camera_target.as_target()),
+            )
+            .await
+            {
+                Ok(binding) => {
+                    let camera_device_name = binding.safe_camera_name().cloned();
+                    return Ok((
+                        VideoInput::MacScreen { index },
+                        camera_device_name,
+                        Some(binding),
+                    ));
                 }
+                Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe) => {
+                    bail!(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE)
+                }
+                Err(_) => {}
             }
-            let binding = ResolvedAvFoundationVideoBinding {
-                screen: None,
-                screen_index: Some(index),
-                camera_index: None,
-                topology: current_macos_avfoundation_topology(),
-            };
-            return Ok((VideoInput::MacScreen { index }, None, Some(binding)));
         }
-        #[cfg(any(not(target_os = "macos"), test))]
-        {
-            let camera_index = match mac_camera_target {
-                Some(OwnedMacCameraTarget::ExplicitIndex(cam_idx)) => Some(*cam_idx),
-                _ => None,
-            };
-            return Ok((VideoInput::MacScreen { index }, camera_index, None));
-        }
+        let binding = ResolvedAvFoundationVideoBinding {
+            screen: None,
+            screen_index: Some(index),
+            camera: None,
+            topology: current_macos_avfoundation_topology(),
+        };
+        return Ok((VideoInput::MacScreen { index }, None, Some(binding)));
     }
 
     if let Some(screen) = WindowsScreenId::parse(screen_id) {
@@ -17598,12 +17958,12 @@ async fn resolve_primary_screen_video_input(
                 let Some(screen_index) = binding.screen_index else {
                     bail!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE);
                 };
-                let camera_index = binding.camera_index;
+                let camera_device_name = binding.safe_camera_name().cloned();
                 Ok((
                     VideoInput::MacScreen {
                         index: screen_index,
                     },
-                    camera_index,
+                    camera_device_name,
                     Some(binding),
                 ))
             }
@@ -18173,7 +18533,7 @@ async fn await_recording_camera_cadence_ready(
             let stop = crate::preview_camera::begin_preview_camera_stop(state).await;
             let _ = crate::preview_camera::finish_preview_camera_stop(stop).await;
             restart_status = Some(
-                crate::preview_camera::start_preview_camera(state.clone(), restart_params).await,
+                crate::preview_camera::reopen_preview_camera(state.clone(), restart_params).await,
             );
             reset_preview_camera_capture_timings(state).await;
             // The fresh session earns a fresh clock with a warm-up-sized budget.
@@ -18475,7 +18835,7 @@ fn bool_label(value: bool) -> &'static str {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
-enum FfmpegH264Platform {
+pub(crate) enum FfmpegH264Platform {
     Macos,
     LinuxVaapi,
     LinuxSoftware,
@@ -18512,16 +18872,16 @@ struct PlatformEncoderUnsupported {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedFfmpegH264Encoder {
-    platform: FfmpegH264Platform,
-    vaapi_device: Option<PathBuf>,
-    fallback_reason: Option<String>,
+pub(crate) struct ResolvedFfmpegH264Encoder {
+    pub(crate) platform: FfmpegH264Platform,
+    pub(crate) vaapi_device: Option<PathBuf>,
+    pub(crate) fallback_reason: Option<String>,
     /// Linux only: what the render-node policy saw and did (Plan 052). Empty
     /// elsewhere and for an explicit OpenH264 selection.
     render_nodes: Vec<LinuxRenderNodeDiagnostic>,
     /// Which VAAPI argument set the probe accepted (Plan 053). `Standard`
     /// everywhere except a Linux VAAPI selection that needed `Compat`.
-    vaapi_arg_profile: LinuxVaapiArgProfile,
+    pub(crate) vaapi_arg_profile: LinuxVaapiArgProfile,
 }
 
 impl ResolvedFfmpegH264Encoder {
@@ -18542,7 +18902,7 @@ impl ResolvedFfmpegH264Encoder {
 
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinuxH264EncoderPreference {
+pub(crate) enum LinuxH264EncoderPreference {
     Auto,
     Vaapi,
     OpenH264,
@@ -19021,6 +19381,25 @@ enum WindowsQsvVerdict {
     Rejected(String),
 }
 
+/// Why a Quick Sync check failed. `NoAnswer` (it ran out of time, or FFmpeg
+/// could not start) says nothing about the encoder and is asked again in the
+/// background (`windows_encoder_recheck`).
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WindowsQsvProbeFailure {
+    NoAnswer(String),
+    Rejected(String),
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsQsvProbeFailure {
+    fn reason(&self) -> &str {
+        match self {
+            Self::NoAnswer(reason) | Self::Rejected(reason) => reason,
+        }
+    }
+}
+
 /// The raw-path encoder a verdict selects, or `None` to leave the decision
 /// as the pre-090 OpenH264 fallback.
 #[cfg(any(test, target_os = "windows"))]
@@ -19132,7 +19511,7 @@ async fn run_windows_qsv_probe(
     ffmpeg_path: &str,
     args: &[String],
     deadline: Duration,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), WindowsQsvProbeFailure> {
     let mut command = Command::new(ffmpeg_path);
     command
         .args(args)
@@ -19142,23 +19521,27 @@ async fn run_windows_qsv_probe(
         // Dropping the timed-out future kills and reaps the owned child.
         .kill_on_drop(true);
     match timeout(deadline, command.output()).await {
-        Err(_) => Err(format!(
+        Err(_) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
             "the encoder did not answer within {} s",
             deadline.as_secs()
-        )),
-        Ok(Err(error)) => Err(format!("FFmpeg could not start: {error}")),
-        Ok(Ok(output)) if output.status.success() => Ok(()),
-        Ok(Ok(output)) => Err(bounded_stream_output_topology_fallback_reason(&format!(
-            "{}: {}",
-            match output.status.code() {
-                Some(code) => format!("exit code {code}"),
-                None => "terminated".to_string(),
-            },
-            String::from_utf8_lossy(&output.stderr)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
         ))),
+        Ok(Err(error)) => Err(WindowsQsvProbeFailure::NoAnswer(format!(
+            "FFmpeg could not start: {error}"
+        ))),
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => Err(WindowsQsvProbeFailure::Rejected(
+            bounded_stream_output_topology_fallback_reason(&format!(
+                "{}: {}",
+                match output.status.code() {
+                    Some(code) => format!("exit code {code}"),
+                    None => "terminated".to_string(),
+                },
+                String::from_utf8_lossy(&output.stderr)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+        )),
     }
 }
 
@@ -19173,34 +19556,46 @@ const WINDOWS_QSV_LADDER: [FfmpegH264Platform; 2] = [
 #[cfg(any(test, target_os = "windows"))]
 async fn walk_windows_qsv_ladder<Probe, Outcome>(
     mut probe: Probe,
-) -> std::result::Result<FfmpegH264Platform, String>
+) -> std::result::Result<FfmpegH264Platform, WindowsQsvProbeFailure>
 where
     Probe: FnMut(FfmpegH264Platform) -> Outcome,
-    Outcome: std::future::Future<Output = std::result::Result<(), String>>,
+    Outcome: std::future::Future<Output = std::result::Result<(), WindowsQsvProbeFailure>>,
 {
     let mut rejections = Vec::new();
+    let mut unanswered = false;
     for platform in WINDOWS_QSV_LADDER {
         match probe(platform).await {
             Ok(()) => return Ok(platform),
-            Err(reason) => rejections.push(format!(
-                "{}: {reason}",
-                if platform == FfmpegH264Platform::WindowsQsv {
-                    "default"
-                } else {
-                    "low-power off"
-                }
-            )),
+            Err(failure) => {
+                unanswered |= matches!(failure, WindowsQsvProbeFailure::NoAnswer(_));
+                rejections.push(format!(
+                    "{}: {}",
+                    if platform == FfmpegH264Platform::WindowsQsv {
+                        "default"
+                    } else {
+                        "low-power off"
+                    },
+                    failure.reason()
+                ));
+            }
         }
     }
-    Err(rejections.join("; "))
+    let reason = rejections.join("; ");
+    // The step that never answered may be the one that works.
+    Err(if unanswered {
+        WindowsQsvProbeFailure::NoAnswer(reason)
+    } else {
+        WindowsQsvProbeFailure::Rejected(reason)
+    })
 }
 
 /// One Quick Sync decision per backend lifetime per FFmpeg binary, adapter +
 /// driver and profile: the topology probe RPC and session start both resolve
-/// through here, and a rejecting PC must not pay for the ladder twice.
+/// through here, and a rejecting PC must not pay for the ladder twice. Only
+/// the background recheck asks again, after a check that got no answer.
 #[cfg(target_os = "windows")]
 static WINDOWS_QSV_DECISIONS: std::sync::OnceLock<
-    StdMutex<std::collections::HashMap<String, std::result::Result<FfmpegH264Platform, String>>>,
+    StdMutex<std::collections::HashMap<String, WindowsQsvVerdict>>,
 > = std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
@@ -19222,42 +19617,66 @@ async fn windows_qsv_verdict(
         .lock()
         .ok()
         .and_then(|cache| cache.get(&key).cloned());
-    let resolved = match cached {
-        Some(resolved) => resolved,
-        None => {
-            let started = Instant::now();
-            let resolved =
-                walk_windows_qsv_ladder(|platform| {
-                    let args = windows_qsv_probe_args(video, platform);
-                    async move {
-                        run_windows_qsv_probe(ffmpeg_path, &args, WINDOWS_QSV_PROBE_TIMEOUT).await
-                    }
-                })
-                .await;
-            tracing::info!(
-                "Quick Sync probe for {}x{}@{} {}kbps finished in {}ms: {}",
-                video.width,
-                video.height,
-                video.fps,
-                video.bitrate_kbps,
-                started.elapsed().as_millis(),
-                match &resolved {
-                    Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
-                        "passed with low-power off".to_string(),
-                    Ok(_) => "passed".to_string(),
-                    Err(reason) => format!("rejected ({reason})"),
-                }
-            );
-            if let Ok(mut cache) = decisions.lock() {
-                cache.insert(key, resolved.clone());
-            }
-            resolved
-        }
-    };
-    match resolved {
-        Ok(platform) => WindowsQsvVerdict::Passed(platform),
-        Err(reason) => WindowsQsvVerdict::Rejected(reason),
+    match cached {
+        Some(verdict) => verdict,
+        None => ask_windows_quick_sync(ffmpeg_path, video, graphics_adapter_driver_identity).await,
     }
+}
+
+/// Really asks Quick Sync, and remembers what it said.
+#[cfg(target_os = "windows")]
+async fn ask_windows_quick_sync(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    graphics_adapter_driver_identity: &str,
+) -> WindowsQsvVerdict {
+    let probe_key = windows_media_foundation_probe_key(ffmpeg_path, video);
+    let key = format!("{probe_key:?}|{graphics_adapter_driver_identity}");
+    let started = Instant::now();
+    let resolved = walk_windows_qsv_ladder(|platform| {
+        let args = windows_qsv_probe_args(video, platform);
+        async move { run_windows_qsv_probe(ffmpeg_path, &args, WINDOWS_QSV_PROBE_TIMEOUT).await }
+    })
+    .await;
+    tracing::info!(
+        "Quick Sync probe for {}x{}@{} {}kbps finished in {}ms: {}",
+        video.width,
+        video.height,
+        video.fps,
+        video.bitrate_kbps,
+        started.elapsed().as_millis(),
+        match &resolved {
+            Ok(FfmpegH264Platform::WindowsQsvStandardPower) =>
+                "passed with low-power off".to_string(),
+            Ok(_) => "passed".to_string(),
+            Err(WindowsQsvProbeFailure::Rejected(reason)) => format!("rejected ({reason})"),
+            Err(WindowsQsvProbeFailure::NoAnswer(reason)) => format!("no answer ({reason})"),
+        }
+    );
+    note_windows_encoder_answer(
+        &windows_encoder_check(
+            CheckedEncoder::QuickSync,
+            ffmpeg_path,
+            video,
+            graphics_adapter_driver_identity,
+        ),
+        if matches!(resolved, Err(WindowsQsvProbeFailure::NoAnswer(_))) {
+            EncoderAnswer::Unclear
+        } else {
+            EncoderAnswer::Clear
+        },
+    );
+    let verdict = match resolved {
+        Ok(platform) => WindowsQsvVerdict::Passed(platform),
+        Err(failure) => WindowsQsvVerdict::Rejected(failure.reason().to_string()),
+    };
+    if let Ok(mut cache) = WINDOWS_QSV_DECISIONS
+        .get_or_init(|| StdMutex::new(Default::default()))
+        .lock()
+    {
+        cache.insert(key, verdict.clone());
+    }
+    verdict
 }
 
 /// The real-args VAAPI probe (Plan 052): the session's own H.264 arguments
@@ -19281,7 +19700,7 @@ fn linux_vaapi_probe_args(device: &Path, profile: LinuxVaapiArgProfile) -> Vec<S
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn select_linux_h264_encoder(
+pub(crate) fn select_linux_h264_encoder(
     preference: LinuxH264EncoderPreference,
     accepted_device: Option<(PathBuf, LinuxVaapiArgProfile)>,
     rejection_reason: Option<String>,
@@ -19800,7 +20219,7 @@ fn append_h264_encoding_args_for_platform_preserving_input_timestamps(
     args.extend(["-fps_mode".to_string(), "vfr".to_string()]);
 }
 
-fn append_h264_device_args(
+pub(crate) fn append_h264_device_args(
     args: &mut Vec<String>,
     encoder: &ResolvedFfmpegH264Encoder,
 ) -> Result<()> {
@@ -19815,7 +20234,7 @@ fn append_h264_device_args(
     Ok(())
 }
 
-fn append_h264_encoding_args_for_platform(
+pub(crate) fn append_h264_encoding_args_for_platform(
     args: &mut Vec<String>,
     video: &VideoSettings,
     platform: FfmpegH264Platform,
@@ -20233,7 +20652,7 @@ async fn prepare_source_iso_selected_capture(
             } else {
                 // #1631: wait for the outcome; on Windows the public start
                 // replies while a DirectShow camera is still opening.
-                crate::preview_camera::start_preview_camera_and_wait(
+                crate::preview_camera::reopen_preview_camera_and_wait(
                     state.clone(),
                     crate::protocol::PreviewCameraStartParams {
                         sources: params.sources.clone(),
@@ -20245,7 +20664,12 @@ async fn prepare_source_iso_selected_capture(
                 .await
             }
         },
-        ensure_selected_preview_screen_live(state, params, ffmpeg_path)
+        async {
+            if !crate::source_iso::names_screen(&params.sources) {
+                return None;
+            }
+            Some(ensure_selected_preview_screen_live(state, params, ffmpeg_path).await)
+        }
     );
     // Plan 219 S2: the streamer reads the refusal verbatim, so it carries the
     // capture's own sentence (or a plain fallback) and never a state enum or
@@ -20262,7 +20686,9 @@ async fn prepare_source_iso_selected_capture(
             source_iso_capture_refusal(SourceIsoRefusalRole::Camera, camera.message.as_deref())
         );
     }
-    if !matches!(screen.state, crate::protocol::PreviewScreenState::Live) {
+    if let Some(screen) = screen
+        && !matches!(screen.state, crate::protocol::PreviewScreenState::Live)
+    {
         tracing::warn!(
             state = ?screen.state,
             screen_id = ?params.sources.screen_id,
@@ -20782,13 +21208,15 @@ fn windows_bridge_envelope_refusal(
 
 /// Plan 157 / #1631: the bridge outputs whose timestamped MPEG-TS the ISO
 /// muxers can stream-copy: VideoToolbox on macOS, Media Foundation on
-/// Windows. Raw YUV (Linux, or a Windows software fallback) cannot carry them.
+/// Windows. A Windows software fallback's raw YUV cannot carry them. On Linux
+/// each file encodes its own raw YUV (plan 279 M12).
 fn source_iso_video_output_supported(video_output: EncoderBridgeVideoOutput) -> bool {
-    matches!(
-        video_output,
+    match video_output {
         EncoderBridgeVideoOutput::VideoToolboxH264MpegTs
-            | EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
-    )
+        | EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs => true,
+        EncoderBridgeVideoOutput::RawYuv420p => cfg!(target_os = "linux"),
+        EncoderBridgeVideoOutput::VideoToolboxH264AnnexB => false,
+    }
 }
 
 /// The video output the encoder bridge is asked for, or the raw legacy
@@ -20967,7 +21395,33 @@ async fn recording_compositor_target_fps(_state: &AppState, video: &VideoSetting
     recording_fps
 }
 
+#[cfg(all(test, unix, not(target_os = "macos")))]
+std::thread_local! {
+    static TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+struct TestForceLegacyEncoderBridgeGuard(bool);
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+impl Drop for TestForceLegacyEncoderBridgeGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED.with(|slot| slot.set(self.0));
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+fn force_legacy_encoder_bridge_for_test() -> TestForceLegacyEncoderBridgeGuard {
+    let previous = TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED.with(|slot| slot.replace(true));
+    TestForceLegacyEncoderBridgeGuard(previous)
+}
+
 fn compositor_encoder_bridge_disabled(record_enabled: bool, stream_enabled: bool) -> bool {
+    #[cfg(all(test, unix, not(target_os = "macos")))]
+    if TEST_FORCE_LEGACY_ENCODER_BRIDGE_DISABLED.with(std::cell::Cell::get) {
+        return true;
+    }
     if encoder_bridge_disabled_setting(std::env::var("VIDEORC_ENCODER_BRIDGE").ok().as_deref()) {
         return true;
     }
@@ -21859,6 +22313,36 @@ fn select_windows_recordable_video(
     }
 }
 
+/// Moves a remembered canvas up to `works` when the hardware encoder now
+/// takes that rung of `requested` and the canvas was picked smaller, or for
+/// the software encoder.
+#[cfg(any(test, target_os = "windows"))]
+fn step_up_recordable_video(
+    requested: &VideoSettings,
+    selected: &mut WindowsRecordableVideo,
+    works: &VideoSettings,
+) {
+    let rungs = windows_recordable_video_rungs(requested);
+    let Some(better) = rungs.iter().position(|rung| rung == works) else {
+        return;
+    };
+    let is_better = match selected.reason {
+        // The requested canvas itself: nothing to gain.
+        None => false,
+        Some(WindowsRecordableVideoReason::SoftwareCap) => true,
+        Some(WindowsRecordableVideoReason::HardwareStepDown) => rungs
+            .iter()
+            .position(|rung| *rung == selected.video)
+            .is_none_or(|current| better < current),
+    };
+    if is_better {
+        *selected = WindowsRecordableVideo {
+            video: works.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+    }
+}
+
 #[cfg(any(test, target_os = "windows"))]
 fn windows_recordable_video_health_message(
     requested: &VideoSettings,
@@ -22292,12 +22776,43 @@ impl MediaFoundationProbeRejections {
 #[cfg(target_os = "windows")]
 const WINDOWS_MF_HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Probe threads that outlived their deadline and are still inside the
-/// driver. They cannot be cancelled, so new probes are refused while one is
-/// stuck instead of stacking another blocked thread per click.
 #[cfg(target_os = "windows")]
-static WINDOWS_MF_WEDGED_PROBES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static WINDOWS_MF_PROBES: BlockingProbes = BlockingProbes::new();
+
+/// Probe threads nobody waits for any more.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug)]
+struct BlockingProbes {
+    /// Outlived their deadline and are still inside the driver. They cannot
+    /// be cancelled, so new probes are refused while one is stuck instead of
+    /// stacking another blocked thread per click.
+    wedged: std::sync::atomic::AtomicUsize,
+    /// Their caller was dropped (a performance check that makes way for a
+    /// recording). They were told to stop and end at their next frame.
+    cut_off: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl BlockingProbes {
+    const fn new() -> Self {
+        Self {
+            wedged: std::sync::atomic::AtomicUsize::new(0),
+            cut_off: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Whether an encoder check whose caller was dropped is still in the driver.
+pub(crate) fn cut_off_encoder_check_runs() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        WINDOWS_MF_PROBES.cut_off.load(Ordering::Acquire) > 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[cfg(any(test, target_os = "windows"))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -22311,43 +22826,103 @@ enum BlockingProbeOutcome<T> {
     Panicked(String),
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_RUNNING: u8 = 0;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_FINISHED: u8 = 1;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_ABANDONED: u8 = 2;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_CUT_OFF: u8 = 3;
+
+/// Tells the probe to stop, and counts its thread until it returns, when the
+/// caller is dropped before it has an answer.
+#[cfg(any(test, target_os = "windows"))]
+struct CutOffProbe {
+    probes: &'static BlockingProbes,
+    stop: Arc<AtomicBool>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    answered: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl Drop for CutOffProbe {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        self.stop.store(true, Ordering::Release);
+        self.probes.cut_off.fetch_add(1, Ordering::AcqRel);
+        if self
+            .phase
+            .compare_exchange(
+                PROBE_RUNNING,
+                PROBE_CUT_OFF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Runs a blocking probe on the blocking pool with a deadline it cannot
-/// overrun from the caller's point of view. `wedged` counts abandoned probes
-/// until their thread finally returns.
+/// overrun from the caller's point of view. `probes` counts the ones nobody
+/// waits for any more until their thread finally returns; `stop` is what
+/// `probe` looks at.
 #[cfg(any(test, target_os = "windows"))]
 async fn blocking_probe_with_deadline<T, Probe>(
-    wedged: &'static std::sync::atomic::AtomicUsize,
+    probes: &'static BlockingProbes,
     deadline: Duration,
+    stop: Arc<AtomicBool>,
     probe: Probe,
 ) -> BlockingProbeOutcome<T>
 where
     T: Send + 'static,
     Probe: FnOnce() -> T + Send + 'static,
 {
-    const RUNNING: u8 = 0;
-    const FINISHED: u8 = 1;
-    const ABANDONED: u8 = 2;
-    if wedged.load(Ordering::Acquire) > 0 {
+    if probes.wedged.load(Ordering::Acquire) > 0 {
         return BlockingProbeOutcome::Refused;
     }
-    let phase = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(PROBE_RUNNING));
     let probe_phase = phase.clone();
     let task = tokio::task::spawn_blocking(move || {
         let result = probe();
-        if probe_phase.swap(FINISHED, Ordering::AcqRel) == ABANDONED {
-            wedged.fetch_sub(1, Ordering::AcqRel);
+        match probe_phase.swap(PROBE_FINISHED, Ordering::AcqRel) {
+            PROBE_ABANDONED => {
+                probes.wedged.fetch_sub(1, Ordering::AcqRel);
+            }
+            PROBE_CUT_OFF => {
+                probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
         }
         result
     });
-    match timeout(deadline, task).await {
+    let mut cut_off = CutOffProbe {
+        probes,
+        stop,
+        phase: phase.clone(),
+        answered: false,
+    };
+    let answer = timeout(deadline, task).await;
+    cut_off.answered = true;
+    match answer {
         Ok(Ok(result)) => BlockingProbeOutcome::Finished(result),
         Ok(Err(error)) => BlockingProbeOutcome::Panicked(error.to_string()),
         Err(_) => {
             if phase
-                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    PROBE_RUNNING,
+                    PROBE_ABANDONED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                wedged.fetch_add(1, Ordering::AcqRel);
+                probes.wedged.fetch_add(1, Ordering::AcqRel);
             }
             BlockingProbeOutcome::TimedOut
         }
@@ -22361,9 +22936,8 @@ static WINDOWS_MF_PROBE_REJECTIONS: std::sync::OnceLock<StdMutex<MediaFoundation
 /// Plan 195 S5: Media Foundation rejections remembered across app runs
 /// (`windows_mf_rejections`), so a PC whose MFT rejects everything stops
 /// paying seconds of probes on the first start of every run. Loaded once at
-/// backend start; written through on every real rejection. A probe that
-/// timed out or was refused behind a wedged driver is NOT stored: a reboot
-/// may clear that, and the process-lifetime cache above already covers it.
+/// backend start; written through on every real rejection, and on every slow
+/// answer with how often it came in a row (`windows_encoder_recheck`).
 #[cfg(target_os = "windows")]
 struct WindowsMfRejectionStore {
     database: Database,
@@ -22453,6 +23027,7 @@ pub(crate) fn load_windows_mf_rejection_store(database: &Database) {
         remembered = adopted.entries.len(),
         "Media Foundation rejection store loaded"
     );
+    resume_windows_encoder_rechecks(&adopted);
     if WINDOWS_MF_PERSISTED_REJECTIONS
         .set(WindowsMfRejectionStore {
             database: database.clone(),
@@ -22482,6 +23057,20 @@ fn remember_mf_rejection(
     key: crate::windows_mf_rejections::RejectionKey,
     graphics_adapter_driver_identity: &str,
     reason: &str,
+    slow_in_a_row: u32,
+) {
+    change_mf_rejection_store(graphics_adapter_driver_identity, |store| {
+        store.remember_slow(key, reason, slow_in_a_row, Utc::now());
+        true
+    });
+}
+
+/// Applies `change` to the stored rejections of this driver and saves them
+/// when it says they changed.
+#[cfg(target_os = "windows")]
+fn change_mf_rejection_store(
+    graphics_adapter_driver_identity: &str,
+    change: impl FnOnce(&mut crate::windows_mf_rejections::StoredRejections) -> bool,
 ) {
     let Some(handle) = WINDOWS_MF_PERSISTED_REJECTIONS.get() else {
         return;
@@ -22490,10 +23079,9 @@ fn remember_mf_rejection(
         let Ok(mut store) = handle.store.lock() else {
             return;
         };
-        if store.driver_identity != graphics_adapter_driver_identity {
+        if store.driver_identity != graphics_adapter_driver_identity || !change(&mut store) {
             return;
         }
-        store.remember(key, reason, Utc::now());
         store.clone()
     };
     if let Err(error) = handle
@@ -22502,6 +23090,225 @@ fn remember_mf_rejection(
     {
         tracing::warn!("Could not save the remembered Media Foundation rejections: {error:#}");
     }
+}
+
+#[cfg(target_os = "windows")]
+static WINDOWS_ENCODER_RECHECKS: std::sync::OnceLock<StdMutex<EncoderRechecks>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn windows_encoder_check(
+    encoder: CheckedEncoder,
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    graphics_adapter_driver_identity: &str,
+) -> EncoderCheck {
+    EncoderCheck {
+        encoder,
+        adapter_driver: graphics_adapter_driver_identity.to_string(),
+        preference: windows_h264_encoder_preference_label(windows_h264_encoder_preference().0)
+            .to_string(),
+        ffmpeg_path: ffmpeg_path.to_string(),
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        bitrate_kbps: video.bitrate_kbps,
+    }
+}
+
+/// Notes a real answer for the background recheck; returns the unclear ones
+/// in a row.
+#[cfg(target_os = "windows")]
+fn note_windows_encoder_answer(check: &EncoderCheck, answer: EncoderAnswer) -> u32 {
+    let in_a_row = WINDOWS_ENCODER_RECHECKS
+        .get_or_init(Default::default)
+        .lock()
+        .map_or(1, |mut rechecks| rechecks.note(check, answer, Utc::now()));
+    if in_a_row > 0 {
+        tracing::warn!(
+            in_a_row,
+            "The GPU encoder check for {}x{}@{} had no clear answer; it is asked again in the background after {} minutes",
+            check.width,
+            check.height,
+            check.fps,
+            crate::windows_encoder_recheck::pause_after(in_a_row).as_secs() / 60
+        );
+    }
+    in_a_row
+}
+
+/// Goes on with the slow answers an earlier app run stored.
+#[cfg(target_os = "windows")]
+fn resume_windows_encoder_rechecks(store: &crate::windows_mf_rejections::StoredRejections) {
+    let ffmpeg_path = resolve_ffmpeg_path(None);
+    let Ok(mut rechecks) = WINDOWS_ENCODER_RECHECKS
+        .get_or_init(Default::default)
+        .lock()
+    else {
+        return;
+    };
+    for (key, asked_at, in_a_row) in store.slow_answers() {
+        let Some(role) = [
+            EncoderOutputTopologyProbeRole::Shared,
+            EncoderOutputTopologyProbeRole::Recording,
+            EncoderOutputTopologyProbeRole::Stream,
+        ]
+        .into_iter()
+        .find(|role| role.capability_label() == key.topology) else {
+            continue;
+        };
+        rechecks.resume(
+            EncoderCheck {
+                encoder: CheckedEncoder::MediaFoundation(role.capability_label()),
+                adapter_driver: store.driver_identity.clone(),
+                preference: key.encoder_preference.clone(),
+                ffmpeg_path: ffmpeg_path.clone(),
+                width: key.width,
+                height: key.height,
+                fps: key.fps,
+                bitrate_kbps: key.bitrate_kbps,
+            },
+            asked_at,
+            in_a_row,
+        );
+    }
+}
+
+/// Whether the encoder may be asked in the background: no recording or
+/// stream starts, runs or ends, and no performance check measures. The Clips
+/// buffer alone does not forbid it: with Clips on it runs whenever the app is
+/// open, and the encoder would never be asked again.
+#[cfg(any(test, target_os = "windows"))]
+async fn encoder_is_idle(state: &AppState) -> bool {
+    let clips_buffer_only = state
+        .recording
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|active| active.replay_only);
+    (clips_buffer_only || state.capture_interruption.capture_admission_is_idle())
+        && !state.performance_check.is_running()
+}
+
+/// The background recheck (`windows_encoder_recheck`): the only place that
+/// asks an encoder again after an unclear answer.
+#[cfg(target_os = "windows")]
+pub(crate) fn spawn_windows_encoder_rechecks(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        // The last check's stop flag. Its encoder thread holds it until it
+        // ends, also after the check was dropped or ran out of time: a thread
+        // stuck in the driver never gets a second one beside it.
+        let mut last_stop = std::sync::Weak::<std::sync::atomic::AtomicBool>::new();
+        loop {
+            tokio::time::sleep(crate::windows_encoder_recheck::LOOK_EVERY).await;
+            if last_stop.strong_count() > 0 {
+                continue;
+            }
+            let identity = graphics_adapter_driver_identity();
+            let preference =
+                windows_h264_encoder_preference_label(windows_h264_encoder_preference().0);
+            let due = WINDOWS_ENCODER_RECHECKS
+                .get_or_init(Default::default)
+                .lock()
+                .ok()
+                .and_then(|rechecks| {
+                    rechecks.next_due(Utc::now(), |check| {
+                        check.adapter_driver == identity && check.preference == preference
+                    })
+                });
+            let Some(check) = due else {
+                continue;
+            };
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            last_stop = Arc::downgrade(&stop);
+            let finished = crate::windows_encoder_recheck::ask_while_idle(
+                || encoder_is_idle(&state),
+                &stop,
+                ask_windows_encoder_again(&check, stop.clone()),
+            )
+            .await;
+            // `None`: a session runs or came in between, so it stays due.
+            if finished.is_some()
+                && let Some(rechecks) = WINDOWS_ENCODER_RECHECKS.get()
+                && let Ok(mut rechecks) = rechecks.lock()
+            {
+                rechecks.note_if_still_due(&check, Utc::now());
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+async fn ask_windows_encoder_again(check: &EncoderCheck, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let video = VideoSettings {
+        preset: VideoPreset::Custom,
+        width: check.width,
+        height: check.height,
+        fps: check.fps,
+        bitrate_kbps: check.bitrate_kbps,
+    };
+    let works = match check.encoder {
+        CheckedEncoder::MediaFoundation(topology) => ask_windows_native_encoded_bridge(
+            &check.ffmpeg_path,
+            &video,
+            topology,
+            &check.adapter_driver,
+            stop,
+        )
+        .await
+        .is_ok(),
+        CheckedEncoder::QuickSync => matches!(
+            ask_windows_quick_sync(&check.ffmpeg_path, &video, &check.adapter_driver).await,
+            WindowsQsvVerdict::Passed(_)
+        ),
+    };
+    if works {
+        use_encoder_for_remembered_canvases(check, &video);
+    }
+}
+
+/// A recording size picked without this encoder gets better now that it
+/// works, without the next Record asking anything.
+#[cfg(target_os = "windows")]
+fn use_encoder_for_remembered_canvases(check: &EncoderCheck, works: &VideoSettings) {
+    // A record-only session asks Media Foundation as the shared role.
+    if !matches!(
+        check.encoder,
+        CheckedEncoder::QuickSync | CheckedEncoder::MediaFoundation("shared")
+    ) {
+        return;
+    }
+    let Some(Ok(mut cache)) = WINDOWS_RECORDABLE_VIDEO_CACHE
+        .get()
+        .map(|cache| cache.lock())
+    else {
+        return;
+    };
+    let asked_as = format!("{}|h264={}|", check.adapter_driver, check.preference);
+    cache.retain(
+        |(host, ffmpeg_path, width, height, fps, bitrate_kbps), selected| {
+            if !host.starts_with(&asked_as) || *ffmpeg_path != check.ffmpeg_path {
+                return true;
+            }
+            let requested = VideoSettings {
+                preset: VideoPreset::Custom,
+                width: *width,
+                height: *height,
+                fps: *fps,
+                bitrate_kbps: *bitrate_kbps,
+            };
+            if requested == *works {
+                // Picked anew from the answer now in memory, with the preset the
+                // user has.
+                return false;
+            }
+            if check.encoder != CheckedEncoder::QuickSync {
+                step_up_recordable_video(&requested, selected, works);
+            }
+            true
+        },
+    );
 }
 
 #[cfg(target_os = "windows")]
@@ -22560,35 +23367,6 @@ async fn probe_windows_native_encoded_bridge(
     {
         return Ok(probe);
     }
-    let probe = probe_windows_native_encoded_bridge_uncached(
-        ffmpeg_path,
-        video,
-        topology,
-        graphics_adapter_driver_identity,
-    )
-    .await?;
-    if let Ok(mut cache) = successes.lock() {
-        cache.insert(success_key, probe.clone());
-    }
-    Ok(probe)
-}
-
-#[cfg(target_os = "windows")]
-async fn probe_windows_native_encoded_bridge_uncached(
-    ffmpeg_path: &str,
-    video: &VideoSettings,
-    topology: &'static str,
-    graphics_adapter_driver_identity: &str,
-) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
-    let config = MediaFoundationEncoderConfig {
-        width: video.width,
-        height: video.height,
-        fps: video.fps,
-        bitrate_kbps: video.bitrate_kbps,
-        low_latency: true,
-        // The probe walks the topology ladder itself (plan 065, B2).
-        input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology::Auto,
-    };
     let rejection_key = (
         graphics_adapter_driver_identity.to_string(),
         video.width,
@@ -22606,7 +23384,28 @@ async fn probe_windows_native_encoded_bridge_uncached(
         bail!("{reason} (remembered from an earlier probe)");
     }
     // Plan 195 S5: a rejection remembered from an earlier app run.
-    let remembered_key = crate::windows_mf_rejections::RejectionKey {
+    if let Some(reason) = remembered_mf_rejection(
+        &windows_mf_rejection_key(video, topology),
+        graphics_adapter_driver_identity,
+    ) {
+        bail!("{reason} (remembered from an earlier app run)");
+    }
+    ask_windows_native_encoded_bridge(
+        ffmpeg_path,
+        video,
+        topology,
+        graphics_adapter_driver_identity,
+        Arc::default(),
+    )
+    .await
+}
+
+#[cfg(target_os = "windows")]
+fn windows_mf_rejection_key(
+    video: &VideoSettings,
+    topology: &'static str,
+) -> crate::windows_mf_rejections::RejectionKey {
+    crate::windows_mf_rejections::RejectionKey {
         encoder_preference: windows_h264_encoder_preference_label(
             windows_h264_encoder_preference().0,
         )
@@ -22616,28 +23415,156 @@ async fn probe_windows_native_encoded_bridge_uncached(
         height: video.height,
         fps: video.fps,
         bitrate_kbps: video.bitrate_kbps,
-    };
-    if let Some(reason) = remembered_mf_rejection(&remembered_key, graphics_adapter_driver_identity)
-    {
-        bail!("{reason} (remembered from an earlier app run)");
     }
+}
+
+/// Really asks the encoder, and remembers what it said. `stop` ends the check
+/// early; a stopped check says nothing and nothing is remembered.
+#[cfg(target_os = "windows")]
+async fn ask_windows_native_encoded_bridge(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    topology: &'static str,
+    graphics_adapter_driver_identity: &str,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
+    let check = windows_encoder_check(
+        CheckedEncoder::MediaFoundation(topology),
+        ffmpeg_path,
+        video,
+        graphics_adapter_driver_identity,
+    );
+    let probe =
+        run_windows_native_encoded_check(ffmpeg_path, video, topology, &check, stop).await?;
+    note_windows_encoder_answer(
+        &check,
+        if probe.passed_after_slow_topology {
+            EncoderAnswer::Unclear
+        } else {
+            EncoderAnswer::Clear
+        },
+    );
+    if let Some(rejections) = WINDOWS_MF_PROBE_REJECTIONS.get()
+        && let Ok(mut cache) = rejections.lock()
+    {
+        cache.entries.remove(&(
+            graphics_adapter_driver_identity.to_string(),
+            video.width,
+            video.height,
+            video.fps,
+            video.bitrate_kbps,
+        ));
+    }
+    let remembered_key = windows_mf_rejection_key(video, topology);
+    change_mf_rejection_store(graphics_adapter_driver_identity, |store| {
+        store.forget(&remembered_key)
+    });
+    if let Ok(mut cache) = WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+        .get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        cache.insert(
+            (
+                graphics_adapter_driver_identity.to_string(),
+                ffmpeg_path.to_string(),
+                topology,
+                video.width,
+                video.height,
+                video.fps,
+                video.bitrate_kbps,
+            ),
+            probe.clone(),
+        );
+    }
+    Ok(probe)
+}
+
+/// One real check: the encoder, then FFmpeg copying what it made. Failures
+/// are remembered here, where what failed is still known. An encoder that
+/// already passed in this app run keeps that answer: it is only asked again
+/// for a better one, and a bad moment must not be stored against it.
+#[cfg(target_os = "windows")]
+async fn run_windows_native_encoded_check(
+    ffmpeg_path: &str,
+    video: &VideoSettings,
+    topology: &'static str,
+    check: &EncoderCheck,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<crate::windows_media_foundation_encoder::MediaFoundationProbe> {
+    use crate::windows_mf_rejections::{FailureMemory, failure_memory};
+    let graphics_adapter_driver_identity = check.adapter_driver.as_str();
+    let config = MediaFoundationEncoderConfig {
+        width: video.width,
+        height: video.height,
+        fps: video.fps,
+        bitrate_kbps: video.bitrate_kbps,
+        low_latency: true,
+        // The probe walks the topology ladder itself (plan 065, B2).
+        input_topology: crate::windows_d3d11_encoder_contract::MediaFoundationInputTopology::Auto,
+    };
+    let rejection_key = (
+        graphics_adapter_driver_identity.to_string(),
+        video.width,
+        video.height,
+        video.fps,
+        video.bitrate_kbps,
+    );
+    let remembered_key = windows_mf_rejection_key(video, topology);
+    let rejections = WINDOWS_MF_PROBE_REJECTIONS
+        .get_or_init(|| StdMutex::new(MediaFoundationProbeRejections::default()));
+    // Looked up when a failure is written: a session may have passed since.
+    let has_passed = || {
+        WINDOWS_NATIVE_ENCODED_PROBE_SUCCESSES
+            .get()
+            .and_then(|successes| successes.lock().ok())
+            .is_some_and(|cache| {
+                cache.contains_key(&(
+                    graphics_adapter_driver_identity.to_string(),
+                    ffmpeg_path.to_string(),
+                    topology,
+                    video.width,
+                    video.height,
+                    video.fps,
+                    video.bitrate_kbps,
+                ))
+            })
+    };
+    let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
-        &WINDOWS_MF_WEDGED_PROBES,
+        &WINDOWS_MF_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
-        move || probe_hardware_encoder(config),
+        stop.clone(),
+        move || probe_hardware_encoder(config, &stop),
     )
     .await
     {
         BlockingProbeOutcome::Finished(Ok(probe)) => probe,
         BlockingProbeOutcome::Finished(Err(error)) => {
+            if stopped.load(Ordering::Acquire) {
+                return Err(error);
+            }
             let reason = format!("{error:#}");
             // A GPU with every encoder session taken can encode this profile
             // once one frees up; remembering it would downgrade it for a week.
-            if !crate::windows_mf_rejections::is_encoder_session_exhaustion(&reason) {
+            let memory = failure_memory(&reason);
+            let in_a_row = note_windows_encoder_answer(
+                check,
+                if memory == FailureMemory::Week {
+                    EncoderAnswer::Clear
+                } else {
+                    EncoderAnswer::Unclear
+                },
+            );
+            if memory != FailureMemory::None && !has_passed() {
                 if let Ok(mut cache) = rejections.lock() {
                     cache.insert(rejection_key, reason.clone(), Instant::now());
                 }
-                remember_mf_rejection(remembered_key, graphics_adapter_driver_identity, &reason);
+                remember_mf_rejection(
+                    remembered_key,
+                    graphics_adapter_driver_identity,
+                    &reason,
+                    in_a_row,
+                );
             }
             return Err(error);
         }
@@ -22657,8 +23584,17 @@ async fn probe_windows_native_encoded_bridge_uncached(
                     .to_string()
             };
             tracing::warn!("{reason}");
-            if let Ok(mut cache) = rejections.lock() {
-                cache.insert(rejection_key, reason.clone(), Instant::now());
+            let in_a_row = note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+            if !has_passed() {
+                if let Ok(mut cache) = rejections.lock() {
+                    cache.insert(rejection_key, reason.clone(), Instant::now());
+                }
+                remember_mf_rejection(
+                    remembered_key,
+                    graphics_adapter_driver_identity,
+                    &reason,
+                    in_a_row,
+                );
             }
             bail!("{reason}");
         }
@@ -22726,6 +23662,9 @@ async fn probe_windows_native_encoded_bridge_uncached(
         .kill_on_drop(true);
     let mut child = command
         .spawn()
+        .inspect_err(|_| {
+            note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+        })
         .context("native encoded bridge probe could not start FFmpeg")?;
     let mut stdin = child
         .stdin
@@ -22742,6 +23681,9 @@ async fn probe_windows_native_encoded_bridge_uncached(
         child.wait_with_output(),
     )
     .await
+    .inspect_err(|_| {
+        note_windows_encoder_answer(check, EncoderAnswer::Unclear);
+    })
     .context("native encoded bridge copy-topology probe timed out")??;
     let outcome = ensure_probe_status(output.status, &output.stderr)
         .err()
@@ -22849,7 +23791,12 @@ fn windows_d3d11_display_camera_layout(layout: &LayoutPreset) -> Option<bool> {
         | LayoutPreset::VerticalCameraBottom
         | LayoutPreset::VerticalSplit
         | LayoutPreset::VerticalScreenCamera => Some(true),
-        LayoutPreset::CameraOnly | LayoutPreset::VerticalCameraOnly => None,
+        LayoutPreset::CameraOnly
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => None,
     }
 }
 
@@ -24814,18 +25761,26 @@ const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const LAST_SESSION_STILL_FINISHING: &str =
     "The last session is still finishing. Try again in a moment.";
 const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
+const PERFORMANCE_CHECK_STILL_ENDING: &str =
+    "The performance check is still ending. Try again in a moment.";
 
 /// How long the database may stay taken before a start counts it as held up:
 /// longer than any ordinary query, far shorter than a disk that stalls.
 const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
 
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session, or for Clips to come up first. The app asks this before it
-/// sends Record or Go Live, because a start holds back every command that
-/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
-/// answers. Only reads, and never waits for the disk itself.
+/// last session, for Clips to come up first, or for the performance check to
+/// end. The app asks this before it sends Record or Go Live, because a start
+/// holds back every command that arrives behind it (Hide screen, a takeover,
+/// a mute, its own Stop) until it answers. Never waits for the disk itself.
+///
+/// Only for a press (`start_pressed`) a running performance check is asked to
+/// end, and the start is not ready until it has. Left to `session.start`, the
+/// check went on through the app's wait and into its next rung, and Record
+/// met that one (2026-12-27). Any other caller only reads.
 pub(crate) async fn session_start_readiness(
     state: &AppState,
+    params: crate::protocol::SessionStartReadyParams,
 ) -> crate::protocol::SessionStartReadiness {
     let ending = match state.recording.lock().await.as_ref() {
         // Clips stopping: Record would wait for that stop to end.
@@ -24834,11 +25789,16 @@ pub(crate) async fn session_start_readiness(
     };
     // A start stores its Library row first, behind whatever holds the
     // database (the ended session's notes on a busy disk).
-    let message = if ending || database_is_held(state).await {
+    let message = if params.start_pressed && state.performance_check.makes_way() {
+        Some(PERFORMANCE_CHECK_STILL_ENDING)
+    } else if ending || database_is_held(state).await {
         Some(LAST_SESSION_STILL_FINISHING)
     } else if crate::replay_buffer::start_in_flight(state) {
         // The hand-over waits for that start to become its session.
         Some(CLIPS_STILL_STARTING)
+    } else if state.capture_interruption.session_is_starting() {
+        // A start that was cut off and is not gone yet.
+        Some(LAST_SESSION_STILL_FINISHING)
     } else {
         None
     };
@@ -26039,7 +26999,8 @@ fn ffmpeg_args_with_encoder_and_replay(
     if primary_output {
         args.extend(["-map".to_string(), "[v_main]".to_string()]);
         append_audio_output_args(&mut args, &input_layout);
-        append_h264_encoding_args_for_platform(
+        // `-r` would encode a repeat for every picture a slow computer missed.
+        append_h264_encoding_args_for_platform_preserving_input_timestamps(
             &mut args,
             &params.output.video,
             encoder.platform,
@@ -26085,7 +27046,7 @@ fn ffmpeg_args_with_encoder_and_replay(
 
     if let Some(replay) = replay {
         let mut encoder_args = Vec::new();
-        append_h264_encoding_args_for_platform(
+        append_h264_encoding_args_for_platform_preserving_input_timestamps(
             &mut encoder_args,
             &params.output.video,
             encoder.platform,
@@ -26206,10 +27167,22 @@ fn append_input_args(
     let mut audio_inputs = Vec::new();
 
     match capture.video {
-        VideoInput::MacScreen { index } | VideoInput::MacCamera { index } => {
-            // The cursor is only meaningful for screen capture, never the camera.
-            let capture_cursor = matches!(capture.video, VideoInput::MacScreen { .. });
-            append_avfoundation_video_input(args, index, video.fps, capture_cursor);
+        VideoInput::MacScreen { index } => {
+            append_avfoundation_video_input(args, index, video.fps, true);
+            next_input_index += 1;
+
+            if include_audio
+                && append_microphone_input(args, capture.microphone.as_ref(), &mut next_input_index)
+            {
+                audio_inputs.push(AudioInput {
+                    input_index: next_input_index - 1,
+                    track: microphone_audio_track(),
+                    channels: microphone_channels(capture.microphone.as_ref()),
+                });
+            }
+        }
+        VideoInput::MacCamera { ref device_name } => {
+            append_avfoundation_camera_input(args, device_name, video.fps);
             next_input_index += 1;
 
             if include_audio
@@ -26313,9 +27286,9 @@ fn append_input_args(
         }
     };
 
-    let camera_input_index = capture.camera_index.map(|camera_index| {
+    let camera_input_index = capture.camera_device_name.as_ref().map(|device_name| {
         let input_index = next_input_index;
-        append_avfoundation_video_input(args, camera_index, video.fps, false);
+        append_avfoundation_camera_input(args, device_name, video.fps);
         next_input_index += 1;
         input_index
     });
@@ -26413,7 +27386,10 @@ fn create_screen_overlay_fifo(path: &Path) -> Result<()> {
         .with_context(|| format!("Could not create Screen overlay FIFO {}", path.display()))
 }
 
-fn open_screen_overlay_fifo_writer(path: &Path, stop: &AtomicBool) -> io::Result<File> {
+fn open_screen_overlay_fifo_writer(
+    path: &Path,
+    stop: &AtomicBool,
+) -> io::Result<crate::fifo::WriteEnd> {
     crate::fifo::open_writer(
         path,
         stop,
@@ -27569,6 +28545,27 @@ fn recording_video_filter_for_encoder(
     }
 }
 
+/// The black canvas of a legacy scene, one for each picture of the captured
+/// input (FFmpeg's input 0), at that picture's time.
+///
+/// A `color` source ticks at the output rate by itself, and each tick is
+/// composed, converted and encoded. A computer that can't do that in time fell
+/// into a loop: FFmpeg read no screen meanwhile, then drew a repeat for every
+/// tick of the gap, so the next gap was longer. 20 s of recording at 4K 60 left
+/// 1 to 6 s of video (hosted Macs, 2026-12-24). Linux's raw bridge had the same
+/// loop (issue #984). Paced by the capture, a slow computer draws fewer
+/// pictures and the video keeps its length.
+///
+/// The captured picture itself is cut off: two of its pixels carry the canvas,
+/// two pixels to the left of what stays.
+fn scene_canvas_filter(input_layout: &InputLayout, width: u32, height: u32) -> String {
+    format!(
+        "[{}:v]setpts=PTS-STARTPTS,crop=2:2:0:0,format=rgba,pad={}:{height}:0:0:black,crop={width}:{height}:2:0,setsar=1",
+        input_layout.video_input_index,
+        width + 2
+    )
+}
+
 fn scene_video_filter(
     scene: &Scene,
     capture: &CaptureInputs,
@@ -27578,19 +28575,17 @@ fn scene_video_filter(
     let video = &params.output.video;
     let width = video.width.max(1);
     let height = video.height.max(1);
-    let fps = video.fps.max(1);
     let background = scene
         .background
         .as_ref()
         .filter(|background| !background.managed_asset_path.trim().is_empty());
+    let canvas = scene_canvas_filter(input_layout, width, height);
     let mut graph = match background {
         Some(background) => vec![
-            format!("color=c=black:s={width}x{height}:r={fps}[scene_canvas_base]"),
-            scene_background_canvas_filter(background, width, height, fps),
+            format!("{canvas}[scene_canvas_base]"),
+            scene_background_canvas_filter(background, width, height),
         ],
-        None => vec![format!(
-            "color=c=black:s={width}x{height}:r={fps}[scene_canvas0]"
-        )],
+        None => vec![format!("{canvas}[scene_canvas0]")],
     };
     let mut canvas_label = "scene_canvas0".to_string();
     let mut layer_index = 0usize;
@@ -27640,21 +28635,24 @@ fn scene_video_filter(
     if layer_index == 0 {
         graph.push("[scene_canvas0]null[v]".to_string());
     } else {
-        graph.push(format!("[{canvas_label}]fps={fps}[v]"));
+        // No `fps=` here: on a slow computer it would draw the missing
+        // pictures again, each at the full price of an encoded one.
+        graph.push(format!("[{canvas_label}]null[v]"));
     }
     graph.join(";")
 }
 
+/// Draws the picture once and keeps it (`repeatlast`): fitting it again for
+/// every tick cost more than all the rest of a 4K picture.
 fn scene_background_canvas_filter(
     background: &EffectiveSceneBackground,
     width: u32,
     height: u32,
-    fps: u32,
 ) -> String {
     let path = escape_filter_path(&background.managed_asset_path);
     let fit = scene_background_fit_filter(&background.fit, width, height);
     format!(
-        "movie=filename='{path}',loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB,{fit},format=rgba[scene_background];[scene_canvas_base][scene_background]overlay=x=0:y=0:shortest=0:repeatlast=1[scene_canvas0]"
+        "movie=filename='{path}',trim=end_frame=1,{fit},format=rgba[scene_background];[scene_canvas_base][scene_background]overlay=x=0:y=0:shortest=0:repeatlast=1[scene_canvas0]"
     )
 }
 
@@ -27733,6 +28731,13 @@ fn camera_look_filter(layout: &LayoutSettings) -> String {
     )
 }
 
+/// Mirror, right after the picture was cropped and fitted: a crop is of the
+/// camera's own picture and Mirror turns what is left, the order every other
+/// path draws in (`compositor::mirrored_origin`).
+fn camera_mirror_filter(layout: &LayoutSettings) -> &'static str {
+    if layout.camera_mirror { ",hflip" } else { "" }
+}
+
 fn scene_source_layer_filter(
     input_index: usize,
     layer_label: &str,
@@ -27742,8 +28747,8 @@ fn scene_source_layer_filter(
     height: u32,
     params: &StartSessionParams,
 ) -> String {
-    let mirror = if matches!(kind, SceneSourceKind::Camera) && params.layout.camera_mirror {
-        "hflip,"
+    let mirror = if matches!(kind, SceneSourceKind::Camera) {
+        camera_mirror_filter(&params.layout)
     } else {
         ""
     };
@@ -27773,7 +28778,7 @@ fn scene_source_layer_filter(
         String::new()
     };
     format!(
-        "[{input_index}:v]setpts=PTS-STARTPTS,{mirror}{chroma}{look}{crop}{fit}{shape}[{layer_label}]"
+        "[{input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}{crop}{fit}{mirror}{shape}[{layer_label}]"
     )
 }
 
@@ -27812,7 +28817,7 @@ fn camera_chroma_key_filter(layout: &LayoutSettings) -> String {
     } else {
         String::new()
     };
-    let edges = camera_chroma_key_edges_filter(layout);
+    let edges = camera_chroma_key_edges_filter(&spec.edges);
     format!(
         "chromakey=color=0x{r:02X}{g:02X}{b:02X}:similarity={similarity:.4}:blend={blend:.4}{despill}{edges},"
     )
@@ -27821,10 +28826,8 @@ fn camera_chroma_key_filter(layout: &LayoutSettings) -> String {
 /// Hide edges (plan 227 B) on the FFmpeg leg: one transparent box per hidden
 /// side, right after the key. `drawbox`'s `replace=1` writes the box's alpha
 /// (0) instead of blending, so the edge becomes see-through like the CPU,
-/// Metal and D3D11 paths. This leg mirrors with `hflip` BEFORE keying, so it
-/// takes the edges as the streamer sees them, not the mirror-resolved spec.
-fn camera_chroma_key_edges_filter(layout: &LayoutSettings) -> String {
-    let edges = crate::scene_geometry::camera_chroma_key_edges_as_seen(layout);
+/// Metal and D3D11 paths.
+fn camera_chroma_key_edges_filter(edges: &crate::scene_geometry::ChromaKeyEdges) -> String {
     let clear = "color=black@0:t=fill:replace=1";
     let mut filters = String::new();
     if edges.left > 0.0 {
@@ -27901,8 +28904,18 @@ fn scene_source_fit_filter(
             "scale={width}:{height}:force_original_aspect_ratio=decrease,format=rgba,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black@0"
         );
     }
+    // Position picks what stays of what Fill cuts, as `source_cover_pan` does.
+    let position = if matches!(kind, SceneSourceKind::Camera) {
+        format!(
+            ":x='{}':y='{}'",
+            crop_offset_expr(params.layout.camera_offset_x, "iw", "ow"),
+            crop_offset_expr(params.layout.camera_offset_y, "ih", "oh")
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},format=rgba"
+        "scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}{position},format=rgba"
     )
 }
 
@@ -27982,18 +28995,29 @@ fn idle_preview_scale_filter() -> String {
     )
 }
 
+/// The graph of a legacy session whose request carries no scene, which is
+/// every one without a background picture outside edit mode.
+///
+/// Every layout has one picture for each picture of the captured input 0, at
+/// its time, for the reason [`scene_canvas_filter`] gives: `fps=` or a `color`
+/// source would draw a repeat for every tick a slow computer missed.
 fn video_filter(
     camera_input_index: Option<usize>,
     params: &StartSessionParams,
     preview: bool,
 ) -> String {
-    if matches!(params.layout.layout_preset, LayoutPreset::CameraOnly) {
+    if matches!(
+        params.layout.layout_preset,
+        LayoutPreset::CameraOnly | LayoutPreset::DualSplit | LayoutPreset::CameraPip
+    ) {
         return camera_only_video_filter(params, preview);
     }
 
     if matches!(
         params.layout.layout_preset,
         LayoutPreset::VerticalCameraOnly
+            | LayoutPreset::VerticalDualSplit
+            | LayoutPreset::VerticalCameraPip
     ) {
         // Same full-frame camera as CameraOnly, but the portrait canvas is
         // FILLED (vertical fill law): the landscape `camera_fit` must not
@@ -28042,30 +29066,22 @@ fn video_filter(
         let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
 
         return format!(
-            "[0:v]setpts=PTS-STARTPTS,{base_scale},fps={}[base];{camera};[base][cam]overlay=x={x}:y={y}:format=auto{final_scale}[v]",
-            params.output.video.fps
+            "[0:v]setpts=PTS-STARTPTS,{base_scale}[base];{camera};[base][cam]overlay=x={x}:y={y}:format=auto{final_scale}[v]"
         );
     }
 
-    format!(
-        "[0:v]setpts=PTS-STARTPTS,{base_scale},fps={}[v]",
-        params.output.video.fps
-    )
+    format!("[0:v]setpts=PTS-STARTPTS,{base_scale}[v]")
 }
 
 fn camera_only_video_filter(params: &StartSessionParams, preview: bool) -> String {
     let video = &params.output.video;
-    let prefix = if params.layout.camera_mirror {
-        "[0:v]setpts=PTS-STARTPTS,hflip,"
-    } else {
-        "[0:v]setpts=PTS-STARTPTS,"
-    };
     // The camera fills the whole canvas as a rectangle, reusing the same
     // fit/fill/zoom/pan treatment as the overlay box so preview and output match.
     let frame = camera_frame_filter(video.width, video.height, &params.layout);
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
     let look = camera_look_filter(&params.layout);
-    format!("{prefix}{look}{frame},fps={}{final_scale}[v]", video.fps)
+    let mirror = camera_mirror_filter(&params.layout);
+    format!("[0:v]setpts=PTS-STARTPTS,{look}{frame}{mirror}{final_scale}[v]")
 }
 
 fn side_by_side_video_filter(
@@ -28077,36 +29093,29 @@ fn side_by_side_video_filter(
     let (screen_width, camera_width) =
         side_by_side_widths(params.layout.side_by_side_split, video.width);
     let height = video.height;
-    let fps = video.fps;
 
     // Each region covers its area (scale to fill + center crop) so the two halves
-    // tile the canvas with no black gap between them.
+    // tile the canvas with no black gap between them. The camera is laid on the
+    // screen's canvas instead of stacked beside it: a stack also ticks with the
+    // camera's pictures.
+    let (screen_x, camera_x) = match params.layout.side_by_side_camera_side {
+        SideBySideCameraSide::Right => (0, screen_width),
+        SideBySideCameraSide::Left => (camera_width, 0),
+    };
     let screen = format!(
-        "[0:v]setpts=PTS-STARTPTS,scale={screen_width}:{height}:force_original_aspect_ratio=increase,crop={screen_width}:{height},fps={fps},format=yuv420p[sbs_screen]"
+        "[0:v]setpts=PTS-STARTPTS,scale={screen_width}:{height}:force_original_aspect_ratio=increase,crop={screen_width}:{height},format=yuv420p,pad={}:{height}:{screen_x}:0:black",
+        video.width
     );
-    let camera = match camera_input_index {
-        Some(index) => {
-            let mirror = if params.layout.camera_mirror {
-                "hflip,"
-            } else {
-                ""
-            };
-            let frame = camera_frame_filter(camera_width, height, &params.layout);
-            let look = camera_look_filter(&params.layout);
-            format!(
-                "[{index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},fps={fps},format=yuv420p[sbs_camera]"
-            )
-        }
-        None => {
-            format!("color=c=black:s={camera_width}x{height}:r={fps},format=yuv420p[sbs_camera]")
-        }
-    };
-    let (left, right) = match params.layout.side_by_side_camera_side {
-        SideBySideCameraSide::Right => ("sbs_screen", "sbs_camera"),
-        SideBySideCameraSide::Left => ("sbs_camera", "sbs_screen"),
-    };
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
-    format!("{screen};{camera};[{left}][{right}]hstack=inputs=2{final_scale}[v]")
+    let Some(index) = camera_input_index else {
+        return format!("{screen}{final_scale}[v]");
+    };
+    let mirror = camera_mirror_filter(&params.layout);
+    let frame = camera_frame_filter(camera_width, height, &params.layout);
+    let look = camera_look_filter(&params.layout);
+    format!(
+        "{screen}[sbs_screen];[{index}:v]setpts=PTS-STARTPTS,{look}{frame}{mirror},format=yuv420p[sbs_camera];[sbs_screen][sbs_camera]overlay=x={camera_x}:y=0{final_scale}[v]"
+    )
 }
 
 /// Band geometry for a stacked vertical preset on the legacy FFmpeg path —
@@ -28140,7 +29149,11 @@ fn vertical_stack_filter_bands(preset: &LayoutPreset) -> Option<VerticalStackFil
         | LayoutPreset::SideBySide
         | LayoutPreset::VerticalScreenCamera
         | LayoutPreset::VerticalScreenOnly
-        | LayoutPreset::VerticalCameraOnly => None,
+        | LayoutPreset::VerticalCameraOnly
+        | LayoutPreset::DualSplit
+        | LayoutPreset::CameraPip
+        | LayoutPreset::VerticalDualSplit
+        | LayoutPreset::VerticalCameraPip => None,
     }
 }
 
@@ -28159,8 +29172,7 @@ fn vertical_video_filter(
     bands: &VerticalStackFilterBands,
 ) -> String {
     let video = &params.output.video;
-    let width = video.width;
-    let fps = video.fps;
+    let (width, height) = (video.width, video.height);
     let final_scale = if preview { ",scale=w=960:h=-2" } else { "" };
 
     // One active source covers the WHOLE canvas (full-canvas fill plan,
@@ -28174,7 +29186,7 @@ fn vertical_video_filter(
         } else {
             cover_scale_filter(video)
         };
-        return format!("[0:v]setpts=PTS-STARTPTS,{base_scale},fps={fps}{final_scale}[v]");
+        return format!("[0:v]setpts=PTS-STARTPTS,{base_scale}{final_scale}[v]");
     };
 
     // Fit framing: the screen band is as tall as the whole screen needs at
@@ -28192,33 +29204,33 @@ fn vertical_video_filter(
     // covers its band (scale to fill + center crop, mirroring the compositor's
     // vertical fit) and the camera band always fills too — the user's Fit
     // preference must not letterbox a band (zoom/pan still frame the crop).
-    let screen = if screen_fits {
+    let band = if screen_fits {
         format!(
-            "[0:v]setpts=PTS-STARTPTS,scale={width}:{screen_height}:force_original_aspect_ratio=decrease,pad={width}:{screen_height}:(ow-iw)/2:(oh-ih)/2,fps={fps},format=yuv420p[vt_screen]"
+            "scale={width}:{screen_height}:force_original_aspect_ratio=decrease,pad={width}:{screen_height}:(ow-iw)/2:(oh-ih)/2"
         )
     } else {
         format!(
-            "[0:v]setpts=PTS-STARTPTS,scale={width}:{screen_height}:force_original_aspect_ratio=increase,crop={width}:{screen_height},fps={fps},format=yuv420p[vt_screen]"
+            "scale={width}:{screen_height}:force_original_aspect_ratio=increase,crop={width}:{screen_height}"
         )
     };
-    let mirror = if params.layout.camera_mirror {
-        "hflip,"
+    // The camera is laid on the screen's canvas, as in side by side.
+    let (screen_y, camera_y) = if bands.camera_on_top {
+        (camera_height, 0)
     } else {
-        ""
+        (0, screen_height)
     };
+    let screen = format!(
+        "[0:v]setpts=PTS-STARTPTS,{band},format=yuv420p,pad={width}:{height}:0:{screen_y}:black[vt_screen]"
+    );
+    let mirror = camera_mirror_filter(&params.layout);
     let mut band_layout = params.layout.clone();
     band_layout.camera_fit = CameraFit::Fill;
     let frame = camera_frame_filter(width, camera_height, &band_layout);
     let look = camera_look_filter(&params.layout);
     let camera = format!(
-        "[{camera_index}:v]setpts=PTS-STARTPTS,{mirror}{look}{frame},fps={fps},format=yuv420p[vt_camera]"
+        "[{camera_index}:v]setpts=PTS-STARTPTS,{look}{frame}{mirror},format=yuv420p[vt_camera]"
     );
-    let stack_order = if bands.camera_on_top {
-        "[vt_camera][vt_screen]"
-    } else {
-        "[vt_screen][vt_camera]"
-    };
-    format!("{screen};{camera};{stack_order}vstack=inputs=2{final_scale}[v]")
+    format!("{screen};{camera};[vt_screen][vt_camera]overlay=x=0:y={camera_y}{final_scale}[v]")
 }
 
 fn output_scale_filter(video: &VideoSettings) -> String {
@@ -28276,12 +29288,9 @@ fn camera_chain_filter(camera_input_index: usize, params: &StartSessionParams) -
     // ordering as scene_source_layer_filter.
     let chroma = camera_chroma_key_filter(&params.layout);
     let look = camera_look_filter(&params.layout);
-    let prefix = if params.layout.camera_mirror {
-        format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,hflip,{chroma}{look}")
-    } else {
-        format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}")
-    };
-    let frame = camera_frame_filter(width, height, &params.layout);
+    let prefix = format!("[{camera_input_index}:v]setpts=PTS-STARTPTS,{chroma}{look}");
+    let mirror = camera_mirror_filter(&params.layout);
+    let frame = camera_frame_filter(width, height, &params.layout) + mirror;
 
     match overlay_shape {
         CameraShape::Rectangle => format!("{prefix}{frame}[cam]"),
@@ -34374,6 +35383,117 @@ impl EncodedVideoMeter {
     }
 }
 
+/// How many pictures a second FFmpeg really writes when it draws the scene
+/// itself (the legacy graph, 4K 60 on a Mac), so the encoder bridge's own watch
+/// has nothing to count. [`scene_canvas_filter`] keeps FFmpeg's media clock in
+/// step on a computer that is too slow, so the encoder's pace reads healthy
+/// there: only the pictures show it.
+#[derive(Debug)]
+struct LegacyPictureMeter {
+    /// What the recording should reach: a screen gives no more pictures than
+    /// it refreshes, and a 30 Hz one is not a slow computer.
+    target_fps: u32,
+    reports: std::collections::VecDeque<(Instant, u64)>,
+    said: bool,
+}
+
+/// Long enough that pictures written late in one burst don't read as a healthy
+/// speed: a slow Mac wrote nothing for seconds, then caught up at almost 60 a
+/// second (hosted Mac, 2026-12-24).
+const LEGACY_PICTURE_WINDOW: Duration = Duration::from_secs(8);
+
+impl LegacyPictureMeter {
+    /// `None` when nothing says how many pictures the capture should give: a
+    /// camera slows down by itself in a dark room.
+    fn for_capture(video: &VideoInput, screen_id: Option<&str>, fps: u32) -> Option<Self> {
+        if !matches!(video, VideoInput::MacScreen { .. }) {
+            return None;
+        }
+        let refresh_hz = crate::screen_capture::display_refresh_hz(screen_id?)?;
+        Some(Self::new(fps, refresh_hz))
+    }
+
+    /// `refresh_hz` is 0 for a display that doesn't say (a built-in one).
+    fn new(fps: u32, refresh_hz: f64) -> Self {
+        let target_fps = if refresh_hz >= 1.0 {
+            fps.min(refresh_hz.round() as u32)
+        } else {
+            fps
+        };
+        Self {
+            target_fps,
+            reports: std::collections::VecDeque::new(),
+            said: false,
+        }
+    }
+
+    /// Pictures a second over the last window, at a progress report's end.
+    fn sample(&mut self, at: Instant, frames: u64) -> Option<f64> {
+        // Before the first picture FFmpeg is still starting.
+        if frames == 0 {
+            return None;
+        }
+        self.reports.push_back((at, frames));
+        let age = |since: Instant| at.saturating_duration_since(since);
+        while self
+            .reports
+            .get(1)
+            .is_some_and(|(since, _)| age(*since) >= LEGACY_PICTURE_WINDOW)
+        {
+            self.reports.pop_front();
+        }
+        let (since, before) = *self.reports.front()?;
+        (age(since) >= LEGACY_PICTURE_WINDOW)
+            .then(|| frames.saturating_sub(before) as f64 / age(since).as_secs_f64())
+    }
+
+    /// Says once a session that the recording is falling behind, in the words
+    /// and at the limit the encoder bridge uses.
+    fn watch(
+        &mut self,
+        state: &AppState,
+        session_id: &str,
+        streaming: bool,
+        at: Instant,
+        frames: u64,
+    ) {
+        let Some(fps) = self.sample(at, frames) else {
+            return;
+        };
+        let healthy =
+            f64::from(self.target_fps) * crate::encoder_bridge::RECORDING_DEGRADED_FPS_RATIO;
+        if self.said || fps >= healthy {
+            return;
+        }
+        // Stopping also slows FFmpeg down, and only a kept file can end choppy.
+        if !state.recording.try_lock().is_ok_and(|active| {
+            active.as_ref().is_some_and(|active| {
+                active.session_id == session_id
+                    && !active.stop_requested
+                    && !active.performance_check
+                    && !active.replay_only
+            })
+        }) {
+            return;
+        }
+        self.said = true;
+        let _ = emit_health_event(
+            state,
+            Some(session_id),
+            HealthLevel::Warn,
+            "recording-degraded",
+            &crate::encoder_bridge::recording_degraded_message(streaming, fps, self.target_fps),
+        );
+    }
+}
+
+/// The `frame=` of a progress report. It opens the report, and the `-stats`
+/// line before it ends in `\r`, so both arrive as one line.
+fn parse_ffmpeg_progress_frames(line: &str) -> Option<u64> {
+    let report = line.trim().rsplit('\r').next()?;
+    report.strip_prefix("frame=")?.trim().parse().ok()
+}
+
 fn parse_ffmpeg_stream_health(line: &str) -> Option<ParsedStreamHealthDelta> {
     let delta = ParsedStreamHealthDelta {
         fps: parse_stat_f64(line, "fps="),
@@ -34455,6 +35575,77 @@ mod tests {
                 <= STOP_TERM_DELAY,
             "stop catch-up {catch_up:?} plus the drain must fit inside {STOP_TERM_DELAY:?}"
         );
+    }
+
+    #[test]
+    fn missing_sound_is_said_with_how_much_and_where() {
+        assert_eq!(
+            sound_missing_words(1_200, true, false, false),
+            "This computer can't keep up, so about 1 second of sound is missing from this recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(4_600, true, true, false),
+            "This computer can't keep up, so about 5 seconds of sound are missing from your stream and its recording so far. Close other apps, or choose a lower resolution in Output settings."
+        );
+        assert_eq!(
+            sound_missing_words(12_000, false, true, true),
+            "This computer couldn't keep up, so about 12 seconds of sound are missing from your stream. Next time, close other apps or choose a lower resolution in Output settings."
+        );
+    }
+
+    /// Clips alone and the performance check keep no take to warn about.
+    #[test]
+    fn missing_sound_is_said_only_for_a_take() {
+        let mut active = test_active_recording_stub("sound-missing");
+        assert!(sound_missing_message(&active, 2_000, false).is_some());
+        active.replay_only = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+        active.replay_only = false;
+        active.performance_check = true;
+        assert_eq!(sound_missing_message(&active, 2_000, false), None);
+    }
+
+    /// The job may freeze the computer: during a take it is not even begun.
+    #[tokio::test]
+    async fn a_job_for_idle_times_never_begins_during_a_take() {
+        let state = test_state();
+        let begun = Arc::new(AtomicU64::new(0));
+        let job = || {
+            let begun = begun.clone();
+            move || begun.fetch_add(1, Ordering::SeqCst)
+        };
+        let take = test_active_recording_stub("take");
+        *state.recording.lock().await = Some(take);
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(begun.load(Ordering::SeqCst), 0);
+
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
+        assert!(while_nothing_records(&state, job()).await.is_some());
+
+        // A session that starts or stops holds the fence.
+        let starts = state
+            .session_start_publication_fence
+            .clone()
+            .lock_owned()
+            .await;
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        drop(starts);
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+        // A talk show's room records and streams with nothing running here.
+        *state.recording.lock().await = None;
+        let _runner =
+            crate::cloud_talk::open_talk_show_for_tests(&state.cloud_show, "sh_idle", true);
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+        let state = test_state();
+        state.request_process_shutdown();
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -35070,6 +36261,7 @@ mod tests {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 only_known_display: None,
                 id: camera.into(),
@@ -35098,6 +36290,7 @@ mod tests {
                 kind: SourceKind::Camera,
                 device_id: Some(camera.into()),
                 protected_overlay_window_ids: vec![],
+                camera: Some(Default::default()),
             },
         )
         .await
@@ -35368,7 +36561,7 @@ mod tests {
         };
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(microphone.clone()),
         };
         let params = base_params(true, false);
@@ -35410,7 +36603,7 @@ mod tests {
         ] {
             let capture = CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: microphone.clone(),
             };
             let mut args = Vec::new();
@@ -35448,6 +36641,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
+            unreported_sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
@@ -35780,9 +36974,8 @@ mod tests {
     #[tokio::test]
     async fn an_ffmpeg_that_exits_during_bridge_priming_fails_the_start_at_once_with_its_reason() {
         let (mut process, progress) = capture_process_rejecting_an_argument();
-        // Priming never resolves here; for real it would wait out its 4 s
-        // deadline and report only "Encoder bridge first-frame priming timed
-        // out".
+        // Priming never resolves here; for real it would wait out its
+        // deadline and report only that the recorder was slow.
         let (origin, error) = timeout(
             Duration::from_secs(2),
             process.prime_bridges(&progress, std::future::pending()),
@@ -35832,6 +37025,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_windows_record_or_go_live_waits_for_a_slow_ffmpeg() {
+        assert!(start_waits_for_slow_ffmpeg(true, false, false, false));
+        for (windows, separate_files, replay_only, performance_check) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(!start_waits_for_slow_ffmpeg(
+                windows,
+                separate_files,
+                replay_only,
+                performance_check
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn bridge_priming_keeps_its_own_result_while_ffmpeg_runs() {
         let mut command = long_running_capture_command();
@@ -35849,7 +37060,7 @@ mod tests {
         let (origin, error) = process
             .prime_bridges(&progress, async {
                 Err(anyhow::anyhow!(
-                    "Encoder bridge first-frame priming timed out"
+                    "Could not open recording encoder bridge FIFO"
                 ))
             })
             .await
@@ -35857,7 +37068,7 @@ mod tests {
         assert_eq!(origin, PublishedSessionStartFailureOrigin::EncoderBridge);
         assert_eq!(
             format!("{error:#}"),
-            "Encoder bridge first-frame priming timed out"
+            "Could not open recording encoder bridge FIFO"
         );
 
         process.terminate_and_reap_before_fifo_writer_join().await;
@@ -36009,7 +37220,7 @@ mod tests {
         let c_path = CString::new(path.display().to_string()).expect("valid FIFO path");
         let reader_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
         assert!(reader_fd >= 0, "open startup-order FIFO reader");
-        let reader = unsafe { File::from_raw_fd(reader_fd) };
+        let reader = unsafe { std::fs::File::from_raw_fd(reader_fd) };
 
         let mut command = long_running_capture_command();
         command.kill_on_drop(true).stdin(Stdio::from(reader));
@@ -36146,7 +37357,7 @@ mod tests {
             "videorc-screen-overlay-stop-{}.rgba",
             Uuid::new_v4()
         ));
-        let mut file = File::create(&path).expect("create overlay test file");
+        let mut file = std::fs::File::create(&path).expect("create overlay test file");
         let stop = AtomicBool::new(true);
 
         let wrote_frame =
@@ -36163,7 +37374,7 @@ mod tests {
             "videorc-screen-overlay-write-{}.rgba",
             Uuid::new_v4()
         ));
-        let mut file = File::create(&path).expect("create overlay test file");
+        let mut file = std::fs::File::create(&path).expect("create overlay test file");
         let stop = AtomicBool::new(false);
         let frame = vec![7; 256];
 
@@ -36654,6 +37865,23 @@ mod tests {
         layout
     }
 
+    /// Plan 279: the camera got a new id and the app has no background for it.
+    /// The legacy graph would open it plain, so it is refused as before.
+    #[test]
+    fn a_legacy_start_with_a_renamed_blurred_camera_is_refused() {
+        let state = test_state();
+        let mut params = base_params(true, false);
+        let old = params.sources.camera_id.clone().expect("a camera");
+        let new = "camera:avfoundation-native:616264".to_string();
+        state.cameras.test_alias(&old, &new);
+        let blurred = blurred_layout(params.layout.clone());
+        state.cameras.note_background(&old, &blurred);
+        params.sources.camera_id = Some(new);
+        assert!(refuse_legacy_start_with_camera_effect(false, &params).is_ok());
+        let kept = with_kept_camera_background(&state, &params);
+        assert!(refuse_legacy_start_with_camera_effect(false, &kept).is_err());
+    }
+
     /// Plan 255: a legacy FFmpeg start would record a test pattern in the SRT
     /// Camera's place, so it is refused; the bridge and other cameras start.
     #[test]
@@ -36681,6 +37909,144 @@ mod tests {
                 params.layout.layout_preset
             );
         }
+    }
+
+    /// Plan 279: FFmpeg's own graph records one whole camera, so a scene with
+    /// more than that is refused. One plain camera starts, with others only
+    /// ready too, and the bridge starts every one of them.
+    #[test]
+    fn a_legacy_start_with_two_cameras_or_a_close_up_is_refused() {
+        let with = |change: &dyn Fn(&mut StartSessionParams)| {
+            let mut params = base_params(true, false);
+            change(&mut params);
+            params
+        };
+        let preset = |preset: LayoutPreset| {
+            with(&|params| {
+                params.layout.layout_preset = preset.clone();
+                params.sources.cameras = vec!["camera:avfoundation:7".to_string()];
+            })
+        };
+        let freeform = |params: &mut StartSessionParams| {
+            params.layout.arrangement_mode = crate::protocol::ArrangementMode::Freeform;
+        };
+        let second = |params: &mut StartSessionParams| {
+            params.sources.cameras = vec!["camera:avfoundation:7".to_string()];
+        };
+        let close_up = |params: &mut StartSessionParams| {
+            params.layout.camera_close_up = Some(videorc_protocol::cameras::CameraCloseUp {
+                zoom_pct: 160,
+                offset_x: 55,
+                offset_y: 0,
+            });
+        };
+
+        let refused = [
+            ("dual split", preset(LayoutPreset::DualSplit)),
+            ("picture in picture", preset(LayoutPreset::CameraPip)),
+            ("vertical dual", preset(LayoutPreset::VerticalDualSplit)),
+            ("vertical pip", preset(LayoutPreset::VerticalCameraPip)),
+            (
+                "a camera added in Freeform",
+                with(&|params| {
+                    freeform(params);
+                    second(params);
+                }),
+            ),
+            ("a close-up", with(&close_up)),
+            (
+                "a close-up alone",
+                with(&|params| {
+                    params.layout.layout_preset = LayoutPreset::CameraOnly;
+                    close_up(params);
+                }),
+            ),
+        ];
+        for (name, params) in &refused {
+            let error = refuse_legacy_start_with_several_cameras(false, params)
+                .expect_err(name)
+                .to_string();
+            assert_eq!(error, SEVERAL_CAMERAS_UNAVAILABLE_LEGACY, "{name}");
+            assert!(
+                refuse_legacy_start_with_several_cameras(true, params).is_ok(),
+                "the bridge draws {name}"
+            );
+        }
+
+        let allowed = [
+            ("one camera", with(&|_| {})),
+            (
+                "one camera alone",
+                with(&|params| {
+                    params.layout.layout_preset = LayoutPreset::CameraOnly;
+                }),
+            ),
+            ("one camera in Freeform", with(&freeform)),
+            ("a camera that is only ready", with(&second)),
+            (
+                "hidden cameras",
+                with(&|params| {
+                    freeform(params);
+                    second(params);
+                    close_up(params);
+                    params.layout.source_visibility.camera = false;
+                }),
+            ),
+            (
+                "a close-up the scene doesn't show",
+                with(&|params| {
+                    params.layout.layout_preset = LayoutPreset::ScreenOnly;
+                    close_up(params);
+                }),
+            ),
+        ];
+        for (name, params) in &allowed {
+            assert!(
+                refuse_legacy_start_with_several_cameras(false, params).is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    /// The same through the real start path: Record at 4K 60 on a Mac with
+    /// Dual split says so and leaves no session.
+    /// Same platform gate as `a_legacy_session_start_while_hidden_is_refused_through_the_start_path`.
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[tokio::test]
+    async fn a_legacy_session_start_with_two_cameras_is_refused_through_the_start_path() {
+        let state = test_state();
+        let output_dir = std::env::temp_dir().join(format!(
+            "videorc-two-cameras-legacy-start-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut params = base_params(true, false);
+        // No camera is opened or looked for; the screen in the request's scene
+        // only keeps it from being a voice take.
+        params.sources.camera_id = None;
+        params.sources.microphone_id = None;
+        params.scene = Some(requested_session_scene(&params));
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        params.output.output_directory = Some(output_dir.to_string_lossy().into_owned());
+        params.output.video = VideoSettings {
+            preset: VideoPreset::Record4k60Experimental,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_kbps: 50_000,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            start_session(state.clone(), params),
+        )
+        .await
+        .expect("the refusal is immediate");
+        let error = format!("{:#}", result.expect_err("two cameras are refused"));
+        assert!(
+            error.contains(SEVERAL_CAMERAS_UNAVAILABLE_LEGACY),
+            "{error}"
+        );
+        assert!(state.recording.lock().await.is_none());
+        let _ = std::fs::remove_dir_all(&output_dir);
     }
 
     /// Plan 258 S3, privacy invariant 4: a legacy FFmpeg start (it opens the
@@ -37869,9 +39235,10 @@ mod tests {
 
         let map = args.iter().position(|arg| arg == "-map").unwrap();
         args.drain(map..map + 2);
-        let reason = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
+        let failure = run_windows_qsv_probe(&ffmpeg, &args, Duration::from_secs(30))
             .await
             .unwrap_err();
+        let reason = failure.reason();
         assert!(
             reason.contains("does not contain any stream"),
             "an unmapped tee output is what broke the probe: {reason}"
@@ -37894,7 +39261,7 @@ mod tests {
             attempts.borrow_mut().push(platform);
             async move {
                 if platform == FfmpegH264Platform::WindowsQsv {
-                    Err("unsupported".to_string())
+                    Err(WindowsQsvProbeFailure::Rejected("unsupported".to_string()))
                 } else {
                     Ok(())
                 }
@@ -37907,10 +39274,88 @@ mod tests {
         );
         assert_eq!(attempts.borrow().len(), 2);
 
-        let rejected = walk_windows_qsv_ladder(|_| async { Err("no runtime".to_string()) }).await;
-        let reason = rejected.unwrap_err();
-        assert!(reason.contains("default: no runtime"), "{reason}");
-        assert!(reason.contains("low-power off: no runtime"), "{reason}");
+        let rejected = walk_windows_qsv_ladder(|_| async {
+            Err(WindowsQsvProbeFailure::Rejected("no runtime".to_string()))
+        })
+        .await;
+        assert_eq!(
+            rejected,
+            Err(WindowsQsvProbeFailure::Rejected(
+                "default: no runtime; low-power off: no runtime".to_string()
+            ))
+        );
+
+        // The first step never answered: it may be the one that works.
+        let unanswered = walk_windows_qsv_ladder(|platform| async move {
+            Err(if platform == FfmpegH264Platform::WindowsQsv {
+                WindowsQsvProbeFailure::NoAnswer("did not answer".to_string())
+            } else {
+                WindowsQsvProbeFailure::Rejected("exit code 187".to_string())
+            })
+        })
+        .await;
+        assert_eq!(
+            unanswered,
+            Err(WindowsQsvProbeFailure::NoAnswer(
+                "default: did not answer; low-power off: exit code 187".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_remembered_recording_size_steps_up_when_the_encoder_answers() {
+        let requested = VideoSettings {
+            preset: VideoPreset::Custom,
+            width: 3840,
+            height: 2160,
+            fps: 30,
+            bitrate_kbps: 30_000,
+        };
+        let rungs = windows_recordable_video_rungs(&requested);
+        assert!(rungs.len() >= 2, "{rungs:?}");
+        let step_down = |video: &VideoSettings| WindowsRecordableVideo {
+            video: video.clone(),
+            reason: Some(WindowsRecordableVideoReason::HardwareStepDown),
+        };
+        let after = |mut selected: WindowsRecordableVideo, works: &VideoSettings| {
+            step_up_recordable_video(&requested, &mut selected, works);
+            selected
+        };
+        let software = WindowsRecordableVideo {
+            video: rungs[1].clone(),
+            reason: Some(WindowsRecordableVideoReason::SoftwareCap),
+        };
+        // The slow rung works now: up from a smaller one, and off the
+        // software encoder at any size.
+        assert_eq!(after(step_down(&rungs[1]), &rungs[0]), step_down(&rungs[0]));
+        assert_eq!(after(software, &rungs[1]), step_down(&rungs[1]));
+        // Never down, and not from a profile that is no rung of this one.
+        assert_eq!(after(step_down(&rungs[0]), &rungs[1]), step_down(&rungs[0]));
+        let other = VideoSettings {
+            fps: 60,
+            ..rungs[0].clone()
+        };
+        assert_eq!(after(step_down(&rungs[1]), &other), step_down(&rungs[1]));
+        let full = WindowsRecordableVideo {
+            video: requested.clone(),
+            reason: None,
+        };
+        assert_eq!(after(full.clone(), &rungs[0]), full);
+    }
+
+    #[tokio::test]
+    async fn the_encoder_is_only_asked_in_the_background_without_a_session() {
+        let state = test_state();
+        assert!(encoder_is_idle(&state).await);
+        let starting = state
+            .capture_interruption
+            .try_begin_session_start()
+            .unwrap();
+        assert!(!encoder_is_idle(&state).await, "a session starts");
+        starting.commit();
+        assert!(!encoder_is_idle(&state).await, "a session runs or ends");
+        state.capture_interruption.capture_finished();
+        assert!(encoder_is_idle(&state).await);
     }
 
     #[cfg(unix)]
@@ -37961,9 +39406,11 @@ mod tests {
             directory.path(),
             "echo 'Error creating a MFX session: -9.' >&2\nexit 187",
         );
-        let reason = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
+        let failure = run_windows_qsv_probe(&failing, &args, Duration::from_secs(5))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::Rejected(_)));
+        let reason = failure.reason();
         assert!(reason.contains("exit code 187"), "{reason}");
         assert!(reason.contains("MFX session"), "{reason}");
         assert!(!reason.contains('\n'), "{reason}");
@@ -37973,17 +39420,21 @@ mod tests {
         // dropping the timed-out future kills it rather than a wrapper.
         let hanging = fake_ffmpeg(directory.path(), "exec sleep 600");
         let started = Instant::now();
-        let reason = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
+        let failure = run_windows_qsv_probe(&hanging, &args, Duration::from_millis(200))
             .await
             .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("did not answer"), "{reason}");
         assert!(started.elapsed() < Duration::from_secs(5));
 
         let missing = directory.path().join("no-such-ffmpeg");
-        let reason =
+        let failure =
             run_windows_qsv_probe(&missing.to_string_lossy(), &args, Duration::from_secs(5))
                 .await
                 .unwrap_err();
+        assert!(matches!(failure, WindowsQsvProbeFailure::NoAnswer(_)));
+        let reason = failure.reason();
         assert!(reason.contains("could not start"), "{reason}");
     }
 
@@ -38240,40 +39691,43 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_probe_deadline_abandons_a_stuck_probe_and_refuses_to_stack_another() {
-        static WEDGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let go_on = Arc::<AtomicBool>::default;
 
         let finished =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || 7_u32).await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || 7_u32).await;
         assert!(matches!(finished, BlockingProbeOutcome::Finished(7)));
-        assert_eq!(WEDGED.load(Ordering::Acquire), 0);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 0);
 
         // A probe stuck in the driver: the caller gets an answer at the
         // deadline while the thread stays blocked on the release channel.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered) = oneshot::channel::<()>();
-        let stuck = blocking_probe_with_deadline(&WEDGED, Duration::from_millis(100), move || {
-            let _ = entered_tx.send(());
-            let _ = blocked.recv();
-        })
-        .await;
+        let stuck =
+            blocking_probe_with_deadline(&PROBES, Duration::from_millis(100), go_on(), move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv();
+            })
+            .await;
         assert!(matches!(stuck, BlockingProbeOutcome::TimedOut));
         entered.await.expect("the stuck probe started");
-        assert_eq!(WEDGED.load(Ordering::Acquire), 1);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 1);
 
         // A second check while the first is still stuck never starts.
         let started = Arc::new(AtomicBool::new(false));
         let started_flag = started.clone();
-        let refused = blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), move || {
-            started_flag.store(true, Ordering::Release);
-        })
-        .await;
+        let refused =
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), move || {
+                started_flag.store(true, Ordering::Release);
+            })
+            .await;
         assert!(matches!(refused, BlockingProbeOutcome::Refused));
         assert!(!started.load(Ordering::Acquire));
 
         // Once the driver finally returns, probing is allowed again.
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while WEDGED.load(Ordering::Acquire) != 0 {
+        while PROBES.wedged.load(Ordering::Acquire) != 0 {
             assert!(
                 Instant::now() < deadline,
                 "the abandoned probe never returned"
@@ -38281,8 +39735,48 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let recovered =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || "ok").await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || "ok").await;
         assert!(matches!(recovered, BlockingProbeOutcome::Finished("ok")));
+    }
+
+    /// A performance check that makes way drops its start in the middle of an
+    /// encoder check: the thread is told to stop, and counted until it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_encoder_check_is_stopped_and_counted_until_it_ends() {
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let stop = Arc::<AtomicBool>::default();
+        let seen = stop.clone();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut check = Box::pin(blocking_probe_with_deadline(
+            &PROBES,
+            Duration::from_secs(30),
+            stop.clone(),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+                seen.load(Ordering::Acquire)
+            },
+        ));
+        tokio::select! {
+            _ = &mut check => panic!("the check waits for its release"),
+            entered = entered => entered.expect("the check started"),
+        }
+        assert!(!stop.load(Ordering::Acquire));
+        drop(check);
+        assert!(stop.load(Ordering::Acquire), "it is told to stop");
+        assert_eq!(PROBES.cut_off.load(Ordering::Acquire), 1);
+        assert_eq!(
+            PROBES.wedged.load(Ordering::Acquire),
+            0,
+            "not a stuck driver"
+        );
+        release.send(()).expect("the thread still runs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PROBES.cut_off.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "the check never returned");
+            tokio::task::yield_now().await;
+        }
     }
 
     /// A scripted stand-in for `run_linux_vaapi_probe`: the outcome per
@@ -39864,6 +41358,50 @@ mod tests {
         assert!(committed.scene_revision > 1_000);
     }
 
+    /// Plan 279 M10: with another camera and no scene from the app, the D3D11
+    /// session starts from the scene its request describes, not from the one
+    /// the idle Preview still had.
+    #[tokio::test]
+    async fn a_d3d11_start_with_two_cameras_replaces_the_idle_preview_scene() {
+        async fn cameras_on_air(state: &AppState) -> Vec<String> {
+            let compositor = state.compositor.lock().await;
+            let edit = compositor.source_render_edit(Instant::now()).unwrap();
+            let sources = edit.scenes().flat_map(|scene| &scene.sources);
+            sources
+                .filter(|source| source.visible && source.kind == SceneSourceKind::Camera)
+                .filter_map(|source| source.device_id.clone())
+                .collect()
+        }
+        let state = test_state();
+        let mut idle = base_params(true, false);
+        idle.layout.layout_preset = LayoutPreset::ScreenOnly;
+        crate::live_layout::commit_scene_with_layout(
+            &state,
+            &requested_session_scene(&idle),
+            idle.layout.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut params = base_params(true, false);
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        assert!(
+            commit_d3d11_startup_scene(&state, &params, None)
+                .await
+                .is_none(),
+            "one camera and no scene start from the layout alone"
+        );
+        assert_eq!(cameras_on_air(&state).await, [""; 0]);
+
+        params.sources.cameras = vec!["camera:avfoundation:7".to_string()];
+        let lease = commit_d3d11_startup_scene(&state, &params, None).await;
+        assert!(lease.is_some(), "the pump takes the committed scene");
+        let mut shown = cameras_on_air(&state).await;
+        shown.sort();
+        assert_eq!(shown, ["camera:avfoundation:0", "camera:avfoundation:7"]);
+    }
+
     #[test]
     fn record_only_60fps_rides_the_bridge_up_to_1440p() {
         let mut params = base_params(true, false);
@@ -40079,6 +41617,168 @@ mod tests {
         assert!(!claim_unflushed_handover(&state, "handover-none").await);
     }
 
+    /// A buffer-only session whose FFmpeg is a stand-in process, with its ring.
+    async fn running_clips_buffer(
+        state: &AppState,
+        session_id: &str,
+    ) -> (
+        crate::replay_buffer::RingGuard,
+        tokio::process::Child,
+        oneshot::Receiver<StopIntent>,
+    ) {
+        let recordings =
+            std::env::temp_dir().join(format!("videorc-clips-handover-test-{}", Uuid::new_v4()));
+        let ring = crate::replay_buffer::prepare(
+            state,
+            crate::replay_buffer::RingRequest {
+                session_id,
+                params: &crate::replay_buffer::replay_only_test_params(),
+                replay_only: true,
+                recordings_dir: &recordings,
+                ffmpeg_path: "ffmpeg",
+            },
+        )
+        .expect("a ring");
+        let (child, stdin) = spawn_test_stdin_sink().await;
+        let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
+        let mut active = test_active_recording_stub(session_id);
+        active.pid = child.id().expect("owned stdin-sink pid");
+        active.stdin = Some(stdin);
+        active.replay_only = true;
+        active.stop_intent_sender = Some(stop_intent_sender);
+        active._capture_permit = Some(state.ffmpeg_work.begin_capture_when_available().await);
+        *state.recording.lock().await = Some(active);
+        (ring, child, stop_intent_receiver)
+    }
+
+    fn monitor_clips_buffer(
+        state: &AppState,
+        session_id: &str,
+        child: tokio::process::Child,
+        stop_intent: oneshot::Receiver<StopIntent>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(monitor_session(
+            state.clone(),
+            child,
+            stop_intent,
+            session_id.to_string(),
+            SessionMonitorContext {
+                display_read: None,
+                ffmpeg_live_audio_session: None,
+                ffmpeg_stderr_monitor: None,
+                output_path: None,
+                post_recording_gate: PostRecordingGate {
+                    intended_fps: None,
+                    expect_audio: false,
+                    still_by_design: false,
+                },
+            },
+        ))
+    }
+
+    async fn wait_until_exited(child: &mut tokio::process::Child) {
+        timeout(Duration::from_secs(5), async {
+            while child.try_wait().expect("child status").is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the process ends");
+    }
+
+    /// The state the session ended with, as the app hears it.
+    fn end_of_session(
+        events: &mut tokio::sync::broadcast::Receiver<crate::protocol::ServerEvent>,
+        session_id: &str,
+    ) -> String {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == "recording.status")
+            .filter(|event| event.payload["sessionId"] == session_id)
+            .filter_map(|event| event.payload["state"].as_str().map(str::to_string))
+            .find(|state| state == "idle" || state == "failed")
+            .expect("a terminal status")
+    }
+
+    /// Record takes over from Clips and kills its FFmpeg at once. The
+    /// session's monitor can come round only after both the stop and the exit
+    /// are there: that end is still the planned one, or the app reads "Clips
+    /// stopped" and leaves Clips off after the recording.
+    #[tokio::test]
+    async fn a_handover_whose_kill_lands_before_the_monitor_looks_is_not_a_crash() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-handover-tie";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+        let mut events = state.events.subscribe();
+        let handing_over = state.clone();
+        let handover =
+            tokio::spawn(
+                async move { hand_over_replay_only_session(&handing_over, None, None).await },
+            );
+        // The monitor is not running yet, so stop and exit are both ready the
+        // first time it looks.
+        wait_until_exited(&mut child).await;
+        let monitor = monitor_clips_buffer(&state, session_id, child, stop_intent);
+
+        timeout(Duration::from_secs(10), handover)
+            .await
+            .expect("the hand-over settles")
+            .expect("hand-over task")
+            .expect("Record may start");
+        monitor.await.expect("monitor task");
+        assert_eq!(end_of_session(&mut events, session_id), "idle");
+        let ring = crate::replay_buffer::snapshot(&state);
+        assert_eq!(ring.state, crate::protocol::ReplayBufferState::Off);
+        assert_eq!(ring.reason, None);
+    }
+
+    /// The other side: Clips' FFmpeg died by itself just before Record. The
+    /// monitor saw that exit with no stop asked for, so it is a failure, and
+    /// Record still starts.
+    #[tokio::test]
+    async fn a_clips_buffer_that_crashed_just_before_record_is_still_a_crash() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-crash-before-record";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+        let mut events = state.events.subscribe();
+        child.start_kill().expect("end the stand-in FFmpeg");
+        wait_until_exited(&mut child).await;
+        // Hold the slot: the monitor has seen the exit and waits here, while
+        // Record's hand-over comes in behind it.
+        let slot = state.recording.clone().lock_owned().await;
+        let monitor = monitor_clips_buffer(&state, session_id, child, stop_intent);
+        let intent = slot
+            .as_ref()
+            .and_then(|active| active.stop_intent_sender.as_ref())
+            .expect("no stop was asked for");
+        timeout(Duration::from_secs(5), async {
+            while !intent.is_closed() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor saw the exit");
+        let handing_over = state.clone();
+        let handover =
+            tokio::spawn(
+                async move { hand_over_replay_only_session(&handing_over, None, None).await },
+            );
+        tokio::task::yield_now().await;
+        drop(slot);
+
+        timeout(Duration::from_secs(10), handover)
+            .await
+            .expect("the hand-over settles")
+            .expect("hand-over task")
+            .expect("Record may start");
+        monitor.await.expect("monitor task");
+        assert_eq!(end_of_session(&mut events, session_id), "failed");
+        let ring = crate::replay_buffer::snapshot(&state);
+        assert_eq!(ring.state, crate::protocol::ReplayBufferState::Error);
+        assert!(ring.reason.is_some());
+    }
+
     #[tokio::test]
     async fn a_refused_request_is_refused_before_the_clip_buffer_hands_over() {
         // Retest 152: separate files refused on Linux, but only after Record
@@ -40279,7 +41979,7 @@ mod tests {
                         &mut |a| {
                             let capture = CaptureInputs {
                                 video: VideoInput::TestPattern,
-                                camera_index: None,
+                                camera_device_name: None,
                                 microphone: Some(microphone.clone()),
                             };
                             append_bridge_recording_input_args(
@@ -40315,7 +42015,12 @@ mod tests {
         });
         let videos = [
             ("mac-screen", VideoInput::MacScreen { index: 1 }),
-            ("mac-camera", VideoInput::MacCamera { index: 0 }),
+            (
+                "mac-camera",
+                VideoInput::MacCamera {
+                    device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                },
+            ),
             (
                 "windows-screen",
                 VideoInput::WindowsScreen {
@@ -40339,7 +42044,10 @@ mod tests {
                         &mut |a| {
                             let capture = CaptureInputs {
                                 video: video_input.clone(),
-                                camera_index: Some(0),
+                                camera_device_name: Some(
+                                    SafeAvFoundationCameraName::parse("FaceTime HD Camera")
+                                        .unwrap(),
+                                ),
                                 microphone: Some(microphone.clone()),
                             };
                             append_input_args(
@@ -40469,6 +42177,7 @@ mod tests {
             replay: None,
             captions: None,
             sources: SourceSelection {
+                cameras: Vec::new(),
                 screen_id: Some("screen:avfoundation:3".to_string()),
                 window_id: None,
                 camera_id: Some("camera:avfoundation:0".to_string()),
@@ -40476,6 +42185,7 @@ mod tests {
                 test_pattern: false,
             },
             layout: LayoutSettings {
+                camera_options: Default::default(),
                 layout_preset: LayoutPreset::ScreenCamera,
                 camera_transform_mode: CameraTransformMode::Preset,
                 camera_transform: None,
@@ -40500,6 +42210,7 @@ mod tests {
                 source_visibility: Default::default(),
                 camera_look: Default::default(),
                 camera_background: None,
+                camera_close_up: None,
                 camera_chroma_key_enabled: false,
                 camera_chroma_key_color: "#00FF00".to_string(),
                 camera_chroma_key_similarity_pct: 40,
@@ -40822,17 +42533,88 @@ mod tests {
             camera_publish_stage_us: [u64; 4],
             screen_publish_stage_us: [u64; 4],
         }
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SoundTiming {
+            sequence: u64,
+            captured_ms: f64,
+            delivered_ms: f64,
+        }
         crate::encoder_bridge::test_source_iso_trace_ms(Instant::now());
+        let source_origin = Instant::now();
+        let pulse_at = |sequence: u64| {
+            if matches!(sequence % 290, 0..=49 | 80..=119 | 190..=209 | 250..=289) {
+                255
+            } else {
+                100
+            }
+        };
+        // Real devices hand over sound on a thread of their own. In the
+        // pictures' loop, 4K pictures held it back by up to 1.3 s and the bus
+        // rightly dropped it: whole takes were silent.
+        let sound_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sound_stopping = sound_stop.clone();
+        let sound_producer = std::thread::spawn(move || {
+            let mut timing_trace = Vec::with_capacity(1024);
+            let mut captured_at = source_origin;
+            while !sound_stopping.load(std::sync::atomic::Ordering::Acquire) {
+                captured_at += Duration::from_millis(10);
+                std::thread::sleep(captured_at.saturating_duration_since(Instant::now()));
+                // AudioFrame.captured_at is the last sample's clock boundary,
+                // not when an asynchronously scheduled callback delivered it.
+                let delivered_at = Instant::now();
+                let source_tick =
+                    SourceIsoFixtureTick::at(source_origin, captured_at, Duration::ZERO);
+                let sequence = source_tick.sequence;
+                let loud = live_controls || pulse_at(sequence - 1) == 255;
+                let tone = |frequency: f64, amplitude: f32| -> Vec<f32> {
+                    (0..480)
+                        .flat_map(|index| {
+                            let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
+                            let value = if loud {
+                                (time * frequency * std::f64::consts::TAU).sin() as f32 * amplitude
+                            } else {
+                                0.0
+                            };
+                            [value, value * stereo_right_gain]
+                        })
+                        .collect()
+                };
+                let frame = |samples: Vec<f32>| crate::audio::AudioFrame {
+                    timestamp_micros: (sequence - 1) * 10_000,
+                    captured_at,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples,
+                };
+                if producer_system_sender
+                    .lock()
+                    .unwrap()
+                    .try_send(frame(tone(317.0, 0.2)))
+                    .is_ok()
+                {
+                    producer_system_stats.record_captured_frames(480);
+                }
+                if microphone_tx.try_send(frame(tone(997.0, 0.25))).is_ok() {
+                    microphone_stats.record_captured_frames(480);
+                }
+                if timing_trace.len() < 4096 {
+                    timing_trace.push(SoundTiming {
+                        sequence,
+                        captured_ms: crate::encoder_bridge::test_source_iso_trace_ms(captured_at),
+                        delivered_ms: crate::encoder_bridge::test_source_iso_trace_ms(delivered_at),
+                    });
+                }
+            }
+            timing_trace
+        });
         let producer = tokio::spawn(async move {
             let mut timing_trace = Vec::with_capacity(512);
-            let source_origin = Instant::now();
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::from_std(source_origin + Duration::from_millis(10)),
                 Duration::from_millis(10),
             );
             loop {
-                // AudioFrame.captured_at is the last sample's clock boundary,
-                // not when an asynchronously scheduled callback delivered it.
                 let captured_at = tokio::select! {
                     _ = &mut producer_stopping => break,
                     at = tick.tick() => at.into_std(),
@@ -40844,65 +42626,6 @@ mod tests {
                     Duration::from_millis(capture_latency_ms),
                 );
                 let sequence = source_tick.sequence;
-                let pulse_at = |sequence: u64| {
-                    if matches!(sequence % 290, 0..=49 | 80..=119 | 190..=209 | 250..=289) {
-                        255
-                    } else {
-                        100
-                    }
-                };
-                let pulse = if live_controls {
-                    255
-                } else {
-                    pulse_at(sequence - 1)
-                };
-                let samples = (0..480)
-                    .flat_map(|index| {
-                        let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
-                        let value = if pulse == 255 {
-                            (time * 997.0 * std::f64::consts::TAU).sin() as f32 * 0.25
-                        } else {
-                            0.0
-                        };
-                        [value, value * stereo_right_gain]
-                    })
-                    .collect();
-                let system_samples = (0..480)
-                    .flat_map(|index| {
-                        let time = (source_tick.audio_start_sample + index) as f64 / 48_000.0;
-                        let value = if pulse == 255 {
-                            (time * 317.0 * std::f64::consts::TAU).sin() as f32 * 0.2
-                        } else {
-                            0.0
-                        };
-                        [value, value * stereo_right_gain]
-                    })
-                    .collect();
-                if producer_system_sender
-                    .lock()
-                    .unwrap()
-                    .try_send(crate::audio::AudioFrame {
-                        timestamp_micros: (sequence - 1) * 10_000,
-                        captured_at,
-                        sample_rate: 48_000,
-                        channels: 2,
-                        samples: system_samples,
-                    })
-                    .is_ok()
-                {
-                    producer_system_stats.record_captured_frames(480);
-                }
-                let frame = crate::audio::AudioFrame {
-                    timestamp_micros: (sequence - 1) * 10_000,
-                    captured_at,
-                    sample_rate: 48_000,
-                    channels: 2,
-                    samples,
-                };
-                if microphone_tx.try_send(frame).is_ok() {
-                    microphone_stats.record_captured_frames(480);
-                }
-
                 let video_sequence = source_tick.video_sequence;
                 let video_pulse = pulse_at(video_sequence);
                 let video_captured_at = source_tick.video_captured_at;
@@ -40978,8 +42701,8 @@ mod tests {
             // The same capture producers must admit a subsequent real Start.
         }
         state.live_source_switch.lock().unwrap().observe_devices(&[
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, builtin: None, only_known_display: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
-            crate::protocol::Device { app: None, window_title: None, display_uuid: None, builtin: None, only_known_display: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, only_known_display: None, id: "camera:iso-runtime".into(), name: "Controlled camera".into(), kind: crate::protocol::DeviceKind::Camera, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
+            crate::protocol::Device { app: None, window_title: None, display_uuid: None, alternate_id: None, builtin: None, only_known_display: None, id: screen_fixture_id.into(), name: "Controlled capture".into(), kind: if screen_fixture_id.starts_with("window:") { crate::protocol::DeviceKind::Window } else { crate::protocol::DeviceKind::Screen }, status: crate::protocol::DeviceStatus::Available, detail: None, width: None, height: None },
         ]);
         let failure_case = std::env::var("VIDEORC_SOURCE_ISO_RUNTIME_FAILURE").ok();
         // Plan 198 (owner's 0.11.0 take): a screen latch from an incident long
@@ -41090,6 +42813,7 @@ mod tests {
                 expected_source_revision: sources.source_revision,
                 kind: if role == "camera" { crate::live_source_switch::SourceKind::Camera } else { crate::live_source_switch::SourceKind::Capture }, device_id: None,
                 protected_overlay_window_ids: vec![],
+                camera: None,
             }).await.expect("authoritative source Off commits");
             eprintln!("ISO_RUNTIME_STAGE source-off-committed role={role}");
             if std::env::var_os("VIDEORC_SOURCE_ISO_RUNTIME_READD").is_some() {
@@ -41103,6 +42827,7 @@ mod tests {
                     session_id: session_id.into(), request_id: format!("runtime-{role}-readd"), expected_source_revision: sources.source_revision,
                     kind: if role == "camera" { crate::live_source_switch::SourceKind::Camera } else { crate::live_source_switch::SourceKind::Capture },
                     device_id: Some(if role == "camera" { "camera:iso-runtime" } else { screen_fixture_id }.into()), protected_overlay_window_ids: vec![],
+                    camera: Some(Default::default()),
                 }).await.expect("source re-add commits without restarting ended ISO");
             }
         }
@@ -41183,14 +42908,16 @@ mod tests {
                 "endSeconds": diagnostics["sourceIsoEndOffsetMs"].as_f64().unwrap() / 1000.0}})
         } else { serde_json::json!({}) };
         // Plan 200 D1: a file shed so Combined keeps up (a slow 4K take) ends
-        // early by design; the take gate judges it on its explicit end.
+        // early by design; the take gate judges it on its explicit end, as
+        // it does for one that ended just before Stop.
         for role in ["screen", "camera"] {
             let Ok(row) = state.database.session_finalization_snapshot(&format!("{session_id}-{role}")) else {
                 continue;
             };
             let diagnostics: serde_json::Value =
                 serde_json::from_str(&row.diagnostics_json).unwrap_or_default();
-            if diagnostics["sourceIsoOutcome"] == "shed" {
+            let outcome = diagnostics["sourceIsoOutcome"].as_str();
+            if matches!(outcome, Some("shed" | "just-before-stop")) {
                 intervals[role] = serde_json::json!({"outcome": "shed", "startSeconds": 0,
                     "endSeconds": diagnostics["sourceIsoEndOffsetMs"].as_f64().unwrap_or(0.0) / 1000.0});
             }
@@ -41211,7 +42938,9 @@ mod tests {
         })).unwrap()).unwrap();
         }).catch_unwind().await;
         let _ = producer_stop.send(());
+        sound_stop.store(true, std::sync::atomic::Ordering::Release);
         let producer_result = producer.await;
+        let sound_timing = sound_producer.join().expect("sound producer retired");
         shutdown_capture_processes(state.clone()).await;
         assert!(
             crate::compositor::shutdown_compositor(&state).await,
@@ -41235,6 +42964,28 @@ mod tests {
             serde_json::to_vec_pretty(&producer_timing).unwrap(),
         )
         .unwrap();
+        std::fs::write(
+            directory.join("sound-timing.json"),
+            serde_json::to_vec_pretty(&sound_timing).unwrap(),
+        )
+        .unwrap();
+        // What the app told the user, also for a take that failed.
+        let notices: serde_json::Map<String, serde_json::Value> = state
+            .database
+            .list_session_items_page(None, 20)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| {
+                let events = state.database.list_health_events(&item.id).unwrap();
+                (item.id, serde_json::json!(events))
+            })
+            .collect();
+        std::fs::write(
+            directory.join("notices.json"),
+            serde_json::to_vec_pretty(&notices).unwrap(),
+        )
+        .unwrap();
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
@@ -41248,6 +42999,96 @@ mod tests {
             events,
             Database::open_in_memory_for_tests(),
         )
+    }
+
+    /// W162: a recording (or a live) stops a running quality check at once,
+    /// none starts while it runs, and the same check starts over afterwards
+    /// without a relaunch.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_recording_stops_the_quality_check_and_it_starts_over_afterwards() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("VIDEORC_BUNDLED_FFPROBE_PATH").is_some() {
+            eprintln!("skipping: a bundled FFprobe is set, so the test's own would not run");
+            return;
+        }
+        let directory = crate::test_temp_dir::TestTempDir::new("quality-check-waits");
+        let runs = directory.join("runs");
+        // The first check runs until it is stopped; the second one ends.
+        let script = directory.join("ffprobe.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho run >> '{0}'\n[ \"$(wc -l < '{0}')\" -gt 1 ] && exit 1\nexec sleep 600\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Copied by a child: a process another test starts meanwhile can hold
+        // a file this one wrote open, and then it does not run (ETXTBSY).
+        let copied = std::process::Command::new("cp")
+            .args([&script, &directory.join("ffprobe")])
+            .status();
+        assert!(copied.is_ok_and(|copied| copied.success()));
+        let recording = directory.join("take.mp4");
+        std::fs::write(&recording, b"take").unwrap();
+        let count = || std::fs::read_to_string(&runs).map_or(0, |runs| runs.lines().count());
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "{what}");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let state = test_state();
+        // A take that holds no permit still keeps the check away.
+        *state.recording.lock().await = Some(test_active_recording_stub("take"));
+        let job = RepairJob::pending(
+            "quality-check-waits".to_string(),
+            recording.display().to_string(),
+            &QualityExpectations::default(),
+            Utc::now().to_rfc3339(),
+        );
+        state.database.upsert_repair_job(&job).unwrap();
+        let check = tokio::spawn(run_quality_check_when_idle(
+            state.clone(),
+            None,
+            directory.join("ffmpeg").display().to_string(),
+            job,
+            None,
+            Duration::from_millis(10),
+        ));
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 0, "a take runs");
+        // The Clips buffer alone does not.
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
+        until("the check runs", || count() == 1).await;
+
+        let capture = timeout(
+            Duration::from_secs(5),
+            state.ffmpeg_work.begin_capture_when_available(),
+        )
+        .await
+        .expect("Record does not wait for the check to finish");
+        until("the stopped check is kept for later", || {
+            let jobs = state.database.incomplete_repair_jobs().unwrap();
+            jobs.len() == 1 && jobs[0].status == crate::repair::RepairJobStatus::Pending
+        })
+        .await;
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(), 1, "nothing is checked beside a recording");
+
+        drop(capture);
+        timeout(Duration::from_secs(10), check)
+            .await
+            .expect("the check starts over once the recording ends")
+            .unwrap();
+        assert_eq!(count(), 2);
+        assert!(state.database.incomplete_repair_jobs().unwrap().is_empty());
     }
 
     /// W200: the first-run performance check on a Windows computer with no
@@ -42496,6 +44337,8 @@ mod tests {
             .expect("monitor completes")
             .expect("monitor task");
 
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 1, "ended recording");
         assert!(matches!(stopped.state, RecordingState::Failed));
         let message = stopped.message.expect("failed stop says why");
         assert!(
@@ -42829,6 +44672,7 @@ mod tests {
             capture_started_fallback: Instant::now(),
             voice_take: None,
             _display_grab: None,
+            _camera_clock: None,
             mode: "stream".to_string(),
             audio_tracks: Vec::new(),
             pipeline: RecordingPipeline::new(false, true, &[]),
@@ -43298,26 +45142,31 @@ mod tests {
         assert!(waited_from.elapsed() < Duration::from_millis(100));
     }
 
+    const PRESSED: crate::protocol::SessionStartReadyParams =
+        crate::protocol::SessionStartReadyParams {
+            start_pressed: true,
+        };
+
     /// 2026-12-22: a busy disk held a Clips stop for 9.5 s and Record gave up
     /// at 5. The app asks this until the last session has ended.
     #[tokio::test]
     async fn a_start_is_not_ready_while_the_last_session_ends_or_holds_the_database() {
         let state = test_state();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         state
             .capture_interruption
             .try_begin_session_start()
             .expect("idle admission")
             .commit();
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(
             waiting.message.as_deref(),
             Some(LAST_SESSION_STILL_FINISHING)
         );
         state.capture_interruption.capture_finished();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Its notes are still on their way to a slow disk.
         let (locked_sender, locked) = oneshot::channel();
@@ -43330,22 +45179,57 @@ mod tests {
         });
         locked.await.expect("the database is busy");
         let asked = Instant::now();
-        assert!(!session_start_readiness(&state).await.ready);
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
         assert!(
             asked.elapsed() < Duration::from_secs(1),
             "asking never waits"
         );
         release.send(()).expect("the writer still holds it");
         busy_disk.join().expect("the writer");
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Clips coming back on: the hand-over would wait for that start.
         let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
         drop(clips_starting);
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+
+        // A start that was cut off and has not given its admission back.
+        let cut_off = state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission");
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
+        drop(cut_off);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+    }
+
+    /// Signed 0.40.3 on a slow Windows PC, 2026-12-27: nothing asked the
+    /// check to end at the press, only when `session.start` arrived 8 s later.
+    #[tokio::test]
+    async fn only_a_press_ends_the_performance_check_and_waits_until_it_has() {
+        let state = test_state();
+        let running = crate::performance_check::test_running(&state);
+
+        let read = crate::protocol::SessionStartReadyParams::default();
+        assert!(session_start_readiness(&state, read).await.ready);
+        assert!(
+            !crate::performance_check::test_cancelled(&state),
+            "asking without a press leaves the check alone"
+        );
+
+        let waiting = session_start_readiness(&state, PRESSED).await;
+        assert!(!waiting.ready);
+        assert_eq!(
+            waiting.message.as_deref(),
+            Some(PERFORMANCE_CHECK_STILL_ENDING)
+        );
+        assert!(crate::performance_check::test_cancelled(&state));
+
+        drop(running);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
     }
 
     /// Stop on a Clips-only session while another write holds the database, as
@@ -43435,6 +45319,8 @@ mod tests {
         })
         .await
         .expect("the note is stored once the database is free");
+        #[cfg(target_os = "linux")]
+        assert_eq!(crate::linux_memory::requests(&state), 0, "only Clips ended");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -43449,7 +45335,7 @@ mod tests {
 
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 0 },
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::CoreAudio {
                 device_id: 4242,
                 fifo_path: None,
@@ -43486,7 +45372,7 @@ mod tests {
             .install(7, crate::session_audio::InitialAudioSource::warm(other));
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 0 },
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::CoreAudio {
                 device_id: 4243,
                 fifo_path: None,
@@ -43516,7 +45402,7 @@ mod tests {
         );
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 0 },
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::CoreAudio {
                 device_id: 4244,
                 fifo_path: None,
@@ -44149,7 +46035,9 @@ mod tests {
     fn duplicate_capture_sources_report_live_native_preview_overlap() {
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
 
@@ -44175,7 +46063,9 @@ mod tests {
     fn duplicate_capture_sources_ignore_idle_preview_sources() {
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
 
@@ -44752,7 +46642,7 @@ mod tests {
         let error = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -45116,6 +47006,7 @@ mod tests {
     fn secret_ref_stream_params(secret_ref: &str, typed_key: &str) -> StartSessionParams {
         let mut params = base_params(false, true);
         params.sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -45677,7 +47568,7 @@ mod tests {
         let targets = vec![build_stream_url(&params.output.rtmp).unwrap()];
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let fifo_path = Path::new("/tmp/videorc-bridge-raw.yuv");
@@ -45720,7 +47611,7 @@ mod tests {
         // encoded video packet's size on stderr for the backend to count.
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let fifo_path = Path::new("/tmp/videorc-bridge-raw.yuv");
@@ -46489,7 +48380,7 @@ mod tests {
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -46548,7 +48439,7 @@ mod tests {
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -46585,7 +48476,7 @@ mod tests {
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -46656,7 +48547,10 @@ mod tests {
 
         let filter = video_filter(None, &params, false);
 
-        assert!(filter.starts_with("[0:v]setpts=PTS-STARTPTS,hflip,"));
+        assert!(
+            filter.ends_with("(ih-oh)/200',hflip[v]"),
+            "cropped, then turned: {filter}"
+        );
         assert!(
             filter.contains("crop=w=2560:h=1440"),
             "expected full-canvas crop: {filter}"
@@ -46675,8 +48569,10 @@ mod tests {
         let layout = append_input_args(
             &mut args,
             &CaptureInputs {
-                video: VideoInput::MacCamera { index: 0 },
-                camera_index: None,
+                video: VideoInput::MacCamera {
+                    device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                },
+                camera_device_name: None,
                 microphone: None,
             },
             true,
@@ -46685,7 +48581,7 @@ mod tests {
         );
 
         assert!(layout.camera_input_index.is_none());
-        assert_eq!(ffmpeg_inputs(&args), vec!["0:none"]);
+        assert_eq!(ffmpeg_inputs(&args), vec!["FaceTime HD Camera:none"]);
         assert!(!args.iter().any(|arg| arg == "-capture_cursor"));
     }
 
@@ -46701,7 +48597,7 @@ mod tests {
                         output_index: 1,
                     },
                 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::WindowsDshow {
                     device_name: "Microphone Array".to_string(),
                 }),
@@ -46729,7 +48625,7 @@ mod tests {
                 video: VideoInput::WindowsCamera {
                     device_name: "USB Camera".to_string(),
                 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             false,
@@ -46785,12 +48681,50 @@ mod tests {
 
         assert!(!ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::TestPattern);
-        assert!(capture.camera_index.is_none());
+        assert!(capture.camera_device_name.is_none());
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::AvFoundation { index: 1 }),
             "the microphone needs no device listing and is resolved as before"
         );
+    }
+
+    fn write_cross_platform_fake_avfoundation_ffmpeg(
+        directory: &Path,
+        devices_listing: &str,
+    ) -> String {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let devices_file = directory.join("avf-devices.txt");
+            let script = directory.join("fake-avf-ffmpeg.sh");
+            std::fs::write(&devices_file, devices_listing).unwrap();
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\ncat \"{}\" >&2\nexit 1\n",
+                    devices_file.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script.to_string_lossy().into_owned()
+        }
+        #[cfg(windows)]
+        {
+            let devices_file = directory.join("avf-devices.txt");
+            let script = directory.join("fake-avf-ffmpeg.cmd");
+            std::fs::write(&devices_file, devices_listing).unwrap();
+            std::fs::write(
+                &script,
+                format!(
+                    "@echo off\r\ntype \"{}\" 1>&2\r\nexit /b 1\r\n",
+                    devices_file.display()
+                ),
+            )
+            .unwrap();
+            script.to_string_lossy().into_owned()
+        }
     }
 
     /// A 4K60 recording is the shipping profile outside the bridge envelope on
@@ -46800,6 +48734,18 @@ mod tests {
     /// up at the start as before.
     #[tokio::test]
     async fn a_legacy_session_start_still_looks_up_its_ffmpeg_devices() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-legacy-start-lookup-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
+            &temp_dir,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
+        );
+
         let mut legacy_params = base_params(true, false);
         legacy_params.output.video = VideoSettings {
             preset: VideoPreset::Record4k60Experimental,
@@ -46814,28 +48760,35 @@ mod tests {
                 "Linux record-only 4K60 rides the compositor bridge"
             );
             let (bridge_capture, _binding, bridge_devices_resolved) =
-                session_start_capture_inputs("ffmpeg", &legacy_params)
+                session_start_capture_inputs(&fake_ffmpeg, &legacy_params)
                     .await
                     .unwrap();
             assert!(!bridge_devices_resolved);
             assert_eq!(bridge_capture.video, VideoInput::TestPattern);
-            assert!(bridge_capture.camera_index.is_none());
+            assert!(bridge_capture.camera_device_name.is_none());
             legacy_params.output.stream_enabled = true;
         }
         assert!(compositor_encoder_bridge_ruled_out(&legacy_params));
 
         let (capture, _binding, ffmpeg_devices_resolved) =
-            session_start_capture_inputs("ffmpeg", &legacy_params)
+            session_start_capture_inputs(&fake_ffmpeg, &legacy_params)
                 .await
                 .unwrap();
 
         assert!(ffmpeg_devices_resolved);
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
-        assert_eq!(capture.camera_index, Some(0));
+        assert_eq!(
+            capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("FaceTime HD Camera")
+        );
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::AvFoundation { index: 1 })
         );
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     /// The safety net behind the skip: a legacy graph chosen for a start that
@@ -46848,6 +48801,18 @@ mod tests {
         assert!(!legacy_graph_lacks_ffmpeg_devices(true, false));
         assert!(!legacy_graph_lacks_ffmpeg_devices(true, true));
 
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-legacy-placeholder-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
+            &temp_dir,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [3] Capture screen 0\n",
+        );
+
         let params = base_params(true, false);
         let mut capture = capture_inputs_without_ffmpeg_devices(&params);
         let session_bus = MicrophoneInput::SessionPcm {
@@ -46855,27 +48820,52 @@ mod tests {
         };
         capture.microphone = Some(session_bus.clone());
 
-        resolve_ffmpeg_devices(&mut capture, "ffmpeg", &params)
+        resolve_ffmpeg_devices(&mut capture, &fake_ffmpeg, &params)
             .await
             .unwrap();
 
         assert_eq!(capture.video, VideoInput::MacScreen { index: 3 });
-        assert_eq!(capture.camera_index, Some(0));
+        assert_eq!(
+            capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("FaceTime HD Camera")
+        );
         assert_eq!(capture.microphone, Some(session_bus));
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
     async fn camera_only_resolves_camera_as_video_input() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-camera-only-resolve-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let fake_ffmpeg = write_cross_platform_fake_avfoundation_ffmpeg(
+            &temp_dir,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
+        );
+
         let mut params = base_params(true, false);
         params.layout.layout_preset = LayoutPreset::CameraOnly;
 
-        let capture = resolve_capture_inputs("ffmpeg", &params)
+        let capture = resolve_capture_inputs(&fake_ffmpeg, &params)
             .await
             .unwrap()
             .capture;
 
-        assert_eq!(capture.video, VideoInput::MacCamera { index: 0 });
-        assert!(capture.camera_index.is_none());
+        assert_eq!(
+            capture.video,
+            VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            }
+        );
+        assert!(capture.camera_device_name.is_none());
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
     #[tokio::test]
@@ -46888,7 +48878,7 @@ mod tests {
             .unwrap()
             .capture;
 
-        assert!(capture.camera_index.is_none());
+        assert!(capture.camera_device_name.is_none());
     }
 
     #[tokio::test]
@@ -47009,7 +48999,7 @@ mod tests {
 
             let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
             assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
-            assert_eq!(resolved.capture.camera_index, None);
+            assert_eq!(resolved.capture.camera_device_name, None);
             assert_eq!(resolved.macos_video_binding, None);
             assert!(
                 !marker.exists(),
@@ -47059,7 +49049,7 @@ mod tests {
             if compositor_encoder_bridge_ruled_out(&params) {
                 assert_eq!(session_capture.video, VideoInput::BlankCanvas);
             }
-            assert_eq!(session_capture.camera_index, None);
+            assert_eq!(session_capture.camera_device_name, None);
             assert_eq!(session_binding, None);
             assert!(
                 !marker.exists(),
@@ -47217,9 +49207,9 @@ mod tests {
     }
 
     /// W98 review blocker 1: screen + camera startup refresh must update BOTH
-    /// the screen index and `capture.camera_index` from the same fresh probe,
-    /// so unplugging a camera during warm-up never leaves an old camera index
-    /// pointing at `Capture screen 0`.
+    /// the screen index and `capture.camera_device_name` from the same fresh
+    /// probe, so unplugging a camera during warm-up never leaves a stale screen
+    /// or camera binding.
     #[test]
     fn screen_plus_camera_refresh_updates_or_clears_camera_index_when_camera_removed() {
         use crate::devices::{
@@ -47258,14 +49248,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(initial_binding.screen_index, Some(3));
-        assert_eq!(initial_binding.camera_index, Some(1));
+        assert_eq!(
+            initial_binding
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
 
         // Subcase 1a: chosen Cam B is unplugged during mic warm-up. Index 1 is
         // now `Capture screen 0`! Refresh must update screen -> 2 and clear
-        // `capture.camera_index` to None (never leaving stale Some(1)).
+        // `capture.camera_device_name` to None.
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(1),
+            camera_device_name: Some(SafeAvFoundationCameraName::parse("Cam B").unwrap()),
             microphone: None,
         };
         let mut binding = Some(initial_binding.clone());
@@ -47305,8 +49300,8 @@ mod tests {
         .unwrap();
         assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
         assert_eq!(
-            capture.camera_index, None,
-            "removed camera must clear camera_index instead of opening Capture screen 0 at index 1"
+            capture.camera_device_name, None,
+            "removed camera must clear camera_device_name"
         );
         assert!(
             verify_macos_legacy_video_binding_against_topology(
@@ -47317,11 +49312,10 @@ mod tests {
         );
 
         // Subcase 1b: lower-numbered Cam A is unplugged during mic warm-up.
-        // Index 1 is now `Capture screen 0`, and Cam B moved to index 0!
-        // Refresh must update screen -> 2 AND camera_index -> Some(0).
+        // Screen moves 3 -> 2 and Cam B stays bound by its validated name.
         let mut capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(1),
+            camera_device_name: Some(SafeAvFoundationCameraName::parse("Cam B").unwrap()),
             microphone: None,
         };
         let mut binding = Some(initial_binding);
@@ -47353,9 +49347,11 @@ mod tests {
         .unwrap();
         assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
         assert_eq!(
-            capture.camera_index,
-            Some(0),
-            "shifted camera must move to its new index 0 instead of stale index 1 (Capture screen 0)"
+            capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B"),
         );
 
         // Subcase 1c: another camera disappears right before spawn (even with
@@ -47375,9 +49371,9 @@ mod tests {
     }
 
     /// W98 review blocker 2: camera-only legacy paths (4K60, snapshot, idle
-    /// preview) must bind their camera index to the topology snapshot so
-    /// unplugging a lower-numbered camera never opens `Capture screen 0` as
-    /// the whole picture.
+    /// preview) must open cameras by validated device name and bind to the
+    /// topology snapshot so unplugging a camera or plugging in a duplicate
+    /// never opens `Capture screen 0` or the wrong camera.
     #[test]
     fn camera_only_refresh_and_pre_spawn_never_open_screen_when_camera_removed() {
         use crate::devices::{
@@ -47411,11 +49407,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(initial_binding.screen_index, None);
-        assert_eq!(initial_binding.camera_index, Some(1));
+        assert_eq!(
+            initial_binding
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
 
-        // Subcase 2a: Cam A is unplugged between lookup and spawn (snapshot,
-        // idle preview, or pre-spawn check in 4K60). Index 1 is now
-        // `Capture screen 0` — pre-spawn verification MUST refuse!
+        // Subcase 2a: Cam A is unplugged between lookup and spawn. Pre-spawn
+        // verification MUST refuse!
         let after_cam_a_unplugged = AvFoundationTopologySnapshot {
             active_display_ids: Some(vec![111]),
             video_device_uids: Some(vec!["uid-cam-b".into()]),
@@ -47429,11 +49429,12 @@ mod tests {
         .to_string();
         assert_eq!(error, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
 
-        // Subcase 2b: startup refresh in CameraOnly moves Cam B to index 0
-        // instead of leaving stale MacCamera { index: 1 } (Capture screen 0).
+        // Subcase 2b: startup refresh in CameraOnly keeps Cam B by validated name.
         let mut capture = CaptureInputs {
-            video: VideoInput::MacCamera { index: 1 },
-            camera_index: None,
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
             microphone: None,
         };
         let mut binding = Some(initial_binding.clone());
@@ -47452,18 +49453,24 @@ mod tests {
             fresh_without_cam_a,
         )
         .unwrap();
-        assert_eq!(capture.video, VideoInput::MacCamera { index: 0 });
-        assert_eq!(capture.camera_index, None);
+        assert_eq!(
+            capture.video,
+            VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            }
+        );
+        assert_eq!(capture.camera_device_name, None);
 
         // Subcase 2c: chosen Cam B itself is unplugged during startup. Refresh
-        // must refuse with CHOSEN_CAMERA_NOT_FOUND_MESSAGE instead of opening
-        // index 1 (`Capture screen 0`).
+        // must refuse with CHOSEN_CAMERA_NOT_FOUND_MESSAGE.
         let mut capture = CaptureInputs {
-            video: VideoInput::MacCamera { index: 1 },
-            camera_index: None,
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
             microphone: None,
         };
-        let mut binding = Some(initial_binding);
+        let mut binding = Some(initial_binding.clone());
         let after_cam_b_unplugged = AvFoundationTopologySnapshot {
             active_display_ids: Some(vec![111]),
             video_device_uids: Some(vec!["uid-cam-a".into()]),
@@ -47486,6 +49493,100 @@ mod tests {
         .expect_err("unplugged chosen camera in camera-only must refuse")
         .to_string();
         assert_eq!(error, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
+
+        // Subcase 2d: a second identical "Cam B" is plugged in during startup
+        // (ambiguous duplicate name). Camera-only refresh must refuse with
+        // CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE instead of passing an index.
+        let mut capture = CaptureInputs {
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
+            microphone: None,
+        };
+        let mut binding = Some(initial_binding);
+        let after_duplicate_plugged = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec![
+                "uid-cam-a".into(),
+                "uid-cam-b".into(),
+                "uid-cam-b-2".into(),
+            ]),
+            topology_generation: 23,
+        };
+        let devices_with_duplicate = vec![
+            video(0, "Cam A"),
+            video(1, "Cam B"),
+            video(2, "Cam B"),
+            video(3, "Capture screen 0"),
+        ];
+        let fresh_duplicate = resolve_avfoundation_video_binding_from_probe(
+            &after_duplicate_plugged,
+            &after_duplicate_plugged,
+            &devices_with_duplicate,
+            None,
+            Some(AvFoundationCameraTarget::NativeName("Cam B")),
+        );
+        let error = apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::CameraOnly,
+            &mut capture,
+            &mut binding,
+            fresh_duplicate,
+        )
+        .expect_err("duplicate camera name in camera-only must refuse")
+        .to_string();
+        assert_eq!(error, CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE);
+
+        // Subcase 2e: Screen Off + Camera On refresh failure must report the
+        // camera message (not the screen message), and VerticalCameraOnly must
+        // get the camera-capture-fallback warning.
+        let mut screen_off_capture = CaptureInputs {
+            video: VideoInput::BlankCanvas,
+            camera_device_name: Some(SafeAvFoundationCameraName::parse("Cam B").unwrap()),
+            microphone: None,
+        };
+        let mut screen_off_binding = None;
+        let screen_off_err = apply_refreshed_avfoundation_video_binding(
+            &LayoutPreset::ScreenCamera,
+            &mut screen_off_capture,
+            &mut screen_off_binding,
+            Err(AvFoundationScreenResolveError::DisplayListChangedDuringProbe),
+        )
+        .expect_err("screen-off camera-on refresh error must refuse")
+        .to_string();
+        assert_eq!(screen_off_err, CHOSEN_CAMERA_CHANGED_DURING_START_MESSAGE);
+
+        let mut vertical_cam_params = base_params(true, false);
+        vertical_cam_params.layout.layout_preset = LayoutPreset::VerticalCameraOnly;
+        assert_eq!(
+            test_pattern_fallback_warning(&vertical_cam_params).map(|(code, _)| code),
+            Some("camera-capture-fallback")
+        );
+    }
+
+    /// Plan 279 M5: a two-camera layout never looks for a screen, and FFmpeg's
+    /// own graph, which opens one camera, refuses it.
+    #[tokio::test]
+    async fn ffmpegs_own_graph_refuses_a_two_camera_layout_and_looks_for_no_screen() {
+        for preset in [
+            LayoutPreset::DualSplit,
+            LayoutPreset::CameraPip,
+            LayoutPreset::VerticalDualSplit,
+            LayoutPreset::VerticalCameraPip,
+        ] {
+            assert!(ffmpeg_graph_is_camera_only(&preset));
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = preset;
+            params.sources.camera_id = None;
+            params.sources.test_pattern = false;
+            assert!(refuse_legacy_start_with_several_cameras(false, &params).is_err());
+            let resolved = resolve_capture_inputs("ffmpeg-does-not-exist", &params)
+                .await
+                .unwrap();
+            assert_eq!(resolved.capture.video, VideoInput::BlankCanvas);
+            assert_eq!(resolved.capture.camera_device_name, None);
+        }
+        assert!(!ffmpeg_graph_is_camera_only(&LayoutPreset::SideBySide));
     }
 
     /// W98 review test: drives the REAL `resolve_avfoundation_video_binding`,
@@ -47542,7 +49643,14 @@ mod tests {
 
         let resolved = resolve_capture_inputs(&fake_ffmpeg, &params).await.unwrap();
         assert_eq!(resolved.capture.video, VideoInput::MacScreen { index: 3 });
-        assert_eq!(resolved.capture.camera_index, Some(1));
+        assert_eq!(
+            resolved
+                .capture
+                .camera_device_name
+                .as_ref()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
         assert!(resolved.macos_video_binding.is_some());
 
         let mut capture = resolved.capture;
@@ -47573,8 +49681,7 @@ mod tests {
         assert_eq!(stale_err, CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE);
 
         // Real startup refresh must re-probe both sources together: screen
-        // moves 3 -> 2, and camera_index is cleared to None (never left at 1,
-        // which is now Capture screen 0).
+        // moves 3 -> 2, and camera_device_name is cleared to None.
         refresh_macos_legacy_video_binding_before_args(
             &fake_ffmpeg,
             &params,
@@ -47584,7 +49691,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(capture.video, VideoInput::MacScreen { index: 2 });
-        assert_eq!(capture.camera_index, None);
+        assert_eq!(capture.camera_device_name, None);
         verify_macos_legacy_video_binding_before_spawn(binding.as_ref()).unwrap();
 
         // A second change after refresh (even before topology_generation ticks)
@@ -47622,7 +49729,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(cam_binding.camera_index, Some(1));
+        assert_eq!(
+            cam_binding
+                .safe_camera_name()
+                .map(SafeAvFoundationCameraName::as_str),
+            Some("Cam B")
+        );
         verify_macos_legacy_video_binding_before_spawn(Some(&cam_binding)).unwrap();
 
         let mut cam_params = base_params(true, false);
@@ -47633,8 +49745,10 @@ mod tests {
         cam_params.sources.test_pattern = false;
 
         let mut cam_capture = CaptureInputs {
-            video: VideoInput::MacCamera { index: 1 },
-            camera_index: None,
+            video: VideoInput::MacCamera {
+                device_name: SafeAvFoundationCameraName::parse("Cam B").unwrap(),
+            },
+            camera_device_name: None,
             microphone: None,
         };
         let mut cam_binding_opt = Some(cam_binding);
@@ -47672,6 +49786,723 @@ mod tests {
         assert_eq!(cam_refresh_err, CHOSEN_CAMERA_NOT_FOUND_MESSAGE);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// Parallel `session_audio` tests inside the same `cargo test` binary
+    /// increment process-wide `OWNED_WRITERS` / `OWNED_PRODUCERS` atomics,
+    /// which can trip `start_session`'s `MICROPHONE_CLEANUP_GRACE` gate.
+    /// Wait for any unrelated test's audio cleanup before invoking
+    /// `start_session` (the topology sequence is not consumed until after
+    /// admission, so retrying on that exact admission error is safe).
+    #[cfg(unix)]
+    async fn start_session_waiting_for_parallel_audio_tests(
+        state: AppState,
+        params: StartSessionParams,
+    ) -> Result<RecordingStatus> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            while crate::session_audio::cleanup_pending(0) && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            match start_session(state.clone(), params.clone()).await {
+                Err(error)
+                    if error
+                        .to_string()
+                        .contains("The previous microphone is still opening or closing")
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// W98 follow-up (G13dw review): drives the real `start_session` end-to-end
+    /// with a scripted topology that stays unchanged through `resolve` and
+    /// `refresh_macos_legacy_video_binding_before_args`, and shifts right
+    /// before `verify_macos_legacy_video_binding_before_spawn` (`recording.rs`).
+    /// Fails if the pre-spawn check in `start_session_with_timeline` is deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_session_refuses_when_topology_changes_right_before_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-w98-prespawn-start-session-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let spawn_marker = temp_dir.join("recording-ffmpeg-spawned");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-list_devices\" ]; then\n\
+                     echo '[AVFoundation indev @ 0x1] AVFoundation video devices:' >&2\n\
+                     echo '[AVFoundation indev @ 0x1] [0] FaceTime HD Camera' >&2\n\
+                     echo '[AVFoundation indev @ 0x1] [1] Capture screen 0' >&2\n\
+                     echo '[AVFoundation indev @ 0x1] [2] Capture screen 1' >&2\n\
+                     exit 1\n\
+                   fi\n\
+                 done\n\
+                 printf '%s\\n' \"$@\" > \"{}\"\n\
+                 exit 1\n",
+                spawn_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let stable = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-cam-0".into()]),
+            topology_generation: 70,
+        };
+        let shifted_right_before_spawn = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111]),
+            video_device_uids: Some(vec!["uid-cam-0".into()]),
+            topology_generation: 71,
+        };
+        // Calls 1 & 2: resolve_avfoundation_video_binding (before & after probe).
+        // Call 3: refresh_macos_legacy_video_binding_before_args (still stable).
+        // Call 4: verify_macos_legacy_video_binding_before_spawn (shifted!).
+        let _topology_guard = crate::devices::set_test_macos_avfoundation_topology_sequence(vec![
+            stable.clone(),
+            stable.clone(),
+            stable,
+            shifted_right_before_spawn,
+        ]);
+        #[cfg(not(target_os = "macos"))]
+        let _legacy_guard = force_legacy_encoder_bridge_for_test();
+
+        let state = test_state();
+        let mut params = base_params(true, false);
+        params.sources.screen_id = Some("screen:screencapturekit:222".to_string());
+        params.sources.window_id = None;
+        params.sources.camera_id = None;
+        params.sources.microphone_id = None;
+        params.sources.test_pattern = false;
+        params.layout.layout_preset = LayoutPreset::ScreenOnly;
+        params.output.output_directory = Some(temp_dir.to_string_lossy().into_owned());
+        params.output.ffmpeg_path = Some(script.to_string_lossy().into_owned());
+        #[cfg(target_os = "macos")]
+        {
+            params.output.video = VideoSettings {
+                preset: VideoPreset::Record4k60Experimental,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                bitrate_kbps: 50_000,
+            };
+        }
+
+        let error = format!(
+            "{:#}",
+            start_session_waiting_for_parallel_audio_tests(state.clone(), params)
+                .await
+                .expect_err("topology shift right before spawn must refuse start_session")
+        );
+        assert!(
+            error.contains(CHOSEN_SCREEN_CHANGED_DURING_START_MESSAGE),
+            "expected pre-spawn topology refusal, got: {error}"
+        );
+        assert!(state.recording.lock().await.is_none());
+        assert!(
+            !spawn_marker.exists(),
+            "FFmpeg recording process must never spawn when pre-spawn check refuses"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// W98 follow-up: proves end-to-end through `start_session` that macOS
+    /// legacy cameras open strictly by validated name (`-i "<name>:none"`),
+    /// and that unsafe/duplicate camera names omit the camera in Screen+Camera
+    /// (with a `camera-source-unavailable` health event) and refuse in
+    /// CameraOnly / VerticalCameraOnly without ever spawning an integer index.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_session_opens_macos_camera_by_name_and_handles_unsafe_camera_names_safely() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-w98-camera-by-name-start-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let devices_file = temp_dir.join("avf-devices.txt");
+        let args_log = temp_dir.join("spawned-ffmpeg-args.txt");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 is_avfoundation=0\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-list_devices\" ]; then\n\
+                     cat \"{}\" >&2\n\
+                     exit 1\n\
+                   fi\n\
+                   if [ \"$arg\" = \"avfoundation\" ]; then\n\
+                     is_avfoundation=1\n\
+                   fi\n\
+                 done\n\
+                 if [ \"$is_avfoundation\" = \"1\" ]; then\n\
+                   printf '%s\\n' \"$@\" > \"{}\"\n\
+                 fi\n\
+                 exit 1\n",
+                devices_file.display(),
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffmpeg = script.to_string_lossy().into_owned();
+
+        #[cfg(not(target_os = "macos"))]
+        let _legacy_guard = force_legacy_encoder_bridge_for_test();
+
+        let make_params =
+            |preset: LayoutPreset, screen_id: Option<&str>, camera_id: Option<&str>| {
+                let mut params = base_params(true, false);
+                params.layout.layout_preset = preset;
+                params.sources.screen_id = screen_id.map(str::to_string);
+                params.sources.window_id = None;
+                params.sources.camera_id = camera_id.map(str::to_string);
+                params.sources.microphone_id = None;
+                params.sources.test_pattern = false;
+                params.output.output_directory = Some(temp_dir.to_string_lossy().into_owned());
+                params.output.ffmpeg_path = Some(fake_ffmpeg.clone());
+                #[cfg(target_os = "macos")]
+                {
+                    params.output.video = VideoSettings {
+                        preset: VideoPreset::Record4k60Experimental,
+                        width: 3840,
+                        height: 2160,
+                        fps: 60,
+                        bitrate_kbps: 50_000,
+                    };
+                }
+                if params.layout.layout_preset.is_vertical() {
+                    std::mem::swap(
+                        &mut params.output.video.width,
+                        &mut params.output.video.height,
+                    );
+                }
+                params
+            };
+
+        // Case 1: Safe camera name ("FaceTime HD Camera") in Screen + Camera.
+        // Recording FFmpeg must receive `-i 2:none` for display 222 and
+        // `-i FaceTime HD Camera:none` for the camera (NEVER `-i 0:none`).
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _topology_guard =
+            crate::devices::set_test_macos_avfoundation_topology(AvFoundationTopologySnapshot {
+                active_display_ids: Some(vec![111, 222]),
+                video_device_uids: Some(vec!["uid-ft".into()]),
+                topology_generation: 80,
+            });
+        let _ = std::fs::remove_file(&args_log);
+        let state = test_state();
+        let case1_result = start_session_waiting_for_parallel_audio_tests(
+            state,
+            make_params(
+                LayoutPreset::ScreenCamera,
+                Some("screen:screencapturekit:222"),
+                Some("camera:avfoundation:0"),
+            ),
+        )
+        .await;
+        let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+            panic!(
+                "safe Screen+Camera start should reach FFmpeg spawn (read err={error:?}, start_result={case1_result:?})"
+            )
+        });
+        let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+        assert!(
+            spawned_lines.contains(&"2:none"),
+            "screen must open exact index 2: {spawned_lines:?}"
+        );
+        assert!(
+            spawned_lines.contains(&"FaceTime HD Camera:none"),
+            "camera must open by validated name: {spawned_lines:?}"
+        );
+        assert!(
+            !spawned_lines.contains(&"0:none"),
+            "camera must never open by integer index 0: {spawned_lines:?}"
+        );
+
+        // Case 2: Unsafe camera name ("4K Camera") in Screen + Camera -> omits
+        // the camera safely, opens only screen `2:none`, and never passes
+        // `0:none` or `4K Camera:none`.
+        std::fs::write(
+            &devices_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] 4K Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&args_log);
+        let state = test_state();
+        let mut events = state.events.subscribe();
+        let case2_result = start_session_waiting_for_parallel_audio_tests(
+            state,
+            make_params(
+                LayoutPreset::ScreenCamera,
+                Some("screen:screencapturekit:222"),
+                Some("camera:avfoundation:0"),
+            ),
+        )
+        .await;
+        let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+            panic!(
+                "unsafe Screen+Camera start should continue without camera (read err={error:?}, start_result={case2_result:?})"
+            )
+        });
+        let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+        assert!(spawned_lines.contains(&"2:none"), "{spawned_lines:?}");
+        assert!(!spawned_lines.contains(&"0:none"), "{spawned_lines:?}");
+        assert!(
+            !spawned_lines.contains(&"4K Camera:none"),
+            "{spawned_lines:?}"
+        );
+        let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        assert!(
+            emitted.iter().any(|event| {
+                event.event == "health.event"
+                    && event.payload.get("code").and_then(|v| v.as_str())
+                        == Some("camera-source-unavailable")
+                    && event.payload.get("message").and_then(|v| v.as_str())
+                        == Some(CAMERA_UNSAFE_NAME_OVERLAY_NOTICE)
+            }),
+            "unsafe Screen+Camera start must emit camera-source-unavailable notice: {emitted:?}"
+        );
+
+        // Case 3: Unsafe ("4K Camera") AND duplicate ("USB Camera") in
+        // CameraOnly / VerticalCameraOnly -> REFUSES before spawning FFmpeg.
+        for (listing, preset) in [
+            (
+                "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                 [AVFoundation indev @ 0x1] [0] 4K Camera\n\
+                 [AVFoundation indev @ 0x1] [1] Capture screen 0\n",
+                LayoutPreset::CameraOnly,
+            ),
+            (
+                "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+                 [AVFoundation indev @ 0x1] [0] USB Camera\n\
+                 [AVFoundation indev @ 0x1] [1] USB Camera\n\
+                 [AVFoundation indev @ 0x1] [2] Capture screen 0\n",
+                LayoutPreset::VerticalCameraOnly,
+            ),
+        ] {
+            std::fs::write(&devices_file, listing).unwrap();
+            let _ = std::fs::remove_file(&args_log);
+            let state = test_state();
+            let error = format!(
+                "{:#}",
+                start_session_waiting_for_parallel_audio_tests(
+                    state.clone(),
+                    make_params(preset, None, Some("camera:avfoundation:0")),
+                )
+                .await
+                .expect_err("unsafe or duplicate camera in camera-only must refuse")
+            );
+            assert!(
+                error.contains(CHOSEN_CAMERA_UNSAFE_NAME_LEGACY_MESSAGE),
+                "expected unsafe camera refusal, got: {error}"
+            );
+            assert!(state.recording.lock().await.is_none());
+            assert!(
+                !args_log.exists(),
+                "FFmpeg must never spawn for refused camera-only unsafe name"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// W116 follow-up (G13dw review #6491844086): proves through `start_session`
+    /// that when an overlay camera was resolved initially and then disappears or
+    /// becomes unsafe before `refresh_macos_legacy_video_binding_before_args`,
+    /// `start_session` emits the `camera-source-unavailable` health warning and
+    /// continues with only the freshly bound screen. Fails if the post-refresh
+    /// warning block in `start_session_with_timeline` is removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_session_emits_camera_unavailable_when_startup_refresh_drops_camera() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "videorc-w116-refresh-drop-camera-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let probe1_file = temp_dir.join("probe1.txt");
+        let probe2_file = temp_dir.join("probe2.txt");
+        let probe_counter = temp_dir.join("probe-count.txt");
+        let args_log = temp_dir.join("spawned-ffmpeg-args.txt");
+        let script = temp_dir.join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 is_avfoundation=0\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"-list_devices\" ]; then\n\
+                     count=0\n\
+                     if [ -f \"{counter}\" ]; then count=$(cat \"{counter}\"); fi\n\
+                     count=$((count + 1))\n\
+                     printf '%s' \"$count\" > \"{counter}\"\n\
+                     if [ \"$count\" -eq 1 ]; then\n\
+                       cat \"{p1}\" >&2\n\
+                     else\n\
+                       cat \"{p2}\" >&2\n\
+                     fi\n\
+                     exit 1\n\
+                   fi\n\
+                   if [ \"$arg\" = \"avfoundation\" ]; then\n\
+                     is_avfoundation=1\n\
+                   fi\n\
+                 done\n\
+                 if [ \"$is_avfoundation\" = \"1\" ]; then\n\
+                   printf '%s\\n' \"$@\" > \"{args}\"\n\
+                 fi\n\
+                 exit 1\n",
+                counter = probe_counter.display(),
+                p1 = probe1_file.display(),
+                p2 = probe2_file.display(),
+                args = args_log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_ffmpeg = script.to_string_lossy().into_owned();
+
+        #[cfg(not(target_os = "macos"))]
+        let _legacy_guard = force_legacy_encoder_bridge_for_test();
+
+        std::fs::write(
+            &probe1_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+
+        let make_params = || {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = LayoutPreset::ScreenCamera;
+            params.sources.screen_id = Some("screen:screencapturekit:222".to_string());
+            params.sources.window_id = None;
+            params.sources.camera_id = Some("camera:avfoundation:0".to_string());
+            params.sources.microphone_id = None;
+            params.sources.test_pattern = false;
+            params.output.output_directory = Some(temp_dir.to_string_lossy().into_owned());
+            params.output.ffmpeg_path = Some(fake_ffmpeg.clone());
+            #[cfg(target_os = "macos")]
+            {
+                params.output.video = VideoSettings {
+                    preset: VideoPreset::Record4k60Experimental,
+                    width: 3840,
+                    height: 2160,
+                    fps: 60,
+                    bitrate_kbps: 50_000,
+                };
+            }
+            params
+        };
+
+        let initial_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-ft".into()]),
+            topology_generation: 90,
+        };
+
+        // Case A: Camera unplugged before startup refresh -> screen re-binds
+        // from index 2 to index 1, camera is dropped, and the generic
+        // `camera-source-unavailable` notice is emitted after refresh.
+        let unplugged_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec![]),
+            topology_generation: 91,
+        };
+        std::fs::write(
+            &probe2_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 1\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&probe_counter);
+        let _ = std::fs::remove_file(&args_log);
+        {
+            let _topology_guard =
+                crate::devices::set_test_macos_avfoundation_topology_sequence(vec![
+                    initial_topology.clone(),
+                    initial_topology.clone(),
+                    unplugged_topology.clone(),
+                    unplugged_topology.clone(),
+                    unplugged_topology.clone(),
+                    unplugged_topology,
+                ]);
+            let state = test_state();
+            let mut events = state.events.subscribe();
+            let result = start_session_waiting_for_parallel_audio_tests(state, make_params()).await;
+            let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+                panic!(
+                    "refresh-dropped camera start should continue with screen only (read err={error:?}, start_result={result:?})"
+                )
+            });
+            let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+            assert!(
+                spawned_lines.contains(&"1:none"),
+                "screen must re-bind to index 1 after camera unplug: {spawned_lines:?}"
+            );
+            assert!(!spawned_lines.contains(&"2:none"), "{spawned_lines:?}");
+            assert!(!spawned_lines.contains(&"0:none"), "{spawned_lines:?}");
+            assert!(
+                !spawned_lines.contains(&"FaceTime HD Camera:none"),
+                "{spawned_lines:?}"
+            );
+            let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+            assert!(
+                emitted.iter().any(|event| {
+                    event.event == "health.event"
+                        && event.payload.get("code").and_then(|v| v.as_str())
+                            == Some("camera-source-unavailable")
+                        && event.payload.get("message").and_then(|v| v.as_str())
+                            == Some(
+                                "Selected camera could not be bridged to the current FFmpeg recording path; continuing without the camera.",
+                            )
+                }),
+                "startup refresh dropping disappeared camera must emit camera-source-unavailable notice: {emitted:?}"
+            );
+        }
+
+        // Case B: Camera replaced by an unsafe name (`Capture  screen 1`)
+        // before startup refresh -> camera is dropped with the unsafe-name
+        // notice and only screen `2:none` is opened.
+        let unsafe_topology = AvFoundationTopologySnapshot {
+            active_display_ids: Some(vec![111, 222]),
+            video_device_uids: Some(vec!["uid-odd".into()]),
+            topology_generation: 92,
+        };
+        std::fs::write(
+            &probe2_file,
+            "[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+             [AVFoundation indev @ 0x1] [0] Capture  screen 1\n\
+             [AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+             [AVFoundation indev @ 0x1] [2] Capture screen 1\n",
+        )
+        .unwrap();
+        let _ = std::fs::remove_file(&probe_counter);
+        let _ = std::fs::remove_file(&args_log);
+        {
+            let _topology_guard =
+                crate::devices::set_test_macos_avfoundation_topology_sequence(vec![
+                    initial_topology.clone(),
+                    initial_topology,
+                    unsafe_topology.clone(),
+                    unsafe_topology.clone(),
+                    unsafe_topology.clone(),
+                    unsafe_topology,
+                ]);
+            let state = test_state();
+            let mut events = state.events.subscribe();
+            let result = start_session_waiting_for_parallel_audio_tests(state, make_params()).await;
+            let spawned_args = std::fs::read_to_string(&args_log).unwrap_or_else(|error| {
+                panic!(
+                    "refresh-unsafe camera start should continue with screen only (read err={error:?}, start_result={result:?})"
+                )
+            });
+            let spawned_lines: Vec<&str> = spawned_args.lines().collect();
+            assert!(spawned_lines.contains(&"2:none"), "{spawned_lines:?}");
+            assert!(!spawned_lines.contains(&"0:none"), "{spawned_lines:?}");
+            assert!(
+                !spawned_lines.contains(&"Capture  screen 1:none"),
+                "{spawned_lines:?}"
+            );
+            let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+            assert!(
+                emitted.iter().any(|event| {
+                    event.event == "health.event"
+                        && event.payload.get("code").and_then(|v| v.as_str())
+                            == Some("camera-source-unavailable")
+                        && event.payload.get("message").and_then(|v| v.as_str())
+                            == Some(CAMERA_UNSAFE_NAME_OVERLAY_NOTICE)
+                }),
+                "startup refresh dropping unsafe-name camera must emit unsafe-name camera-source-unavailable notice: {emitted:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    /// W116 real-Mac check follow-up (G9p61 / G16il): pins that macOS legacy
+    /// by-name camera opening (`-i "<name>:none"`) emits the exact same
+    /// `avfoundation` input options as index-based opening and preserves aspect
+    /// ratio and target size regardless of camera orientation (such as a
+    /// `1080x1920` upright camera).
+    #[test]
+    fn macos_legacy_camera_by_name_preserves_input_options_and_shape_size() {
+        let camera_name = SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap();
+
+        // 1. Input options before `-i` match the previous index-based opening
+        //    byte-for-byte, differing only in `"<name>:none"` vs `"0:none"`.
+        let mut by_index_args = Vec::new();
+        append_avfoundation_video_input(&mut by_index_args, 0, 60, false);
+        let mut by_name_args = Vec::new();
+        append_avfoundation_camera_input(&mut by_name_args, &camera_name, 60);
+        assert_eq!(
+            &by_name_args[..by_name_args.len() - 1],
+            &by_index_args[..by_index_args.len() - 1],
+            "by-name camera opening must pass the exact same avfoundation input options as index opening"
+        );
+        assert_eq!(
+            by_name_args.last().map(String::as_str),
+            Some("FaceTime HD Camera:none")
+        );
+
+        let macos_encoder = ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos);
+        let output_path = Path::new("/tmp/videorc-w116-check.mkv");
+
+        let make_4k60_params = |preset: LayoutPreset, camera_fit: CameraFit| {
+            let mut params = base_params(true, false);
+            params.layout.layout_preset = preset;
+            params.layout.camera_fit = camera_fit;
+            params.output.video = VideoSettings {
+                preset: VideoPreset::Record4k60Experimental,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                bitrate_kbps: 50_000,
+            };
+            params
+        };
+
+        let assert_by_name_and_aspect_preserving_filter =
+            |label: &str,
+             capture: &CaptureInputs,
+             params: &StartSessionParams,
+             expected_filter_fragments: &[&str]| {
+                let args = ffmpeg_args_with_encoder(
+                    capture,
+                    params,
+                    Some(output_path),
+                    &[],
+                    None,
+                    &macos_encoder,
+                )
+                .unwrap();
+
+                assert!(
+                    args.iter().any(|arg| arg == "FaceTime HD Camera:none"),
+                    "{label}: camera must open by validated name: {args:?}"
+                );
+                let filter = arg_value(&args, "-filter_complex")
+                    .unwrap_or_else(|| panic!("{label}: missing -filter_complex: {args:?}"));
+                for fragment in expected_filter_fragments {
+                    assert!(
+                        filter.contains(fragment),
+                        "{label}: filtergraph missing `{fragment}`: {filter}"
+                    );
+                }
+            };
+
+        let camera_only_capture = CaptureInputs {
+            video: VideoInput::MacCamera {
+                device_name: camera_name.clone(),
+            },
+            camera_device_name: None,
+            microphone: None,
+        };
+        let screen_camera_capture = CaptureInputs {
+            video: VideoInput::MacScreen { index: 1 },
+            camera_device_name: Some(camera_name.clone()),
+            microphone: None,
+        };
+
+        // 2. CameraOnly (Fit & Fill) preserve aspect ratio and output 3840x2160.
+        assert_by_name_and_aspect_preserving_filter(
+            "camera_only_fit",
+            &camera_only_capture,
+            &make_4k60_params(LayoutPreset::CameraOnly, CameraFit::Fit),
+            &[
+                "scale=3840:2160:force_original_aspect_ratio=decrease",
+                "pad=3840:2160:(ow-iw)/2:(oh-ih)/2",
+            ],
+        );
+        assert_by_name_and_aspect_preserving_filter(
+            "camera_only_fill",
+            &camera_only_capture,
+            &make_4k60_params(LayoutPreset::CameraOnly, CameraFit::Fill),
+            &[
+                "scale=3840:2160:force_original_aspect_ratio=increase",
+                "crop=w=3840:h=2160:",
+            ],
+        );
+
+        // 3. ScreenCamera overlay constrains camera shape without stretching.
+        assert_by_name_and_aspect_preserving_filter(
+            "screen_camera_overlay",
+            &screen_camera_capture,
+            &make_4k60_params(LayoutPreset::ScreenCamera, CameraFit::Fill),
+            &["force_original_aspect_ratio=increase", "crop=w="],
+        );
+
+        // 4. SideBySide preserves aspect ratio on the camera half.
+        assert_by_name_and_aspect_preserving_filter(
+            "side_by_side",
+            &screen_camera_capture,
+            &make_4k60_params(LayoutPreset::SideBySide, CameraFit::Fit),
+            &["force_original_aspect_ratio=decrease", "pad="],
+        );
+
+        // 5. Explicit scene graph (Cover & Contain) constrains the camera layer
+        //    with `force_original_aspect_ratio=`.
+        for (fit, expected) in [
+            (
+                CameraFit::Fill,
+                [
+                    "scale=3840:2160:force_original_aspect_ratio=increase,crop=3840:2160:x='",
+                    "',format=rgba",
+                ]
+                .as_slice(),
+            ),
+            (
+                CameraFit::Fit,
+                [
+                    "scale=3840:2160:force_original_aspect_ratio=decrease,format=rgba,pad=3840:2160:(ow-iw)/2:(oh-ih)/2:color=black@0",
+                ]
+                .as_slice(),
+            ),
+        ] {
+            let mut params = make_4k60_params(LayoutPreset::CameraOnly, fit);
+            params.scene = Some(scene_with_sources(vec![scene_source(
+                "camera",
+                SceneSourceKind::Camera,
+                scene_transform(0.0, 0.0, 1.0, 1.0),
+                true,
+            )]));
+            assert_by_name_and_aspect_preserving_filter(
+                "scene_camera_only",
+                &camera_only_capture,
+                &params,
+                expected,
+            );
+        }
     }
 
     #[test]
@@ -47855,6 +50686,7 @@ mod tests {
         sources.start(
             "session".into(),
             crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: None,
@@ -47900,7 +50732,7 @@ mod tests {
                 backend: WindowsScreenCaptureBackend::GdiGrabDesktop,
             }
         );
-        assert_eq!(capture.camera_index, None);
+        assert_eq!(capture.camera_device_name, None);
         assert_eq!(
             capture.microphone,
             Some(MicrophoneInput::WindowsDshow {
@@ -47939,7 +50771,7 @@ mod tests {
             let microphone_is_live = microphone.is_some();
             let capture = CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone,
             };
             for streaming in [false, true] {
@@ -48132,8 +50964,21 @@ mod tests {
                 device_name: "USB Camera".to_string(),
             }
         );
-        assert!(capture.camera_index.is_none());
+        assert!(capture.camera_device_name.is_none());
         assert!(capture.microphone.is_none());
+
+        // Plan 279 M1: a Windows twin id never resolves to a bare friendly name.
+        let twin_id = crate::camera_capture::windows_dshow_twin_camera_device_id(
+            "USB Camera",
+            r"usb#vid_046d&pid_0892&mi_00#6&2800b706&0&0000",
+        );
+        let twin_resolved =
+            resolve_primary_camera_video_input("ffmpeg-does-not-exist", Some(&twin_id), false)
+                .await;
+        assert!(
+            twin_resolved.is_err(),
+            "Windows twin id must refuse rather than resolving to a bare friendly name: {twin_resolved:?}"
+        );
     }
 
     #[test]
@@ -48162,12 +51007,25 @@ mod tests {
         let right = video_filter(Some(1), &params, false);
         assert!(right.contains("crop=1792:1440"), "screen region: {right}");
         assert!(right.contains("[1:v]setpts=PTS-STARTPTS,"));
-        assert!(right.contains("[sbs_screen][sbs_camera]hstack=inputs=2"));
-        assert!(!right.contains("overlay"));
+        assert!(
+            right.contains("pad=2560:1440:0:0:black[sbs_screen]"),
+            "{right}"
+        );
+        assert!(right.contains("[sbs_screen][sbs_camera]overlay=x=1792:y=0[v]"));
 
         params.layout.side_by_side_camera_side = SideBySideCameraSide::Left;
         let left = video_filter(Some(1), &params, false);
-        assert!(left.contains("[sbs_camera][sbs_screen]hstack=inputs=2"));
+        assert!(
+            left.contains("pad=2560:1440:768:0:black[sbs_screen]"),
+            "{left}"
+        );
+        assert!(left.contains("[sbs_screen][sbs_camera]overlay=x=0:y=0[v]"));
+
+        let no_camera = video_filter(None, &params, false);
+        assert!(
+            no_camera.ends_with("pad=2560:1440:768:0:black[v]"),
+            "{no_camera}"
+        );
     }
 
     #[test]
@@ -48199,21 +51057,21 @@ mod tests {
         // Camera band on top, screen below; both bands COVER — fill + center
         // crop, never letterboxed (2026-07-13 fill-crop plan).
         assert!(
-            filter.contains("[vt_camera][vt_screen]vstack=inputs=2"),
+            filter.contains("pad=1080:1920:0:768:black[vt_screen]")
+                && filter.contains("[vt_screen][vt_camera]overlay=x=0:y=0[v]"),
             "stacked filter: {filter}"
         );
         assert!(
             filter.contains("scale=1080:1152:force_original_aspect_ratio=increase,crop=1080:1152"),
             "screen covers: {filter}"
         );
-        assert!(!filter.contains("pad="), "no letterbox pad: {filter}");
-        assert!(!filter.contains("overlay"));
+        assert!(!filter.contains("(ow-iw)/2"), "no letterbox pad: {filter}");
 
         // Without a camera input the bands collapse: the screen covers the
         // whole canvas — never a black camera band (full-canvas fill plan).
         let no_camera = video_filter(None, &params, false);
         assert!(!no_camera.contains("color=c=black"), "{no_camera}");
-        assert!(!no_camera.contains("vstack"), "{no_camera}");
+        assert!(!no_camera.contains("overlay"), "{no_camera}");
         assert!(
             no_camera.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48232,14 +51090,14 @@ mod tests {
         let filter = video_filter(Some(1), &params, false);
         // Screen band on top, camera below — the mirrored stack; bands cover.
         assert!(
-            filter.contains("[vt_screen][vt_camera]vstack=inputs=2"),
+            filter.contains("pad=1080:1920:0:0:black[vt_screen]")
+                && filter.contains("[vt_screen][vt_camera]overlay=x=0:y=1152[v]"),
             "stacked filter: {filter}"
         );
         assert!(
             filter.contains("scale=1080:1152:force_original_aspect_ratio=increase,crop=1080:1152"),
             "screen covers: {filter}"
         );
-        assert!(!filter.contains("overlay"));
     }
 
     #[test]
@@ -48265,7 +51123,7 @@ mod tests {
             "camera band: {filter}"
         );
         assert!(
-            filter.contains("[vt_screen][vt_camera]vstack=inputs=2"),
+            filter.contains("[vt_screen][vt_camera]overlay=x=0:y=608[v]"),
             "stack order kept: {filter}"
         );
 
@@ -48273,7 +51131,7 @@ mod tests {
         params.layout.layout_preset = LayoutPreset::VerticalCameraTop;
         let top = video_filter(Some(1), &params, false);
         assert!(
-            top.contains("[vt_camera][vt_screen]vstack=inputs=2"),
+            top.contains("[vt_screen][vt_camera]overlay=x=0:y=0[v]"),
             "{top}"
         );
         assert!(top.contains("pad=1080:608"), "{top}");
@@ -48303,7 +51161,7 @@ mod tests {
         let filter = video_filter(Some(1), &params, false);
         // 50/50: both halves cover their 960 bands.
         assert!(
-            filter.contains("[vt_screen][vt_camera]vstack=inputs=2"),
+            filter.contains("[vt_screen][vt_camera]overlay=x=0:y=960[v]"),
             "stacked filter: {filter}"
         );
         assert!(
@@ -48312,7 +51170,7 @@ mod tests {
         );
         // Camera-less split collapses to a full-canvas covered screen.
         let no_camera = video_filter(None, &params, false);
-        assert!(!no_camera.contains("vstack"), "{no_camera}");
+        assert!(!no_camera.contains("overlay"), "{no_camera}");
         assert!(
             no_camera.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48333,7 +51191,7 @@ mod tests {
 
         let filter = video_filter(Some(1), &params, false);
         assert!(filter.contains("overlay=x="), "overlay path: {filter}");
-        assert!(!filter.contains("vstack"), "no stacking: {filter}");
+        assert!(!filter.contains("[vt_"), "no bands: {filter}");
         assert!(
             filter.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48354,7 +51212,6 @@ mod tests {
         // canvas is always FILLED — Fit must not pad the frame.
         let filter = video_filter(None, &params, false);
         assert!(!filter.contains("overlay"), "no overlay: {filter}");
-        assert!(!filter.contains("vstack"), "no stacking: {filter}");
         assert!(!filter.contains("pad="), "no letterbox pad: {filter}");
         assert!(
             filter.contains("crop=w=1080:h=1920"),
@@ -48398,7 +51255,6 @@ mod tests {
         // the base path then renders the screen alone.
         let filter = video_filter(None, &params, false);
         assert!(!filter.contains("overlay"), "no overlay: {filter}");
-        assert!(!filter.contains("vstack"), "no stacking: {filter}");
         assert!(
             filter.contains(
                 "scale=w=1080:h=1920:force_original_aspect_ratio=increase,crop=1080:1920"
@@ -48427,9 +51283,11 @@ mod tests {
         assert!(source_iso_video_output_supported(
             EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs
         ));
-        assert!(!source_iso_video_output_supported(
-            EncoderBridgeVideoOutput::RawYuv420p
-        ));
+        // Plan 279 M12: on Linux each file encodes its own raw YUV.
+        assert_eq!(
+            source_iso_video_output_supported(EncoderBridgeVideoOutput::RawYuv420p),
+            cfg!(target_os = "linux")
+        );
         assert!(!source_iso_video_output_supported(
             EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
         ));
@@ -48449,7 +51307,7 @@ mod tests {
         });
         assert!(normalize_replay_only_params(&mut buffer));
         assert!(buffer.output.record_enabled);
-        assert!(crate::source_iso::armed_plan(&buffer.output).is_none());
+        assert!(!crate::source_iso::is_armed(&buffer.output));
         crate::source_iso::validate_separate_source_recordings(&buffer)
             .expect("a buffer-only start carries no ISO request");
 
@@ -48461,7 +51319,7 @@ mod tests {
         });
         assert!(!normalize_replay_only_params(&mut record));
         assert_eq!(record.output.separate_source_recordings, separate);
-        assert!(crate::source_iso::armed_plan(&record.output).is_some());
+        assert!(crate::source_iso::is_armed(&record.output));
     }
 
     /// Plan 205 D2 (owner): a buffer-only (Clips) session keeps planning
@@ -48547,7 +51405,7 @@ mod tests {
         fn capture() -> CaptureInputs {
             CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::SessionPcm {
                     fifo_path: PathBuf::from("/tmp/videorc-replay-test-audio.f32le"),
                 }),
@@ -49262,7 +52120,7 @@ mod tests {
         let params = base_params(true, false);
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let encoder = ResolvedFfmpegH264Encoder {
@@ -49380,7 +52238,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -49608,7 +52466,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -49678,7 +52536,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -49753,7 +52611,7 @@ mod tests {
             let args = bridge_recording_ffmpeg_args(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &params,
@@ -49782,7 +52640,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -49830,7 +52688,7 @@ mod tests {
     fn media_foundation_copy_outputs_declare_the_encoder_rate_not_the_probe_guess() {
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let fifo_path = Path::new("/tmp/videorc-bridge-input.ts");
@@ -49950,7 +52808,7 @@ mod tests {
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(audio_fifo_path.clone()),
@@ -50023,7 +52881,7 @@ mod tests {
         let output_path = Path::new("/tmp/videorc-benchmark.mkv");
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let args_for = |params: &StartSessionParams, platform: FfmpegH264Platform| {
@@ -50084,7 +52942,7 @@ mod tests {
         let output_path = Path::new("/tmp/videorc-benchmark-legacy.mkv");
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let args_for = |params: &StartSessionParams, platform: FfmpegH264Platform| {
@@ -50155,7 +53013,7 @@ mod tests {
         let args = bridge_compositor_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50271,7 +53129,7 @@ mod tests {
         let args = bridge_compositor_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50359,7 +53217,7 @@ mod tests {
         let args = bridge_compositor_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50467,7 +53325,7 @@ mod tests {
         let targets = stream_targets_from_streaming(streaming).unwrap();
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: None,
         };
         let output = Path::new("/tmp/nominal-rate.mkv");
@@ -50566,7 +53424,7 @@ mod tests {
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50715,7 +53573,7 @@ mod tests {
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -50777,7 +53635,7 @@ mod tests {
         let error = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -51277,8 +54135,8 @@ mod tests {
         }
     }
 
-    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves (CI has none), so
-    /// it is ignored. `smoke:recording-studio` runs it with
+    /// Spawns the FFmpeg `default_ffmpeg_path()` resolves, so it is
+    /// ignored; the Linux gates run it by name. `smoke:recording-studio` runs it with
     /// `VIDEORC_BUNDLED_FFMPEG_PATH` pinned to the bundled LGPL binary: a
     /// PATH ffmpeg with GPL `eq` is how 0.18.0 shipped a chain the bundle
     /// refused (`No such filter: 'eq'`).
@@ -51527,7 +54385,7 @@ mod tests {
     }
 
     /// Plan 227 B: Hide edges on the FFmpeg leg are transparent boxes
-    /// after the key, as the streamer sees the camera (this leg flips first).
+    /// after the key, on the camera's own sides (this leg mirrors last).
     #[test]
     fn camera_chroma_key_filter_hides_edges_with_transparent_boxes() {
         let mut layout = crate::protocol::default_layout_settings();
@@ -51543,19 +54401,19 @@ mod tests {
         assert_eq!(
             camera_chroma_key_filter(&layout),
             "chromakey=color=0x44AB43:similarity=0.1175:blend=0.0128,despill=type=green:mix=0.1000,\
-drawbox=x=0:y=0:w=iw*0.010000:h=ih:color=black@0:t=fill:replace=1,\
-drawbox=x=iw-iw*0.030000:y=0:w=iw*0.030000:h=ih:color=black@0:t=fill:replace=1,\
+drawbox=x=0:y=0:w=iw*0.030000:h=ih:color=black@0:t=fill:replace=1,\
+drawbox=x=iw-iw*0.010000:y=0:w=iw*0.010000:h=ih:color=black@0:t=fill:replace=1,\
 drawbox=x=0:y=0:w=iw:h=ih*0.020000:color=black@0:t=fill:replace=1,\
 drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,",
-            "as seen (no mirror swap: hflip runs first), bottom clamped to 25 %"
+            "mirrored: the camera's other side, bottom clamped to 25 %"
         );
         layout.camera_chroma_key_edges = crate::protocol::CameraKeyEdges {
             right_pct: 5,
             ..Default::default()
         };
         assert_eq!(
-            camera_chroma_key_edges_filter(&layout),
-            ",drawbox=x=iw-iw*0.050000:y=0:w=iw*0.050000:h=ih:color=black@0:t=fill:replace=1"
+            camera_chroma_key_edges_filter(&camera_chroma_key(&layout).unwrap().edges),
+            ",drawbox=x=0:y=0:w=iw*0.050000:h=ih:color=black@0:t=fill:replace=1"
         );
     }
 
@@ -51876,6 +54734,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         };
         let restart = crate::protocol::PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:avfoundation-native:test".to_string()),
@@ -51905,6 +54764,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                     container: None,
                     stream_preset: None,
                     sources: crate::protocol::SourceSelection {
+                        cameras: Vec::new(),
                         screen_id: None,
                         window_id: None,
                         camera_id: Some("camera:avfoundation-native:test".to_string()),
@@ -51996,6 +54856,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             require_screen_source: false,
         };
         let sources = crate::protocol::SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: Some(crate::srt_camera::SRT_CAMERA_ID.to_string()),
@@ -52121,6 +54982,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         // "device missing" without touching a real device.
         let restart = crate::protocol::PreviewCameraStartParams {
             sources: crate::protocol::SourceSelection {
+                cameras: Vec::new(),
                 screen_id: None,
                 window_id: None,
                 camera_id: Some("camera:not-a-videorc-source".to_string()),
@@ -52448,7 +55310,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 );
             }
             if let Some(stores) = newer_stores {
-                for role in 0..3 {
+                for role in 0..crate::compositor::source_iso_batch::MEMBERS {
                     stores.batches.retire(role, None);
                 }
             }
@@ -52675,6 +55537,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     fn benchmark_like_params() -> StartSessionParams {
         let mut params = base_params(true, false);
         params.sources = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -52815,6 +55678,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             scene_from_capture_config(SceneConfigParams {
                 transition_ms: None,
                 sources: SourceSelection {
+                    cameras: Vec::new(),
                     screen_id: screen.map(str::to_string),
                     window_id: None,
                     camera_id: None,
@@ -55244,6 +58108,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             capture_started_fallback: Instant::now(),
             voice_take: None,
             _display_grab: None,
+            _camera_clock: None,
             mode: "record".to_string(),
             audio_tracks: audio_tracks.clone(),
             pipeline: RecordingPipeline::new(true, false, &audio_tracks),
@@ -56090,7 +58955,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     #[tokio::test]
     async fn ready_process_exit_wins_a_tie_with_late_stop_intent() {
         let (stop_intent_sender, stop_intent) = oneshot::channel();
-        stop_intent_sender.send(()).unwrap();
+        stop_intent_sender.send(StopIntent::Recording).unwrap();
 
         let (status, stop_intent_preceded_exit) =
             wait_for_process_exit_ordered(std::future::ready("clean exit"), stop_intent).await;
@@ -56110,9 +58975,40 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     #[tokio::test]
+    async fn a_planned_stop_of_the_clips_buffer_wins_a_tie_with_its_exit() {
+        let (stop_intent_sender, stop_intent) = oneshot::channel();
+        stop_intent_sender.send(StopIntent::ClipsBuffer).unwrap();
+
+        let (status, stop_intent_preceded_exit) =
+            wait_for_process_exit_ordered(std::future::ready("killed"), stop_intent).await;
+
+        assert_eq!(status, "killed");
+        assert!(
+            stop_intent_preceded_exit,
+            "the stop was asked for before FFmpeg was touched"
+        );
+    }
+
+    /// The Clips buffer's FFmpeg died by itself: no stop was asked for when the
+    /// monitor saw it, however soon Record comes after.
+    #[tokio::test]
+    async fn a_clips_buffer_that_died_before_any_stop_is_a_failure() {
+        let (stop_intent_sender, stop_intent) = oneshot::channel::<StopIntent>();
+
+        let (_, stop_intent_preceded_exit) =
+            wait_for_process_exit_ordered(std::future::ready("crashed"), stop_intent).await;
+
+        assert!(!stop_intent_preceded_exit);
+        assert!(
+            stop_intent_sender.send(StopIntent::ClipsBuffer).is_err(),
+            "a later stop no longer reaches the monitor"
+        );
+    }
+
+    #[tokio::test]
     async fn stop_intent_observed_before_process_exit_allows_clean_finalization() {
         let (stop_intent_sender, stop_intent) = oneshot::channel();
-        stop_intent_sender.send(()).unwrap();
+        stop_intent_sender.send(StopIntent::Recording).unwrap();
         let mut first_exit_poll = true;
         let process_exit = std::future::poll_fn(move |context| {
             if first_exit_poll {
@@ -56342,7 +59238,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -56356,7 +59254,10 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(args.iter().any(|arg| arg.contains("[f=matroska")));
         assert!(args.iter().any(|arg| arg.contains("[f=flv")));
         assert!(args.contains(&"-filter_complex".to_string()));
-        assert_eq!(ffmpeg_inputs(&args), vec!["3:none", ":1", "0:none"]);
+        assert_eq!(
+            ffmpeg_inputs(&args),
+            vec!["3:none", ":1", "FaceTime HD Camera:none"]
+        );
         assert!(args.iter().any(|arg| arg == "1:a?"));
         assert!(args.iter().any(|arg| arg.contains("[2:v]")));
         assert!(args.iter().any(|arg| arg == "title=Microphone"));
@@ -56374,10 +59275,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             arg_value(&args, "-force_key_frames"),
             Some("expr:gte(t,n_forced*2)")
         );
-        let fps = arg_value(&args, "-r")
-            .and_then(|value| value.parse::<u32>().ok())
-            .expect("fps arg present");
-        let expected_gop = (fps * 2).to_string();
+        // The graph's own timestamps: `-r` would encode the ticks a slow
+        // computer left out.
+        assert_eq!(arg_value(&args, "-r"), None);
+        assert_eq!(arg_value(&args, "-fps_mode"), Some("vfr"));
+        let expected_gop = (params.output.video.fps * 2).to_string();
         assert_eq!(arg_value(&args, "-g"), Some(expected_gop.as_str()));
         assert!(args.contains(&"8000k".to_string()));
         assert!(args.iter().any(|arg| arg.contains("pad=2560:1440")));
@@ -56399,7 +59301,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -56414,7 +59318,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             vec![
                 "3:none",
                 ":1",
-                "0:none",
+                "FaceTime HD Camera:none",
                 "/tmp/videorc-screen-overlay-test.rgba"
             ]
         );
@@ -56464,7 +59368,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &params,
@@ -56521,7 +59427,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let filter = recording_video_filter(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &InputLayout {
@@ -56579,8 +59487,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
     /// The scene graph for one screen source at `transform` on a 128x72
     /// canvas, run on the fixture picture in a real FFmpeg, and the samples
-    /// read back; skips with a line where FFmpeg is not on PATH (the Rust CI
-    /// job).
+    /// read back; skips with a line where there is no FFmpeg.
     fn ffmpeg_draws_the_screen_fixture(
         name: &str,
         transform: crate::protocol::SceneTransform,
@@ -56590,16 +59497,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             SOURCE_HEIGHT, SOURCE_WIDTH, sample_pixel, source_bgra,
         };
         use std::io::Write as _;
-        let ffmpeg_runs = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        if !ffmpeg_runs {
-            eprintln!("{name}: skipped, ffmpeg is not on PATH");
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
-        }
+        };
         let (width, height) = (128_u32, 72_u32);
         let mut params = base_params(true, false);
         params.output.video.width = width;
@@ -56616,7 +59516,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             &scene,
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &InputLayout {
@@ -56629,7 +59529,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             },
             &params,
         );
-        let mut child = std::process::Command::new("ffmpeg")
+        let mut child = std::process::Command::new(ffmpeg)
             .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo"])
             .args(["-pix_fmt", "bgra", "-framerate", "30", "-video_size"])
             .arg(format!("{SOURCE_WIDTH}x{SOURCE_HEIGHT}"))
@@ -56691,7 +59591,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             &scene,
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &InputLayout {
@@ -56736,7 +59636,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let filter = recording_video_filter(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &InputLayout {
@@ -56794,7 +59696,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             recording_video_filter(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &InputLayout {
@@ -56863,7 +59765,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             recording_video_filter(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: Some(0),
+                    camera_device_name: Some(
+                        SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                    ),
                     microphone: None,
                 },
                 &InputLayout {
@@ -56928,7 +59832,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &params,
@@ -56943,7 +59849,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let filter = arg_value(&args, "-filter_complex").unwrap();
         let camera_layer = filter.find("[1:v]setpts=PTS-STARTPTS").unwrap();
-        let screen_layer = filter.find("[0:v]setpts=PTS-STARTPTS").unwrap();
+        // The canvas reads the screen too, before every layer.
+        let screen_layer = filter.rfind("[0:v]setpts=PTS-STARTPTS").unwrap();
         let first_overlay = filter.find("[scene_canvas0][scene_layer0]").unwrap();
         let second_overlay = filter.find("[scene_canvas1][scene_layer1]").unwrap();
         assert!(camera_layer < screen_layer, "{filter}");
@@ -56980,7 +59887,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: None,
             },
             &params,
@@ -56993,7 +59902,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         assert!(args.contains(&"tee".to_string()));
         assert_eq!(
             ffmpeg_inputs(&args),
-            vec!["3:none", "0:none", "/tmp/videorc-screen-overlay-test.rgba"]
+            vec![
+                "3:none",
+                "FaceTime HD Camera:none",
+                "/tmp/videorc-screen-overlay-test.rgba"
+            ]
         );
 
         let filter = arg_value(&args, "-filter_complex").unwrap();
@@ -57012,7 +59925,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57042,7 +59955,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-test.f32le")),
@@ -57091,7 +60004,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-continuity.f32le")),
@@ -57125,7 +60038,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let delayed = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57139,7 +60052,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let trimmed = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57153,7 +60066,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let disabled = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57186,7 +60099,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57215,7 +60128,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-test.f32le")),
@@ -57238,7 +60151,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let trimmed = bridge_recording_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::CoreAudio {
                     device_id: 42,
                     fifo_path: Some(PathBuf::from("/tmp/videorc-audio-test.f32le")),
@@ -57292,7 +60205,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -57319,7 +60232,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -57368,7 +60281,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -57391,7 +60304,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -57960,7 +60873,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// `true` when `ffmpeg` and `ffprobe` run and `ffmpeg` ships an H.264
-    /// encoder; otherwise the real-file test logs a skip line and returns.
+    /// encoder; otherwise the real-file test logs a skip line and returns, or
+    /// fails where FFmpeg is required.
     fn plan200_ffmpeg_available(test: &str) -> bool {
         let runs = |tool: &str| {
             std::process::Command::new(tool)
@@ -57971,7 +60885,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 .is_ok_and(|status| status.success())
         };
         if !(runs("ffmpeg") && runs("ffprobe")) {
-            eprintln!("{test}: skipped, ffmpeg/ffprobe are not on PATH");
+            crate::ffmpeg::for_tests::skip(&format!("{test}: ffmpeg/ffprobe are not on PATH"));
             return false;
         }
         crate::repair::test_h264_encode_args("ffmpeg", test).is_some()
@@ -58214,8 +61128,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     /// Exercises FFmpeg's actual `-n` behavior against the production argument
-    /// builder. Ignored in default CI because the Rust test job deliberately
-    /// has no FFmpeg dependency; run explicitly on recording-studio hosts.
+    /// builder. Ignored because it needs FFmpeg on PATH; the Linux gates run it
+    /// by name.
     #[tokio::test]
     #[ignore = "spawns ffmpeg and writes media; run with --ignored"]
     async fn real_ffmpeg_export_creates_absent_child_and_rejects_preexisting_output() {
@@ -58295,7 +61209,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         params.output.video.bitrate_kbps = 50_000;
         let capture = CaptureInputs {
             video: VideoInput::TestPattern,
-            camera_index: None,
+            camera_device_name: None,
             microphone: Some(MicrophoneInput::SessionPcm {
                 fifo_path: fifo.clone(),
             }),
@@ -58389,6 +61303,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     /// Runs the production microphone filter/duration policy through real
     /// FFmpeg: a one-second mic EOF must become silence until the three-second
     /// video EOF, then `-shortest` must terminate the padded output.
+    ///
+    /// FFmpeg ends the padded silence up to 0.6 s after the video, by chance:
+    /// 600 runs by hand gave 3.007 to 3.605 s. The same command
+    /// without the padding ends with the sound, at 1.021 s in 100 runs; it
+    /// runs here too, so the test shows that it can tell the two apart.
     #[test]
     #[ignore = "spawns ffmpeg and ffprobe; run on recording-studio hosts"]
     fn real_ffmpeg_microphone_eof_keeps_video_as_the_output_clock() {
@@ -58397,6 +61316,28 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             Uuid::new_v4()
         ));
         std::fs::create_dir_all(&directory).unwrap();
+        let padded = microphone_eof_output_seconds(&directory, true);
+        let unpadded = microphone_eof_output_seconds(&directory, false);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        assert!(
+            padded >= 2.9,
+            "the file ends at {padded:.3}s, before the 3 s of video: the microphone's EOF cut it"
+        );
+        assert!(
+            padded <= 4.0,
+            "the file ends at {padded:.3}s, long after the 3 s of video: the padding ran on"
+        );
+        assert!(
+            unpadded < 2.9,
+            "without padding the file must end with the 1 s of sound, not at {unpadded:.3}s"
+        );
+    }
+
+    /// Three seconds of video and one of microphone through real FFmpeg with
+    /// the production audio arguments, or with their padding taken out: how
+    /// long the file is.
+    fn microphone_eof_output_seconds(directory: &Path, padded: bool) -> f64 {
         let output = directory.join("microphone-continuity.mkv");
         let input_layout = microphone_input_layout(false);
         let audio = AudioSettings::default();
@@ -58425,6 +61366,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             OutputAudioCodec::StreamAac,
             OutputVideoSource::Legacy,
         );
+        if !padded {
+            let filter = args.iter_mut().find(|arg| arg.ends_with(",apad"));
+            let filter = filter.expect("the production filter pads the microphone");
+            filter.truncate(filter.len() - ",apad".len());
+        }
         args.push(output.display().to_string());
 
         let status = std::process::Command::new("ffmpeg")
@@ -58446,17 +61392,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .output()
             .expect("ffprobe should be on PATH for this ignored test");
         assert!(probe.status.success(), "microphone continuity probe failed");
-        let duration = String::from_utf8(probe.stdout)
+        String::from_utf8(probe.stdout)
             .unwrap()
             .trim()
-            .parse::<f64>()
-            .unwrap();
-        assert!(
-            (2.9..=3.1).contains(&duration),
-            "audio EOF shortened the {duration:.3}s output instead of padding to video EOF"
-        );
-
-        std::fs::remove_dir_all(directory).unwrap();
+            .parse()
+            .unwrap()
     }
 
     #[test]
@@ -58543,14 +61483,19 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = live_preview_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: Some(0),
+                camera_device_name: Some(
+                    SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+                ),
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
         )
         .unwrap();
 
-        assert_eq!(ffmpeg_inputs(&args), vec!["3:none", "0:none"]);
+        assert_eq!(
+            ffmpeg_inputs(&args),
+            vec!["3:none", "FaceTime HD Camera:none"]
+        );
         assert_eq!(
             input_arg_value(&args, "3:none", "-fflags"),
             Some("nobuffer")
@@ -58578,31 +61523,38 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             Some("1")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-fflags"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-fflags"),
             Some("nobuffer")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-flags"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-flags"),
             Some("low_delay")
         );
-        assert_eq!(input_arg_value(&args, "0:none", "-probesize"), Some("32"));
         assert_eq!(
-            input_arg_value(&args, "0:none", "-analyzeduration"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-probesize"),
+            Some("32")
+        );
+        assert_eq!(
+            input_arg_value(&args, "FaceTime HD Camera:none", "-analyzeduration"),
             Some("0")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-thread_queue_size"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-thread_queue_size"),
             Some("16")
         );
         assert_eq!(
-            input_arg_value(&args, "0:none", "-pixel_format"),
+            input_arg_value(&args, "FaceTime HD Camera:none", "-pixel_format"),
             Some(AVFOUNDATION_VIDEO_PIXEL_FORMAT)
         );
-        assert!(!input_has_arg(&args, "0:none", "-capture_cursor"));
+        assert!(!input_has_arg(
+            &args,
+            "FaceTime HD Camera:none",
+            "-capture_cursor"
+        ));
         assert!(!args.iter().any(|arg| arg.ends_with(":a?")));
         assert!(args.iter().any(|arg| arg.contains("pad=1280:720")));
-        assert!(args.iter().any(|arg| arg.contains("fps=30")));
-        assert!(args.iter().any(|arg| arg.contains("fps=10")));
+        // The preview's own speed, whatever the capture gives.
+        assert!(args.iter().any(|arg| arg.ends_with(",fps=10[preview]")));
         assert!(args.iter().any(|arg| arg.contains("setpts=PTS-STARTPTS")));
         assert!(args.iter().any(|arg| arg == "[preview]"));
         assert_eq!(arg_value(&args, "-q:v"), Some("4"));
@@ -58634,7 +61586,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let recording = base_params(true, false);
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
         let input_layout = InputLayout {
@@ -58697,7 +61651,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let with_mic = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             },
             &params,
@@ -58709,7 +61663,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let without_mic = ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -58818,7 +61772,11 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         params.layout.camera_offset_y = -20;
         let filter = camera_chain_filter(1, &params);
 
-        assert!(filter.starts_with("[1:v]setpts=PTS-STARTPTS,hflip,"));
+        // Cropped, then turned: Position is of the camera's own picture.
+        assert!(
+            filter.ends_with("(-20)*(ih-oh)/200',hflip[cam]"),
+            "{filter}"
+        );
         assert!(filter.contains("scale=1080:609"));
         assert!(filter.contains("crop=w=720:h=406"));
         assert!(filter.contains("(40)*(iw-ow)/200"));
@@ -58868,7 +61826,9 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
 
         let capture = CaptureInputs {
             video: VideoInput::MacScreen { index: 3 },
-            camera_index: Some(0),
+            camera_device_name: Some(
+                SafeAvFoundationCameraName::parse("FaceTime HD Camera").unwrap(),
+            ),
             microphone: None,
         };
         let input_layout = InputLayout {
@@ -59587,7 +62547,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 &mut args,
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 &params,
@@ -59647,7 +62607,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -59733,7 +62693,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -59868,7 +62828,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -60440,7 +63400,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let args = bridge_compositor_split_output_ffmpeg_args(
             &CaptureInputs {
                 video: VideoInput::TestPattern,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: None,
             },
             &params,
@@ -61331,6 +64291,160 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         }
     }
 
+    /// A legacy scene has only the pictures of its capture: no part of the graph
+    /// or of an output may tick by itself or repeat one.
+    #[test]
+    fn a_plain_legacy_layout_takes_every_picture_from_the_capture() {
+        for preset in [
+            LayoutPreset::ScreenCamera,
+            LayoutPreset::ScreenOnly,
+            LayoutPreset::CameraOnly,
+            LayoutPreset::SideBySide,
+            LayoutPreset::VerticalScreenCamera,
+            LayoutPreset::VerticalScreenOnly,
+            LayoutPreset::VerticalCameraOnly,
+            LayoutPreset::VerticalCameraTop,
+            LayoutPreset::VerticalCameraBottom,
+            LayoutPreset::VerticalSplit,
+        ] {
+            let mut params = base_params(true, false);
+            params.output.video.fps = 60;
+            params.layout.layout_preset = preset.clone();
+            for camera in [None, Some(1)] {
+                let filter = video_filter(camera, &params, false);
+                for ticks_by_itself in ["color=c=", "loop=", "fps=", "stack="] {
+                    assert!(!filter.contains(ticks_by_itself), "{preset:?}: {filter}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_legacy_scene_takes_every_picture_from_the_capture() {
+        for background in [false, true] {
+            let mut params = base_params(true, false);
+            params.output.video.fps = 60;
+            let mut scene = scene_with_sources(vec![scene_source(
+                "screen",
+                SceneSourceKind::Screen,
+                scene_transform(0.0, 0.0, 1.0, 1.0),
+                true,
+            )]);
+            if background {
+                scene.background = Some(EffectiveSceneBackground {
+                    asset_id: "builtin-bg-01".to_string(),
+                    managed_asset_path: "/Users/me/Application Support/Videorc/code-demo.webp"
+                        .to_string(),
+                    fit: BackgroundFit::Fill,
+                    scale: 100.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_px: 0.0,
+                    dim_percent: 0.0,
+                    saturation_percent: 100.0,
+                    vignette_percent: 0.0,
+                    visibility_percent: 20.0,
+                    live: None,
+                });
+            }
+            params.scene = Some(scene);
+            let replay = ReplayOutput {
+                dir: PathBuf::from("/tmp/videorc-ring"),
+                seconds: 10,
+            };
+            let args = ffmpeg_args_with_encoder_and_replay(
+                &CaptureInputs {
+                    video: VideoInput::MacScreen { index: 3 },
+                    camera_device_name: None,
+                    microphone: None,
+                },
+                &params,
+                Some(Path::new("/tmp/videorc-test.mkv")),
+                &[],
+                None,
+                &ResolvedFfmpegH264Encoder::for_platform(FfmpegH264Platform::Macos),
+                Some(&replay),
+            )
+            .unwrap();
+
+            let filter = arg_value(&args, "-filter_complex").unwrap();
+            let canvas = filter.split(';').next().unwrap();
+            assert!(canvas.starts_with("[0:v]setpts=PTS-STARTPTS,"), "{filter}");
+            for ticks_by_itself in ["color=c=", "loop=", "fps=60"] {
+                assert!(!filter.contains(ticks_by_itself), "{filter}");
+            }
+            // The recording and the Clips ring, each with its own encoder.
+            let modes = args.windows(2).filter(|pair| pair == &["-fps_mode", "vfr"]);
+            assert_eq!(modes.count(), 2, "{args:?}");
+            assert!(!args.iter().any(|arg| arg == "-r"), "{args:?}");
+        }
+    }
+
+    /// Runs FFmpeg (test sources only): the canvas is black in every pixel and
+    /// has one picture for each captured one, here 40 in two seconds.
+    #[test]
+    #[ignore = "spawns ffmpeg; run on recording-studio hosts"]
+    fn the_scene_canvas_is_black_and_follows_the_capture() {
+        let input_layout = InputLayout {
+            video_input_index: 0,
+            camera_input_index: None,
+            screen_overlay_input_index: None,
+            audio_inputs: Vec::new(),
+            microphone_graph_gain: false,
+            microphone_is_linux_pulse: false,
+        };
+        let graph = format!("{}[v]", scene_canvas_filter(&input_layout, 64, 36));
+        let output = std::process::Command::new(crate::ffmpeg::default_ffmpeg_path())
+            .args(["-hide_banner", "-v", "error", "-f", "lavfi"])
+            .args(["-i", "color=c=white:s=128x72:r=20:d=2,format=nv12"])
+            .args(["-filter_complex", &graph, "-map", "[v]"])
+            .args(["-fps_mode", "vfr", "-pix_fmt", "rgb24"])
+            .args(["-f", "rawvideo", "pipe:1"])
+            .output()
+            .expect("FFmpeg runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 40 * 64 * 36 * 3);
+        assert!(output.stdout.iter().all(|value| *value == 0));
+    }
+
+    #[test]
+    fn legacy_pictures_are_counted_over_the_wall_clock() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut meter = LegacyPictureMeter::new(60, 0.0);
+        assert_eq!(meter.sample(at(0), 0), None, "still starting");
+        assert_eq!(meter.sample(at(3_000), 10), None, "the first picture");
+        assert_eq!(meter.sample(at(10_000), 122), None, "too short to judge");
+        assert_eq!(meter.sample(at(11_000), 138), Some(16.0));
+        // Only the last window counts, from its nearest report.
+        assert_eq!(meter.sample(at(19_000), 618), Some(60.0));
+
+        // Four seconds of nothing, then all their pictures at once: the bursts
+        // never read as a healthy speed.
+        let mut meter = LegacyPictureMeter::new(60, 0.0);
+        for second in 1..=30_u64 {
+            let frames = 1 + second / 5 * 100;
+            if let Some(fps) = meter.sample(at(second * 1_000), frames) {
+                assert!(fps < 48.0, "{fps} at {second} s");
+            }
+        }
+        // The screen's own rate is the most a recording can reach.
+        for (refresh_hz, target) in [(0.0, 60), (30.0, 30), (59.94, 60), (120.0, 60)] {
+            let meter = LegacyPictureMeter::new(60, refresh_hz);
+            assert_eq!(meter.target_fps, target, "{refresh_hz} Hz");
+        }
+        assert_eq!(parse_ffmpeg_progress_frames("frame=162"), Some(162));
+        // As FFmpeg writes it with both `-stats` and `-progress pipe:2`.
+        assert_eq!(
+            parse_ffmpeg_progress_frames(
+                "frame=   23 fps=0.0 q=-0.0 size=N/A time=00:00:00.76 bitrate=N/A speed=3.07x elapsed=0:00:00.25    \rframe=23"
+            ),
+            Some(23)
+        );
+        assert_eq!(parse_ffmpeg_progress_frames("frame= 2224 fps= 29"), None);
+        assert_eq!(parse_ffmpeg_progress_frames("drop_frames=2"), None);
+    }
+
     #[test]
     fn encoder_pace_does_not_count_the_wait_before_the_first_media() {
         // Issue #3039: FFmpeg spawned 300 ms before the first encoded frame
@@ -61487,7 +64601,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         fn bus_capture(video: VideoInput) -> CaptureInputs {
             CaptureInputs {
                 video,
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::SessionPcm {
                     fifo_path: PathBuf::from(BUS_FIFO),
                 }),
@@ -61864,7 +64978,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let params = params_with_offset(true, true, 250);
             let direct = CaptureInputs {
                 video: VideoInput::MacScreen { index: 3 },
-                camera_index: None,
+                camera_device_name: None,
                 microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
             };
             assert!(matches!(
@@ -62087,7 +65201,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let direct = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
                 },
                 true,
@@ -62099,7 +65213,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let direct_elsewhere = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::MacScreen { index: 3 },
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: Some(MicrophoneInput::AvFoundation { index: 1 }),
                 },
                 false,
@@ -62108,7 +65222,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let tone = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: None,
                 },
                 true,
@@ -62758,7 +65872,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             active.audio_tracks = capture_audio_tracks_for(
                 &CaptureInputs {
                     video: VideoInput::TestPattern,
-                    camera_index: None,
+                    camera_device_name: None,
                     microphone: Some(windows_dshow()),
                 },
                 true,
@@ -63618,7 +66732,7 @@ mod low_end_windows_recording_tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000))
             .expect("lock the folder");
         // Root reads through a locked folder; the case only exists without it.
-        if File::open(&path).is_err() {
+        if std::fs::File::open(&path).is_err() {
             assert!(recording_file_gone_failure(true, Some(&path)).is_none());
         }
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))

@@ -6,6 +6,7 @@ import {
   absoluteSampleDeadlineMs,
   collectPerformanceSamplesOnSchedule,
   performanceSampleIndexAtTime,
+  measureWithoutHostStall,
   performanceSamplingEvidenceFailures,
   performanceSamplingInvariants
 } from './performance-sampling-schedule.mjs'
@@ -358,3 +359,45 @@ function fakeClock() {
     }
   }
 }
+
+describe('measuring again after the computer paused', () => {
+  const measurements = (...stalls) => {
+    let index = 0
+    return async () => ({ index, stalled: stalls[index++] })
+  }
+  const stallFailures = ({ stalled }) => (stalled ? ['the computer paused'] : [])
+
+  it('keeps the first measurement without a pause and says which it threw away', async () => {
+    const discarded = []
+    const kept = await measureWithoutHostStall({
+      measure: measurements(true, false, false),
+      stallFailures,
+      attempts: 3,
+      onDiscard: (entry) => discarded.push(entry)
+    })
+    assert.equal(kept.index, 1)
+    assert.deepEqual(discarded, [{ attempt: 1, failures: ['the computer paused'] }])
+  })
+
+  it('returns the last paused measurement, which then fails the gate', async () => {
+    const kept = await measureWithoutHostStall({
+      measure: measurements(true, true, true),
+      stallFailures,
+      attempts: 3
+    })
+    assert.deepEqual(kept, { index: 2, stalled: true })
+  })
+
+  it('measures once when one attempt is allowed, and refuses zero attempts', async () => {
+    const once = await measureWithoutHostStall({
+      measure: measurements(true, false),
+      stallFailures,
+      attempts: 1
+    })
+    assert.equal(once.index, 0)
+    await assert.rejects(
+      measureWithoutHostStall({ measure: measurements(false), stallFailures, attempts: 0 }),
+      /positive integer/
+    )
+  })
+})

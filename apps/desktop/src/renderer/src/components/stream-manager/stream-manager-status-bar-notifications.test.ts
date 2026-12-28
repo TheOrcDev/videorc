@@ -137,8 +137,11 @@ describe("the Stream Manager's bell (plan 250 S8)", () => {
     await render()
     await act(async () => onList?.(snapshot))
     await act(async () => bell().click())
-    await vi.waitFor(() =>
-      expect(document.querySelectorAll('[data-notification-key]')).toHaveLength(2)
+    // The list's code loads on the first open; waitFor's own 1 s was too short
+    // for that on a busy Windows runner (2026-12-17).
+    await vi.waitFor(
+      () => expect(document.querySelectorAll('[data-notification-key]')).toHaveLength(2),
+      { timeout: 10_000 }
     )
     expect(acts).toContainEqual({ type: 'list-open', open: true })
     const unmute = document.querySelector<HTMLElement>('[data-notification-action="unmute"]')!

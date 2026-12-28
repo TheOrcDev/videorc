@@ -238,9 +238,10 @@ impl ImagesPanel {
         user_data_dir: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
-        let studio_watch = studio.clone();
+        crate::cameras::on_background_limits(cx, |panel, cx| panel.rebuild(cx));
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
             loop {
                 if studio_rx.changed().await.is_err() {
                     break;
@@ -251,9 +252,8 @@ impl ImagesPanel {
         .detach();
         #[cfg(debug_assertions)]
         {
-            let smoke_studio = studio.clone();
+            let mut seeds = studio.smoke_scene_banners_parity();
             cx.spawn(async move |this, cx| {
-                let mut seeds = smoke_studio.smoke_scene_banners_parity();
                 while seeds.changed().await.is_ok() {
                     let seed = seeds.borrow_and_update().clone();
                     if this
@@ -1116,12 +1116,14 @@ impl ImagesPanel {
     /// Plan 264 C1: the selected camera, its Background, the room and the
     /// platform, for "Use as camera background" and the "On camera" badge.
     fn read_camera_door(&self) -> CameraDoor {
-        let (camera_id, backgrounds) = {
+        let (camera_id, camera_name, backgrounds, devices) = {
             let watch = self.studio.watch();
             let snapshot = watch.borrow();
             (
                 snapshot.settings.capture.sources.camera_id.clone(),
+                snapshot.settings.capture.camera_name.clone(),
                 snapshot.settings.studio.get("cameraBackgrounds").cloned(),
+                snapshot.sources.devices.devices.clone(),
             )
         };
         let camera_id = camera_id.filter(|id| !id.is_empty());
@@ -1130,11 +1132,16 @@ impl ImagesPanel {
             background: camera_background_view::background_for(
                 backgrounds.as_ref(),
                 camera_id.as_deref(),
+                camera_name.as_deref(),
+                &devices,
             ),
-            room_open: videorc_app_core::studio::screen_views::talk_show_room(
-                self.studio.cloud_now().status.as_ref(),
-            )
-            .open,
+            effects_lock: camera_background_view::effects_lock(
+                videorc_app_core::studio::screen_views::talk_show_room(
+                    self.studio.cloud_now().status.as_ref(),
+                )
+                .open,
+                crate::cameras::background_limit(camera_id.as_deref()),
+            ),
             platform: crate::app::hotkeys::node_platform(),
             pictures_in_use: camera_background_view::camera_pictures_in_use(backgrounds.as_ref()),
         }
@@ -2971,6 +2978,31 @@ fn banner_move_step(event: &KeyDownEvent) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The connection lands after the page's first look and before its
+    /// task's first turn, and nothing changes after that.
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut gpui::TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let panel = ImagesPanel::new(
+                studio.clone(),
+                runtime.handle().clone(),
+                backend.subscribe(),
+                std::env::temp_dir().join("videorc-images-listen"),
+                cx,
+            );
+            assert!(!panel.connected);
+            test_backend::land(&studio, test_backend::ready());
+            panel
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.connected));
+    }
 
     #[test]
     fn reorder_banner_ids_moves_forward_and_backward() {

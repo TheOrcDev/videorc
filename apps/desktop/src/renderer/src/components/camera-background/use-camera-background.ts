@@ -64,7 +64,8 @@ export function useCameraBackgroundImages(): CameraBackgroundImage[] {
  * so every later commit carries it. The stage confirms a pick, so no toast.
  */
 export function useCameraBackground(): CameraBackgroundControl {
-  const { settings, captureConfig, applyCameraBackground, runtimeInfo } = useStudioCore()
+  const { settings, captureConfig, deviceList, applyCameraBackground, runtimeInfo } =
+    useStudioCore()
   const { cloudStatus, talkShow } = useStudioCloud()
   const images = useCameraBackgroundImages()
   const cameraId = captureConfig.sources.cameraId
@@ -73,7 +74,12 @@ export function useCameraBackground(): CameraBackgroundControl {
   const [draft, setDraft] = useState<{ cameraId: string; value: CameraBackground } | null>(null)
   const background =
     (draft && draft.cameraId === cameraId ? draft.value : null) ??
-    cameraBackgroundFor(settings.cameraBackgrounds, cameraId)
+    cameraBackgroundFor(
+      settings.cameraBackgrounds,
+      cameraId,
+      deviceList?.devices ?? [],
+      captureConfig.sources.cameraName
+    )
   // The room's phase, or the Show stage standing in for the Preview (a room
   // opening, or the smoke's stand-in for one).
   const roomOpen = cloudStatus?.room?.phase === 'open' || talkShow?.previewReplaced === true

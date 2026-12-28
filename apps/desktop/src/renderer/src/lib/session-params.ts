@@ -1,5 +1,5 @@
 import { cameraOutputLayout } from './camera-background'
-import type { Scene, StartSessionParams } from './backend'
+import type { Device, Scene, StartSessionParams } from './backend'
 import {
   captionsEnabledForSession,
   captionsSuppressedForSession,
@@ -39,6 +39,7 @@ export function buildStartSessionParams(input: {
   sceneOnStream?: SimulcastScene
   sceneEditMode?: boolean
   settings: SettingsState
+  devices: readonly Device[]
   suppressCaptionsForSession?: boolean
   /** The replay buffer's switch is on (plan 181): the session carries the ring. */
   replayArmed?: boolean
@@ -50,6 +51,7 @@ export function buildStartSessionParams(input: {
     scene,
     sceneEditMode = false,
     settings,
+    devices,
     suppressCaptionsForSession = false,
     replayArmed = false
   } = input
@@ -73,7 +75,13 @@ export function buildStartSessionParams(input: {
 
   return {
     sources: captureConfig.sources,
-    layout: cameraOutputLayout(captureConfig.layout, captureConfig.sources.cameraId, settings),
+    layout: cameraOutputLayout(
+      captureConfig.layout,
+      captureConfig.sources.cameraId,
+      settings,
+      devices,
+      captureConfig.sources.cameraName
+    ),
     scene: sessionScene(scene, sceneEditMode),
     output: {
       recordEnabled: captureConfig.recordEnabled,
@@ -109,7 +117,13 @@ export function buildStartSessionParams(input: {
     simulcast: buildSimulcastParams(
       {
         ...captureConfig,
-        layout: cameraOutputLayout(captureConfig.layout, captureConfig.sources.cameraId, settings)
+        layout: cameraOutputLayout(
+          captureConfig.layout,
+          captureConfig.sources.cameraId,
+          settings,
+          devices,
+          captureConfig.sources.cameraName
+        )
       },
       input.sceneOnStream
     ),

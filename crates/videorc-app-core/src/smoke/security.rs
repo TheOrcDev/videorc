@@ -189,6 +189,9 @@ pub const RUST_SMOKE_COMMAND_NAMES: &[&str] = &[
     "notes-window-set-minimized",
     // Debug-only parity seed for Notes window unreachable states (capture exposed, load/save failure, pin error)
     // and close-flush observation. Compiled out of release builds; never in PACKAGED_SMOKE_COMMAND_NAMES.
+    // Debug-only seed for the Ready cameras list and the Cameras strip (plan 279).
+    #[cfg(debug_assertions)]
+    "cameras-parity-seed",
     #[cfg(debug_assertions)]
     "notes-window-parity-seed",
     // Debug-only parity seed for Global Dialogs (What's New, End livestream, ConfirmDialog, Root/Page error panels,

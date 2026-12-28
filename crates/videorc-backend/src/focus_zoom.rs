@@ -1013,6 +1013,7 @@ mod tests {
         let control = FocusZoomControl::default();
         let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
         let selection = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:screencapturekit:1".to_string()),
             window_id: None,
             camera_id: None,
@@ -1069,6 +1070,7 @@ mod tests {
         control.set_pointer_override(Some(SourcePoint { x: 0.25, y: 0.25 }));
         let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
         let selection = SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,
@@ -1371,6 +1373,7 @@ mod tests {
         let control = FocusZoomControl::default();
         let s = scene(vec![source("screen", SceneSourceKind::Screen)]);
         let selection = SourceSelection {
+            cameras: Vec::new(),
             screen_id: Some("screen:test:1".to_string()),
             window_id: None,
             camera_id: None,

@@ -338,10 +338,13 @@ pub struct PreviewStartupInputs {
 
 impl PreviewStartupInputs {
     pub fn of(snapshot: &StudioSnapshot, telemetry: &HealthTelemetry) -> Self {
+        let capture = &snapshot.settings.capture_doc;
+        // W162: a screen the scene hides never sends a picture.
+        let sources = crate::scenes::v2::sources_in_use(&capture["sources"], &capture["layout"]);
         Self {
             engine_connected: matches!(snapshot.connection, Connection::Connected { .. }),
             sources: preview_startup_sources(
-                &snapshot.settings.capture_doc["sources"],
+                &sources,
                 telemetry.preview_screen.as_ref(),
                 telemetry.preview_camera.as_ref(),
             ),

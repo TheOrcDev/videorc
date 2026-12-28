@@ -1115,8 +1115,8 @@ the debug fixture camera, put back to none afterwards. The Background row opens 
 Chat row read "Stream Manager · Ctrl+Shift+J" while idle in that run; since the UI audit's U14 it reads "In Stream
 Manager" with Ctrl+Shift+J as a key chip, and the proof's row reads "Chat, In Stream Manager". On air it reads
 "{n} new", as Electron's `chatDoorNewLabel` does. On air here is a pushed live session (`recording.status` streaming, so nothing streams) with a pushed
-`liveChat.snapshot`; both are cleared afterwards. The snapshot's messages are the starting point, so the proof reads
-"Chat, 0 new".
+`liveChat.snapshot`; both are cleared afterwards. The row counts the livestream's chat until the Stream Manager shows,
+as Electron's does, so the proof reads "Chat, 2 new".
 
 ## Windows Notes window lines (2026-12-11, #2786)
 
@@ -1990,7 +1990,7 @@ until the runtime, visual and accessibility checks above can run.
 | P192 | No-chat / empty text | No chat destinations or no messages yet | `renderer/components/studio/studio-chat.tsx:146` | [x] | [x] | [x] |
 | P193 | "Chat messages" list | Virtualized, auto-follow newest; fixed height | `renderer/components/studio/studio-chat.tsx:252` | [x] | [x] | [x] |
 | P194 | Jump chip | Resume following; unread count | `renderer/components/studio/studio-chat.tsx:289` | [x] | [x] | [x] |
-| P195 | Row click | Puts message on stream / takes it off | `renderer/components/studio/studio-chat.tsx:349` | [x] | [x] | [x] |
+| P195 | Row click | Puts message on stream / takes it off *(a right-click on a link opens the Stream Manager's menu for it, see P967, and the pointer resting on it shows its address; `StudioChatRow` had the link's part, and this list missed it)* | `renderer/components/studio/studio-chat.tsx:349` | [x] | [x] | [x] |
 | P196 | Keys ↑ ↓ Home End | Move between rows | `renderer/components/studio/studio-chat.tsx:223` | [x] | [x] | [x] |
 | P197 | Key C | Copies "Name: message" | `renderer/components/studio/studio-chat.tsx:230` | [x] | [x] | [x] |
 | P198 | Row parts | Avatar, name, text, amount badge, arrival chip, highlight status, platform icon | `renderer/components/studio/studio-chat.tsx:404` | [x] | [x] | [x] |
@@ -2570,7 +2570,7 @@ until the runtime, visual and accessibility checks above can run.
 | P629 | Upload lock alert (entitlement) + unlock action | Captions locked by plan | `renderer/components/captions/captions-controls.tsx:213-215` | [x] | [x] | [x] |
 | P630 | "Live captions" switch + status dot / off hint | Turns captions on or off *(disabled on Linux (lib/captions-preflight.ts:141-143))* | `renderer/components/captions/captions-controls.tsx:219-254` | [x] | [x] | [x] |
 | P631 | "Retry" | Restarts captions after a block or error | `renderer/components/captions/captions-controls.tsx:237-247` | [x] | [x] | [x] |
-| P632 | Alert "Host microphone only" | Shown while a cloud room is open | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [x] | [x] |
+| P632 | Alert "Host microphone only" (GPUI: "Captions can't hear you during a talk show") | Shown while a cloud room is open. The words differ on purpose: Electron's renderer feeds captions the published microphone, the GPUI engine only the guests on stage | `renderer/components/captions/captions-controls.tsx:256-265` | [x] | [x] | [x] |
 | P633 | Alert "Live captions aren't available on Linux yet" | Explains the Linux limit *(Linux only)* | `renderer/components/captions/captions-controls.tsx:266-271` | n/a | n/a | [x] |
 | P634 | Alert "Captions can't go out on your next livestream" | Livestream blocker (fps, quality) *(Linux: n/a, captions are unavailable there unless a room is open, and the blocker needs neither (captions-controls.tsx:160-164))* | `renderer/components/captions/captions-controls.tsx:272-277` | [x] | [x] | n/a |
 | P635 | "Show captions on" "Live stream only" / "Live stream and recording" | Captions output; locked during a session | `renderer/components/captions/captions-controls.tsx:282-296; renderer/lib/captions-page-view.ts:20-23` | [x] | [x] | [x] |
@@ -3083,7 +3083,7 @@ until the runtime, visual and accessibility checks above can run.
 | P964 | "No messages match these filters." | Filtered empty state | `renderer/components/stream-manager/chat-pane.tsx:603` | [x] | [x] | [x] |
 | P965 | Off-air/empty: "Start a livestream to see chat here." / "Chat is connected…" | Empty chat | `renderer/components/stream-manager/chat-pane.tsx:1452` | [x] | [x] | [x] |
 | P966 | Row keys ↑/↓ Home End, R reply, C copy, ⇧⌫ remove, Esc composer | Roving-focus row actions | `renderer/components/stream-manager/chat-pane.tsx:403; renderer/lib/chat-list-keys.ts:23` | [x] | [x] | [x] |
-| P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Copy", "Remove from chat" | Message actions | `renderer/components/comment-row.tsx:941` | [x] | [x] | [x] |
+| P967 | Row ⋯: "Show on stream"/"Take off stream", "Reply", "About {name}", "Open/Copy link", "Copy", "Remove from chat" | Message actions *(a right-click on a link in the message opens the link's own menu, "Open link" and "Copy link" under its host, `comment-row.tsx` `ChatLink`; this list missed it and GPUI had it only in the ⋯ menu until 0.40.0; GPUI puts the person menu's items under it, the owner's pick, 24 Dec 2026)* | `renderer/components/comment-row.tsx:941` | [x] | [x] | [x] |
 | P968 | Right-click person menu: "About {name}", "Same person as…" (X disabled), "Mark as bot" | Community person actions | `renderer/components/stream-manager/chat-pane.tsx:1489` | [x] | [x] | [x] |
 | P969 | "Mark as bot" toast + "Undo" | Marks bot with undo | `renderer/components/stream-manager/stream-manager.tsx:1549` | [x] | [x] | [x] |
 | P970 | Jump chip ("N new"/"New chat"/"Latest") | Return to newest message | `renderer/components/chat-jump-chip.tsx:30` | [x] | [x] | [x] |

@@ -267,6 +267,59 @@ impl Permissions {
         permissions
     }
 
+    /// Grants nobody knows and a backend nobody restarts, for a screen that
+    /// needs one in a test: nothing asks the OS.
+    #[cfg(test)]
+    pub(crate) fn for_tests(runtime: &Handle) -> Arc<Self> {
+        use videorc_app_core::desktop::permission_restart::BackendRestarter;
+        use videorc_app_core::desktop::permissions::BackendRestartBoundary;
+        use videorc_app_core::interruption::{InterruptionAction, Lease};
+
+        struct NoBackend;
+        impl BackendRestarter for NoBackend {
+            fn boundary(&self) -> Option<BackendRestartBoundary> {
+                None
+            }
+            fn backend_connected(&self) -> bool {
+                false
+            }
+            fn acquire(
+                &self,
+                _: InterruptionAction,
+                _: String,
+            ) -> PermissionFuture<'_, Result<Option<Arc<dyn Lease>>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn restart(&self, _: String) -> PermissionFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let log: WatchLog = Arc::new(|_, _| {});
+        let unknown = MediaAccessStatus::Unknown;
+        Arc::new(Self {
+            grants: GrantCache::new(MediaAccessSnapshot {
+                camera: unknown,
+                microphone: unknown,
+                screen: unknown,
+            }),
+            platform: PermissionPlatform::current(),
+            restarts: Arc::new(PermissionRestarts::new(Arc::new(NoBackend), log.clone())),
+            watcher: GrantWatcher::new(
+                Arc::new(|_| Ok(MediaAccessStatus::Unknown)),
+                Arc::new(|_| Box::pin(async { Ok(()) })),
+                log,
+                DEFAULT_INTERVAL,
+                DEFAULT_MAX_CHECKS,
+            ),
+            runtime: runtime.clone(),
+            logger: Logger::new(None, false),
+            relaunch: AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            smoke: Arc::default(),
+        })
+    }
+
     /// The OS's exact grants as last read, for the permission rows and the
     /// Clips ring. Never an OS call: safe from a render or a page's wake.
     pub fn snapshot(&self) -> MediaAccessSnapshot {

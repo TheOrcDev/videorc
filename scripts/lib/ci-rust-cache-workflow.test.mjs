@@ -3,15 +3,14 @@ import { readdirSync, readFileSync } from 'node:fs'
 import test from 'node:test'
 import { load } from 'js-yaml'
 
+import { ffmpegAvailable } from './ffmpeg-available.mjs'
+
 const workflowsDir = new URL('../../.github/workflows/', import.meta.url)
 const MAIN_ONLY_SAVE_IF =
   "${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}"
 
-// Untouched here to avoid overlap with in-flight PRs:
-// - release-windows-gates.yml moves from event_name != 'pull_request' to MAIN_ONLY_SAVE_IF in #3345.
-// - release-linux-alpha.yml is touched by #3300; it already fails closed on
-//   GITHUB_REF != refs/heads/main before rust-cache with cache-on-failure: false.
-const PRE_3345_WINDOWS_GATES_SAVE_IF = "${{ github.event_name != 'pull_request' }}"
+// release-linux-alpha.yml sets no save-if: it fails closed on
+// GITHUB_REF != refs/heads/main before rust-cache, with cache-on-failure: false.
 
 test('every Rust build cache only saves on main (or never saves)', () => {
   const checked = []
@@ -27,13 +26,6 @@ test('every Rust build cache only saves on main (or never saves)', () => {
         if (!step.uses?.startsWith('Swatinem/rust-cache@')) continue
         checked.push(`${file}:${jobId}`)
         const saveIf = step.with?.['save-if']
-        if (file === 'release-windows-gates.yml') {
-          assert.ok(
-            saveIf === MAIN_ONLY_SAVE_IF || saveIf === PRE_3345_WINDOWS_GATES_SAVE_IF,
-            `${file} job "${jobId}" rust-cache save-if drifted: ${JSON.stringify(saveIf)}`
-          )
-          continue
-        }
         if (file === 'release-linux-alpha.yml' && saveIf === undefined) {
           const guardedBeforeCache = steps
             .slice(0, i)
@@ -66,6 +58,76 @@ test('every Rust build cache only saves on main (or never saves)', () => {
     'windows.yml:installer',
     'windows.yml:incident'
   ])
+})
+
+test('only main stores the pinned Linux FFmpeg of the Linux gates', () => {
+  const { steps } = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8')).jobs.gates
+  const holdsFfmpeg = (step) => step.with?.path?.includes('vendor/ffmpeg/linux-x64')
+  assert.deepEqual(
+    steps.filter(holdsFfmpeg).map((step) => step.uses.split('@')[0]),
+    ['actions/cache/restore', 'actions/cache/save']
+  )
+  const save = steps.findLast(holdsFfmpeg)
+  assert.ok(save.if.includes(MAIN_ONLY_SAVE_IF.slice(4, -3)), save.if)
+})
+
+test('the Linux gates and the Linux release run the backend tests with the pinned FFmpeg, and require it', () => {
+  for (const [file, job] of [
+    ['linux.yml', 'gates'],
+    ['release-linux-alpha.yml', 'candidate']
+  ]) {
+    const { steps } = load(readFileSync(new URL(file, workflowsDir), 'utf8')).jobs[job]
+    const fetched = steps.findIndex((step) => step.run === 'node scripts/fetch-ffmpeg-linux.mjs')
+    const tested = steps.findIndex((step) => step.run?.includes('cargo test -p videorc-backend'))
+    assert.ok(fetched >= 0 && fetched < tested, `${file}: FFmpeg is fetched before the tests`)
+    const { env } = steps[tested]
+    assert.equal(
+      env.VIDEORC_BUNDLED_FFMPEG_PATH,
+      '${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin/ffmpeg'
+    )
+    assert.equal(env.VIDEORC_REQUIRE_FFMPEG, '1', file)
+  }
+})
+
+test('the Linux gates run the long FFmpeg tests by name, each of them ignored in the suite', () => {
+  const { steps } = load(readFileSync(new URL('linux.yml', workflowsDir), 'utf8')).jobs.gates
+  const { env, run } = steps.find((step) => step.name === 'Long FFmpeg tests (run by name)')
+  assert.equal(env.VIDEORC_REQUIRE_FFMPEG, '1')
+  assert.ok(run.includes('PATH="$GITHUB_WORKSPACE/vendor/ffmpeg/linux-x64/bin:$PATH"'), run)
+  const names = [...run.matchAll(/^ *(\w+)::\w+::(\w+)/gm)]
+  assert.ok(run.includes(`ok\\. ${names.length} passed`), `${names.length} tests are named`)
+  for (const [, module, name] of names) {
+    const url = new URL(`../../crates/videorc-backend/src/${module}.rs`, import.meta.url)
+    const source = readFileSync(url, 'utf8')
+    assert.match(source, new RegExp(`#\\[ignore[^\\n]*\\n\\s*(async )?fn ${name}\\(`))
+  }
+})
+
+test('the hosted Node tests run with the pinned FFmpeg, and require it', () => {
+  const { steps } = load(readFileSync(new URL('ci.yml', workflowsDir), 'utf8')).jobs['js-node']
+  const fetched = steps.findIndex((step) => step.run === 'node scripts/fetch-ffmpeg-linux.mjs')
+  const tested = steps.findIndex((step) => step.run === 'pnpm test:scripts')
+  assert.ok(fetched >= 0 && fetched < tested, 'FFmpeg is fetched before the tests')
+  const bin = '${{ github.workspace }}/vendor/ffmpeg/linux-x64/bin'
+  assert.deepEqual(steps[tested].env, {
+    VIDEORC_SMOKE_FFMPEG_PATH: `${bin}/ffmpeg`,
+    VIDEORC_SMOKE_FFPROBE_PATH: `${bin}/ffprobe`,
+    VIDEORC_REQUIRE_FFMPEG: '1'
+  })
+  assert.equal(ffmpegAvailable('/no/such/ffmpeg', false), false)
+  assert.throws(() => ffmpegAvailable('/no/such/ffmpeg', true), /VIDEORC_REQUIRE_FFMPEG is set/)
+})
+
+test('the Windows gates fetch the pinned FFmpeg before any backend test, and require it', () => {
+  const { steps } = load(readFileSync(new URL('release-windows-gates.yml', workflowsDir), 'utf8'))
+    .jobs.rust
+  const fetched = steps.findIndex((step) => step.run?.includes('pnpm ffmpeg:fetch:windows'))
+  const tested = steps.findIndex((step) => step.run?.includes('cargo test'))
+  assert.ok(fetched >= 0 && fetched < tested, 'FFmpeg is fetched before the tests')
+  const { run } = steps[fetched]
+  assert.ok(run.includes("'vendor\\ffmpeg\\windows-x64\\bin\\ffmpeg.exe'"), run)
+  assert.match(run, /GITHUB_ENV -Value "VIDEORC_BUNDLED_FFMPEG_PATH=\$ffmpeg"/)
+  assert.match(run, /GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'/)
 })
 
 test('Linux Rust gates job timeout leaves headroom for a cold build', () => {

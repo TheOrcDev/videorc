@@ -201,6 +201,14 @@ pub fn thumb_areas(preset: &str, fit: bool, size: ThumbSize, w: f32, h: f32) -> 
                 }
                 areas
             }
+            "vertical-dual-split" => vec![
+                band(ThumbPart::Camera, true, 0.46),
+                band(ThumbPart::Camera, false, 0.46),
+            ],
+            "vertical-camera-pip" => vec![
+                area(ThumbPart::Camera, i, i, w - 2. * i, h - 2. * i, corner),
+                pip(pip_in, pip_in, 0.38, 0.13, corner, true),
+            ],
             "vertical-camera-only" => vec![area(
                 ThumbPart::Camera,
                 i,
@@ -215,24 +223,26 @@ pub fn thumb_areas(preset: &str, fit: bool, size: ThumbSize, w: f32, h: f32) -> 
 
     // Card: inset-1.5 (6 px), rounded-[3px]; side-by-side halves w-[44%].
     // Compact: inset-[2px], rounded-[1px]; halves w-[45%].
-    let (i, corner, half) = if compact {
+    let (i, corner, half_share) = if compact {
         (2., ThumbCorner::Hair, 0.45)
     } else {
         (6., ThumbCorner::Area, 0.44)
     };
-    let full_screen = || area(ThumbPart::Screen, i, i, w - 2. * i, h - 2. * i, corner);
+    let full = |part: ThumbPart| area(part, i, i, w - 2. * i, h - 2. * i, corner);
+    let half = |part: ThumbPart, left: f32| area(part, left, i, w * half_share, h - 2. * i, corner);
+    let inset = || {
+        if compact {
+            // right-[3px] bottom-[3px] h-1/2 w-[34%], no rim.
+            pip(3., 3., 0.34, 0.5, ThumbCorner::Hair, false)
+        } else {
+            // right-1.5 bottom-1.5 h-2/5 w-[30%] rounded-[2px], with its rim.
+            pip(6., 6., 0.30, 0.40, ThumbCorner::Tight, true)
+        }
+    };
     match preset {
-        "screen-only" => vec![full_screen()],
-        "screen-camera" => vec![
-            full_screen(),
-            if compact {
-                // right-[3px] bottom-[3px] h-1/2 w-[34%], no rim.
-                pip(3., 3., 0.34, 0.5, ThumbCorner::Hair, false)
-            } else {
-                // right-1.5 bottom-1.5 h-2/5 w-[30%] rounded-[2px], with its rim.
-                pip(6., 6., 0.30, 0.40, ThumbCorner::Tight, true)
-            },
-        ],
+        "screen-only" => vec![full(ThumbPart::Screen)],
+        "screen-camera" => vec![full(ThumbPart::Screen), inset()],
+        "camera-pip" => vec![full(ThumbPart::Camera), inset()],
         // inset-x-1/4.
         "camera-only" => vec![area(
             ThumbPart::Camera,
@@ -243,15 +253,12 @@ pub fn thumb_areas(preset: &str, fit: bool, size: ThumbSize, w: f32, h: f32) -> 
             corner,
         )],
         "side-by-side" => vec![
-            area(ThumbPart::Screen, i, i, w * half, h - 2. * i, corner),
-            area(
-                ThumbPart::Camera,
-                w - i - w * half,
-                i,
-                w * half,
-                h - 2. * i,
-                corner,
-            ),
+            half(ThumbPart::Screen, i),
+            half(ThumbPart::Camera, w - i - w * half_share),
+        ],
+        "dual-split" => vec![
+            half(ThumbPart::Camera, i),
+            half(ThumbPart::Camera, w - i - w * half_share),
         ],
         _ => Vec::new(),
     }

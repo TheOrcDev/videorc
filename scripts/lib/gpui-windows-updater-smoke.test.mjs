@@ -191,9 +191,15 @@ test('judging: each scenario passes on what it expects and fails on the B7 regre
     lines: [ready, started],
     feedRequests: feedSaw('latest.yml', installerName('9.0.1')),
     install: INSTALLED('9.0.0'),
-    runsAfter: true
+    runsAfter: true,
+    linesAfter: ['[updater] 9.0.1 was not installed, 9.0.0 kept: NotReplaced']
   }
   assert.deepEqual(judgeScenario(scenario('locked'), locked).failures, [])
+  // W118: the kept version says so.
+  assert.match(
+    judgeScenario(scenario('locked'), { ...locked, linesAfter: [] }).failures.join(),
+    /does not say the update was not installed/
+  )
   // The old installer's way: half-written (the new version.txt beside a locked file).
   assert.match(
     judgeScenario(scenario('locked'), { ...locked, install: INSTALLED('9.0.1') }).failures.join(),
@@ -215,7 +221,11 @@ test('judging: each scenario passes on what it expects and fails on the B7 regre
 
   // Update and current.
   assert.deepEqual(
-    judgeScenario(scenario('update'), { ...locked, install: INSTALLED('9.0.1') }).failures,
+    judgeScenario(scenario('update'), {
+      ...locked,
+      install: INSTALLED('9.0.1'),
+      linesAfter: []
+    }).failures,
     []
   )
   assert.match(

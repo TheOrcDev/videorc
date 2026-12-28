@@ -1417,6 +1417,11 @@ impl Shell {
             "endLivestreamOpen": self.dialogs.read(cx).end_livestream_open(),
             "firstRunOpen": self.first_run.read(cx).is_open(),
             "shellRenders": SHELL_RENDERS.load(std::sync::atomic::Ordering::Relaxed),
+            // Listeners on the backend's events: a window that was opened and
+            // closed leaves the number as it was.
+            "backendSubscribers": cx
+                .try_global::<super::accounts::Shared>()
+                .map(|shared| shared.studio.backend().subscriber_count()),
             "pageFrameMs": PAGE_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0,
             "pageFrames": PAGE_FRAMES.load(std::sync::atomic::Ordering::Relaxed),
         })
@@ -3074,9 +3079,9 @@ impl Shell {
                     ))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx)))
             });
-        // `w-52`: 208 px.
+        // `w-52`: 208 px, which `page_width` takes off the window's width.
         div()
-            .w(px(208.))
+            .w(px(videorc_kit::page::SHELL_SIDEBAR))
             .flex_none()
             .h_full()
             .flex()

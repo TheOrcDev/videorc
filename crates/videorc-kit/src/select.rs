@@ -762,6 +762,7 @@ fn popup_list(p: PopupList<'_>) -> AnyElement {
         }
         div().flex_none().pt(px(4.0)).px(px(8.0)).child(
             div()
+                .debug_selector(|| "select-search-field".into())
                 .flex()
                 .items_center()
                 .h(px(size::CONTROL))
@@ -1382,6 +1383,43 @@ mod tests {
         window.simulate_keystrokes("enter");
         window.run_until_parked();
         assert_eq!(picked(&page, window).as_deref(), Some("v3"));
+        close(window);
+    }
+
+    /// The search field scrolled away with a long list's rows: it stays at
+    /// the top, over none of them.
+    #[gpui::test]
+    fn the_search_stays_at_the_top_as_the_rows_scroll(cx: &mut TestAppContext) {
+        use gpui::{ScrollDelta, ScrollEvent, point};
+
+        let _serial = one_at_a_time();
+        let (_, window) = picker(cx, 40, true, "Window", (600.0, 800.0));
+        open_by_click(window);
+        let field = |window: &mut gpui::VisualTestContext| {
+            window
+                .debug_bounds("select-search-field")
+                .expect("the search field")
+        };
+        let list = window
+            .debug_bounds("select-content")
+            .expect("the open list");
+        let (before, row_before) = (field(window), window.debug_bounds("row-0").unwrap());
+        assert!(
+            row_before.top() >= before.bottom(),
+            "the rows start under it"
+        );
+        window.simulate_event(ScrollEvent {
+            position: list.center(),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-200.0))),
+            ..Default::default()
+        });
+        window.run_until_parked();
+        let row_after = window.debug_bounds("row-0").unwrap();
+        assert!(
+            row_after.top() < row_before.top() - px(100.0),
+            "the rows scrolled: {row_before:?} -> {row_after:?}"
+        );
+        assert_eq!(field(window), before);
         close(window);
     }
 

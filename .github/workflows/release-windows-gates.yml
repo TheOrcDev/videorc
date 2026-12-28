@@ -30,12 +30,11 @@ jobs:
     runs-on: windows-latest
     # Plan 242 S21: originally set to 80 min after PR #1406 measured 54.5 min
     # (test compile 9.4 min, ownership loop 25 min, full suite x3 13 min).
-    # Raised temporarily to 100 min on 2026-12-22 after runs grew to 60-77 min
-    # and batch 4 (job 158007225217) hit 80 min while saving the cargo cache
-    # after every test passed (Clippy 6.5 min, Point read 12.3 min, Preview
-    # bounds 4 min, ownership loop 28.6 min, full suite x3 25.1 min, audits
-    # 1 min). Lower again once the follow-up speed-up PR stabilizes new times.
-    timeout-minutes: 100
+    # Raised to 100 min on 2026-12-22 after a run hit 80 min; #3345 then made
+    # the job shorter. Green runs on 2026-12-24 took 64 and 65 min with no
+    # cargo cache at all (Clippy 5 min, Point read 10 min, ownership loop
+    # 28 min, full suite x3 18 min). 85 leaves 20 min for a slow runner.
+    timeout-minutes: 85
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -46,8 +45,8 @@ jobs:
       - name: Set up Rust
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
-          rustup default stable
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --component rustfmt --no-self-update
+          rustup default 1.100.1
 
       - name: CI-only fast backend build profile
         # Plan 242 S6: the profile ci.yml (macOS) and linux.yml already use.
@@ -100,6 +99,22 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      - name: Fetch the pinned Windows FFmpeg for the backend tests
+        # The runner has no FFmpeg, so the tests that need one (posters, sounds,
+        # video takeovers, clips, freeze search, screen crop, noise cleanup)
+        # returned at once and still counted as passed. Every test step below
+        # now uses this one. Required, so a missing FFmpeg or encoder fails.
+        # Before the first compile: a failed download ends the job early.
+        shell: pwsh
+        run: |
+          pnpm ffmpeg:fetch:windows
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $ffmpeg = Join-Path $env:GITHUB_WORKSPACE 'vendor\ffmpeg\windows-x64\bin\ffmpeg.exe'
+          Add-Content -Path $env:GITHUB_ENV -Value "VIDEORC_BUNDLED_FFMPEG_PATH=$ffmpeg"
+          Add-Content -Path $env:GITHUB_ENV -Value 'VIDEORC_REQUIRE_FFMPEG=1'
 
       - name: Clippy
         # cfg(windows) code is invisible to the macOS clippy job; this is the
@@ -228,7 +243,9 @@ jobs:
         shell: pwsh
         # Executes the Windows-only unit tests (named pipes, process Job
         # Objects, dshow input builders) that `pnpm check:windows` can only
-        # compile. ffmpeg-spawning tests are #[ignore]d, same as macOS CI.
+        # compile. Tests that need FFmpeg use the one fetched above; the long
+        # ones that write whole recordings are #[ignore]d; the Linux gates run
+        # those by name.
         #
         # Process and lifecycle races have previously passed once on a fork
         # before failing on the identical upstream commit (and under full-suite

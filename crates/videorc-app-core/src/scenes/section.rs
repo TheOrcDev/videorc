@@ -11,7 +11,9 @@ use super::v2::{
     Orientation, Scene, SceneShows, layout_preset, layout_preset_label, layout_shows_screen,
     preset_needs_camera, preset_needs_screen,
 };
-use crate::studio::capture_config::{HORIZONTAL_LAYOUT_PRESETS, VERTICAL_LAYOUT_PRESETS};
+use crate::studio::capture_config::{
+    HORIZONTAL_LAYOUT_PRESETS, VERTICAL_LAYOUT_PRESETS, two_camera_layouts_beside,
+};
 use crate::studio::js_value::{get, list_format, string, truthy};
 
 /// `sceneCardsCameraGaps`' answer.
@@ -179,14 +181,21 @@ pub struct LayoutChoice {
     pub disabled: bool,
 }
 
-/// `sceneLayoutChoices`: the four 16:9 layouts or the six 9:16 ones.
-pub fn scene_layout_choices(orientation: Orientation, has_camera: bool) -> Vec<LayoutChoice> {
+/// `sceneLayoutChoices`: the four 16:9 layouts or the six 9:16 ones, and the
+/// two-camera ones for a scene whose layout (`preset`) is one.
+pub fn scene_layout_choices(
+    orientation: Orientation,
+    has_camera: bool,
+    preset: &str,
+) -> Vec<LayoutChoice> {
     let presets: &[&'static str] = match orientation {
         Orientation::Vertical => &VERTICAL_LAYOUT_PRESETS,
         Orientation::Horizontal => &HORIZONTAL_LAYOUT_PRESETS,
     };
     presets
         .iter()
+        .copied()
+        .chain(two_camera_layouts_beside(preset))
         .map(|preset| LayoutChoice {
             value: preset,
             label: layout_preset_label(preset, false),

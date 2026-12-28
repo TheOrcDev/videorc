@@ -6,6 +6,7 @@ import type {
   MediaAccessStatus,
   SystemPermissionPane
 } from '@/lib/backend'
+import { mediaAccessStatusForPane } from '@/lib/permission-evidence'
 import { appPlatform, osSettingsName } from '@/lib/platform'
 import { isFixtureDeviceId } from '../../../shared/smoke-fixture-devices'
 
@@ -51,18 +52,7 @@ export interface SystemAccessRow {
 
 export type SystemAccessAction = 'request-media-access' | 'open-settings' | 'relaunch' | null
 
-/** The exact OS status behind a row (plan 203 S2): the screen row reads the
- * Screen & System Audio Recording grant, the others their own. Privacy has
- * none. Snapshots from before S2 carry no `screen`, so it stays optional. */
-export function mediaAccessStatusForPane(
-  mediaAccess: Partial<MediaAccessSnapshot> | null | undefined,
-  pane: SystemPermissionPane | 'system-audio'
-): MediaAccessStatus | undefined {
-  if (!mediaAccess) return undefined
-  if (pane === 'camera' || pane === 'microphone') return mediaAccess[pane]
-  if (pane === 'screen-recording') return mediaAccess.screen
-  return undefined
-}
+export { mediaAccessStatusForPane }
 
 export function isMediaAccessSnapshotReady(
   mediaAccess: MediaAccessSnapshot | null | undefined

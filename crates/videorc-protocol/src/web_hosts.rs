@@ -45,6 +45,15 @@ pub fn page_on(url: &str, origin: Option<&str>) -> String {
     url.to_string()
 }
 
+/// A guest's invite link as the app shows, copies and hands it on: always on
+/// `videorc.app`, which opens in every country. The guest opens it on their
+/// own network, so whether this computer reaches `videorc.com` says nothing
+/// about them. Both hosts serve the same room, so a link already sent on
+/// `videorc.com` keeps working. A development server's link stays as it is.
+pub fn guest_link(url: &str) -> String {
+    page_on(url, Some(UPDATE_ORIGINS[0]))
+}
+
 /// The app's own words that name the site ("open videorc.com/live/continue"),
 /// naming the one its links and codes open now ([`page_on`]). Only for text
 /// the app itself writes, never for a guest link or a chat message.
@@ -160,6 +169,26 @@ mod tests {
             "https://www.videorc.app/premium",
         ] {
             assert_eq!(page_on(url, second), url);
+        }
+    }
+
+    #[test]
+    fn a_guest_link_opens_where_videorc_com_is_blocked() {
+        for sent in [
+            "https://www.videorc.com/guest/k7m2k7m2k7m2k7m2",
+            "https://videorc.com/guest/k7m2k7m2k7m2k7m2",
+            "https://www.videorc.app/guest/k7m2k7m2k7m2k7m2",
+        ] {
+            assert_eq!(
+                guest_link(sent),
+                "https://www.videorc.app/guest/k7m2k7m2k7m2k7m2"
+            );
+        }
+        for other in [
+            "http://127.0.0.1:4100/guest/k7m2k7m2k7m2k7m2",
+            "https://videorc.com.evil.example/guest/k7m2k7m2k7m2k7m2",
+        ] {
+            assert_eq!(guest_link(other), other);
         }
     }
 

@@ -3,9 +3,14 @@ import {
   CAMERA_BACKGROUND_STRONG_BLUR_PCT,
   type CameraBackground,
   type CameraBackgroundKey,
-  type CameraBackgroundStatus
+  type CameraBackgroundStatus,
+  type Device
 } from '../../../shared/backend'
-import { DEFAULT_CAMERA_BACKGROUND, normalizeCameraBackground } from './camera-background'
+import {
+  DEFAULT_CAMERA_BACKGROUND,
+  readCameraBackground,
+  type StoredCameraBackground
+} from './camera-background'
 
 /**
  * An effect the camera effect stage draws (a blur, a picture, a video, Cut
@@ -25,13 +30,13 @@ export function cameraBackgroundIsEffect(
 
 /** The selected camera's background, Off with Strong blur ready when it has none. */
 export function cameraBackgroundFor(
-  backgrounds: Record<string, CameraBackground> | undefined,
-  cameraId: string | undefined
+  backgrounds: Record<string, StoredCameraBackground> | undefined,
+  cameraId: string | undefined,
+  devices: readonly Device[],
+  cameraName?: string
 ): CameraBackground {
-  return (
-    normalizeCameraBackground(cameraId ? backgrounds?.[cameraId] : undefined) ??
-    DEFAULT_CAMERA_BACKGROUND
-  )
+  const resolved = readCameraBackground(cameraId, devices, backgrounds, cameraName)
+  return resolved.kind === 'nothing-saved' ? DEFAULT_CAMERA_BACKGROUND : resolved.background
 }
 
 /** The tile a pick lights up. A picture is its asset's id. */

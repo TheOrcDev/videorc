@@ -124,7 +124,11 @@ const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFi
 /** Longest side of a sent picture; zoom crops up to 2x, so above the canvas. */
 export const BACKGROUND_ASSET_MAX_SIDE = 2560
 export const BACKGROUND_DIM_MAX = 0.8
-/** The ten live backgrounds (`looks::ALL_LIVE_BACKGROUNDS`, wire ids). */
+/**
+ * The live backgrounds the room page can draw (wire ids). Not the app's whole
+ * catalogue: a page refuses a scene that names any other, so those go as their
+ * still (`room-background.ts`).
+ */
 export const LIVE_BACKGROUND_IDS = [
   'silk',
   'side-rays',

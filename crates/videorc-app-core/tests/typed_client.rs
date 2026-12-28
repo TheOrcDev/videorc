@@ -96,6 +96,7 @@ async fn wait_for<T>(
 fn test_pattern_scene() -> SceneConfigParams {
     SceneConfigParams {
         sources: SourceSelection {
+            cameras: Vec::new(),
             screen_id: None,
             window_id: None,
             camera_id: None,

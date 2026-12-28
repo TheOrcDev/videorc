@@ -224,6 +224,12 @@ impl BackendClient {
         self.shared.events.subscribe()
     }
 
+    /// How many listen to [`Self::subscribe`] now. Each gets its own copy of
+    /// every event, so a closed window has to give its listeners back.
+    pub fn subscriber_count(&self) -> usize {
+        self.shared.events.receiver_count()
+    }
+
     /// The bus's latest levels, typed, coalesced to the newest: a reader
     /// that falls behind skips to the current reading instead of queueing.
     pub fn levels(&self) -> watch::Receiver<Option<LevelsReading>> {

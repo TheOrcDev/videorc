@@ -523,6 +523,70 @@ fn camera_lens_with_frame(layout: &Value, camera_frame: Option<(u32, u32)>) -> C
     inspector_view(&input).lens.expect("the camera's Lens")
 }
 
+/// A camera of a two-camera scene as the inspector shows it: the main one or
+/// "cam-2".
+fn camera_of_two(edit: Value, main: bool) -> InspectorView {
+    let mut layout = crate::studio::capture_config::default_layout();
+    layout
+        .as_object_mut()
+        .unwrap()
+        .extend(edit.as_object().unwrap().clone());
+    let sources = json!({"cameraId": "cam", "cameras": ["cam-2"]});
+    let mut second = source("source:camera:cam-2", "camera", 0.25);
+    second.device_id = Some("cam-2".into());
+    let scene = vec![source("source:camera", "camera", 1.0), second];
+    let id = if main {
+        "source:camera"
+    } else {
+        "source:camera:cam-2"
+    };
+    let selection = InspectorSelection::Source(id.into());
+    inspector_view(&input(&layout, &sources, &scene, selection))
+}
+
+// Plan 279 M5, M6: each camera has its own controls on the right.
+#[test]
+fn each_of_two_cameras_shows_its_own_controls() {
+    let pip = json!({
+        "layoutPreset": "camera-pip", "cameraShape": "circle", "cameraZoom": 150,
+        "cameraOptions": {"cam-2": {"mirror": true}}
+    });
+    let rows = |view: &InspectorView| view.placement.clone().unwrap().camera.unwrap();
+    let large = camera_of_two(pip.clone(), true);
+    assert_eq!(rows(&large), CameraPlacementView::default());
+    assert_eq!(
+        large.placement.unwrap().description.as_deref(),
+        Some(copy::LARGE_CAMERA_PLACEMENT)
+    );
+    let lens = large.lens.unwrap();
+    assert_eq!((lens.zoom, lens.mirror), (150, false));
+    assert!(large.visibility.is_some());
+
+    let small = camera_of_two(pip, false);
+    assert_eq!(rows(&small).shape, Some(2));
+    assert!(rows(&small).corner.is_some() && rows(&small).size.is_some());
+    let lens = small.lens.unwrap();
+    assert_eq!((lens.zoom, lens.mirror), (100, true));
+    assert!(small.visibility.is_none(), "the switch hides every camera");
+
+    for main in [true, false] {
+        for (preset, fit) in [("dual-split", true), ("vertical-dual-split", false)] {
+            let half = camera_of_two(json!({"layoutPreset": preset}), main);
+            assert_eq!(rows(&half), CameraPlacementView::default(), "{preset}");
+            assert_eq!(
+                half.placement.unwrap().description.as_deref(),
+                Some(copy::DUAL_SPLIT_PLACEMENT)
+            );
+            assert_eq!(half.lens.unwrap().fit.is_some(), fit);
+        }
+        let free = camera_of_two(
+            json!({"layoutPreset": "screen-camera", "arrangementMode": "freeform"}),
+            main,
+        );
+        assert!(rows(&free).shape.is_some() && rows(&free).corner.is_none());
+    }
+}
+
 // Portrait camera plan, Slice 3: the landscape-camera hint and its Button.
 #[test]
 fn the_landscape_camera_hint_shows_only_while_a_landscape_camera_is_cropped() {
@@ -812,6 +876,26 @@ fn the_layout_section_names_the_presets_and_why_some_are_off() {
     });
     assert_eq!(live.orientation_lock, Some(copy::ORIENTATION_LOCK_REASON));
     assert_eq!(live.hint, Some((copy::LIVE_SWITCH_HINT, false)));
+    // Plan 279 M5: a two-camera layout wears its own control, not a preset.
+    let two = layout_section_view(&LayoutInput {
+        layout: &json!({"layoutPreset": "vertical-camera-pip"}),
+        sources: &json!({"cameraId": "camera:1"}),
+        session_active: false,
+        stage_busy: false,
+        has_scene: true,
+        pending: Some(("vertical-dual-split", false)),
+        animate: false,
+        on_stream_shows_no_screen: true,
+    });
+    assert_eq!((two.preset_index, two.two_cameras_index), (None, Some(1)));
+    let words: Vec<_> = two
+        .two_cameras
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    assert_eq!(words, ["Dual split", "Picture in picture"]);
+    assert!(two.two_cameras[0].pending && !two.two_cameras[0].disabled);
+    assert_eq!(two.framing, None, "no screen to fill or fit");
     // D19: with no screen chosen, a screen layout stays enabled for a scene
     // that shows none, and asks for its screen (Change screen…).
     let camera_only = json!({"cameraId": "camera:1"});

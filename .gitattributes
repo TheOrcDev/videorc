@@ -6,3 +6,4 @@
 # never gain a CR).
 crates/videorc-app-core/tests/fixtures/electron-0371-local-storage/** binary
 scripts/fixtures/gpui-linux-crossover-0371/leveldb/** binary
+*.gray binary

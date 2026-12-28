@@ -253,6 +253,53 @@ pub fn resolve_ffmpeg_path_ref(path: Option<&str>) -> String {
         .unwrap_or_else(default_ffmpeg_path)
 }
 
+/// For tests that run the real FFmpeg.
+#[cfg(test)]
+pub(crate) mod for_tests {
+    /// Set by a CI job that has FFmpeg (Linux): a test that needs it fails there
+    /// instead of skipping, so the job cannot turn green without running it.
+    const REQUIRE_ENV: &str = "VIDEORC_REQUIRE_FFMPEG";
+
+    /// The FFmpeg the app would use here (`VIDEORC_BUNDLED_FFMPEG_PATH`, else
+    /// the one on PATH), or `None` after [`skip`] when it does not run.
+    pub(crate) fn real_ffmpeg() -> Option<String> {
+        let path = super::resolve_ffmpeg_path(None);
+        let runs = std::process::Command::new(&path)
+            .arg("-version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !runs {
+            skip(&format!("no FFmpeg at {path}"));
+        }
+        runs.then_some(path)
+    }
+
+    /// Says that this test, or a part of it, does not run because FFmpeg or
+    /// something in it is missing. Fails the test where FFmpeg is required.
+    pub(crate) fn skip(why: &str) {
+        let required = std::env::var(REQUIRE_ENV).is_ok_and(|value| value == "1");
+        skip_unless(required, why);
+    }
+
+    fn skip_unless(required: bool, why: &str) {
+        assert!(
+            !required,
+            "{REQUIRE_ENV} is set, but this test cannot run: {why}"
+        );
+        let thread = std::thread::current();
+        let test = thread.name().unwrap_or("a test");
+        // Past libtest's capture, which hides what a passing test prints.
+        let line = format!("SKIP {test}: {why}\n");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "VIDEORC_REQUIRE_FFMPEG is set")]
+    fn a_missing_ffmpeg_fails_where_it_is_required() {
+        skip_unless(true, "no FFmpeg");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

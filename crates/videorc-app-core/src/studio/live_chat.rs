@@ -3,7 +3,8 @@
 //! Manager, and sends through `liveChat.send`.
 
 #[cfg(debug_assertions)]
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -100,15 +101,14 @@ impl<B: StudioBackend> Studio<B> {
             self.publish_live_chat(chat);
         }
         if let Some(message) = seed.message {
-            let mut chat = self.live_chat_tx.borrow().clone();
             let counts = studio_chat_counts(&message);
-            chat.apply_message(message, counts);
-            self.publish_live_chat(chat);
+            self.change_live_chat(|chat| chat.apply_message(message, counts));
         }
         if seed.mark_incomplete {
-            let mut chat = self.live_chat_tx.borrow().clone();
-            chat.mark_incomplete();
-            self.publish_live_chat(chat);
+            self.change_live_chat(|chat| {
+                chat.mark_incomplete();
+                true
+            });
         }
         if let Some(highlight) = seed.highlight {
             self.smoke_chat_highlight_tx.send_replace(Some(highlight));
@@ -119,67 +119,64 @@ impl<B: StudioBackend> Studio<B> {
         self.live_chat_tx.send_replace(chat);
     }
 
+    /// Changes the shared chat in place; `change` says whether it did, and
+    /// only then are its followers woken. The list and the journal sit behind
+    /// `Arc`s: a changed copy put back in their place copied both, up to 2,000
+    /// entries each, for every message.
+    fn change_live_chat(&self, change: impl FnOnce(&mut LiveChat) -> bool) {
+        self.live_chat_tx.send_if_modified(change);
+    }
+
+    /// An event's payload, or a line in the log about one that did not read.
+    fn read_chat_event<T: DeserializeOwned>(&self, event: &str, payload: &Value) -> Option<T> {
+        T::deserialize(payload)
+            .inspect_err(|error| {
+                self.config.logger.warn(format!(
+                    "Studio: live chat \"{event}\" did not read ({error})."
+                ));
+            })
+            .ok()
+    }
+
     pub(super) fn handle_live_chat_event(&self, event: &str, payload: &Value) -> bool {
-        let mut chat = self.live_chat_tx.borrow().clone();
-        let changed = match event {
-            MESSAGE_EVENT => match serde_json::from_value::<LiveChatMessage>(payload.clone()) {
-                Ok(message) => {
+        match event {
+            MESSAGE_EVENT => {
+                if let Some(message) = self.read_chat_event::<LiveChatMessage>(event, payload) {
                     let counts = studio_chat_counts(&message);
-                    chat.apply_message(message, counts)
+                    self.change_live_chat(|chat| chat.apply_message(message, counts));
                 }
-                Err(error) => {
-                    self.config.logger.warn(format!(
-                        "Studio: live chat \"{event}\" did not read ({error})."
-                    ));
-                    return true;
-                }
-            },
-            SNAPSHOT_EVENT => match serde_json::from_value::<LiveChatSnapshotWire>(payload.clone())
-            {
-                Ok(snapshot) => {
-                    chat.apply_snapshot(snapshot, false);
-                    true
-                }
-                Err(error) => {
-                    self.config.logger.warn(format!(
-                        "Studio: live chat \"{event}\" did not read ({error})."
-                    ));
-                    return true;
-                }
-            },
-            CLEARED_EVENT => {
-                match serde_json::from_value::<LiveChatSnapshotWire>(payload.clone()) {
-                    Ok(snapshot) => {
-                        chat.apply_snapshot(snapshot, true);
-                        self.clear_moderation_operations();
+            }
+            SNAPSHOT_EVENT => {
+                if let Some(snapshot) = self.read_chat_event::<LiveChatSnapshotWire>(event, payload)
+                {
+                    self.change_live_chat(|chat| {
+                        chat.apply_snapshot(snapshot, false);
                         true
-                    }
-                    Err(error) => {
-                        self.config.logger.warn(format!(
-                            "Studio: live chat \"{event}\" did not read ({error})."
-                        ));
-                        return true;
-                    }
+                    });
+                }
+            }
+            CLEARED_EVENT => {
+                if let Some(snapshot) = self.read_chat_event::<LiveChatSnapshotWire>(event, payload)
+                {
+                    // Before the chat's followers wake, as before.
+                    self.clear_moderation_operations();
+                    self.change_live_chat(|chat| {
+                        chat.apply_snapshot(snapshot, true);
+                        true
+                    });
                 }
             }
             PROVIDER_EVENT => {
-                match serde_json::from_value::<LiveChatProviderState>(payload.clone()) {
-                    Ok(provider) => {
+                if let Some(provider) =
+                    self.read_chat_event::<LiveChatProviderState>(event, payload)
+                {
+                    self.change_live_chat(|chat| {
                         chat.apply_provider(provider);
                         true
-                    }
-                    Err(error) => {
-                        self.config.logger.warn(format!(
-                            "Studio: live chat \"{event}\" did not read ({error})."
-                        ));
-                        return true;
-                    }
+                    });
                 }
             }
             _ => return false,
-        };
-        if changed {
-            self.publish_live_chat(chat);
         }
         true
     }
@@ -207,9 +204,10 @@ impl<B: StudioBackend> Studio<B> {
                 return;
             }
         };
-        let mut chat = self.live_chat_tx.borrow().clone();
-        chat.apply_snapshot(snapshot, true);
-        self.publish_live_chat(chat);
+        self.change_live_chat(|chat| {
+            chat.apply_snapshot(snapshot, true);
+            true
+        });
         self.read_moderation_operations().await;
     }
 
@@ -335,5 +333,93 @@ mod smoke_seed_tests {
         assert!(!session_is_live(&studio.snapshot().session.status));
         assert!(studio.live_chat_now().messages.is_empty());
         assert!(studio.smoke_chat_highlight().borrow().is_none());
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::studio::StudioConfig;
+    use crate::studio::test_support::Silent;
+
+    fn studio() -> Studio<Silent> {
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        let snapshot = json!({ "sessionId": "s", "providers": [], "messages": [] });
+        assert!(studio.handle_live_chat_event(SNAPSHOT_EVENT, &snapshot));
+        studio
+    }
+
+    fn message(id: usize) -> Value {
+        json!({
+            "id": format!("m{id}"),
+            "platform": "twitch",
+            "sessionId": "s",
+            "authorName": "Ada",
+            "messageText": "hello",
+            "eventType": "message",
+            "receivedAt": format!("2026-12-25T10:00:{id:02}Z"),
+        })
+    }
+
+    /// Where the list and the journal live: a copy lives somewhere else.
+    fn places(studio: &Studio<Silent>) -> (usize, usize) {
+        let chat = studio.live_chat_tx.borrow();
+        (
+            Arc::as_ptr(&chat.messages) as usize,
+            Arc::as_ptr(&chat.delivery) as usize,
+        )
+    }
+
+    #[test]
+    fn a_message_changes_the_chat_in_place() {
+        let studio = studio();
+        let before = places(&studio);
+        for id in 0..3 {
+            assert!(studio.handle_live_chat_event(MESSAGE_EVENT, &message(id)));
+        }
+        assert_eq!(places(&studio), before, "the kept chat was copied");
+        let chat = studio.live_chat_now();
+        let ids: Vec<&str> = chat.messages.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["m0", "m1", "m2"]);
+        assert_eq!(chat.delivery.sequence, 3);
+    }
+
+    /// What someone read before stays as it was.
+    #[test]
+    fn a_chat_someone_holds_does_not_change_under_them() {
+        let studio = studio();
+        studio.handle_live_chat_event(MESSAGE_EVENT, &message(0));
+        let held = studio.live_chat_now();
+        studio.handle_live_chat_event(MESSAGE_EVENT, &message(1));
+        assert_eq!(held.messages.len(), 1);
+        assert_eq!(held.delivery.sequence, 1);
+        assert_eq!(studio.live_chat_now().messages.len(), 2);
+    }
+
+    #[test]
+    fn only_an_event_that_changed_the_chat_wakes_its_followers() {
+        let studio = studio();
+        let mut chat = studio.live_chat();
+        let mut woken = |event: &str, payload: Value| {
+            assert!(studio.handle_live_chat_event(event, &payload));
+            let changed = chat.has_changed().unwrap();
+            chat.borrow_and_update();
+            changed
+        };
+        assert!(woken(MESSAGE_EVENT, message(0)));
+        assert!(!woken(MESSAGE_EVENT, message(0)), "a repeat");
+        assert!(!woken(MESSAGE_EVENT, json!({ "id": 7 })), "not a message");
+        assert!(woken(
+            PROVIDER_EVENT,
+            json!({ "id": "yt", "platform": "youtube" })
+        ));
+        assert!(woken(
+            CLEARED_EVENT,
+            json!({ "sessionId": "s", "providers": [], "messages": [] })
+        ));
+        assert!(studio.live_chat_now().messages.is_empty());
+        assert!(!studio.handle_live_chat_event("overlays.layout", &json!({})));
     }
 }

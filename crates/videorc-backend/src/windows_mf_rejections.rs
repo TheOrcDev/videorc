@@ -12,6 +12,10 @@
 //! select an entry, and an entry expires after a week. Successes are never
 //! stored; a driver that starts working is found by probing again.
 //!
+//! An encoder that only answered too slowly ([`is_slow_answer`]) is stored
+//! with how often that happened in a row: Record uses it at once, and
+//! `windows_encoder_recheck` asks again in the background.
+//!
 //! Pure: `recording.rs` owns the database handle and the Windows wiring.
 use std::collections::HashMap;
 use std::time::Duration;
@@ -51,6 +55,10 @@ pub(crate) struct StoredRejection {
     pub reason: String,
     /// RFC 3339; an unparsable stamp reads as expired.
     pub rejected_at: String,
+    /// How many times in a row the encoder was only too slow; 0 for a real
+    /// rejection.
+    #[serde(default)]
+    pub slow_in_a_row: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +81,8 @@ impl StoredRejections {
 
     /// The stored set when it was written for this driver and app version,
     /// with expired entries dropped; otherwise a fresh empty set, so a driver
-    /// update or an app update probes everything again.
+    /// update or an app update probes everything again. A slow answer an older
+    /// build stored as a rejection for the week is dropped too.
     pub(crate) fn adopt(
         stored: Option<Self>,
         driver_identity: &str,
@@ -86,6 +95,9 @@ impl StoredRejections {
                     && stored.app_version == app_version =>
             {
                 stored.prune(now);
+                stored
+                    .entries
+                    .retain(|entry| entry.slow_in_a_row > 0 || !is_slow_answer(&entry.reason));
                 stored
             }
             _ => Self::empty(driver_identity, app_version),
@@ -101,17 +113,53 @@ impl StoredRejections {
     }
 
     /// Remembers a rejection, replacing an earlier one for the same key.
+    #[cfg(test)]
     pub(crate) fn remember(&mut self, key: RejectionKey, reason: &str, now: DateTime<Utc>) {
+        self.remember_slow(key, reason, 0, now);
+    }
+
+    /// Remembers that the encoder was too slow, `slow_in_a_row` times now.
+    pub(crate) fn remember_slow(
+        &mut self,
+        key: RejectionKey,
+        reason: &str,
+        slow_in_a_row: u32,
+        now: DateTime<Utc>,
+    ) {
         self.prune(now);
         self.entries.retain(|entry| entry.key != key);
         self.entries.push(StoredRejection {
             key,
             reason: reason.chars().take(MAX_REASON_CHARS).collect(),
             rejected_at: now.to_rfc3339(),
+            slow_in_a_row,
         });
         while self.entries.len() > MAX_ENTRIES {
             self.entries.remove(0);
         }
+    }
+
+    /// Forgets `key`; says whether there was something to forget.
+    pub(crate) fn forget(&mut self, key: &RejectionKey) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| &entry.key != key);
+        self.entries.len() != before
+    }
+
+    /// The slow answers to ask again about: key, when it was asked, and how
+    /// many in a row. A driver that never came back may be free after the
+    /// restart, so that one is due at once.
+    pub(crate) fn slow_answers(&self) -> impl Iterator<Item = (&RejectionKey, DateTime<Utc>, u32)> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.slow_in_a_row > 0)
+            .map(|entry| {
+                let asked_at = DateTime::parse_from_rfc3339(&entry.rejected_at)
+                    .ok()
+                    .filter(|_| !entry.reason.contains("stage=deadline"))
+                    .map_or(DateTime::UNIX_EPOCH, |at| at.with_timezone(&Utc));
+                (&entry.key, asked_at, entry.slow_in_a_row)
+            })
     }
 
     fn prune(&mut self, now: DateTime<Utc>) {
@@ -142,6 +190,64 @@ impl StoredRejections {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn is_encoder_session_exhaustion(failure: &str) -> bool {
     failure.contains("set-output-type HRESULT=0xC00D6D76")
+}
+
+/// The probe stages that end because a wait ran out, not because the encoder
+/// answered with an error: no input credit, no reusable surface, a drain that
+/// never finished, or the whole probe past its deadline.
+const SLOW_STAGES: [&str; 6] = [
+    "need-input",
+    "d3d11-need-input",
+    "d3d11-surface-pool",
+    "d3d11-cpu-upload-surface-pool",
+    "drain",
+    "deadline",
+];
+
+/// Whether any attempt in `failure` ended because the encoder answered too
+/// slowly. A game or another export on the same chip does that to a healthy
+/// encoder, so it is no verdict on the profile. One slow attempt is enough in
+/// a ladder: the topology that was slow may be the one that works. A stage
+/// that carries an HRESULT is an error, whatever its name.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_slow_answer(failure: &str) -> bool {
+    let mut words = failure.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let Some(stage) = word.strip_prefix("stage=") else {
+            continue;
+        };
+        if SLOW_STAGES.contains(&stage.trim_end_matches([':', ';']))
+            && !words
+                .peek()
+                .is_some_and(|next| next.starts_with("HRESULT="))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// What a failed probe says about the encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum FailureMemory {
+    /// Every encoder session was taken: nothing is remembered.
+    None,
+    /// Too slow: remembered until the background check has a better answer.
+    UntilRecheck,
+    /// The encoder can't: the store, for [`REJECTION_TTL`].
+    Week,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn failure_memory(failure: &str) -> FailureMemory {
+    if is_encoder_session_exhaustion(failure) {
+        FailureMemory::None
+    } else if is_slow_answer(failure) {
+        FailureMemory::UntilRecheck
+    } else {
+        FailureMemory::Week
+    }
 }
 
 fn expired(rejected_at: &str, now: DateTime<Utc>) -> bool {
@@ -218,6 +324,7 @@ mod tests {
             key: key(720),
             reason: "rejected".into(),
             rejected_at: (at(2) - chrono::Duration::days(8)).to_rfc3339(),
+            slow_in_a_row: 0,
         });
         let same = StoredRejections::adopt(Some(stored.clone()), "driver-a", "0.9.151", at(2));
         assert_eq!(
@@ -251,6 +358,128 @@ mod tests {
         assert!(!is_encoder_session_exhaustion(
             "Media Foundation probe stage=process-output HRESULT=0x8000FFFF encoder=\"Intel Quick Sync Video H.264 Encoder MFT\""
         ));
+    }
+
+    /// `text` as the real probe reports it: through the topology ladder's
+    /// shortening, then cut to what the store keeps.
+    fn shortened(attempts: [&str; 2]) -> String {
+        use crate::windows_d3d11_encoder_contract::{
+            MediaFoundationInputTopology, compact_media_foundation_probe_failures,
+        };
+        let [auto, system_memory] = attempts.map(str::to_string);
+        let summary = compact_media_foundation_probe_failures(
+            (3840, 2160, 60, 45_000),
+            &[
+                (MediaFoundationInputTopology::Auto, auto),
+                (MediaFoundationInputTopology::SystemMemory, system_memory),
+            ],
+        );
+        summary.chars().take(MAX_REASON_CHARS).collect()
+    }
+
+    const HARD: &str = "Media Foundation probe stage=process-output HRESULT=0x8000FFFF (a driver bug) encoder=\"Intel Quick Sync Video H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps";
+
+    #[test]
+    fn every_wait_that_ran_out_reads_as_a_slow_answer_after_the_shortening() {
+        for text in [
+            "Media Foundation probe stage=need-input encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps: no input credit within 3000ms",
+            "Media Foundation probe stage=drain encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps: bounded drain did not complete in 5000ms (pending timestamps=1)",
+            "Media Foundation probe stage=d3d11-surface-pool encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12-D3D11 profile=3840x2160@60 45000kbps: no reusable surface within 3000ms",
+            "Media Foundation probe stage=d3d11-cpu-upload-surface-pool encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12-D3D11 profile=3840x2160@60 45000kbps: no reusable surface within 3000ms",
+            "Media Foundation probe stage=d3d11-need-input encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=3840x2160@60 45000kbps: no input credit within 3000ms",
+        ] {
+            assert!(is_slow_answer(text), "{text}");
+            for reason in [
+                shortened([text, text]),
+                // Slow in one topology, a real error in the other: the slow
+                // one may be the one that works.
+                shortened([text, HARD]),
+                shortened([HARD, text]),
+            ] {
+                assert_eq!(
+                    failure_memory(&reason),
+                    FailureMemory::UntilRecheck,
+                    "{reason}"
+                );
+            }
+        }
+        assert!(is_slow_answer(
+            "Media Foundation hardware probe stage=deadline: the GPU encoder did not answer within 30 s"
+        ));
+    }
+
+    #[test]
+    fn a_broken_encoder_never_reads_as_a_slow_one() {
+        // The Iris Xe laptop the store was built for.
+        let iris_xe = shortened([HARD, HARD]);
+        assert!(iris_xe.contains("stage=process-output HRESULT=0x8000FFFF"));
+        assert_eq!(failure_memory(&iris_xe), FailureMemory::Week, "{iris_xe}");
+        for text in [
+            "Media Foundation probe stage=drain-command HRESULT=0x8000FFFF encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps",
+            "Media Foundation probe stage=drain HRESULT=0x887A0005 encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps",
+            "Media Foundation probe stage=drain-lost-frames encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps: the drain completed without 1 submitted frame(s)",
+            "Media Foundation probe stage=timestamp-order encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps: expected PTS 0, got 1",
+            "Media Foundation probe stage=enumerate encoder=<none> input=<unset> profile=1920x1080@30 6000kbps: no hardware H.264 MFT was available",
+            "Media Foundation hardware probe produced no IDR for 1920x1080@30 6000kbps",
+        ] {
+            assert!(!is_slow_answer(text), "{text}");
+            let reason = shortened([text, text]);
+            assert_eq!(failure_memory(&reason), FailureMemory::Week, "{reason}");
+        }
+        assert_eq!(
+            failure_memory(
+                "Media Foundation probe stage=set-output-type HRESULT=0xC00D6D76 encoder=\"NVIDIA H.264 Encoder MFT\""
+            ),
+            FailureMemory::None
+        );
+    }
+
+    #[test]
+    fn a_slow_answer_an_older_build_stored_for_the_week_is_dropped_on_load() {
+        const SLOW: &str = "Media Foundation probe stage=need-input encoder=\"NVIDIA H.264 Encoder MFT\" input=NV12 profile=1920x1080@30 6000kbps: no input credit within 3000ms";
+        let mut stored = StoredRejections::empty("driver-a", "0.40.0");
+        stored.remember(key(1080), &shortened([SLOW, SLOW]), at(1));
+        stored.remember(key(720), &shortened([HARD, HARD]), at(1));
+        let adopted = StoredRejections::adopt(Some(stored), "driver-a", "0.40.0", at(2));
+        assert_eq!(adopted.lookup(&key(1080), at(2)), None);
+        assert!(adopted.lookup(&key(720), at(2)).is_some());
+        assert_eq!(adopted.slow_answers().count(), 0);
+    }
+
+    #[test]
+    fn record_gets_the_last_slow_answer_at_once_also_when_it_is_due_again() {
+        const SLOW: &str = "Media Foundation probe stage=need-input encoder=\"X\" input=NV12 profile=1920x1080@30 6000kbps: no input credit within 3000ms";
+        const STUCK: &str = "Media Foundation hardware probe stage=deadline: the GPU encoder did not answer within 30 s";
+        let mut stored = StoredRejections::empty("driver-a", "0.40.0");
+        stored.remember_slow(key(1080), SLOW, 2, at(1));
+        stored.remember_slow(key(1440), STUCK, 1, at(1));
+        stored.remember(key(720), HARD, at(1));
+        // The next app run, a day later: both are long due.
+        let json = serde_json::to_string(&stored).unwrap();
+        let stored = serde_json::from_str(&json).unwrap();
+        let mut store = StoredRejections::adopt(Some(stored), "driver-a", "0.40.0", at(2));
+        assert_eq!(store.lookup(&key(1080), at(2)), Some(SLOW));
+        assert_eq!(store.lookup(&key(1440), at(2)), Some(STUCK));
+        assert_eq!(
+            store.slow_answers().collect::<Vec<_>>(),
+            [
+                (&key(1080), at(1), 2),
+                (&key(1440), DateTime::UNIX_EPOCH, 1)
+            ]
+        );
+        // The background check found it working.
+        assert!(store.forget(&key(1080)));
+        assert!(!store.forget(&key(1080)));
+        assert_eq!(store.lookup(&key(1080), at(2)), None);
+        assert!(store.lookup(&key(720), at(2)).is_some());
+    }
+
+    #[test]
+    fn a_store_an_older_build_wrote_still_loads() {
+        let old = r#"{"driverIdentity":"d","appVersion":"1","entries":[{"encoderPreference":"auto","topology":"record","width":1920,"height":1080,"fps":30,"bitrateKbps":6000,"reason":"stage=process-output HRESULT=0x8000FFFF","rejectedAt":"2026-10-01T12:00:00+00:00"}]}"#;
+        let store: StoredRejections = serde_json::from_str(old).unwrap();
+        assert_eq!(store.entries[0].slow_in_a_row, 0);
+        assert!(store.lookup(&key(1080), at(2)).is_some());
     }
 
     #[test]

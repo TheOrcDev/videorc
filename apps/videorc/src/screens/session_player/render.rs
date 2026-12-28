@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{SharedString, div, px};
+use gpui::{SharedString, canvas, div, px};
 use videorc_app_core::library::copy;
 use videorc_kit::tabular_nums::TabularNums;
 use videorc_kit::{
@@ -23,14 +23,30 @@ impl Player {
         cx: &Context<Self>,
         ink: videorc_kit::tokens::Color,
     ) -> gpui::AnyElement {
-        let width = f64::from(self.slider.read(cx).bounds().size.width).max(p::PLAYHEAD_THUMB_PX);
+        let track = self.slider.read(cx).bounds().size.width;
+        let width = f64::from(track).max(p::PLAYHEAD_THUMB_PX);
+        // The slider above has measured its track by the time this one's
+        // turn comes: a new width draws once more, or the pins stay where
+        // the old one put them.
+        let slider = self.slider.clone();
+        let follow = canvas(
+            move |_, window, cx| {
+                if slider.read(cx).bounds().size.width != track {
+                    window.request_animation_frame();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0();
         let mut timeline = div()
             .id("marker-timeline")
             .role(gpui::Role::Group)
             .aria_label(p::MARKER_TIMELINE)
             .relative()
             .h(px(24.))
-            .w_full();
+            .w_full()
+            .child(follow);
         for pin in pins {
             let left = p::marker_pin_centre_px(pin.fraction, width) - 12.;
             let tick = div()

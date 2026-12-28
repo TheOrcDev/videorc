@@ -40,6 +40,7 @@ pub mod status_item;
 pub mod tab_focus;
 pub mod thumbnails;
 pub mod titlebar;
+pub mod undo;
 pub mod update_chip;
 pub mod update_feed;
 pub mod updater;

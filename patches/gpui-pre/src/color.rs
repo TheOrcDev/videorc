@@ -782,8 +782,9 @@ pub struct Background {
     pub(crate) solid: Hsla,
     pub(crate) gradient_angle_or_pattern_height: f32,
     pub(crate) colors: [LinearColorStop; 2],
-    /// Padding for alignment for repr(C) layout.
-    pad: u32,
+    /// Padding for alignment for repr(C) layout. Renderers ignore it; a scene
+    /// marks a quad it can recolor here (Videorc, W199).
+    pub(crate) pad: u32,
 }
 
 impl std::fmt::Debug for Background {

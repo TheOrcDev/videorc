@@ -120,7 +120,11 @@ describe('camera background smoke plan', () => {
     assert.equal(controlsMatchPass('image', { ...strong, mode: 'image', assetId: 'other' }), false)
     assert.equal(layoutBackgroundFromControls(null), null)
     assert.equal(layoutBackgroundFromControls({ ...strong, mode: 'off' }), null)
-    assert.equal(layoutBackgroundFromControls(strong), strong)
+    assert.deepEqual(layoutBackgroundFromControls(strong), strong)
+    assert.deepEqual(
+      layoutBackgroundFromControls({ ...strong, cameraName: 'Desk', coversIds: ['a'] }),
+      strong
+    )
   })
 
   it('reads whether the stage applied the background from the camera status', () => {

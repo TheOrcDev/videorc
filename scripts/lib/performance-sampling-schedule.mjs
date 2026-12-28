@@ -109,6 +109,23 @@ export async function collectPerformanceSamplesOnSchedule({
   }
 }
 
+/**
+ * Measures again when the computer itself paused during a measurement (a gap
+ * between samples, skipped deadlines): such a measurement says nothing about
+ * the app. The last one stands, so a computer that never settles still fails.
+ */
+export async function measureWithoutHostStall({ measure, stallFailures, attempts, onDiscard }) {
+  if (!Number.isInteger(attempts) || attempts < 1) {
+    throw new Error(`Measurement attempts must be a positive integer, got ${attempts}.`)
+  }
+  for (let attempt = 1; ; attempt += 1) {
+    const measured = await measure()
+    const failures = stallFailures(measured)
+    if (failures.length === 0 || attempt === attempts) return measured
+    onDiscard?.({ attempt, failures })
+  }
+}
+
 export function monotonicNowMs() {
   return performance.now()
 }
@@ -228,8 +245,7 @@ function performanceSamplingObservationFailures(evidence, invariants, intervalMs
     ) {
       return ['performance sampling observations were invalid']
     }
-    const observationOriginMs =
-      observation.scheduledAtMs - observation.sampleIndex * intervalMs
+    const observationOriginMs = observation.scheduledAtMs - observation.sampleIndex * intervalMs
     scheduleOriginMs ??= observationOriginMs
     if (
       Math.abs(observationOriginMs - scheduleOriginMs) > TIMESTAMP_ALIGNMENT_EPSILON_MS ||

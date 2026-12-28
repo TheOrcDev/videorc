@@ -461,12 +461,28 @@ impl Render for HealthScreen {
                         cx.notify();
                     })),
             );
-        let (alerts, names) = self.permission_warnings(t, cx);
+        let (alerts, mut names) = self.permission_warnings(t, cx);
+        names.extend(self.view.unchecked.iter().cloned());
         let linux_alerts: Vec<_> = self
             .view
             .linux_issues
             .iter()
-            .map(crate::screens::linux_setup::linux_setup_alert)
+            .map(|issue| {
+                let alert = crate::screens::linux_setup::linux_setup_alert(issue);
+                if issue.id != GRAPHICS_CARD {
+                    return alert;
+                }
+                alert.action(
+                    Button::new("health-try-graphics-card")
+                        .label(graphics_card_copy::TRY_AGAIN)
+                        .variant(ButtonVariant::Outline)
+                        .size(ButtonSize::Xs)
+                        .disabled(self.view.graphics_card_waits || !self.studio.is_connected())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_graphics_card.open(window, cx)
+                        })),
+                )
+            })
             .collect();
         let verdict = h::health_verdict(
             &self.view.checks,
@@ -654,6 +670,30 @@ impl Render for HealthScreen {
                         .disabled(self.removing || !self.studio.is_connected())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.remove_camera(window, cx)),
+                        ),
+                ),
+            )
+            .child(
+                Dialog::new(
+                    "try-graphics-card",
+                    &self.confirm_graphics_card,
+                    graphics_card_copy::CONFIRM_TITLE,
+                )
+                .description(graphics_card_copy::CONFIRM)
+                .footer(
+                    Button::new("cancel-graphics-card")
+                        .label("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_graphics_card.close(window, cx)
+                        })),
+                )
+                .footer(
+                    Button::new("confirm-graphics-card")
+                        .label(graphics_card_copy::TRY_AGAIN)
+                        .disabled(self.trying_graphics_card || !self.studio.is_connected())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.try_graphics_card(window, cx)),
                         ),
                 ),
             )

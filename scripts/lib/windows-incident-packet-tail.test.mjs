@@ -33,7 +33,13 @@ test('packet-tail gate rejects missing ends and invalid timing instead of passin
 test(
   'real FLV packet ends expose excess audio tail even when stream durations are absent',
   {
-    skip: encoder && ffmpegAvailable(ffprobe) ? false : 'FFmpeg/ffprobe unavailable'
+    // Where FFmpeg is required, a missing encoder fails the test below.
+    skip:
+      ffmpegAvailable(ffmpeg) &&
+      ffmpegAvailable(ffprobe) &&
+      (encoder || process.env.VIDEORC_REQUIRE_FFMPEG === '1')
+        ? false
+        : 'FFmpeg/ffprobe unavailable'
   },
   async () => {
     const directory = mkdtempSync(join(tmpdir(), 'videorc-incident-tail-'))

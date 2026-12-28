@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use gpui::Context;
+use gpui::{Context, Task};
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use videorc_app_core::BackendEvent;
@@ -23,12 +23,15 @@ pub trait ShowsScreenPrivacy: Sized + 'static {
     fn privacy_moved(&mut self, cx: &mut Context<Self>);
 }
 
+/// The view keeps the task: dropped with it, it ends there. Detached, it read
+/// every backend event after its view was gone, until the screen was hidden
+/// or shown again.
 pub fn watch<V: ShowsScreenPrivacy>(
     view: &mut V,
     studio: Arc<AppStudio>,
     runtime: tokio::runtime::Handle,
     cx: &mut Context<V>,
-) {
+) -> Task<()> {
     let mut events = studio.backend().subscribe();
     read(view, &studio, &runtime, cx);
     cx.spawn(async move |this, cx| {
@@ -69,7 +72,6 @@ pub fn watch<V: ShowsScreenPrivacy>(
             }
         }
     })
-    .detach();
 }
 
 /// The answer to the view's own press.
@@ -109,4 +111,55 @@ fn read<V: ShowsScreenPrivacy>(
         .ok();
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio, StudioConfig};
+
+    use super::*;
+
+    struct View {
+        heard: HeardScreenPrivacy,
+        _follow: Option<Task<()>>,
+    }
+
+    impl ShowsScreenPrivacy for View {
+        fn heard_privacy(&mut self) -> &mut HeardScreenPrivacy {
+            &mut self.heard
+        }
+
+        fn privacy_moved(&mut self, _: &mut Context<Self>) {}
+    }
+
+    #[gpui::test]
+    fn it_listens_for_as_long_as_its_view_lives(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_backend, state) = tokio::sync::watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state, ClientConfig::default());
+        let client = Arc::new(client);
+        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
+        let before = client.subscriber_count();
+        let view = cx.new(|cx| {
+            let mut view = View {
+                heard: HeardScreenPrivacy::default(),
+                _follow: None,
+            };
+            view._follow = Some(watch(&mut view, studio, runtime.handle().clone(), cx));
+            view
+        });
+        cx.run_until_parked();
+        assert_eq!(client.subscriber_count(), before + 1);
+        cx.update(|_| drop(view));
+        cx.run_until_parked();
+        assert_eq!(client.subscriber_count(), before);
+    }
 }

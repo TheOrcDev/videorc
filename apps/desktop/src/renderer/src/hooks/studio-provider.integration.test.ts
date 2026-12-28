@@ -8822,6 +8822,32 @@ describe('real StudioProvider lifecycle', () => {
     expect(sessionStart?.params).toMatchObject({
       layout: { cameraBackground: { mode: 'blur', blurPct: 70 } }
     })
+    // So does a pick of the camera during the recording (plan 279).
+    const switches = () =>
+      backend.sentCommands
+        .filter((command) => command.method === 'session.source.switch')
+        .map((command) => (command.params as SourceSwitchParams).camera)
+    await waitForObservation(() => latest().sourceSelectionState.snapshot !== null)
+    await act(async () =>
+      latest().switchSourceDeviceLive('camera', {
+        ...latest().captureConfig.sources,
+        cameraId: undefined,
+        cameraName: undefined,
+        cameraOff: true
+      })
+    )
+    await waitForObservation(() => latest().captureConfig.sources.cameraId === undefined)
+    await act(async () =>
+      latest().switchSourceDeviceLive(
+        'camera',
+        buildCameraSources(latest().captureConfig.sources, cameras, 'camera:1')
+      )
+    )
+    await waitForObservation(() => latest().captureConfig.sources.cameraId === 'camera:1')
+    expect(switches()).toEqual([
+      undefined,
+      { background: { mode: 'blur', blurPct: 70, edges: 'balanced' } }
+    ])
     await act(async () => {
       expect(await latest().stopSession()).toBe(true)
     })
@@ -12164,6 +12190,23 @@ describe('real StudioProvider lifecycle', () => {
     expect(backend.confirmedSources.cameraId).toBeUndefined()
     expect(latest()?.core.captureConfig.sources.cameraId).toBeUndefined()
     expect(latest()?.core.captureConfig.sources.cameraOff).toBe(true)
+
+    // Back on: nothing is saved for this camera, and the pick says so, or the
+    // engine would have to guess its background (plan 279).
+    await act(async () => {
+      await latest()!.core.switchSourceDeviceLive('camera', {
+        ...latest()!.core.captureConfig.sources,
+        cameraId: 'camera:1',
+        cameraName: 'Camera 1',
+        cameraOff: false
+      })
+    })
+    await waitForObservation(() => backend.confirmedSources.cameraId === 'camera:1')
+    expect(
+      backend.sentCommands
+        .filter((command) => command.method === 'session.source.switch')
+        .map((command) => (command.params as SourceSwitchParams).camera)
+    ).toEqual([undefined, {}])
     expect(toastSpies.error).not.toHaveBeenCalled()
   }, 15_000)
 
@@ -12763,6 +12806,37 @@ describe('real StudioProvider lifecycle', () => {
           command.method !== 'sessions.storage'
       )
     ).toHaveLength(2)
+  })
+
+  it('starts with a voice take in the Library (W137)', async () => {
+    const backend = new StudioBackend()
+    backend.sessionSummaries = [
+      sessionSummary({ id: 'session-2' }),
+      sessionSummary({ id: 'voice-take', sceneLabel: 'Voice only', voiceOnly: true })
+    ]
+    TestWebSocket.backend = backend
+    vi.stubGlobal('WebSocket', TestWebSocket)
+    const testDom = installProviderTestEnvironment(
+      createVideorcApi({
+        acknowledge: async () => true,
+        pending: async () => [],
+        acknowledgeProvider: async () => true,
+        pendingProvider: async () => []
+      })
+    )
+    restoreEnvironment = testDom.restore
+    const observations: StudioObservation[] = []
+    const latest = () => observations.at(-1)
+    root = await mountStudioProvider(testDom.container, (value) => {
+      observations.push(value)
+    })
+    await waitForObservation(
+      () => latest()?.core.wsStatus === 'connected' && latest()?.core.sessions.length === 2
+    )
+    // The Library is one read of the first load: a refused row took the
+    // devices and everything else in it along.
+    expect(latest()?.core.deviceList.devices.length).toBeGreaterThan(0)
+    expect(latest()?.core.health).not.toBeNull()
   })
 
   it('keeps MP4 completion when an older Library refresh arrives afterward', async () => {

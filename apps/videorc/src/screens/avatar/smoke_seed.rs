@@ -36,12 +36,12 @@ impl AvatarScreen {
             if let Some(creator) = seed.creator.as_ref() {
                 self.seed_creator_for_smoke(creator, cx);
             } else {
-                self.clear_creator_for_smoke();
+                self.clear_creator_for_smoke(cx);
             }
             cx.notify();
         } else {
             self.clear_onboarding_for_smoke(cx);
-            self.clear_creator_for_smoke();
+            self.clear_creator_for_smoke(cx);
             // While the page follows the account store, `refresh` reads no
             // `account.get`, and the store's changes were held off while the
             // seed was set: take "signed in" from the store again, as

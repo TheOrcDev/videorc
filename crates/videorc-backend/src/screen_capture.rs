@@ -418,6 +418,18 @@ pub fn parse_screencapturekit_display_id(id: &str) -> Option<u32> {
     id.strip_prefix(SCREEN_CAPTUREKIT_PREFIX)?.parse().ok()
 }
 
+/// How often a display refreshes, 0 when it doesn't say. `None` for an id that
+/// names no connected display.
+#[cfg(target_os = "macos")]
+pub fn display_refresh_hz(screen_id: &str) -> Option<f64> {
+    macos::display_refresh_hz(parse_screencapturekit_display_id(screen_id)?)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn display_refresh_hz(_screen_id: &str) -> Option<f64> {
+    None
+}
+
 pub fn parse_screencapturekit_window_id(id: &str) -> Option<u32> {
     id.strip_prefix(WINDOW_CAPTUREKIT_PREFIX)?.parse().ok()
 }
@@ -590,6 +602,7 @@ fn windows_gdigrab_desktop_device() -> Device {
         app: None,
         window_title: None,
         display_uuid: None,
+        alternate_id: None,
         builtin: None,
         only_known_display: None,
         id: WINDOWS_GDIGRAB_DESKTOP_ID.to_string(),
@@ -845,6 +858,7 @@ fn windows_display_devices(
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 only_known_display: only_known.then_some(true),
                 id: key.screen_id(),
@@ -1720,6 +1734,7 @@ pub(crate) mod macos {
                         app: None,
                         window_title: None,
                         display_uuid: None,
+                        alternate_id: None,
                         builtin: None,
                         only_known_display: None,
                         id: "screen:screencapturekit-permission".to_string(),
@@ -1734,6 +1749,7 @@ pub(crate) mod macos {
                         app: None,
                         window_title: None,
                         display_uuid: None,
+                        alternate_id: None,
                         builtin: None,
                         only_known_display: None,
                         id: "window:screencapturekit-permission".to_string(),
@@ -1762,6 +1778,7 @@ pub(crate) mod macos {
                             app: None,
                             window_title: None,
                             display_uuid: None,
+                            alternate_id: None,
                             builtin: None,
                             only_known_display: None,
                             id: "screen:screencapturekit-unavailable".to_string(),
@@ -1778,6 +1795,7 @@ pub(crate) mod macos {
                             app: None,
                             window_title: None,
                             display_uuid: None,
+                            alternate_id: None,
                             builtin: None,
                             only_known_display: None,
                             id: "window:screencapturekit-unavailable".to_string(),
@@ -1839,6 +1857,7 @@ pub(crate) mod macos {
                 app: None,
                 window_title: None,
                 display_uuid: display_uuid(display_id),
+                alternate_id: None,
                 builtin: None,
                 only_known_display: None,
                 id: format!("{SCREEN_CAPTUREKIT_PREFIX}{display_id}"),
@@ -1882,6 +1901,7 @@ pub(crate) mod macos {
                 app: window_application(&window),
                 window_title: window_title(&window),
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 only_known_display: None,
                 id: format!("{WINDOW_CAPTUREKIT_PREFIX}{window_id}"),
@@ -1902,6 +1922,7 @@ pub(crate) mod macos {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 only_known_display: None,
                 id: "screen:screencapturekit-missing".to_string(),
@@ -1925,6 +1946,7 @@ pub(crate) mod macos {
                 app: None,
                 window_title: None,
                 display_uuid: None,
+                alternate_id: None,
                 builtin: None,
                 only_known_display: None,
                 id: "window:screencapturekit-missing".to_string(),
@@ -1975,6 +1997,11 @@ pub(crate) mod macos {
             (Some(width), Some(height)) => (width, height),
             _ => (fallback_width, fallback_height),
         }
+    }
+
+    pub(super) fn display_refresh_hz(display_id: CGDirectDisplayID) -> Option<f64> {
+        let mode = CGDisplayCopyDisplayMode(display_id)?;
+        Some(CGDisplayMode::refresh_rate(Some(&mode)))
     }
 
     fn display_dimension_detail(
@@ -2373,6 +2400,7 @@ mod tests {
             app: None,
             window_title: None,
             display_uuid: None,
+            alternate_id: None,
             builtin: None,
             only_known_display: None,
             id: "screen:test".into(),

@@ -52,7 +52,7 @@ jobs:
         run: sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libspa-0.2-dev libglib2.0-dev
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache GPUI check dependencies
         uses: Swatinem/rust-cache@v2
@@ -129,7 +129,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 

@@ -118,7 +118,7 @@ fn input<'a>(images: &'a [Image], camera: bool, room: bool, platform: &'a str) -
     ChoicesInput {
         images,
         camera_selected: camera,
-        room_open: room,
+        effects_lock: effects_lock(room, None),
         platform: Some(platform),
         image_limit: None,
     }
@@ -176,6 +176,45 @@ fn an_open_room_disables_the_effects_only() {
             ("blue".to_string(), None),
         ]
     );
+}
+
+/// Plan 279: the cameras with an effect took every place.
+#[test]
+fn a_camera_over_the_limit_keeps_off_and_the_screens() {
+    let images = images();
+    for (limit, words) in [
+        (1, "Background effects run on one camera at a time."),
+        (2, "Background effects run on two cameras at a time."),
+    ] {
+        let lock = effects_lock(false, Some(limit));
+        assert_eq!(lock, Some(words));
+        let choices = choices(&ChoicesInput {
+            effects_lock: lock,
+            ..input(&images, true, false, "darwin")
+        });
+        for choice in &choices {
+            let free = matches!(choice.id, ChoiceId::Off | ChoiceId::Green | ChoiceId::Blue);
+            assert_eq!(
+                choice.disabled_reason,
+                (!free).then_some(words),
+                "{}",
+                choice.label
+            );
+        }
+        // The Scene page's section and Images' door say the same.
+        let section = background_section_view(&off(), &images, true, lock, Some("darwin"));
+        assert_eq!(section.reason, Some(words));
+        assert_eq!(
+            use_as_camera_background_reason(&off(), "imported-1", true, lock, Some("darwin")),
+            Some(words)
+        );
+    }
+    // A room closes every effect, so it is said first.
+    assert_eq!(
+        effects_lock(true, Some(2)),
+        Some(ROOM_BACKGROUND_UNAVAILABLE)
+    );
+    assert_eq!(effects_lock(false, None), None);
 }
 
 #[test]
@@ -325,11 +364,14 @@ fn the_stage_line_says_what_viewers_see_while_the_cover_stands_in() {
 fn the_selected_cameras_background_or_off_with_strong_blur_ready() {
     let backgrounds = json!({"camera-a": {"mode": "blue"}});
     assert_eq!(
-        background_for(Some(&backgrounds), Some("camera-a"))["mode"],
+        background_for(Some(&backgrounds), Some("camera-a"), None, &[])["mode"],
         "blue"
     );
-    assert_eq!(background_for(Some(&backgrounds), Some("camera-b")), off());
-    assert_eq!(background_for(None, None), off());
+    assert_eq!(
+        background_for(Some(&backgrounds), Some("camera-b"), None, &[]),
+        off()
+    );
+    assert_eq!(background_for(None, None, None, &[]), off());
     assert_eq!(
         key_of(&off()),
         json!({"similarityPct": 40, "smoothnessPct": 8, "spillPct": 10})
@@ -390,8 +432,14 @@ fn a_draft_shows_for_its_camera_and_a_stale_drop_commits_nothing() {
     let mut draft = BackgroundDraft::default();
     let dragged = with(json!({"mode": "blur", "blurPct": 40}));
     draft.hold(Some("camera-a"), dragged.clone());
-    assert_eq!(draft.shown(Some(&backgrounds), Some("camera-a")), dragged);
-    assert_eq!(draft.shown(Some(&backgrounds), Some("camera-b")), off());
+    assert_eq!(
+        draft.shown(Some(&backgrounds), Some("camera-a"), None, &[]),
+        dragged
+    );
+    assert_eq!(
+        draft.shown(Some(&backgrounds), Some("camera-b"), None, &[]),
+        off()
+    );
     assert_eq!(draft.commit(Some("camera-b"), dragged.clone()), None);
     draft.hold(Some("camera-a"), dragged.clone());
     assert_eq!(
@@ -405,7 +453,7 @@ fn a_draft_shows_for_its_camera_and_a_stale_drop_commits_nothing() {
 fn the_background_section_shows_the_pick_its_tuning_and_its_hint() {
     let images = images();
     let blur = with(json!({"mode": "blur", "blurPct": 55}));
-    let view = background_section_view(&blur, &images, true, false, Some("darwin"));
+    let view = background_section_view(&blur, &images, true, None, Some("darwin"));
     assert_eq!(view.label, "Background");
     assert_eq!(view.selected, Some(ChoiceId::StrongBlur));
     assert_eq!(view.blur_pct, Some(55.0));
@@ -424,7 +472,7 @@ fn the_background_section_shows_the_pick_its_tuning_and_its_hint() {
     );
     // The picked picture comes first, even past the row's two.
     let office = with(json!({"mode": "image", "assetId": "imported-1"}));
-    let picked = background_section_view(&office, &images, true, false, Some("darwin"));
+    let picked = background_section_view(&office, &images, true, None, Some("darwin"));
     let first_image = picked
         .tiles
         .iter()
@@ -437,7 +485,7 @@ fn the_background_section_shows_the_pick_its_tuning_and_its_hint() {
         &with(json!({"mode": "green"})),
         &images,
         true,
-        false,
+        None,
         Some("darwin"),
     );
     let tuning = green.screen.unwrap();
@@ -452,12 +500,12 @@ fn the_background_section_shows_the_pick_its_tuning_and_its_hint() {
     assert_eq!(tuning.hide_edges["leftPct"], 0);
     assert_eq!(green.hint.as_deref(), Some(SCREEN_HINT));
     // No camera: nothing can be picked, and no hint.
-    let none = background_section_view(&off(), &images, false, false, Some("darwin"));
+    let none = background_section_view(&off(), &images, false, None, Some("darwin"));
     assert_eq!(none.reason, Some(NO_CAMERA));
     assert!(!none.choose_image);
     assert_eq!(none.hint, None);
     // Off the Mac the effects wait for their stage.
-    let windows = background_section_view(&off(), &images, true, false, Some("win32"));
+    let windows = background_section_view(&off(), &images, true, None, Some("win32"));
     assert_eq!(
         windows.reason,
         Some("Background effects come to Windows in a later update.")
@@ -623,7 +671,13 @@ fn library_images_list_the_ready_slots_with_imports_under_their_names() {
 fn use_as_camera_background_waits_for_a_camera_the_platform_and_the_room() {
     let office = "7d0f3c2a";
     let reason = |background: &Value, camera, room, platform| {
-        use_as_camera_background_reason(background, office, camera, room, Some(platform))
+        use_as_camera_background_reason(
+            background,
+            office,
+            camera,
+            effects_lock(room, None),
+            Some(platform),
+        )
     };
     assert_eq!(reason(&off(), false, false, "darwin"), Some(NO_CAMERA));
     assert_eq!(

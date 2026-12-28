@@ -85,6 +85,7 @@ pub struct Setup {
 struct MenuPrivacy {
     heard: HeardScreenPrivacy,
     now: watch::Sender<ScreenPrivacy>,
+    _follow: Option<gpui::Task<()>>,
 }
 
 impl ShowsScreenPrivacy for MenuPrivacy {
@@ -119,8 +120,10 @@ pub fn install(setup: Setup, cx: &mut App) {
         let mut view = MenuPrivacy {
             heard: HeardScreenPrivacy::default(),
             now: hidden,
+            _follow: None,
         };
-        screen_privacy::watch(&mut view, setup.studio.clone(), setup.runtime.clone(), cx);
+        let (studio, runtime) = (setup.studio.clone(), setup.runtime.clone());
+        view._follow = Some(screen_privacy::watch(&mut view, studio, runtime, cx));
         view
     });
     let look = Arc::new(Notify::new());

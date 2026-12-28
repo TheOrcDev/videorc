@@ -24,7 +24,7 @@ pub(crate) struct RoomMicrophoneTap {
     origin_us: Option<u64>,
     incarnation: Option<u64>,
     last_capture: Instant,
-    settings: AudioProcessingSettings,
+    settings: AudioProcessingSettingsHandle,
     delay_frames: u64,
     dropped: u64,
     #[cfg(debug_assertions)]
@@ -67,7 +67,7 @@ impl RoomMicrophoneTap {
             origin_us: crate::room_clock::origin_us(epoch),
             incarnation: crate::room_clock::incarnation(),
             last_capture: epoch,
-            settings,
+            settings: AudioProcessingSettingsHandle::new(settings),
             delay_frames: u64::from(offset_ms) * 48,
             dropped: 0,
             #[cfg(debug_assertions)]
@@ -76,7 +76,7 @@ impl RoomMicrophoneTap {
     }
 
     pub(crate) fn update(&mut self, settings: AudioProcessingSettings) {
-        self.settings = settings;
+        self.settings.update(settings);
     }
 
     /// `(originUs, incarnation)` of this generation's epoch; fixed for its life.
@@ -122,7 +122,11 @@ impl RoomMicrophoneTap {
                     }
                     let trimmed = crate::audio::trim_audio_frame_before_epoch(frame, self.epoch);
                     self.dropped += trimmed.discarded_frames;
-                    let Some(frame) = trimmed.frame else { continue };
+                    let Some(mut frame) = trimmed.frame else {
+                        continue;
+                    };
+                    // However long it now waits: a mute goes by when it was captured.
+                    self.settings.silence_muted(&mut frame);
                     let clock = self.clock.get_or_insert_with(|| {
                         SourceClock::new(&frame, self.epoch).with_delay(self.delay_frames)
                     });
@@ -147,9 +151,10 @@ impl RoomMicrophoneTap {
             return Ok(None);
         }
         let sequence = self.timeline.cursor / 480;
+        let settings = self.settings.load();
         let prepared = self
             .denoise
-            .prepare_or_silence(&self.timeline, self.settings, None, true);
+            .prepare_or_silence(&self.timeline, settings, None, true);
         anyhow::ensure!(
             prepared.report.is_none(),
             "Microphone noise processing failed; capture stopped"
@@ -158,8 +163,8 @@ impl RoomMicrophoneTap {
         let fold = self.fold.plan(&raw.samples, 2);
         let wet = self
             .denoise
-            .select(&raw, &prepared.wet, &prepared.captured, self.settings, fold);
-        let mut controls = self.settings;
+            .select(&raw, &prepared.wet, &prepared.captured, settings, fold);
+        let mut controls = settings;
         if wet.is_some() {
             controls.gain_db = 0.0;
         }
@@ -276,7 +281,7 @@ mod tests {
                 origin_us: crate::room_clock::origin_us(epoch),
                 incarnation: crate::room_clock::incarnation(),
                 last_capture: epoch,
-                settings: AudioProcessingSettings::default(),
+                settings: AudioProcessingSettingsHandle::new(AudioProcessingSettings::default()),
                 delay_frames: u64::from(offset_ms) * 48,
                 dropped: 0,
                 #[cfg(debug_assertions)]
@@ -298,7 +303,12 @@ mod tests {
     fn gain_mute_once_and_no_repeated_chunk_after_underrun() {
         let (mut tap, tx) = fixture(0);
         tx.send(frame(tap.epoch, 0, 0.1)).unwrap();
-        tap.settings.gain_db = 6.0;
+        let settings = |muted| AudioProcessingSettings {
+            gain_db: 6.0,
+            muted,
+            ..AudioProcessingSettings::default()
+        };
+        tap.update(settings(false));
         let output = tap
             .pull(tap.epoch + Duration::from_millis(40))
             .unwrap()
@@ -315,12 +325,42 @@ mod tests {
             .unwrap();
         assert!(silence.samples.iter().all(|v| *v == 0.0));
         tx.send(frame(tap.epoch, 2, 0.2)).unwrap();
-        tap.settings.muted = true;
+        tap.update(settings(true));
         let muted = tap
             .pull(tap.epoch + Duration::from_millis(60))
             .unwrap()
             .unwrap();
         assert!(muted.samples.iter().all(|v| *v == 0.0));
+    }
+    #[test]
+    fn a_mute_covers_the_sound_captured_while_it_was_on() {
+        // The offset holds the sound back for 100 ms. The room began 200 ms
+        // ago, so that much was captured before the mute ends.
+        let (mut tap, tx) = fixture(100);
+        tap.epoch -= Duration::from_millis(200);
+        tap.last_capture = tap.epoch;
+        tap.settings = AudioProcessingSettingsHandle::new(AudioProcessingSettings {
+            muted: true,
+            ..AudioProcessingSettings::default()
+        });
+        tap.update(AudioProcessingSettings::default());
+        let ended = tap.epoch.elapsed();
+        let mut heard = Vec::new();
+        for index in 0..200 {
+            tx.send(frame(tap.epoch, index, 0.2)).unwrap();
+            let now = tap.epoch + Duration::from_millis((index + 4) * 10);
+            heard.extend(tap.pull(now).unwrap().unwrap().samples);
+        }
+        let at = |time: Duration| 4_800 + (time.as_secs_f64() * 48_000.0) as usize;
+        assert!(at(ended) >= 14_400, "{ended:?}");
+        assert!(heard[..at(ended)].iter().all(|sample| *sample == 0.0));
+        let back = at(ended + Duration::from_millis(50));
+        assert!(back < heard.len(), "{ended:?}");
+        assert!(
+            heard[back..]
+                .iter()
+                .all(|sample| (*sample - 0.2).abs() < 1.0e-5)
+        );
     }
     #[test]
     fn origin_is_fixed_per_epoch_and_bounds_the_observed_sum() {
@@ -362,7 +402,10 @@ mod tests {
         crate::microphone_denoise::prewarm();
         let (mut dry, tx) = fixture(0);
         let (mut wet, wx) = fixture(0);
-        wet.settings.noise_suppression = crate::protocol::MicrophoneNoiseSuppression::Rnnoise;
+        wet.update(AudioProcessingSettings {
+            noise_suppression: crate::protocol::MicrophoneNoiseSuppression::Rnnoise,
+            ..AudioProcessingSettings::default()
+        });
         let mut difference = 0.0_f64;
         for i in 0..80 {
             for n in i..i + 3 {

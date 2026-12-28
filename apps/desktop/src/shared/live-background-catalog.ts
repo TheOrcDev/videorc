@@ -1,5 +1,5 @@
-// The live background catalogue (plan 190): names and looks, from React Bits'
-// own presets. The backend owns it (crates/videorc-backend/src/
+// The live background catalogue (plan 190): names and looks (the first ten
+// from React Bits' own presets). The backend owns it (crates/videorc-backend/src/
 // live_background/looks.rs); `live-background-catalog.test.ts` pins this copy
 // to the generated `live-backgrounds.catalog.generated.json`.
 //
@@ -110,6 +110,67 @@ export const LIVE_BACKGROUND_CATALOG: readonly LiveBackgroundEntry[] = [
       { id: 'fiber', name: 'Fiber Optic' },
       { id: 'ember', name: 'Ember' }
     ]
+  },
+  {
+    id: 'veils',
+    name: 'Veils',
+    looks: [
+      { id: 'cold-veil', name: 'Cold Veil' },
+      { id: 'ember', name: 'Ember' },
+      { id: 'paper', name: 'Paper' }
+    ]
+  },
+  {
+    id: 'smoke',
+    name: 'Smoke',
+    looks: [
+      { id: 'wisps', name: 'Wisps' },
+      { id: 'low-fog', name: 'Low Fog' },
+      { id: 'incense', name: 'Incense' }
+    ]
+  },
+  {
+    id: 'topography',
+    name: 'Topography',
+    looks: [
+      { id: 'night-lines', name: 'Night Lines' },
+      { id: 'guide-glow', name: 'Guide Glow' },
+      { id: 'graphite', name: 'Graphite' }
+    ]
+  },
+  {
+    id: 'dot-field',
+    name: 'Dot Field',
+    looks: [
+      { id: 'night-relief', name: 'Night Relief' },
+      { id: 'reeds', name: 'Reeds' },
+      { id: 'drum-skin', name: 'Drum Skin' }
+    ]
+  },
+  {
+    id: 'pixel-valley',
+    name: 'Pixel Valley',
+    looks: [{ id: 'dusk', name: 'Dusk' }]
+  },
+  {
+    id: 'rainy-window',
+    name: 'Rainy Window',
+    looks: [{ id: 'evening', name: 'Evening' }]
+  },
+  {
+    id: 'canyon',
+    name: 'Canyon',
+    looks: [{ id: 'sandstone', name: 'Sandstone' }]
+  },
+  {
+    id: 'cloudbank',
+    name: 'Cloudbank',
+    looks: [{ id: 'storm-light', name: 'Storm Light' }]
+  },
+  {
+    id: 'frost',
+    name: 'Frost',
+    looks: [{ id: 'blue-ice', name: 'Blue Ice' }]
   }
 ]
 

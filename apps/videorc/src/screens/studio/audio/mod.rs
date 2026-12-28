@@ -45,7 +45,7 @@ use videorc_kit::tokens::{Theme, text};
 
 use super::transport::{AppStudio, OpenPage};
 
-use meter::{meta_line, meta_line_with_id, segmented_meter};
+use meter::{DrawnMeter, meta_line, meta_line_with_id, segmented_meter};
 use videorc_app_core::studio::live_sources::SwitchStatusLine;
 
 /// The microphone picker's reason line: only when it says something its
@@ -62,7 +62,7 @@ actions!(studio_audio, [FocusPreviousStrip, FocusNextStrip]);
 /// Key context while focus is inside the Audio Mixer (P218).
 pub const KEY_CONTEXT: &str = "StudioAudio";
 
-/// How often a falling meter redraws while nothing new arrives.
+/// How often a falling meter moves while nothing new arrives.
 const METER_TICK: Duration = Duration::from_millis(33);
 
 /// Binds ⌘/Ctrl+↑/↓ for the Audio section; call once at start.
@@ -79,6 +79,8 @@ pub struct AudioSection {
     view: AudioSectionView,
     meters: AudioMeters,
     meters_view: AudioMetersView,
+    mic_drawn: DrawnMeter,
+    sys_drawn: DrawnMeter,
     takeover_active: bool,
     room_open: bool,
     mic_gain: Entity<SliderState>,
@@ -172,6 +174,8 @@ impl AudioSection {
             view,
             meters,
             meters_view,
+            mic_drawn: DrawnMeter::default(),
+            sys_drawn: DrawnMeter::default(),
             takeover_active: false,
             room_open,
             mic_gain,
@@ -298,13 +302,27 @@ impl AudioSection {
         // `audio.levels` arrives about 20 times a second, also with the
         // microphone Off; the whole window redraws on a notify, so only a
         // section that looks different notifies.
-        let changed = view != self.view || meters_view != self.meters_view;
+        let changed = view != self.view;
         self.view = view;
-        self.meters_view = meters_view;
         self.ensure_meter_ticks(cx);
         if changed {
+            self.meters_view = meters_view;
+            cx.notify();
+        } else if !self.show_levels(meters_view, cx) {
             cx.notify();
         }
+    }
+
+    /// Puts new levels into the meters the window already shows. False: the
+    /// section has to be drawn for them.
+    fn show_levels(&mut self, levels: AudioMetersView, cx: &mut Context<Self>) -> bool {
+        if levels == self.meters_view {
+            return true;
+        }
+        let shown = self.mic_drawn.show(levels.microphone, cx)
+            && self.sys_drawn.show(levels.system_audio, cx);
+        self.meters_view = levels;
+        shown
     }
 
     fn sync_gains_on_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,7 +357,7 @@ impl AudioSection {
                 let cont = this.update(cx, |section, cx| {
                     // Every 33 ms while a meter moves, and a steady level
                     // never settles: read through borrows (no snapshot
-                    // clone) and redraw only when the meter looks different.
+                    // clone).
                     let snapshot = section.studio.watch();
                     let levels = section.studio.mic_levels();
                     let view =
@@ -350,8 +368,7 @@ impl AudioSection {
                     if done {
                         section.settling = false;
                     }
-                    if view != section.meters_view {
-                        section.meters_view = view;
+                    if !section.show_levels(view, cx) {
                         cx.notify();
                     }
                     !done
@@ -692,6 +709,7 @@ impl AudioSection {
             body = body.child(meta_line_with_id(theme, "studio-mic-reason", reason));
         }
         body = body.child(segmented_meter(
+            &self.mic_drawn,
             words::MICROPHONE_LEVEL,
             self.meters_view.microphone,
             muted || mic.takeover_hold.is_some(),
@@ -769,6 +787,7 @@ impl AudioSection {
         let mut body = source_body("studio-system-audio-row");
         if row.show_level {
             body = body.child(segmented_meter(
+                &self.sys_drawn,
                 words::SYSTEM_AUDIO_LEVEL,
                 self.meters_view.system_audio,
                 false,
@@ -835,6 +854,8 @@ impl AudioSection {
 
 impl Render for AudioSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mic_drawn.forget();
+        self.sys_drawn.forget();
         self.sync_gains_on_window(window, cx);
         let theme = theme::resolve(None, window, cx);
         let mic = self.microphone_standard(theme, cx);
@@ -968,5 +989,78 @@ mod reason_line_tests {
         );
         assert_eq!(mic_reason_line(None, Some(checking)), Some(checking));
         assert_eq!(mic_reason_line(Some(&status(checking)), None), None);
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use gpui::{TestAppContext, VisualTestContext};
+    use videorc_app_core::studio::StudioConfig;
+    use videorc_app_core::{BackendClient, BackendState, ClientConfig, Studio};
+
+    use super::meter::testing::{draws, shown};
+    use super::*;
+
+    /// W199: somebody speaking drew the whole Studio window about ten times
+    /// a second.
+    #[gpui::test]
+    fn a_moving_level_moves_the_meter_and_draws_nothing(cx: &mut TestAppContext) {
+        cx.update(videorc_kit::init);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let (_backend, state) = watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state, ClientConfig::default());
+        let studio = Arc::new(Studio::new(Arc::new(client), StudioConfig::default()));
+        let mut snapshot = studio.snapshot();
+        snapshot.settings.capture.sources.microphone_id = Some("mic:test".into());
+        let (_snapshots, snapshots) = watch::channel(snapshot);
+        let (heard, levels) = watch::channel(MicLevels::default());
+        let (_cloud, cloud) = watch::channel(CloudState::default());
+        let handle = runtime.handle().clone();
+        let section = cx.new(|cx| AudioSection::new(studio, handle, snapshots, levels, cloud, cx));
+        let (counted, window) = shown(section.clone(), cx);
+
+        // The meter follows the wall clock: 25 ms is more than its attack.
+        let hear = |peak_db: f64, window: &mut VisualTestContext| {
+            std::thread::sleep(Duration::from_millis(25));
+            heard.send_replace(MicLevels {
+                at: Some(Instant::now()),
+                microphone_peak_db: Some(peak_db),
+                ..MicLevels::default()
+            });
+            window.run_until_parked();
+            section.read_with(window, |section, _| section.meters_view.microphone)
+        };
+        for _ in 0..6 {
+            hear(-12., window);
+        }
+
+        let before = draws(&counted, window);
+        let mut seen = std::collections::HashSet::new();
+        for peak_db in [-50., -50., -50., -50., -50., -3., -3., -3.] {
+            let meter = hear(peak_db, window);
+            seen.insert(meter.lit);
+            window.update(|window, cx| {
+                let drawn = &section.read(cx).mic_drawn;
+                assert_eq!(drawn.picture(window), drawn.expected(meter, false));
+            });
+        }
+        assert!(seen.len() > 2, "the level has to move: {seen:?}");
+        assert_eq!(draws(&counted, window), before);
+
+        // A screen reader still gets each level.
+        window.update(|window, _| window.activate_a11y_in_process());
+        window.run_until_parked();
+        let before = draws(&counted, window);
+        for _ in 0..5 {
+            hear(-50., window);
+        }
+        assert!(draws(&counted, window) > before);
     }
 }

@@ -80,7 +80,7 @@ export const SCENARIOS = [
     close: ON.close
   },
   {
-    // P632: a room open hears the host's microphone only; P631: a failed start offers Retry;
+    // P632: a room open captions the guests only, never the host; P631: a failed start offers Retry;
     // P644: the host transcript.
     id: 'cap-room',
     open: CAPTIONS,
@@ -95,7 +95,12 @@ export const SCENARIOS = [
       TO_TRANSCRIPT,
       { click: { name: 'Refresh transcript' }, wait: 1200 }
     ],
-    expect: ['Host microphone only', 'Retry', 'Host transcript', 'Welcome to the proof show.'],
+    expect: [
+      "Captions can't hear you during a talk show",
+      'Retry',
+      'Host transcript',
+      'Welcome to the proof show.'
+    ],
     // Back up to the switch, wheeling over the transcript (in view at the bottom).
     close: [
       { scroll: { label: 'Host transcript', role: 'heading', dy: -4000 }, wait: 500 },
@@ -160,7 +165,12 @@ export const ROWS = [
   ),
   text('P630', 'Status word', ['cap-on'], '^Ready$'),
   control('P631', '"Retry"', ['cap-room'], '^Retry$'),
-  text('P632', 'Alert "Host microphone only"', ['cap-room'], '^Host microphone only'),
+  text(
+    'P632',
+    'Alert "Captions can\'t hear you during a talk show"',
+    ['cap-room'],
+    "^Captions can't hear you during a talk show"
+  ),
   control('P635', '"Show captions on"', ['cap-off'], '^Live stream only$', 'radio-button'),
   control('P636', '"Microphone" row', ['cap-off'], '^Microphone, '),
   control('P637', '"Placement" row', ['cap-off'], '^Placement, '),

@@ -5,7 +5,7 @@ import type {
 } from '../../../shared/backend'
 import { formatTimecode } from '../../../shared/timecode'
 import type { BackendClient } from '@/backendClient'
-import type { RecordingStatus, Scene } from '@/lib/backend'
+import type { Device, RecordingStatus, Scene } from '@/lib/backend'
 import type { CaptureConfig, SettingsState } from '@/lib/capture'
 import { withWorkNotifications } from '@/lib/notify'
 import { buildStartSessionParams } from '@/lib/session-params'
@@ -157,19 +157,20 @@ export async function startBufferOnlySession(input: {
    * scene a layout change left behind back: a camera dragged into Freeform
    * from Screen only vanished that way.
    */
-  current: () => { captureConfig: CaptureConfig; scene: Scene | null }
+  current: () => { captureConfig: CaptureConfig; scene: Scene | null; devices: readonly Device[] }
   sceneEditMode: boolean
   settings: SettingsState
 }): Promise<RecordingStatus> {
   const outputDirectory = input.settings.outputDirectoryHandle
     ? await window.videorc?.authorizeOutputDirectory?.(input.settings.outputDirectoryHandle)
     : null
-  const { captureConfig, scene } = input.current()
+  const { captureConfig, scene, devices } = input.current()
   const params = buildStartSessionParams({
     captureConfig,
     scene,
     sceneEditMode: input.sceneEditMode,
     settings: input.settings,
+    devices,
     suppressCaptionsForSession: true,
     replayArmed: true
   })

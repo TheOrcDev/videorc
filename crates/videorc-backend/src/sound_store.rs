@@ -633,19 +633,6 @@ mod tests {
         vec![0; frames * 2]
     }
 
-    /// The FFmpeg the import would use, when the test machine has one.
-    fn ffmpeg_for_tests() -> Option<String> {
-        let path = crate::ffmpeg::resolve_ffmpeg_path(None);
-        let probe = Command::new(&path).arg("-version").output();
-        match probe {
-            Ok(output) if output.status.success() => Some(path),
-            _ => {
-                eprintln!("skipping: no FFmpeg at {path} on this machine");
-                None
-            }
-        }
-    }
-
     /// Whether this FFmpeg has an encoder, so the MP3 and Opus cases can
     /// make their own inputs.
     fn ffmpeg_has_encoder(ffmpeg: &str, encoder: &str) -> bool {
@@ -1035,7 +1022,7 @@ mod tests {
 
     #[test]
     fn import_through_ffmpeg_decodes_trims_levels_and_refuses() {
-        let Some(ffmpeg) = ffmpeg_for_tests() else {
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
         };
         let dir = temp_dir("import");
@@ -1149,7 +1136,7 @@ mod tests {
         // out, at the same loudness.
         for (encoder, extension) in [("libmp3lame", "mp3"), ("libopus", "ogg")] {
             if !ffmpeg_has_encoder(&ffmpeg, encoder) {
-                eprintln!("skipping {extension}: this FFmpeg has no {encoder}");
+                crate::ffmpeg::for_tests::skip(&format!("{extension}: FFmpeg has no {encoder}"));
                 continue;
             }
             let encoded = dir.join(format!("encoded.{extension}"));

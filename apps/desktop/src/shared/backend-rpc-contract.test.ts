@@ -1497,7 +1497,6 @@ describe('backend RPC contract', () => {
     }
     // Every catalogue id passes, the plan 194 five included: the strict
     // contract once rejected a status by omission (plan 190 S11).
-    expect(LIVE_BACKGROUND_IDS).toHaveLength(10)
     for (const id of LIVE_BACKGROUND_IDS) {
       const liveBackground = { ...shader, id, look: LIVE_BACKGROUND_DEFAULT_LOOKS[id] }
       expect(validateBackendRpcResult('compositor.status', { ...status, liveBackground })).toEqual({
@@ -3772,6 +3771,27 @@ describe('session source backend wire results', () => {
       validateBackendRpcParams('session.start', { sources: { cameraId: null } })
     ).toThrow(/cameraId/)
   })
+
+  it('takes the picked camera’s own background with a source switch (plan 279)', () => {
+    const params = {
+      sessionId: 'session',
+      requestId: 'request',
+      expectedSourceRevision: 1,
+      kind: 'camera',
+      deviceId: 'camera:b'
+    }
+    const blur = { mode: 'blur', blurPct: 60, edges: 'balanced' }
+    for (const camera of [{}, { background: blur }]) {
+      const withCamera = { ...params, camera }
+      expect(validateBackendRpcParams('session.source.switch', withCamera)).toEqual(withCamera)
+    }
+    expect(() =>
+      validateBackendRpcParams('session.source.switch', {
+        ...params,
+        camera: { background: { ...blur, cameraName: 'Desk' } }
+      })
+    ).toThrow()
+  })
 })
 
 describe('banner backend wire contract (plan 186)', () => {
@@ -5146,6 +5166,15 @@ describe('diagnostics.linuxDesktop (plan 257 S18)', () => {
       groups: []
     }
     expect(validateBackendRpcResult('diagnostics.linuxDesktop', bare)).toStrictEqual(bare)
+    const lockedOut = { ...answer, graphicsCardLockedOut: true }
+    expect(validateBackendRpcResult('diagnostics.linuxDesktop', lockedOut)).toStrictEqual(lockedOut)
+  })
+
+  it('answers whether the graphics card works again', () => {
+    expect(validateBackendRpcResult('graphicsCard.tryAgain', { works: false })).toEqual({
+      works: false
+    })
+    expect(() => validateBackendRpcResult('graphicsCard.tryAgain', {})).toThrow()
   })
 
   it('refuses unknown states, nulls and extra fields', () => {

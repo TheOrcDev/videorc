@@ -52,10 +52,11 @@ use super::layout::{
     right_pane_width, sidekick_dot, sidekick_dot_label, slot, tabs, unseen_badge,
 };
 use super::panes::{PaneKey, Panes, composer_available, key_runs};
-use super::person_card::PersonCardHost;
+use super::person_card::{PersonCardHost, PersonCardTarget};
 use super::rows::OnPerson;
 use videorc_app_core::stream_manager::activity::{
-    ActivityItem, activity_items, chat_per_minute, follows_this_stream, with_live_follows,
+    ActivityItem, StreamFollows, activity_items, chat_per_minute, follows_this_stream,
+    with_live_follows,
 };
 use videorc_app_core::stream_manager::cards::KeyFocus;
 
@@ -71,24 +72,21 @@ use crate::screens::stream_manager::SharedStudio;
 actions!(stream_manager, [ShowSidekick, SearchChat, WriteInChat]);
 
 /// The dashboard with the named follows that arrived after each platform's
-/// last read already in its total (`withLiveFollows`), and the Activity rows
-/// read from it and the chat.
+/// last read already in its total (`withLiveFollows`), the Activity rows, and
+/// the followers' "+N".
 fn board_and_activity(
     board: &LiveDashboard,
     studio: &SharedStudio,
-) -> (LiveDashboard, Vec<ActivityItem>) {
+) -> (LiveDashboard, Vec<ActivityItem>, StreamFollows) {
     let chat = studio.live_chat_now();
     let messages: Vec<_> = chat.messages.iter().cloned().collect();
     let mut board = board.clone();
     if let Some(audience) = board.audience.as_ref() {
         board.audience = Some(with_live_follows(audience, &messages));
     }
-    let items = activity_items(
-        &messages,
-        &board.destination_events,
-        board.audience.as_ref(),
-    );
-    (board, items)
+    let items = activity_items(&messages, &board.destination_events);
+    let follows = follows_this_stream(&items, board.audience.as_ref(), board.started_at.as_deref());
+    (board, items, follows)
 }
 
 pub const KEY_CONTEXT: &str = "StreamManager";
@@ -234,6 +232,19 @@ pub fn show(cx: &mut App) {
     show_at(None, true, cx);
 }
 
+/// About a viewer, from the Studio's chat: the window comes forward with
+/// their card open, on "Same person as…" when `start_in_link`.
+pub fn show_person(target: PersonCardTarget, start_in_link: bool, cx: &mut App) {
+    show(cx);
+    let Some(window) = cx.global::<Open>().window else {
+        return;
+    };
+    let _ = window.update(cx, |sm, window, cx| {
+        sm.person_card
+            .update(cx, |card, cx| card.open(target, start_in_link, window, cx));
+    });
+}
+
 fn show_at(target: Option<gpui::Bounds<gpui::Pixels>>, focus: bool, cx: &mut App) {
     let open = cx.global::<Open>().window;
     if let Some(window) = open {
@@ -313,6 +324,21 @@ pub fn remote_place(cx: &App) -> RemoteStreamManager {
     let mut place = open.place.clone();
     place.hidden_from_stream = place.visible && open.hidden_from_viewers;
     place
+}
+
+/// Whether the streamer can see the window (`commentsWindow.open &&
+/// commentsWindow.visible`), as its last placement or native event said.
+pub fn showing(cx: &App) -> bool {
+    cx.try_global::<Open>()
+        .is_some_and(|open| open.window.is_some() && open.place.visible)
+}
+
+/// Calls `then` whenever what [`showing`] reads may have changed.
+pub fn on_showing<T: 'static>(
+    cx: &mut Context<T>,
+    then: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) {
+    cx.observe_global::<Open>(then).detach();
 }
 
 fn current_screen_frame(
@@ -527,6 +553,8 @@ pub struct StreamManager {
     hide_method: HideMethod,
     /// Hide screen (frost) state from `screen.privacy.*`.
     privacy: HeardScreenPrivacy,
+    /// Hears Hide screen for as long as the window lives.
+    _privacy_follow: Option<gpui::Task<()>>,
     /// `None` while loading; empty when Images has none.
     banners: Option<Vec<BannerRow>>,
     /// `None` while loading; empty when Sounds has none.
@@ -534,6 +562,10 @@ pub struct StreamManager {
     /// The invisibility smoke's marker: the window painted edge to edge in
     /// one colour the artifact gate looks for (`comments-window-set-smoke-marker`).
     smoke_marker: Option<gpui::Hsla>,
+    /// How often this window was drawn since it opened: its root view renders
+    /// once a draw. `comments-window-state` reports it, as
+    /// `main-window-state` reports `shellRenders` for the main window.
+    renders: u64,
     focus: FocusHandle,
     _tab_focus: Subscription,
     _bounds: Subscription,
@@ -665,8 +697,7 @@ impl StreamManager {
         note_hidden_from_viewers(hidden, hide_method, cx);
         let now = chrono::Utc::now().timestamp_millis();
         let stats = {
-            let (board, items) = board_and_activity(&dashboard.borrow(), &studio);
-            let follows = follows_this_stream(&items, board.started_at.as_deref());
+            let (board, _, follows) = board_and_activity(&dashboard.borrow(), &studio);
             let pace = chat_per_minute(studio.live_chat_now().messages.as_slice(), now);
             StatsView::from_dashboard(&board, &follows, pace, now)
         };
@@ -685,19 +716,18 @@ impl StreamManager {
                 let now = chrono::Utc::now().timestamp_millis();
                 let live = matches!(board.session, SessionState::Live);
                 let alive = this.update(cx, |sm, cx| {
-                    // One Activity read feeds both the tab's count and the
-                    // followers' "+N", so they always agree (item 7).
-                    let (board, items) = board_and_activity(&board, &sm.studio);
-                    let follows = follows_this_stream(&items, board.started_at.as_deref());
+                    let (board, items, follows) = board_and_activity(&board, &sm.studio);
                     let pace = chat_per_minute(sm.studio.live_chat_now().messages.as_slice(), now);
                     let next = StatsView::from_dashboard(&board, &follows, pace, now);
-                    let changed = sm.stats != next || sm.facts.live != live;
+                    let mut changed = sm.stats != next || sm.facts.live != live;
                     sm.stats = next;
                     sm.facts.live = live;
                     sm.facts.marker = !sm.facts.in_history;
                     let activity_total = items.len();
                     if activity_total != sm.activity_total {
                         sm.activity_total = activity_total;
+                        // The tab's count: no pane redraws for it.
+                        changed = true;
                         if activity_total > sm.activity_seen_count {
                             sm.activity_unseen = activity_total - sm.activity_seen_count;
                         }
@@ -788,9 +818,11 @@ impl StreamManager {
             hidden,
             hide_method,
             privacy: HeardScreenPrivacy::default(),
+            _privacy_follow: None,
             banners: None,
             sounds: None,
             smoke_marker: None,
+            renders: 0,
             focus,
             _bounds: bounds,
             _screen_frame_settle: None,
@@ -798,7 +830,7 @@ impl StreamManager {
             _activity: activity_events,
         };
         let (studio, runtime) = (manager.studio.clone(), manager.runtime.clone());
-        screen_privacy::watch(&mut manager, studio, runtime, cx);
+        manager._privacy_follow = Some(screen_privacy::watch(&mut manager, studio, runtime, cx));
         manager
     }
 
@@ -1008,6 +1040,7 @@ impl StreamManager {
             "captureProtectionMarkerInstalled": self.smoke_marker.is_some(),
             "windowId": platform::current().capture_window_id(window),
             "highlightAnchor": self.chat.read(cx).anchor().id(),
+            "streamManagerRenders": self.renders,
         })
     }
 
@@ -1448,6 +1481,7 @@ fn marker_context_from_studio(studio: &SharedStudio) -> MarkerContextState {
 
 impl Render for StreamManager {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders += 1;
         let width = f32::from(window.viewport_size().width);
         let tier = Tier::of(width);
         let t = theme::resolve(None, window, cx);
@@ -1769,4 +1803,336 @@ fn parse_banner_rows(value: Value) -> Vec<BannerRow> {
             shown: b.shown,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod draw_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use videorc_app_core::{
+        BackendClient, BackendState, ClientConfig, Logger, Studio, StudioConfig,
+    };
+
+    use super::*;
+    use crate::screens::notifications;
+    use crate::test_backend;
+
+    /// The app around the window, as far as the window needs it, and the
+    /// window's own files.
+    fn install_app(
+        cx: &mut TestAppContext,
+        studio: &SharedStudio,
+        state: watch::Receiver<BackendState>,
+        handle: tokio::runtime::Handle,
+        name: &str,
+    ) -> std::path::PathBuf {
+        let accounts = crate::app::accounts::start(
+            &handle,
+            studio.backend().clone(),
+            state.clone(),
+            studio.clone(),
+        );
+        let dir = std::env::temp_dir().join(format!("videorc-{name}-{}", std::process::id()));
+        cx.update(|cx| {
+            videorc_kit::init(cx);
+            crate::app::tab_focus::init(cx);
+            let _ = HideFromStream::install(cx);
+            crate::app::accounts::install(
+                cx,
+                crate::app::accounts::Shared {
+                    accounts,
+                    studio: studio.clone(),
+                    runtime: handle.clone(),
+                    web: crate::app::accounts::web_links(false),
+                    development: false,
+                },
+            );
+            let hub = cx
+                .new(|cx| notifications::Hub::new(studio.clone(), handle.clone(), state, None, cx));
+            cx.set_global(notifications::Shared(hub));
+            let frame = StreamManagerFrame::new(&dir, Logger::silent());
+            let dashboard = studio.dashboard();
+            install(
+                cx,
+                frame,
+                "app.videorc.test",
+                dashboard,
+                studio.clone(),
+                handle,
+            );
+        });
+        cx.run_until_parked();
+        dir
+    }
+
+    /// Each opening left its four listeners on the backend's events behind,
+    /// and each of them read every event from then on (W199).
+    #[gpui::test]
+    fn a_closed_window_gives_its_listeners_back(cx: &mut TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        // A backend that never starts: no read of the window's is answered.
+        let (_backend, state) = watch::channel(BackendState::Starting {
+            generation: 0,
+            attempt: None,
+        });
+        let (client, _) = BackendClient::start(state.clone(), ClientConfig::default());
+        let client = Arc::new(client);
+        let studio = Arc::new(Studio::new(client.clone(), StudioConfig::default()));
+        let dir = install_app(
+            cx,
+            &studio,
+            state,
+            runtime.handle().clone(),
+            "w199-listeners",
+        );
+
+        let closed = client.subscriber_count();
+        for opening in 1..=20 {
+            cx.update(show);
+            cx.run_until_parked();
+            let window = cx.update(|cx| view(cx)).expect("the window opened");
+            let visual = &mut VisualTestContext::from_window(window.into(), cx);
+            for pane in [Pane::Activity, Pane::Sidekick, Pane::Chat] {
+                window
+                    .update(visual, |manager, _, cx| {
+                        manager.panes.pick(pane);
+                        cx.notify();
+                    })
+                    .unwrap();
+                visual.run_until_parked();
+                // Chat, Activity, Sidekick and Hide screen, whichever shows.
+                assert_eq!(client.subscriber_count(), closed + 4, "opening {opening}");
+            }
+            cx.update(toggle);
+            cx.run_until_parked();
+            assert!(cx.update(|cx| view(cx)).is_none(), "the window closed");
+            assert_eq!(client.subscriber_count(), closed, "opening {opening}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live chat with one message, open in the Stream Manager.
+    struct LiveWindow {
+        backend: test_backend::Counting,
+        manager: WindowHandle<StreamManager>,
+        dir: std::path::PathBuf,
+    }
+
+    const MESSAGE: &str = "m1";
+
+    impl LiveWindow {
+        fn open(cx: &mut TestAppContext, name: &str) -> Self {
+            cx.executor().allow_parking();
+            let backend = test_backend::Counting::start("liveChat.moderation.request", "messageId");
+            let _entered = backend.runtime.enter();
+            let dir = install_app(
+                cx,
+                &backend.studio,
+                backend.state.subscribe(),
+                backend.runtime.handle().clone(),
+                name,
+            );
+            let chat = videorc_app_core::BackendEvent::Untyped {
+                event: "liveChat.snapshot".into(),
+                payload: serde_json::json!({
+                    "sessionId": "s",
+                    "providers": [{ "id": "tw", "platform": "twitch", "targetId": "tw" }],
+                    "messages": [{
+                        "id": MESSAGE,
+                        "platform": "twitch",
+                        "targetId": "tw",
+                        "sessionId": "s",
+                        "authorName": "Ada",
+                        "messageText": "hello",
+                        "eventType": "message",
+                        "receivedAt": "2026-12-25T10:00:00Z",
+                    }],
+                }),
+            };
+            test_backend::land(&backend.studio, chat);
+            cx.update(show);
+            cx.run_until_parked();
+            let manager = cx.update(|cx| view(cx)).expect("the window opened");
+            drop(_entered);
+            Self {
+                backend,
+                manager,
+                dir,
+            }
+        }
+
+        fn window(&self, cx: &TestAppContext) -> VisualTestContext {
+            VisualTestContext::from_window(self.manager.into(), cx)
+        }
+
+        /// Remove from chat, as the row's menu presses it.
+        fn remove(&self, cx: &mut TestAppContext) {
+            let _entered = self.backend.runtime.enter();
+            self.manager
+                .update(cx, |manager, window, cx| {
+                    manager.chat.update(cx, |chat, cx| {
+                        assert!(chat.can_remove(MESSAGE));
+                        chat.remove_from_chat(MESSAGE, window, cx);
+                        assert!(!chat.can_remove(MESSAGE), "it waits for Undo");
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(self.offers_undo(cx));
+        }
+
+        fn offers_undo(&self, cx: &mut TestAppContext) -> bool {
+            self.manager
+                .read_with(cx, |manager, cx| {
+                    let toast =
+                        videorc_app_core::stream_manager::removal::undo_toast_id(MESSAGE).into();
+                    manager.notices.read(cx).toasts().read(cx).contains(&toast)
+                })
+                .unwrap()
+        }
+
+        fn pass(&self, cx: &mut TestAppContext, time: Duration) {
+            let _entered = self.backend.runtime.enter();
+            cx.executor().advance_clock(time);
+            cx.run_until_parked();
+        }
+
+        /// The removals the backend was asked for, once `count` came.
+        fn sent(&self, count: usize, cx: &mut TestAppContext) -> usize {
+            let asked = self.backend.asked(count, cx);
+            assert!(asked.iter().all(|id| id == MESSAGE), "{asked:?}");
+            asked.len()
+        }
+    }
+
+    impl Drop for LiveWindow {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    const UNDO_TIME: Duration = videorc_app_core::stream_manager::removal::REMOVE_UNDO;
+
+    /// The removal hung on its toast, whose time stands still in a window
+    /// nobody sees: the message stayed in the chat until the streamer looked.
+    #[gpui::test]
+    fn a_removed_message_goes_behind_a_covered_window(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-covered");
+        live.remove(cx);
+        live.window(cx)
+            .simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        live.pass(cx, UNDO_TIME - Duration::from_millis(50));
+        assert_eq!(live.sent(0, cx), 0, "Undo still counts");
+        live.pass(cx, Duration::from_millis(50));
+        assert!(!live.offers_undo(cx), "no Undo for what went out");
+        assert_eq!(live.sent(1, cx), 1);
+
+        // Back on screen, much later: neither a second one nor an Undo.
+        live.window(cx)
+            .simulate_visibility_change(gpui::WindowVisibility::Visible);
+        live.pass(cx, UNDO_TIME * 5);
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_removed_message_goes_with_the_pointer_on_its_toast(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-hover");
+        live.remove(cx);
+        let mut window = live.window(cx);
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        window.simulate_mouse_move(card.center(), None, gpui::Modifiers::none());
+        live.pass(cx, UNDO_TIME);
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    #[gpui::test]
+    fn undo_in_time_keeps_the_message(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-undo");
+        live.remove(cx);
+        let mut window = live.window(cx);
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        // The Undo chip ends 17 px in from the card's right edge.
+        window.simulate_click(
+            gpui::point(card.right() - px(30.), card.center().y),
+            gpui::Modifiers::none(),
+        );
+        live.pass(cx, UNDO_TIME * 2);
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(0, cx), 0);
+        live.manager
+            .read_with(cx, |manager, cx| {
+                assert!(manager.chat.read(cx).can_remove(MESSAGE), "it is back");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn closing_the_window_sends_a_waiting_removal_once(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-close");
+        live.remove(cx);
+        {
+            let _entered = live.backend.runtime.enter();
+            cx.update(toggle);
+            cx.run_until_parked();
+        }
+        assert!(cx.update(|cx| view(cx)).is_none(), "the window closed");
+        assert_eq!(live.sent(1, cx), 1);
+        live.pass(cx, UNDO_TIME * 2);
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    /// The same livestream's transcript, which keeps the session.
+    #[gpui::test]
+    fn opening_history_sends_a_waiting_removal_once(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-history");
+        live.remove(cx);
+        {
+            let _entered = live.backend.runtime.enter();
+            live.manager
+                .update(cx, |manager, _, cx| {
+                    manager
+                        .chat
+                        .update(cx, |chat, cx| chat.show_history("s".into(), Vec::new(), cx));
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+        assert!(!live.offers_undo(cx));
+        assert_eq!(live.sent(1, cx), 1);
+        live.pass(cx, UNDO_TIME * 2);
+        assert_eq!(live.sent(1, cx), 1);
+    }
+
+    /// The toast's X, its time and the quit, all in the same moment.
+    #[gpui::test]
+    fn a_removal_that_ends_in_every_way_at_once_goes_once(cx: &mut TestAppContext) {
+        let live = LiveWindow::open(cx, "w203-remove-once");
+        live.remove(cx);
+        let mut window = live.window(cx);
+        let card = window.debug_bounds("toast-card").expect("the toast");
+        {
+            let _entered = live.backend.runtime.enter();
+            cx.executor().advance_clock(UNDO_TIME);
+            // Its close button stands on the card's top-left corner.
+            window.simulate_click(
+                gpui::point(card.left() + px(3.), card.top() + px(3.)),
+                gpui::Modifiers::none(),
+            );
+            let handle = live.backend.runtime.handle().clone();
+            cx.update(crate::app::undo::send_waiting).wait(&handle);
+            cx.update(toggle);
+            cx.run_until_parked();
+        }
+        assert_eq!(live.sent(1, cx), 1);
+    }
 }

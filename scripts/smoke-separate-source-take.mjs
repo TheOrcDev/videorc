@@ -17,7 +17,8 @@
 //                        The recording canvas Combined and Screen must match
 //                        and Camera must fit inside. Defaults to the
 //                        Combined file's own video stream.
-//   --roles <a,b,c>      Roles the session armed (default combined,screen,camera).
+//   --roles <a,b,c>      Files the session armed (default combined,screen,camera, and
+//                        each camera-2 to camera-4 that is there).
 //   --expectations file  JSON with committed source-removal intervals; default duration matching stays strict.
 //   --no-analyze         Skip the per-file analyzer passes (probe-only gates).
 //   --no-motion          Analyzer: treat freezes as warnings (static desktops).
@@ -35,6 +36,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { analyzeRecording } from './lib/recording-analyzer.mjs'
 import {
   DEFAULT_TAKE_GATES,
+  TAKE_FILES,
   TAKE_ROLES,
   evaluateTake,
   summarizeRoleProbe,
@@ -43,7 +45,7 @@ import {
 } from './lib/separate-source-take-gates.mjs'
 
 function parseArgs(argv) {
-  const args = { roles: [...TAKE_ROLES], analyze: true, requireMotion: true, gates: {} }
+  const args = { roles: null, analyze: true, requireMotion: true, gates: {} }
   const positionals = []
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -142,9 +144,12 @@ async function main() {
   const ffmpegPath = args.ffmpegPath ?? process.env.VIDEORC_SMOKE_FFMPEG_PATH ?? 'ffmpeg'
   const ffprobePath = args.ffprobePath ?? process.env.VIDEORC_SMOKE_FFPROBE_PATH ?? 'ffprobe'
 
-  const paths = takeSiblingPaths(args.combinedPath)
+  const paths = takeSiblingPaths(args.combinedPath, TAKE_FILES)
+  // Further cameras have a file of their own (plan 279 M7): those that are
+  // there are judged with the rest.
+  args.roles ??= TAKE_FILES.filter((file) => TAKE_ROLES.includes(file) || existsSync(paths[file]))
   const summaries = {}
-  for (const role of TAKE_ROLES) {
+  for (const role of args.roles) {
     summaries[role] = summarizeRoleProbe(await probeRaw(paths[role], ffprobePath))
     const summary = summaries[role]
     console.log(

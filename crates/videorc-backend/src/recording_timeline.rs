@@ -331,15 +331,42 @@ impl<P: TimelinePhase> RecordingTimeline<P> {
 
 /// Start-step stamps taken on an encoder bridge's writer thread (#1267).
 ///
-/// First-wins per phase, infallible, and never load-bearing: the session
-/// reads [`Self::ordered`] once the bridge is ready and folds each stamp into
-/// its start timeline with [`RecordingTimeline::mark_at`].
+/// First-wins per phase and infallible: the session reads [`Self::ordered`]
+/// once the bridge is ready and folds each stamp into its start timeline with
+/// [`RecordingTimeline::mark_at`]. A start that waits for a slow FFmpeg also
+/// reads from it how far the writer has come (W259).
 #[derive(Debug, Default)]
 pub struct BridgeStartupTrace {
     stamps: Mutex<Vec<(RecordingStartPhase, Instant)>>,
+    at_pipe: std::sync::atomic::AtomicBool,
+    missed_ticks: std::sync::atomic::AtomicU64,
+    first_picture_age: std::sync::OnceLock<std::time::Duration>,
 }
 
 impl BridgeStartupTrace {
+    /// A tick that carried no new picture: skipped, or the last one again
+    /// (plan 279 M12).
+    pub fn miss_tick(&self) {
+        self.missed_ticks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn missed_ticks(&self) -> u64 {
+        self.missed_ticks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How old the raw recording's first picture was when the compositor showed
+    /// it: its sound starts that much earlier (plan 279 M12).
+    pub fn set_first_picture_age(&self, age: std::time::Duration) {
+        let _ = self.first_picture_age.set(age);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn first_picture_age(&self) -> std::time::Duration {
+        self.first_picture_age.get().copied().unwrap_or_default()
+    }
+
     pub fn stamp(&self, phase: RecordingStartPhase) {
         self.stamp_at(phase, Instant::now());
     }
@@ -349,6 +376,25 @@ impl BridgeStartupTrace {
         if !stamps.iter().any(|(existing, _)| *existing == phase) {
             stamps.push((phase, at));
         }
+    }
+
+    /// The encoder is ready, and the writer now waits for FFmpeg to open the
+    /// pipe.
+    pub fn reach_pipe(&self) {
+        self.at_pipe
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn at_pipe(&self) -> bool {
+        self.at_pipe.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn has(&self, phase: RecordingStartPhase) -> bool {
+        self.stamps
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .any(|(stamped, _)| *stamped == phase)
     }
 
     /// The stamps in time order (a stable sort keeps stamping order on ties).

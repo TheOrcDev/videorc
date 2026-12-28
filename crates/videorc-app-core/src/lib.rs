@@ -15,6 +15,7 @@ pub mod assets;
 pub mod blind_spots;
 pub mod buddy;
 pub mod bundled;
+pub mod cameras;
 pub mod captions;
 pub mod chat;
 pub mod client;
@@ -39,6 +40,8 @@ pub mod notices;
 pub mod paths;
 pub mod peer_proof;
 pub mod process;
+#[cfg(windows)]
+mod process_windows;
 pub mod resources;
 pub mod restart;
 pub mod ring_light;

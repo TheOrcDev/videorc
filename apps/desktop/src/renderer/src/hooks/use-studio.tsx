@@ -41,18 +41,18 @@ import {
 import type { CameraLowLightRequest } from '@/hooks/use-camera-low-light'
 import { cameraLookLayout, normalizeCameraLook, createCameraLookThrottle } from '@/lib/camera-look'
 import {
+  cameraBackgroundForRoom,
   cameraBackgroundMigrated,
   cameraOutputLayout,
-  normalizeCameraBackground
+  moveCameraSettingsOnReconcile,
+  saveCameraBackground,
+  savedCameraName,
+  withCameraAliasesResolved
 } from '@/lib/camera-background'
 import type { ChatOverlayDriver } from '@/lib/chat-overlay'
 import type { MicrophonePermissionProof } from '@/lib/system-permission-orchestration'
-import { isReplacementPermissionClient } from '@/lib/permission-evidence'
-import {
-  mediaAccessStatusForPane,
-  systemAccessRows,
-  type SystemAccessContext
-} from '@/lib/system-access'
+import { isReplacementPermissionClient, mediaAccessStatusForPane } from '@/lib/permission-evidence'
+import type { SystemAccessContext, systemAccessRows } from '@/lib/system-access'
 import type { TakeoverImporter, TakeoverImportPhase } from '@/lib/takeover-import'
 import type { BannerImporter, BannerImportKind, BannerImportPhase } from '@/lib/banner-import'
 import { markChatDeliveryIncomplete } from '../../../shared/chat-delivery'
@@ -198,7 +198,6 @@ import {
 } from 'react'
 import { loadNotifications, withAppNotifications, withWorkNotifications } from '@/lib/notify'
 import { notifyOnce } from '@/lib/notify-once'
-import { streamTargetNotices } from '@/lib/stream-target-notices'
 import {
   advanceStreamDropActivity,
   emptyStreamDropActivity,
@@ -316,6 +315,7 @@ import {
   preparedYouTubeCompletionTargets,
   providerStreamOutputPlanOptions,
   readyStreamTargetLabels,
+  removableCameraAliasFor,
   reconcileSourceSelectionForLayoutTransaction,
   deviceDefaultsWithheld,
   resolveProviderStreamOutputPlan,
@@ -697,12 +697,7 @@ import {
   type EntitlementUiGate
 } from '@/lib/entitlement-ui'
 import { commentCanHighlight, CHAT_PLATFORM_LABELS } from '@/lib/live-chat-view'
-import {
-  enqueueAutoShow,
-  seedAutoShowQueue,
-  takeNextAutoShow,
-  type AutoShowQueue
-} from '@/lib/activity-auto-highlight'
+import type { AutoShowQueue } from '@/lib/activity-auto-highlight'
 import {
   applyCohostState,
   cohostEnableRelayPatch,
@@ -3074,6 +3069,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const replayStateRef = useRef<ReplayStateEvent>(REPLAY_STATE_OFF)
   const [replayArmed, setReplayArmedState] = useState(false)
   const replayArmedRef = useRef(false)
+  // An 'error' disarmed the ring, not the user: it is armed again later.
+  const replayDiedRef = useRef(false)
   // The backend refused the default start here (a software encoder path).
   const [replayBlockedReason, setReplayBlockedReasonState] = useState<string | null>(null)
   const replayBlockedReasonRef = useRef<string | null>(null)
@@ -3512,17 +3509,27 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const captureConfig = useMemo(
     () => ({
       ...storedCaptureConfig,
-      layout: cameraOutputLayout(storedCaptureConfig.layout, storedCaptureConfig.sources.cameraId, {
-        cameraLooks: settings.cameraLooks,
-        cameraBackgrounds: settings.cameraBackgrounds,
-        cameraBackgroundMigration: settings.cameraBackgroundMigration
-      })
+      layout: cameraOutputLayout(
+        storedCaptureConfig.layout,
+        storedCaptureConfig.sources.cameraId,
+        withCameraAliasesResolved(
+          {
+            cameraLooks: settings.cameraLooks,
+            cameraBackgrounds: settings.cameraBackgrounds,
+            cameraBackgroundMigration: settings.cameraBackgroundMigration
+          },
+          deviceList.devices
+        ),
+        deviceList.devices,
+        storedCaptureConfig.sources.cameraName
+      )
     }),
     [
       storedCaptureConfig,
       settings.cameraLooks,
       settings.cameraBackgrounds,
-      settings.cameraBackgroundMigration
+      settings.cameraBackgroundMigration,
+      deviceList.devices
     ]
   )
   useEffect(() => {
@@ -4655,15 +4662,29 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     Parameters<typeof systemAccessRows>[0],
     'deviceList' | 'audioMeter' | 'platform' | 'mediaAccess' | 'pendingPane'
   > | null>(null)
-  const lastPermissionStates = useMemo<SystemAccessContext['lastKnownStates']>(
-    () =>
-      permissionEvidenceBeforeGrant
-        ? Object.fromEntries(
+  const [lastPermissionStates, setLastPermissionStates] = useState<
+    SystemAccessContext['lastKnownStates']
+  >({})
+  useEffect(() => {
+    if (!permissionEvidenceBeforeGrant) {
+      setLastPermissionStates({})
+      return
+    }
+    let cancelled = false
+    void import('@/lib/system-access')
+      .then(({ systemAccessRows }) => {
+        if (cancelled) return
+        setLastPermissionStates(
+          Object.fromEntries(
             systemAccessRows(permissionEvidenceBeforeGrant).map((row) => [row.id, row.state])
           )
-        : {},
-    [permissionEvidenceBeforeGrant]
-  )
+        )
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [permissionEvidenceBeforeGrant])
   const notePermissionRestart = useCallback(
     (pane: SystemPermissionPane, proof: MicrophonePermissionProof) => {
       permissionGrantBoundariesRef.current[pane] = proof
@@ -5407,10 +5428,15 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       streamTargetStatesRef.current = new Map()
       return
     }
-    showStreamTargetNotices(streamTargetNotices(streamTargetStatesRef.current, streamTargets))
+    const previous = streamTargetStatesRef.current
     streamTargetStatesRef.current = new Map(
       streamTargets.map((target) => [target.targetId, target.state])
     )
+    void import('@/lib/stream-target-notices')
+      .then(({ streamTargetNotices }) => {
+        showStreamTargetNotices(streamTargetNotices(previous, streamTargets))
+      })
+      .catch(() => undefined)
   }, [streamTargets])
 
   const { registry: backgroundRegistry, setRegistry: setBackgroundRegistry } = useBackgroundAssets()
@@ -5510,7 +5536,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         // A run superseded by a newer camera or scene writes nothing.
         stale ||
         setSettings((settings) =>
-          migratedSettings(settings, migrationCameraId, migrationScenes, activeSavedSceneId)
+          migratedSettings(
+            settings,
+            migrationCameraId,
+            deviceListRef.current.devices,
+            migrationScenes,
+            activeSavedSceneId,
+            captureConfigRef.current.sources.cameraName
+          )
         )
     )
     return () => {
@@ -5665,7 +5698,20 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         switch: async (request) => {
           if (request.kind === 'microphone') closeVisualMicrophoneStreams()
           if (!clientRef.current) throw offlineError()
-          return clientRef.current.requestTyped('session.source.switch', request)
+          if (request.kind !== 'camera' || !request.deviceId)
+            return clientRef.current.requestTyped('session.source.switch', request)
+          // Plan 279: the picked camera's own background goes with the pick,
+          // as saved now, or the camera would come up without it.
+          const background = cameraBackgroundForRoom(
+            request.deviceId,
+            deviceListRef.current.devices,
+            settingsRef.current.cameraBackgrounds,
+            savedCameraName(request.deviceId, captureConfigRef.current.sources)
+          )
+          return clientRef.current.requestTyped('session.source.switch', {
+            ...request,
+            camera: background ? { background } : {}
+          })
         },
         changed: (next) => {
           sourceSelectionStateRef.current = next
@@ -6584,36 +6630,45 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       activityAutoShowSessionRef.current = null
       return
     }
-    const sessionId = liveChatSnapshot.sessionId ?? null
-    const seeded = activityAutoShowQueueRef.current
-    if (!seeded || activityAutoShowSessionRef.current !== sessionId) {
-      activityAutoShowQueueRef.current = seedAutoShowQueue(liveChatSnapshot.messages)
-      activityAutoShowSessionRef.current = sessionId
-      return
+    let cancelled = false
+    void import('@/lib/activity-auto-highlight')
+      .then(({ enqueueAutoShow, seedAutoShowQueue, takeNextAutoShow }) => {
+        if (cancelled) return
+        const sessionId = liveChatSnapshot.sessionId ?? null
+        const seeded = activityAutoShowQueueRef.current
+        if (!seeded || activityAutoShowSessionRef.current !== sessionId) {
+          activityAutoShowQueueRef.current = seedAutoShowQueue(liveChatSnapshot.messages)
+          activityAutoShowSessionRef.current = sessionId
+          return
+        }
+        const queue = enqueueAutoShow(seeded, liveChatSnapshot.messages)
+        activityAutoShowQueueRef.current = queue
+        if (commentHighlightState.phase !== 'idle' || commentHighlightApplyingId !== null) return
+        const next = takeNextAutoShow(queue, liveChatSnapshot.messages, Date.now())
+        activityAutoShowQueueRef.current = next.queue
+        const message = next.message
+        if (!message) return
+        const intent = ++commentHighlightIntentRef.current
+        void applyCommentHighlight(message, undefined, intent, { alwaysSet: true })
+          .then((state) => {
+            if (state && commentHighlightIntentRef.current === intent) {
+              publishCommentHighlightState(state)
+            }
+          })
+          .catch(async () => {
+            // The card stays where the backend says it is; never guess.
+            const authoritative = await client
+              ?.request<CommentHighlightState>('comments.highlight.status')
+              .catch(() => null)
+            if (authoritative && commentHighlightIntentRef.current === intent) {
+              publishCommentHighlightState(authoritative)
+            }
+          })
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
     }
-    const queue = enqueueAutoShow(seeded, liveChatSnapshot.messages)
-    activityAutoShowQueueRef.current = queue
-    if (commentHighlightState.phase !== 'idle' || commentHighlightApplyingId !== null) return
-    const next = takeNextAutoShow(queue, liveChatSnapshot.messages, Date.now())
-    activityAutoShowQueueRef.current = next.queue
-    const message = next.message
-    if (!message) return
-    const intent = ++commentHighlightIntentRef.current
-    void applyCommentHighlight(message, undefined, intent, { alwaysSet: true })
-      .then((state) => {
-        if (state && commentHighlightIntentRef.current === intent) {
-          publishCommentHighlightState(state)
-        }
-      })
-      .catch(async () => {
-        // The card stays where the backend says it is; never guess.
-        const authoritative = await client
-          ?.request<CommentHighlightState>('comments.highlight.status')
-          .catch(() => null)
-        if (authoritative && commentHighlightIntentRef.current === intent) {
-          publishCommentHighlightState(authoritative)
-        }
-      })
   }, [
     applyCommentHighlight,
     autoShowActivityEnabled,
@@ -8381,15 +8436,34 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           setResolvedAppStates((states) =>
             states[activeId] === appState ? states : { ...states, [activeId]: appState }
           )
+        const cleanNextSources = withoutSceneApp(nextSources)
+        const movedSettings = moveCameraSettingsOnReconcile(
+          settingsRef.current,
+          before,
+          cleanNextSources,
+          deviceList.devices
+        )
+        if (movedSettings) {
+          settingsRef.current = movedSettings
+          setSettings(
+            (current) =>
+              moveCameraSettingsOnReconcile(
+                current,
+                before,
+                cleanNextSources,
+                deviceList.devices
+              ) ?? current
+          )
+        }
         setCaptureConfig((current) => {
           if (
             current.sources !== before ||
             workingAppRef.current !== appBefore ||
-            JSON.stringify(withoutSceneApp(nextSources)) === JSON.stringify(before)
+            JSON.stringify(cleanNextSources) === JSON.stringify(before)
           )
             return current
           recordAutomaticSourceFallbacks(before, nextSources)
-          return { ...current, sources: withoutSceneApp(nextSources) }
+          return { ...current, sources: cleanNextSources }
         })
         // PH-08: a connection's first Preview start waits for this, not a
         // timer; the bump commits with the sources above and runs it.
@@ -9530,6 +9604,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           // The ring died with its session: it stays off and says why; the
           // next session's end re-arms it (the switch is still on).
           replayArmedRef.current = false
+          replayDiedRef.current = true
           setReplayArmedState(false)
           void import('@/lib/replay-buffer').then((replay) => replay.showClipsStopped(next.reason))
         } else if (next.state === 'on') {
@@ -11221,7 +11296,11 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         // switch.
         const snapshot = await adapter.commitSceneIdle(
           client,
-          adapter.idleCommitOutput(plan(adapter, state), settingsRef.current)
+          adapter.idleCommitOutput(
+            plan(adapter, state),
+            settingsRef.current,
+            deviceListRef.current.devices
+          )
         )
         applyCommittedScene(snapshot)
         applyLayoutTransactionState(snapshot)
@@ -11500,7 +11579,13 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
                 withholdDeviceDefaults: withholdDeviceDefaultsRef.current
               }
             )
-          layout = cameraOutputLayout(layout, requestedSources.cameraId, settingsRef.current)
+          layout = cameraOutputLayout(
+            layout,
+            requestedSources.cameraId,
+            withCameraAliasesResolved(settingsRef.current, deviceListRef.current.devices),
+            deviceListRef.current.devices,
+            requestedSources.cameraName
+          )
           const requestedBackground =
             options && 'backgroundOverride' in options
               ? (options.backgroundOverride ?? undefined)
@@ -11903,6 +11988,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
     const look = normalizeCameraLook(value)
     if (look) cameraLooks[cameraId] = look
     else delete cameraLooks[cameraId]
+    const aliasId = removableCameraAliasFor(cameraId, deviceListRef.current.devices)
+    if (aliasId) delete cameraLooks[aliasId]
     settingsRef.current = { ...settingsRef.current, cameraLooks }
     // The live transaction updates the existing source. Suppress the idle
     // reload so dragging never tears down and reopens the camera.
@@ -11930,9 +12017,15 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const applyCameraBackground = useCallback(
     (background: CameraBackground): Promise<boolean> => {
       const cameraId = captureConfigRef.current.sources.cameraId
-      const normalized = normalizeCameraBackground(background)
-      if (!cameraId || !normalized) return Promise.resolve(false)
-      const cameraBackgrounds = { ...settingsRef.current.cameraBackgrounds, [cameraId]: normalized }
+      if (!cameraId) return Promise.resolve(false)
+      const cameraBackgrounds = saveCameraBackground(
+        settingsRef.current.cameraBackgrounds,
+        deviceListRef.current.devices,
+        cameraId,
+        background,
+        captureConfigRef.current.sources.cameraName
+      )
+      if (!cameraBackgrounds) return Promise.resolve(false)
       // An explicit pick settles the D4 migration, so a run still loading
       // can't replace it with a scene's key.
       const migrated = { cameraBackgrounds, cameraBackgroundMigration: 1 }
@@ -11943,7 +12036,13 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       skipNextConfigSceneReloadRef.current = true
       captureConfigRef.current = {
         ...captureConfigRef.current,
-        layout: cameraOutputLayout(captureConfigRef.current.layout, cameraId, nextSettings)
+        layout: cameraOutputLayout(
+          captureConfigRef.current.layout,
+          cameraId,
+          nextSettings,
+          deviceListRef.current.devices,
+          captureConfigRef.current.sources.cameraName
+        )
       }
       setSettings((current) => ({ ...current, ...migrated }))
       return requestLayoutTransaction(captureConfigRef.current.layout, {
@@ -13174,9 +13273,15 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
         await controls.setCameraSelection(
           camera?.name ?? null,
           sources.cameraOff === true || !sources.cameraId,
-          // Plan 258 S5: the new camera's own background, before its
-          // settings reach the room, so an effect camera never goes out raw.
-          settingsRef.current.cameraBackgrounds?.[sources.cameraId ?? ''] ?? null
+          // Plan 258 S5 / 279 M1: the new camera's resolved background (plain,
+          // stripped of stored metadata), before its settings reach the room,
+          // so an effect camera or its twin never goes out raw.
+          cameraBackgroundForRoom(
+            sources.cameraId,
+            deviceListRef.current.devices,
+            settingsRef.current.cameraBackgrounds,
+            sources.cameraName ?? camera?.name
+          )
         )
         setCaptureConfig((current) => ({
           ...current,
@@ -17834,6 +17939,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
             sceneOnStream: storedScene(activeSavedSceneIdRef.current),
             sceneEditMode,
             settings,
+            devices: deviceListRef.current.devices,
             suppressCaptionsForSession: suppressCaptions,
             // Plan 181 S7: the ring rides every session while the switch is on.
             replayArmed: replayArmedRef.current,
@@ -19876,7 +19982,8 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
           scene: transformSceneRef.current && {
             ...transformSceneRef.current,
             background: workingBackgroundRef.current ?? undefined
-          }
+          },
+          devices: deviceListRef.current.devices
         }),
         sceneEditMode,
         settings: settingsRef.current
@@ -20133,6 +20240,7 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
   const setReplayArmed = useCallback(
     (armed: boolean): void => {
       replayArmedRef.current = armed
+      replayDiedRef.current = false
       replayFailedStartsRef.current = 0
       replayWaitingForCameraRef.current = false
       replayCameraWaitRef.current = REPLAY_CAMERA_WAIT_NONE
@@ -20150,13 +20258,14 @@ function StudioProviderReady({ children }: { children: ReactNode }): ReactElemen
       if (
         !replayShouldRearmAfterError({
           armed: replayArmedRef.current,
-          replayState: replayStateRef.current.state,
+          died: replayDiedRef.current,
           switchOn: captureConfigRef.current.replayBuffer.enabled,
           blocked: replayBlockedReasonRef.current !== null
         })
       )
         return
       replayArmedRef.current = true
+      replayDiedRef.current = false
       setReplayArmedState(true)
       scheduleReplayReconcile()
     })

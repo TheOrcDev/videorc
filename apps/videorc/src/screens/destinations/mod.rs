@@ -299,19 +299,19 @@ impl DestinationsPanel {
             })
             .detach();
         }
+        // Before the first look ([`Studio::watch`] says why).
+        let mut studio_rx = studio.watch();
+        let mut platforms_rx = studio.platforms();
+        let mut telemetry_rx = studio.telemetry();
+        let mut go_live_rx = studio.go_live();
+        let mut cloud_rx = studio.cloud();
+        let mut details_rx = studio.details();
+        let mut chat_rx = studio.chat_commands();
+        let mut scheduled_rx = studio.scheduled();
+        let mut watchdog_rx = studio.watchdog_settings();
+        let mut stream_report_rx = studio.stream_report();
         let setup = Self::build_setup(&studio, &PageMemory::default(), entitlements.as_ref());
-        let studio_watch = studio.clone();
         cx.spawn(async move |this, cx| {
-            let mut studio_rx = studio_watch.watch();
-            let mut platforms_rx = studio_watch.platforms();
-            let mut telemetry_rx = studio_watch.telemetry();
-            let mut go_live_rx = studio_watch.go_live();
-            let mut cloud_rx = studio_watch.cloud();
-            let mut details_rx = studio_watch.details();
-            let mut chat_rx = studio_watch.chat_commands();
-            let mut scheduled_rx = studio_watch.scheduled();
-            let mut watchdog_rx = studio_watch.watchdog_settings();
-            let mut stream_report_rx = studio_watch.stream_report();
             loop {
                 tokio::select! {
                     changed = studio_rx.changed() => if changed.is_err() { break },
@@ -2405,5 +2405,95 @@ mod tests {
                 "missing rendered button: {label}"
             );
         }
+    }
+
+    /// The page's own After the stream section, signed in.
+    struct AfterTheStream(Entity<DestinationsPanel>, StreamReportStore);
+
+    impl Render for AfterTheStream {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let view = DestinationsPanel::stream_report_view(&self.1);
+            self.0.update(cx, |panel, cx| {
+                panel.stream_report_section(&view, window, cx)
+            })
+        }
+    }
+
+    /// "Save my streams on …" and the text under it name the site the Open
+    /// below them opens, also while `videorc.com` can't be reached (W111).
+    #[gpui::test]
+    fn the_saved_streams_labels_name_the_site_that_opens(cx: &mut TestAppContext) {
+        use crate::test_backend::{self, press, reaches, sites_named};
+        use videorc_app_core::livestream::stream_report::{OPEN, State};
+        use videorc_protocol::web_hosts::WEB_ORIGINS;
+
+        cx.update(videorc_kit::init);
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let accounts = test_backend::install_accounts(&runtime, &backend, &studio, cx);
+        let panel = cx.new(|cx| {
+            DestinationsPanel::new(
+                studio.clone(),
+                runtime.handle().clone(),
+                backend.subscribe(),
+                std::env::temp_dir().join("videorc-destinations-sites"),
+                cx,
+            )
+        });
+        let mut report = StreamReportStore::default();
+        let request = report.section.read_started();
+        let state = State {
+            signed_in: true,
+            enabled: Some(true),
+            history: Some(true),
+            ..State::default()
+        };
+        report.section.answered(request, state);
+        let (_, window) = cx.add_window_view(|_, _| AfterTheStream(panel, report));
+        // There and back: the labels follow the site, whichever was first.
+        for origin in [WEB_ORIGINS[0], WEB_ORIGINS[1], WEB_ORIGINS[0]] {
+            reaches(&accounts, origin);
+            let site = origin.strip_prefix("https://www.").unwrap();
+            let named = sites_named(window);
+            for start in [
+                format!("Save my streams on {site}"),
+                format!("Keeps each stream's report on {site}/live for 90 days"),
+            ] {
+                assert!(
+                    named.iter().any(|text| text.starts_with(&start)),
+                    "no {start:?} in {named:?}"
+                );
+            }
+            assert!(named.iter().all(|text| text.contains(site)), "{named:?}");
+            press(window, "button", OPEN);
+            assert_eq!(window.opened_url(), Some(format!("{origin}/live")));
+        }
+    }
+
+    /// The connection lands while the page shows, before its task's first
+    /// turn, and nothing changes after that.
+    #[gpui::test]
+    fn a_connection_made_before_the_page_listened_still_shows(cx: &mut TestAppContext) {
+        use crate::test_backend;
+
+        let runtime = test_backend::runtime();
+        let _entered = runtime.enter();
+        let (backend, studio) = test_backend::studio_alone();
+        let panel = cx.new(|cx| {
+            let mut panel = DestinationsPanel::new(
+                studio.clone(),
+                runtime.handle().clone(),
+                backend.subscribe(),
+                std::env::temp_dir().join("videorc-destinations-listen"),
+                cx,
+            );
+            panel.active = true;
+            assert!(!panel.connected);
+            test_backend::land(&studio, test_backend::ready());
+            panel
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, _| panel.connected));
     }
 }

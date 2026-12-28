@@ -187,7 +187,8 @@ pub(super) struct Controls {
     editing: Option<Field>,
     /// `createCameraLookThrottle`: one look on its way, the latest next.
     look_in_flight: bool,
-    look_next: Option<Value>,
+    /// With the camera it is for (none: the main one).
+    look_next: Option<(Option<String>, Value)>,
     /// Reset camera settings?
     pub camera_reset: DialogHandle,
     /// Choose an image (P586).
@@ -538,22 +539,26 @@ impl ScenePage {
     /// `createCameraLookThrottle`: a look while one is on its way waits,
     /// and only the latest goes next.
     fn send_look(&mut self, look: Value, cx: &mut Context<Self>) {
+        self.send_look_of(self.editor.other_camera.clone(), look, cx);
+    }
+
+    fn send_look_of(&mut self, camera: Option<String>, look: Value, cx: &mut Context<Self>) {
         if self.controls.look_in_flight {
-            self.controls.look_next = Some(look);
+            self.controls.look_next = Some((camera, look));
             return;
         }
         self.controls.look_in_flight = true;
         let studio = self.studio.clone();
         let (done, answer) = oneshot::channel();
         self.run(async move {
-            let _ = done.send(studio.apply_camera_look(look).await);
+            let _ = done.send(studio.apply_camera_look(camera.as_deref(), look).await);
         });
         cx.spawn(async move |this, cx| {
             let _ = answer.await;
             let _ = this.update(cx, |page, cx| {
                 page.controls.look_in_flight = false;
-                if let Some(next) = page.controls.look_next.take() {
-                    page.send_look(next, cx);
+                if let Some((camera, look)) = page.controls.look_next.take() {
+                    page.send_look_of(camera, look, cx);
                 }
             });
         })
@@ -863,7 +868,7 @@ impl ScenePage {
         .detach();
     }
 
-    /// `applyLayoutPatch({[key]: value})`.
+    /// `applyLayoutPatch({[key]: value})`, for the selected camera.
     pub(super) fn patch_layout(&self, key: &str, value: Value) {
         let mut patch = Map::new();
         patch.insert(key.into(), value);
@@ -871,9 +876,9 @@ impl ScenePage {
     }
 
     pub(super) fn apply_layout_patch(&self, patch: Map<String, Value>) {
-        let studio = self.studio.clone();
+        let (studio, camera) = (self.studio.clone(), self.editor.other_camera.clone());
         self.run(async move {
-            studio.apply_layout_patch(patch).await;
+            studio.apply_camera_patch(camera.as_deref(), patch).await;
         });
     }
 
@@ -888,9 +893,11 @@ impl ScenePage {
     }
 
     pub(super) fn apply_camera_background(&self, background: Value) {
-        let studio = self.studio.clone();
+        let (studio, camera) = (self.studio.clone(), self.editor.other_camera.clone());
         self.run(async move {
-            studio.apply_camera_background(&background).await;
+            studio
+                .apply_background_of(camera.as_deref(), &background)
+                .await;
         });
     }
 

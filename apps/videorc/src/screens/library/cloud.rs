@@ -504,7 +504,9 @@ impl LibraryScreen {
                     || self.cloud_busy.contains(&item.id)
                     || (entry.command == c::CloudMenuCommand::ShowMarkers && show_id.is_empty());
                 let command = entry.command;
-                KebabMenuItem::new(entry.id, entry.label, move |window, cx| {
+                // "Open on videorc.com" names the site it opens now.
+                let label = crate::app::accounts::videorc_words(entry.label, cx);
+                KebabMenuItem::new(entry.id, label, move |window, cx| {
                     let id = id.clone();
                     let show_id = show_id.clone();
                     entity.update(cx, |this, cx| match command {
@@ -671,6 +673,9 @@ impl LibraryScreen {
             for (item, row) in view.rows {
                 let take_label = c::cloud_take_label(&item);
                 let detail = c::cloud_row_detail(&item, &row, now);
+                // "On videorc.com" and "Open on videorc.com" name the site
+                // the button opens now.
+                let status_label = crate::app::accounts::videorc_words(&row.status_label, cx);
                 let context = format!(
                     "{} · {detail}",
                     c::cloud_orientation_label(&item.orientation)
@@ -682,7 +687,7 @@ impl LibraryScreen {
                     take_label.clone(),
                 )
                 .context(context.clone())
-                .meta(row.status_label.clone())
+                .meta(status_label.clone())
                 .selected(is_active)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.cloud.active = Some(select_id.clone());
@@ -693,10 +698,16 @@ impl LibraryScreen {
                 if let Some(action) = row.action {
                     let id = item.id.clone();
                     let unavailable = matches!(action, c::CloudRowAction::Reveal);
+                    let words = |text| crate::app::accounts::videorc_words(text, cx);
+                    let (label, name, tooltip) = (
+                        words(action.label()),
+                        words(action.aria_label()),
+                        words(action.tooltip()),
+                    );
                     line = line.child(
                         Button::new(SharedString::from(format!("cloud-action-{id}")))
-                            .label(action.label())
-                            .accessibility_label(action.aria_label())
+                            .label(label)
+                            .accessibility_label(name)
                             .variant(ButtonVariant::Outline)
                             .size(ButtonSize::Xs)
                             .disabled(
@@ -704,7 +715,7 @@ impl LibraryScreen {
                                     || self.cloud_busy.contains(&id)
                                     || (action.needs_backend() && !data.online),
                             )
-                            .tooltip(action.tooltip())
+                            .tooltip(tooltip)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.run_cloud_row_action(id.clone(), action, window, cx)
                             })),
@@ -728,8 +739,7 @@ impl LibraryScreen {
                         .id(SharedString::from(format!("cloud-row-{}", item.id)))
                         .role(gpui::Role::ListItem)
                         .aria_label(SharedString::from(format!(
-                            "{take_label} · {context} · {}",
-                            row.status_label
+                            "{take_label} · {context} · {status_label}"
                         )))
                         .child(line.grouped()),
                 );

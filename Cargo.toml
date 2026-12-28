@@ -81,7 +81,9 @@ qrcode = { version = "0.14", default-features = false }
 #    `Window::paint_sliding` and `Window::slide_painted`: text a window painted
 #    moves by whole device pixels without the window being drawn again, and
 #    `ForegroundExecutor::timer` waits without a background task. The
-#    teleprompter does both 30 times a second.
+#    teleprompter does both 30 times a second. And (W199)
+#    `Window::paint_recolorable_quad` and `Window::recolor_painted`: painted
+#    rectangles get new colours the same way, which is how a level meter moves.
 # 3. gpui-pre-linux 0.3.14: X11 IME through XIM (S0.5). No IC request before
 #    the XIM handshake has made one (fcitx5 answered BadProtocol and GPUI
 #    dropped XIM for the session), and the IC is focused when it is made (on
@@ -127,8 +129,15 @@ incremental = false
 # An unoptimized debug build makes that ~50x slower (hundreds of ms/frame), which
 # starves capture. Optimize the backend crate even in dev so `pnpm dev` behaves like
 # the shipped build; its hot paths are otherwise GPU/hardware so this is cheap at runtime.
+#
+# Line tables only: full debuginfo made the backend's test program 1.9 GB, of
+# which about 1.7 GB was debuginfo, most of it this crate's own (2026-12-24).
+# Crash traces keep every function, file and line; only a debugger's variable
+# values go. For a debugging session, ask for them back:
+# `cargo build --config 'profile.dev.package.videorc-backend.debug=2'`.
 [profile.dev.package.videorc-backend]
 opt-level = 2
+debug = "line-tables-only"
 
 [profile.dev.package.videorc-native-preview-addon]
 opt-level = 2

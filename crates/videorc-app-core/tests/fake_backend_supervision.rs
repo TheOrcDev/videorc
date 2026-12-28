@@ -59,7 +59,9 @@ case "$1" in
   crash-once)
     if [ ! -e "$FAKE_STATE/crashed" ]; then
       : > "$FAKE_STATE/crashed"
-      sleep 0.3
+      # The test says when: a fixed time is over before a busy machine has
+      # recorded this generation and called it ready.
+      while [ ! -e "$FAKE_STATE/crash-now" ]; do sleep 0.05; done
       exit 3
     fi
     ;;
@@ -110,10 +112,12 @@ const WRAPPER: &str = r#"#!/bin/sh
 exit $?
 "#;
 
-/// A wrapper that dies on its own while its backend keeps running.
+/// A wrapper that dies on its own while its backend keeps running, once, when
+/// the test says so.
 const WRAPPER_DIES: &str = r#"#!/bin/sh
 /bin/sh "$FAKE_DIR/backend.sh" "$@" &
-sleep 1
+while [ ! -e "$FAKE_STATE/wrapper-exits" ]; do sleep 0.05; done
+rm "$FAKE_STATE/wrapper-exits"
 exit 4
 "#;
 
@@ -245,8 +249,21 @@ impl Fake {
     }
 }
 
+/// Whether every one of them ended. The backend behind a wrapper is not the
+/// test's child: killed, it still answers `process_is_alive` until init has
+/// reaped it, which can take a moment on a busy machine. One that really
+/// survived is still there at the end of the wait.
 fn all_gone(pids: &[u32]) -> bool {
-    pids.iter().all(|pid| !process_is_alive(*pid))
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pids.iter().all(|pid| !process_is_alive(*pid)) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Waits until `check` holds, or fails the test after `timeout`.
@@ -605,6 +622,8 @@ async fn a_crash_restarts_and_clears_the_dead_generation_from_the_ledger() {
         .await
         .unwrap();
     let first_pids = fake.ledger_pids();
+    assert!(first_pids.contains(&first.pid), "{first_pids:?}");
+    std::fs::write(fake.dir.path().join("crash-now"), b"").unwrap();
     let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the restart", |s| {
         matches!(s, BackendState::Restarting { .. })
     })
@@ -652,6 +671,7 @@ async fn a_backend_that_outlives_its_wrapper_is_killed_exactly() {
     assert_eq!(owned.len(), 2, "{owned:?}");
     // The wrapper exits with 4; the backend behind it is still running until
     // the supervisor kills it by its recorded identity.
+    std::fs::write(fake.dir.path().join("wrapper-exits"), b"").unwrap();
     let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the restart", |s| {
         matches!(s, BackendState::Restarting { .. })
     })
@@ -661,7 +681,7 @@ async fn a_backend_that_outlives_its_wrapper_is_killed_exactly() {
     };
     assert_eq!(exit.code, Some(4));
     assert!(
-        !process_is_alive(bootstrap.pid),
+        all_gone(&[bootstrap.pid]),
         "the straggler {} is killed before the restart",
         bootstrap.pid
     );

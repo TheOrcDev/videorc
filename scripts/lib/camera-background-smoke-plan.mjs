@@ -104,9 +104,15 @@ export function controlsMatchPass(pass, stored) {
   return true
 }
 
-/** The layout's `cameraBackground` from the renderer's stored one: none while Off, as the renderer sends it. */
+/**
+ * The layout's `cameraBackground` from the renderer's stored one: none while
+ * Off, and without what is only kept to find the camera again (plan 279 M1),
+ * as the renderer sends it. The backend refuses a layout with those two.
+ */
 export function layoutBackgroundFromControls(stored) {
-  return stored && stored.mode !== 'off' ? stored : null
+  if (!stored || stored.mode === 'off') return null
+  const { cameraName: _name, coversIds: _ids, ...background } = stored
+  return background
 }
 
 /** `--effect <name>` (or `--effect=<name>`); Off by default. */

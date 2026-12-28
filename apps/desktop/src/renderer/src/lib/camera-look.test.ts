@@ -19,7 +19,8 @@ describe('per-camera look', () => {
         outputDirectory: '',
         keepOriginalRecording: false,
         cameraLooks: { 'camera-a': look }
-      }
+      },
+      devices: []
     })
     expect(params.layout.cameraLook).toEqual(look)
     const effective = { ...config, layout: params.layout }

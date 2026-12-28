@@ -97,12 +97,10 @@ pub fn person_stats_line(
     parts.join(" · ")
 }
 
-/// `formatTip`: a tip in its currency. Electron uses the system locale's
-/// `Intl.NumberFormat`; this writes the en-US spelling of the common
-/// currencies ("$20.00", "€4.99") and "20.00 XYZ" for the rest.
-pub fn format_tip(currency: &str, micros: u64) -> String {
-    let amount = micros as f64 / 1_000_000.0;
-    let symbol = match currency.to_ascii_uppercase().as_str() {
+/// The en-US symbol of a common currency; `None` for the rest, which are
+/// written with their code.
+pub fn currency_symbol(currency: &str) -> Option<&'static str> {
+    match currency.to_ascii_uppercase().as_str() {
         "USD" => Some("$"),
         "EUR" => Some("€"),
         "GBP" => Some("£"),
@@ -110,7 +108,15 @@ pub fn format_tip(currency: &str, micros: u64) -> String {
         "AUD" => Some("A$"),
         "JPY" => Some("¥"),
         _ => None,
-    };
+    }
+}
+
+/// `formatTip`: a tip in its currency. Electron uses the system locale's
+/// `Intl.NumberFormat`; this writes the en-US spelling of the common
+/// currencies ("$20.00", "€4.99") and "20.00 XYZ" for the rest.
+pub fn format_tip(currency: &str, micros: u64) -> String {
+    let amount = micros as f64 / 1_000_000.0;
+    let symbol = currency_symbol(currency);
     match symbol {
         Some("¥") => format!("¥{}", group_thousands(amount.round() as i64)),
         Some(symbol) => format!("{symbol}{amount:.2}"),
