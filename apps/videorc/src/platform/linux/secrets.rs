@@ -101,6 +101,15 @@ impl SecretService {
         Self { bus }
     }
 
+    fn opaque_locked_count(&self) -> u32 {
+        self.run(0, |connection| async move {
+            opaque_locked_collections(&connection)
+                .await
+                .map(|collections| collections.len().min(16) as u32)
+        })
+        .unwrap_or(0)
+    }
+
     fn run<T, F, Fut>(&self, prompts: u32, work: F) -> Result<T, SecretError>
     where
         T: Send + 'static,
@@ -424,7 +433,9 @@ impl SecretBus for zbus::Connection {
 }
 
 fn no_collection() -> SecretError {
-    SecretError::NoStorageAccess("the keyring has no collection".to_string())
+    SecretError::NoStorageAccess(
+        "the keyring has no collection; no database is shared with other apps".to_string(),
+    )
 }
 
 fn item_attributes(account: &str) -> HashMap<String, String> {
@@ -619,18 +630,15 @@ async fn search<B: SecretBus>(
 async fn store<B: SecretBus>(bus: B, account: String, secret: Vec<u8>) -> Result<(), SecretError> {
     let secret = Zeroizing::new(secret);
     let interactive = account != PROBE_ACCOUNT;
-    let default_collection = bus
-        .read_default_collection()
-        .await?
-        .ok_or_else(no_collection)?;
     if interactive {
         // KeePassXC hides items in locked databases (`Collection.Items` is empty
-        // while locked). Unlock any opaque locked database before saving so Save
+        // while locked). Unlock each opaque locked database one at a time before
+        // saving so Save never triggers KeePassXC's multi-path prompt hang and
         // never adds a second copy into the open tab while an older copy sits
         // hidden in a locked database.
         let opaque_locked = opaque_locked_collections(&bus).await?;
         if !opaque_locked.is_empty() {
-            unlock(&bus, &opaque_locked).await?;
+            unlock_opaque_collections(&bus, &opaque_locked).await?;
         }
         if !opaque_locked_collections(&bus).await?.is_empty() {
             return Err(SecretError::NoStorageAccess(
@@ -639,6 +647,10 @@ async fn store<B: SecretBus>(bus: B, account: String, secret: Vec<u8>) -> Result
             ));
         }
     }
+    let default_collection = bus
+        .read_default_collection()
+        .await?
+        .ok_or_else(no_collection)?;
     if bus.collection_locked(&default_collection).await? {
         if !interactive {
             return Err(locked());
@@ -776,7 +788,7 @@ async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, 
         && let Some(path) = bus.read_default_collection().await?
         && bus.collection_locked(&path).await?
     {
-        unlock(&bus, std::slice::from_ref(&path)).await?;
+        unlock_opaque_collections(&bus, std::slice::from_ref(&path)).await?;
         (unlocked, locked_items) = search(&bus, &account).await?;
     }
     if unlocked.is_empty() && !locked_items.is_empty() {
@@ -825,6 +837,49 @@ async fn opaque_locked_collections<B: SecretBus>(
     Ok(opaque)
 }
 
+/// Unlocks each opaque locked collection one path per `Service.Unlock` call
+/// (default collection first when present). Passing multiple collection paths
+/// in a single `Unlock` call hangs KeePassXC 2.8 after the first database
+/// unlocks.
+///
+/// When a locked KeePassXC database is not shared with Secret Service,
+/// unlocking it removes it from `Service.Collections` and reports the prompt as
+/// dismissed; if the collection disappeared or is now unlocked, move on instead
+/// of failing with a false "prompt was dismissed".
+async fn unlock_opaque_collections<B: SecretBus>(
+    bus: &B,
+    opaque_locked: &[OwnedObjectPath],
+) -> Result<(), SecretError> {
+    let default = bus.read_default_collection().await?;
+    let mut ordered = Vec::with_capacity(opaque_locked.len());
+    if let Some(default_path) = default
+        && opaque_locked.contains(&default_path)
+    {
+        ordered.push(default_path);
+    }
+    for path in opaque_locked {
+        if !ordered.contains(path) {
+            ordered.push(path.clone());
+        }
+    }
+    for path in &ordered {
+        let collections = bus.list_collections().await?;
+        if !collections.contains(path) {
+            continue;
+        }
+        if !bus.collection_locked(path).await.unwrap_or(false) {
+            continue;
+        }
+        if let Err(error) = unlock(bus, std::slice::from_ref(path)).await {
+            let still_present = bus.list_collections().await?.contains(path);
+            if still_present && bus.collection_locked(path).await.unwrap_or(true) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError> {
     let interactive = account != PROBE_ACCOUNT;
     let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
@@ -836,7 +891,7 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
     if interactive {
         let opaque_locked = opaque_locked_collections(&bus).await?;
         if !opaque_locked.is_empty() {
-            unlock(&bus, &opaque_locked).await?;
+            unlock_opaque_collections(&bus, &opaque_locked).await?;
             (unlocked, locked_items) = search(&bus, &account).await?;
         }
     }
@@ -884,7 +939,11 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
 
 impl SecretBackend for SecretService {
     fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
-        let prompts = if account == PROBE_ACCOUNT { 0 } else { 3 };
+        let prompts = if account == PROBE_ACCOUNT {
+            0
+        } else {
+            self.opaque_locked_count().saturating_add(3)
+        };
         let (account, secret) = (account.to_string(), secret.to_vec());
         self.run(prompts, move |connection| {
             store(connection, account, secret)
@@ -898,7 +957,11 @@ impl SecretBackend for SecretService {
     }
 
     fn delete(&mut self, account: &str) -> Result<(), SecretError> {
-        let prompts = if account == PROBE_ACCOUNT { 0 } else { 3 };
+        let prompts = if account == PROBE_ACCOUNT {
+            0
+        } else {
+            self.opaque_locked_count().saturating_add(3)
+        };
         let account = account.to_string();
         self.run(prompts, move |connection| remove(connection, account))
     }
@@ -940,6 +1003,11 @@ mod tests {
         cancel_next_unlock_prompts: usize,
         /// Collections that stay locked even when an unlock prompt completes.
         refuse_unlock_collections: Vec<OwnedObjectPath>,
+        /// KeePassXC 2.8 hangs multi-path Unlock prompts after unlocking the first DB.
+        reject_multi_path_unlock: bool,
+        /// KeePassXC databases not shared with Secret Service: disappear on unlock
+        /// and report the unlock prompt as dismissed.
+        unshared_collections: Vec<OwnedObjectPath>,
         reject_plain_session: bool,
         items: Vec<FakeItem>,
         prompts: HashMap<OwnedObjectPath, PendingPrompt>,
@@ -1100,9 +1168,29 @@ mod tests {
                             "the keyring prompt was dismissed".to_string(),
                         ));
                     }
+                    if state.reject_multi_path_unlock && paths.len() > 1 {
+                        if let Some(first) = paths.first()
+                            && let Some(flag) = state.collections_locked.get_mut(first)
+                        {
+                            *flag = false;
+                        }
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt timed out".to_string(),
+                        ));
+                    }
                     let mut unlocked = Vec::new();
+                    let mut dismissed_unshared = false;
                     for target in paths {
                         if state.refuse_unlock_collections.contains(&target) {
+                            continue;
+                        }
+                        if state.unshared_collections.contains(&target) {
+                            state.collection_order.retain(|path| path != &target);
+                            state.collections_locked.remove(&target);
+                            if state.default_collection.as_ref() == Some(&target) {
+                                state.default_collection = None;
+                            }
+                            dismissed_unshared = true;
                             continue;
                         }
                         if let Some(flag) = state.collections_locked.get_mut(&target) {
@@ -1120,6 +1208,11 @@ mod tests {
                             state.collections_locked.insert(col, false);
                             unlocked.push(target);
                         }
+                    }
+                    if dismissed_unshared && unlocked.is_empty() {
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt was dismissed".to_string(),
+                        ));
                     }
                     OwnedValue::try_from(Value::from(unlocked)).map_err(secret_error)
                 }
@@ -1913,5 +2006,123 @@ mod tests {
                 .as_deref(),
             Some(b"invented-gnome-secret".as_slice())
         );
+    }
+
+    #[tokio::test]
+    async fn store_and_remove_unlock_multiple_locked_keepassxc_databases_one_at_a_time() {
+        let bus = FakeSecretBus::default();
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.keepassxc_hides_locked = true;
+            state.reject_multi_path_unlock = true;
+        }
+        let second = bus.add_collection("/org/freedesktop/secrets/collection/second", true, false);
+        let shared = bus.add_collection("/org/freedesktop/secrets/collection/shared", true, true);
+
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-two-db-secret".to_vec(),
+        )
+        .await
+        .expect("store must unlock locked KeePassXC databases one at a time");
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 2);
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-two-db-secret".as_slice())
+        );
+
+        // Lock both databases again and verify remove also unlocks one at a time.
+        {
+            let mut state = bus.state.lock().unwrap();
+            state.collections_locked.insert(second, true);
+            state.collections_locked.insert(shared, true);
+            state.unlock_prompts_requested = 0;
+        }
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect("remove must unlock locked KeePassXC databases one at a time");
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 2);
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn store_and_remove_succeed_when_locked_unshared_keepassxc_db_behind_open_one_disappears()
+    {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let private =
+            bus.add_collection("/org/freedesktop/secrets/collection/private", true, false);
+        let _shared = bus.add_collection("/org/freedesktop/secrets/collection/shared", false, true);
+        bus.state
+            .lock()
+            .unwrap()
+            .unshared_collections
+            .push(private.clone());
+
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-shared-secret".to_vec(),
+        )
+        .await
+        .expect("disappeared unshared DB must not fail Save into the open shared DB");
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert!(
+            !bus.state
+                .lock()
+                .unwrap()
+                .collection_order
+                .contains(&private)
+        );
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-shared-secret".as_slice())
+        );
+
+        // Add another locked unshared DB behind the open shared DB and verify remove succeeds too.
+        let private2 =
+            bus.add_collection("/org/freedesktop/secrets/collection/private2", true, false);
+        bus.state
+            .lock()
+            .unwrap()
+            .unshared_collections
+            .push(private2);
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect("disappeared unshared DB must not fail Remove on the open shared DB");
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn store_reports_no_shared_database_when_only_locked_unshared_keepassxc_db_disappears() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let private = bus.add_collection("/org/freedesktop/secrets/collection/private", true, true);
+        bus.state.lock().unwrap().unshared_collections.push(private);
+
+        let err = store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-secret".to_vec(),
+        )
+        .await
+        .expect_err("Save must fail when the only DB is not shared with other apps");
+        assert!(
+            matches!(
+                &err,
+                SecretError::NoStorageAccess(cause)
+                    if cause.contains("no database is shared with other apps")
+            ),
+            "expected no-shared-database cause, got {err:?}"
+        );
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
     }
 }
