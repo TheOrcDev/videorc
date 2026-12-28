@@ -348,6 +348,46 @@ mod tests {
         assert!(slot.is_none());
     }
 
+    /// From one room straight to the other: the first room's films end, and
+    /// the second gets its own. A new motion or look keeps the films.
+    #[test]
+    fn another_room_gets_its_own_films() {
+        let now = Instant::now();
+        let room = |id, motion| LiveBackgroundSpec {
+            id,
+            look: "daylight".to_string(),
+            motion,
+        };
+        let background = EffectiveSceneBackground {
+            asset_id: "live-none".to_string(),
+            managed_asset_path: "no-such-folder/live-none.webp".to_string(),
+            fit: crate::protocol::BackgroundFit::Fill,
+            scale: 100.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur_px: 0.0,
+            dim_percent: 0.0,
+            saturation_percent: 100.0,
+            vignette_percent: 0.0,
+            visibility_percent: 20.0,
+            live: None,
+        };
+        let mut slot = None;
+        let mut films_of = |id, motion| {
+            sync(&mut slot, Some(&room(id, motion)), now);
+            let runtime = slot.as_mut().unwrap();
+            runtime.follow_room(&background);
+            runtime.room.clone().unwrap()
+        };
+        let villa = films_of(LiveBackgroundId::SeaVilla, LiveBackgroundMotion::Calm);
+        let same = films_of(LiveBackgroundId::SeaVilla, LiveBackgroundMotion::Normal);
+        assert!(Arc::ptr_eq(&villa, &same));
+        let robots = films_of(LiveBackgroundId::RobotRoom, LiveBackgroundMotion::Normal);
+        assert!(!Arc::ptr_eq(&villa, &robots));
+        drop(same);
+        assert_eq!(Arc::strong_count(&villa), 1, "nobody plays the villa on");
+    }
+
     #[test]
     fn frame_input_resolves_unknown_looks_and_dim() {
         let now = Instant::now();
