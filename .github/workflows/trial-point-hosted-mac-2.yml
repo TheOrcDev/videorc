@@ -1,0 +1,117 @@
+# Trial, never merged: smoke:point on a hosted Mac, with test sources only.
+# Three runs in a row must be green in every pass; one with a fault put in on purpose must be red.
+name: Trial Point on a hosted Mac
+on:
+  push:
+    branches: [trial/point-hosted-mac-2]
+permissions:
+  contents: read
+jobs:
+  point:
+    runs-on: macos-15
+    timeout-minutes: 170
+    env:
+      RUST_MIN_STACK: '8388608'
+      VIDEORC_SMOKE_HOST_LOCK: '0'
+      VIDEORC_SMOKE_MEMORY_CHECK: '0'
+      VIDEORC_SMOKE_BUILD_SLOTS: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Line tables only
+        run: |
+          mkdir -p "$HOME/.cargo"
+          printf '[profile.dev]\ndebug = "line-tables-only"\n' >> "$HOME/.cargo/config.toml"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust
+          save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.0.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.6.0'
+          cache: pnpm
+      - name: FFmpeg
+        run: |
+          set -euo pipefail
+          brew install --quiet ffmpeg@8
+          p="$(brew --prefix ffmpeg@8)"; "$p/bin/ffmpeg" -version | head -1
+          echo "$p/bin" >> "$GITHUB_PATH"
+          { echo "VIDEORC_SMOKE_FFMPEG_PATH=$p/bin/ffmpeg"; echo "VIDEORC_SMOKE_FFPROBE_PATH=$p/bin/ffprobe"; } >> "$GITHUB_ENV"
+      - run: pnpm install --frozen-lockfile
+      - name: Script tests of the rules, and the test window compiles
+        run: |
+          node --test scripts/lib/point-smoke-gate.test.mjs scripts/lib/ui-stands-still.test.mjs
+          swiftc -O scripts/fixtures/fixture-window.swift -o "$RUNNER_TEMP/fixture-window"
+      # First, so that a fault that doesn't compile shows at once.
+      - name: The engine with the fault to switch on
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          git apply .github/trial/point-fault.patch
+          cargo build --locked -p videorc-backend --bin videorc-backend
+          mkdir -p "$RUNNER_TEMP/faulty"
+          cp target/debug/videorc-backend "$RUNNER_TEMP/faulty/"
+          git checkout -- crates
+          git diff --exit-code
+      - name: The app as it is
+        id: app
+        timeout-minutes: 75
+        run: |
+          set -euo pipefail
+          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked -p videorc-app --bin Videorc
+          mkdir -p "$RUNNER_TEMP/clean"
+          cp target/debug/Videorc target/debug/videorc-backend target/debug/videorc-mcp "$RUNNER_TEMP/clean/"
+          cp target/debug/Videorc target/debug/videorc-mcp "$RUNNER_TEMP/faulty/"
+          # The two engines must be the right way round.
+          grep -q 'videorc-trial-point-fault' "$RUNNER_TEMP/faulty/videorc-backend"
+          if grep -q 'videorc-trial-point-fault' "$RUNNER_TEMP/clean/videorc-backend"; then echo 'the fault is in the clean engine'; exit 1; fi
+          sysctl -n hw.model hw.ncpu hw.memsize
+          cat > "$RUNNER_TEMP/one.sh" <<'SH'
+          # one.sh <name> <clean|fault>
+          name=$1; want=$2; bin="$RUNNER_TEMP/clean"; out="$RUNNER_TEMP/out/$name"; keep="$RUNNER_TEMP/keep/$name"
+          mkdir -p "$out" "$keep"
+          # A build that just ended still keeps the machine busy.
+          for _ in $(seq 60); do sysctl -n vm.loadavg | awk '{exit !($2 < 3)}' && break; sleep 10; done
+          rm -f /tmp/videorc-trial-point-fault
+          [ "$want" = clean ] || { bin="$RUNNER_TEMP/faulty"; touch /tmp/videorc-trial-point-fault; }
+          export VIDEORC_SMOKE_OUTPUT_DIR="$out" VIDEORC_APP=gpui VIDEORC_GPUI_APP_BINARY="$bin/Videorc"
+          echo "##[group]$name, load $(sysctl -n vm.loadavg)"
+          node scripts/smoke-point-app.mjs 2>&1 | tee "$keep/lines.txt"; code=${PIPESTATUS[0]}
+          echo '##[endgroup]'
+          rm -f /tmp/videorc-trial-point-fault
+          # The profile stays out of the evidence.
+          ( cd "$out" && find . -maxdepth 2 -path ./user-data -prune -o -type f \( -name '*.json' -o -name '*.png' \) -print0 |
+              tar --null -T - -cf - ) | tar -xf - -C "$keep" || true
+          echo "=== $name, wanted $want, ended with $code"
+          node .github/trial/judge-point.mjs "$want" "$out" "$code" "$keep/lines.txt"
+          SH
+      - name: First run
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" clean-1 clean
+      - name: Second run
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" clean-2 clean
+      - name: Third run
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" clean-3 clean
+      - name: The fault, a mark where the pointer went
+        if: ${{ !cancelled() && steps.app.outcome == 'success' }}
+        timeout-minutes: 20
+        run: bash "$RUNNER_TEMP/one.sh" fault fault
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: point-hosted-mac
+          path: ${{ runner.temp }}/keep
+          if-no-files-found: warn
+          retention-days: 14

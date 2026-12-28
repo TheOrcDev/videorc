@@ -1,0 +1,35 @@
+diff --git a/crates/videorc-backend/src/say_point.rs b/crates/videorc-backend/src/say_point.rs
+index 6ad9613a0..ff701b58d 100644
+--- a/crates/videorc-backend/src/say_point.rs
++++ b/crates/videorc-backend/src/say_point.rs
+@@ -858,6 +858,16 @@ pub struct PointTickResult {
+     pub zoom_cut: bool,
+ }
+ 
++/// TRIAL ONLY, never merged: whether this run has the fault put in on purpose.
++fn trial_fault() -> bool {
++    static FAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *FAULT.get_or_init(|| {
++        let fault = std::path::Path::new("/tmp/videorc-trial-point-fault").exists();
++        tracing::error!("[trial] Point fault: {fault}");
++        fault
++    })
++}
++
+ impl PointControl {
+     fn lock(&self) -> std::sync::MutexGuard<'_, PointState> {
+         self.state
+@@ -989,7 +999,12 @@ impl PointControl {
+                     Heard::Ignored
+                 }
+             }
+-            PointCommand::Point(look) => match state.history.at(said_at, now) {
++            PointCommand::Point(look) => match state.history.at(
++                // Trial fault: where the pointer is when the words arrive,
++                // not where it was when they were said.
++                if trial_fault() { now } else { said_at },
++                now,
++            ) {
+                 PointerAt::Found(point) => {
+                     Self::place(&mut state, point, None, look, now);
+                     Heard::Marked
