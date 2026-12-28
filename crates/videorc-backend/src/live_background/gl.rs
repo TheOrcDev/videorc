@@ -1302,7 +1302,7 @@ impl GlState {
             let key = ProgramKey::Pass(LivePass::Room);
             let (program, u) = {
                 let program = self.program(gl, key, id)?;
-                (program.program, program.u.clone())
+                (program.program, program.u)
             };
             let Some(held) = self.room.as_mut() else {
                 return Err(failed("no pictures".into()));
