@@ -619,15 +619,73 @@ async fn search<B: SecretBus>(
 async fn store<B: SecretBus>(bus: B, account: String, secret: Vec<u8>) -> Result<(), SecretError> {
     let secret = Zeroizing::new(secret);
     let interactive = account != PROBE_ACCOUNT;
-    let collection = bus
+    let default_collection = bus
         .read_default_collection()
         .await?
         .ok_or_else(no_collection)?;
-    if bus.collection_locked(&collection).await? {
+    if interactive {
+        // KeePassXC hides items in locked databases (`Collection.Items` is empty
+        // while locked). Unlock any opaque locked database before saving so Save
+        // never adds a second copy into the open tab while an older copy sits
+        // hidden in a locked database.
+        let opaque_locked = opaque_locked_collections(&bus).await?;
+        if !opaque_locked.is_empty() {
+            unlock(&bus, &opaque_locked).await?;
+        }
+        if !opaque_locked_collections(&bus).await?.is_empty() {
+            return Err(SecretError::NoStorageAccess(
+                "a locked keyring database could not be checked before saving; unlock or close other databases and try again"
+                    .to_string(),
+            ));
+        }
+    }
+    if bus.collection_locked(&default_collection).await? {
         if !interactive {
             return Err(locked());
         }
-        unlock(&bus, std::slice::from_ref(&collection)).await?;
+        unlock(&bus, std::slice::from_ref(&default_collection)).await?;
+    }
+    if bus.collection_locked(&default_collection).await? {
+        return Err(locked());
+    }
+
+    let mut target_collection = default_collection.clone();
+    let mut stale_items = Vec::new();
+    if interactive {
+        let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
+        if !locked_items.is_empty() {
+            unlock(&bus, &locked_items).await?;
+            (unlocked, locked_items) = search(&bus, &account).await?;
+        }
+        if !locked_items.is_empty() {
+            return Err(locked());
+        }
+        if !unlocked.is_empty() {
+            let attrs = item_attributes(&account);
+            let mut existing_in_default = false;
+            let mut other_collections = Vec::new();
+            for coll in bus.list_collections().await? {
+                if bus.collection_locked(&coll).await? {
+                    continue;
+                }
+                let found = bus.search_collection_items(&coll, attrs.clone()).await?;
+                if found.is_empty() {
+                    continue;
+                }
+                if coll == default_collection {
+                    existing_in_default = true;
+                } else {
+                    other_collections.push((coll, found));
+                }
+            }
+            if !existing_in_default && other_collections.len() == 1 {
+                target_collection = other_collections.remove(0).0;
+            } else {
+                for (_, items) in other_collections {
+                    stale_items.extend(items);
+                }
+            }
+        }
     }
 
     let session = open_session(&bus).await?;
@@ -641,7 +699,7 @@ async fn store<B: SecretBus>(bus: B, account: String, secret: Vec<u8>) -> Result
     // CreateItem can defer the write to a prompt that still needs the session.
     let result = create_item(
         &bus,
-        &collection,
+        &target_collection,
         &session.path,
         &account,
         parameters,
@@ -650,7 +708,29 @@ async fn store<B: SecretBus>(bus: B, account: String, secret: Vec<u8>) -> Result
     )
     .await;
     session.close().await;
-    result
+    result?;
+
+    for item in &stale_items {
+        let prompt = bus.delete_item(item).await?;
+        if prompt.as_str() != NO_OBJECT {
+            let _ = bus.complete_prompt(&prompt).await?;
+        }
+    }
+    if !stale_items.is_empty() {
+        let (remaining_unlocked, remaining_locked) = search(&bus, &account).await?;
+        if !remaining_locked.is_empty() {
+            return Err(locked());
+        }
+        if remaining_unlocked
+            .iter()
+            .any(|path| stale_items.contains(path))
+        {
+            return Err(SecretError::Platform(
+                "the keyring kept a duplicate copy of the secret after saving".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn create_item<B: SecretBus>(
@@ -709,7 +789,14 @@ async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, 
     }
     let Some(item) = unlocked.first() else {
         return if locked_items.is_empty() {
-            Ok(None)
+            if account != PROBE_ACCOUNT && !opaque_locked_collections(&bus).await?.is_empty() {
+                Err(SecretError::NoStorageAccess(
+                    "a locked keyring database could not be checked; unlock or close other databases and try again"
+                        .to_string(),
+                ))
+            } else {
+                Ok(None)
+            }
         } else {
             Err(locked())
         };
@@ -779,7 +866,8 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
     // opaque locked database could still hide a copy.
     if interactive && !opaque_locked_collections(&bus).await?.is_empty() {
         return Err(SecretError::NoStorageAccess(
-            "a locked keyring database could not be checked after removal".to_string(),
+            "a locked keyring database could not be checked after removal; unlock or close other databases and try again"
+                .to_string(),
         ));
     }
     let (remaining_unlocked, remaining_locked) = search(&bus, &account).await?;
@@ -796,7 +884,7 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
 
 impl SecretBackend for SecretService {
     fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
-        let prompts = if account == PROBE_ACCOUNT { 0 } else { 2 };
+        let prompts = if account == PROBE_ACCOUNT { 0 } else { 3 };
         let (account, secret) = (account.to_string(), secret.to_vec());
         self.run(prompts, move |connection| {
             store(connection, account, secret)
@@ -850,6 +938,8 @@ mod tests {
         require_delete_prompt: bool,
         /// Number of upcoming unlock prompts the user cancels before accepting.
         cancel_next_unlock_prompts: usize,
+        /// Collections that stay locked even when an unlock prompt completes.
+        refuse_unlock_collections: Vec<OwnedObjectPath>,
         reject_plain_session: bool,
         items: Vec<FakeItem>,
         prompts: HashMap<OwnedObjectPath, PendingPrompt>,
@@ -1012,6 +1102,9 @@ mod tests {
                     }
                     let mut unlocked = Vec::new();
                     for target in paths {
+                        if state.refuse_unlock_collections.contains(&target) {
+                            continue;
+                        }
                         if let Some(flag) = state.collections_locked.get_mut(&target) {
                             *flag = false;
                             unlocked.push(target);
@@ -1021,6 +1114,9 @@ mod tests {
                             .find(|item| item.path == target)
                             .map(|item| item.collection.clone())
                         {
+                            if state.refuse_unlock_collections.contains(&col) {
+                                continue;
+                            }
                             state.collections_locked.insert(col, false);
                             unlocked.push(target);
                         }
@@ -1552,5 +1648,270 @@ mod tests {
         store.forget("ai-provider-test").unwrap();
         assert!(store.status().available);
         assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn read_reports_locked_database_instead_of_none_when_keepassxc_tab_behind_open_one_is_locked()
+     {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let _db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"invented-secret-in-locked-a",
+            false,
+        );
+
+        let err = read(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .expect_err("read must report a locked database instead of Ok(None)");
+        assert!(
+            matches!(&err, SecretError::NoStorageAccess(cause) if cause.contains("locked")),
+            "expected locked NoStorageAccess error, got {err:?}"
+        );
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            0,
+            "read should report locked without prompting unrelated databases"
+        );
+
+        // Once the database is unlocked, read finds the key cleanly.
+        bus.state
+            .lock()
+            .unwrap()
+            .collections_locked
+            .insert(db_a, false);
+        let value = read(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            value.as_deref(),
+            Some(b"invented-secret-in-locked-a".as_slice())
+        );
+    }
+
+    #[test]
+    fn secret_store_unseal_reports_locked_keepassxc_database_behind_open_tab() {
+        use videorc_app_core::desktop::linux::secret_store::SecretStore;
+
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let _db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"invented-secret-in-locked-a",
+            false,
+        );
+
+        let backend = FakeSecretServiceBackend {
+            bus: bus.clone(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        };
+        let mut secret_store = SecretStore::new(backend);
+        assert!(secret_store.status().available);
+
+        let err = secret_store
+            .unseal("ai-provider-test")
+            .expect_err("unseal must not claim no key while a KeePassXC database is locked");
+        assert!(
+            err.cause.contains("locked"),
+            "unexpected cause: {}",
+            err.cause
+        );
+
+        bus.state
+            .lock()
+            .unwrap()
+            .collections_locked
+            .insert(db_a, false);
+        assert_eq!(
+            secret_store.unseal("ai-provider-test").unwrap().as_deref(),
+            Some("invented-secret-in-locked-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn store_asks_to_unlock_or_refuses_instead_of_adding_second_copy_with_locked_keepassxc_database()
+     {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"old-invented-secret",
+            false,
+        );
+
+        // User cancels the unlock prompt -> store refuses and adds no second copy.
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 1;
+        let err = store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"new-invented-secret".to_vec(),
+        )
+        .await
+        .expect_err("cancelled unlock must refuse saving");
+        assert!(matches!(err, SecretError::NoStorageAccess(_)));
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert!(
+            bus.search_collection_items(&db_b, item_attributes("ai-provider-test"))
+                .await
+                .unwrap()
+                .is_empty(),
+            "open tab must not receive a duplicate copy"
+        );
+
+        // User unlocks db_a on retry -> store replaces the existing copy in place.
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"new-invented-secret".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bus.item_count("ai-provider-test"),
+            1,
+            "save must not leave a second copy across databases"
+        );
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"new-invented-secret".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn store_refuses_when_only_one_of_two_locked_keepassxc_databases_is_unlocked() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let _db_c = bus.add_collection("/org/freedesktop/secrets/collection/db_c", true, false);
+        let db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"old-invented-secret",
+            false,
+        );
+        bus.state
+            .lock()
+            .unwrap()
+            .refuse_unlock_collections
+            .push(db_a);
+
+        let err = store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"new-invented-secret".to_vec(),
+        )
+        .await
+        .expect_err("store must refuse when another KeePassXC database stayed locked");
+        assert!(matches!(err, SecretError::NoStorageAccess(_)));
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert!(
+            bus.search_collection_items(&db_b, item_attributes("ai-provider-test"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn store_cleans_up_duplicate_in_other_collection_when_default_also_has_a_copy() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"old-invented-secret-a",
+            false,
+        );
+        bus.add_item(
+            &db_b,
+            "/org/freedesktop/secrets/collection/db_b/1",
+            "ai-provider-test",
+            b"old-invented-secret-b",
+            false,
+        );
+
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"new-invented-secret".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bus.item_count("ai-provider-test"),
+            1,
+            "stale copy in the other collection must be removed"
+        );
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"new-invented-secret".as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_and_store_do_not_prompt_or_fail_for_unrelated_locked_gnome_keyring_collection() {
+        let bus = FakeSecretBus::default();
+        let _login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        let work = bus.add_collection("/org/freedesktop/secrets/collection/work", true, false);
+        bus.add_other_app_item(&work, "/org/freedesktop/secrets/collection/work/1");
+
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 0);
+        assert_eq!(
+            bus.state.lock().unwrap().collections_locked.get(&work),
+            Some(&true)
+        );
+
+        store(
+            bus.clone(),
+            "ai-provider-test".to_string(),
+            b"invented-gnome-secret".to_vec(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 0);
+        assert_eq!(
+            bus.state.lock().unwrap().collections_locked.get(&work),
+            Some(&true)
+        );
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+        assert_eq!(
+            read(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"invented-gnome-secret".as_slice())
+        );
     }
 }
