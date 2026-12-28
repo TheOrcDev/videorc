@@ -1,0 +1,63 @@
+{
+  "case": "old-horizon",
+  "seconds": 5,
+  "lookFor": "every scene is still there, moves, and kept visibility, dim and motion",
+  "put": {
+    "videorc.scenes.v2": "{\"version\":2,\"onStreamId\":\"old-horizon-silver-line\",\"scenes\":[{\"id\":\"old-horizon-silver-line\",\"name\":\"Old Silver Line\",\"createdAt\":\"2026-12-20T12:00:00.000Z\",\"updatedAt\":\"2026-12-20T12:00:00.000Z\",\"shows\":{\"kind\":\"test-pattern\"},\"layouts\":{\"horizontal\":{\"layoutPreset\":\"screen-only\",\"cameraTransformMode\":\"preset\",\"cameraTransform\":null,\"cameraCorner\":\"bottom-right\",\"cameraSize\":\"large\",\"cameraShape\":\"rectangle\",\"cameraCornerRadiusPct\":12,\"cameraAspect\":\"source\",\"cameraChromaKeyEnabled\":false,\"cameraChromaKeyColor\":\"#00FF00\",\"cameraChromaKeySimilarityPct\":40,\"cameraChromaKeySmoothnessPct\":8,\"cameraChromaKeySpillPct\":10,\"cameraMargin\":0,\"cameraFit\":\"fill\",\"cameraMirror\":false,\"cameraZoom\":100,\"cameraOffsetX\":0,\"cameraOffsetY\":0,\"sideBySideSplit\":\"70-30\",\"sideBySideCameraSide\":\"right\",\"verticalScreenFraming\":\"fill\",\"horizontalScreenFraming\":\"fit\",\"arrangementMode\":\"preset\",\"sourceTransformOverrides\":{},\"sourceVisibility\":{\"camera\":false,\"capture\":true}},\"vertical\":{\"layoutPreset\":\"vertical-screen-only\",\"cameraTransformMode\":\"preset\",\"cameraTransform\":null,\"cameraCorner\":\"bottom-right\",\"cameraSize\":\"large\",\"cameraShape\":\"rectangle\",\"cameraCornerRadiusPct\":12,\"cameraAspect\":\"source\",\"cameraChromaKeyEnabled\":false,\"cameraChromaKeyColor\":\"#00FF00\",\"cameraChromaKeySimilarityPct\":40,\"cameraChromaKeySmoothnessPct\":8,\"cameraChromaKeySpillPct\":10,\"cameraMargin\":0,\"cameraFit\":\"fill\",\"cameraMirror\":false,\"cameraZoom\":100,\"cameraOffsetX\":0,\"cameraOffsetY\":0,\"sideBySideSplit\":\"70-30\",\"sideBySideCameraSide\":\"right\",\"verticalScreenFraming\":\"fit\",\"horizontalScreenFraming\":\"fit\",\"arrangementMode\":\"preset\",\"sourceTransformOverrides\":{},\"sourceVisibility\":{\"camera\":false,\"capture\":true}}},\"background\":{\"assetId\":\"live-horizon-silver-line\",\"fit\":\"fill\",\"scale\":100,\"offsetX\":0,\"offsetY\":0,\"blurPx\":0,\"dimPercent\":10,\"saturationPercent\":100,\"vignettePercent\":0,\"visibilityPercent\":30,\"live\":{\"id\":\"horizon\",\"look\":\"silver-line\",\"motion\":\"calm\"}}},{\"id\":\"old-horizon-orbit\",\"name\":\"Old Orbit\",\"createdAt\":\"2026-12-20T12:00:00.000Z\",\"updatedAt\":\"2026-12-20T12:00:00.000Z\",\"shows\":{\"kind\":\"test-pattern\"},\"layouts\":{\"horizontal\":{\"layoutPreset\":\"screen-only\",\"cameraTransformMode\":\"preset\",\"cameraTransform\":null,\"cameraCorner\":\"bottom-right\",\"cameraSize\":\"large\",\"cameraShape\":\"rectangle\",\"cameraCornerRadiusPct\":12,\"cameraAspect\":\"source\",\"cameraChromaKeyEnabled\":false,\"cameraChromaKeyColor\":\"#00FF00\",\"cameraChromaKeySimilarityPct\":40,\"cameraChromaKeySmoothnessPct\":8,\"cameraChromaKeySpillPct\":10,\"cameraMargin\":0,\"cameraFit\":\"fill\",\"cameraMirror\":false,\"cameraZoom\":100,\"cameraOffsetX\":0,\"cameraOffsetY\":0,\"sideBySideSplit\":\"70-30\",\"sideBySideCameraSide\":\"right\",\"verticalScreenFraming\":\"fill\",\"horizontalScreenFraming\":\"fit\",\"arrangementMode\":\"preset\",\"sourceTransformOverrides\":{},\"sourceVisibility\":{\"camera\":false,\"capture\":true}},\"vertical\":{\"layoutPreset\":\"vertical-screen-only\",\"cameraTransformMode\":\"preset\",\"cameraTransform\":null,\"cameraCorner\":\"bottom-right\",\"cameraSize\":\"large\",\"cameraShape\":\"rectangle\",\"cameraCornerRadiusPct\":12,\"cameraAspect\":\"source\",\"cameraChromaKeyEnabled\":false,\"cameraChromaKeyColor\":\"#00FF00\",\"cameraChromaKeySimilarityPct\":40,\"cameraChromaKeySmoothnessPct\":8,\"cameraChromaKeySpillPct\":10,\"cameraMargin\":0,\"cameraFit\":\"fill\",\"cameraMirror\":false,\"cameraZoom\":100,\"cameraOffsetX\":0,\"cameraOffsetY\":0,\"sideBySideSplit\":\"70-30\",\"sideBySideCameraSide\":\"right\",\"verticalScreenFraming\":\"fit\",\"horizontalScreenFraming\":\"fit\",\"arrangementMode\":\"preset\",\"sourceTransformOverrides\":{},\"sourceVisibility\":{\"camera\":false,\"capture\":true}}},\"background\":{\"assetId\":\"live-horizon-orbit\",\"fit\":\"fill\",\"scale\":100,\"offsetX\":0,\"offsetY\":0,\"blurPx\":0,\"dimPercent\":10,\"saturationPercent\":100,\"vignettePercent\":0,\"visibilityPercent\":20,\"live\":{\"id\":\"horizon\",\"look\":\"orbit\",\"motion\":\"normal\"}}},{\"id\":\"old-horizon-coal-edge\",\"name\":\"Old Coal Edge\",\"createdAt\":\"2026-12-20T12:00:00.000Z\",\"updatedAt\":\"2026-12-20T12:00:00.000Z\",\"shows\":{\"kind\":\"test-pattern\"},\"layouts\":{\"horizontal\":{\"layoutPreset\":\"screen-only\",\"cameraTransformMode\":\"preset\",\"cameraTransform\":null,\"cameraCorner\":\"bottom-right\",\"cameraSize\":\"large\",\"cameraShape\":\"rectangle\",\"cameraCornerRadiusPct\":12,\"cameraAspect\":\"source\",\"cameraChromaKeyEnabled\":false,\"cameraChromaKeyColor\":\"#00FF00\",\"cameraChromaKeySimilarityPct\":40,\"cameraChromaKeySmoothnessPct\":8,\"cameraChromaKeySpillPct\":10,\"cameraMargin\":0,\"cameraFit\":\"fill\",\"cameraMirror\":false,\"cameraZoom\":100,\"cameraOffsetX\":0,\"cameraOffsetY\":0,\"sideBySideSplit\":\"70-30\",\"sideBySideCameraSide\":\"right\",\"verticalScreenFraming\":\"fill\",\"horizontalScreenFraming\":\"fit\",\"arrangementMode\":\"preset\",\"sourceTransformOverrides\":{},\"sourceVisibility\":{\"camera\":false,\"capture\":true}},\"vertical\":{\"layoutPreset\":\"vertical-screen-only\",\"cameraTransformMode\":\"preset\",\"cameraTransform\":null,\"cameraCorner\":\"bottom-right\",\"cameraSize\":\"large\",\"cameraShape\":\"rectangle\",\"cameraCornerRadiusPct\":12,\"cameraAspect\":\"source\",\"cameraChromaKeyEnabled\":false,\"cameraChromaKeyColor\":\"#00FF00\",\"cameraChromaKeySimilarityPct\":40,\"cameraChromaKeySmoothnessPct\":8,\"cameraChromaKeySpillPct\":10,\"cameraMargin\":0,\"cameraFit\":\"fill\",\"cameraMirror\":false,\"cameraZoom\":100,\"cameraOffsetX\":0,\"cameraOffsetY\":0,\"sideBySideSplit\":\"70-30\",\"sideBySideCameraSide\":\"right\",\"verticalScreenFraming\":\"fit\",\"horizontalScreenFraming\":\"fit\",\"arrangementMode\":\"preset\",\"sourceTransformOverrides\":{},\"sourceVisibility\":{\"camera\":false,\"capture\":true}}},\"background\":{\"assetId\":\"live-horizon-coal-edge\",\"fit\":\"fill\",\"scale\":100,\"offsetX\":0,\"offsetY\":0,\"blurPx\":0,\"dimPercent\":10,\"saturationPercent\":100,\"vignettePercent\":0,\"visibilityPercent\":40,\"live\":{\"id\":\"horizon\",\"look\":\"coal-edge\",\"motion\":\"calm\"}}}],\"verticalLayoutsRepaired\":true}"
+  },
+  "relaunchAfterPut": true,
+  "applyEach": ["old-horizon-silver-line", "old-horizon-orbit", "old-horizon-coal-edge"],
+  "expectBackground": {
+    "old-horizon-silver-line": {
+      "assetId": "live-smoke-wisps",
+      "fit": "fill",
+      "scale": 100,
+      "offsetX": 0,
+      "offsetY": 0,
+      "blurPx": 0,
+      "dimPercent": 10,
+      "saturationPercent": 100,
+      "vignettePercent": 0,
+      "visibilityPercent": 30,
+      "live": {
+        "id": "smoke",
+        "look": "wisps",
+        "motion": "calm"
+      }
+    },
+    "old-horizon-orbit": {
+      "assetId": "live-veils-cold-veil",
+      "fit": "fill",
+      "scale": 100,
+      "offsetX": 0,
+      "offsetY": 0,
+      "blurPx": 0,
+      "dimPercent": 10,
+      "saturationPercent": 100,
+      "vignettePercent": 0,
+      "visibilityPercent": 20,
+      "live": {
+        "id": "veils",
+        "look": "cold-veil",
+        "motion": "normal"
+      }
+    },
+    "old-horizon-coal-edge": {
+      "assetId": "live-veils-ember",
+      "fit": "fill",
+      "scale": 100,
+      "offsetX": 0,
+      "offsetY": 0,
+      "blurPx": 0,
+      "dimPercent": 10,
+      "saturationPercent": 100,
+      "vignettePercent": 0,
+      "visibilityPercent": 40,
+      "live": {
+        "id": "veils",
+        "look": "ember",
+        "motion": "calm"
+      }
+    }
+  }
+}

@@ -1,0 +1,48 @@
+# Never merged: the Linux package of 0.40.4 on a hosted machine (update of a kept profile, fresh start, recording).
+# "candidate" reads the package from a private draft release, "live" from the public download.
+name: Check 0.40.4 on hosted Linux
+on:
+  push:
+    branches: [check/0404-linux]
+permissions:
+  contents: write
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.0.9, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.6.0', cache: pnpm }
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: The two packages
+        env: { GH_TOKEN: '${{ github.token }}', DRAFT: check-0.40.4-linux-candidate }
+        run: |
+          set -euo pipefail; . scripts/check-0404-linux/env; F="$RUNNER_TEMP/files"; mkdir -p "$F"
+          gh release download "v$OLD" -R "$GITHUB_REPOSITORY" -p "Videorc-$OLD-linux-x64.AppImage" -D "$F"
+          if [ "$MODE" = candidate ]; then
+            id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$DRAFT\")|.assets[]|select(.name|endswith(\".AppImage\"))|.id")
+            gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$F/Videorc-$NEW-linux-x64.AppImage"
+          else gh release download "v$NEW" -R "$GITHUB_REPOSITORY" -p "Videorc-$NEW-linux-x64.AppImage" -D "$F"; fi
+          ls -la "$F"
+      - name: Install a desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends sway grim dbus dbus-user-session ffmpeg fonts-dejavu-core \
+            mesa-vulkan-drivers libvulkan1 libegl1 libgles2 libegl-mesa0 libasound2t64 libfontconfig1 libfreetype6 libwayland-client0 libwayland-cursor0 libwayland-egl1 \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-6 libx11-xcb1 libxi6 libxrandr2 libxinerama1 libxcursor1 libpipewire-0.3-0t64 libglib2.0-0t64
+      - name: Check
+        run: |
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/rt" XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway SWAY_CONF="$RUNNER_TEMP/sway.conf"; mkdir -p -m 700 "$XDG_RUNTIME_DIR"
+          printf 'output * mode 1650x962@60Hz scale 1\noutput * bg #18232d solid_color\nxwayland disable\ndefault_border none\n' > "$SWAY_CONF"
+          dbus-run-session -- bash -euo pipefail -c '
+            WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$SWAY_CONF" > "$RUNNER_TEMP/sway.log" 2>&1 &
+            for i in $(seq 1 60); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.25; done
+            export WAYLAND_DISPLAY=wayland-1 SWAYSOCK="$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock | head -1)"
+            bash scripts/check-0404-linux/check.sh'
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with: { name: linux-check, path: '${{ runner.temp }}/records', retention-days: 14 }
