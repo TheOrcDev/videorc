@@ -64,7 +64,8 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'rainy-window',
       'canyon',
       'cloudbank',
-      'frost'
+      'frost',
+      'sea-villa'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)
     expect(LIVE_BACKGROUND_SETUP.at(-1)?.id).toBe('ghost-fibers')
@@ -75,9 +76,11 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       entry.looks.map((look) => livePosterAssetId(entry.id, look.id))
     )
     // All since plan 194. Line Waves (plan 190) shipped over both limits
-    // (510-570 KB and 42-45 KB) and stays as shipped.
+    // (510-570 KB and 42-45 KB) and stays as shipped. A room's poster is its
+    // sharp 4K still, which the engine draws all the time.
     for (const posterId of posterIds.slice(15)) {
-      expect(statSync(new URL(`${posterId}.webp`, POSTER_DIR)).size).toBeLessThanOrEqual(250_000)
+      const limit = posterId === 'live-sea-villa-daylight' ? 4_000_000 : 250_000
+      expect(statSync(new URL(`${posterId}.webp`, POSTER_DIR)).size).toBeLessThanOrEqual(limit)
       expect(statSync(new URL(`${posterId}.webp`, THUMBNAIL_DIR)).size).toBeLessThanOrEqual(20_000)
     }
   })
