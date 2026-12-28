@@ -28,6 +28,31 @@ pub const GHOST_FIBERS: &str = include_str!("glsl/ghost_fibers.frag");
 /// The vertex shaders of Ghost Fibers' two instanced passes (plan 194 N2).
 pub const GHOST_FIBERS_VERTEX: &str = include_str!("glsl/ghost_fibers.vert");
 
+/// A looped design's file behind the version line, its number of palette stops
+/// and the shared `field_kit.glsl`.
+macro_rules! looped_source {
+    ($stops:literal, $($file:literal),+) => {
+        concat!(
+            "#version 300 es\n#define STOPS ",
+            $stops,
+            "\n",
+            include_str!("glsl/field_kit.glsl"),
+            $(include_str!($file)),+
+        )
+    };
+}
+
+pub const VEILS: &str = looped_source!(5, "glsl/folded_sheet.glsl", "glsl/veils.frag");
+pub const SMOKE: &str = looped_source!(4, "glsl/folded_sheet.glsl", "glsl/smoke.frag");
+pub const TOPOGRAPHY: &str = looped_source!(4, "glsl/topography.frag");
+pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
+// These two keep their colours in rows of their own and never read the palette.
+pub const PIXEL_VALLEY: &str = looped_source!(1, "glsl/dice.glsl", "glsl/pixel_valley.frag");
+pub const RAINY_WINDOW: &str = looped_source!(1, "glsl/dice.glsl", "glsl/rainy_window.frag");
+pub const CANYON: &str = looped_source!(4, "glsl/canyon.frag");
+pub const CLOUDBANK: &str = looped_source!(4, "glsl/cloudbank.frag");
+pub const FROST: &str = looped_source!(5, "glsl/frost.frag");
+
 /// A full-screen triangle; every full-screen pass uses it.
 pub const VERTEX: &str = "#version 300 es
 const vec2 corners[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -50,7 +75,10 @@ void main() {
 ///   → `GhostFibersBright` (level 0) → `GhostFibersDown` ×4 (levels 1–4) →
 ///   `GhostFibersUp` ×4 (levels 3, 2, 1, 0; each adds the matching down
 ///   level, as Plasma's does) → `GhostFibersComposite` (scene and up level 0).
-/// - The rest: one pass.
+/// - Pixel Valley: `PixelValleyField` (one texel per square) →
+///   `PixelValleyComposite`.
+/// - Canyon, Cloudbank and Frost: their list in `steps.rs`.
+/// - The rest, the other looped designs included: one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LivePass {
     SilkField,
@@ -77,6 +105,28 @@ pub enum LivePass {
     GhostFibersDown,
     GhostFibersUp,
     GhostFibersComposite,
+    Veils,
+    Smoke,
+    Topography,
+    DotField,
+    PixelValleyField,
+    PixelValleyComposite,
+    RainyWindow,
+    CanyonFirst,
+    CanyonBounce,
+    CanyonWalls,
+    CanyonShape,
+    Canyon,
+    CloudbankBump,
+    CloudbankMass,
+    CloudbankVolume,
+    CloudbankRoof,
+    CloudbankShape,
+    CloudbankLook,
+    Cloudbank,
+    FrostPaper,
+    FrostFingers,
+    Frost,
 }
 
 /// How a pass's fragments land in its target.
@@ -129,6 +179,25 @@ impl LivePass {
             | Self::GhostFibersDown
             | Self::GhostFibersUp
             | Self::GhostFibersComposite => LiveBackgroundId::GhostFibers,
+            Self::Veils => LiveBackgroundId::Veils,
+            Self::Smoke => LiveBackgroundId::Smoke,
+            Self::Topography => LiveBackgroundId::Topography,
+            Self::DotField => LiveBackgroundId::DotField,
+            Self::PixelValleyField | Self::PixelValleyComposite => LiveBackgroundId::PixelValley,
+            Self::RainyWindow => LiveBackgroundId::RainyWindow,
+            Self::CanyonFirst
+            | Self::CanyonBounce
+            | Self::CanyonWalls
+            | Self::CanyonShape
+            | Self::Canyon => LiveBackgroundId::Canyon,
+            Self::CloudbankBump
+            | Self::CloudbankMass
+            | Self::CloudbankVolume
+            | Self::CloudbankRoof
+            | Self::CloudbankShape
+            | Self::CloudbankLook
+            | Self::Cloudbank => LiveBackgroundId::Cloudbank,
+            Self::FrostPaper | Self::FrostFingers | Self::Frost => LiveBackgroundId::Frost,
         }
     }
 
@@ -136,7 +205,9 @@ impl LivePass {
     #[cfg(test)]
     pub fn key(self) -> &'static str {
         match self {
-            Self::SilkField | Self::BeamsField | Self::FerrofluidField => "field",
+            Self::SilkField | Self::BeamsField | Self::FerrofluidField | Self::PixelValleyField => {
+                "field"
+            }
             Self::PlasmaCoarse => "coarse",
             Self::PlasmaFine => "fine",
             Self::PlasmaDown | Self::GhostFibersDown => "down",
@@ -145,8 +216,32 @@ impl LivePass {
             | Self::PlasmaComposite
             | Self::BeamsComposite
             | Self::DitherComposite
-            | Self::GhostFibersComposite => "composite",
-            Self::SideRays | Self::LiquidChrome | Self::LineWaves | Self::ColorBends => "main",
+            | Self::GhostFibersComposite
+            | Self::PixelValleyComposite => "composite",
+            Self::SideRays
+            | Self::LiquidChrome
+            | Self::LineWaves
+            | Self::ColorBends
+            | Self::Veils
+            | Self::Smoke
+            | Self::Topography
+            | Self::DotField
+            | Self::RainyWindow
+            | Self::Canyon
+            | Self::Cloudbank
+            | Self::Frost => "main",
+            Self::CanyonFirst => "first",
+            Self::CanyonBounce => "bounce",
+            Self::CanyonWalls => "walls",
+            Self::CanyonShape => "shape",
+            Self::CloudbankBump => "bump",
+            Self::CloudbankMass => "mass",
+            Self::CloudbankVolume => "volume",
+            Self::CloudbankRoof => "roof",
+            Self::CloudbankShape => "shape",
+            Self::CloudbankLook => "look",
+            Self::FrostPaper => "paper",
+            Self::FrostFingers => "fingers",
             Self::DitherWave => "wave",
             Self::FerrofluidBound => "bound",
             Self::FerrofluidRender => "render",
@@ -183,7 +278,7 @@ impl LivePass {
 
     fn define(self) -> Option<&'static str> {
         match self {
-            Self::SilkField | Self::BeamsField | Self::FerrofluidField => {
+            Self::SilkField | Self::BeamsField | Self::FerrofluidField | Self::PixelValleyField => {
                 Some("VIDEORC_PASS_FIELD")
             }
             Self::PlasmaCoarse => Some("VIDEORC_PASS_COARSE"),
@@ -195,6 +290,18 @@ impl LivePass {
             Self::GhostFibersDots => Some("VIDEORC_PASS_DOTS"),
             Self::GhostFibersDust => Some("VIDEORC_PASS_DUST"),
             Self::GhostFibersBright => Some("VIDEORC_PASS_BRIGHT"),
+            Self::CanyonFirst => Some("VIDEORC_PASS_FIRST"),
+            Self::CanyonBounce => Some("VIDEORC_PASS_BOUNCE"),
+            Self::CanyonWalls => Some("VIDEORC_PASS_WALLS"),
+            Self::CanyonShape => Some("VIDEORC_PASS_SHAPE"),
+            Self::CloudbankBump => Some("VIDEORC_PASS_BUMP"),
+            Self::CloudbankMass => Some("VIDEORC_PASS_MASS"),
+            Self::CloudbankVolume => Some("VIDEORC_PASS_VOLUME"),
+            Self::CloudbankRoof => Some("VIDEORC_PASS_ROOF"),
+            Self::CloudbankShape => Some("VIDEORC_PASS_SHAPE"),
+            Self::CloudbankLook => Some("VIDEORC_PASS_LOOK"),
+            Self::FrostPaper => Some("VIDEORC_PASS_PAPER"),
+            Self::FrostFingers => Some("VIDEORC_PASS_FINGERS"),
             _ => None,
         }
     }
@@ -230,6 +337,35 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             LivePass::GhostFibersUp,
             LivePass::GhostFibersComposite,
         ],
+        LiveBackgroundId::Veils => &[LivePass::Veils],
+        LiveBackgroundId::Smoke => &[LivePass::Smoke],
+        LiveBackgroundId::Topography => &[LivePass::Topography],
+        LiveBackgroundId::DotField => &[LivePass::DotField],
+        LiveBackgroundId::PixelValley => {
+            &[LivePass::PixelValleyField, LivePass::PixelValleyComposite]
+        }
+        LiveBackgroundId::RainyWindow => &[LivePass::RainyWindow],
+        LiveBackgroundId::Canyon => &[
+            LivePass::CanyonFirst,
+            LivePass::CanyonBounce,
+            LivePass::CanyonWalls,
+            LivePass::CanyonShape,
+            LivePass::Canyon,
+        ],
+        LiveBackgroundId::Cloudbank => &[
+            LivePass::CloudbankBump,
+            LivePass::CloudbankMass,
+            LivePass::CloudbankVolume,
+            LivePass::CloudbankRoof,
+            LivePass::CloudbankShape,
+            LivePass::CloudbankLook,
+            LivePass::Cloudbank,
+        ],
+        LiveBackgroundId::Frost => &[
+            LivePass::FrostPaper,
+            LivePass::FrostFingers,
+            LivePass::Frost,
+        ],
     }
 }
 
@@ -245,6 +381,15 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => DITHER,
         LiveBackgroundId::Ferrofluid => FERROFLUID,
         LiveBackgroundId::GhostFibers => GHOST_FIBERS,
+        LiveBackgroundId::Veils => VEILS,
+        LiveBackgroundId::Smoke => SMOKE,
+        LiveBackgroundId::Topography => TOPOGRAPHY,
+        LiveBackgroundId::DotField => DOT_FIELD,
+        LiveBackgroundId::PixelValley => PIXEL_VALLEY,
+        LiveBackgroundId::RainyWindow => RAINY_WINDOW,
+        LiveBackgroundId::Canyon => CANYON,
+        LiveBackgroundId::Cloudbank => CLOUDBANK,
+        LiveBackgroundId::Frost => FROST,
     }
 }
 
@@ -280,17 +425,57 @@ mod tests {
     use crate::live_background::{ALL_LIVE_BACKGROUNDS, UNIFORM_VEC4_COUNT, looks};
 
     #[test]
-    fn every_source_is_glsl_es_300_with_the_packed_uniforms_and_credit() {
+    fn every_source_is_glsl_es_300_with_the_packed_uniforms() {
         let declaration = format!("uniform vec4 u[{UNIFORM_VEC4_COUNT}];");
         for id in ALL_LIVE_BACKGROUNDS {
             let source = background_source(id);
             assert!(source.starts_with("#version 300 es\n"), "{id:?}");
             assert!(source.contains(&declaration), "{id:?}");
+        }
+        // The first ten come from React Bits and name their author.
+        for id in &ALL_LIVE_BACKGROUNDS[..10] {
+            let source = background_source(*id);
             assert!(source.contains("React Bits by David Haz"), "{id:?}");
         }
         assert!(GHOST_FIBERS_VERTEX.starts_with("#version 300 es\n"));
         assert!(GHOST_FIBERS_VERTEX.contains(&declaration));
         assert!(GHOST_FIBERS_VERTEX.contains("React Bits by David Haz"));
+    }
+
+    /// The looped designs share one helper file, and each that has a palette
+    /// searches exactly as many of its stops as its longest look has.
+    #[test]
+    fn looped_sources_carry_the_kit_once_and_their_own_number_of_stops() {
+        for id in &ALL_LIVE_BACKGROUNDS[10..] {
+            let source = background_source(*id);
+            assert_eq!(source.matches("#version").count(), 1, "{id:?}");
+            // One for each pass, the others cut away by their `#if`.
+            assert_eq!(
+                source.matches("void main()").count(),
+                passes(*id).len(),
+                "{id:?}"
+            );
+            assert_eq!(source.matches("vec3 palette(float at)").count(), 1);
+            if matches!(
+                id,
+                LiveBackgroundId::PixelValley | LiveBackgroundId::RainyWindow
+            ) {
+                assert!(source.contains("#define STOPS 1\n"), "{id:?}");
+                continue;
+            }
+            let stops = looks(*id)
+                .iter()
+                .map(|look| {
+                    let places: Vec<_> = look.statics[8..].iter().map(|row| row[3]).collect();
+                    1 + places.iter().position(|at| *at == 1.0).unwrap()
+                })
+                .max()
+                .unwrap();
+            assert!(
+                source.contains(&format!("#define STOPS {stops}\n")),
+                "{id:?}: {stops}"
+            );
+        }
     }
 
     #[test]

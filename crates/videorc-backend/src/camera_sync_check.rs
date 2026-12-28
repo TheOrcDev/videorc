@@ -476,6 +476,7 @@ mod tests {
                 .collect();
             let frame = AudioFrame {
                 timestamp_micros: 0,
+                captured_within: None,
                 captured_at: start + from + PACKET,
                 sample_rate: RATE,
                 channels: 2,

@@ -448,6 +448,15 @@ mod tests {
             "dither",
             "ferrofluid",
             "ghost-fibers",
+            "veils",
+            "smoke",
+            "topography",
+            "dot-field",
+            "pixel-valley",
+            "rainy-window",
+            "canyon",
+            "cloudbank",
+            "frost",
         ];
         assert_eq!(ALL_LIVE_BACKGROUNDS.len(), expected.len());
         for (id, wire) in ALL_LIVE_BACKGROUNDS.into_iter().zip(expected) {

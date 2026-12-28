@@ -47,7 +47,7 @@ pub fn bundled_background_name(id: &str) -> Option<&'static str> {
 }
 
 /// `LIVE_BACKGROUND_IDS`, in `LIVE_BACKGROUND_DEFAULT_LOOKS`' order.
-pub const LIVE_BACKGROUND_IDS: [&str; 10] = [
+pub const LIVE_BACKGROUND_IDS: [&str; 19] = [
     "silk",
     "side-rays",
     "plasma-wave",
@@ -58,6 +58,15 @@ pub const LIVE_BACKGROUND_IDS: [&str; 10] = [
     "dither",
     "ferrofluid",
     "ghost-fibers",
+    "veils",
+    "smoke",
+    "topography",
+    "dot-field",
+    "pixel-valley",
+    "rainy-window",
+    "canyon",
+    "cloudbank",
+    "frost",
 ];
 
 /// The managed-asset URL root a saved background resolves under.
@@ -76,6 +85,18 @@ fn is_look(text: &str) -> bool {
     matches!(chars.next(), Some('a'..='z'))
         && text.len() <= 32
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// `currentPosterAssetId`: a stored asset id, or its stand-in when it names a
+/// look of Horizon, which shipped in 0.40.3 only. A scene that has one keeps
+/// its other settings and never notices.
+pub fn current_poster_asset_id(asset_id: &str) -> &str {
+    match asset_id {
+        "live-horizon-silver-line" => "live-smoke-wisps",
+        "live-horizon-orbit" => "live-veils-cold-veil",
+        "live-horizon-coal-edge" => "live-veils-ember",
+        _ => asset_id,
+    }
 }
 
 /// `parseLivePosterAssetId`: `live-<id>-<look>` split back into its
@@ -183,6 +204,7 @@ pub fn normalize_saved_background(raw: Option<&Value>) -> Result<Option<Value>, 
     }
     let asset_id = string(get(raw, "assetId"))
         .filter(|id| is_asset_id(id))
+        .map(current_poster_asset_id)
         .ok_or("Invalid background identity")?;
     let live = parse_live_poster_asset_id(asset_id);
     let builtin = bundled_file(asset_id).is_some() || live.is_some();
@@ -346,6 +368,42 @@ mod tests {
             Some(("side-rays", "sunbeam".to_string()))
         );
         assert_eq!(parse_live_poster_asset_id("live-nope-x"), None);
+    }
+
+    #[test]
+    fn a_scene_saved_with_horizon_moves_to_that_looks_stand_in() {
+        for (look, id, stand_in) in [
+            ("silver-line", "smoke", "wisps"),
+            ("orbit", "veils", "cold-veil"),
+            ("coal-edge", "veils", "ember"),
+        ] {
+            let saved = |id: &str, look: &str| {
+                json!({
+                    "assetId": format!("live-{id}-{look}"),
+                    "fit": "fill",
+                    "scale": 120,
+                    "offsetX": 5,
+                    "offsetY": 0,
+                    "blurPx": 0,
+                    "dimPercent": 35,
+                    "saturationPercent": 100,
+                    "vignettePercent": 10,
+                    "visibilityPercent": 30,
+                    "live": {"id": id, "look": look, "motion": "normal"},
+                })
+            };
+            let moved = normalize_saved_background(Some(&saved("horizon", look)))
+                .unwrap()
+                .unwrap();
+            assert!(crate::studio::js_value::canonical_eq(
+                &moved,
+                &saved(id, stand_in)
+            ));
+            assert_eq!(
+                resolve_saved_background(Some(&saved("horizon", look))).unwrap()["managedAssetPath"],
+                format!("videorc-asset://background/live-{id}-{stand_in}.webp")
+            );
+        }
     }
 
     #[test]

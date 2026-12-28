@@ -12,10 +12,11 @@
  * `drawArraysInstanced` of a triangle strip from the pass's own vertex shader,
  * blended additively into a cleared scene; the new scratch is Beams'
  * mipmapped half-float field, Dither's cell field (fetched by texel),
- * Ferrofluid's grid and bound, and Ghost Fibers' scene and bloom chain.
+ * Ferrofluid's grid and bound, Ghost Fibers' scene and bloom chain, and Pixel
+ * Valley's landscape, one texel for each of its squares.
  *
- * The shaders are ported from React Bits by David Haz (https://reactbits.dev)
- * and used in Videorc with the author's permission.
+ * Silk to Ghost Fibers are ported from React Bits by David Haz
+ * (https://reactbits.dev) and used in Videorc with the author's permission.
  *
  * Usage:
  *   const runner = VideorcLiveBackground.create(gl, renderJson)
@@ -46,7 +47,7 @@
     )
   }
 
-  /** The backgrounds this runner draws: all ten since plan 194 S5. */
+  /** The backgrounds this runner draws. */
   var RUNNABLE = {
     silk: true,
     'side-rays': true,
@@ -57,7 +58,16 @@
     'color-bends': true,
     dither: true,
     ferrofluid: true,
-    'ghost-fibers': true
+    'ghost-fibers': true,
+    veils: true,
+    smoke: true,
+    topography: true,
+    'dot-field': true,
+    'pixel-valley': true,
+    'rainy-window': true,
+    canyon: true,
+    cloudbank: true,
+    frost: true
   }
 
   function roundHalfUp(value) {
@@ -69,10 +79,13 @@
     var background = findBackground(render, id)
     var width = Math.max(1, output[0])
     var height = Math.max(1, output[1])
-    var maxShortSide = id === 'ferrofluid' ? render.ferrofluidMaxShortSide : render.softMaxShortSide
-    var scale =
-      background && background.soft ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
-    if (level === 'half') scale *= 0.5
+    // null draws at full size.
+    var maxShortSide = background && background.maxShortSide
+    var scale = maxShortSide ? Math.min(maxShortSide / Math.min(width, height), 1) : 1
+    if (level === 'half') {
+      var shortest = ((background && background.minHalfShortSide) || 0) / Math.min(width, height)
+      scale = Math.max(scale * 0.5, Math.min(shortest, scale))
+    }
     return [Math.max(16, roundHalfUp(width * scale)), Math.max(16, roundHalfUp(height * scale))]
   }
 
@@ -121,6 +134,15 @@
     return [
       Math.max(1, Math.ceil(Math.max(1, view[0]) / cell)),
       Math.max(1, Math.ceil(Math.max(1, view[1]) / cell))
+    ]
+  }
+
+  /** Mirrors `sizes::pixel_valley_field_size`: 120 squares on the short side. */
+  function pixelValleyFieldSize(view) {
+    var shortest = Math.max(1, Math.min(view[0], view[1]))
+    return [
+      Math.ceil((Math.max(1, view[0]) * 120) / shortest),
+      Math.ceil((Math.max(1, view[1]) * 120) / shortest)
     ]
   }
 
@@ -208,12 +230,19 @@
     throw new Error('live background ' + background.id + ' has no pass ' + key)
   }
 
+  /** Mirrors `looks::wrapped_phase`: a looping look's phase stays inside its loop. */
+  function wrappedPhase(look, phase) {
+    if (!look.period) return phase
+    var wrapped = phase - Math.floor(phase / look.period) * look.period
+    return wrapped < look.period ? wrapped : 0
+  }
+
   /** Mirrors `looks::uniforms`: two shared vec4s then the look's statics, flattened. */
   function packUniforms(look, target, view, phase, dim) {
     var out = new Float32Array(8 + look.statics.length * 4)
     out[0] = target[0]
     out[1] = target[1]
-    out[2] = phase
+    out[2] = wrappedPhase(look, phase)
     out[3] = Math.max(1, Math.min(view[0], view[1])) / 1080
     out[4] = view[0]
     out[5] = view[1]
@@ -231,6 +260,8 @@
     var programs = {}
     var targets = {}
     var programsCompiled = 0
+    /** What the kept steps were drawn for (`steps.rs`). */
+    var keptFor = null
     var vao = gl.createVertexArray()
     var floatTargets = Boolean(gl.getExtension('EXT_color_buffer_float'))
 
@@ -342,16 +373,14 @@
       gl.viewport(0, 0, size[0], size[1])
       gl.useProgram(entry.program)
       gl.uniform4fv(entry.u, uniforms)
-      if (t0) {
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, t0.texture)
-        gl.uniform1i(entry.t0, 0)
-      }
-      if (t1) {
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, t1.texture)
-        gl.uniform1i(entry.t1, 1)
-      }
+      // A unit this pass doesn't read is emptied: it could still hold the
+      // picture the pass draws into.
+      gl.activeTexture(gl.TEXTURE0)
+      gl.bindTexture(gl.TEXTURE_2D, t0 ? t0.texture : null)
+      if (t0) gl.uniform1i(entry.t0, 0)
+      gl.activeTexture(gl.TEXTURE1)
+      gl.bindTexture(gl.TEXTURE_2D, t1 ? t1.texture : null)
+      if (t1) gl.uniform1i(entry.t1, 1)
       if (!geometry) {
         gl.drawArrays(gl.TRIANGLES, 0, 3)
         return
@@ -509,6 +538,22 @@
           packUniforms(look, view, view, phase, dim),
           wave
         )
+      } else if (background.id === 'pixel-valley') {
+        var squares = pixelValleyFieldSize(view)
+        var valley = target('valley-field', squares, 'byte')
+        pass(
+          program(key + 'field', shaders.field),
+          valley,
+          squares,
+          packUniforms(look, squares, view, phase, dim)
+        )
+        pass(
+          program(key + 'composite', shaders.composite),
+          frame,
+          view,
+          packUniforms(look, view, view, phase, dim),
+          valley
+        )
       } else if (background.id === 'ferrofluid') {
         var grid = ferrofluidGrid(render, look, view)
         var state = target('ferrofluid-field', grid.size, 'float')
@@ -593,6 +638,8 @@
           scene,
           risen[0]
         )
+      } else if (background.plan) {
+        drawSteps(background, look, frame, view, phase, dim)
       } else {
         pass(
           program(key + 'main', shaders.main),
@@ -611,6 +658,56 @@
       }
     }
 
+    /** Mirrors `StepSize::of`. */
+    function stepSize(size, view) {
+      if (size === 'view') return view
+      if (size === 'quarter') {
+        return [Math.max(1, roundHalfUp(view[0] / 4)), Math.max(1, roundHalfUp(view[1] / 4))]
+      }
+      return size
+    }
+
+    /**
+     * A background that is a list of steps: each into a half-float target of
+     * its own, the kept ones only with the first frame of a look and size.
+     */
+    function drawSteps(background, look, frame, view, phase, dim) {
+      var plan = background.plan
+      var wanted = [background.id, look.id, view[0], view[1]].join(' ')
+      var fresh = keptFor !== wanted
+      // Nothing counts as kept until every step is drawn: if one fails, the
+      // pictures made so far belong to no look and size.
+      if (fresh) keptFor = null
+      var drawn = []
+      plan.steps.forEach(function (step, index) {
+        var size = stepSize(step.size, view)
+        var key = background.id + '-step-' + index
+        if (!targets[key]) {
+          fresh = true
+          keptFor = null
+        }
+        drawn.push(target(key, size, 'float'))
+        if (step.kept && !fresh) return
+        pass(
+          program(background.id + ':' + step.pass, background.shaders[step.pass]),
+          drawn[index],
+          size,
+          packUniforms(look, size, view, phase, dim),
+          drawn[step.reads[0]],
+          drawn[step.reads[1]]
+        )
+      })
+      keptFor = wanted
+      pass(
+        program(background.id + ':' + plan.last, background.shaders[plan.last]),
+        frame,
+        view,
+        packUniforms(look, view, view, phase, dim),
+        drawn[plan.reads[0]],
+        drawn[plan.reads[1]]
+      )
+    }
+
     /** Drop scratch targets another background used (keeps the active one's). */
     function releaseExcept(id) {
       Object.keys(targets).forEach(function (name) {
@@ -620,14 +717,17 @@
           (id === 'plasma-wave' && name.indexOf('plasma-') === 0) ||
           (id === 'beams' && name.indexOf('beams-') === 0) ||
           (id === 'dither' && name.indexOf('dither-') === 0) ||
+          (id === 'pixel-valley' && name.indexOf('valley-') === 0) ||
           (id === 'ferrofluid' && name.indexOf('ferrofluid-') === 0) ||
-          (id === 'ghost-fibers' && name.indexOf('ghost-') === 0)
+          (id === 'ghost-fibers' && name.indexOf('ghost-') === 0) ||
+          name.indexOf(id + '-step-') === 0
         if (!keep) releaseTarget(name)
       })
     }
 
     function dispose() {
       Object.keys(targets).forEach(releaseTarget)
+      keptFor = null
       Object.keys(programs).forEach(function (name) {
         gl.deleteProgram(programs[name].program)
       })
@@ -658,6 +758,7 @@
     beamsFieldSize: beamsFieldSize,
     ditherCell: ditherCell,
     ditherFieldSize: ditherFieldSize,
+    pixelValleyFieldSize: pixelValleyFieldSize,
     ferrofluidGrid: ferrofluidGrid,
     ghostFibersBloomSizes: ghostFibersBloomSizes,
     packUniforms: packUniforms,

@@ -408,7 +408,8 @@ pub(super) fn live_background_style_popover(
                         );
                     });
                 });
-            for (value, label) in live_background_looks(live_id) {
+            let looks = live_background_looks(live_id);
+            for (value, label) in looks {
                 look_select = look_select.option(*value, *label);
             }
 
@@ -441,14 +442,17 @@ pub(super) fn live_background_style_popover(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(Label::new(assets::LIVE_LOOK))
-                        .child(look_select),
-                )
+                // A single look leaves nothing to choose.
+                .when(looks.len() > 1, |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(Label::new(assets::LIVE_LOOK))
+                            .child(look_select),
+                    )
+                })
                 .child(
                     div()
                         .flex()

@@ -134,8 +134,9 @@ describe('S14 scene background vectors (mirrored in the web program)', () => {
     expect(sha('live-background-webgl.js')).toBe(fixture.runner.webglJsSha256)
     expect(sha('live-background-clock.js')).toBe(fixture.runner.clockJsSha256)
   })
-  it('names every catalogue background', () => {
-    expect(catalog.backgrounds.map((entry) => entry.id)).toEqual([...LIVE_BACKGROUND_IDS])
+  it('names only catalogue backgrounds, in catalogue order', () => {
+    const ids = catalog.backgrounds.map((entry) => entry.id)
+    expect(ids.slice(0, LIVE_BACKGROUND_IDS.length)).toEqual([...LIVE_BACKGROUND_IDS])
   })
   it('is not production qualified', () => {
     expect(CLOUD_BACKGROUND_PRODUCTION_QUALIFIED).toBe(false)

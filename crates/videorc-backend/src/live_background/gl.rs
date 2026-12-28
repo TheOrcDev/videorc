@@ -43,8 +43,9 @@ use super::looks::{LiveLook, UNIFORM_VEC4_COUNT, Uniforms, ferrofluid_look_camer
 use super::runtime::{CpuLiveFrame, LiveBackgroundBoard, LiveBackgroundFrameInput};
 use super::sizes::{
     beams_field_size, dither_field_size, ferrofluid_grid, ghost_fibers_bloom_sizes, internal_size,
-    plasma_sizes, silk_field_size,
+    pixel_valley_field_size, plasma_sizes, silk_field_size,
 };
+use super::steps::{StepPlan, step_plan};
 use crate::linux_vaapi::{ProbeQuarantine, QuarantineEntry, RenderNodeCandidate};
 use crate::protocol::{
     LiveBackgroundId, LiveBackgroundRendering, LiveBackgroundStatus, LiveBackgroundStillReason,
@@ -371,7 +372,7 @@ impl Drop for LiveBackgroundGlRenderer {
     }
 }
 
-/// The backgrounds this renderer can draw: all ten since plan 194 S5 (the
+/// The backgrounds this renderer can draw: every one since plan 194 S5 (the
 /// GLSL runs as it is; the scratch and the instanced pass are here).
 pub fn ported(_id: LiveBackgroundId) -> bool {
     true
@@ -903,7 +904,7 @@ struct TargetKind {
 }
 
 impl TargetKind {
-    /// The live frame, the pack target.
+    /// The live frame, the pack target, Pixel Valley's landscape.
     const BYTE: Self = Self {
         float: false,
         mipmapped: false,
@@ -957,6 +958,8 @@ struct GlState {
     readback: Option<(glow::Buffer, usize)>,
     float_targets: bool,
     target_id: Option<LiveBackgroundId>,
+    /// The look and the size the kept steps were drawn for (`steps`).
+    kept_for: Option<(&'static str, (u32, u32))>,
 }
 
 impl GlState {
@@ -974,6 +977,7 @@ impl GlState {
             readback: None,
             float_targets,
             target_id: None,
+            kept_for: None,
         })
     }
 
@@ -1150,15 +1154,20 @@ impl GlState {
             gl.viewport(0, 0, target.size.0 as i32, target.size.1 as i32);
             gl.use_program(Some(program));
             gl.uniform_4_f32_slice(u.as_ref(), &flat);
-            if let Some(name) = t0 {
-                gl.active_texture(glow::TEXTURE0);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.targets[name].texture));
-                gl.uniform_1_i32(l0.as_ref(), 0);
-            }
-            if let Some(name) = t1 {
-                gl.active_texture(glow::TEXTURE1);
-                gl.bind_texture(glow::TEXTURE_2D, Some(self.targets[name].texture));
-                gl.uniform_1_i32(l1.as_ref(), 1);
+            // A unit this pass doesn't read is emptied: it could still hold
+            // the picture the pass draws into.
+            for (unit, name, location) in [
+                (glow::TEXTURE0, t0, l0.as_ref()),
+                (glow::TEXTURE1, t1, l1.as_ref()),
+            ] {
+                gl.active_texture(unit);
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    name.map(|name| self.targets[name].texture),
+                );
+                if name.is_some() {
+                    gl.uniform_1_i32(location, (unit - glow::TEXTURE0) as i32);
+                }
             }
             if clears {
                 gl.clear_color(0.0, 0.0, 0.0, 0.0);
@@ -1186,6 +1195,59 @@ impl GlState {
             }
         }
         Ok(())
+    }
+
+    /// A background that is a list of steps: the kept ones only with the
+    /// first frame of a look and size.
+    unsafe fn steps(
+        &mut self,
+        gl: &glow::Context,
+        request: &Request,
+        plan: &StepPlan,
+    ) -> Result<(), Failure> {
+        const NAMES: [&str; 6] = ["step-0", "step-1", "step-2", "step-3", "step-4", "step-5"];
+        let (id, look, view) = (request.id, request.look, request.view);
+        let packed = |target: (u32, u32)| uniforms(look, target, view, request.phase, request.dim);
+        let fresh = self.kept_for != Some((look.id, view));
+        if fresh {
+            // Nothing counts as kept until every step is drawn: if one fails,
+            // the pictures made so far belong to no look and size.
+            self.kept_for = None;
+        }
+        for (step, name) in plan.steps.iter().zip(NAMES) {
+            let size = step.size.of(view);
+            unsafe { self.target(gl, name, size, TargetKind::FLOAT, id) }?;
+            if step.kept && !fresh {
+                continue;
+            }
+            let read = |index: usize| step.reads.get(index).map(|from| NAMES[*from]);
+            unsafe {
+                self.pass(
+                    gl,
+                    ProgramKey::Pass(step.pass),
+                    PassKind::FullScreen,
+                    id,
+                    name,
+                    &packed(size),
+                    read(0),
+                    read(1),
+                )
+            }?;
+        }
+        self.kept_for = Some((look.id, view));
+        let read = |index: usize| plan.reads.get(index).map(|from| NAMES[*from]);
+        unsafe {
+            self.pass(
+                gl,
+                ProgramKey::Pass(plan.last),
+                PassKind::FullScreen,
+                id,
+                "frame",
+                &packed(view),
+                read(0),
+                read(1),
+            )
+        }
     }
 
     /// Render one live frame and read it back as top-down BGRA.
@@ -1222,6 +1284,7 @@ impl GlState {
                 }
             }
             self.target_id = Some(id);
+            self.kept_for = None;
         }
         // Programs first: a background whose shader won't build allocates
         // nothing.
@@ -1401,6 +1464,32 @@ impl GlState {
                     None,
                 )?;
             },
+            LiveBackgroundId::PixelValley => unsafe {
+                let squares = pixel_valley_field_size(view);
+                self.target(gl, "valley-field", squares, TargetKind::BYTE, id)?;
+                let field = ProgramKey::Pass(LivePass::PixelValleyField);
+                self.pass(
+                    gl,
+                    field,
+                    FULL,
+                    id,
+                    "valley-field",
+                    &packed(squares),
+                    None,
+                    None,
+                )?;
+                let composite = ProgramKey::Pass(LivePass::PixelValleyComposite);
+                self.pass(
+                    gl,
+                    composite,
+                    FULL,
+                    id,
+                    "frame",
+                    &packed(view),
+                    Some("valley-field"),
+                    None,
+                )?;
+            },
             LiveBackgroundId::Ferrofluid => unsafe {
                 let grid = ferrofluid_grid(&ferrofluid_look_camera(look), view);
                 self.target(gl, "ferrofluid-field", grid.size, TargetKind::FLOAT, id)?;
@@ -1544,9 +1633,12 @@ impl GlState {
                     Some(UP[0]),
                 )?;
             },
-            _ => unsafe {
-                let pass = ProgramKey::Pass(passes(id)[0]);
-                self.pass(gl, pass, FULL, id, "frame", &packed(view), None, None)?;
+            _ => match step_plan(id) {
+                Some(plan) => unsafe { self.steps(gl, request, plan) }?,
+                None => unsafe {
+                    let pass = ProgramKey::Pass(passes(id)[0]);
+                    self.pass(gl, pass, FULL, id, "frame", &packed(view), None, None)?;
+                },
             },
         }
         unsafe {
@@ -1946,7 +2038,7 @@ mod tests {
         assert_eq!(vertex_source(LivePass::GhostFibersBright), VERTEX);
     }
 
-    /// The GLSL of all ten backgrounds through real GLES against the golden
+    /// The GLSL of every background through real GLES against the golden
     /// grids, when this host has EGL (Linux CI may only have Mesa's llvmpipe:
     /// `VIDEORC_LIVE_BACKGROUND_GL_ALLOW_SOFTWARE=1`). Skips otherwise.
     #[cfg(target_os = "linux")]
@@ -2003,6 +2095,106 @@ mod tests {
         }
         unsafe { state.destroy(gl) };
         assert!(failures.is_empty(), "golden grids off: {failures:?}");
+    }
+
+    /// The Linux twin of `metal.rs`'s `live_frame_gpu_times`: what one frame
+    /// of every look costs this chip, and how long the engine waits for it
+    /// with its read-back. It only prints. Compare looks inside one run, on a
+    /// chip nothing else uses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "a measurement for a real, quiet graphics chip"]
+    fn live_frame_chip_times() {
+        let node = pick_node().expect("a render node");
+        let context = HeadlessGlesContext::open(&node.path).expect("a GLES context");
+        let gl = &context.gl;
+        let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+        let timed = gl
+            .supported_extensions()
+            .contains("GL_EXT_disjoint_timer_query");
+        eprintln!("chip times on {renderer}, timer query: {timed}");
+        let mut state = unsafe { GlState::new(gl) }.expect("GL state");
+        let query = unsafe { gl.create_query() }.expect("a query");
+        let median = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            times.get(times.len() / 2).copied().unwrap_or(f64::NAN)
+        };
+        let cases: Vec<_> = super::super::looks::ALL_LIVE_BACKGROUNDS
+            .into_iter()
+            .flat_map(|id| {
+                super::super::looks::looks(id)
+                    .iter()
+                    .map(move |look| (id, look))
+            })
+            .flat_map(|(id, look)| {
+                [
+                    ((1920_u32, 1080_u32), GuardLevel::Full),
+                    ((3840, 2160), GuardLevel::Full),
+                    ((1920, 1080), GuardLevel::Half),
+                ]
+                .map(|(output, level)| (id, look, output, level))
+            })
+            .collect();
+        // Every look in turn, several times over: a load that passes hits a
+        // few readings of each and not all of one.
+        let mut times = vec![(Vec::new(), Vec::new()); cases.len()];
+        for round in 0..5_u32 {
+            for ((id, look, output, level), (chip, wait)) in cases.iter().zip(&mut times) {
+                let view = internal_size(*id, *output, *level);
+                let mut spare = None;
+                for frame in 0..10_u32 {
+                    let seconds = f64::from(round * 10 + frame) / 30.0;
+                    let request = Request {
+                        id: *id,
+                        look,
+                        phase: look.poster_phase + seconds * look.rate,
+                        dim: 0.0,
+                        view,
+                        rendering: LiveBackgroundRendering::Shader,
+                    };
+                    let started = std::time::Instant::now();
+                    if timed {
+                        unsafe { gl.begin_query(glow::TIME_ELAPSED, query) };
+                    }
+                    let drawn = unsafe { state.render(gl, &request, spare.take()) };
+                    if timed {
+                        unsafe { gl.end_query(glow::TIME_ELAPSED) };
+                    }
+                    let waited = started.elapsed().as_secs_f64() * 1000.0;
+                    let Ok(bytes) = drawn else {
+                        panic!("{id:?} {} does not render", look.id);
+                    };
+                    spare = Some(bytes);
+                    let nanoseconds = if timed {
+                        unsafe { gl.get_query_parameter_u32(query, glow::QUERY_RESULT) }
+                    } else {
+                        0
+                    };
+                    // The first frames build programs and textures.
+                    if frame >= 2 {
+                        wait.push(waited);
+                        chip.push(f64::from(nanoseconds) / 1e6);
+                    }
+                }
+            }
+        }
+        for ((id, look, output, level), (chip, wait)) in cases.iter().zip(times) {
+            let view = internal_size(*id, *output, *level);
+            eprintln!(
+                "chip time {id:?}/{} at {}x{} {level:?} (renders {}x{}): median {:.2} ms, with read-back {:.2} ms",
+                look.id,
+                output.0,
+                output.1,
+                view.0,
+                view.1,
+                median(chip),
+                median(wait),
+            );
+        }
+        unsafe {
+            gl.delete_query(query);
+            state.destroy(gl);
+        }
     }
 
     /// The (mean, max cell) bound every golden frame stays inside, in 0–255

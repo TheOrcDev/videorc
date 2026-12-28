@@ -109,7 +109,7 @@ pub fn ensure_toast_identity(app_id: &str) {
 /// values go as they are read (`videorc_updater::windows_install`).
 pub fn take_failed_update(
     current: &str,
-) -> Option<videorc_app_core::updater::rules::windows_install::FailedUpdate> {
+) -> Option<videorc_app_core::updater::rules::kept::FailedUpdate> {
     use videorc_app_core::updater::rules::windows_install::{
         INSTALL_REG_KEY, UPDATE_FAILURE_CODE_VALUE, UPDATE_FAILURE_VERSION_VALUE, failed_update,
     };

@@ -197,6 +197,8 @@ export async function startFakeCaptionService({
       const text = hasSpeech ? (scripted?.text ?? chunkText) : ''
       if (scripted?.delayMs > 0)
         await new Promise((resolveDelay) => setTimeout(resolveDelay, scripted.delayMs))
+      // A test that must do something first holds the answer with a promise.
+      await scripted?.heldUntil
       return json(res, 200, {
         chunkSeconds: 3,
         latencyMs: 5,

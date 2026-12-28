@@ -26,7 +26,8 @@ pub const BACKGROUND_ASSET_MAX_SIDE: i64 = 2560;
 /// `BACKGROUND_DIM_MAX`.
 pub const BACKGROUND_DIM_MAX: f64 = 0.8;
 
-/// `LIVE_BACKGROUND_IDS`.
+/// `LIVE_BACKGROUND_IDS`: the live backgrounds the room page can draw. Not the
+/// app's whole catalogue: the page refuses a scene with any other id.
 pub const LIVE_BACKGROUND_IDS: [&str; 10] = [
     "silk",
     "side-rays",

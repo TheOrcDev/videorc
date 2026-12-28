@@ -42,6 +42,7 @@ and nothing is downloaded.
 | `signature` | Whether a bundle is signed by Videorc's team for Videorc's bundle id | new; `codesign` does the checking | macOS |
 | `macos_install` | Whether this copy can be replaced where it is; unpacking; the unpacked app's version; the staging folder; the swap and its way back | new; Squirrel.Mac does this for Electron | macOS |
 | `macos_apply` | The helper's run once the app has quit: wait, check again, swap, open | new | macOS |
+| `kept` | An update that did not install: why, and what the next launch says about it | new; the installer (Windows) or the helper (macOS) leaves the reason | rules: all |
 | `windows_pilot` | Who may read the Windows pilot feed, and when it is asked | `windows-pilot-update.ts`, with its tests | rules: all |
 | `windows_signature` | Whether an installer is signed by Videorc's publisher | `updater-signature.ts`, with its tests | rules: all; the PowerShell run: Windows |
 | `linux_notice` | Linux never updates itself; it reads the public changelog | `linux-update-notice.ts`, with its tests | all |
@@ -83,7 +84,12 @@ and nothing is downloaded.
    (`macos_install::swap_bundle`, with its way back) and opens it after
    Restart & install. What it did is written to
    `<data>/updater/last-install.log`, which the next launch moves into the
-   updater's log.
+   updater's log. When the update was not installed, the helper also leaves
+   the reason in `<data>/updater/last-install-failed.json`, before it opens
+   the old version again: the next launch removes the file and says so once,
+   behind the bell, with Try again (`kept.rs`, as on Windows). Nothing is
+   left when the version in place is not older, or when the old app could not
+   be put back (no app is there to say it).
 
 ### Linux
 

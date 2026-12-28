@@ -403,10 +403,21 @@ mod tests {
     fn preview_handover_header_reader_never_sees_a_half_written_frame() {
         let header = std::sync::Arc::new(HandoverHeader::default());
         header.initialize(HandoverRouteCode::CompositionSurface);
+        // The writer goes on until the reader has had its turn: on a busy machine
+        // it could be done before the reader looked once. The limit is for a
+        // reader that failed.
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let writer = {
             let header = std::sync::Arc::clone(&header);
+            let seen = std::sync::Arc::clone(&seen);
             std::thread::spawn(move || {
-                for sequence in 1..=20_000_u64 {
+                let started = std::time::Instant::now();
+                let mut sequence = 0_u64;
+                while sequence < 20_000
+                    || (!seen.load(Ordering::Relaxed)
+                        && started.elapsed() < std::time::Duration::from_secs(20))
+                {
+                    sequence += 1;
                     header.publish_frame(HandoverFrame {
                         media_sequence: sequence,
                         scene_revision: Some(sequence),
@@ -416,9 +427,9 @@ mod tests {
                         slot: None,
                     });
                 }
+                sequence
             })
         };
-        let mut consistent = 0;
         while !writer.is_finished() {
             if let Some(snapshot) = header.read() {
                 let frame = snapshot.frame;
@@ -427,13 +438,13 @@ mod tests {
                     assert_eq!(frame.published_qpc, frame.media_sequence);
                     assert_eq!(u64::from(frame.width), frame.media_sequence);
                     assert_eq!(snapshot.frames_published, frame.media_sequence);
+                    seen.store(true, Ordering::Relaxed);
                 }
-                consistent += 1;
             }
         }
-        writer.join().unwrap();
-        assert!(consistent > 0);
-        assert_eq!(header.read().unwrap().frames_published, 20_000);
+        let written = writer.join().unwrap();
+        assert!(seen.load(Ordering::Relaxed), "the reader never saw a frame");
+        assert_eq!(header.read().unwrap().frames_published, written);
     }
 
     #[test]

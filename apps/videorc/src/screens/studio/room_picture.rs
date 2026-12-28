@@ -15,7 +15,7 @@ use videorc_app_core::cloud_scene::types::BackgroundMime;
 use videorc_app_core::studio::js_value::{get, string};
 use videorc_app_core::studio::room_background::{
     BACKGROUND_ASSET_MAX_BYTES, managed_background_file_name, managed_background_roots,
-    picture_size, resolve_managed_background_file,
+    picture_size, resolve_managed_background_file, room_draws_live,
 };
 
 /// Electron's quality ladder for `canvas.convertToBlob` (0.9 → 0.55).
@@ -27,13 +27,14 @@ pub fn bundled_background_dir() -> PathBuf {
     videorc_app_core::bundled::current().backgrounds.clone()
 }
 
-/// Load and encode the working background's managed picture, or `None` when
-/// it is live / has no managed path (prepare handles those).
+/// Load and encode the working background's managed picture (for a live
+/// background the room page can't draw, its still), or `None` when the page
+/// draws it live.
 pub fn encode_working_background_picture(
     background: &Value,
     user_data_dir: &Path,
 ) -> Result<Option<EncodedRoomPicture>, String> {
-    if get(Some(background), "live").is_some() {
+    if room_draws_live(background) {
         return Ok(None);
     }
     let path = string(get(Some(background), "managedAssetPath"))
@@ -174,6 +175,44 @@ mod tests {
         assert!(encoded.bytes.len() <= BACKGROUND_ASSET_MAX_BYTES);
         assert_eq!(encoded.width, 32);
         assert_eq!(encoded.height, 24);
+    }
+
+    /// The room page draws only the live backgrounds it knows; any other goes as
+    /// its still, so the page never gets an id it would refuse.
+    #[test]
+    fn a_live_background_the_room_cannot_draw_goes_as_its_still() {
+        let nowhere = Path::new("/nonexistent-videorc-user-data");
+        let live = |id: &str, look: &str| {
+            serde_json::json!({
+                "assetId": format!("live-{id}-{look}"),
+                "managedAssetPath": format!("videorc-asset://background/live-{id}-{look}.webp"),
+                "live": { "id": id, "look": look, "motion": "calm" },
+            })
+        };
+        assert!(
+            encode_working_background_picture(&live("silk", "satin"), nowhere)
+                .expect("the page draws it")
+                .is_none()
+        );
+        let background = live("veils", "cold-veil");
+        let still = encode_working_background_picture(&background, nowhere)
+            .expect("the still is bundled")
+            .expect("a picture");
+        assert_eq!((still.width, still.height), (1672, 941));
+        let (prepared, memory) =
+            videorc_app_core::studio::room_background::prepare_room_background(
+                &background_with_encoded(&background, &still),
+                1_800_000_000_000,
+                None,
+                Some(&still.bytes),
+            )
+            .expect("prepared");
+        assert!(matches!(
+            prepared.background,
+            videorc_app_core::cloud_scene::types::SceneBackground::Picture { .. }
+        ));
+        assert_eq!(prepared.asset.expect("its bytes").bytes, still.bytes);
+        assert!(memory.is_none());
     }
 
     #[test]

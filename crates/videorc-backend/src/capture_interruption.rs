@@ -99,6 +99,17 @@ impl CaptureInterruptionCoordinator {
         matches!(inner.state, CaptureAdmissionState::Idle)
     }
 
+    /// A start holds the admission and has not committed or given it back.
+    /// A start that was dropped after its FFmpeg was spawned gives it back
+    /// from a task of its own, once that process is gone.
+    pub fn session_is_starting(&self) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(inner.state, CaptureAdmissionState::SessionStarting { .. })
+    }
+
     /// A committed capture has not published its terminal status yet: true
     /// from a session's commit until `capture_finished`. With the recording
     /// slot already empty it means a finished capture is still finalizing.

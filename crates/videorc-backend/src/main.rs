@@ -95,6 +95,7 @@ mod cohost_greetings;
 mod cohost_library;
 mod cohost_throttle;
 mod color;
+mod command_clock;
 mod comment_highlight;
 mod comments_history;
 mod community;
@@ -221,6 +222,7 @@ mod live_render;
 mod live_scene;
 mod live_source_switch;
 mod live_status;
+mod machine_facts;
 mod marker_voice;
 mod metal_compositor;
 mod metrics_journal;
@@ -254,6 +256,7 @@ mod playback;
 mod playback_avf;
 mod playback_cpu_ring;
 mod posters;
+mod power_throttling;
 mod preflight;
 mod preview_bmp;
 mod preview_buddy_layer;
@@ -481,6 +484,7 @@ use crate::backend_authority::{
     BackendBootstrap, BackendRole, authenticate_backend_token, authorize_backend_method,
     resolve_trusted_ffmpeg_path, scrub_untrusted_ffmpeg_paths,
 };
+use crate::command_clock::CommandWork;
 use crate::ffmpeg::{default_ffmpeg_path, resolve_ffmpeg_path_ref};
 use crate::oauth::{OAuthCompleteParams, OAuthStartParams, OAuthStartProviderParams};
 use crate::preflight::GoLivePreflightParams;
@@ -713,6 +717,9 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
         // The support bundle's capture lines (plan 213 F3).
         .with(capture_log::layer())
         .init();
+    // A take is work the user watches: full CPU speed while hidden (#3113).
+    // After the log is up, so a refusal is in it; before any child starts.
+    let _ = power_throttling::opt_out_current_process();
     // Must run before any capture/encoder/audio thread joins the MTA: keeps
     // COM from unloading GraphicsCapture.dll (and the rest of the WinRT
     // stack) under a live capture-internal thread when the last worker
@@ -5794,16 +5801,19 @@ async fn probe_websocket_mutation_executor(executor: &WebSocketMutationExecutor)
 ///
 /// The returned completion owner belongs to the handler task. Its budget
 /// starts at arm time, including delayed watchdog scheduling or executor
-/// admission. Completion records the terminal time and synchronously latches
-/// an overdue outcome before notifying the watchdog. The watchdog preserves an
-/// on-time outcome even if it observes completion after the budget expired.
+/// admission, and stands still while the database is busy (`command_clock`):
+/// a slow disk is not a wedged command. Completion records the terminal time
+/// and synchronously latches an overdue outcome before notifying the
+/// watchdog. The watchdog preserves an on-time outcome even if it observes
+/// completion after the budget expired.
 /// Timeout or an unexpectedly dropped owner still latches shutdown without
 /// logging, allocating, or waiting on a renderer response queue.
 fn arm_runtime_independent_mutation_deadline(
     state: AppState,
+    work: CommandWork,
     max_execution_age: Duration,
 ) -> Option<MutationDeadlineCompletion> {
-    arm_runtime_independent_mutation_deadline_with(state, max_execution_age, |deadline| {
+    arm_runtime_independent_mutation_deadline_with(state, work, max_execution_age, |deadline| {
         std::thread::Builder::new()
             .name("videorc-mutation-deadline".to_string())
             .spawn(deadline)
@@ -5814,53 +5824,68 @@ fn arm_runtime_independent_mutation_deadline(
 struct MutationDeadlineCompletion {
     state: AppState,
     armed_at: Instant,
+    clock: std::sync::Arc<command_clock::CommandClock>,
     max_execution_age: Duration,
-    completion_tx: std::sync::mpsc::Sender<Instant>,
+    /// The command's age when it ended.
+    completion_tx: std::sync::mpsc::Sender<Duration>,
 }
 
 impl MutationDeadlineCompletion {
+    /// By the wall clock, whatever the reason: a command is never applied
+    /// long after it was given. Whether being too late also recycles the
+    /// backend is for `complete` to say.
     fn invocation_permitted(&self) -> bool {
-        if self.armed_at.elapsed() < self.max_execution_age {
-            return true;
-        }
-        self.state.request_process_shutdown();
-        false
+        self.armed_at.elapsed() < self.max_execution_age
     }
 
-    fn complete(self) -> Result<(), std::sync::mpsc::SendError<Instant>> {
-        let completed_at = Instant::now();
-        if completed_at.duration_since(self.armed_at) >= self.max_execution_age {
+    fn complete(self) -> Result<(), std::sync::mpsc::SendError<Duration>> {
+        let age = self.clock.age(self.armed_at.elapsed());
+        if age >= self.max_execution_age {
             self.state.request_process_shutdown();
         }
-        self.completion_tx.send(completed_at)
+        self.completion_tx.send(age)
     }
 }
 
 fn arm_runtime_independent_mutation_deadline_with<Spawn>(
     state: AppState,
+    work: CommandWork,
     max_execution_age: Duration,
     spawn: Spawn,
 ) -> Option<MutationDeadlineCompletion>
 where
     Spawn: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
 {
+    // Before `armed_at`: a pause between the two must not age the command.
+    let clock = std::sync::Arc::new(command_clock::CommandClock::start(&state, work));
     let armed_at = Instant::now();
-    let (completion_tx, completion_rx) = std::sync::mpsc::channel::<Instant>();
+    let (completion_tx, completion_rx) = std::sync::mpsc::channel::<Duration>();
     let deadline_state = state.clone();
+    let deadline_clock = clock.clone();
     match spawn(Box::new(move || {
         use std::sync::mpsc::RecvTimeoutError;
 
-        let remaining = max_execution_age.saturating_sub(armed_at.elapsed());
-        match completion_rx.recv_timeout(remaining) {
-            Ok(completed_at) if completed_at.duration_since(armed_at) < max_execution_age => {}
-            Ok(_) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                deadline_state.request_process_shutdown();
+        let mut wait = command_clock::next_look(max_execution_age)
+            .min(max_execution_age.saturating_sub(armed_at.elapsed()));
+        loop {
+            match completion_rx.recv_timeout(wait) {
+                Ok(age) if age < max_execution_age => return,
+                Ok(_) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    let age = deadline_clock.age(armed_at.elapsed());
+                    if age >= max_execution_age {
+                        break;
+                    }
+                    wait = command_clock::next_look(max_execution_age - age);
+                }
             }
         }
+        deadline_state.request_process_shutdown();
     })) {
         Ok(_) => Some(MutationDeadlineCompletion {
             state,
             armed_at,
+            clock,
             max_execution_age,
             completion_tx,
         }),
@@ -5871,6 +5896,37 @@ where
             state.request_process_shutdown();
             None
         }
+    }
+}
+
+/// Returns when `method` is over its limit: the Tokio side of
+/// `arm_runtime_independent_mutation_deadline`, on the same clock. Says once
+/// that a command lives on only because the database is slow.
+async fn wait_for_mutation_limit(
+    clock: &command_clock::CommandClock,
+    method: &str,
+    max_execution_age: Duration,
+) {
+    let started = tokio::time::Instant::now();
+    let mut wait = command_clock::next_look(max_execution_age).min(max_execution_age);
+    let mut said = false;
+    loop {
+        tokio::time::sleep(wait).await;
+        let elapsed = started.elapsed();
+        let age = clock.age(elapsed);
+        if age >= max_execution_age {
+            return;
+        }
+        if !said && elapsed >= max_execution_age {
+            said = true;
+            tracing::warn!(
+                "[command-lane] {method} is not done after {}ms, {}ms of them with {}; it goes on, and the backend keeps running",
+                elapsed.as_millis(),
+                elapsed.saturating_sub(age).as_millis(),
+                clock.why_younger()
+            );
+        }
+        wait = command_clock::next_look(max_execution_age - age);
     }
 }
 
@@ -7210,6 +7266,47 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
     }
 }
 
+/// The commands whose time goes into files of their own, beside the database:
+/// on a slow disk they never end a running capture (`command_clock`). One that
+/// is added here must not be able to wait for anything a capture needs: it
+/// would block its lane for the rest of the capture. `screens.delete` and
+/// `banners.delete` change what is on air, so they are not here.
+fn websocket_method_work(method: &str) -> CommandWork {
+    match method {
+        // Read, decoded and stored.
+        "screens.importImage"
+        | "screens.importVideo"
+        | "banners.importImage"
+        | "banners.importHtml"
+        | "sounds.import"
+        | "scheduledThumbnail.import"
+        | "backgrounds.import"
+        | "cohost.avatar.keep"
+        | "cohost.pet.import"
+        | "cohost.pet.save"
+        | "cohost.community.export"
+        | "cohost.community.import"
+        | "diagnostics.supportBundle.export"
+        // Whole recordings copied or written again.
+        | "sessions.duplicate"
+        | "sessions.import"
+        | "sessions.poster"
+        | "session.remux_mp4"
+        | "repair.repair_file"
+        | "repair.restore_file"
+        // Removed from the disk.
+        | "sessions.delete"
+        | "sessions.delete.complete"
+        | "sounds.delete"
+        | "models.remove"
+        | "cohost.avatar.discard"
+        | "cohost.pet.remove"
+        // Another app's config file; the `claude` CLI has its own limits.
+        | "agents.config.add" => CommandWork::OwnFiles,
+        _ => CommandWork::Engine,
+    }
+}
+
 fn websocket_command_mutation_max_execution_age(text: &str) -> Option<Duration> {
     let command = serde_json::from_str::<ClientCommand>(text).ok()?;
     match websocket_method_execution_policy(command.method.as_str())? {
@@ -7829,6 +7926,9 @@ enum WebSocketMutationExecutionOutcome {
     Completed(ServerResponse),
     Panicked,
     NotInvokedAfterShutdown,
+    /// Its limit passed before a worker had time for it, while the database
+    /// was busy. Refused, and the backend keeps running.
+    NotInvokedInTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7854,6 +7954,7 @@ fn spawn_websocket_mutation_execution<Retention>(
 where
     Retention: Send + 'static,
 {
+    let work = websocket_method_work(websocket_command_method(text.as_str()).as_str());
     spawn_websocket_mutation_execution_with_deadline(
         executor,
         state,
@@ -7862,7 +7963,7 @@ where
         retention,
         stateful_tracker,
         move |deadline_state| {
-            arm_runtime_independent_mutation_deadline(deadline_state, max_execution_age)
+            arm_runtime_independent_mutation_deadline(deadline_state, work, max_execution_age)
         },
     )
 }
@@ -7917,7 +8018,11 @@ where
             || !execution_deadline_completion.invocation_permitted()
         {
             let _ = execution_deadline_completion.complete();
-            return WebSocketMutationExecutionOutcome::NotInvokedAfterShutdown;
+            return if restart_state.process_shutdown_requested() {
+                WebSocketMutationExecutionOutcome::NotInvokedAfterShutdown
+            } else {
+                WebSocketMutationExecutionOutcome::NotInvokedInTime
+            };
         }
 
         let response = std::panic::AssertUnwindSafe(handler(state, text))
@@ -7937,6 +8042,14 @@ where
             }
         }
     }))
+}
+
+fn mutation_not_invoked_in_time_error(command_id: String) -> ServerResponse {
+    ServerResponse::error(
+        command_id,
+        "command-not-applied",
+        "Videorc was still saving other changes, so this command did not start in time. It was not applied.",
+    )
 }
 
 struct WebSocketMutationDispatchResult {
@@ -7965,6 +8078,7 @@ async fn run_websocket_mutation_with_deadline(
     let command_id = websocket_command_id(text.as_str());
     let method = websocket_command_method(text.as_str());
     let restart_state = state.clone();
+    let clock = command_clock::CommandClock::start(&state, websocket_method_work(method.as_str()));
     let mut execution = match spawn_websocket_mutation_execution(
         mutation_executor,
         state,
@@ -8045,6 +8159,18 @@ async fn run_websocket_mutation_with_deadline(
                         handler_terminal: true,
                     }
                 }
+                Ok(WebSocketMutationExecutionOutcome::NotInvokedInTime) => {
+                    WebSocketMutationDispatchResult {
+                        response_queued: queue_websocket_response(
+                            &outgoing,
+                            &reliable_metrics,
+                            &slow_pressure,
+                            mutation_not_invoked_in_time_error(command_id),
+                        )
+                        .await,
+                        handler_terminal: true,
+                    }
+                }
                 Err(error) => {
                     restart_state.request_process_shutdown();
                     restart_state.emit_log(
@@ -8069,7 +8195,7 @@ async fn run_websocket_mutation_with_deadline(
                 }
             }
         }
-        _ = tokio::time::sleep(max_execution_age) => {
+        () = wait_for_mutation_limit(&clock, &method, max_execution_age) => {
             restart_state.request_process_shutdown();
             restart_state.emit_log(
                 "error",
@@ -8585,6 +8711,10 @@ async fn run_websocket_command_lane_worker(
                         mutation_max_execution_age_override.unwrap_or(max_execution_age);
                     let method = websocket_command_method(text.as_str());
                     let restart_state = command_state.clone();
+                    let clock = command_clock::CommandClock::start(
+                        &command_state,
+                        websocket_method_work(method.as_str()),
+                    );
                     let mut execution = match spawn_websocket_mutation_execution(
                         mutation_executor,
                         command_state,
@@ -8660,6 +8790,15 @@ async fn run_websocket_command_lane_worker(
                                         ),
                                     );
                                 }
+                                Ok(WebSocketMutationExecutionOutcome::NotInvokedInTime) => {
+                                    let _ = queue_websocket_response(
+                                        &response_tx,
+                                        &response_metrics,
+                                        &response_pressure,
+                                        mutation_not_invoked_in_time_error(command_id),
+                                    )
+                                    .await;
+                                }
                                 Err(error) => {
                                     restart_state.request_process_shutdown();
                                     restart_state.emit_log(
@@ -8681,7 +8820,7 @@ async fn run_websocket_command_lane_worker(
                                 }
                             }
                         }
-                        _ = tokio::time::sleep(max_execution_age) => {
+                        () = wait_for_mutation_limit(&clock, &method, max_execution_age) => {
                             // Latch recycle before diagnostics or response work.
                             restart_state.request_process_shutdown();
                             restart_state.emit_log(
@@ -18196,6 +18335,7 @@ async fn handle_text_message_with_role(
                         .oauth
                         .highest_pending_account_write_generation(params.platform)
                         .await;
+                    let mut youtube_revoked_for = None;
                     if params.platform == StreamPlatform::Youtube {
                         let credentials = match state.database.list_platform_account_credentials() {
                             Ok(accounts) => accounts.into_iter().find(|account| {
@@ -18235,10 +18375,7 @@ async fn handle_text_message_with_role(
                                                 ),
                                             );
                                         }
-                                        stream_report_email::history::youtube_revoked(
-                                            state,
-                                            history_web,
-                                        );
+                                        youtube_revoked_for = history_web;
                                     }
                                     Err(error) => {
                                         return ServerResponse::error(
@@ -18296,10 +18433,14 @@ async fn handle_text_message_with_role(
                         // the grant still dies with its refresh expiry on Kick's side.
                         tracing::warn!("Kick access revocation failed on disconnect: {error}");
                     }
-                    match state.database.disconnect_platform_account_after_generation(
+                    let disconnected = state.database.disconnect_platform_account_after_generation(
                         params.platform,
                         pending_generation,
-                    ) {
+                    );
+                    // Google has revoked the access, whatever the removal
+                    // above answered.
+                    stream_report_email::history::youtube_revoked(state, youtube_revoked_for);
+                    match disconnected {
                         Ok(account) => {
                             if params.platform == StreamPlatform::X {
                                 // Disconnecting X revokes the local live authorization
@@ -20339,7 +20480,16 @@ async fn handle_text_message_with_role(
         "recording.status" => ServerResponse::ok(command.id, current_recording_status(state).await),
         // Asked before a start, so it never waits in the start's own queue.
         "session.start.ready" => {
-            ServerResponse::ok(command.id, recording::session_start_readiness(state).await)
+            // An older app sends none: the question only reads then.
+            let params =
+                serde_json::from_value::<Option<protocol::SessionStartReadyParams>>(command.params)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+            ServerResponse::ok(
+                command.id,
+                recording::session_start_readiness(state, params).await,
+            )
         }
         "stream.targets.snapshot" => {
             if !rpc_params_are_empty(&command.params) {
@@ -22400,6 +22550,7 @@ async fn export_support_bundle_for_state(
         metrics_journal: metrics_journal::support_bundle_lines(),
         account,
         live_chat,
+        machine: machine_facts::sample_within(Duration::from_secs(2)).await,
     })
 }
 
@@ -22978,6 +23129,7 @@ mod tests {
             tokio::spawn(async move {
                 let completion = arm_runtime_independent_mutation_deadline(
                     blocker_state,
+                    CommandWork::Engine,
                     Duration::from_millis(25),
                 )
                 .expect("deadline thread");
@@ -22998,9 +23150,12 @@ mod tests {
     #[test]
     fn live_control_completion_disarms_the_runtime_independent_deadline() {
         let state = test_state();
-        let completion =
-            arm_runtime_independent_mutation_deadline(state.clone(), Duration::from_millis(75))
-                .expect("deadline thread");
+        let completion = arm_runtime_independent_mutation_deadline(
+            state.clone(),
+            CommandWork::Engine,
+            Duration::from_millis(75),
+        )
+        .expect("deadline thread");
         completion.complete().expect("completion signal");
         std::thread::sleep(Duration::from_millis(150));
         assert!(
@@ -23015,6 +23170,7 @@ mod tests {
         let mut deferred_owner = None;
         let completion = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::ZERO,
             |owner| {
                 deferred_owner = Some(owner);
@@ -23041,6 +23197,7 @@ mod tests {
         let mut deferred_owner = None;
         let completion = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::ZERO,
             |owner| {
                 deferred_owner = Some(owner);
@@ -23065,12 +23222,16 @@ mod tests {
         let mut deferred_owner = None;
         let budget = Duration::from_secs(1);
         let before_arm = Instant::now();
-        let completion =
-            arm_runtime_independent_mutation_deadline_with(state.clone(), budget, |owner| {
+        let completion = arm_runtime_independent_mutation_deadline_with(
+            state.clone(),
+            CommandWork::Engine,
+            budget,
+            |owner| {
                 deferred_owner = Some(owner);
                 Ok(())
-            })
-            .expect("captured actual deadline owner");
+            },
+        )
+        .expect("captured actual deadline owner");
         let after_arm = Instant::now();
         completion.complete().expect("on-time terminal outcome");
         let completion_age = before_arm.elapsed();
@@ -23099,6 +23260,7 @@ mod tests {
         let mut deferred_owner = None;
         let completion = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::from_secs(10),
             |owner| {
                 deferred_owner = Some(owner);
@@ -23187,6 +23349,7 @@ mod tests {
                 |deadline_state| {
                     arm_runtime_independent_mutation_deadline_with(
                         deadline_state,
+                        CommandWork::Engine,
                         Duration::ZERO,
                         |owner| {
                             deferred_owner = Some(owner);
@@ -23230,11 +23393,418 @@ mod tests {
         });
     }
 
+    /// Holds the database as a slow disk under a save does, until the sender
+    /// says so.
+    fn hold_database(
+        state: &AppState,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let database = state.database.clone();
+        let disk = std::thread::spawn(move || {
+            let _held = database.lock().expect("database");
+            let _ = held_tx.send(());
+            let _ = released.recv_timeout(Duration::from_secs(30));
+        });
+        held.recv().expect("the database is held");
+        (release, disk)
+    }
+
+    /// Signed 0.40.3 on Windows, 2026-12-27: a marker waited 10 s for the
+    /// disk, the engine took itself for wedged, and the recording ended.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_marker_on_a_slow_disk_never_ends_the_recording() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        let state = test_state();
+        state
+            .database
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions (id,title,started_at,status,mode,sources_json,layout_json,output_json) VALUES ('take','Take','2026-12-27T19:56:00Z','recording','record','{}','{}','{}')",
+                [],
+            )
+            .unwrap();
+        *state.recording.lock().await = Some(recording::test_active_recording_stub("take"));
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+
+        let (release, disk) = hold_database(&state);
+        let (outgoing, mut answers) = mpsc::channel(4);
+        let transport = std::sync::Arc::new(WebSocketTransportMetrics::default());
+        let metrics = transport.register_connection().reliable_response_queue;
+        let (pressure, _pressure_rx) = mpsc::channel(1);
+        let command = tokio::spawn(run_websocket_mutation_with_deadline(
+            Ok(WebSocketMutationExecutor::new(2).expect("mutation workers")),
+            state.clone(),
+            json!({
+                "id": "marker",
+                "method": "session.marker.create",
+                "params": { "operationId": uuid::Uuid::new_v4().to_string(), "sessionId": "take" }
+            })
+            .to_string(),
+            outgoing,
+            metrics.clone(),
+            WebSocketSlowPressureSignal::new(pressure, transport),
+            production_websocket_command_handler(BackendRole::Renderer),
+            LIMIT,
+            None,
+            None,
+            None,
+        ));
+        timeout(Duration::from_secs(10), async {
+            while state.database.users_for_tests() < 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the marker waits for the disk");
+        tokio::time::sleep(LIMIT * 3).await;
+        assert!(
+            !state.process_shutdown_requested(),
+            "the recording goes on while the disk is slow"
+        );
+        release.send(()).expect("the disk still holds it");
+        let result = timeout(Duration::from_secs(10), command)
+            .await
+            .expect("the marker is saved")
+            .expect("the command");
+        assert!(result.handler_terminal);
+        assert!(
+            !state.process_shutdown_requested(),
+            "nor does its late end recycle the engine"
+        );
+        let answer = receive_tracked_json(&mut answers, &metrics).await;
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(state.database.markers_for_export("take").unwrap().len(), 1);
+        disk.join().expect("the disk");
+    }
+
+    /// The deadline's own thread. Also: a command that is still not done once
+    /// the database is free meets the rest of its limit.
+    #[test]
+    fn the_deadline_thread_waits_for_a_slow_disk_and_then_for_the_rest_of_the_limit() {
+        let state = test_state();
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let (release, disk) = hold_database(&state);
+        let wedged = arm_runtime_independent_mutation_deadline(
+            state.clone(),
+            CommandWork::Engine,
+            Duration::from_millis(100),
+        )
+        .expect("deadline thread");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!state.process_shutdown_requested(), "the disk is slow");
+        release.send(()).expect("the disk still holds it");
+        disk.join().expect("the disk");
+        let until = Instant::now() + Duration::from_secs(10);
+        while !state.process_shutdown_requested() {
+            assert!(
+                Instant::now() < until,
+                "a wedged command still recycles the engine"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = wedged.complete();
+    }
+
+    /// The lanes beside the ordered one, and a command that waits for no save
+    /// of its own, only for something behind one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lane_command_behind_a_slow_save_is_no_wedge_until_the_disk_is_free() {
+        const LIMIT: Duration = Duration::from_millis(300);
+        let entered = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let handler: WebSocketCommandHandler = {
+            let entered = entered.clone();
+            std::sync::Arc::new(move |_state, _text| {
+                let entered = entered.clone();
+                Box::pin(async move {
+                    entered.add_permits(1);
+                    std::future::pending::<ServerResponse>().await
+                })
+            })
+        };
+        let state = test_state();
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let (outgoing, mut answers) = mpsc::channel(4);
+        let transport = std::sync::Arc::new(WebSocketTransportMetrics::default());
+        let (lane, lane_rx) = WebSocketIsolatedCommandLane::new(
+            WebSocketIsolatedCommandLaneKind::LiveControl,
+            1,
+            Duration::from_secs(60),
+            transport.register_command_lane("liveControl"),
+        );
+        let metrics = transport.register_connection().reliable_response_queue;
+        let (pressure, _pressure_rx) = mpsc::channel(1);
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn(run_websocket_command_lane_worker(
+            lane_rx,
+            1,
+            lane.metrics.clone(),
+            WebSocketCommandLaneWorkerContext {
+                state: state.clone(),
+                outgoing,
+                reliable_metrics: metrics.clone(),
+                slow_pressure: WebSocketSlowPressureSignal::new(pressure, transport),
+                command_handler: handler,
+            },
+            Ok(WebSocketMutationExecutor::new(2).expect("mutation workers")),
+            Some(LIMIT),
+        ));
+        let (release, disk) = hold_database(&state);
+        try_enqueue_websocket_lane_command(
+            &lane,
+            json!({ "id": "behind", "method": "screens.activate", "params": {} }).to_string(),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        timeout(Duration::from_secs(10), entered.acquire())
+            .await
+            .expect("the command begins")
+            .unwrap()
+            .forget();
+        tokio::time::sleep(LIMIT * 3).await;
+        assert!(!state.process_shutdown_requested(), "the disk is slow");
+
+        release.send(()).expect("the disk still holds it");
+        disk.join().expect("the disk");
+        let unknown = timeout(
+            Duration::from_secs(10),
+            receive_tracked_json(&mut answers, &metrics),
+        )
+        .await
+        .expect("a command that stays wedged is still caught");
+        assert_eq!(unknown["error"]["code"], "request-outcome-unknown");
+        assert!(state.process_shutdown_requested());
+        workers.abort_all();
+    }
+
+    /// Runs `method` through the ordered lane's limit with a handler that is
+    /// done when the semaphore says so. Returns once the handler runs.
+    async fn run_held_command(
+        state: &AppState,
+        method: &str,
+        limit: Duration,
+    ) -> (
+        std::sync::Arc<tokio::sync::Semaphore>,
+        tokio::task::JoinHandle<WebSocketMutationDispatchResult>,
+    ) {
+        let done = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let entered = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let handler: WebSocketCommandHandler = {
+            let (done, entered) = (done.clone(), entered.clone());
+            std::sync::Arc::new(move |_state, text| {
+                let (done, entered) = (done.clone(), entered.clone());
+                Box::pin(async move {
+                    entered.add_permits(1);
+                    done.acquire().await.expect("held").forget();
+                    ServerResponse::ok(websocket_command_id(&text), json!({}))
+                })
+            })
+        };
+        let (outgoing, answers) = mpsc::channel(4);
+        let transport = std::sync::Arc::new(WebSocketTransportMetrics::default());
+        let metrics = transport.register_connection().reliable_response_queue;
+        let (pressure, pressure_rx) = mpsc::channel(1);
+        let command = run_websocket_mutation_with_deadline(
+            Ok(WebSocketMutationExecutor::new(1).expect("mutation worker")),
+            state.clone(),
+            json!({ "id": method, "method": method, "params": {} }).to_string(),
+            outgoing,
+            metrics,
+            WebSocketSlowPressureSignal::new(pressure, transport),
+            handler,
+            limit,
+            None,
+            None,
+            None,
+        );
+        let command = tokio::spawn(async move {
+            let _open = (answers, pressure_rx);
+            command.await
+        });
+        timeout(Duration::from_secs(10), entered.acquire())
+            .await
+            .expect("the handler runs")
+            .unwrap()
+            .forget();
+        (done, command)
+    }
+
+    /// An import writes files outside the database. On a slow disk it may take
+    /// as long as it needs while something is captured, and hides nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_on_a_slow_disk_never_ends_the_recording_nor_hides_a_wedged_command() {
+        const LIMIT: Duration = Duration::from_millis(500);
+        let state = test_state();
+        state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission")
+            .commit();
+        let (done, import) = run_held_command(&state, "backgrounds.import", LIMIT).await;
+        tokio::time::sleep(LIMIT * 3).await;
+        assert!(
+            !state.process_shutdown_requested(),
+            "the recording goes on while the import writes"
+        );
+
+        let (_never, wedged) = run_held_command(&state, "screens.activate", LIMIT).await;
+        let caught = timeout(Duration::from_secs(10), wedged)
+            .await
+            .expect("a wedged command is caught beside an import")
+            .expect("the command");
+        assert!(!caught.handler_terminal);
+        assert!(state.process_shutdown_requested());
+
+        done.add_permits(1);
+        let import = timeout(Duration::from_secs(10), import)
+            .await
+            .expect("the import ends")
+            .expect("the import");
+        assert!(import.handler_terminal, "it was never given up");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_import_with_nothing_running_keeps_its_limit() {
+        let state = test_state();
+        let (_never, import) =
+            run_held_command(&state, "backgrounds.import", Duration::from_millis(500)).await;
+        let caught = timeout(Duration::from_secs(10), import)
+            .await
+            .expect("its limit")
+            .expect("the import");
+        assert!(!caught.handler_terminal);
+        assert!(state.process_shutdown_requested());
+    }
+
+    /// Every import, and every command with a file's or a medium's limit but
+    /// the player's, which waits for frames and writes nothing.
+    #[test]
+    fn commands_that_write_their_own_files_are_marked() {
+        let source = include_str!("main.rs");
+        let inventory = source
+            .split_once("fn websocket_method_execution_policy(")
+            .and_then(|(_, rest)| rest.split_once("\nfn "))
+            .expect("the policy inventory")
+            .0;
+        let mut checked = 0;
+        for method in inventory
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .flat_map(|line| line.split('"').skip(1).step_by(2))
+        {
+            let Some(WebSocketMethodExecutionPolicy::Mutation { max_execution_age }) =
+                websocket_method_execution_policy(method)
+            else {
+                assert_eq!(
+                    websocket_method_work(method),
+                    CommandWork::Engine,
+                    "{method}"
+                );
+                continue;
+            };
+            let import = websocket_isolated_command_lane(
+                &json!({ "id": "x", "method": method, "params": {} }).to_string(),
+            ) == Some(WebSocketIsolatedCommandLaneKind::AssetImport);
+            let files = [
+                WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE,
+                WEBSOCKET_MEDIA_MUTATION_MAX_EXECUTION_AGE,
+            ]
+            .contains(&max_execution_age)
+                && !method.starts_with("playback.")
+                && !method.starts_with("scene.");
+            if import || files {
+                checked += 1;
+                assert_eq!(
+                    websocket_method_work(method),
+                    CommandWork::OwnFiles,
+                    "{method}"
+                );
+            }
+        }
+        assert!(checked >= 15, "the inventory was read: {checked}");
+        for method in ["screens.delete", "banners.delete"] {
+            assert_eq!(
+                websocket_method_work(method),
+                CommandWork::Engine,
+                "{method}"
+            );
+        }
+        // Ten seconds for a whole recording, or for a download's files.
+        for method in ["sessions.duplicate", "cohost.pet.import", "models.remove"] {
+            assert_eq!(
+                websocket_method_work(method),
+                CommandWork::OwnFiles,
+                "{method}"
+            );
+        }
+    }
+
+    /// Every mutation worker sat behind the slow disk: a command they never
+    /// got to is refused, never applied late, and the engine keeps running.
+    #[test]
+    fn a_command_no_worker_got_to_behind_a_slow_disk_is_refused_without_a_recycle() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("owned mutation test runtime");
+        let state = test_state();
+        let (release, disk) = hold_database(&state);
+        let invoked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler: WebSocketCommandHandler = {
+            let invoked = invoked.clone();
+            std::sync::Arc::new(move |_state, _text| {
+                invoked.store(true, std::sync::atomic::Ordering::Release);
+                Box::pin(async { ServerResponse::ok("late", json!({})) })
+            })
+        };
+        const LIMIT: Duration = Duration::from_millis(200);
+        let execution = spawn_websocket_mutation_execution(
+            Ok(WebSocketMutationExecutor {
+                handle: runtime.handle().clone(),
+            }),
+            state.clone(),
+            json!({ "id": "late", "method": "screens.activate", "params": {} }).to_string(),
+            handler,
+            (),
+            None,
+            LIMIT,
+        )
+        .expect("armed");
+        // The runtime's only thread is this one: nothing begins before now.
+        std::thread::sleep(LIMIT * 2);
+        let outcome = runtime.block_on(execution).expect("the mutation task");
+        assert!(matches!(
+            outcome,
+            WebSocketMutationExecutionOutcome::NotInvokedInTime
+        ));
+        assert!(!invoked.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!state.process_shutdown_requested());
+        release.send(()).expect("the disk still holds it");
+        disk.join().expect("the disk");
+    }
+
     #[test]
     fn live_control_deadline_thread_failure_latches_shutdown_before_dispatch() {
         let state = test_state();
         let deadline = arm_runtime_independent_mutation_deadline_with(
             state.clone(),
+            CommandWork::Engine,
             Duration::from_secs(10),
             |_| Err(std::io::Error::other("simulated thread exhaustion")),
         );
@@ -32232,6 +32802,7 @@ mod tests {
         let mut events = state.events.subscribe();
         let frame = audio::AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -32310,6 +32881,7 @@ mod tests {
         let probe = captions::install_caption_sign_out_test_session(&state).await;
         let frame = audio::AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -32419,6 +32991,7 @@ mod tests {
         for timestamp_micros in [0, 20_000, 40_000] {
             captions::offer_caption_frame(&audio::AudioFrame {
                 timestamp_micros,
+                captured_within: None,
                 captured_at: std::time::Instant::now(),
                 sample_rate: 48_000,
                 channels: 1,

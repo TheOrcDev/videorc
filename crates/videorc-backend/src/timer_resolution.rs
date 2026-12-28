@@ -20,7 +20,9 @@
 //! `timeBeginPeriod(1)` alone left p95 at 46.4 ms; after the process opts out
 //! of timer-resolution throttling (`PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION`)
 //! it was 34.7 ms. The opt-out only lets the request count; it changes
-//! nothing while no period is held. Other platforms wake on time already:
+//! nothing while no period is held. Since #3113 the backend makes it at
+//! start, with the CPU speed opt-out (`power_throttling.rs`); the guard
+//! still asks, for a frame loop that runs first. Other platforms wake on time already:
 //! the guard is empty there.
 
 /// Holds a 1 ms timer period for as long as it lives (Windows only).
@@ -71,38 +73,13 @@ impl FrameClockResolution {
 }
 
 /// Opts the process out of Windows 11 ignoring its timer-resolution requests
-/// while it has no visible window; once per process.
+/// while it has no visible window; once per process. The opt-out shares one
+/// throttling state with the CPU speed opt-out, so it lives with that one
+/// (`power_throttling.rs`, #3113); older Windows without the timer flag
+/// honors the period anyway.
 #[cfg(target_os = "windows")]
 fn honor_timer_resolution_requests() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        use windows::Win32::System::Threading::{
-            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-            ProcessPowerThrottling, SetProcessInformation,
-        };
-        let state = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-            // The bit set in the control mask and clear here: never ignore.
-            StateMask: 0,
-        };
-        // SAFETY: `state` is a live, correctly sized
-        // PROCESS_POWER_THROTTLING_STATE for this call; the pseudo handle
-        // needs no closing.
-        let result = unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const state).cast(),
-                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            )
-        };
-        if let Err(error) = result {
-            // Older Windows without the flag honors the period anyway.
-            tracing::info!("Timer-resolution throttling opt-out unavailable: {error}");
-        }
-    });
+    let _ = crate::power_throttling::opt_out_current_process();
 }
 
 impl Drop for FrameClockResolution {
