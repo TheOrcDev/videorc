@@ -105,8 +105,8 @@ test('a film is written in the colours the app turns back', () => {
 })
 
 test('the app’s list names every file', () => {
-  const list = roomManifest(room())
-  assert.equal(list.still, 'room-test-room.webp')
+  const list = roomManifest(room(), 'evening')
+  assert.equal(list.still, 'live-test-room-evening.webp')
   assert.deepEqual(
     [...list.loops, ...list.lights].map(({ file }) => file),
     ['room-test-room-arm.mp4', 'room-test-room-carrier.mp4', 'room-test-room-evening.webp']

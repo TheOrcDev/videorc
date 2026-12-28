@@ -15,7 +15,9 @@
 //!   [`READ_AHEAD`] pictures ready and then waits, and the full pipe holds
 //!   FFmpeg back: while nobody draws the room, nothing runs.
 //! - **It never fails loudly.** Without a decoder the still stays, which is
-//!   the whole room, only without movement.
+//!   the whole room, only without movement. Without the list or a picture the
+//!   poster shows, as for every live background that can't be drawn.
+//! - **Files are read on the reading thread**, never on a render thread.
 
 use std::collections::VecDeque;
 use std::io::Read;
@@ -25,6 +27,18 @@ use std::sync::{Arc, Condvar, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+
+use super::looks::{LiveLook, Uniforms, uniforms};
+use crate::protocol::LiveBackgroundId;
+
+/// The room a background is, by the name its files carry; `None` for every
+/// background drawn by a shader alone.
+pub fn room_name(id: LiveBackgroundId) -> Option<&'static str> {
+    match id {
+        LiveBackgroundId::SeaVilla => Some("sea-villa"),
+        _ => None,
+    }
+}
 
 /// Pictures a second of every film.
 pub const FPS: f64 = 30.0;
@@ -161,7 +175,8 @@ impl Room {
             .collect()
     }
 
-    /// The strip's bytes: a full brightness plane, then two quarter ones.
+    /// The strip's bytes: the brightness, then both colours in turn, for
+    /// every second pixel of every second row (NV12).
     pub fn strip_bytes(&self) -> usize {
         let (width, height) = self.strip_size();
         width as usize * height as usize * 3 / 2
@@ -220,7 +235,7 @@ impl Room {
             .args(["-filter_complex_threads", "1", "-filter_complex"])
             .arg(self.filters())
             .args(["-map", "[strip]", "-an", "-r", "30"])
-            .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"])
+            .args(["-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -237,13 +252,76 @@ impl Room {
 /// One strip of all films, for the renderers to upload.
 #[derive(Debug)]
 pub struct Strip {
-    pub yuv: Vec<u8>,
+    pub nv12: Vec<u8>,
     /// Counts up through a room's life: a renderer uploads each one once.
     pub number: u64,
 }
 
+/// A picture of the room, top row first.
+#[derive(Debug)]
+pub struct Picture {
+    pub rgba: Vec<u8>,
+    pub size: (u32, u32),
+}
+
+impl Picture {
+    fn open(path: &Path) -> Result<Self, String> {
+        let picture = image::ImageReader::open(path)
+            .map_err(|error| error.to_string())
+            .and_then(|reader| reader.decode().map_err(|error| error.to_string()))
+            .map_err(|error| format!("{} can't be read: {error}", path.display()))?
+            .into_rgba8();
+        Ok(Self {
+            size: picture.dimensions(),
+            rgba: picture.into_raw(),
+        })
+    }
+}
+
+/// What never changes while a room shows; a renderer uploads it once.
+#[derive(Debug)]
+pub struct RoomScene {
+    pub room: Room,
+    pub still: Picture,
+    pub lights: Vec<Picture>,
+}
+
+impl RoomScene {
+    fn beside(poster: &Path, name: &str) -> Result<Self, String> {
+        let room = Room::beside(poster, name)?;
+        Ok(Self {
+            still: Picture::open(poster)?,
+            lights: room
+                .lights
+                .iter()
+                .map(|light| Picture::open(&poster.with_file_name(&light.file)))
+                .collect::<Result<_, _>>()?,
+            room,
+        })
+    }
+}
+
+/// What a renderer draws this tick.
+#[derive(Debug, Clone)]
+pub struct RoomFrame {
+    pub scene: Arc<RoomScene>,
+    /// `None` until the first strip has arrived: the still alone.
+    pub strip: Option<Arc<Strip>>,
+}
+
+impl RoomFrame {
+    pub fn uniforms(&self, look: &LiveLook, view: (u32, u32), phase: f64, dim: f32) -> Uniforms {
+        let mut out = uniforms(look, view, view, phase, dim);
+        let rows = self.scene.room.numbers(phase, self.strip.is_some());
+        out[2..2 + NUMBERS].copy_from_slice(&rows);
+        out
+    }
+}
+
 #[derive(Default)]
 struct Shelf {
+    /// `None` until the room's pictures are read.
+    scene: Option<Arc<RoomScene>>,
     ready: VecDeque<Arc<Strip>>,
     shown: Option<Arc<Strip>>,
     /// The instant picture 0 belongs to; set by the first tick that asks.
@@ -279,7 +357,6 @@ impl Shared {
 
 /// A room's films playing. Dropping it ends its decoder.
 pub struct RoomFilms {
-    room: Arc<Room>,
     shared: Arc<Shared>,
 }
 
@@ -290,23 +367,36 @@ impl std::fmt::Debug for RoomFilms {
 }
 
 impl RoomFilms {
-    pub fn start(room: Arc<Room>, ffmpeg: String, folder: PathBuf) -> Self {
+    /// The room `name`, whose files lie beside `poster`.
+    pub fn start(name: &'static str, poster: PathBuf, ffmpeg: String) -> Self {
         let shared = Arc::new(Shared {
             shelf: StdMutex::default(),
             room_on_shelf: Condvar::new(),
         });
-        let (for_thread, its_room) = (Arc::clone(&shared), Arc::clone(&room));
+        let for_thread = Arc::clone(&shared);
         let started = std::thread::Builder::new()
             .name("videorc-room-films".into())
-            .spawn(move || read_films(&for_thread, &its_room, &ffmpeg, &folder));
+            .spawn(move || match RoomScene::beside(&poster, name) {
+                Ok(scene) => {
+                    let scene = Arc::new(scene);
+                    for_thread.lock().scene = Some(Arc::clone(&scene));
+                    let folder = poster.parent().unwrap_or(Path::new(""));
+                    read_films(&for_thread, &scene.room, &ffmpeg, folder);
+                }
+                Err(error) => tracing::warn!("room {name}: its poster stays: {error}"),
+            });
         if let Err(error) = started {
-            tracing::warn!("room films: no thread, the room stands still: {error}");
+            tracing::warn!("room {name}: no thread, its poster stays: {error}");
         }
-        Self { room, shared }
+        Self { shared }
     }
 
-    pub fn room(&self) -> &Room {
-        &self.room
+    /// What to draw at `at`, or `None` while the pictures are read (and for
+    /// good when they can't be): the poster shows.
+    pub fn frame_at(&self, at: Instant) -> Option<RoomFrame> {
+        let scene = self.shared.lock().scene.clone()?;
+        let strip = self.picture_at(at);
+        Some(RoomFrame { scene, strip })
     }
 
     /// The strip that is due at `at`, a tick's instant: every leg of a tick
@@ -336,7 +426,7 @@ impl RoomFilms {
                 && let Ok(strip) = Arc::try_unwrap(old)
                 && shelf.spare.len() < 2
             {
-                shelf.spare.push(strip.yuv);
+                shelf.spare.push(strip.nv12);
             }
         }
         let strip = shelf.shown.clone();
@@ -401,12 +491,12 @@ fn read_decoder(shared: &Shared, room: &Room, ffmpeg: &str, folder: &Path, numbe
         }
     }
     if let Some(mut pipe) = pipe {
-        while let Some(mut yuv) = next_buffer(shared, room.strip_bytes()) {
-            if pipe.read_exact(&mut yuv).is_err() {
+        while let Some(mut nv12) = next_buffer(shared, room.strip_bytes()) {
+            if pipe.read_exact(&mut nv12).is_err() {
                 break;
             }
             let strip = Arc::new(Strip {
-                yuv,
+                nv12,
                 number: *number,
             });
             *number += 1;
@@ -439,6 +529,82 @@ fn end_decoder(shared: &Shared) {
     }
 }
 
+/// One small room that every renderer has to draw the same.
+#[cfg(test)]
+pub mod for_tests {
+    use super::*;
+
+    pub const SIZE: (u32, u32) = (256, 128);
+
+    /// A green still; a red film in the upper right corner, which touches two
+    /// edges of the picture, and a blue one in the lower left; one grey light.
+    pub fn frame(moving: bool) -> RoomFrame {
+        let room = Room::parse(
+            r#"{"version":1,"size":[256,128],"loops":[
+            {"file":"a.mp4","x":128,"y":0,"w":128,"h":64,"frames":2},
+            {"file":"b.mp4","x":0,"y":64,"w":64,"h":64,"frames":2}],
+            "lights":[{"file":"l.webp","seconds":2,"values":[0.5,0.5]}]}"#,
+        )
+        .unwrap();
+        let (width, height) = room.strip_size();
+        assert_eq!((width, height), (192, 64));
+        let red_or_blue = |x: u32, red: [u8; 3], blue: [u8; 3]| if x < 128 { red } else { blue };
+        let (red, blue) = ([63, 102, 240], [32, 240, 118]);
+        let mut nv12 = Vec::with_capacity(room.strip_bytes());
+        for at in 0..width * height {
+            nv12.push(red_or_blue(at % width, red, blue)[0]);
+        }
+        for at in 0..width * height / 4 {
+            let [_, u, v] = red_or_blue(at % (width / 2) * 2, red, blue);
+            nv12.extend([u, v]);
+        }
+        let flat = |size: (u32, u32), colour: [u8; 4]| Picture {
+            rgba: colour.repeat((size.0 * size.1) as usize),
+            size,
+        };
+        RoomFrame {
+            scene: Arc::new(RoomScene {
+                room,
+                still: flat(SIZE, [0, 128, 0, 255]),
+                lights: vec![flat((32, 16), [64, 64, 64, 255])],
+            }),
+            strip: moving.then(|| Arc::new(Strip { nv12, number: 0 })),
+        }
+    }
+
+    /// `bgra` is the room at [`SIZE`], top row first.
+    pub fn check(bgra: &[u8], moving: bool) {
+        assert_eq!(bgra.len(), (SIZE.0 * SIZE.1 * 4) as usize);
+        let still = [44, 135, 44];
+        let (red, blue) = if moving {
+            ([255, 44, 44], [44, 44, 255])
+        } else {
+            (still, still)
+        };
+        for (what, (x, y), expected) in [
+            ("the still", (60, 20), still),
+            ("the still, lower right", (250, 120), still),
+            ("the red film", (192, 32), red),
+            ("the red film at the picture's corner", (255, 0), red),
+            ("the blue film", (32, 96), blue),
+            ("the blue film at the picture's corner", (0, 127), blue),
+        ] {
+            let at = ((y * SIZE.0 + x) * 4) as usize;
+            let seen = [bgra[at + 2], bgra[at + 1], bgra[at]];
+            let off = (0..3).map(|c| u8::abs_diff(seen[c], expected[c])).max();
+            assert!(off <= Some(3), "{what}: {seen:?} instead of {expected:?}");
+        }
+        // The red film grows out of the still, pixel by pixel.
+        let reds: Vec<u8> = (128..148)
+            .map(|x| bgra[((32 * SIZE.0 + x) * 4 + 2) as usize])
+            .collect();
+        if moving {
+            assert!(reds.windows(2).all(|pair| pair[0] <= pair[1]), "{reds:?}");
+            assert!(reds[0] < 90 && reds[19] > 250, "{reds:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,9 +619,8 @@ mod tests {
         Room::parse(LIST).unwrap()
     }
 
-    fn films(room: Room) -> RoomFilms {
+    fn films() -> RoomFilms {
         RoomFilms {
-            room: Arc::new(room),
             shared: Arc::new(Shared {
                 shelf: StdMutex::default(),
                 room_on_shelf: Condvar::new(),
@@ -467,7 +632,7 @@ mod tests {
         let mut shelf = films.shared.lock();
         shelf.ready.extend(numbers.map(|number| {
             Arc::new(Strip {
-                yuv: vec![number as u8],
+                nv12: vec![number as u8],
                 number,
             })
         }));
@@ -536,7 +701,7 @@ mod tests {
     #[test]
     fn every_tick_of_30_shows_the_next_picture_and_of_60_each_one_twice() {
         for (rate, repeats) in [(30, 1_u32), (60, 2)] {
-            let films = films(room());
+            let films = films();
             shelve(&films, 0..40);
             let start = Instant::now();
             for tick in 0..60 {
@@ -563,7 +728,7 @@ mod tests {
 
     #[test]
     fn a_late_decoder_leaves_the_last_picture_and_then_keeps_time() {
-        let films = films(room());
+        let films = films();
         let start = Instant::now();
         let at = |picture: u32| start + Duration::from_secs(1) * picture / 30;
         assert_eq!(number_at(&films, start), None);
@@ -578,7 +743,7 @@ mod tests {
 
     #[test]
     fn after_a_pause_the_films_go_on_where_they_stopped() {
-        let films = films(room());
+        let films = films();
         let start = Instant::now();
         shelve(&films, 0..4);
         assert_eq!(number_at(&films, start), Some(0));
@@ -588,6 +753,21 @@ mod tests {
             number_at(&films, later + Duration::from_secs(1) / 30),
             Some(2)
         );
+    }
+
+    #[test]
+    fn a_room_without_its_files_gives_nothing_to_draw() {
+        let folder = crate::test_temp_dir::TestTempDir::new("room-none");
+        let films = RoomFilms::start("test", folder.join("live-test-day.webp"), "none".into());
+        let waited = Instant::now();
+        while Arc::strong_count(&films.shared) > 1 {
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "the reader stayed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(films.frame_at(Instant::now()).is_none());
     }
 
     /// Two real films of different lengths through the real FFmpeg: they
@@ -609,23 +789,30 @@ mod tests {
                 .unwrap();
             assert!(made.success());
         }
-        let film = |file: &str, x, w, h, frames| RoomLoop {
-            file: file.into(),
-            x,
-            y: 0,
-            w,
-            h,
-            frames,
-        };
-        let room = Room {
-            version: 1,
-            size: (128, 64),
-            loops: vec![film("a.mp4", 0, 64, 48, 7), film("b.mp4", 64, 32, 32, 5)],
-            lights: Vec::new(),
-        };
-        let bytes = room.strip_bytes();
-        let films = RoomFilms::start(Arc::new(room), ffmpeg, folder.to_path_buf());
+        let list = r#"{"version":1,"size":[128,64],"loops":[
+            {"file":"a.mp4","x":0,"y":0,"w":64,"h":48,"frames":7},
+            {"file":"b.mp4","x":64,"y":0,"w":32,"h":32,"frames":5}],
+            "lights":[{"file":"lamp.webp","seconds":2,"values":[0,1]}]}"#;
+        std::fs::write(folder.join("room-test.json"), list).unwrap();
+        let bytes = Room::parse(list).unwrap().strip_bytes();
+        let poster = folder.join("live-test-day.webp");
+        for (path, size) in [(&poster, (128, 64)), (&folder.join("lamp.webp"), (8, 4))] {
+            image::RgbaImage::from_pixel(size.0, size.1, image::Rgba([9, 80, 200, 255]))
+                .save(path)
+                .unwrap();
+        }
+        let films = RoomFilms::start("test", poster, ffmpeg);
         let start = Instant::now();
+        let scene = loop {
+            assert!(start.elapsed() < Duration::from_secs(30), "too slow");
+            match films.frame_at(start) {
+                Some(frame) => break frame.scene,
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        assert_eq!(scene.still.size, (128, 64));
+        assert_eq!(scene.still.rgba[..4], [9, 80, 200, 255]);
+        assert_eq!(scene.lights[0].size, (8, 4));
         let mut strips: Vec<Arc<Strip>> = Vec::new();
         while strips.len() < 71 {
             assert!(start.elapsed() < Duration::from_secs(30), "too slow");
@@ -636,10 +823,10 @@ mod tests {
                 _ => std::thread::sleep(Duration::from_millis(1)),
             }
         }
-        assert_eq!(strips[0].yuv.len(), bytes);
-        assert_ne!(strips[0].yuv, strips[1].yuv);
+        assert_eq!(strips[0].nv12.len(), bytes);
+        assert_ne!(strips[0].nv12, strips[1].nv12);
         for number in 0..36 {
-            assert_eq!(strips[number].yuv, strips[number + 35].yuv, "{number}");
+            assert_eq!(strips[number].nv12, strips[number + 35].nv12, "{number}");
         }
         // Nobody asks: the shelf fills up and stays as it is.
         std::thread::sleep(Duration::from_millis(200));

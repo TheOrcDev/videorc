@@ -1332,8 +1332,14 @@ impl CompositorRuntime {
             return;
         }
         crate::live_background::runtime::sync(&mut self.live_background, spec, now);
-        if self.live_background.is_none() {
-            self.live_background_board.clear();
+        let background = self
+            .scene
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref())
+            .and_then(|scene| scene.background.as_ref());
+        match (self.live_background.as_mut(), background) {
+            (Some(runtime), Some(background)) => runtime.follow_room(background),
+            _ => self.live_background_board.clear(),
         }
     }
 

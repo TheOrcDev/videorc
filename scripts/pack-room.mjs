@@ -1,6 +1,6 @@
 // Packs a room background's parts into the files the app ships.
 //
-//   node scripts/pack-room.mjs <parts folder> <output folder> [--crf 22] [--still-quality 96] [--check-only]
+//   node scripts/pack-room.mjs <parts folder> <output folder> --look daylight [--crf 22] [--still-quality 96] [--check-only]
 //
 // The parts folder holds room.json, plate.png, loops/<name>/0001.png and
 // lights/<name>.png. Every rule that can be measured is measured first (a
@@ -26,6 +26,7 @@ const { values: options, positionals } = parseArgs({
   allowPositionals: true,
   options: {
     crf: { type: 'string', default: '22' },
+    look: { type: 'string', default: 'daylight' },
     'still-quality': { type: 'string', default: '96' },
     'check-only': { type: 'boolean', default: false }
   }
@@ -62,7 +63,7 @@ if (problems.length) fail(problems)
 if (options['check-only']) process.exit(0)
 
 mkdirSync(output, { recursive: true })
-const manifest = roomManifest(room)
+const manifest = roomManifest(room, options.look)
 run([
   '-y',
   '-i',

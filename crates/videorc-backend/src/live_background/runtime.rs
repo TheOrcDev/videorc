@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use super::clock::LiveBackgroundClock;
 use super::looks::LiveLook;
+use super::room::{RoomFilms, RoomFrame, room_name};
 use crate::protocol::{EffectiveSceneBackground, LiveBackgroundSpec, LiveBackgroundStatus};
 
 /// The compositor tick a frame input is drawn on: the publish instant every
@@ -59,6 +60,8 @@ impl LiveBackgroundTick {
 pub struct LiveBackgroundRuntime {
     spec: LiveBackgroundSpec,
     clock: LiveBackgroundClock,
+    /// A room's films, while the scene shows a room.
+    room: Option<Arc<RoomFilms>>,
 }
 
 /// Follow the scene's live spec: start, re-base (look or motion) or stop.
@@ -81,11 +84,15 @@ pub fn sync(
             *slot = Some(LiveBackgroundRuntime {
                 spec: spec.clone(),
                 clock: LiveBackgroundClock::start(spec, now),
+                room: None,
             })
         }
         (Some(runtime), Some(spec)) => {
             if runtime.spec != *spec {
                 runtime.clock.update(spec, now);
+                if runtime.spec.id != spec.id {
+                    runtime.room = None;
+                }
                 runtime.spec = spec.clone();
             }
         }
@@ -93,6 +100,21 @@ pub fn sync(
 }
 
 impl LiveBackgroundRuntime {
+    /// Start the room's films when the background is one and they don't play
+    /// yet. Every other background: one compare.
+    pub fn follow_room(&mut self, background: &EffectiveSceneBackground) {
+        if self.room.is_some() {
+            return;
+        }
+        if let Some(name) = room_name(self.spec.id) {
+            self.room = Some(Arc::new(RoomFilms::start(
+                name,
+                background.managed_asset_path.clone().into(),
+                crate::ffmpeg::resolve_ffmpeg_path(None),
+            )));
+        }
+    }
+
     /// This tick's input for the background the runtime follows. `board` is
     /// where the leg's renderer reports; `tick` is re-stamped by the publish
     /// with the tick's real instant and deadline.
@@ -108,12 +130,17 @@ impl LiveBackgroundRuntime {
             look,
             requested_look,
             clock: self.clock.clone(),
+            room: self.room.clone(),
             dim: (background.dim_percent / 100.0).clamp(0.0, 0.8) as f32,
             board: Arc::clone(board),
             tick,
         }
     }
 }
+
+/// The room's pictures aren't read yet, or can't be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomNotReady;
 
 /// What a leg draws this tick.
 #[derive(Debug, Clone)]
@@ -123,6 +150,7 @@ pub struct LiveBackgroundFrameInput {
     /// The spec's look when this build doesn't know it (status only).
     pub requested_look: Option<String>,
     clock: LiveBackgroundClock,
+    room: Option<Arc<RoomFilms>>,
     /// Dim as 0–0.8.
     pub dim: f32,
     /// Where the leg's renderer reports how it draws and what it holds.
@@ -136,6 +164,16 @@ impl LiveBackgroundFrameInput {
     /// same instant, so every leg draws the same frame.
     pub fn phase_at(&self, at: Instant) -> f64 {
         self.clock.phase_at(at)
+    }
+
+    /// What a room draws this tick. `Ok(None)` for every other background;
+    /// `Err` while the room's files are read: the poster, without a reason.
+    pub fn room_frame(&self) -> Result<Option<RoomFrame>, RoomNotReady> {
+        if room_name(self.spec.id).is_none() {
+            return Ok(None);
+        }
+        let films = self.room.as_ref().ok_or(RoomNotReady)?;
+        films.frame_at(self.tick.at).map(Some).ok_or(RoomNotReady)
     }
 
     /// A status with this input's identity.

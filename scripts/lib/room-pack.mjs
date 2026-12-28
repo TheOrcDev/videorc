@@ -170,14 +170,15 @@ export function filmArguments({ pictures, output, crf }) {
   ]
 }
 
-/** What the app reads: where each film and light lies, and their files. */
-export function roomManifest(room) {
+/** What the app reads: where each film and light lies, and their files. The
+ * still is the background's poster, named as every live background's is. */
+export function roomManifest(room, look) {
   return {
     version: 1,
     name: room.name,
     size: room.size,
     fps: ROOM_FPS,
-    still: `room-${room.name}.webp`,
+    still: `live-${room.name}-${look}.webp`,
     loops: room.loops.map(({ name, x, y, w, h, frames }) => ({
       file: `room-${room.name}-${name}.mp4`,
       x,
