@@ -431,6 +431,29 @@ describe('fake caption service', () => {
     }
   })
 
+  it('holds a scripted piece until the test lets it answer', async () => {
+    const sessionToken = 'fake-caption-session'
+    const fake = await startFakeCaptionService({
+      smokeSessionToken: sessionToken,
+      smokeRealtimeToken: 'fake-caption-realtime'
+    })
+    try {
+      let answer
+      const heldUntil = new Promise((release) => (answer = release))
+      fake.state.chunkFinals.push({ text: 'Held words.', heldUntil })
+      const held = postCaptionChunk(fake.httpOrigin, sessionToken, pcm16Wav([0, 16_384]))
+      while (fake.state.chunkFinals.length > 0) await new Promise((tick) => setTimeout(tick, 5))
+      // The next piece is answered while the first one still waits.
+      const next = await postCaptionChunk(fake.httpOrigin, sessionToken, pcm16Wav([0, 16_384]))
+      assert.equal(next.text, 'Chunk fallback recovered.')
+      assert.equal(await Promise.race([held, Promise.resolve('waits')]), 'waits')
+      answer()
+      assert.equal((await held).text, 'Held words.')
+    } finally {
+      await fake.close()
+    }
+  })
+
   it('blocks only validated authenticated chunks and recovers when the retry fixture clears', async () => {
     const sessionToken = 'fake-caption-session'
     const fake = await startFakeCaptionService({
