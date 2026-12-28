@@ -155,7 +155,8 @@ const CASES = (
           'rainy-window': 'evening',
           canyon: 'sandstone',
           cloudbank: 'storm-light',
-          frost: 'blue-ice'
+          frost: 'blue-ice',
+          'sea-villa': 'daylight'
         }[id] ?? null,
       width: widthFor(height),
       height,

@@ -23,8 +23,8 @@ pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
 /// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
 /// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window, then Canyon,
-/// Cloudbank and Frost.
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 19] = [
+/// Cloudbank and Frost, then the room Sea Villa (`room.rs`).
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 20] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -44,6 +44,7 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 19] = [
     LiveBackgroundId::Canyon,
     LiveBackgroundId::Cloudbank,
     LiveBackgroundId::Frost,
+    LiveBackgroundId::SeaVilla,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,6 +89,7 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Canyon => "canyon",
         LiveBackgroundId::Cloudbank => "cloudbank",
         LiveBackgroundId::Frost => "frost",
+        LiveBackgroundId::SeaVilla => "sea-villa",
     }
 }
 
@@ -113,6 +115,7 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Canyon => "Canyon",
         LiveBackgroundId::Cloudbank => "Cloudbank",
         LiveBackgroundId::Frost => "Frost",
+        LiveBackgroundId::SeaVilla => "Sea Villa",
     }
 }
 
@@ -154,6 +157,7 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             canyon_looks(),
             cloudbank_looks(),
             frost_looks(),
+            sea_villa_looks(),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -2107,6 +2111,21 @@ fn frost_looks() -> Vec<LiveLook> {
         // Where the two drops fall; their size, strength, uneven edge and softness.
         [[0.88, 0.68, 0.60, 0.04], [0.18, 0.15, 0.5, 0.12]],
     )]
+}
+
+// ---------------------------------------------------------------- Sea Villa
+
+/// A room's phase is its seconds; its places and lights come from its files
+/// (`room.rs`), so the look carries no numbers.
+fn sea_villa_looks() -> Vec<LiveLook> {
+    vec![LiveLook {
+        id: "daylight",
+        name: "Daylight",
+        rate: 1.0,
+        period: 0.0,
+        poster_phase: 0.0,
+        statics: [[0.0; 4]; STATIC_VEC4_COUNT],
+    }]
 }
 
 #[cfg(test)]

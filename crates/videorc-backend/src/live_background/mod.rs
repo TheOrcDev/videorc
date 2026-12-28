@@ -50,6 +50,7 @@ pub mod guard;
 pub mod looks;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod room;
 pub mod runtime;
 pub mod sizes;
 pub mod steps;

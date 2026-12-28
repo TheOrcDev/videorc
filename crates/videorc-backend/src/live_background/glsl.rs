@@ -52,6 +52,8 @@ pub const RAINY_WINDOW: &str = looped_source!(1, "glsl/dice.glsl", "glsl/rainy_w
 pub const CANYON: &str = looped_source!(4, "glsl/canyon.frag");
 pub const CLOUDBANK: &str = looped_source!(4, "glsl/cloudbank.frag");
 pub const FROST: &str = looped_source!(5, "glsl/frost.frag");
+/// Every room (`room.rs`).
+pub const ROOM: &str = include_str!("glsl/room.frag");
 
 /// A full-screen triangle; every full-screen pass uses it.
 pub const VERTEX: &str = "#version 300 es
@@ -78,6 +80,7 @@ void main() {
 /// - Pixel Valley: `PixelValleyField` (one texel per square) →
 ///   `PixelValleyComposite`.
 /// - Canyon, Cloudbank and Frost: their list in `steps.rs`.
+/// - A room: `Room`, which reads the room's own pictures (`room.rs`).
 /// - The rest, the other looped designs included: one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LivePass {
@@ -127,6 +130,7 @@ pub enum LivePass {
     FrostPaper,
     FrostFingers,
     Frost,
+    Room,
 }
 
 /// How a pass's fragments land in its target.
@@ -198,6 +202,7 @@ impl LivePass {
             | Self::CloudbankLook
             | Self::Cloudbank => LiveBackgroundId::Cloudbank,
             Self::FrostPaper | Self::FrostFingers | Self::Frost => LiveBackgroundId::Frost,
+            Self::Room => LiveBackgroundId::SeaVilla,
         }
     }
 
@@ -229,7 +234,8 @@ impl LivePass {
             | Self::RainyWindow
             | Self::Canyon
             | Self::Cloudbank
-            | Self::Frost => "main",
+            | Self::Frost
+            | Self::Room => "main",
             Self::CanyonFirst => "first",
             Self::CanyonBounce => "bounce",
             Self::CanyonWalls => "walls",
@@ -366,6 +372,7 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             LivePass::FrostFingers,
             LivePass::Frost,
         ],
+        LiveBackgroundId::SeaVilla => &[LivePass::Room],
     }
 }
 
@@ -390,6 +397,7 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Canyon => CANYON,
         LiveBackgroundId::Cloudbank => CLOUDBANK,
         LiveBackgroundId::Frost => FROST,
+        LiveBackgroundId::SeaVilla => ROOM,
     }
 }
 
@@ -422,6 +430,7 @@ pub fn vertex_source(pass: LivePass) -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_background::room::room_name;
     use crate::live_background::{ALL_LIVE_BACKGROUNDS, UNIFORM_VEC4_COUNT, looks};
 
     #[test]
@@ -447,6 +456,9 @@ mod tests {
     #[test]
     fn looped_sources_carry_the_kit_once_and_their_own_number_of_stops() {
         for id in &ALL_LIVE_BACKGROUNDS[10..] {
+            if room_name(*id).is_some() {
+                continue;
+            }
             let source = background_source(*id);
             assert_eq!(source.matches("#version").count(), 1, "{id:?}");
             // One for each pass, the others cut away by their `#if`.

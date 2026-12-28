@@ -171,6 +171,11 @@ export const LIVE_BACKGROUND_CATALOG: readonly LiveBackgroundEntry[] = [
     id: 'frost',
     name: 'Frost',
     looks: [{ id: 'blue-ice', name: 'Blue Ice' }]
+  },
+  {
+    id: 'sea-villa',
+    name: 'Sea Villa',
+    looks: [{ id: 'daylight', name: 'Daylight' }]
   }
 ]
 

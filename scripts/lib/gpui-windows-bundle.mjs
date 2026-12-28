@@ -321,7 +321,7 @@ export function bundleCopies({ root, binaries, bridge, werHelper, ffmpeg }) {
     {
       from: path.join(desktop, 'src/renderer/src/assets/backgrounds'),
       to: 'resources/background-assets/bundled',
-      files: ['*.webp'],
+      files: ['*.webp', 'room-*.json', 'room-*.mp4'],
       required: true
     },
     {
