@@ -129,10 +129,17 @@ trait SecretBus: Clone + Send + Sync + 'static {
     fn read_default_collection(
         &self,
     ) -> impl Future<Output = Result<Option<OwnedObjectPath>, SecretError>> + Send;
+    fn list_collections(
+        &self,
+    ) -> impl Future<Output = Result<Vec<OwnedObjectPath>, SecretError>> + Send;
     fn collection_locked(
         &self,
         path: &OwnedObjectPath,
     ) -> impl Future<Output = Result<bool, SecretError>> + Send;
+    fn collection_items(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> impl Future<Output = Result<Vec<OwnedObjectPath>, SecretError>> + Send;
     fn unlock_paths(
         &self,
         paths: &[OwnedObjectPath],
@@ -196,6 +203,16 @@ impl SecretBus for zbus::Connection {
         Ok(collections.into_iter().next())
     }
 
+    async fn list_collections(&self) -> Result<Vec<OwnedObjectPath>, SecretError> {
+        let service = zbus::Proxy::new(self, SERVICE, SERVICE_PATH, SERVICE_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        service
+            .get_property("Collections")
+            .await
+            .map_err(secret_error)
+    }
+
     async fn collection_locked(&self, path: &OwnedObjectPath) -> Result<bool, SecretError> {
         let collection = zbus::Proxy::new(self, SERVICE, path.as_str(), COLLECTION_INTERFACE)
             .await
@@ -204,6 +221,16 @@ impl SecretBus for zbus::Connection {
             .get_property("Locked")
             .await
             .map_err(secret_error)
+    }
+
+    async fn collection_items(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> Result<Vec<OwnedObjectPath>, SecretError> {
+        let collection = zbus::Proxy::new(self, SERVICE, path.as_str(), COLLECTION_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        collection.get_property("Items").await.map_err(secret_error)
     }
 
     async fn unlock_paths(
@@ -695,19 +722,36 @@ async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, 
     Ok(Some(decrypted?))
 }
 
+/// Locked collections that cannot list their items while locked (such as a
+/// locked KeePassXC database, where `Items` is empty until unlocked).
+/// GNOME Keyring lists items inside locked collections, so an unrelated locked
+/// collection containing other apps' entries is not included.
+async fn opaque_locked_collections<B: SecretBus>(
+    bus: &B,
+) -> Result<Vec<OwnedObjectPath>, SecretError> {
+    let mut opaque = Vec::new();
+    for path in bus.list_collections().await? {
+        if bus.collection_locked(&path).await? && bus.collection_items(&path).await?.is_empty() {
+            opaque.push(path);
+        }
+    }
+    Ok(opaque)
+}
+
 async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError> {
     let interactive = account != PROBE_ACCOUNT;
     let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
-    // KeePassXC cannot list items from a locked database. Unlock the default
-    // collection when the service has no matches, then search again.
-    if interactive
-        && unlocked.is_empty()
-        && locked_items.is_empty()
-        && let Some(path) = bus.read_default_collection().await?
-        && bus.collection_locked(&path).await?
-    {
-        unlock(&bus, std::slice::from_ref(&path)).await?;
-        (unlocked, locked_items) = search(&bus, &account).await?;
+    // KeePassXC hides all items in any locked database (`Collection.Items` is
+    // empty while locked) regardless of which tab is currently "default".
+    // Unlock any locked collection that cannot list its items so a copy in a
+    // locked database is never skipped, even when another unlocked database
+    // holds a copy or is the active tab.
+    if interactive {
+        let opaque_locked = opaque_locked_collections(&bus).await?;
+        if !opaque_locked.is_empty() {
+            unlock(&bus, &opaque_locked).await?;
+            (unlocked, locked_items) = search(&bus, &account).await?;
+        }
     }
     // Unlock any locked matches even when unlocked matches also exist so a
     // second copy in a locked collection is never left behind.
@@ -731,7 +775,13 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
             let _ = bus.complete_prompt(&prompt).await?;
         }
     }
-    // Read back to prove no copy remained in any collection.
+    // Read back to prove no copy remained in any collection, and fail if an
+    // opaque locked database could still hide a copy.
+    if interactive && !opaque_locked_collections(&bus).await?.is_empty() {
+        return Err(SecretError::NoStorageAccess(
+            "a locked keyring database could not be checked after removal".to_string(),
+        ));
+    }
     let (remaining_unlocked, remaining_locked) = search(&bus, &account).await?;
     if !remaining_locked.is_empty() {
         return Err(locked());
@@ -792,11 +842,14 @@ mod tests {
 
     #[derive(Default)]
     struct FakeState {
+        collection_order: Vec<OwnedObjectPath>,
         collections_locked: HashMap<OwnedObjectPath, bool>,
         default_collection: Option<OwnedObjectPath>,
-        /// KeePassXC hides items in locked collections from Service.SearchItems.
+        /// KeePassXC hides items in locked collections from SearchItems and `Collection.Items`.
         keepassxc_hides_locked: bool,
         require_delete_prompt: bool,
+        /// Number of upcoming unlock prompts the user cancels before accepting.
+        cancel_next_unlock_prompts: usize,
         reject_plain_session: bool,
         items: Vec<FakeItem>,
         prompts: HashMap<OwnedObjectPath, PendingPrompt>,
@@ -804,6 +857,7 @@ mod tests {
         seen_wire_values: Vec<Vec<u8>>,
         seen_algorithms: Vec<String>,
         dismissed_prompts: Vec<OwnedObjectPath>,
+        unlock_prompts_requested: usize,
         next_id: u64,
     }
 
@@ -816,11 +870,31 @@ mod tests {
         fn add_collection(&self, path: &str, locked: bool, is_default: bool) -> OwnedObjectPath {
             let path = OwnedObjectPath::try_from(path).unwrap();
             let mut state = self.state.lock().unwrap();
+            if !state.collection_order.contains(&path) {
+                state.collection_order.push(path.clone());
+            }
             state.collections_locked.insert(path.clone(), locked);
             if is_default {
                 state.default_collection = Some(path.clone());
             }
             path
+        }
+
+        fn add_other_app_item(&self, collection: &OwnedObjectPath, item_path: &str) {
+            let mut state = self.state.lock().unwrap();
+            let attributes = [
+                ("service".to_string(), "OtherApp".to_string()),
+                ("username".to_string(), "unrelated".to_string()),
+            ]
+            .into_iter()
+            .collect();
+            state.items.push(FakeItem {
+                path: OwnedObjectPath::try_from(item_path).unwrap(),
+                collection: collection.clone(),
+                attributes,
+                secret: b"unrelated-secret".to_vec(),
+                stubborn: false,
+            });
         }
 
         fn add_item(
@@ -876,6 +950,10 @@ mod tests {
             Ok(self.state.lock().unwrap().default_collection.clone())
         }
 
+        async fn list_collections(&self) -> Result<Vec<OwnedObjectPath>, SecretError> {
+            Ok(self.state.lock().unwrap().collection_order.clone())
+        }
+
         async fn collection_locked(&self, path: &OwnedObjectPath) -> Result<bool, SecretError> {
             self.state
                 .lock()
@@ -886,11 +964,29 @@ mod tests {
                 .ok_or_else(|| SecretError::NoStorageAccess("UnknownObject".to_string()))
         }
 
+        async fn collection_items(
+            &self,
+            path: &OwnedObjectPath,
+        ) -> Result<Vec<OwnedObjectPath>, SecretError> {
+            let state = self.state.lock().unwrap();
+            let is_locked = state.collections_locked.get(path).copied().unwrap_or(false);
+            if is_locked && state.keepassxc_hides_locked {
+                return Ok(Vec::new());
+            }
+            Ok(state
+                .items
+                .iter()
+                .filter(|item| &item.collection == path)
+                .map(|item| item.path.clone())
+                .collect())
+        }
+
         async fn unlock_paths(
             &self,
             paths: &[OwnedObjectPath],
         ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError> {
             let mut state = self.state.lock().unwrap();
+            state.unlock_prompts_requested += 1;
             state.next_id += 1;
             let prompt =
                 OwnedObjectPath::try_from(format!("/prompt/unlock/{}", state.next_id)).unwrap();
@@ -908,6 +1004,12 @@ mod tests {
                 .ok_or_else(|| SecretError::NoStorageAccess("UnknownObject".to_string()))?;
             match pending {
                 PendingPrompt::Unlock(paths) => {
+                    if state.cancel_next_unlock_prompts > 0 {
+                        state.cancel_next_unlock_prompts -= 1;
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt was dismissed".to_string(),
+                        ));
+                    }
                     let mut unlocked = Vec::new();
                     for target in paths {
                         if let Some(flag) = state.collections_locked.get_mut(&target) {
@@ -1293,5 +1395,162 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SecretError::NoStorageAccess(_)));
         assert_eq!(bus.state.lock().unwrap().dismissed_prompts.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_unlocks_a_locked_non_default_keepassxc_database() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        // Key sits in locked DB A while unlocked DB B is KeePassXC's active "default" tab.
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, false);
+        let _db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, true);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"invented-secret-in-locked-a",
+            false,
+        );
+
+        // If the user dismisses the unlock prompt, remove must fail rather than
+        // claiming success while a copy remains in locked DB A.
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 1;
+        assert!(
+            remove(bus.clone(), "ai-provider-test".to_string())
+                .await
+                .is_err()
+        );
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+
+        // Accepting the unlock prompt unlocks DB A and deletes the key.
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_locked_default_copy_even_when_unlocked_tab_also_has_a_copy() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let db_a = bus.add_collection("/org/freedesktop/secrets/collection/db_a", true, true);
+        let db_b = bus.add_collection("/org/freedesktop/secrets/collection/db_b", false, false);
+        bus.add_item(
+            &db_a,
+            "/org/freedesktop/secrets/collection/db_a/1",
+            "ai-provider-test",
+            b"invented-secret-a",
+            false,
+        );
+        bus.add_item(
+            &db_b,
+            "/org/freedesktop/secrets/collection/db_b/1",
+            "ai-provider-test",
+            b"invented-secret-b",
+            false,
+        );
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            bus.item_count("ai-provider-test"),
+            0,
+            "both the unlocked tab copy and locked default DB copy must be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_does_not_unlock_unrelated_locked_gnome_keyring_collection() {
+        let bus = FakeSecretBus::default();
+        // GNOME Keyring lists items inside locked collections (`keepassxc_hides_locked = false`).
+        let login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        let work = bus.add_collection("/org/freedesktop/secrets/collection/work", true, false);
+        bus.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            "ai-provider-test",
+            b"invented-secret-login",
+            false,
+        );
+        bus.add_other_app_item(&work, "/org/freedesktop/secrets/collection/work/1");
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+        assert_eq!(
+            bus.state.lock().unwrap().unlock_prompts_requested,
+            0,
+            "unrelated locked GNOME Keyring collection must not trigger an unlock prompt"
+        );
+        assert_eq!(
+            bus.state.lock().unwrap().collections_locked.get(&work),
+            Some(&true)
+        );
+    }
+
+    struct FakeSecretServiceBackend {
+        bus: FakeSecretBus,
+        runtime: tokio::runtime::Runtime,
+    }
+
+    impl SecretBackend for FakeSecretServiceBackend {
+        fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
+            self.runtime.block_on(store(
+                self.bus.clone(),
+                account.to_string(),
+                secret.to_vec(),
+            ))
+        }
+
+        fn get(&mut self, account: &str) -> Result<Option<Vec<u8>>, SecretError> {
+            self.runtime
+                .block_on(read(self.bus.clone(), account.to_string()))
+        }
+
+        fn delete(&mut self, account: &str) -> Result<(), SecretError> {
+            self.runtime
+                .block_on(remove(self.bus.clone(), account.to_string()))
+        }
+    }
+
+    #[test]
+    fn secret_store_forget_unlocks_keepassxc_locked_at_startup_and_retries_after_cancel() {
+        use videorc_app_core::desktop::linux::secret_store::SecretStore;
+
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let default = bus.add_collection("/org/freedesktop/secrets/collection/default", true, true);
+        bus.add_item(
+            &default,
+            "/org/freedesktop/secrets/collection/default/1",
+            "ai-provider-test",
+            b"invented-secret-through-store",
+            false,
+        );
+
+        let backend = FakeSecretServiceBackend {
+            bus: bus.clone(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        };
+        // Startup probe sees the locked KeePassXC without opening a prompt.
+        let mut store = SecretStore::new(backend);
+        assert!(!store.status().available);
+        assert_eq!(bus.state.lock().unwrap().unlock_prompts_requested, 0);
+
+        // User cancels the first unlock prompt -> forget fails and leaves the item.
+        bus.state.lock().unwrap().cancel_next_unlock_prompts = 1;
+        assert!(store.forget("ai-provider-test").is_err());
+        assert!(!store.status().available);
+        assert_eq!(bus.item_count("ai-provider-test"), 1);
+
+        // Second try still reaches remove(), unlocks KeePassXC, and deletes the item.
+        store.forget("ai-provider-test").unwrap();
+        assert!(store.status().available);
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
     }
 }

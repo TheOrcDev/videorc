@@ -47,29 +47,53 @@ pub trait SecretBackend {
     fn delete(&mut self, account: &str) -> Result<(), SecretError>;
 }
 
-/// Writes, reads back and deletes a probe item: true only when the whole
-/// round trip worked, as `safeStorage.isEncryptionAvailable()` did.
-pub fn probe_keyring(backend: &mut impl SecretBackend) -> LinuxKeyringStatus {
+struct ProbeOutcome {
+    status: LinuxKeyringStatus,
+    /// True when the probe failed only because the keyring is currently locked
+    /// (not missing or broken). A real account operation may still reach the
+    /// backend so it can show the keyring's unlock prompt.
+    locked: bool,
+}
+
+fn cause_is_locked(cause: &str) -> bool {
+    let lower = cause.to_ascii_lowercase();
+    lower.contains("locked") || lower.contains("prompt")
+}
+
+fn probe_keyring_outcome(backend: &mut impl SecretBackend) -> ProbeOutcome {
     const PROBE: &[u8] = b"videorc keyring probe";
     let round_trip = backend
         .set(PROBE_ACCOUNT, PROBE)
         .and_then(|()| backend.get(PROBE_ACCOUNT))
         .map(|read| read.as_deref() == Some(PROBE));
     let available = matches!(round_trip, Ok(true));
+    let locked = matches!(
+        &round_trip,
+        Err(SecretError::NoStorageAccess(cause)) if cause_is_locked(cause)
+    );
     if round_trip.is_ok() {
         let _ = backend.delete(PROBE_ACCOUNT);
     }
-    LinuxKeyringStatus {
-        backend: if available {
-            SECRET_SERVICE_BACKEND
-        } else {
-            "unknown"
-        }
-        .to_string(),
-        available,
-        // The GPUI app has no `--password-store` switch.
-        user_password_store: None,
+    ProbeOutcome {
+        status: LinuxKeyringStatus {
+            backend: if available {
+                SECRET_SERVICE_BACKEND
+            } else {
+                "unknown"
+            }
+            .to_string(),
+            available,
+            // The GPUI app has no `--password-store` switch.
+            user_password_store: None,
+        },
+        locked,
     }
+}
+
+/// Writes, reads back and deletes a probe item: true only when the whole
+/// round trip worked, as `safeStorage.isEncryptionAvailable()` did.
+pub fn probe_keyring(backend: &mut impl SecretBackend) -> LinuxKeyringStatus {
+    probe_keyring_outcome(backend).status
 }
 
 /// Sign-in starts only with a keyring Videorc can use.
@@ -124,13 +148,18 @@ fn valid_account(account: &str) -> bool {
 pub struct SecretStore<B: SecretBackend> {
     backend: B,
     status: LinuxKeyringStatus,
+    locked: bool,
 }
 
 impl<B: SecretBackend> SecretStore<B> {
     /// Probes the keyring once; [`Self::reprobe`] after the streamer fixes it.
     pub fn new(mut backend: B) -> Self {
-        let status = probe_keyring(&mut backend);
-        Self { backend, status }
+        let outcome = probe_keyring_outcome(&mut backend);
+        Self {
+            backend,
+            status: outcome.status,
+            locked: outcome.locked,
+        }
     }
 
     pub fn status(&self) -> &LinuxKeyringStatus {
@@ -142,7 +171,9 @@ impl<B: SecretBackend> SecretStore<B> {
     }
 
     pub fn reprobe(&mut self) -> &LinuxKeyringStatus {
-        self.status = probe_keyring(&mut self.backend);
+        let outcome = probe_keyring_outcome(&mut self.backend);
+        self.status = outcome.status;
+        self.locked = outcome.locked;
         &self.status
     }
 
@@ -153,16 +184,26 @@ impl<B: SecretBackend> SecretStore<B> {
         if !self.status.available {
             self.reprobe();
         }
-        if !self.status.available {
+        // Let a locked keyring through for real accounts so the backend can
+        // show the keyring's unlock prompt; refuse when no Secret Service is
+        // reachable or the round-trip probe is broken.
+        if !self.status.available && !self.locked {
             return Err(store_error("no keyring Videorc can use"));
         }
         Ok(())
     }
 
+    fn note_success(&mut self) {
+        if !self.status.available {
+            self.reprobe();
+        }
+    }
+
     fn map_backend_error(&mut self, error: SecretError) -> StoreError {
-        if matches!(error, SecretError::NoStorageAccess(_)) {
+        if let SecretError::NoStorageAccess(ref cause) = error {
             self.status.available = false;
             self.status.backend = "unknown".to_string();
+            self.locked = cause_is_locked(cause);
         }
         backend_error(error)
     }
@@ -174,7 +215,9 @@ impl<B: SecretBackend> SecretStore<B> {
         }
         self.backend
             .set(account, plaintext.as_bytes())
-            .map_err(|error| self.map_backend_error(error))
+            .map_err(|error| self.map_backend_error(error))?;
+        self.note_success();
+        Ok(())
     }
 
     /// `Ok(None)` when nothing was sealed under `account`.
@@ -185,8 +228,10 @@ impl<B: SecretBackend> SecretStore<B> {
             .get(account)
             .map_err(|error| self.map_backend_error(error))?
         else {
+            self.note_success();
             return Ok(None);
         };
+        self.note_success();
         if bytes.is_empty() || bytes.len() > MAX_SECRET_BYTES {
             return Err(store_error("empty or oversized secret"));
         }
@@ -199,7 +244,9 @@ impl<B: SecretBackend> SecretStore<B> {
         self.ready(account)?;
         self.backend
             .delete(account)
-            .map_err(|error| self.map_backend_error(error))
+            .map_err(|error| self.map_backend_error(error))?;
+        self.note_success();
+        Ok(())
     }
 }
 
@@ -214,26 +261,52 @@ mod tests {
     struct FakeKeyring {
         items: BTreeMap<String, Vec<u8>>,
         locked: bool,
+        /// No Secret Service daemon is reachable on D-Bus.
+        missing_service: bool,
         /// Stores, but hands back something else (a broken bridge).
         garbles: bool,
+        /// Simulates an interactive unlock prompt for real (non-probe) accounts.
+        unlock_on_prompt: bool,
+        /// Number of interactive unlock prompts the user cancels before accepting.
+        cancel_next_prompts: usize,
         calls: Vec<String>,
+    }
+
+    impl FakeKeyring {
+        fn check_access(&mut self, account: &str) -> Result<(), SecretError> {
+            if self.missing_service {
+                return Err(SecretError::NoStorageAccess(
+                    "ServiceUnknown: no secret service".into(),
+                ));
+            }
+            if self.locked {
+                if account != PROBE_ACCOUNT && self.unlock_on_prompt {
+                    if self.cancel_next_prompts > 0 {
+                        self.cancel_next_prompts -= 1;
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt was dismissed".into(),
+                        ));
+                    }
+                    self.locked = false;
+                    return Ok(());
+                }
+                return Err(SecretError::NoStorageAccess("collection is locked".into()));
+            }
+            Ok(())
+        }
     }
 
     impl SecretBackend for FakeKeyring {
         fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
             self.calls.push(format!("set {account}"));
-            if self.locked {
-                return Err(SecretError::NoStorageAccess("collection is locked".into()));
-            }
+            self.check_access(account)?;
             self.items.insert(account.into(), secret.to_vec());
             Ok(())
         }
 
         fn get(&mut self, account: &str) -> Result<Option<Vec<u8>>, SecretError> {
             self.calls.push(format!("get {account}"));
-            if self.locked {
-                return Err(SecretError::NoStorageAccess("collection is locked".into()));
-            }
+            self.check_access(account)?;
             if self.garbles {
                 return Ok(Some(b"\xff".to_vec()));
             }
@@ -242,6 +315,7 @@ mod tests {
 
         fn delete(&mut self, account: &str) -> Result<(), SecretError> {
             self.calls.push(format!("delete {account}"));
+            self.check_access(account)?;
             self.items.remove(account);
             Ok(())
         }
@@ -322,8 +396,24 @@ mod tests {
         assert!(store.unseal("account-session").is_err());
         assert!(store.forget("account-session").is_err());
         assert!(store.backend().items.is_empty());
+
+        // When no Secret Service exists at all, real accounts never even reach
+        // the backend.
+        let mut missing = SecretStore::new(FakeKeyring {
+            missing_service: true,
+            ..FakeKeyring::default()
+        });
+        assert_eq!(
+            missing
+                .seal("account-session", "token-1")
+                .unwrap_err()
+                .to_string(),
+            STORE_UNAVAILABLE
+        );
+        assert!(missing.unseal("account-session").is_err());
+        assert!(missing.forget("account-session").is_err());
         assert!(
-            !store
+            !missing
                 .backend()
                 .calls
                 .iter()
@@ -400,5 +490,52 @@ mod tests {
         store.backend.locked = false;
         store.forget("ai-provider-test").unwrap();
         assert_eq!(store.unseal("ai-provider-test").unwrap(), None);
+    }
+
+    #[test]
+    fn forget_unlocks_a_keyring_that_was_locked_at_startup() {
+        let mut backend = FakeKeyring {
+            locked: true,
+            unlock_on_prompt: true,
+            ..FakeKeyring::default()
+        };
+        backend
+            .items
+            .insert("ai-provider-test".into(), b"invented-value-locked".to_vec());
+
+        // Startup probe never prompts, so the store starts unavailable.
+        let mut store = SecretStore::new(backend);
+        assert!(!store.status().available);
+
+        // Removing a real account must reach the backend, trigger the unlock
+        // prompt, delete the item, and refresh availability.
+        store.forget("ai-provider-test").unwrap();
+        assert!(store.status().available);
+        assert!(store.backend().items.is_empty());
+    }
+
+    #[test]
+    fn forget_asks_again_after_a_cancelled_unlock_prompt() {
+        let mut store = SecretStore::new(FakeKeyring {
+            unlock_on_prompt: true,
+            ..FakeKeyring::default()
+        });
+        store
+            .seal("ai-provider-test", "invented-value-retry")
+            .unwrap();
+
+        // Keyring locks later; user cancels the first prompt, then accepts the
+        // second. The second try must still reach the backend and succeed.
+        store.backend.locked = true;
+        store.backend.cancel_next_prompts = 1;
+        let first = store.forget("ai-provider-test").unwrap_err();
+        assert_eq!(first.to_string(), STORE_UNAVAILABLE);
+        assert!(first.cause.contains("prompt was dismissed"));
+        assert!(!store.status().available);
+        assert!(store.backend().items.contains_key("ai-provider-test"));
+
+        store.forget("ai-provider-test").unwrap();
+        assert!(store.status().available);
+        assert!(store.backend().items.is_empty());
     }
 }
