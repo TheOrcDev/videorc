@@ -681,7 +681,10 @@
       plan.steps.forEach(function (step, index) {
         var size = stepSize(step.size, view)
         var key = background.id + '-step-' + index
-        if (!targets[key]) fresh = true
+        if (!targets[key]) {
+          fresh = true
+          keptFor = null
+        }
         drawn.push(target(key, size, 'float'))
         if (step.kept && !fresh) return
         pass(
