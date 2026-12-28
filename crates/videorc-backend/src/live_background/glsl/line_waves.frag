@@ -66,9 +66,9 @@ float bend(vec2 p, float t) {
 float river(vec2 p, float y, float t) {
   float drift = 0.7 * (0.18 * sin(p.x * 1.6 - t * 0.33 + 0.7) + 0.1 * sin(p.x * 3.1 + t * 0.21));
   float center = 0.5 * (0.2 * sin(t * 0.17) + 0.08 * sin(t * 0.29 + 1.3));
-  float width = 0.13 * u[3].y;
-  float near = (y - center - drift) / width;
-  float far = (y + 0.22 * sin(t * 0.13 + 2.0) - drift * 0.6 + 0.3) / (width * 0.55);
+  float narrow = 1.0 / (0.13 * u[3].y);
+  float near = (y - center - drift) * narrow;
+  float far = (y + 0.22 * sin(t * 0.13 + 2.0) - drift * 0.6 + 0.3) * (narrow / 0.55);
   return max(exp(-near * near), exp(-far * far) * 0.7);
 }
 
@@ -107,11 +107,6 @@ void main() {
   float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
   float threadShade = mix(1.0, 0.55 + 0.45 / 4294967296.0 * float(pcgWord(pcgStep(uint(int(floor(phi + 0.5)))))), 0.45 * (1.0 - crowd));
 
-  // The intro reveal is finished (React Bits' uReveal = 1).
-  float span = 0.5 * sqrt(aspect * aspect + 1.0);
-  float sweep = span + 0.6;
-  float reveal = 1.0 - smoothstep(sweep - 0.6, sweep, p.x);
-
   float edge = 1.0;
   float edgeFade = u[4].z;
   if (edgeFade > 0.0) {
@@ -125,7 +120,7 @@ void main() {
   vec3 tint = palette(y * 0.3 + p.x * 0.2 + t * u[4].y * 0.02);
   float grain = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
 
-  float strength = (cover + halo) * threadShade * light * u[2].w * reveal * edge;
+  float strength = (cover + halo) * threadShade * light * u[2].w * edge;
   vec3 color = clamp(tint * strength * u[4].w, 0.0, 1.0);
   float alpha = max(color.r, max(color.g, color.b));
   color = clamp(color + grain, 0.0, 1.0);

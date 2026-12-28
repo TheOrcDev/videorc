@@ -51,8 +51,11 @@ float sq(float x) { return x * x; }
 // same bits on every GPU and API (#987, #1077).
 uint pcgStep(uint v) { return v * 747796405u + 2891336453u; }
 uint pcgWord(uint state) { return ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u; }
-uint pcgLast(uint word) { return (word >> 22u) ^ word; }
-uint livePcg(uint v) { return pcgLast(pcgWord(pcgStep(v))); }
+uint livePcg(uint v)
+{
+    uint word = pcgWord(pcgStep(v));
+    return (word >> 22u) ^ word;
+}
 float liveUnit(uint h) { return float(h >> 8u) * (1.0 / 16777216.0); }
 float2 flipUv(float2 uv) { return float2(uv.x, 1.0 - uv.y); }
 
@@ -197,24 +200,6 @@ float shafts(float x, float t, float seed, float aa)
     return lerp(0.05, 1.0, s);
 }
 
-float motes(float2 p, float cell, float t, float seed)
-{
-    p += float2(t * 0.021, -t * 0.013) + seed * 7.31;
-    float2 grid = p / cell;
-    float2 id = floor(grid);
-    float2 f = grid - id;
-    uint dice = pcgLast(pcgWord(cellState(id, uint(seed))));
-    float h = liveUnit(dice);
-    uint place = livePcg(dice);
-    float2 center = 0.25 + 0.5 * float2(uint2(place & 65535u, place >> 16u)) / 65536.0;
-    center += 0.1 * float2(sin(t * 0.7 + h * 31.0), cos(t * 0.6 + h * 23.0));
-    float size = lerp(0.035, 0.09, liveUnit(pcgWord(pcgStep(place))));
-    float edge = length(fwidth(grid)) * 0.7;
-    float twinkle = 0.55 + 0.45 * sin(t * 1.9 + h * 41.0);
-    float mote = (1.0 - smoothstep(size - edge, size + edge, length(f - center))) * twinkle;
-    return h > 0.5 ? 0.0 : mote;
-}
-
 float4 SideRaysPs(LiveVsOutput input) : SV_Target
 {
     float2 res = u[0].xy;
@@ -228,16 +213,17 @@ float4 SideRaysPs(LiveVsOutput input) : SV_Target
     float heading = (u[6].z > 0.5 ? 3.42 : -2.48) + u[6].w + 0.035 * sin(t * 0.21) * u[7].w;
     float2 v = q - rayOrigin;
     float r = length(v);
-    float angle = gmod(atan2(v.y, v.x) - heading + 3.14159265, 6.28318531) - 3.14159265;
+    float angle = atan2(v.y, v.x) - heading;
+    angle -= 6.28318531 * floor(angle * 0.159154943 + 0.5);
     float spread = u[4].x;
     float x = angle * u[4].y;
     float aa = smoothstep(0.12, 0.45, fwidth(x));
     float offset = spread * 0.22;
-    float fanA = exp(-sq((angle + offset) / spread) * 1.4);
-    float fanB = exp(-sq((angle - offset) / (spread * 1.15)) * 1.4);
-    float focus = 1.0 + u[7].z * exp(-sq((angle - u[7].x) / u[7].y));
-    float lightA = fanA * shafts(x, t, 0.0, aa) * focus;
-    float lightB = fanB * shafts(x * 0.83, t * 0.6, 17.0, aa) * focus;
+    float narrow = 1.0 / spread;
+    float fanA = exp(-sq((angle + offset) * narrow) * 1.4);
+    float fanB = exp(-sq((angle - offset) * narrow) * (1.4 / (1.15 * 1.15)));
+    float lightA = fanA * shafts(x, t, 0.0, aa);
+    float lightB = fanB * shafts(x * 0.83, t * 0.6, 17.0, aa);
     float reach = 1.0 / (1.0 + pow(r / 0.4, u[4].w));
     float blendAmount = u[2].w;
     float3 colorA = u[2].rgb;
@@ -245,13 +231,7 @@ float4 SideRaysPs(LiveVsOutput input) : SV_Target
     float3 glowColor = lerp(colorA, colorB, blendAmount);
     float3 light = (colorA * lightA * (1.0 - blendAmount) + colorB * lightB * blendAmount) * 2.0 * reach;
     light += glowColor * u[5].x * exp(-sq(r / 0.4));
-    float dust = u[5].z;
-    float sparkle = motes(q, 0.06, t, 0.0) + 0.7 * motes(q, 0.038, t * 0.8, 9.0);
-    // Dust is 0 or more, so no motes is no light (the GLSL skips the work).
-    light += lerp(glowColor, float3(1.0, 1.0, 1.0), 0.6) * sparkle * (lightA + lightB) * reach * dust * 2.5;
     light *= u[3].w * (1.0 - smoothstep(2.15, 2.6, r));
-    float gray = dot(light, float3(0.2126, 0.7152, 0.0722));
-    light = max(lerp(gray.xxx, light, u[5].y), 0.0);
     float peak = max(light.r, max(light.g, light.b));
     float grain = ditherGrain(fragCoord);
     float mapped = 1.0 - exp(-peak);
@@ -293,9 +273,9 @@ float river(float2 p, float y, float t)
 {
     float drift = 0.7 * (0.18 * sin(p.x * 1.6 - t * 0.33 + 0.7) + 0.1 * sin(p.x * 3.1 + t * 0.21));
     float center = 0.5 * (0.2 * sin(t * 0.17) + 0.08 * sin(t * 0.29 + 1.3));
-    float width = 0.13 * u[3].y;
-    float nearBand = (y - center - drift) / width;
-    float farBand = (y + 0.22 * sin(t * 0.13 + 2.0) - drift * 0.6 + 0.3) / (width * 0.55);
+    float narrow = 1.0 / (0.13 * u[3].y);
+    float nearBand = (y - center - drift) * narrow;
+    float farBand = (y + 0.22 * sin(t * 0.13 + 2.0) - drift * 0.6 + 0.3) * (narrow / 0.55);
     return max(exp(-nearBand * nearBand), exp(-farBand * farBand) * 0.7);
 }
 
@@ -333,9 +313,6 @@ float4 LineWavesPs(LiveVsOutput input) : SV_Target
     cover = lerp(cover, min(width * fw, 1.0), crowd);
     float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
     float threadShade = lerp(1.0, 0.55 + 0.45 / 4294967296.0 * float(pcgWord(pcgStep(uint(int(floor(phi + 0.5)))))), 0.45 * (1.0 - crowd));
-    float span = 0.5 * sqrt(aspect * aspect + 1.0);
-    float sweep = span + 0.6;
-    float reveal = 1.0 - smoothstep(sweep - 0.6, sweep, p.x);
     float edge = 1.0;
     float edgeFade = u[4].z;
     if (edgeFade > 0.0)
@@ -346,7 +323,7 @@ float4 LineWavesPs(LiveVsOutput input) : SV_Target
     }
     float3 tint = palette3(y * 0.3 + p.x * 0.2 + t * u[4].y * 0.02);
     float grain = ditherGrain(fragCoord);
-    float strength = (cover + halo) * threadShade * light * u[2].w * reveal * edge;
+    float strength = (cover + halo) * threadShade * light * u[2].w * edge;
     float3 color = saturate(tint * strength * u[4].w);
     float alpha = max(color.r, max(color.g, color.b));
     color = saturate(color + grain);
