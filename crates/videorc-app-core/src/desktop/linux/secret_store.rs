@@ -199,24 +199,43 @@ mod tests {
         locked: bool,
         /// Stores, but hands back something else (a broken bridge).
         garbles: bool,
+        /// Simulates an interactive unlock prompt for real (non-probe) accounts.
+        unlock_on_prompt: bool,
+        /// Number of interactive unlock prompts the user cancels before accepting.
+        cancel_next_prompts: usize,
         calls: Vec<String>,
+    }
+
+    impl FakeKeyring {
+        fn check_access(&mut self, account: &str) -> Result<(), SecretError> {
+            if self.locked {
+                if account != PROBE_ACCOUNT && self.unlock_on_prompt {
+                    if self.cancel_next_prompts > 0 {
+                        self.cancel_next_prompts -= 1;
+                        return Err(SecretError::NoStorageAccess(
+                            "the keyring prompt was dismissed".into(),
+                        ));
+                    }
+                    self.locked = false;
+                    return Ok(());
+                }
+                return Err(SecretError::NoStorageAccess("collection is locked".into()));
+            }
+            Ok(())
+        }
     }
 
     impl SecretBackend for FakeKeyring {
         fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
             self.calls.push(format!("set {account}"));
-            if self.locked {
-                return Err(SecretError::NoStorageAccess("collection is locked".into()));
-            }
+            self.check_access(account)?;
             self.items.insert(account.into(), secret.to_vec());
             Ok(())
         }
 
         fn get(&mut self, account: &str) -> Result<Option<Vec<u8>>, SecretError> {
             self.calls.push(format!("get {account}"));
-            if self.locked {
-                return Err(SecretError::NoStorageAccess("collection is locked".into()));
-            }
+            self.check_access(account)?;
             if self.garbles {
                 return Ok(Some(b"\xff".to_vec()));
             }
@@ -225,6 +244,7 @@ mod tests {
 
         fn delete(&mut self, account: &str) -> Result<(), SecretError> {
             self.calls.push(format!("delete {account}"));
+            self.check_access(account)?;
             self.items.remove(account);
             Ok(())
         }
@@ -351,5 +371,70 @@ mod tests {
         let error = store.seal("account-session", "token-1").unwrap_err();
         assert_eq!(error.cause, "no keyring access: collection is locked");
         assert_eq!(error.to_string(), STORE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn unlocking_after_startup_reprobes_on_seal_unseal_and_forget() {
+        let mut store = SecretStore::new(FakeKeyring {
+            locked: true,
+            ..FakeKeyring::default()
+        });
+        assert!(!store.status().available);
+
+        store.backend.locked = false;
+        store.seal("ai-provider-test", "invented-value-1").unwrap();
+        assert!(store.status().available);
+        assert_eq!(
+            store.unseal("ai-provider-test").unwrap().as_deref(),
+            Some("invented-value-1")
+        );
+
+        store.backend.locked = true;
+        assert!(store.unseal("ai-provider-test").is_err());
+        store.backend.locked = false;
+        store.forget("ai-provider-test").unwrap();
+        assert_eq!(store.unseal("ai-provider-test").unwrap(), None);
+    }
+
+    #[test]
+    fn forget_unlocks_a_keyring_that_was_locked_at_startup() {
+        let mut backend = FakeKeyring {
+            locked: true,
+            unlock_on_prompt: true,
+            ..FakeKeyring::default()
+        };
+        backend
+            .items
+            .insert("ai-provider-test".into(), b"invented-value-locked".to_vec());
+
+        let mut store = SecretStore::new(backend);
+        assert!(!store.status().available);
+
+        store.forget("ai-provider-test").unwrap();
+        assert!(store.status().available);
+        assert!(store.backend().items.is_empty());
+    }
+
+    #[test]
+    fn forget_asks_again_after_a_cancelled_unlock_prompt() {
+        let mut store = SecretStore::new(FakeKeyring {
+            unlock_on_prompt: true,
+            ..FakeKeyring::default()
+        });
+        store
+            .seal("ai-provider-test", "invented-value-retry")
+            .unwrap();
+
+        store.backend.locked = true;
+        store.backend.cancel_next_prompts = 1;
+        let first = store.forget("ai-provider-test").unwrap_err();
+        assert_eq!(first.to_string(), STORE_UNAVAILABLE);
+        assert!(first.cause.contains("prompt was dismissed"));
+        assert!(!store.status().available);
+        assert!(store.backend().items.contains_key("ai-provider-test"));
+
+        store.forget("ai-provider-test").unwrap();
+        assert!(store.status().available);
+        assert!(store.backend().items.is_empty());
     }
 }
