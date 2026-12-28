@@ -349,8 +349,8 @@ void main() {
     // The wall begins half a pixel deep, so that an edge can cover any part of a pixel.
     float deep = deepAt(eye + aim * t) - 0.5 * size * t;
     if (deep > 0.0) {
-      // Back to the face, between the last two places.
-      for (int k = 0; k < 3; k++) {
+      // Back to the face, between the last two places, until they are close to each other.
+      for (int k = 0; k < 8 && t - before > 0.3 * size * t; k++) {
         float at = mix(before, t, clamp(was / (was - deep), 0.05, 0.95));
         float there = deepAt(eye + aim * at) - 0.5 * size * at;
         if (there > 0.0) {
@@ -361,7 +361,7 @@ void main() {
           was = there;
         }
       }
-      t = before;
+      t = mix(before, t, was / (was - deep));
       break;
     }
     float part = clamp(1.0 + deep / (size * t), 0.0, 1.0);

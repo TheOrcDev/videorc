@@ -376,8 +376,8 @@ float4 canyonPassMain(float2 frag)
         float deep = canyonDeepAt(eye + aim * t) - 0.5 * size * t;
         if (deep > 0.0)
         {
-            // Back to the face, between the last two places.
-            for (int k = 0; k < 3; k++)
+            // Back to the face, between the last two places, until they are close to each other.
+            for (int k = 0; k < 8 && t - before > 0.3 * size * t; k++)
             {
                 float at = lerp(before, t, clamp(was / (was - deep), 0.05, 0.95));
                 float there = canyonDeepAt(eye + aim * at) - 0.5 * size * at;
@@ -392,7 +392,7 @@ float4 canyonPassMain(float2 frag)
                     was = there;
                 }
             }
-            t = before;
+            t = lerp(before, t, was / (was - deep));
             break;
         }
         float part = clamp(1.0 + deep / (size * t), 0.0, 1.0);
