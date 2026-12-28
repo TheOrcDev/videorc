@@ -7,8 +7,9 @@
   both) and Neon AI Gateway (Sidekick only: it has no speech, so captions need a
   second key, Deepgram first). Captions and Sidekick are released together,
   behind one hidden switch until then. S1 to S4 are safe to start now, S5 to S8
-  after a real try with the owner's keys (S0); Sidekick's instructions are
-  rewritten and need the owner's yes before any push. Point by voice on an own key follows with its own test.
+  after a real try with the owner's keys (S0); Sidekick
+  gets newly written, plain instructions for this (today's stay private), and
+  they need the owner's yes before any push. Point by voice on an own key follows with its own test.
   No models on the person's own computer.
 - 2026-12-22: [Plan 283](283-blind-spots.md), the owner's pick (W71, round 3
   ideas Q443): **Blind spots**. While recording or streaming a screen (or a

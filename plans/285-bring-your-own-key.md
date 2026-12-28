@@ -14,7 +14,8 @@
 - **Asked by** the owner on 2026-12-28 (W282): "lets plan out BYOK for
   Videorc".
 - **State**: DECIDED 2026-12-28, all five questions answered. No code, no
-  sign-ups, no keys used. Nothing starts before the owner says so.
+  sign-ups, no keys used. Nothing starts before the owner says so;
+  the coordinator has asked.
 - **Base**: `origin/main` `fbff9733e` (2026-12-28).
 - **Scope**: the native app and the backend on macOS, Windows and Linux, plus
   website text. Not the legacy Electron UI.
@@ -49,8 +50,8 @@ Where the answers pull against each other:
    A person with only a Neon key gets Sidekick and needs a second key for
    captions. See "The two main gateways".
 2. **"Both together" makes the first release wait for the slower half.** Sidekick
-   needs the owner's yes to publishing its instructions, and an updated answer to
-   YouTube about chat. Captions alone would need neither.
+   needs newly written instructions and the owner's yes to them. The updated answer to
+   YouTube no longer holds it up: without it, Sidekick starts without YouTube chat.
 3. **Linux gets only half of it** while the app keeps live captions off there.
 4. **Free and "Point may hear" together** make spoken Point free for people with an
    own key. It is Premium today.
@@ -97,9 +98,9 @@ Three findings that shape the plan:
    when it is closed. The engine is built so that there is never a second paid
    stream. A key for captions is nearly a key for all of them, so the plan must
    say on purpose which ones may read it.
-2. **Sidekick's instructions are not in the app.** Prompts, answer schemas and
-   the cleaning of answers live on the website, in a private repository. Direct
-   calls mean porting them to Rust, where they become public under AGPL.
+2. **Sidekick's instructions are not in the app.** They live on the website, in a
+   private repository, and stay there. Direct calls need instructions of their own in
+   the app, which anyone can read (section 6).
 3. **The app switches live captions off on Linux**
    (`captions_platform_unavailable_reason`), saying the microphone goes straight
    to FFmpeg. The engine's sound mix now offers its audio to captions on Linux
@@ -402,12 +403,18 @@ What we take from it:
 
 ## 6. What of Sidekick becomes public
 
-Today Sidekick's instructions sit in a private repository. An app that calls the AI
-company itself must carry them, so anyone can read them. **They are public the
-moment a branch is pushed**, not when it is merged. So the text is cleaned first, the
-owner reads it, and only then is anything pushed.
+**Decided by the coordinator on 2026-12-28:** Sidekick on an own key gets **newly
+written, plain instructions**. Today's instructions stay private and keep running
+Videorc's cloud; they are not ported, shortened or copied. An app that calls the AI
+company itself must carry its instructions, so the new text can be read by anyone, and
+it is **public the moment a branch is pushed**, not when it is merged. So it is written
+and checked on the computer, the owner reads it, and only then is anything pushed.
 
-**Becomes public, and that is fine.** It says how Sidekick works, not how to beat it:
+**It can be a bit weaker than on Videorc's cloud, and the app says so**, in Settings → AI
+beside Sidekick's choice: "On your own key, Sidekick uses simpler instructions and can
+miss more."
+
+**What the new text covers.** It says how Sidekick works, not how to beat it:
 
 - What it is: a helper that reads chat for a busy streamer.
 - How it groups the same question from several people, and what counts as urgent.
@@ -419,16 +426,15 @@ owner reads it, and only then is anything pushed.
 - The shape of its answer, and the checks on it: only messages that exist, lengths and
   numbers capped, unknown words thrown away.
 
-**Rewrite before it goes out:**
+**How it is written:**
 
-- One clean version.
-- No words about our server, other models, time limits or measurements.
-- No comments copied from the private code. It is written fresh in Rust, with a new
-  history, never copied over with the old one.
+- From this list, not from today's text. One version, in Rust, with its own history.
+- No words about our server, other models, time limits or measurements, and no comments
+  from the private code.
 - Test chats are invented for this. None of the private test sets is copied: before
   anyone looks into using one, it is checked for real viewers' words.
 
-**Stays private:** our abuse checks, how our own service is run, and the marked test
+**Stays private:** today's instructions, our abuse checks, how our own service is run, and the marked test
 sets with their results.
 
 **Rules that must come along**, because they protect people and not us:
@@ -555,7 +561,7 @@ stand-in.
 usage counter, the failure messages. After a Neon key: the one line about captions. While S10 isn't in, the hidden page says that Sidekick isn't connected yet.
 _Done:_ looked at in dark and light on all three systems, and with a screen reader.
 
-**S9. Sidekick's instructions, clean (needs the owner's yes).** Written as section 6
+**S9. New instructions for Sidekick (needs the owner's yes).** Written new, as section 6
 says, reviewed on the computer by the second model for anything that should stay
 private, read by the owner, and only then pushed. _Done:_ the owner's yes, in writing in
 this plan.
@@ -563,17 +569,26 @@ this plan.
 **S10. Sidekick reads chat on an own key.** Questions, drafts, mood, summary, promises,
 and the four simple warnings, on both gateways, for people without Premium too. With
 captions on, it also reads what the streamer says. Our cloud keeps its own tuned version, so
-the two are allowed to differ; the page and the setup say so. One model at a time, never two
+the two are allowed to differ, and the app says that Sidekick can miss
+more on an own key. Each chat platform has its own switch in the code; **YouTube's is
+off** until the owner has sent the answer (S11). With YouTube off, not one YouTube
+message may go to the AI company, and a streamer who is live only on YouTube is told
+that Sidekick has no chat to read. One model at a time, never two
 side by side, so nobody pays twice for one answer. Speed is measured per model first. _Done:_ a new
 invented test set, with the misses written down; a set of chat messages that try to give
-Sidekick orders, none obeyed; `smoke:buddy-commands` unchanged.
+Sidekick orders, none obeyed;
+with YouTube off, a chat of YouTube and Twitch messages in which only Twitch's leave the
+computer; `smoke:buddy-commands` unchanged.
 
 **S11. Release both.** YouTube's developer policies allow a user's data to go to agents
-that user expressly approved, with the privacy policy saying so: our compliance answer and the privacy page are updated **before** the switch is turned on.
-The owner sends that answer. Sidekick already sends YouTube chat to an AI company
+that user expressly approved, with the privacy policy saying so: the privacy page is updated
+**before** the switch is turned on, and our compliance answer before Sidekick reads
+YouTube chat on an own key. The owner sends that answer. Sidekick already sends YouTube chat to an AI company
 through our cloud and the privacy page says so; what is new is that the person picks the
 company. We found no rule that names AI, and none that says to wait for YouTube's reply.
-If it isn't ready, Sidekick on an own key can ship without reading YouTube chat. _Done:_ the
+**If it isn't ready, Sidekick on an own key starts
+without YouTube chat** (coordinator, 2026-12-28): it reads the other platforms, and the
+app says "Sidekick can't read YouTube chat on your own key yet." _Done:_ the
 switch, the website text, the help pages, and one long private test with each main
 gateway.
 
@@ -595,7 +610,7 @@ a stream of its own, which costs the person as much as captions do, so the switc
 that first), the avatar's voice, the planner, and memory, which never gets YouTube chat.
 On the two gateways also what needs a decision model: "talking about this", free-form
 voice commands, the streamer's own rules, highlights, and the watchdog's chat reading.
-Each brings text that goes through S9's cleaning.
+Each brings new text, written and approved as in S9.
 
 **S15. Clean cut on an own key.** Vercel or Deepgram for words, any text company for the
 analysis.
