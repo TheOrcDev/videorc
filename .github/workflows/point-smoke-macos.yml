@@ -1,15 +1,7 @@
 name: Point smoke on a hosted Mac
 
-# `pnpm smoke:point` runs on a GitHub-hosted Mac and on no other, so this is
-# the only place its names, Highlight and Zoom in a shared window are checked.
-# Started by hand only, on any branch:
-#   gh workflow run point-smoke-macos.yml --ref <branch>
-# Run it before a release when Point, captions or the renderer changed. A red
-# run gets looked at; it doesn't hold a release by itself.
-#
-# Everything it shows, hears and answers is made for the test: a test pattern,
-# a test window, a fixture camera, a spoken file, a local stand-in for the
-# transcription service and local stream receivers. It needs no secret.
+# TRIAL BRANCH, never merged: builds the Mac app as a release does (no signing
+# identity, no secret, no upload) and measures the DMG against its limit.
 on:
   workflow_dispatch:
 
@@ -17,17 +9,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: point-smoke-macos-${{ github.ref }}
+  group: mac-size-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  point:
-    name: Three runs in a row
+  size:
+    name: Mac package size
     runs-on: macos-15
-    timeout-minutes: 150
+    timeout-minutes: 170
     env:
       RUST_MIN_STACK: '8388608'
-      # The machine is this job's own: nothing to queue behind.
       VIDEORC_SMOKE_HOST_LOCK: '0'
       VIDEORC_SMOKE_MEMORY_CHECK: '0'
       VIDEORC_SMOKE_BUILD_SLOTS: '0'
@@ -39,13 +30,6 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.100.1
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          # The dependencies the CI Rust job saved on main; only that job saves.
-          shared-key: rust
-          save-if: false
 
       - name: Set up pnpm
         uses: pnpm/action-setup@v4
@@ -59,73 +43,35 @@ jobs:
           node-version: '24.6.0'
           cache: pnpm
 
-      - name: Install FFmpeg
-        # Version 8 by name: Homebrew's ffmpeg 9.1 hung in a check here.
-        run: |
-          set -euo pipefail
-          brew install --quiet ffmpeg@8
-          bin="$(brew --prefix ffmpeg@8)/bin"
-          "$bin/ffmpeg" -version | sed -n 1p
-          echo "$bin" >> "$GITHUB_PATH"
-          echo "VIDEORC_SMOKE_FFMPEG_PATH=$bin/ffmpeg" >> "$GITHUB_ENV"
-          echo "VIDEORC_SMOKE_FFPROBE_PATH=$bin/ffprobe" >> "$GITHUB_ENV"
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build the app
-        timeout-minutes: 75
-        env:
-          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      - name: Metal compiler
+        run: xcodebuild -version && xcrun -sdk macosx metal --version
+
+      - name: Build FFmpeg and libsrt
         run: |
           set -euo pipefail
-          cargo build --locked -p videorc-backend --bin videorc-backend --bin videorc-mcp
-          cargo build --locked -p videorc-app --bin Videorc
+          pnpm ffmpeg:build:macos > "$RUNNER_TEMP/ffmpeg.log" 2>&1 || { tail -40 "$RUNNER_TEMP/ffmpeg.log"; exit 1; }
+          pnpm libsrt:build:macos > "$RUNNER_TEMP/libsrt.log" 2>&1 || { tail -40 "$RUNNER_TEMP/libsrt.log"; exit 1; }
 
-      - name: Run the smoke three times
-        timeout-minutes: 60
-        env:
-          VIDEORC_APP: gpui
-          VIDEORC_GPUI_APP_BINARY: ${{ github.workspace }}/target/debug/Videorc
+      - name: Build the release programs
         run: |
-          set -uo pipefail
-          failed=0
-          for run in 1 2 3; do
-            out="$RUNNER_TEMP/point/run-$run"
-            mkdir -p "$out"
-            # A build that just ended still keeps the machine busy.
-            for _ in $(seq 60); do
-              sysctl -n vm.loadavg | awk '{ exit !($2 < 3) }' && break
-              sleep 10
-            done
-            echo "::group::Run $run, load $(sysctl -n vm.loadavg)"
-            code=0
-            VIDEORC_SMOKE_OUTPUT_DIR="$out" node scripts/smoke-point-app.mjs 2>&1 |
-              tee "$out/lines.txt" || code=$?
-            echo '::endgroup::'
-            if [ "$code" -ne 0 ]; then
-              echo "::error::Run $run failed. Its report and pictures are in the artifact."
-              failed=1
-            elif grep -q '^SKIP smoke:point' "$out/lines.txt"; then
-              echo "::error::Run $run left a part out: $(grep '^SKIP smoke:point' "$out/lines.txt")"
-              failed=1
-            else
-              echo "Run $run passed."
-            fi
-          done
-          exit "$failed"
+          set -euo pipefail
+          cargo build --locked --release -p videorc-backend --bin videorc-backend --bin videorc-mcp
+          cargo build --locked --release -p videorc-app --bin Videorc --no-default-features
 
-      - name: Upload reports and pictures
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: point-smoke-macos
-          # Named one by one, so the app's profile and the videos stay out.
-          path: |
-            ${{ runner.temp }}/point/run-*/lines.txt
-            ${{ runner.temp }}/point/run-*/point-report.json
-            ${{ runner.temp }}/point/run-*/pattern/*.png
-            ${{ runner.temp }}/point/run-*/pieces/*.png
-            ${{ runner.temp }}/point/run-*/window/*.png
-          if-no-files-found: warn
-          retention-days: 3
+      - name: Package, sign ad hoc and make the DMG
+        run: |
+          set -euo pipefail
+          pnpm package:gpui:macos
+          pnpm sign:gpui:macos:local
+          pnpm dmg:gpui:macos
+
+      - name: Measure
+        run: |
+          set -euo pipefail
+          dmg="$(ls target/gpui-package/macos/*.dmg)"
+          echo "MAC-DMG-BYTES $(stat -f %z "$dmg")"
+          find target/gpui-package/macos/Videorc.app -type f -size +300k -exec stat -f '%z %N' {} + | sort -rn | head -40
+          node scripts/check-gpui-package-size.mjs --platform macos --package "$dmg" --dir target/gpui-package/macos/Videorc.app
