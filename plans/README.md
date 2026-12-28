@@ -1,5 +1,13 @@
 # Implementation Plans
 
+- 2026-12-28: [Plan 285](285-bring-your-own-key.md), the owner's ask (W282):
+  bring your own key. PLAN ONLY, five questions open. People paste a key from an
+  AI company they already pay, and captions and Sidekick run on it, straight from
+  their computer: Videorc's servers see neither the key nor the content. First
+  version (S1 to S3): a key store per system, one function that decides who
+  answers a feature, and live captions through Deepgram or Soniox. Then Sidekick
+  reading chat (S4, S5), which moves its prompts into this public repository.
+  S0, a listening test, needs keys only the owner can make.
 - 2026-12-22: [Plan 283](283-blind-spots.md), the owner's pick (W71, round 3
   ideas Q443): **Blind spots**. While recording or streaming a screen (or a
   single window on macOS), Videorc draws a quiet, click-through outline on
