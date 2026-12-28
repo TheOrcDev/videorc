@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, ClipboardItem, Context, Entity, Window, div, prelude::*, px};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, Focusable, Window, div, prelude::*, px,
+};
 use gpui_base::input::InputEvent;
 use serde_json::{Value, json};
 use videorc_app_core::ai_keys::{self as keys, Done, KeyEngine, KeyEntry};
@@ -33,6 +35,7 @@ use videorc_kit::{
 use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyCheckState, AiKeyProvider, AiKeysStatus};
 
 use crate::app::ai_keys::{Engine, cant_tell, hand_overs, look_again, open_vault};
+use crate::screens::dialogs::submit_on_enter;
 
 /// The open window: whose key, and what was typed.
 struct Form {
@@ -163,12 +166,11 @@ impl AiKeysPage {
             cx.subscribe_in(
                 field,
                 window,
-                |this, _, event: &InputEvent, window, cx| match event {
+                |this, _, event: &InputEvent, _, cx| match event {
                     InputEvent::Change => {
                         this.form_error = None;
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } => this.save(window, cx),
                     _ => {}
                 },
             )
@@ -193,6 +195,8 @@ impl AiKeysPage {
         cx.notify();
     }
 
+    /// Save and check, from the button or Enter: only what the button would
+    /// take.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         let provider = form.provider;
@@ -523,19 +527,31 @@ impl AiKeysPage {
         let mut body = div().flex().flex_col().gap(px(12.));
         if view.needs_address {
             body = body.child(
-                Field::new("ai-key-address").label(copy::ADDRESS).child(
-                    Input::new("ai-key-address-input", &form.address)
-                        .accessibility_label(copy::ADDRESS)
-                        .disabled(self.pending),
-                ),
+                Field::new("ai-key-address")
+                    .label(copy::ADDRESS)
+                    .child(submit_on_enter(
+                        cx.listener(|this, _, window, cx| this.save(window, cx)),
+                        Input::new("ai-key-address-input", &form.address)
+                            .accessibility_label(copy::ADDRESS)
+                            .disabled(self.pending),
+                    )),
             );
         }
-        let mut field = Field::new("ai-key-field").label(copy::KEY).child(
-            Input::new("ai-key-input", &form.key)
-                .accessibility_label(copy::KEY)
-                .disabled(self.pending)
-                .invalid(self.form_error.is_some()),
-        );
+        let mut field = Field::new("ai-key-field")
+            .label(copy::KEY)
+            .child(submit_on_enter(
+                cx.listener(|this, _, window, cx| this.save(window, cx)),
+                Input::new("ai-key-input", &form.key)
+                    .accessibility_label(copy::KEY)
+                    .disabled(self.pending)
+                    .invalid(self.form_error.is_some()),
+            ));
+        let first = if view.needs_address {
+            &form.address
+        } else {
+            &form.key
+        }
+        .focus_handle(cx);
         if let Some(error) = &self.form_error {
             field = field.error(error.clone());
         }
@@ -545,6 +561,7 @@ impl AiKeysPage {
         body = body.children(view.get_key_blocked.map(note));
         let url = view.get_key_url;
         Dialog::new("ai-key-form", &self.form_dialog, view.title)
+            .initial_focus(first)
             .child(body)
             .footer(
                 Button::new("ai-key-get")
@@ -560,12 +577,13 @@ impl AiKeysPage {
                     .disabled(self.pending)
                     .on_click(cx.listener(|this, _, window, cx| this.close_form(window, cx))),
             )
-            .footer(
+            .footer(submit_on_enter(
+                cx.listener(|this, _, window, cx| this.save(window, cx)),
                 Button::new("ai-key-save")
                     .label(copy::SAVE)
                     .disabled(self.pending || !ready)
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
+            ))
             .into_any_element()
     }
 
