@@ -161,17 +161,12 @@ impl AiKeysPage {
         let address =
             cx.new(|cx| InputState::new(window, cx).placeholder(copy::ADDRESS_PLACEHOLDER));
         for field in [&key, &address] {
-            cx.subscribe_in(
-                field,
-                window,
-                |this, _, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => {
-                        this.form_error = None;
-                        cx.notify();
-                    }
-                    _ => {}
-                },
-            )
+            cx.subscribe_in(field, window, |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.form_error = None;
+                    cx.notify();
+                }
+            })
             .detach();
         }
         self.form = Some(Form {
