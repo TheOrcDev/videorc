@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, ClipboardItem, Context, Entity, Window, div, prelude::*, px};
+use gpui_base::input::InputEvent;
 use serde_json::{Value, json};
 use videorc_app_core::ai_keys::{self as keys, KeyEngine, KeyEntry, KeyFailure};
 use videorc_app_core::settings_page::ai::{self, KeyRow, Tone, copy};
@@ -21,7 +22,7 @@ use videorc_kit::{
     button::{Button, ButtonVariant},
     dialog::{Dialog, DialogHandle},
     field::Field,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputState},
     list_row::GroupedList,
     page::ConfigGrid,
     panel_section::PanelSection,
