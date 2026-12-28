@@ -124,23 +124,23 @@ Both products exist under exactly these names. **Neon AI Gateway** is a product 
 Neon, the Postgres database company, out of beta since 2026-09-18. Both charge the
 model maker's price with no markup of their own; card fees may come on top at Vercel.
 
-|                                                               | Vercel AI Gateway                                                                                                                                                                                 | Neon AI Gateway                                                                                                          |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| **Live captions**                                             | **Yes**, over the stream the app already speaks                                                                                                                                                   | **No.** No live speech, no speech to text for files. Only its Gemini models can be sent a sound file, which is not live  |
-| **Sidekick reading chat**                                     | **Yes**                                                                                                                                                                                           | **Yes**                                                                                                                  |
-| Decision models (flags, "talking about this", voice commands) | Yes                                                                                                                                                                                               | Yes, but in a shape of its own (`/typesafe/v1/systemone`)                                                                |
-| Clean cut (words with times from a file)                      | Possible: speech to text for files, word times depend on the model                                                                                                                                | No                                                                                                                       |
-| Point by voice                                                | Possible, on the same stream                                                                                                                                                                      | No                                                                                                                       |
-| New avatars                                                   | Has picture models; not planned here                                                                                                                                                              | Has picture models; not planned here                                                                                     |
-| Address                                                       | One for everyone, `ai-gateway.vercel.sh`                                                                                                                                                          | **Each person has their own**, `<branch>-api.ai.<cell>.<region>.aws.neon.tech`                                           |
-| What a person pastes                                          | The key                                                                                                                                                                                           | The key **and** the address                                                                                              |
-| Getting a key                                                 | A Vercel account. No project needed                                                                                                                                                               | A Neon account, and a database project in one of four regions, even if they never use the database                       |
-| Paying                                                        | $5 a month free, but only for models marked as free, and only with a payment card on file. Everything else needs bought credits, which end the free $5                                            | Prepaid, $5 at least, by card, nothing free; credits end after 12 months. Below $2 left it stops answering               |
-| Limits the person can set                                     | A budget and an end date per key                                                                                                                                                                  | An end date per key, through its API only. A daily limit set by Neon, $20 at first and $500 once the account is verified |
-| Works like OpenAI's                                           | Yes, `/v1`. Strict JSON answers, tools, pictures                                                                                                                                                  | Yes, `/v1`. Strict JSON answers on most models                                                                           |
-| Small text model                                              | `gpt-6-luna`, $0.10 in and $0.50 out per million tokens                                                                                                                                           | The same model at the same price                                                                                         |
-| What it keeps                                                 | Says it deletes prompts and answers when the request is done. The company behind the model has its own rules; asking for "keeps nothing" per request costs nothing extra but needs bought credits | Says content may be kept up to 30 days to check for abuse (its models run through Databricks). No "keeps nothing" choice |
-| Key looks like                                                | `vck_…`                                                                                                                                                                                           | `nt_live_…`                                                                                                              |
+|                                                               | Vercel AI Gateway                                                                                                                                                                                 | Neon AI Gateway                                                                                                                                      |
+| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Live captions**                                             | **Yes**, over the stream the app already speaks                                                                                                                                                   | **No.** No live speech, no speech to text for files. Only its Gemini models can be sent a sound file, which is not live                              |
+| **Sidekick reading chat**                                     | **Yes**                                                                                                                                                                                           | **Yes**                                                                                                                                              |
+| Decision models (flags, "talking about this", voice commands) | Yes                                                                                                                                                                                               | Yes, but in a shape of its own (`/typesafe/v1/systemone`)                                                                                            |
+| Clean cut (words with times from a file)                      | Possible: speech to text for files, word times depend on the model                                                                                                                                | No                                                                                                                                                   |
+| Point by voice                                                | Possible, on the same stream                                                                                                                                                                      | No                                                                                                                                                   |
+| New avatars                                                   | Has picture models; not planned here                                                                                                                                                              | Has picture models; not planned here                                                                                                                 |
+| Address                                                       | One for everyone, `ai-gateway.vercel.sh`                                                                                                                                                          | **Each person has their own**, `<branch>-api.ai.<cell>.<region>.aws.neon.tech`                                                                       |
+| What a person pastes                                          | The key                                                                                                                                                                                           | The key **and** the address                                                                                                                          |
+| Getting a key                                                 | A Vercel account. No project needed                                                                                                                                                               | A Neon account, and a database project in one of four regions, even if they never use the database                                                   |
+| Paying                                                        | $5 a month free, but only for models marked as free, and only with a payment card on file. Everything else needs bought credits, which end the free $5                                            | Prepaid, $5 at least, by card, nothing free; credits end after 12 months. Below $2 left it stops answering                                           |
+| Limits the person can set                                     | A budget and an end date per key                                                                                                                                                                  | An end date per key, through its API only. A daily limit set by Neon, $20 at first and $500 once the account is verified                             |
+| Works like OpenAI's                                           | Yes, `/v1`. Strict JSON answers, tools, pictures                                                                                                                                                  | Yes, `/v1`. Strict JSON answers on most models                                                                                                       |
+| Small text model                                              | `gpt-6-luna`, $0.10 in and $0.50 out per million tokens                                                                                                                                           | The same model at the same price, but only with a billing address in the account. Without one: `qwen3-next-80b-a3b-instruct`, $0.15 in and $1.20 out |
+| What it keeps                                                 | Says it deletes prompts and answers when the request is done. The company behind the model has its own rules; asking for "keeps nothing" per request costs nothing extra but needs bought credits | Says content may be kept up to 30 days to check for abuse (its models run through Databricks). No "keeps nothing" choice                             |
+| Key looks like                                                | `vck_…`                                                                                                                                                                                           | `nt_live_…`                                                                                                                                          |
 
 **Vercel's free account is for personal, non-commercial use** (its terms, section 4).
 A streamer who earns money with the channel may need Vercel's Pro plan, $20 a month,
@@ -171,6 +171,32 @@ shows one figure, $0.10 an hour, and xAI's own page says $0.10 for files and $0.
 live. We say $0.20 until S0 has seen a bill. It doesn't list Serbian. For languages it lacks,
 `deepgram/nova-3` through the same key; Vercel says it sets Deepgram's training opt-out
 itself (not when a person has stored a Deepgram key of their own at Vercel). Whether Serbian works there is an S0 question.
+
+**Neon's default model works on a plain account.** Many people won't have a billing
+address at Neon, and then the well-known small models are refused. So the default is a
+model that needs none, if its answers are good enough:
+
+1. First candidate: `qwen3-next-80b-a3b-instruct`. In the try-out it took 2.3 s and cost
+   about a sixth of the next one per call.
+2. Second: `deepseek-v4-1-flash-1017-fast`, 1.9 s, dearer because it writes more.
+
+S10's invented test set decides: found questions, warnings, promises, no order from chat
+obeyed, nothing made up, English answers, 9 s at most. If neither is good enough, the
+default is `gpt-6-luna`, and setup asks for the billing address before Sidekick can be
+turned on. The app looks at the account's model list first and never starts a model that
+isn't in it.
+
+**When Neon refuses a model for the missing billing address**, the app says what
+happened and what helps, and never just "error 403":
+
+- In Settings, beside the key: "Neon only opens this model to accounts with a billing
+  address. Add one in Neon under Billing, or use Qwen3 Next, which works without it."
+  Buttons: **Use Qwen3 Next** and **Open Neon billing**. The second opens Neon's own page;
+  Videorc never asks for the address.
+- During a stream nothing pops up. Sidekick changes to the model that works, if the
+  person allowed that in Settings; otherwise it pauses with the same sentence in its
+  panel. It never changes to another company.
+- After the address is added, **Check** reads the list again and offers the other models.
 
 **Neon has other keys that open a person's database.** Those must never land here. The
 app accepts only a key that starts with
@@ -356,7 +382,9 @@ never switches company on its own.
 | The company's longest session is near (OpenAI 60 min, Soniox 300 min) | Change to a new stream in a pause; sound waits meanwhile and nothing said is lost, as our cloud stream does today | —                                                | Nothing                                                                            |
 | Videorc's own daily ceiling                                           | —                                                                                                                 | Pauses                                           | "Sidekick reached today's safety limit." Go on today                               |
 
-Neon answers 429 for its speed limit, its daily limit and a balance under $2, all
+Neon answers 403 with "model requires a billing address on file" when the account has
+none; the app knows it by that sentence, because there is no code for it, and treats any
+other 403 as a key without the right for the AI Gateway. Neon answers 429 for its speed limit, its daily limit and a balance under $2, all
 with the same code: only `unavailable_reason` and the message tell them apart, and
 retrying the last two is useless. Vercel answers 402 for an empty balance and for a
 key's used-up budget, 403 when the account has no payment card or the model isn't
@@ -502,9 +530,8 @@ measurements:
 
 - **`gpt-6-luna` is not open to every account.** It and seven other small models from
   OpenAI, Google and Anthropic answered 403, "model requires a billing address on file".
-  The model list names only what the account may use (27 here), so the app picks from
-  that list, best known first, and never a fixed name. The message for a person:
-  "Add a billing address at Neon to use more models."
+  The
+  model list names only what the account may use (27 here).
 - **Check can use the model list**: 200 with the right key, 401 with a wrong one. The
   chat address answers a wrong key with 401 and an unknown model with 400.
 - **The strict answer works** on `deepseek-v4-1-flash-1017-fast` (1.9 s),
@@ -556,8 +583,8 @@ an error table per gateway. Its only instruction is a neutral test question, not
 Sidekick's. It asks Vercel for companies that keep nothing; an account without bought
 credits is refused that, and then the app says so and lets the person choose, never
 quietly dropping it. S0 or this slice finds out whether Neon's model list refuses a
-wrong key; if not, Check says "Key saved. We'll know when you start." _Done:_ stand-ins
-for both, with every error from the table.
+wrong key; if not, Check says "Key saved. We'll know when you start." _Done:_ stand-ins for both, with every error from the table, the missing billing
+address among them, and a model list without the default model.
 
 **S6. Captions on a Vercel key.** The app's existing stream, opened with the person's
 key. A provider trait behind the caption session: open, send, keep alive, partial,
