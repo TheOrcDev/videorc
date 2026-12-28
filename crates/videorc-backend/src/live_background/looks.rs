@@ -368,8 +368,6 @@ struct SideRays {
     tilt_degrees: f32,
     falloff: f32,
     glow: f32,
-    saturation: f32,
-    dust: f32,
 }
 
 const SIDE_RAYS_LOOK: SideRays = SideRays {
@@ -385,8 +383,6 @@ const SIDE_RAYS_LOOK: SideRays = SideRays {
     tilt_degrees: 0.0,
     falloff: 1.6,
     glow: 1.0,
-    saturation: 1.0,
-    dust: 0.0,
 };
 
 fn side_rays(id: &'static str, name: &'static str, props: SideRays) -> LiveLook {
@@ -405,16 +401,15 @@ fn side_rays(id: &'static str, name: &'static str, props: SideRays) -> LiveLook 
             with(hex(props.ray_color1), props.blend),
             with(hex(props.ray_color2), props.intensity),
             [props.spread, props.density, props.sharpness, props.falloff],
-            [props.glow, props.saturation, props.dust, 1.0],
+            [props.glow, 0.0, 0.0, 1.0],
             [
                 frame[0],
                 frame[1],
                 frame[2],
                 props.tilt_degrees.to_radians(),
             ],
-            // Focus (angle, width, strength) rests at strength 0 without a
-            // pointer; sway is on.
-            [0.0, (props.spread * 0.25).max(0.06), 0.0, 1.0],
+            // Sway is on.
+            [0.0, 0.0, 0.0, 1.0],
             base(0.0),
         ]),
     }

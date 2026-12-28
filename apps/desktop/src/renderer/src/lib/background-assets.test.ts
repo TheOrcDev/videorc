@@ -741,6 +741,18 @@ describe('live backgrounds in the registry (plan 190)', () => {
       expect(live.settings.silk?.look).toBe('midnight')
       expect(Object.keys(live.settings).sort()).toStrictEqual(['silk', id].sort())
     }
+    // Picked in the first setup and never tuned: no look is stored.
+    for (const settings of [{}, { horizon: { dimPercent: 35 } }]) {
+      const { live } = reconcileRegistry({
+        ...createDefaultRegistry(),
+        live: { activeId: 'horizon', settings }
+      })
+      expect(live.activeId).toBe('smoke')
+      expect(live.settings.smoke?.look).toBe('wisps')
+    }
+    // An id nobody ever shipped stays unknown.
+    const unknown = { ...createDefaultRegistry(), live: { activeId: 'silk-x', settings: {} } }
+    expect(reconcileRegistry(unknown).live.activeId).toBeNull()
     // One that was not on the scene leaves nothing behind.
     const idle = reconcileRegistry(stored(null, 'orbit')).live
     expect(idle.activeId).toBeNull()

@@ -16,24 +16,23 @@ vec2 rotate(vec2 p, float a) {
   return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
-// PCG over whole numbers, then the top 24 bits as a value in [0, 1): the same
-// bits on every GPU and API.
-uint pcg(uint v) {
-  uint state = v * 747796405u + 2891336453u;
-  uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-  return (word >> 22u) ^ word;
+// PCG over whole numbers: the same bits on every GPU and API. Its first step
+// only multiplies and adds, so it is taken once for a cell and its neighbours.
+uint pcgStep(uint v) {
+  return v * 747796405u + 2891336453u;
 }
 
-float unit(uint h) {
-  return float(h >> 8u) * (1.0 / 16777216.0);
+uint pcgWord(uint state) {
+  return ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
 }
 
-// The number of a cell of the plane, which `pcg` then mixes. A step to the
-// right or up adds 2^32 divided by the golden ratio or by the root of two.
-const uint STEP_X = 2654435769u;
-const uint STEP_Y = 3037000499u;
-uint cellNumber(vec2 cell) {
-  return uint(int(cell.x)) * STEP_X + uint(int(cell.y)) * STEP_Y;
+// A cell of the plane after PCG's first step. A step to the right or up adds
+// 2^32 divided by the golden ratio or by the root of two, times that step's
+// factor: neighbours cost one addition each.
+const uint CELL_X = 3729788621u;
+const uint CELL_Y = 3231885327u;
+uint cellState(vec2 cell, uint seed) {
+  return uint(int(cell.x)) * CELL_X + uint(int(cell.y)) * CELL_Y + pcgStep(seed);
 }
 
 /**
@@ -44,10 +43,10 @@ float noise(vec2 p, uint seed) {
   vec2 cell = floor(p);
   vec2 f = p - cell;
   vec2 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  uint at = cellNumber(cell) + seed;
-  float below = mix(unit(pcg(at)), unit(pcg(at + STEP_X)), w.x);
-  float above = mix(unit(pcg(at + STEP_Y)), unit(pcg(at + STEP_X + STEP_Y)), w.x);
-  return mix(below, above, w.y);
+  uint at = cellState(cell, seed);
+  float below = mix(float(pcgWord(at)), float(pcgWord(at + CELL_X)), w.x);
+  float above = mix(float(pcgWord(at + CELL_Y)), float(pcgWord(at + CELL_X + CELL_Y)), w.x);
+  return mix(below, above, w.y) * (1.0 / 4294967296.0);
 }
 
 float smootherstep(float edge0, float edge1, float x) {
@@ -67,9 +66,9 @@ float bend(vec2 p, float t) {
 float river(vec2 p, float y, float t) {
   float drift = 0.7 * (0.18 * sin(p.x * 1.6 - t * 0.33 + 0.7) + 0.1 * sin(p.x * 3.1 + t * 0.21));
   float center = 0.5 * (0.2 * sin(t * 0.17) + 0.08 * sin(t * 0.29 + 1.3));
-  float width = 0.13 * u[3].y;
-  float near = (y - center - drift) / width;
-  float far = (y + 0.22 * sin(t * 0.13 + 2.0) - drift * 0.6 + 0.3) / (width * 0.55);
+  float narrow = 1.0 / (0.13 * u[3].y);
+  float near = (y - center - drift) * narrow;
+  float far = (y + 0.22 * sin(t * 0.13 + 2.0) - drift * 0.6 + 0.3) * (narrow / 0.55);
   return max(exp(-near * near), exp(-far * far) * 0.7);
 }
 
@@ -106,12 +105,7 @@ void main() {
   float cover = clamp(min(dist + width * 0.5, 0.5) - max(dist - width * 0.5, -0.5), 0.0, 1.0);
   cover = mix(cover, min(width * fw, 1.0), crowd);
   float halo = exp(-dist / (2.2 * pixel)) * (1.0 - crowd) * u[2].z;
-  float threadShade = mix(1.0, 0.55 + 0.45 * unit(pcg(uint(int(floor(phi + 0.5))))), 0.45 * (1.0 - crowd));
-
-  // The intro reveal is finished (React Bits' uReveal = 1).
-  float span = 0.5 * sqrt(aspect * aspect + 1.0);
-  float sweep = span + 0.6;
-  float reveal = 1.0 - smoothstep(sweep - 0.6, sweep, p.x);
+  float threadShade = mix(1.0, 0.55 + 0.45 / 4294967296.0 * float(pcgWord(pcgStep(uint(int(floor(phi + 0.5)))))), 0.45 * (1.0 - crowd));
 
   float edge = 1.0;
   float edgeFade = u[4].z;
@@ -126,7 +120,7 @@ void main() {
   vec3 tint = palette(y * 0.3 + p.x * 0.2 + t * u[4].y * 0.02);
   float grain = (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
 
-  float strength = (cover + halo) * threadShade * light * u[2].w * reveal * edge;
+  float strength = (cover + halo) * threadShade * light * u[2].w * edge;
   vec3 color = clamp(tint * strength * u[4].w, 0.0, 1.0);
   float alpha = max(color.r, max(color.g, color.b));
   color = clamp(color + grain, 0.0, 1.0);
