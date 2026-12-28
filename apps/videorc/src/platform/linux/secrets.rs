@@ -4,11 +4,12 @@
 //!
 //! The items carry keyring-rs's attributes (`service`, `username`, `target`)
 //! so the `keyring` crate plan 260 names for macOS and Windows reads the same
-//! items if Linux moves onto it. The transfer is the spec's `plain` session:
-//! the bytes cross the session bus only, as with libsecret's default.
+//! items if Linux moves onto it. Secrets cross the session bus encrypted with
+//! the Secret Service's `dh-ietf1024-sha256-aes128-cbc-pkcs7` session
+//! (plan 285 S2).
 //!
-//! The startup and Health probes never open a prompt. A store or read of a
-//! real secret can finish the keyring's unlock prompt.
+//! The startup and Health probes never open a prompt. A store, read or delete
+//! of a real secret can finish the keyring's unlock or delete prompt.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,12 +17,19 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aes::Aes128;
 use ashpd::zbus;
 use ashpd::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use futures_util::StreamExt;
+use hkdf::Hkdf;
+use num_bigint::BigUint;
+use sha2::Sha256;
 use videorc_app_core::desktop::linux::secret_store::{
     PROBE_ACCOUNT, SECRET_SERVICE_NAME, SecretBackend, SecretError,
 };
+use zeroize::Zeroizing;
 
 use super::bus::{Bus, CALL_DEADLINE};
 
@@ -32,6 +40,19 @@ const COLLECTION_INTERFACE: &str = "org.freedesktop.Secret.Collection";
 const ITEM_INTERFACE: &str = "org.freedesktop.Secret.Item";
 const SESSION_INTERFACE: &str = "org.freedesktop.Secret.Session";
 const PROMPT_INTERFACE: &str = "org.freedesktop.Secret.Prompt";
+/// The Secret Service encrypted-transfer algorithm (RFC 2409 Group 2 + HKDF-SHA256 + AES-128-CBC).
+const ENCRYPTED_ALGORITHM: &str = "dh-ietf1024-sha256-aes128-cbc-pkcs7";
+/// RFC 2409 Section 6.2 Second Oakley Group 1024-bit MODP safe prime.
+const DH_PRIME_BYTES: [u8; 128] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc9, 0x0f, 0xda, 0xa2, 0x21, 0x68, 0xc2, 0x34,
+    0xc4, 0xc6, 0x62, 0x8b, 0x80, 0xdc, 0x1c, 0xd1, 0x29, 0x02, 0x4e, 0x08, 0x8a, 0x67, 0xcc, 0x74,
+    0x02, 0x0b, 0xbe, 0xa6, 0x3b, 0x13, 0x9b, 0x22, 0x51, 0x4a, 0x08, 0x79, 0x8e, 0x34, 0x04, 0xdd,
+    0xef, 0x95, 0x19, 0xb3, 0xcd, 0x3a, 0x43, 0x1b, 0x30, 0x2b, 0x0a, 0x6d, 0xf2, 0x5f, 0x14, 0x37,
+    0x4f, 0xe1, 0x35, 0x6d, 0x6d, 0x51, 0xc2, 0x45, 0xe4, 0x85, 0xb5, 0x76, 0x62, 0x5e, 0x7e, 0xc6,
+    0xf4, 0x4c, 0x42, 0xe9, 0xa6, 0x37, 0xed, 0x6b, 0x0b, 0xff, 0x5c, 0xb6, 0xf4, 0x06, 0xb7, 0xed,
+    0xee, 0x38, 0x6b, 0xfb, 0x5a, 0x89, 0x9f, 0xa5, 0xae, 0x9f, 0x24, 0x11, 0x7c, 0x4b, 0x1f, 0xe6,
+    0x49, 0x28, 0x66, 0x51, 0xec, 0xe6, 0x53, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
 /// The Secret Service uses "/" for an absent object.
 const NO_OBJECT: &str = "/";
 /// Give the user time to enter a wallet password.
@@ -101,118 +122,300 @@ impl SecretService {
     }
 }
 
-async fn default_collection(
-    connection: &zbus::Connection,
-) -> Result<Option<OwnedObjectPath>, SecretError> {
-    let service = zbus::Proxy::new(connection, SERVICE, SERVICE_PATH, SERVICE_INTERFACE)
-        .await
-        .map_err(secret_error)?;
-    let alias: OwnedObjectPath = service
-        .call("ReadAlias", &("default",))
-        .await
-        .map_err(secret_error)?;
-    if alias.as_str() != NO_OBJECT {
-        return Ok(Some(alias));
+/// Thin seam over `org.freedesktop.secrets` so `store`, `read`, `remove` and
+/// session negotiation can be exercised against a fake keyring in unit tests
+/// without a live session D-Bus daemon.
+trait SecretBus: Clone + Send + Sync + 'static {
+    fn read_default_collection(
+        &self,
+    ) -> impl Future<Output = Result<Option<OwnedObjectPath>, SecretError>> + Send;
+    fn collection_locked(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> impl Future<Output = Result<bool, SecretError>> + Send;
+    fn unlock_paths(
+        &self,
+        paths: &[OwnedObjectPath],
+    ) -> impl Future<Output = Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError>> + Send;
+    fn complete_prompt(
+        &self,
+        path: &OwnedObjectPath,
+    ) -> impl Future<Output = Result<OwnedValue, SecretError>> + Send;
+    fn dismiss_prompt(&self, path: &OwnedObjectPath) -> impl Future<Output = ()> + Send;
+    fn open_session(
+        &self,
+        algorithm: &str,
+        input: OwnedValue,
+    ) -> impl Future<Output = Result<(OwnedValue, OwnedObjectPath), SecretError>> + Send;
+    fn close_session(&self, session: &OwnedObjectPath) -> impl Future<Output = ()> + Send;
+    fn search_collection_items(
+        &self,
+        collection: &OwnedObjectPath,
+        attributes: HashMap<String, String>,
+    ) -> impl Future<Output = Result<Vec<OwnedObjectPath>, SecretError>> + Send;
+    fn search_service_items(
+        &self,
+        attributes: HashMap<String, String>,
+    ) -> impl Future<Output = Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretError>> + Send;
+    fn create_item(
+        &self,
+        collection: &OwnedObjectPath,
+        label: String,
+        attributes: HashMap<String, String>,
+        session: OwnedObjectPath,
+        parameters: Vec<u8>,
+        value: Vec<u8>,
+    ) -> impl Future<Output = Result<(OwnedObjectPath, OwnedObjectPath), SecretError>> + Send;
+    fn get_secret(
+        &self,
+        item: &OwnedObjectPath,
+        session: &OwnedObjectPath,
+    ) -> impl Future<Output = Result<(OwnedObjectPath, Vec<u8>, Vec<u8>, String), SecretError>> + Send;
+    fn delete_item(
+        &self,
+        item: &OwnedObjectPath,
+    ) -> impl Future<Output = Result<OwnedObjectPath, SecretError>> + Send;
+}
+
+impl SecretBus for zbus::Connection {
+    async fn read_default_collection(&self) -> Result<Option<OwnedObjectPath>, SecretError> {
+        let service = zbus::Proxy::new(self, SERVICE, SERVICE_PATH, SERVICE_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        let alias: OwnedObjectPath = service
+            .call("ReadAlias", &("default",))
+            .await
+            .map_err(secret_error)?;
+        if alias.as_str() != NO_OBJECT {
+            return Ok(Some(alias));
+        }
+        let collections: Vec<OwnedObjectPath> = service
+            .get_property("Collections")
+            .await
+            .map_err(secret_error)?;
+        Ok(collections.into_iter().next())
     }
-    let collections: Vec<OwnedObjectPath> = service
-        .get_property("Collections")
-        .await
-        .map_err(secret_error)?;
-    Ok(collections.into_iter().next())
+
+    async fn collection_locked(&self, path: &OwnedObjectPath) -> Result<bool, SecretError> {
+        let collection = zbus::Proxy::new(self, SERVICE, path.as_str(), COLLECTION_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        collection
+            .get_property("Locked")
+            .await
+            .map_err(secret_error)
+    }
+
+    async fn unlock_paths(
+        &self,
+        paths: &[OwnedObjectPath],
+    ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError> {
+        let reply = self
+            .call_method(
+                Some(SERVICE),
+                SERVICE_PATH,
+                Some(SERVICE_INTERFACE),
+                "Unlock",
+                &(paths,),
+            )
+            .await
+            .map_err(secret_error)?;
+        reply.body().deserialize().map_err(secret_error)
+    }
+
+    async fn complete_prompt(&self, path: &OwnedObjectPath) -> Result<OwnedValue, SecretError> {
+        let prompt = zbus::Proxy::new(self, SERVICE, path.as_str(), PROMPT_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        let completed = tokio::time::timeout(PROMPT_DEADLINE, async {
+            // A prompt can complete before the method reply reaches us.
+            let mut signals = prompt
+                .receive_signal("Completed")
+                .await
+                .map_err(secret_error)?;
+            let _: () = prompt.call("Prompt", &("",)).await.map_err(secret_error)?;
+            let signal = signals.next().await.ok_or_else(|| {
+                SecretError::NoStorageAccess("the keyring closed its prompt".to_string())
+            })?;
+            let (dismissed, result): (bool, OwnedValue) =
+                signal.body().deserialize().map_err(secret_error)?;
+            if dismissed {
+                return Err(SecretError::NoStorageAccess(
+                    "the keyring prompt was dismissed".to_string(),
+                ));
+            }
+            Ok(result)
+        })
+        .await;
+        match completed {
+            Ok(result) => result,
+            Err(_) => {
+                self.dismiss_prompt(path).await;
+                Err(SecretError::NoStorageAccess(
+                    "the keyring prompt timed out".to_string(),
+                ))
+            }
+        }
+    }
+
+    async fn dismiss_prompt(&self, path: &OwnedObjectPath) {
+        let _ = tokio::time::timeout(
+            CALL_DEADLINE,
+            self.call_method(
+                Some(SERVICE),
+                path.as_str(),
+                Some(PROMPT_INTERFACE),
+                "Dismiss",
+                &(),
+            ),
+        )
+        .await;
+    }
+
+    async fn open_session(
+        &self,
+        algorithm: &str,
+        input: OwnedValue,
+    ) -> Result<(OwnedValue, OwnedObjectPath), SecretError> {
+        let reply = self
+            .call_method(
+                Some(SERVICE),
+                SERVICE_PATH,
+                Some(SERVICE_INTERFACE),
+                "OpenSession",
+                &(algorithm, input),
+            )
+            .await
+            .map_err(secret_error)?;
+        reply.body().deserialize().map_err(secret_error)
+    }
+
+    async fn close_session(&self, session: &OwnedObjectPath) {
+        let _ = self
+            .call_method(
+                Some(SERVICE),
+                session.as_str(),
+                Some(SESSION_INTERFACE),
+                "Close",
+                &(),
+            )
+            .await;
+    }
+
+    async fn search_collection_items(
+        &self,
+        collection: &OwnedObjectPath,
+        attributes: HashMap<String, String>,
+    ) -> Result<Vec<OwnedObjectPath>, SecretError> {
+        let proxy = zbus::Proxy::new(self, SERVICE, collection.as_str(), COLLECTION_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        proxy
+            .call("SearchItems", &(attributes,))
+            .await
+            .map_err(secret_error)
+    }
+
+    async fn search_service_items(
+        &self,
+        attributes: HashMap<String, String>,
+    ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretError> {
+        let reply = self
+            .call_method(
+                Some(SERVICE),
+                SERVICE_PATH,
+                Some(SERVICE_INTERFACE),
+                "SearchItems",
+                &(attributes,),
+            )
+            .await
+            .map_err(secret_error)?;
+        reply.body().deserialize().map_err(secret_error)
+    }
+
+    async fn create_item(
+        &self,
+        collection: &OwnedObjectPath,
+        label: String,
+        attributes: HashMap<String, String>,
+        session: OwnedObjectPath,
+        parameters: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(OwnedObjectPath, OwnedObjectPath), SecretError> {
+        let proxy = zbus::Proxy::new(self, SERVICE, collection.as_str(), COLLECTION_INTERFACE)
+            .await
+            .map_err(secret_error)?;
+        let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
+        properties.insert(
+            "org.freedesktop.Secret.Item.Label",
+            Value::from(label.as_str()),
+        );
+        properties.insert(
+            "org.freedesktop.Secret.Item.Attributes",
+            Value::from(attributes),
+        );
+        proxy
+            .call(
+                "CreateItem",
+                &(properties, (session, parameters, value, "text/plain"), true),
+            )
+            .await
+            .map_err(secret_error)
+    }
+
+    async fn get_secret(
+        &self,
+        item: &OwnedObjectPath,
+        session: &OwnedObjectPath,
+    ) -> Result<(OwnedObjectPath, Vec<u8>, Vec<u8>, String), SecretError> {
+        let reply = self
+            .call_method(
+                Some(SERVICE),
+                item.as_str(),
+                Some(ITEM_INTERFACE),
+                "GetSecret",
+                &(session.clone(),),
+            )
+            .await
+            .map_err(secret_error)?;
+        reply.body().deserialize().map_err(secret_error)
+    }
+
+    async fn delete_item(&self, item: &OwnedObjectPath) -> Result<OwnedObjectPath, SecretError> {
+        let reply = self
+            .call_method(
+                Some(SERVICE),
+                item.as_str(),
+                Some(ITEM_INTERFACE),
+                "Delete",
+                &(),
+            )
+            .await
+            .map_err(secret_error)?;
+        reply.body().deserialize().map_err(secret_error)
+    }
 }
 
 fn no_collection() -> SecretError {
     SecretError::NoStorageAccess("the keyring has no collection".to_string())
 }
 
-async fn collection_proxy<'path>(
-    connection: &zbus::Connection,
-    path: &'path OwnedObjectPath,
-) -> Result<zbus::Proxy<'path>, SecretError> {
-    zbus::Proxy::new(connection, SERVICE, path.as_str(), COLLECTION_INTERFACE)
-        .await
-        .map_err(secret_error)
+fn item_attributes(account: &str) -> HashMap<String, String> {
+    [
+        ("service".to_string(), SECRET_SERVICE_NAME.to_string()),
+        ("username".to_string(), account.to_string()),
+        ("target".to_string(), TARGET.to_string()),
+    ]
+    .into_iter()
+    .collect()
 }
 
-async fn collection_locked(collection: &zbus::Proxy<'_>) -> Result<bool, SecretError> {
-    collection
-        .get_property("Locked")
-        .await
-        .map_err(secret_error)
-}
-
-async fn dismiss_prompt(connection: &zbus::Connection, path: &OwnedObjectPath) {
-    let _ = tokio::time::timeout(
-        CALL_DEADLINE,
-        connection.call_method(
-            Some(SERVICE),
-            path.as_str(),
-            Some(PROMPT_INTERFACE),
-            "Dismiss",
-            &(),
-        ),
-    )
-    .await;
-}
-
-async fn complete_prompt(
-    connection: &zbus::Connection,
-    path: &OwnedObjectPath,
-) -> Result<OwnedValue, SecretError> {
-    let prompt = zbus::Proxy::new(connection, SERVICE, path.as_str(), PROMPT_INTERFACE)
-        .await
-        .map_err(secret_error)?;
-    let completed = tokio::time::timeout(PROMPT_DEADLINE, async {
-        // A prompt can complete before the method reply reaches us.
-        let mut signals = prompt
-            .receive_signal("Completed")
-            .await
-            .map_err(secret_error)?;
-        let _: () = prompt.call("Prompt", &("",)).await.map_err(secret_error)?;
-        let signal = signals.next().await.ok_or_else(|| {
-            SecretError::NoStorageAccess("the keyring closed its prompt".to_string())
-        })?;
-        let (dismissed, result): (bool, OwnedValue) =
-            signal.body().deserialize().map_err(secret_error)?;
-        if dismissed {
-            return Err(SecretError::NoStorageAccess(
-                "the keyring prompt was dismissed".to_string(),
-            ));
-        }
-        Ok(result)
-    })
-    .await;
-    match completed {
-        Ok(result) => result,
-        Err(_) => {
-            dismiss_prompt(connection, path).await;
-            Err(SecretError::NoStorageAccess(
-                "the keyring prompt timed out".to_string(),
-            ))
-        }
-    }
-}
-
-async fn unlock(
-    connection: &zbus::Connection,
-    paths: &[OwnedObjectPath],
-) -> Result<(), SecretError> {
-    let reply = connection
-        .call_method(
-            Some(SERVICE),
-            SERVICE_PATH,
-            Some(SERVICE_INTERFACE),
-            "Unlock",
-            &(paths,),
-        )
-        .await
-        .map_err(secret_error)?;
-    let (unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
-        reply.body().deserialize().map_err(secret_error)?;
+async fn unlock<B: SecretBus>(bus: &B, paths: &[OwnedObjectPath]) -> Result<(), SecretError> {
+    let (unlocked, prompt) = bus.unlock_paths(paths).await?;
     if prompt.as_str() != NO_OBJECT {
         // Unlock reports immediate grants in the reply and deferred grants
         // in Completed. A completed prompt can still grant no access.
-        let result = complete_prompt(connection, &prompt).await?;
+        let result = bus.complete_prompt(&prompt).await?;
         let granted = Vec::<OwnedObjectPath>::try_from(result).map_err(secret_error)?;
         if !granted.is_empty() {
             return Ok(());
@@ -224,16 +427,100 @@ async fn unlock(
     Ok(())
 }
 
+struct DhKeypair {
+    private_bytes: Zeroizing<[u8; 128]>,
+    public_bytes: Vec<u8>,
+}
+
+impl DhKeypair {
+    fn generate() -> Result<Self, SecretError> {
+        let prime = BigUint::from_bytes_be(&DH_PRIME_BYTES);
+        let generator = BigUint::from(2u8);
+        let mut private_bytes = Zeroizing::new([0u8; 128]);
+        getrandom::fill(private_bytes.as_mut()).map_err(|error| {
+            SecretError::Platform(format!("no random bytes for keyring session: {error}"))
+        })?;
+        // Keep the exponent in [2, prime - 2].
+        private_bytes[0] &= 0x7f;
+        private_bytes[127] |= 0x02;
+        let private = BigUint::from_bytes_be(private_bytes.as_ref());
+        let public_bytes = generator.modpow(&private, &prime).to_bytes_be();
+        Ok(Self {
+            private_bytes,
+            public_bytes,
+        })
+    }
+
+    fn derive_aes128_key(
+        &self,
+        peer_public_bytes: &[u8],
+    ) -> Result<Zeroizing<[u8; 16]>, SecretError> {
+        if peer_public_bytes.is_empty() || peer_public_bytes.len() > DH_PRIME_BYTES.len() {
+            return Err(SecretError::Platform(
+                "the keyring returned an invalid DH public key".to_string(),
+            ));
+        }
+        let prime = BigUint::from_bytes_be(&DH_PRIME_BYTES);
+        let one = BigUint::from(1u8);
+        let peer_pub = BigUint::from_bytes_be(peer_public_bytes);
+        if peer_pub <= one || peer_pub >= &prime - &one {
+            return Err(SecretError::Platform(
+                "the keyring returned an out-of-range DH public key".to_string(),
+            ));
+        }
+        let private = BigUint::from_bytes_be(self.private_bytes.as_ref());
+        let shared = Zeroizing::new(peer_pub.modpow(&private, &prime).to_bytes_be());
+        let mut padded = Zeroizing::new([0u8; 128]);
+        let start = padded.len().saturating_sub(shared.len());
+        padded[start..].copy_from_slice(&shared);
+        let mut key = Zeroizing::new([0u8; 16]);
+        Hkdf::<Sha256>::new(None, padded.as_ref())
+            .expand(&[], key.as_mut())
+            .map_err(|_| SecretError::Platform("HKDF expansion failed".to_string()))?;
+        Ok(key)
+    }
+}
+
+fn encrypt_secret(key: &[u8; 16], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), SecretError> {
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).map_err(|error| {
+        SecretError::Platform(format!("no random IV for keyring secret: {error}"))
+    })?;
+    let encryptor = cbc::Encryptor::<Aes128>::new_from_slices(key, &iv)
+        .map_err(|_| SecretError::Platform("bad AES-128-CBC parameters".to_string()))?;
+    let ciphertext = encryptor.encrypt_padded_vec_mut::<Pkcs7>(plaintext);
+    Ok((iv.to_vec(), ciphertext))
+}
+
+fn decrypt_secret(key: &[u8; 16], iv: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SecretError> {
+    if iv.len() != 16 || ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+        return Err(SecretError::Platform(
+            "the keyring returned malformed encrypted secret bytes".to_string(),
+        ));
+    }
+    let decryptor = cbc::Decryptor::<Aes128>::new_from_slices(key, iv)
+        .map_err(|_| SecretError::Platform("bad AES-128-CBC parameters".to_string()))?;
+    decryptor
+        .decrypt_padded_vec_mut::<Pkcs7>(ciphertext)
+        .map_err(|_| SecretError::Platform("could not decrypt the keyring secret".to_string()))
+}
+
 struct SessionGuard {
     path: OwnedObjectPath,
+    key: Zeroizing<[u8; 16]>,
     runtime: tokio::runtime::Handle,
     cleanup: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 impl SessionGuard {
-    fn new(path: OwnedObjectPath, cleanup: impl Future<Output = ()> + Send + 'static) -> Self {
+    fn new(
+        path: OwnedObjectPath,
+        key: Zeroizing<[u8; 16]>,
+        cleanup: impl Future<Output = ()> + Send + 'static,
+    ) -> Self {
         Self {
             path,
+            key,
             runtime: tokio::runtime::Handle::current(),
             cleanup: Some(Box::pin(cleanup)),
         }
@@ -260,144 +547,110 @@ impl Drop for SessionGuard {
     }
 }
 
-async fn open_session(connection: &zbus::Connection) -> Result<SessionGuard, SecretError> {
-    let reply = connection
-        .call_method(
-            Some(SERVICE),
-            SERVICE_PATH,
-            Some(SERVICE_INTERFACE),
-            "OpenSession",
-            &("plain", Value::from("")),
-        )
-        .await
-        .map_err(secret_error)?;
-    let (_, session): (OwnedValue, OwnedObjectPath) =
-        reply.body().deserialize().map_err(secret_error)?;
-    let connection = connection.clone();
+async fn open_session<B: SecretBus>(bus: &B) -> Result<SessionGuard, SecretError> {
+    let keypair = DhKeypair::generate()?;
+    let input =
+        OwnedValue::try_from(Value::from(keypair.public_bytes.as_slice())).map_err(secret_error)?;
+    let (output, session) = bus.open_session(ENCRYPTED_ALGORITHM, input).await?;
+    let peer_public = Vec::<u8>::try_from(output).map_err(secret_error)?;
+    let key = match keypair.derive_aes128_key(&peer_public) {
+        Ok(key) => key,
+        Err(error) => {
+            bus.close_session(&session).await;
+            return Err(error);
+        }
+    };
+    let bus = bus.clone();
     let path = session.clone();
-    Ok(SessionGuard::new(session, async move {
-        close_session(&connection, &path).await;
+    Ok(SessionGuard::new(session, key, async move {
+        bus.close_session(&path).await;
     }))
 }
 
-async fn close_session(connection: &zbus::Connection, session: &OwnedObjectPath) {
-    let _ = connection
-        .call_method(
-            Some(SERVICE),
-            session.as_str(),
-            Some(SESSION_INTERFACE),
-            "Close",
-            &(),
-        )
-        .await;
-}
-
 /// The items for `account`: the unlocked ones and the locked ones.
-async fn search(
-    connection: &zbus::Connection,
+async fn search<B: SecretBus>(
+    bus: &B,
     account: &str,
 ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretError> {
-    let attributes: HashMap<&str, &str> = [
-        ("service", SECRET_SERVICE_NAME),
-        ("username", account),
-        ("target", TARGET),
-    ]
-    .into_iter()
-    .collect();
+    let attributes = item_attributes(account);
     if account == PROBE_ACCOUNT {
         // KeePassXC can open its own unlock dialog from Service.SearchItems.
         // The probe only needs the collection where it writes its test item.
-        let path = default_collection(connection)
+        let path = bus
+            .read_default_collection()
             .await?
             .ok_or_else(no_collection)?;
-        let collection = collection_proxy(connection, &path).await?;
-        if collection_locked(&collection).await? {
+        if bus.collection_locked(&path).await? {
             return Err(locked());
         }
-        let items = collection
-            .call("SearchItems", &(attributes,))
-            .await
-            .map_err(secret_error)?;
+        let items = bus.search_collection_items(&path, attributes).await?;
         return Ok((items, Vec::new()));
     }
-    let reply = connection
-        .call_method(
-            Some(SERVICE),
-            SERVICE_PATH,
-            Some(SERVICE_INTERFACE),
-            "SearchItems",
-            &(attributes,),
-        )
-        .await
-        .map_err(secret_error)?;
-    reply.body().deserialize().map_err(secret_error)
+    bus.search_service_items(attributes).await
 }
 
-async fn store(
-    connection: zbus::Connection,
-    account: String,
-    secret: Vec<u8>,
-) -> Result<(), SecretError> {
+async fn store<B: SecretBus>(bus: B, account: String, secret: Vec<u8>) -> Result<(), SecretError> {
+    let secret = Zeroizing::new(secret);
     let interactive = account != PROBE_ACCOUNT;
-    let collection = default_collection(&connection)
+    let collection = bus
+        .read_default_collection()
         .await?
         .ok_or_else(no_collection)?;
-    let proxy = collection_proxy(&connection, &collection).await?;
-    if collection_locked(&proxy).await? {
+    if bus.collection_locked(&collection).await? {
         if !interactive {
             return Err(locked());
         }
-        unlock(&connection, std::slice::from_ref(&collection)).await?;
+        unlock(&bus, std::slice::from_ref(&collection)).await?;
     }
 
-    let session = open_session(&connection).await?;
+    let session = open_session(&bus).await?;
+    let (parameters, ciphertext) = match encrypt_secret(&session.key, &secret) {
+        Ok(encrypted) => encrypted,
+        Err(error) => {
+            session.close().await;
+            return Err(error);
+        }
+    };
     // CreateItem can defer the write to a prompt that still needs the session.
-    let result = create_item(&proxy, &session.path, &account, secret, interactive).await;
+    let result = create_item(
+        &bus,
+        &collection,
+        &session.path,
+        &account,
+        parameters,
+        ciphertext,
+        interactive,
+    )
+    .await;
     session.close().await;
     result
 }
 
-async fn create_item(
-    collection: &zbus::Proxy<'_>,
+async fn create_item<B: SecretBus>(
+    bus: &B,
+    collection: &OwnedObjectPath,
     session: &OwnedObjectPath,
     account: &str,
-    secret: Vec<u8>,
+    parameters: Vec<u8>,
+    ciphertext: Vec<u8>,
     interactive: bool,
 ) -> Result<(), SecretError> {
-    let attributes: HashMap<&str, &str> = [
-        ("service", SECRET_SERVICE_NAME),
-        ("username", account),
-        ("target", TARGET),
-    ]
-    .into_iter()
-    .collect();
-    let label = label(account);
-    let mut properties: HashMap<&str, Value<'_>> = HashMap::new();
-    properties.insert(
-        "org.freedesktop.Secret.Item.Label",
-        Value::from(label.as_str()),
-    );
-    properties.insert(
-        "org.freedesktop.Secret.Item.Attributes",
-        Value::from(attributes),
-    );
-    let (mut item, prompt): (OwnedObjectPath, OwnedObjectPath) = collection
-        .call(
-            "CreateItem",
-            &(
-                properties,
-                (session.clone(), Vec::<u8>::new(), secret, "text/plain"),
-                true,
-            ),
+    let (mut item, prompt) = bus
+        .create_item(
+            collection,
+            label(account),
+            item_attributes(account),
+            session.clone(),
+            parameters,
+            ciphertext,
         )
-        .await
-        .map_err(secret_error)?;
+        .await?;
     if prompt.as_str() != NO_OBJECT {
         if !interactive {
-            dismiss_prompt(collection.connection(), &prompt).await;
+            bus.dismiss_prompt(&prompt).await;
             return Err(locked());
         }
-        let result = complete_prompt(collection.connection(), &prompt).await?;
+        let result = bus.complete_prompt(&prompt).await?;
         item = OwnedObjectPath::try_from(result).map_err(secret_error)?;
     }
     if item.as_str() == NO_OBJECT {
@@ -406,29 +659,26 @@ async fn create_item(
     Ok(())
 }
 
-async fn read(
-    connection: zbus::Connection,
-    account: String,
-) -> Result<Option<Vec<u8>>, SecretError> {
-    let (mut unlocked, mut locked_items) = search(&connection, &account).await?;
+async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, SecretError> {
+    let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
     // KeePassXC cannot list items from a locked database. Unlock the default
     // collection when the service has no matches, then search for the item.
     if account != PROBE_ACCOUNT
         && unlocked.is_empty()
         && locked_items.is_empty()
-        && let Some(path) = default_collection(&connection).await?
-        && collection_locked(&collection_proxy(&connection, &path).await?).await?
+        && let Some(path) = bus.read_default_collection().await?
+        && bus.collection_locked(&path).await?
     {
-        unlock(&connection, std::slice::from_ref(&path)).await?;
-        (unlocked, locked_items) = search(&connection, &account).await?;
+        unlock(&bus, std::slice::from_ref(&path)).await?;
+        (unlocked, locked_items) = search(&bus, &account).await?;
     }
     if unlocked.is_empty() && !locked_items.is_empty() {
         if account == PROBE_ACCOUNT {
             return Err(locked());
         }
-        unlock(&connection, &locked_items).await?;
+        unlock(&bus, &locked_items).await?;
         // A service may unlock the whole collection in response to item paths.
-        (unlocked, locked_items) = search(&connection, &account).await?;
+        (unlocked, locked_items) = search(&bus, &account).await?;
     }
     let Some(item) = unlocked.first() else {
         return if locked_items.is_empty() {
@@ -437,44 +687,59 @@ async fn read(
             Err(locked())
         };
     };
-    let session = open_session(&connection).await?;
-    let reply = connection
-        .call_method(
-            Some(SERVICE),
-            item.as_str(),
-            Some(ITEM_INTERFACE),
-            "GetSecret",
-            &(session.path.clone(),),
-        )
-        .await
-        .map_err(secret_error);
+    let session = open_session(&bus).await?;
+    let reply = bus.get_secret(item, &session.path).await;
+    let decrypted = reply
+        .and_then(|(_, parameters, value, _)| decrypt_secret(&session.key, &parameters, &value));
     session.close().await;
-    let (_, _, value, _): (OwnedObjectPath, Vec<u8>, Vec<u8>, String) =
-        reply?.body().deserialize().map_err(secret_error)?;
-    Ok(Some(value))
+    Ok(Some(decrypted?))
 }
 
-async fn remove(connection: zbus::Connection, account: String) -> Result<(), SecretError> {
-    let (unlocked, locked_items) = search(&connection, &account).await?;
-    if unlocked.is_empty() && !locked_items.is_empty() {
+async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError> {
+    let interactive = account != PROBE_ACCOUNT;
+    let (mut unlocked, mut locked_items) = search(&bus, &account).await?;
+    // KeePassXC cannot list items from a locked database. Unlock the default
+    // collection when the service has no matches, then search again.
+    if interactive
+        && unlocked.is_empty()
+        && locked_items.is_empty()
+        && let Some(path) = bus.read_default_collection().await?
+        && bus.collection_locked(&path).await?
+    {
+        unlock(&bus, std::slice::from_ref(&path)).await?;
+        (unlocked, locked_items) = search(&bus, &account).await?;
+    }
+    // Unlock any locked matches even when unlocked matches also exist so a
+    // second copy in a locked collection is never left behind.
+    if !locked_items.is_empty() {
+        if !interactive {
+            return Err(locked());
+        }
+        unlock(&bus, &locked_items).await?;
+        (unlocked, locked_items) = search(&bus, &account).await?;
+    }
+    if !locked_items.is_empty() {
         return Err(locked());
     }
     for item in unlocked {
-        let reply = connection
-            .call_method(
-                Some(SERVICE),
-                item.as_str(),
-                Some(ITEM_INTERFACE),
-                "Delete",
-                &(),
-            )
-            .await
-            .map_err(secret_error)?;
-        let prompt: OwnedObjectPath = reply.body().deserialize().map_err(secret_error)?;
+        let prompt = bus.delete_item(&item).await?;
         if prompt.as_str() != NO_OBJECT {
-            dismiss_prompt(&connection, &prompt).await;
-            return Err(locked());
+            if !interactive {
+                bus.dismiss_prompt(&prompt).await;
+                return Err(locked());
+            }
+            let _ = bus.complete_prompt(&prompt).await?;
         }
+    }
+    // Read back to prove no copy remained in any collection.
+    let (remaining_unlocked, remaining_locked) = search(&bus, &account).await?;
+    if !remaining_locked.is_empty() {
+        return Err(locked());
+    }
+    if !remaining_unlocked.is_empty() {
+        return Err(SecretError::Platform(
+            "the keyring kept a copy of the secret after removal".to_string(),
+        ));
     }
     Ok(())
 }
@@ -495,20 +760,363 @@ impl SecretBackend for SecretService {
     }
 
     fn delete(&mut self, account: &str) -> Result<(), SecretError> {
+        let prompts = if account == PROBE_ACCOUNT { 0 } else { 3 };
         let account = account.to_string();
-        self.run(0, move |connection| remove(connection, account))
+        self.run(prompts, move |connection| remove(connection, account))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    struct FakeItem {
+        path: OwnedObjectPath,
+        collection: OwnedObjectPath,
+        attributes: HashMap<String, String>,
+        secret: Vec<u8>,
+        /// Simulates a keyring that keeps a copy even after Delete.
+        stubborn: bool,
+    }
+
+    enum PendingPrompt {
+        Unlock(Vec<OwnedObjectPath>),
+        Delete(OwnedObjectPath),
+    }
+
+    struct FakeSession {
+        aes_key: Option<[u8; 16]>,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        collections_locked: HashMap<OwnedObjectPath, bool>,
+        default_collection: Option<OwnedObjectPath>,
+        /// KeePassXC hides items in locked collections from Service.SearchItems.
+        keepassxc_hides_locked: bool,
+        require_delete_prompt: bool,
+        reject_plain_session: bool,
+        items: Vec<FakeItem>,
+        prompts: HashMap<OwnedObjectPath, PendingPrompt>,
+        sessions: HashMap<OwnedObjectPath, FakeSession>,
+        seen_wire_values: Vec<Vec<u8>>,
+        seen_algorithms: Vec<String>,
+        dismissed_prompts: Vec<OwnedObjectPath>,
+        next_id: u64,
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeSecretBus {
+        state: Arc<Mutex<FakeState>>,
+    }
+
+    impl FakeSecretBus {
+        fn add_collection(&self, path: &str, locked: bool, is_default: bool) -> OwnedObjectPath {
+            let path = OwnedObjectPath::try_from(path).unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.collections_locked.insert(path.clone(), locked);
+            if is_default {
+                state.default_collection = Some(path.clone());
+            }
+            path
+        }
+
+        fn add_item(
+            &self,
+            collection: &OwnedObjectPath,
+            item_path: &str,
+            account: &str,
+            secret: &[u8],
+            stubborn: bool,
+        ) {
+            let mut state = self.state.lock().unwrap();
+            state.items.push(FakeItem {
+                path: OwnedObjectPath::try_from(item_path).unwrap(),
+                collection: collection.clone(),
+                attributes: item_attributes(account),
+                secret: secret.to_vec(),
+                stubborn,
+            });
+        }
+
+        fn item_count(&self, account: &str) -> usize {
+            let attrs = item_attributes(account);
+            self.state
+                .lock()
+                .unwrap()
+                .items
+                .iter()
+                .filter(|item| item.attributes == attrs)
+                .count()
+        }
+    }
+
+    fn test_dh_server_handshake(client_pub_bytes: &[u8]) -> (Vec<u8>, [u8; 16]) {
+        let prime = BigUint::from_bytes_be(&DH_PRIME_BYTES);
+        let generator = BigUint::from(2u8);
+        let mut priv_bytes = [0u8; 128];
+        getrandom::fill(&mut priv_bytes).unwrap();
+        let server_priv = BigUint::from_bytes_be(&priv_bytes);
+        let server_pub = generator.modpow(&server_priv, &prime);
+        let client_pub = BigUint::from_bytes_be(client_pub_bytes);
+        let shared = client_pub.modpow(&server_priv, &prime).to_bytes_be();
+        let mut padded = [0u8; 128];
+        padded[128 - shared.len()..].copy_from_slice(&shared);
+        let mut aes_key = [0u8; 16];
+        Hkdf::<Sha256>::new(None, &padded)
+            .expand(&[], &mut aes_key)
+            .unwrap();
+        (server_pub.to_bytes_be(), aes_key)
+    }
+
+    impl SecretBus for FakeSecretBus {
+        async fn read_default_collection(&self) -> Result<Option<OwnedObjectPath>, SecretError> {
+            Ok(self.state.lock().unwrap().default_collection.clone())
+        }
+
+        async fn collection_locked(&self, path: &OwnedObjectPath) -> Result<bool, SecretError> {
+            self.state
+                .lock()
+                .unwrap()
+                .collections_locked
+                .get(path)
+                .copied()
+                .ok_or_else(|| SecretError::NoStorageAccess("UnknownObject".to_string()))
+        }
+
+        async fn unlock_paths(
+            &self,
+            paths: &[OwnedObjectPath],
+        ) -> Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError> {
+            let mut state = self.state.lock().unwrap();
+            state.next_id += 1;
+            let prompt =
+                OwnedObjectPath::try_from(format!("/prompt/unlock/{}", state.next_id)).unwrap();
+            state
+                .prompts
+                .insert(prompt.clone(), PendingPrompt::Unlock(paths.to_vec()));
+            Ok((Vec::new(), prompt))
+        }
+
+        async fn complete_prompt(&self, path: &OwnedObjectPath) -> Result<OwnedValue, SecretError> {
+            let mut state = self.state.lock().unwrap();
+            let pending = state
+                .prompts
+                .remove(path)
+                .ok_or_else(|| SecretError::NoStorageAccess("UnknownObject".to_string()))?;
+            match pending {
+                PendingPrompt::Unlock(paths) => {
+                    let mut unlocked = Vec::new();
+                    for target in paths {
+                        if let Some(flag) = state.collections_locked.get_mut(&target) {
+                            *flag = false;
+                            unlocked.push(target);
+                        } else if let Some(col) = state
+                            .items
+                            .iter()
+                            .find(|item| item.path == target)
+                            .map(|item| item.collection.clone())
+                        {
+                            state.collections_locked.insert(col, false);
+                            unlocked.push(target);
+                        }
+                    }
+                    OwnedValue::try_from(Value::from(unlocked)).map_err(secret_error)
+                }
+                PendingPrompt::Delete(item_path) => {
+                    state
+                        .items
+                        .retain(|item| item.path != item_path || item.stubborn);
+                    OwnedValue::try_from(Value::from("")).map_err(secret_error)
+                }
+            }
+        }
+
+        async fn dismiss_prompt(&self, path: &OwnedObjectPath) {
+            let mut state = self.state.lock().unwrap();
+            state.prompts.remove(path);
+            state.dismissed_prompts.push(path.clone());
+        }
+
+        async fn open_session(
+            &self,
+            algorithm: &str,
+            input: OwnedValue,
+        ) -> Result<(OwnedValue, OwnedObjectPath), SecretError> {
+            let mut state = self.state.lock().unwrap();
+            state.seen_algorithms.push(algorithm.to_string());
+            if algorithm == "plain" && state.reject_plain_session {
+                return Err(SecretError::Platform(
+                    "plain session rejected by test".to_string(),
+                ));
+            }
+            state.next_id += 1;
+            let session_path =
+                OwnedObjectPath::try_from(format!("/session/{}", state.next_id)).unwrap();
+            if algorithm == "dh-ietf1024-sha256-aes128-cbc-pkcs7" {
+                let client_pub = Vec::<u8>::try_from(input).map_err(secret_error)?;
+                let (server_pub, aes_key) = test_dh_server_handshake(&client_pub);
+                state.sessions.insert(
+                    session_path.clone(),
+                    FakeSession {
+                        aes_key: Some(aes_key),
+                    },
+                );
+                let out = OwnedValue::try_from(Value::from(server_pub)).map_err(secret_error)?;
+                Ok((out, session_path))
+            } else {
+                state
+                    .sessions
+                    .insert(session_path.clone(), FakeSession { aes_key: None });
+                let out = OwnedValue::try_from(Value::from("")).map_err(secret_error)?;
+                Ok((out, session_path))
+            }
+        }
+
+        async fn close_session(&self, session: &OwnedObjectPath) {
+            self.state.lock().unwrap().sessions.remove(session);
+        }
+
+        async fn search_collection_items(
+            &self,
+            collection: &OwnedObjectPath,
+            attributes: HashMap<String, String>,
+        ) -> Result<Vec<OwnedObjectPath>, SecretError> {
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .items
+                .iter()
+                .filter(|item| &item.collection == collection && item.attributes == attributes)
+                .map(|item| item.path.clone())
+                .collect())
+        }
+
+        async fn search_service_items(
+            &self,
+            attributes: HashMap<String, String>,
+        ) -> Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>), SecretError> {
+            let state = self.state.lock().unwrap();
+            let mut unlocked = Vec::new();
+            let mut locked_items = Vec::new();
+            for item in &state.items {
+                if item.attributes != attributes {
+                    continue;
+                }
+                let is_locked = state
+                    .collections_locked
+                    .get(&item.collection)
+                    .copied()
+                    .unwrap_or(false);
+                if is_locked {
+                    if !state.keepassxc_hides_locked {
+                        locked_items.push(item.path.clone());
+                    }
+                } else {
+                    unlocked.push(item.path.clone());
+                }
+            }
+            Ok((unlocked, locked_items))
+        }
+
+        async fn create_item(
+            &self,
+            collection: &OwnedObjectPath,
+            _label: String,
+            attributes: HashMap<String, String>,
+            session: OwnedObjectPath,
+            parameters: Vec<u8>,
+            value: Vec<u8>,
+        ) -> Result<(OwnedObjectPath, OwnedObjectPath), SecretError> {
+            let mut state = self.state.lock().unwrap();
+            state.seen_wire_values.push(value.clone());
+            let plaintext = match state.sessions.get(&session) {
+                Some(FakeSession {
+                    aes_key: Some(key), ..
+                }) => cbc::Decryptor::<Aes128>::new_from_slices(key, &parameters)
+                    .map_err(|_| SecretError::Platform("bad iv".to_string()))?
+                    .decrypt_padded_vec_mut::<Pkcs7>(&value)
+                    .map_err(|_| SecretError::Platform("bad ciphertext".to_string()))?,
+                Some(FakeSession { aes_key: None, .. }) => value,
+                None => return Err(SecretError::NoStorageAccess("NoSession".to_string())),
+            };
+            state.next_id += 1;
+            let item_path = OwnedObjectPath::try_from(format!(
+                "{}/item/{}",
+                collection.as_str(),
+                state.next_id
+            ))
+            .unwrap();
+            state
+                .items
+                .retain(|item| !(&item.collection == collection && item.attributes == attributes));
+            state.items.push(FakeItem {
+                path: item_path.clone(),
+                collection: collection.clone(),
+                attributes,
+                secret: plaintext,
+                stubborn: false,
+            });
+            Ok((item_path, OwnedObjectPath::try_from(NO_OBJECT).unwrap()))
+        }
+
+        async fn get_secret(
+            &self,
+            item_path: &OwnedObjectPath,
+            session: &OwnedObjectPath,
+        ) -> Result<(OwnedObjectPath, Vec<u8>, Vec<u8>, String), SecretError> {
+            let mut state = self.state.lock().unwrap();
+            let plaintext = state
+                .items
+                .iter()
+                .find(|item| &item.path == item_path)
+                .map(|item| item.secret.clone())
+                .ok_or_else(|| SecretError::NoStorageAccess("NoSuchObject".to_string()))?;
+            let (params, wire) = match state.sessions.get(session) {
+                Some(FakeSession {
+                    aes_key: Some(key), ..
+                }) => {
+                    let mut iv = [0u8; 16];
+                    getrandom::fill(&mut iv).unwrap();
+                    let ct = cbc::Encryptor::<Aes128>::new_from_slices(key, &iv)
+                        .unwrap()
+                        .encrypt_padded_vec_mut::<Pkcs7>(&plaintext);
+                    (iv.to_vec(), ct)
+                }
+                Some(FakeSession { aes_key: None, .. }) => (Vec::new(), plaintext),
+                None => return Err(SecretError::NoStorageAccess("NoSession".to_string())),
+            };
+            state.seen_wire_values.push(wire.clone());
+            Ok((session.clone(), params, wire, "text/plain".to_string()))
+        }
+
+        async fn delete_item(
+            &self,
+            item_path: &OwnedObjectPath,
+        ) -> Result<OwnedObjectPath, SecretError> {
+            let mut state = self.state.lock().unwrap();
+            if state.require_delete_prompt {
+                state.next_id += 1;
+                let prompt =
+                    OwnedObjectPath::try_from(format!("/prompt/delete/{}", state.next_id)).unwrap();
+                state
+                    .prompts
+                    .insert(prompt.clone(), PendingPrompt::Delete(item_path.clone()));
+                return Ok(prompt);
+            }
+            state
+                .items
+                .retain(|item| &item.path != item_path || item.stubborn);
+            Ok(OwnedObjectPath::try_from(NO_OBJECT).unwrap())
+        }
+    }
 
     #[tokio::test]
     async fn a_timed_out_operation_closes_its_session() {
         let (closed, closed_rx) = tokio::sync::oneshot::channel();
         let path = OwnedObjectPath::try_from("/test/session").unwrap();
-        let session = SessionGuard::new(path, async move {
+        let session = SessionGuard::new(path, Zeroizing::new([0u8; 16]), async move {
             closed.send(()).unwrap();
         });
         let result = tokio::time::timeout(Duration::ZERO, async move {
@@ -541,5 +1149,149 @@ mod tests {
             SecretError::Platform(_)
         ));
         assert_eq!(label("account-session"), "Videorc (account-session)");
+    }
+
+    #[tokio::test]
+    async fn remove_unlocks_a_locked_keepassxc_database_and_deletes_its_item() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().keepassxc_hides_locked = true;
+        let default = bus.add_collection("/org/freedesktop/secrets/collection/default", true, true);
+        bus.add_item(
+            &default,
+            "/org/freedesktop/secrets/collection/default/1",
+            "ai-provider-test",
+            b"invented-secret-keepass",
+            false,
+        );
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            bus.item_count("ai-provider-test"),
+            0,
+            "locked KeePassXC item must be deleted, not silently skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_deletes_both_copies_when_one_is_unlocked_and_one_is_locked() {
+        let bus = FakeSecretBus::default();
+        let login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        let extra = bus.add_collection("/org/freedesktop/secrets/collection/extra", true, false);
+        bus.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            "ai-provider-test",
+            b"invented-secret-copy-1",
+            false,
+        );
+        bus.add_item(
+            &extra,
+            "/org/freedesktop/secrets/collection/extra/2",
+            "ai-provider-test",
+            b"invented-secret-copy-2",
+            false,
+        );
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            bus.item_count("ai-provider-test"),
+            0,
+            "both unlocked and locked copies must be removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_answers_an_item_delete_prompt_instead_of_dismissing_it() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().require_delete_prompt = true;
+        let login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        bus.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            "ai-provider-test",
+            b"invented-secret-prompt",
+            false,
+        );
+
+        remove(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(bus.item_count("ai-provider-test"), 0);
+        assert!(bus.state.lock().unwrap().dismissed_prompts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_fails_when_the_keyring_keeps_a_copy_after_delete() {
+        let bus = FakeSecretBus::default();
+        let login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        bus.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            "ai-provider-test",
+            b"invented-secret-stubborn",
+            true,
+        );
+
+        let result = remove(bus.clone(), "ai-provider-test".to_string()).await;
+        assert!(
+            result.is_err(),
+            "remove must fail when a copy remains in the keyring"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_and_read_use_the_encrypted_secret_service_session() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().reject_plain_session = true;
+        let _login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        let secret = b"invented-encrypted-roundtrip-value";
+
+        store(bus.clone(), "ai-provider-test".to_string(), secret.to_vec())
+            .await
+            .unwrap();
+        let read_back = read(bus.clone(), "ai-provider-test".to_string())
+            .await
+            .unwrap();
+        assert_eq!(read_back.as_deref(), Some(secret.as_slice()));
+
+        let state = bus.state.lock().unwrap();
+        assert!(
+            state
+                .seen_algorithms
+                .iter()
+                .all(|alg| alg == "dh-ietf1024-sha256-aes128-cbc-pkcs7")
+        );
+        assert!(!state.seen_wire_values.is_empty());
+        for wire in &state.seen_wire_values {
+            assert_ne!(
+                wire.as_slice(),
+                secret.as_slice(),
+                "plaintext secret must never cross the session bus"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_remove_dismisses_prompts_and_never_opens_dialogs() {
+        let bus = FakeSecretBus::default();
+        bus.state.lock().unwrap().require_delete_prompt = true;
+        let login = bus.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        bus.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            PROBE_ACCOUNT,
+            b"videorc keyring probe",
+            false,
+        );
+
+        let err = remove(bus.clone(), PROBE_ACCOUNT.to_string())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SecretError::NoStorageAccess(_)));
+        assert_eq!(bus.state.lock().unwrap().dismissed_prompts.len(), 1);
     }
 }
