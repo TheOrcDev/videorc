@@ -1849,11 +1849,38 @@ pub(crate) mod tests_support {
         )
         .unwrap();
     }
+
+    /// A YouTube account connected at `connected_at`.
+    pub(crate) fn connect_youtube(database: &Database, account_id: &str, connected_at: &str) {
+        database
+            .upsert_platform_account(crate::streaming::UpsertPlatformAccount {
+                platform: StreamPlatform::Youtube,
+                account_id: account_id.to_string(),
+                account_label: "Test channel".to_string(),
+                account_handle: None,
+                avatar_url: None,
+                scopes: Vec::new(),
+                token_secret_ref: None,
+                refresh_token_secret_ref: None,
+                stream_key_secret_ref: None,
+                expires_at: None,
+                status: crate::streaming::PlatformAccountStatus::Connected,
+            })
+            .unwrap();
+        database
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE platform_accounts SET connected_at = ?1 WHERE platform = 'youtube'",
+                [connected_at],
+            )
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::tests_support::seed_live_session;
+    use super::tests_support::{connect_youtube, seed_live_session};
     use super::*;
     use crate::streaming::{StreamTargetRuntime, StreamTargetState};
     use axum::extract::State;
@@ -2128,12 +2155,15 @@ mod tests {
         (format!("http://{address}"), web)
     }
 
+    /// With YouTube connected since before every stream here.
     fn test_state() -> AppState {
+        let database = Database::open_in_memory_for_tests();
+        connect_youtube(&database, "channel-1", "2026-11-01T00:00:00Z");
         AppState::new(
             "test".into(),
             1234,
             tokio::sync::broadcast::channel(64).0,
-            Database::open_in_memory_for_tests(),
+            database,
         )
     }
 
@@ -2324,6 +2354,151 @@ mod tests {
         assert_eq!(body["platforms"], json!(["youtube", "twitch"]));
         settle(&state.database, &report, delivery, at(3_700));
         assert!(queued_reports(&state.database).unwrap().is_empty());
+    }
+
+    async fn disconnect_youtube(state: &AppState) {
+        let command = json!({
+            "id": "1", "method": "platformAccounts.disconnect", "params": { "platform": "youtube" },
+        });
+        let response = crate::handle_text_message(state, &command.to_string()).await;
+        assert!(response.ok, "{response:?}");
+    }
+
+    fn last_post(web: &FakeWeb) -> serde_json::Value {
+        let received = web.received.lock().unwrap();
+        let post = received.iter().rev().find(|(kind, _)| kind == "POST");
+        post.expect("a report").1.clone()
+    }
+
+    /// The privacy policy: YouTube's numbers go at once when YouTube is
+    /// disconnected. A report still waiting then is sent without them.
+    #[tokio::test]
+    async fn a_waiting_report_leaves_youtube_out_once_it_is_disconnected() {
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        let client = http_client().unwrap();
+        let ada = access(&base, "ada@example.com");
+        for case in [
+            "disconnected",
+            "the same channel again",
+            "another channel",
+            "by an older version",
+        ] {
+            let state = test_state();
+            let report = queued(&state);
+            if case == "by an older version" {
+                // It removed the account and kept no record of when.
+                state
+                    .database
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM platform_accounts", [])
+                    .unwrap();
+            } else {
+                disconnect_youtube(&state).await;
+            }
+            match case {
+                "disconnected" => {}
+                "another channel" => {
+                    connect_youtube(&state.database, "channel-2", &stamp(Utc::now()));
+                }
+                _ => connect_youtube(&state.database, "channel-1", &stamp(Utc::now())),
+            }
+            assert_eq!(
+                deliver(&state, &client, Some(&ada), &report, at(3_700)).await,
+                Delivery::Sent,
+                "{case}"
+            );
+            let body = last_post(&web);
+            assert_eq!(body["reportId"], report.report_id, "{case}");
+            assert_eq!(body["viewers"]["peak"], 12, "{case}");
+            assert_eq!(body["viewers"]["coverage"], json!(["twitch"]), "{case}");
+            assert_eq!(
+                body["platforms"],
+                json!(["youtube", "twitch"]),
+                "{case}: where it went live is not YouTube's data"
+            );
+        }
+    }
+
+    /// Nothing but YouTube's numbers: the usual report of a stream nobody
+    /// counted, from every way a report is sent.
+    #[tokio::test]
+    async fn a_youtube_only_stream_is_reported_without_numbers_after_a_disconnect() {
+        let state = test_state();
+        seed_live_session(
+            &state.database,
+            "yt-only",
+            "2026-11-14T18:00:00Z",
+            "2026-11-14T19:00:00Z",
+        );
+        state
+            .database
+            .add_session_log(
+                "yt-only",
+                crate::protocol::HealthLevel::Info,
+                crate::viewer_stats::VIEWER_SAMPLE_LOG_CODE,
+                r#"{"sessionId":"yt-only","platforms":[{"platform":"youtube","count":30}],"total":30,"at":"2026-11-14T18:10:00Z"}"#,
+                None,
+            )
+            .unwrap();
+        let live = EndedLive {
+            session_id: "yt-only".to_string(),
+            platforms: vec![StreamPlatform::Youtube],
+            seconds_live: 3_600,
+        };
+        assert!(enqueue(&state.database, &live, "ada@example.com", at(3_600)).unwrap());
+        // The same rows, as a cloud show's report reads them.
+        note_interval_session(&state.database, "sh_yt", "iv_yt", "yt-only").unwrap();
+        let show = crate::cloud_output_session::OutputSession {
+            show_id: "sh_yt".to_string(),
+            interval_id: "iv_yt".to_string(),
+            kind: Some("solo".to_string()),
+            live_since: at(0),
+            platforms: vec![StreamPlatform::Youtube],
+            local_session_id: None,
+        };
+        assert!(
+            enqueue_interval(
+                &state.database,
+                &show,
+                at(3_600),
+                "ada@example.com",
+                at(3_600)
+            )
+            .unwrap()
+        );
+        let (base, web) = fake_web(
+            (200, json!({ "enabled": true })),
+            (200, json!({ "status": "sent" })),
+        )
+        .await;
+        let client = http_client().unwrap();
+        let ada = access(&base, "ada@example.com");
+        let waiting = queued_reports(&state.database).unwrap();
+        assert_eq!(waiting.len(), 2);
+        disconnect_youtube(&state).await;
+        let empty = |body: serde_json::Value| {
+            assert_eq!(body["startedAt"], "2026-11-14T18:00:00Z");
+            assert_eq!(body["endedAt"], "2026-11-14T19:00:00Z");
+            assert_eq!(body["title"], "Friday stream");
+            assert_eq!(body["platforms"], json!(["youtube"]));
+            assert_eq!(body.get("viewers"), None);
+            assert_eq!(body["views"], json!({ "byPlatform": [] }));
+        };
+        for report in &waiting {
+            let delivery = deliver(&state, &client, Some(&ada), report, at(3_700)).await;
+            assert_eq!(delivery, Delivery::Sent);
+            empty(last_post(&web));
+        }
+        assert_eq!(
+            send_last_as(&state, &client, &ada).await,
+            StreamReportSendStatus::Sent
+        );
+        empty(last_post(&web));
     }
 
     #[tokio::test]

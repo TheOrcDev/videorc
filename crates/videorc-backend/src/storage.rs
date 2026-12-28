@@ -972,6 +972,10 @@ struct ChatContribution {
     gift_child: bool,
 }
 
+/// `app_settings` key: when YouTube was last disconnected. Written with the
+/// account's removal, read by [`Database::youtube_numbers_allowed`].
+const YOUTUBE_DISCONNECTED_AT: &str = "youtubeDisconnectedAt";
+
 const MAX_CHAT_TOTAL: u64 = 9_007_199_254_740_991;
 const MAX_CHAT_CURRENCIES: usize = 256;
 
@@ -4822,6 +4826,90 @@ impl Database {
         }))
     }
 
+    /// Takes YouTube's part out of a session's support totals: the members,
+    /// tips and anything else its own messages added. YouTube's gifts carry
+    /// no gift group, so each message's part is the whole of what it added.
+    pub fn remove_youtube_support(
+        &self,
+        session_id: &str,
+        totals: &mut SessionChatTotals,
+    ) -> Result<()> {
+        let SessionChatTotals::Available {
+            platforms,
+            supporters,
+            bits,
+            tips,
+            raids,
+            ..
+        } = totals
+        else {
+            return Ok(());
+        };
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT contributions.contribution_json
+             FROM live_chat_messages AS messages
+             JOIN live_chat_contributions AS contributions
+               ON contributions.message_id = messages.id
+             WHERE messages.session_id = ?1 AND messages.platform = ?2",
+        )?;
+        let rows = statement.query_map(
+            params![session_id, stream_platform_id(StreamPlatform::Youtube)],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let part: ChatContribution = serde_json::from_str(&row?)?;
+            *supporters = supporters.saturating_sub(part.supporters.unsigned_abs());
+            *bits = bits.saturating_sub(part.bits.unsigned_abs());
+            *raids = raids.saturating_sub(part.raids.unsigned_abs());
+            if let Some(tip) = tips
+                .iter_mut()
+                .find(|tip| Some(&tip.currency) == part.currency.as_ref())
+            {
+                tip.amount_micros = tip
+                    .amount_micros
+                    .saturating_sub(part.amount_micros.unsigned_abs());
+            }
+        }
+        tips.sort_by_key(|tip| std::cmp::Reverse(tip.amount_micros));
+        platforms.retain(|platform| *platform != StreamPlatform::Youtube);
+        Ok(())
+    }
+
+    /// Whether YouTube's numbers of a stream may still be sent anywhere: a
+    /// YouTube account is connected, it was by the time the stream ended, and
+    /// none was disconnected since the stream began. Disconnecting deletes the
+    /// account row, so a reconnect, with the same channel or another, starts a
+    /// new `connected_at` and brings no earlier stream's numbers back. That
+    /// also covers a disconnect made in a version before
+    /// [`YOUTUBE_DISCONNECTED_AT`].
+    pub fn youtube_numbers_allowed(
+        &self,
+        started_at: chrono::DateTime<Utc>,
+        ended_at: chrono::DateTime<Utc>,
+    ) -> Result<bool> {
+        let at = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
+        let connected_at = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT connected_at FROM platform_accounts WHERE platform = ?1",
+                params![stream_platform_id(StreamPlatform::Youtube)],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        };
+        if !connected_at
+            .as_deref()
+            .and_then(at)
+            .is_some_and(|connected_at| connected_at <= ended_at)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .load_setting::<String>(YOUTUBE_DISCONNECTED_AT)?
+            .is_none_or(|value| at(&value).is_some_and(|disconnected| disconnected < started_at)))
+    }
+
     /// Every row of a session, oldest first (the memory pass reads a
     /// stream's chat after it ends, plan 225 D10; tests read it back).
     pub fn list_live_chat_messages(&self, session_id: &str) -> Result<Vec<LiveChatMessage>> {
@@ -7792,6 +7880,15 @@ impl Database {
             "DELETE FROM platform_accounts WHERE platform = ?1",
             params![platform_id],
         )?;
+        if platform == StreamPlatform::Youtube {
+            let now = Utc::now().to_rfc3339();
+            transaction.execute(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![YOUTUBE_DISCONNECTED_AT, serde_json::to_string(&now)?, now],
+            )?;
+        }
         self.set_platform_account_generation_locked(
             &transaction,
             platform,
