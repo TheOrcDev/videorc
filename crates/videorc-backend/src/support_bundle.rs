@@ -2535,6 +2535,61 @@ mod tests {
         assert_eq!(summary.secret_values, 3);
     }
 
+    /// Plan 285: a person's own AI key and gateway address, as the key ring
+    /// hands them over, are in no spelling in the finished file. Invented keys.
+    #[test]
+    fn a_saved_ai_key_is_never_in_the_finished_file() {
+        const DEEPGRAM: &str = "Quiet7River9Lamp3Zebra5";
+        const NEON: &str = "nt_live_invented0123456789";
+        const HOST: &str = "br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech";
+        let ring = crate::ai_keys::AiKeyRing::sidekick_on_neon_for_tests(false, None);
+        for (provider, key, address) in [
+            ("deepgram", DEEPGRAM, None),
+            ("neon-gateway", NEON, Some(format!("https://{HOST}"))),
+        ] {
+            ring.set(serde_json::json!({
+                "provider": provider, "key": key, "address": address, "kept": "session"
+            }))
+            .unwrap();
+        }
+        let finished = |known_secrets: Vec<String>| {
+            let mut input = minimal_input(None);
+            input.known_secrets = known_secrets;
+            input.logs = [
+                format!("a slip: {DEEPGRAM}, {NEON} at {HOST}"),
+                format!("asked https://{HOST}/v1/models?key={DEEPGRAM}"),
+                format!(r#"body {{"key":"{NEON}","note":"{DEEPGRAM}"}}"#),
+                "an ordinary line stays".to_string(),
+            ]
+            .into_iter()
+            .map(|message| BackendLogEvent {
+                level: "warn".to_string(),
+                message,
+                timestamp: "2026-12-29T10:00:00Z".to_string(),
+            })
+            .collect();
+            input.renderer_diagnostics = Some(serde_json::json!({
+                "typed": DEEPGRAM, "address": HOST, (DEEPGRAM): "as a name"
+            }));
+            let directory = std::env::temp_dir()
+                .join(format!("videorc-285-ai-keys-test-{}", uuid::Uuid::new_v4()));
+            input.output_directory = Some(directory.clone());
+            let result = export_support_bundle(input).unwrap();
+            let text = std::fs::read_to_string(&result.path).unwrap();
+            let _ = std::fs::remove_dir_all(directory);
+            text
+        };
+        assert!(
+            finished(Vec::new()).contains(DEEPGRAM),
+            "no rule by shape knows this key, so the ring has to name it"
+        );
+        let text = finished(ring.known_secrets());
+        for never in [DEEPGRAM, NEON, HOST] {
+            assert!(!text.contains(never), "{never} is in the support file");
+        }
+        assert!(text.contains("an ordinary line stays"));
+    }
+
     #[test]
     fn support_bundle_handles_multibyte_utf8_characters_before_urls() {
         let cases = [
