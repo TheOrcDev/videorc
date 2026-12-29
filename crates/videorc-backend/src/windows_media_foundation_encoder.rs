@@ -5192,9 +5192,20 @@ mod tests {
         };
         let readback = texture(D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32, 0);
 
-        let mapped = Nv12Upload::new(&device, width, height).unwrap();
-        assert!(matches!(mapped, Nv12Upload::Mapped(_)));
-        for mut upload in [mapped, Nv12Upload::memory(width, height).unwrap()] {
+        // WARP must map before and after the writes, or this would compare the
+        // memory path with itself. A card may need the fallback: its path is
+        // only printed.
+        let check_path = |upload: &Nv12Upload, when: &str| {
+            let mapped = matches!(upload, Nv12Upload::Mapped(_));
+            eprintln!("  {when}: {}", if mapped { "mapped" } else { "memory" });
+            assert!(mapped || adapter.is_some(), "WARP left the mapped path");
+        };
+        let first = Nv12Upload::new(&device, width, height).unwrap();
+        check_path(&first, "before the writes");
+        for (mut upload, memory_only) in [
+            (first, false),
+            (Nv12Upload::memory(width, height).unwrap(), true),
+        ] {
             let surface = texture(D3D11_USAGE_DEFAULT, 0, D3D11_BIND_SHADER_RESOURCE.0 as u32);
             // Twice: a surface is used again once the encoder gives it back.
             for seed in [0, 97] {
@@ -5230,6 +5241,9 @@ mod tests {
             upload
                 .write(&context, &surface, &frame(5), width, height)
                 .unwrap();
+            if !memory_only {
+                check_path(&upload, "after the writes");
+            }
         }
     }
 
