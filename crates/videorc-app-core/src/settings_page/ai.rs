@@ -36,9 +36,14 @@ pub mod copy {
     pub const SAVE: &str = "Save and check";
     pub const REMOVE_CONFIRM: &str = "Remove key";
     /// After a save or a removal that couldn't look into the key store.
-    pub const OLDER_COPY: &str = "Videorc couldn't open your keyring. An older key may still be in it and come back when you start Videorc again.";
-    /// The keyring was shut when Videorc started.
-    pub const STORE_SHUT: &str = "Videorc couldn't open your keyring, so keys you saved may be missing here. Unlock it and start Videorc again.";
+    pub const OLDER_COPY: &str = "Videorc couldn't change your keyring. An older key may still be in it and come back when you start Videorc again. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
+    /// The key store couldn't be read: "no key" would be a guess.
+    pub const CANT_TELL: &str = "Videorc can't look into your keyring, so it can't tell whether a key is saved there. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
+    pub const TRY_AGAIN: &str = "Try again";
+    /// While a save, a removal or another look waits on the key store.
+    pub const WAITING: &str =
+        "Waiting for your keyring. It may ask for a password, once for each locked database.";
+    pub const TRYING: &str = "Trying…";
     pub const OPEN_BILLING: &str = "Open Neon billing";
     pub const USES: &str = "What uses them";
     pub const USES_DESCRIPTION: &str = "Choose who answers each feature.";
@@ -58,6 +63,15 @@ pub fn uses() -> [(&'static str, &'static str); 2] {
 /// Whether the tab may be shown at all.
 pub fn tab_shown(status: Option<&AiKeysStatus>) -> bool {
     status.is_some_and(|status| status.enabled)
+}
+
+/// The company itself, whose site a person goes to.
+fn company(provider: AiKeyProvider) -> &'static str {
+    match provider {
+        AiKeyProvider::VercelGateway => "Vercel",
+        AiKeyProvider::NeonGateway => "Neon",
+        AiKeyProvider::Deepgram => "Deepgram",
+    }
 }
 
 /// What a company's key does in Videorc.
@@ -155,11 +169,7 @@ pub struct KeyDialog {
 }
 
 pub fn key_dialog(provider: AiKeyProvider, replacing: bool, on_air: bool) -> KeyDialog {
-    let company = match provider {
-        AiKeyProvider::VercelGateway => "Vercel",
-        AiKeyProvider::NeonGateway => "Neon",
-        AiKeyProvider::Deepgram => "Deepgram",
-    };
+    let company = company(provider);
     let (consent, note, get_key_url) = match provider {
         AiKeyProvider::VercelGateway => (
             "While captions are on, your microphone goes to Vercel and the speech company behind it. While Sidekick is on, your chat goes to Vercel and the AI company behind it. Videorc gets neither.",
@@ -202,14 +212,16 @@ pub fn can_save(dialog: &KeyDialog, key: &str, address: &str) -> bool {
 }
 
 /// The question before a key goes.
-pub fn remove_question(provider: AiKeyProvider) -> (String, String) {
-    (
-        format!("Remove your {} key?", provider.label()),
-        format!(
-            "Videorc deletes it from this computer. The key itself still works until you delete it at {}.",
-            provider.label()
-        ),
-    )
+pub fn remove_question(provider: AiKeyProvider, linux: bool) -> (String, String) {
+    let mut words = format!(
+        "Videorc deletes it from this computer. The key itself still works until you delete it at {} too.",
+        company(provider)
+    );
+    if linux {
+        // Videorc can't see such a copy, so it can't promise anything about it.
+        words.push_str(" A copy in a KeePassXC database you no longer share with other apps stays there until you delete it yourself.");
+    }
+    (format!("Remove your {} key?", provider.label()), words)
 }
 
 #[cfg(test)]
@@ -338,6 +350,17 @@ mod tests {
             key_dialog(Deepgram, true, false).title,
             "Replace your Deepgram key"
         );
+    }
+
+    #[test]
+    fn removing_promises_only_what_videorc_can_see() {
+        for provider in AiKeyProvider::ALL {
+            let (title, linux) = remove_question(provider, true);
+            let (_, elsewhere) = remove_question(provider, false);
+            assert!(title.contains(provider.label()));
+            assert!(linux.contains("no longer share"));
+            assert!(linux.starts_with(&elsewhere) && !elsewhere.contains("KeePassXC"));
+        }
     }
 
     #[test]
