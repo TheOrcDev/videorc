@@ -24,6 +24,9 @@ const PROBE: &str = "ai.key.probe";
 
 const NOT_FOUND: i32 = -25300;
 /// This build isn't signed with an identity that has a place in the keychain.
+/// It says so when it saves; a look may just find nothing. Either way there
+/// is no entry of it, so nothing is saved, nothing is left, and a key lasts
+/// until Videorc closes.
 const NO_IDENTITY: i32 = -34018;
 
 pub struct Keychain;
@@ -47,6 +50,11 @@ fn refused(code: i32) -> String {
     format!("the keychain answered {code}")
 }
 
+/// No entry here, or no place where this build could ever have made one.
+fn nothing_there(code: i32) -> bool {
+    code == NOT_FOUND || code == NO_IDENTITY
+}
+
 fn place(account: &str) -> PasswordOptions {
     let mut place = PasswordOptions::new_generic_password(SERVICE, account);
     place.use_protected_keychain();
@@ -60,7 +68,7 @@ impl KeyVault for Keychain {
                 error.into_bytes().zeroize();
                 "the entry isn't text".to_string()
             }),
-            Err(error) if error.code() == NOT_FOUND => Ok(None),
+            Err(error) if nothing_there(error.code()) => Ok(None),
             Err(error) => Err(refused(error.code())),
         }
     }
@@ -83,7 +91,7 @@ impl KeyVault for Keychain {
     fn remove(&mut self, account: &str) -> Result<(), String> {
         match delete_generic_password_options(place(account)) {
             Ok(()) => Ok(()),
-            Err(error) if error.code() == NOT_FOUND => Ok(()),
+            Err(error) if nothing_there(error.code()) => Ok(()),
             Err(error) => Err(refused(error.code())),
         }
     }
@@ -114,9 +122,25 @@ mod tests {
     }
 
     /// The real keychain of the machine the tests run on, with a test build
-    /// that has no identity: no store, no question, nothing written.
+    /// that has no identity: a save is refused, nothing is left, nothing asks.
+    /// The codes are in the message, because only a Mac knows them.
     #[test]
-    fn a_build_without_videorcs_identity_has_no_store() {
-        assert!(matches!(open(), Ok(None)));
+    fn a_build_without_videorcs_identity_keeps_nothing() {
+        const TEST: &str = "ai.key.test-invented";
+        let code = |answer: Result<(), Error>| answer.map_or_else(|error| error.code(), |()| 0);
+        let looked = code(generic_password(place(TEST)).map(drop));
+        let mut keychain = Keychain;
+        let saved = keychain.write(TEST, "invented, never a key");
+        let read = keychain.read(TEST);
+        let removed = keychain.remove(TEST);
+        let after = code(generic_password(place(TEST)).map(drop));
+        let answers = format!(
+            "looked {looked}, saved {saved:?}, read {read:?}, removed {removed:?}, after {after}"
+        );
+        eprintln!("the Mac's keychain without an identity: {answers}");
+        assert_eq!(saved, Err(refused(NO_IDENTITY)), "{answers}");
+        assert_eq!(read, Ok(None), "{answers}");
+        assert_eq!(removed, Ok(()), "{answers}");
+        assert!(open().is_ok(), "{answers}");
     }
 }
