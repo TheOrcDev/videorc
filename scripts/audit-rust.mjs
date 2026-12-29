@@ -88,6 +88,30 @@ export const acceptedVulnerabilities = [
     via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
     reviewed: '2026-12-27',
     until: '2027-01-31'
+  },
+  // Same-user local session-bus DoS on Linux only (memory amplification, bus
+  // disconnect on invalid messages, or Structure conversion panic); zero
+  // macOS or Windows impact and no confidentiality or integrity impact.
+  // Patched in zbus 5.19.2 and 6.10.0 (published 2026-12-29, still soaking
+  // before the Cargo.lock bump in PR #3590). Remove once updated.
+  {
+    id: 'RUSTSEC-2026-0740',
+    crate: 'zbus',
+    via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
+    reviewed: '2026-12-30',
+    until: '2027-01-31'
+  },
+  // Same-user local session-bus DoS on Linux only (Value signature memory
+  // amplification or Structure conversion panic); zero macOS or Windows impact
+  // and no confidentiality or integrity impact. Patched in zvariant 5.15.2
+  // (published 2026-12-29, still soaking before the Cargo.lock bump in
+  // PR #3590). Remove once updated.
+  {
+    id: 'RUSTSEC-2026-0741',
+    crate: 'zvariant',
+    via: 'zvariant 5.15.0 (zbus 5, oo7 0.6, atspi-common 0.13, accesskit_atspi_common 0.19)',
+    reviewed: '2026-12-30',
+    until: '2027-01-31'
   }
 ]
 
