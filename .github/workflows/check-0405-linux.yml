@@ -1,9 +1,9 @@
-# Never merged: the Linux package of 0.40.4 on a hosted machine (update of a kept profile, fresh start, recording).
+# Never merged: the Linux package of 0.40.5 on a hosted machine (update of a kept profile, fresh start, recording).
 # "candidate" reads the package from a private draft release, "live" from the public download.
-name: Check 0.40.4 on hosted Linux
+name: Check 0.40.5 on hosted Linux
 on:
   push:
-    branches: [check/0404-linux]
+    branches: [check/0405-linux]
 permissions:
   contents: write
 jobs:
@@ -19,9 +19,9 @@ jobs:
         with: { node-version: '24.6.0', cache: pnpm }
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: The two packages
-        env: { GH_TOKEN: '${{ github.token }}', DRAFT: check-0.40.4-linux-candidate }
+        env: { GH_TOKEN: '${{ github.token }}', DRAFT: check-0.40.5-linux-candidate }
         run: |
-          set -euo pipefail; . scripts/check-0404-linux/env; F="$RUNNER_TEMP/files"; mkdir -p "$F"
+          set -euo pipefail; . scripts/check-0405-linux/env; F="$RUNNER_TEMP/files"; mkdir -p "$F"
           gh release download "v$OLD" -R "$GITHUB_REPOSITORY" -p "Videorc-$OLD-linux-x64.AppImage" -D "$F"
           if [ "$MODE" = candidate ]; then
             id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$DRAFT\")|.assets[]|select(.name|endswith(\".AppImage\"))|.id")
@@ -42,7 +42,7 @@ jobs:
             WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$SWAY_CONF" > "$RUNNER_TEMP/sway.log" 2>&1 &
             for i in $(seq 1 60); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.25; done
             export WAYLAND_DISPLAY=wayland-1 SWAYSOCK="$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock | head -1)"
-            bash scripts/check-0404-linux/check.sh'
+            bash scripts/check-0405-linux/check.sh'
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with: { name: linux-check, path: '${{ runner.temp }}/records', retention-days: 14 }
