@@ -329,17 +329,6 @@
       "name": "Canyon"
     },
     {
-      "id": "cloudbank",
-      "looks": [
-        {
-          "id": "storm-light",
-          "name": "Storm Light",
-          "posterAssetId": "live-cloudbank-storm-light"
-        }
-      ],
-      "name": "Cloudbank"
-    },
-    {
       "id": "frost",
       "looks": [
         {

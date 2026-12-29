@@ -122,7 +122,6 @@ const CASES = (
     'rainy-window:1080p30',
     // The ones that keep pictures between frames.
     'canyon:1080p30',
-    'cloudbank:1080p30',
     'frost:1080p30',
     'canyon:2160p30+stream1080p30'
   ].join(',')
@@ -154,7 +153,6 @@ const CASES = (
           'pixel-valley': 'dusk',
           'rainy-window': 'evening',
           canyon: 'sandstone',
-          cloudbank: 'storm-light',
           frost: 'blue-ice',
           'sea-villa': 'daylight',
           'robot-room': 'neon'
