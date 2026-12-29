@@ -727,7 +727,8 @@ impl AiKeyRing {
                 let address = held
                     .address
                     .as_deref()
-                    .map(|address| address.trim_start_matches("https://").to_string());
+                    .and_then(|address| address.strip_prefix("https://"))
+                    .map(str::to_string);
                 [Some(held.secret.expose().to_string()), address]
             })
             .flatten()

@@ -1211,7 +1211,9 @@ fn redact_url_detailed(text: &str) -> Option<(String, bool, u32)> {
     }
     let after_scheme = scheme_end + 3;
     let tail = &text[after_scheme..];
-    if tail.is_empty() || tail.starts_with("<redacted:") {
+    // Only a stream address is done as a whole. After a hidden host the query
+    // can still hold a key.
+    if tail.is_empty() || tail.starts_with("<redacted:rtmp-url>") {
         return None;
     }
     if (scheme.eq_ignore_ascii_case("rtmp") || scheme.eq_ignore_ascii_case("rtmps"))
@@ -1307,6 +1309,10 @@ fn redact_inline_sensitive_text(
         }
     }
 
+    if let Some(updated) = redact_gateway_hosts_in_text(&current, summary) {
+        current = updated;
+        changed = true;
+    }
     if let Some(updated) = redact_urls_in_text(&current, summary) {
         current = updated;
         changed = true;
@@ -1325,6 +1331,41 @@ fn redact_inline_sensitive_text(
     }
 
     changed.then_some(current)
+}
+
+/// A person's own Neon AI Gateway, `<branch>-api.ai.<cell>.<region>.aws.neon.tech`
+/// in any case (plan 285). It names their account, and it may be of a key
+/// that was removed before the file was made, so it goes by its shape.
+fn redact_gateway_hosts_in_text(
+    text: &str,
+    summary: &mut SupportBundleRedactionSummary,
+) -> Option<String> {
+    let part_of_a_host = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '.');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut hits = 0u32;
+    while let Some(start) = rest.find(part_of_a_host) {
+        let (before, from) = rest.split_at(start);
+        let end = from.find(|ch| !part_of_a_host(ch)).unwrap_or(from.len());
+        let (word, after) = from.split_at(end);
+        out.push_str(before);
+        let host = word.trim_end_matches('.');
+        let lower = host.to_ascii_lowercase();
+        if lower.ends_with(".aws.neon.tech") && lower.contains("-api.ai.") {
+            out.push_str(SECRET_REDACTION);
+            out.push_str(&word[host.len()..]);
+            hits += 1;
+        } else {
+            out.push_str(word);
+        }
+        rest = after;
+    }
+    if hits == 0 {
+        return None;
+    }
+    out.push_str(rest);
+    summary.secret_values += hits;
+    Some(out)
 }
 
 fn redact_urls_in_text(text: &str, summary: &mut SupportBundleRedactionSummary) -> Option<String> {
@@ -2885,6 +2926,26 @@ mod tests {
         assert_eq!(summary.secret_values, 3);
     }
 
+    #[test]
+    fn only_a_persons_own_gateway_is_hidden_by_its_shape() {
+        for (text, wanted) in [
+            (
+                "a br-x-1-api.ai.c-2.us-east-1.aws.neon.tech/v1, ü",
+                Some("a <redacted:secret>/v1, ü"),
+            ),
+            ("https://console.neon.tech and neon.com/docs", None),
+            ("ep-cool-1.c-2.us-east-1.aws.neon.tech", None),
+            ("my-api.ai.example.com", None),
+            ("…ライブ…", None),
+            ("", None),
+        ] {
+            let mut summary = SupportBundleRedactionSummary::default();
+            let redacted = redact_gateway_hosts_in_text(text, &mut summary);
+            assert_eq!(redacted.as_deref(), wanted, "{text}");
+            assert_eq!(summary.secret_values, u32::from(wanted.is_some()));
+        }
+    }
+
     /// Plan 285: a person's own AI key and gateway address, as the key ring
     /// hands them over, are in no spelling in the finished file. Invented keys.
     #[test]
@@ -2892,6 +2953,7 @@ mod tests {
         const DEEPGRAM: &str = "Quiet7River9Lamp3Zebra5";
         const NEON: &str = "nt_live_invented0123456789";
         const HOST: &str = "br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech";
+        const REMOVED: &str = "RemovedKey987654321";
         let ring = crate::ai_keys::AiKeyRing::sidekick_on_neon_for_tests(false, None);
         for (provider, key, address) in [
             ("deepgram", DEEPGRAM, None),
@@ -2909,6 +2971,13 @@ mod tests {
                 format!("a slip: {DEEPGRAM}, {NEON} at {HOST}"),
                 format!("asked https://{HOST}/v1/models?key={DEEPGRAM}"),
                 format!(r#"body {{"key":"{NEON}","note":"{DEEPGRAM}"}}"#),
+                // Removed or never saved: the ring can't name this one.
+                format!("then https://{HOST}/v1/models?key={REMOVED}&page=2"),
+                format!(
+                    "and HTTPS://{}/v1/models?token={REMOVED}.",
+                    HOST.to_uppercase()
+                ),
+                "typed Br-Test-Moon-123-Api.ai.c-2.us-east-1.aws.neon.tech.".to_string(),
                 "an ordinary line stays".to_string(),
             ]
             .into_iter()
@@ -2934,10 +3003,18 @@ mod tests {
             "no rule by shape knows this key, so the ring has to name it"
         );
         let text = finished(ring.known_secrets());
-        for never in [DEEPGRAM, NEON, HOST] {
-            assert!(!text.contains(never), "{never} is in the support file");
+        for never in [DEEPGRAM, NEON, HOST, REMOVED] {
+            let spelled = [never.to_string(), never.to_uppercase()];
+            for never in spelled {
+                assert!(!text.contains(&never), "{never} is in the support file");
+            }
         }
-        assert!(text.contains("an ordinary line stays"));
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("aws.neon.tech") && !lower.contains("test-moon"));
+        assert!(text.contains("an ordinary line stays") && text.contains("&page=2"));
+        // The address is hidden without any key saved, and nothing beside it.
+        let alone = finished(Vec::new()).to_ascii_lowercase();
+        assert!(!alone.contains("test-moon"));
     }
 
     #[test]
