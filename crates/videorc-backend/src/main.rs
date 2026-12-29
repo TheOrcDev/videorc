@@ -22588,7 +22588,7 @@ async fn export_support_bundle_for_state(
         account,
         live_chat,
         machine: machine_facts::sample_within(Duration::from_secs(2)).await,
-        known_secrets: Vec::new(),
+        known_secrets: state.ai_keys.known_secrets(),
     })
 }
 

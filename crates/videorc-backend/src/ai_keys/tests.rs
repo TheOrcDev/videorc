@@ -573,3 +573,32 @@ fn a_stand_in_is_for_development_and_on_this_computer() {
     }
     assert_eq!(neon_stand_in(true, None), None);
 }
+
+/// Every shape of key: the support file's rules by shape can miss one.
+#[test]
+fn the_support_file_is_told_every_saved_key_and_address() {
+    let ring = app_ring();
+    assert!(ring.known_secrets().is_empty());
+    for (provider, key, address) in [
+        ("deepgram", OTHER, None),
+        (
+            "neon-gateway",
+            "nt_live_invented0123456789",
+            Some("https://br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech"),
+        ),
+    ] {
+        ring.set(json!({
+            "provider": provider, "key": key, "address": address, "kept": "session"
+        }))
+        .unwrap();
+    }
+    let told = ring.known_secrets();
+    assert_eq!(told.len(), 3, "two keys and one address");
+    assert!(told.iter().any(|secret| secret == OTHER));
+    assert!(told.contains(&"nt_live_invented0123456789".to_string()));
+    assert!(told.contains(&"br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech".to_string()));
+
+    ring.remove(json!({ "provider": "deepgram" })).unwrap();
+    assert!(!ring.known_secrets().iter().any(|secret| secret == OTHER));
+    assert!(AiKeyRing::new(false, None).known_secrets().is_empty());
+}
