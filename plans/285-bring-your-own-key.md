@@ -30,6 +30,51 @@
   exam.
 - **Reviewed** twice on 2026-12-28 by a second model, before and after the owner's answers; every finding was checked against the code and folded in.
 
+### Built so far (2026-12-29, all switched off)
+
+| Slice | What                                                                                                       | Where               |
+| ----- | ---------------------------------------------------------------------------------------------------------- | ------------------- |
+| S1    | The support file hides more kinds of keys                                                                  | #3601               |
+| S2    | Linux really removes a key; locked databases are asked one by one                                          | #3600, #3603, #3606 |
+| S3    | The key store, the hand-over at start, honest words about locked keyrings; the Mac's keychain is in review | #3598, #3607, #3610 |
+| S4    | One place decides who answers                                                                              | #3598               |
+| S5    | Answers from Neon. Vercel waits for a test key                                                             | #3599               |
+| S8    | The hidden Settings page                                                                                   | #3599, #3607        |
+| S10   | Sidekick reads chat on a Neon key                                                                          | #3609               |
+
+Changed while building:
+
+- **An own key never falls back to our cloud.** S4 first said "no key or no OK: the
+  cloud answers". For somebody who chose their own key that would have sent their chat to
+  the company they didn't choose. Now Sidekick waits and says why, with Premium too.
+- **Only reading chat works on an own key.** Commands, automatic posts, "talking about
+  this" and memory stay off there and say so.
+- **No speech goes to Neon.** What S10 says about captions waits for S7, because it needs an
+  OK of its own.
+- **The question before the first use names more than chat:** the stream's title and the
+  Sidekick notes go along.
+
+Measured, so that nobody has to guess again:
+
+- **GNOME Keyring 51 and KeePassXC 2.8.0**, the real programs in the sealed lab: saving,
+  replacing, cancelling, restarting and removing work, and nothing asks by itself at the
+  start. KeePassXC answers every new entry with a question, so a check that writes a test
+  entry calls an open database unusable. Reading works.
+- **A Mac build without our signature** finds nothing in the keychain and is refused only
+  when it saves. So a look never proves that saving works.
+
+### Before anyone can switch it on
+
+- [ ] The quality test of Sidekick's answers with a short-lived Neon key: invented chat,
+      messages that try to give orders, the misses written down
+- [ ] Vercel and Deepgram tried with real keys, then S5's Vercel part, S6 and S7
+- [ ] A signed Mac build saves a key, is updated, and reads it with no question; then
+      Remove. By hand
+- [ ] The support file is told the saved keys themselves, not only their shapes
+- [ ] The canary test of S3 over the whole profile folder, logs, support file and a crash
+- [ ] The owner has seen real pictures of the finished screen, with every new sentence
+- [ ] The privacy page and the note to YouTube, approved and published first
+
 ## What the streamer gets
 
 Paste a key from an AI company you already pay, and live captions and Sidekick
