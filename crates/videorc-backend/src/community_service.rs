@@ -1790,7 +1790,9 @@ pub(crate) async fn run_memory_jobs(state: &AppState) {
             );
             return;
         };
-        run_memory_jobs_with(state, crate::cohost::premium_entitled(), |request| {
+        let premium =
+            crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::SidekickRemembers);
+        run_memory_jobs_with(state, premium, |request| {
             let token = token.clone();
             async move {
                 match crate::videorc_api::VideorcApiClient::new() {

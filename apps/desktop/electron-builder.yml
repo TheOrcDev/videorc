@@ -63,6 +63,8 @@ extraResources:
     to: background-assets/bundled
     filter:
       - '*.webp'
+      - 'room-*.json'
+      - 'room-*.mp4'
   # Plan 168 D3: shipped Buddy pet packs (`bundled:<name>` = `<name>/`), the
   # read-only second VIDEORC_MANAGED_BUDDY_ROOTS entry. Pack files only.
   - from: resources/buddy

@@ -104,11 +104,12 @@ pub async fn start_clean_cut(state: &AppState, _agent: &AgentIdentity, args: Val
     };
     let signed_in =
         crate::account::stored_session_token().is_some_and(|token| !token.trim().is_empty());
-    let premium = crate::entitlements::require_feature(
-        &crate::entitlements::current_entitlements(),
-        crate::protocol::FeatureId::CloudAi,
-    )
-    .map_err(|error| error.to_string());
+    let premium = match crate::ai_route::who_answers(state, crate::ai_route::AiFeature::CleanCut)
+        .plan_refusal()
+    {
+        Some(reason) => Err(reason.to_string()),
+        None => Ok(()),
+    };
     if let Err(sentence) = clean_cut_gate(signed_in, premium, cloud_ai_consented(state)) {
         return ToolOutcome::refused(sentence);
     }

@@ -1332,8 +1332,14 @@ impl CompositorRuntime {
             return;
         }
         crate::live_background::runtime::sync(&mut self.live_background, spec, now);
-        if self.live_background.is_none() {
-            self.live_background_board.clear();
+        let background = self
+            .scene
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref())
+            .and_then(|scene| scene.background.as_ref());
+        match (self.live_background.as_mut(), background) {
+            (Some(runtime), Some(background)) => runtime.follow_room(background),
+            _ => self.live_background_board.clear(),
         }
     }
 
@@ -6177,7 +6183,11 @@ pub async fn stop_compositor(state: &AppState) -> CompositorStatus {
 /// WebSocket handlers have finished.
 pub async fn shutdown_compositor(state: &AppState) -> bool {
     let _lifecycle = state.compositor_lifecycle.lock().await;
-    stop_current_compositor(state).await
+    let stopped = stop_current_compositor(state).await;
+    // A room's FFmpeg ends with the app. A plain stop keeps it: it sleeps, and
+    // the next run (a recording's) goes on without a jump.
+    state.compositor.lock().await.live_background = None;
+    stopped
 }
 
 #[cfg(test)]
