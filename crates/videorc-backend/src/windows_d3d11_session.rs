@@ -5,9 +5,14 @@ use crate::windows_displays::WindowsScreenId;
 
 pub(crate) const WINDOWS_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_D3D11_MEDIA";
 pub(crate) const WINDOWS_REQUIRE_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA";
-// CFR is deadline-paced by the session pump. A blocking AcquireNextFrame
-// would consume essentially the entire 60-fps budget on a static desktop.
-const WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS: u32 = 0;
+// How long the capture owner may wait for a picture. It waits on its own
+// thread and the pump takes the answer on its next tick, so this never spends
+// the pump's deadline. With no wait, a request made within about a millisecond
+// before the display's refresh finds nothing and the next one finds two
+// pictures: a 60 fps take that starts in that phase stays there and shows
+// every second picture (#3615, measured on a GTX 1650 SUPER). It stays well
+// under half a 60 fps tick, so the answer is there when the pump looks.
+const WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS: u32 = 4;
 // The D3D11 capture/compositor/Media Foundation path takes every output a
 // level 5.1 H.264 encoder must accept (#173): 1440p60 and 4K30 measured on the
 // GTX 1650 SUPER host. An encoder that still refuses the size fails the pump's
@@ -7486,10 +7491,13 @@ mod tests {
 
     #[test]
     fn windows_d3d11_cfr_repeats_retained_static_source_at_render_cadence() {
-        assert_eq!(
-            WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS, 0,
-            "static-source CFR must not spend its 60-fps deadline blocking on capture"
-        );
+        // The capture owner waits on its own thread (the pump only looks for
+        // the answer), so a static source costs the pump nothing. The wait
+        // must span the refresh, and end long before the next 60 fps tick.
+        const {
+            assert!(WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS >= 2);
+            assert!(WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS * 2 < 1000 / 60);
+        }
         let mut sequencer = WindowsD3d11CfrSequencer::default();
         let first = sequencer.advance(Some(41)).unwrap().unwrap();
         let repeats = [
