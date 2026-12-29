@@ -507,6 +507,28 @@ impl AiKeyRing {
         Some((choice, has_key))
     }
 
+    /// A ring that is on, with Sidekick set to a Neon key; `with_key` adds
+    /// an invented one.
+    #[cfg(test)]
+    pub fn sidekick_on_neon_for_tests(with_key: bool) -> Self {
+        let ring = Self::new(true, None);
+        if with_key {
+            ring.set(json!({
+                "provider": "neon-gateway",
+                "key": "nt_live_invented0123456789",
+                "address": "https://br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech",
+                "kept": "session",
+            }))
+            .unwrap();
+        }
+        ring.choose(
+            json!({ "part": "sidekick", "provider": "neon-gateway", "consented": true }),
+            |_| Ok(()),
+        )
+        .unwrap();
+        ring
+    }
+
     fn held(&self) -> MutexGuard<'_, BTreeMap<AiKeyProvider, Held>> {
         self.held
             .lock()

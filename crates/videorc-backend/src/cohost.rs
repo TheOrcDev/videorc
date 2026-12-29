@@ -25405,4 +25405,147 @@ mod tests {
         assert_eq!(rows[0].agent_name, "Sidekick");
         assert_eq!(rows[0].outcome, crate::storage::AgentActivityOutcome::Ok);
     }
+
+    // --- Plan 285 S10: Sidekick on a person's own key -----------------------
+
+    async fn own_key_state(session_id: &str, with_key: bool) -> AppState {
+        let mut state = test_state();
+        state.ai_keys = std::sync::Arc::new(crate::ai_keys::AiKeyRing::sidekick_on_neon_for_tests(
+            with_key,
+        ));
+        state
+            .live_chat
+            .lock()
+            .await
+            .start_session(session_id.to_string(), Vec::new());
+        enable_buddy(&state, true).await;
+        state
+    }
+
+    /// The promise to YouTube and to the streamer: neither YouTube's chat nor
+    /// a voice is in what an own key's company gets.
+    #[test]
+    fn an_own_key_session_takes_in_no_youtube_chat_and_no_speech() {
+        let now = Instant::now();
+        let (mut engine, generation) = running_engine(now);
+        engine.session.as_mut().unwrap().own_key = Some(AiKeyProvider::NeonGateway);
+        let session_id = engine.session.as_ref().unwrap().session_id.clone();
+        let mut rows: Vec<LiveChatMessage> = (0..6)
+            .map(|seq| chat_message(&session_id, seq, &format!("2026-08-22T10:00:{seq:02}Z")))
+            .collect();
+        for row in rows.iter_mut().skip(3) {
+            row.platform = StreamPlatform::Youtube;
+            row.id = format!("youtube-{}", row.id);
+            row.message_text = "from youtube".to_string();
+        }
+        engine.note_messages_at(&rows, now);
+        assert_eq!(
+            engine.note_speech(
+                generation,
+                &speech(&[(now, "a giveaway at one hundred viewers")])
+            ),
+            0
+        );
+
+        // Without a sign-in, too: the caller says an own key needs none.
+        let prepared = engine
+            .prepare_tick(generation, true, true, now + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(prepared.request.messages.len(), 3);
+        let sent = serde_json::to_string(&prepared.request).unwrap();
+        assert!(!sent.contains("youtube"), "{sent}");
+        assert_eq!(prepared.request.transcript, None);
+    }
+
+    #[tokio::test]
+    async fn an_own_key_needs_neither_premium_nor_the_clouds_consent() {
+        let state = own_key_state("s-own", true).await;
+        let started = start_cohost(
+            &state,
+            CohostStartParams {
+                consent_to_process_chat: false,
+                ..start_params("s-own")
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.status, CohostStatus::Listening);
+        {
+            let engine = state.cohost.lock().await;
+            assert_eq!(engine.session_own_key(), Some(AiKeyProvider::NeonGateway));
+        }
+        // A Premium lapse isn't what ends it.
+        assert!(!stop_cohost_if_premium_lapsed(&state).await);
+        assert!(state.cohost.lock().await.session.is_some());
+        stop_cohost(&state).await;
+    }
+
+    #[tokio::test]
+    async fn without_its_key_sidekick_says_so_and_asks_nobody() {
+        let state = own_key_state("s-nokey", false).await;
+        let refused = start_cohost(&state, start_params("s-nokey"))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), "own-key");
+        assert!(refused.to_string().contains("Neon AI Gateway"));
+        assert!(state.cohost.lock().await.session.is_none());
+    }
+
+    /// Somebody else is chosen while Sidekick runs: what it gathered goes to
+    /// nobody, and the session ends.
+    #[tokio::test]
+    async fn a_new_choice_never_gets_the_old_sessions_chat() {
+        let state = own_key_state("s-change", true).await;
+        start_cohost(&state, start_params("s-change"))
+            .await
+            .unwrap();
+        let cloud = serde_json::json!({ "part": "sidekick", "provider": null });
+        state.ai_keys.choose(cloud, |_| Ok(())).unwrap();
+        // Only now, so that this test can't send anything on a slow machine.
+        note_messages(&state, &messages("s-change", 0..8)).await;
+
+        let (generation, waiting) = {
+            let engine = state.cohost.lock().await;
+            (engine.generation, engine.pending_len())
+        };
+        assert!(run_scheduler_pass(&state, generation).await);
+        {
+            let engine = state.cohost.lock().await;
+            let shown = engine.snapshot();
+            assert_eq!(shown.status, CohostStatus::Paused);
+            assert_eq!(shown.reason, Some(CohostReason::OwnKey));
+            assert_eq!(shown.detail.unwrap().message, OWN_KEY_CHANGED);
+            assert_eq!(engine.pending_len(), waiting, "nothing was sent");
+        }
+        stop_cohost_if_choice_changed(&state).await;
+        assert!(state.cohost.lock().await.session.is_none());
+    }
+
+    #[test]
+    fn an_own_keys_refusal_waits_for_the_person_or_for_a_while() {
+        let now = Instant::now();
+        for (may_pass, again_in, status, wait) in [
+            (false, None, CohostStatus::Paused, OWN_KEY_RECHECK),
+            (true, None, CohostStatus::Error, Duration::from_secs(5)),
+            (
+                true,
+                Some(Duration::from_secs(90)),
+                CohostStatus::Error,
+                Duration::from_secs(90),
+            ),
+        ] {
+            let (mut engine, _) = running_engine(now);
+            let session = engine.session.as_mut().unwrap();
+            session.apply_failure(
+                &CohostApiError {
+                    kind: CohostApiErrorKind::OwnKey { may_pass, again_in },
+                    detail: CohostErrorDetail::new("no-credit", "Add credit.", None),
+                },
+                now,
+            );
+            assert_eq!(session.status, status);
+            assert_eq!(session.reason, Some(CohostReason::OwnKey));
+            assert_eq!(session.next_attempt_at, Some(now + wait));
+        }
+    }
 }
