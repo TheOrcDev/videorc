@@ -548,7 +548,7 @@ impl SidekickPane {
     }
 
     pub(super) fn set_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if on && !self.consented {
+        if on && !self.may_read_chat() {
             self.pending_live = true;
             self.live_consent.open(window, cx);
             cx.notify();

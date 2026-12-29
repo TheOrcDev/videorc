@@ -13,8 +13,9 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use videorc_app_core::BackendState;
-use videorc_app_core::ai_keys::{KeyEngine, KeyVault, Opened, hand_over};
+use videorc_app_core::ai_keys::{KeyEngine, KeyVault, Opened, hand_over, sidekick_company, status};
 use videorc_app_core::client::{BackendSocket, RpcError};
+use videorc_protocol::ai_keys::AiKeysStatus;
 
 /// A check waits on the company for up to 10 s.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -53,6 +54,25 @@ impl KeyEngine for Engine {
 /// The last look into the key store couldn't tell whether keys are saved. The
 /// Settings page says that instead of "no key".
 static CANT_TELL: AtomicBool = AtomicBool::new(false);
+
+/// Whether the person chose their own key for Sidekick. The app's Premium
+/// locks around reading chat ask this: on an own key it needs neither Premium
+/// nor a sign-in. Everything else of Sidekick keeps its lock.
+static SIDEKICK_ON_OWN_KEY: LazyLock<watch::Sender<bool>> =
+    LazyLock::new(|| watch::Sender::new(false));
+
+pub fn sidekick_on_own_key() -> bool {
+    *SIDEKICK_ON_OWN_KEY.borrow()
+}
+
+pub fn watch_sidekick() -> watch::Receiver<bool> {
+    SIDEKICK_ON_OWN_KEY.subscribe()
+}
+
+pub fn note_status(status: &AiKeysStatus) {
+    let own = sidekick_company(status).is_some();
+    SIDEKICK_ON_OWN_KEY.send_if_modified(|now| std::mem::replace(now, own) != own);
+}
 
 /// Counts the hand-overs that ended, for a page that was open meanwhile.
 static HANDED_OVER: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::Sender::new(0));
@@ -193,6 +213,9 @@ fn look<V: KeyVault>(
             failure.to_string()
         })?;
     CANT_TELL.store(done.cant_tell(), Ordering::Relaxed);
+    if let Ok(now) = handle.block_on(status(engine)) {
+        note_status(&now);
+    }
     if let Some(cause) = &done.store_closed {
         eprintln!("[videorc-app] saved AI keys may be waiting: {cause}");
     }

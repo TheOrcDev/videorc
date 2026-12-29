@@ -583,7 +583,7 @@ impl SidekickScreen {
             connected: matches!(*self.backend_state.borrow(), BackendState::Ready { .. }),
             chat_session: self.chat_session.clone(),
             enabled: self.settings.as_ref().is_some_and(|s| s.enabled),
-            entitled: self.entitled,
+            entitled: self.entitled || crate::app::ai_keys::sidekick_on_own_key(),
             consented: self.consented,
         }
     }
@@ -654,9 +654,17 @@ impl SidekickScreen {
         cx: &mut Context<Self>,
     ) {
         let studio = self.studio.clone();
+        let mut own_key = crate::app::ai_keys::watch_sidekick();
         cx.spawn(async move |this, cx| {
             loop {
                 tokio::select! {
+                    changed = own_key.changed() => {
+                        if changed.is_err() { break; }
+                        let _ = this.update(cx, |screen, cx| {
+                            screen.sync_start(cx);
+                            cx.notify();
+                        });
+                    }
                     changed = studio_rx.changed() => {
                         if changed.is_err() { break; }
                         let _ = this.update(cx, |screen, cx| {
@@ -838,12 +846,15 @@ impl SidekickScreen {
     }
 
     fn view(&self) -> LiveView {
+        // Plan 285: reading chat on an own key needs no sign-in, no Premium
+        // and no OK for Videorc's cloud. It has an OK of its own.
+        let own_key = crate::app::ai_keys::sidekick_on_own_key();
         live_view(LiveInput {
             settings_known: self.settings.is_some(),
             enabled: self.settings.as_ref().map(|s| s.enabled).unwrap_or(false),
-            signed_in: self.signed_in,
-            entitled: self.entitled,
-            consented: self.consented,
+            signed_in: self.signed_in || own_key,
+            entitled: self.entitled || own_key,
+            consented: self.consented || own_key,
             live: self.live,
             state: Some(&self.state),
         })
@@ -1345,7 +1356,7 @@ impl SidekickScreen {
     }
 
     pub(crate) fn set_live(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if on && !self.consented {
+        if on && !self.consented && !crate::app::ai_keys::sidekick_on_own_key() {
             self.pending_on = true;
             self.consent.open(window, cx);
             cx.notify();

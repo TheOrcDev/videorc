@@ -29,13 +29,15 @@ use videorc_kit::{
     list_row::GroupedList,
     page::ConfigGrid,
     panel_section::PanelSection,
+    segmented_control::{Segment, SegmentedControl},
     settings_row::SettingsRow,
     status_dot::{StatusDot, StatusTone},
 };
 use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyCheckState, AiKeyProvider, AiKeysStatus};
 
 use crate::app::ai_keys::{
-    Engine, cant_tell, hand_overs, look_after_a_change, look_again, note_cant_tell, open_vault,
+    Engine, cant_tell, hand_overs, look_after_a_change, look_again, note_cant_tell, note_status,
+    open_vault,
 };
 use crate::screens::dialogs::submit_on_enter;
 
@@ -68,6 +70,9 @@ pub struct AiKeysPage {
     page_error: Option<String>,
     /// The last change couldn't clean up the key store.
     older_copy: bool,
+    /// The company asked about in the open question.
+    choosing: Option<AiKeyProvider>,
+    choose_dialog: DialogHandle,
     /// Bumped by every change: an older read never replaces a newer answer.
     revision: u64,
 }
@@ -112,6 +117,8 @@ impl AiKeysPage {
             form_error: None,
             page_error: None,
             older_copy: false,
+            choosing: None,
+            choose_dialog: DialogHandle::new(false),
             revision: 0,
         }
     }
@@ -150,6 +157,7 @@ impl AiKeysPage {
 
     fn changed(&mut self, done: Done, provider: AiKeyProvider) {
         self.revision += 1;
+        note_status(&done.status);
         self.status = Some(done.status);
         self.page_error = None;
         self.older_copy = done.older_copy_may_remain;
@@ -333,6 +341,86 @@ impl AiKeysPage {
         cx.notify();
     }
 
+    /// Who answers for Sidekick. A company needs the person's OK first; back
+    /// to the cloud needs none.
+    fn choose(
+        &mut self,
+        provider: Option<AiKeyProvider>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending {
+            return;
+        }
+        match provider {
+            Some(provider) => {
+                self.choosing = Some(provider);
+                self.choose_dialog.open(window, cx);
+                cx.notify();
+            }
+            None => self.apply_choice(None, cx),
+        }
+    }
+
+    fn apply_choice(&mut self, provider: Option<AiKeyProvider>, cx: &mut Context<Self>) {
+        self.pending = true;
+        self.page_error = None;
+        let engine = self.engine.clone();
+        let job = self
+            .runtime
+            .spawn(async move { keys::choose_sidekick(&engine, provider).await });
+        cx.spawn(async move |this, cx| {
+            let answer = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                match answer {
+                    Ok(Ok(status)) => {
+                        this.revision += 1;
+                        note_status(&status);
+                        this.status = Some(status);
+                    }
+                    Ok(Err(failure)) => this.page_error = Some(failure.to_string()),
+                    Err(_) => this.page_error = Some(copy::CHOICE_FAILED.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn choose_window(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.choose_dialog.is_open() {
+            self.choosing = None;
+        }
+        let Some(provider) = self.choosing else {
+            return div().into_any_element();
+        };
+        let (title, description) = ai::sidekick_question(provider);
+        Dialog::new("ai-choice-question", &self.choose_dialog, title)
+            .description(description)
+            .footer(
+                Button::new("ai-choice-cancel")
+                    .label(copy::CANCEL)
+                    .variant(ButtonVariant::Outline)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.choosing = None;
+                        this.choose_dialog.close(window, cx);
+                        cx.notify();
+                    })),
+            )
+            .footer(
+                Button::new("ai-choice-confirm")
+                    .label(ai::your_key(provider).replacen("Your", "Use your", 1))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choosing = None;
+                        this.choose_dialog.close(window, cx);
+                        this.apply_choice(Some(provider), cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// Looks into the key store again; its own unlock prompt may come up.
     fn try_again(&mut self, cx: &mut Context<Self>) {
         if self.pending {
@@ -502,11 +590,33 @@ impl AiKeysPage {
             );
         }
         let mut uses = GroupedList::new().accessibility_label(copy::USES);
-        for (index, (name, line)) in ai::uses().into_iter().enumerate() {
+        for (index, row) in ai::uses(&status).into_iter().enumerate() {
+            let item = SettingsRow::new(("ai-use", index), row.name)
+                .description(static_text(row.line.clone()));
+            let Some(offered) = row.offered else {
+                uses = uses.item(item.child(static_text(copy::VIDEORC_CLOUD)));
+                continue;
+            };
+            const CLOUD: &str = "cloud";
+            let entity = cx.entity();
             uses = uses.item(
-                SettingsRow::new(("ai-use", index), name)
-                    .description(static_text(line))
-                    .child(static_text(copy::VIDEORC_CLOUD)),
+                item.child(
+                    SegmentedControl::new("ai-use-sidekick")
+                        .small(true)
+                        .accessibility_label("Who answers for Sidekick")
+                        .value(Some(if row.company.is_some() {
+                            offered.id()
+                        } else {
+                            CLOUD
+                        }))
+                        .disabled(self.pending)
+                        .option(Segment::new(CLOUD, copy::VIDEORC_CLOUD))
+                        .option(Segment::new(offered.id(), ai::your_key(offered)))
+                        .on_change(move |value, window, cx| {
+                            let provider = (value.to_string() != CLOUD).then_some(offered);
+                            entity.update(cx, |this, cx| this.choose(provider, window, cx));
+                        }),
+                ),
             );
         }
         ConfigGrid::new("settings-ai-grid")
@@ -528,6 +638,7 @@ impl AiKeysPage {
         div()
             .child(self.form_window(window, cx))
             .child(self.remove_window(cx))
+            .child(self.choose_window(cx))
             .into_any_element()
     }
 

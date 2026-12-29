@@ -256,6 +256,14 @@ impl Cohost {
 
     /// The Premium gate as the pane reads it (`cohostGate`).
     pub(super) fn pane_gate(&self) -> Option<PaneGate<'_>> {
+        if crate::app::ai_keys::sidekick_on_own_key() {
+            // Plan 285: reading chat on an own key needs no Premium.
+            return Some(PaneGate {
+                allowed: true,
+                reason: "",
+                upgrade_url: None,
+            });
+        }
         Some(match self.gate.as_ref()? {
             EntitlementGate::Allowed => PaneGate {
                 allowed: true,
@@ -556,6 +564,11 @@ impl SidekickPane {
         }
     }
 
+    /// The OK for Videorc's cloud, or the one for the person's own company.
+    pub(super) fn may_read_chat(&self) -> bool {
+        self.consented || crate::app::ai_keys::sidekick_on_own_key()
+    }
+
     /// `cohostNudgeVisible`: live, allowed, consented, and simply off.
     pub(super) fn nudge_visible(&self, session: Option<&str>) -> bool {
         #[cfg(debug_assertions)]
@@ -568,7 +581,7 @@ impl SidekickPane {
         videorc_app_core::stream_manager::buddy::nudge_visible(
             session,
             gate.allowed(),
-            self.consented,
+            self.may_read_chat(),
             self.settings.enabled,
             self.studio
                 .read_ui_settings(families::cohost_nudge_dismissed),
@@ -579,6 +592,10 @@ impl SidekickPane {
     /// `cohostListenPromptVisible`, with Premium and consent as the pane's
     /// own gate.
     pub(super) fn listen_prompt_visible(&self) -> bool {
+        // Listening is Videorc's cloud: nothing to offer beside an own key.
+        if crate::app::ai_keys::sidekick_on_own_key() {
+            return false;
+        }
         let allowed = self
             .cohost
             .gate
@@ -613,7 +630,7 @@ impl SidekickPane {
         let list_mounted = self.chat_session().is_some()
             && self.cohost.pane_gate().is_some_and(|gate| {
                 matches!(
-                    pane_mode(gate, self.consented, self.settings.enabled),
+                    pane_mode(gate, self.may_read_chat(), self.settings.enabled),
                     PaneMode::Live
                 )
             });

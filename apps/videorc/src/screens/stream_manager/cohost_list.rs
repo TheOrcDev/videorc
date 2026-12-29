@@ -274,7 +274,7 @@ impl SidekickPane {
         self.chat_session()?;
         let mode = pane_mode(
             self.cohost.pane_gate()?,
-            self.consented,
+            self.may_read_chat(),
             self.settings.enabled,
         );
         let t = theme::resolve(None, window, cx);
