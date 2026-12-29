@@ -13,6 +13,8 @@ use videorc_protocol::ai_keys::{
 };
 
 pub mod copy {
+    use crate::ai_keys::{KEY_STORE, WHAT_HELPS};
+
     pub const KEYS: &str = "Your keys";
     pub const KEYS_DESCRIPTION: &str = "Free, without Premium. Your computer talks to the company directly. Keys are kept on this computer, and Videorc never shows them again.";
     pub const RECOMMENDED: &str = "Recommended";
@@ -36,9 +38,17 @@ pub mod copy {
     pub const SAVE: &str = "Save and check";
     pub const REMOVE_CONFIRM: &str = "Remove key";
     /// After a save or a removal that couldn't look into the key store.
-    pub const OLDER_COPY: &str = "Videorc couldn't change your keyring. An older key may still be in it and come back when you start Videorc again. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
+    pub fn older_copy() -> String {
+        format!(
+            "Videorc couldn't change your {KEY_STORE}. An older key may still be in it and come back when you start Videorc again. {WHAT_HELPS}"
+        )
+    }
     /// The key store couldn't be read: "no key" would be a guess.
-    pub const CANT_TELL: &str = "Videorc can't look into your keyring, so it can't tell whether a key is saved there. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.";
+    pub fn cant_tell() -> String {
+        format!(
+            "Videorc can't look into your {KEY_STORE}, so it can't tell whether a key is saved there. {WHAT_HELPS}"
+        )
+    }
     pub const TRY_AGAIN: &str = "Try again";
     /// While a save, a removal or another look waits on the key store.
     pub const WAITING: &str =

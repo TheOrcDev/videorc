@@ -568,9 +568,9 @@ impl AiKeysPage {
                 Alert::new("ai-keys-cant-tell")
                     .variant(AlertVariant::Warning)
                     .title(if self.older_copy {
-                        copy::OLDER_COPY
+                        copy::older_copy()
                     } else {
-                        copy::CANT_TELL
+                        copy::cant_tell()
                     })
                     .action(
                         Button::new("ai-keys-try-again")
