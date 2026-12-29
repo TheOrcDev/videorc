@@ -150,10 +150,14 @@ pub fn open_vault() -> Opened<impl KeyVault> {
     }))
 }
 
-/// macOS: the keychain follows with the signed test build; until then a key
-/// lasts until Videorc closes, and the page says so. Windows: the engine
-/// keeps the keys, so this is never asked.
-#[cfg(not(target_os = "linux"))]
+/// The Mac's keychain that belongs to the signed app. It never asks.
+#[cfg(target_os = "macos")]
+pub fn open_vault() -> Opened<impl KeyVault> {
+    crate::platform::macos::keychain::open()
+}
+
+/// Windows: the engine keeps the keys, so this is never asked.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn open_vault() -> Opened<impl KeyVault> {
     struct Never;
 
