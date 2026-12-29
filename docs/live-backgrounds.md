@@ -1,14 +1,14 @@
 # Live backgrounds
 
 A live background is an animated background behind your screen and camera
-(plan 190). Twenty ship. Ten are from React Bits by David Haz: **Silk**,
+(plan 190). Twenty-one ship. Ten are from React Bits by David Haz: **Silk**,
 **Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
 190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
 Fibers** (plan 194). Nine are looped designs: **Veils**, **Smoke**,
 **Topography** and **Dot Field** with three looks each, and **Pixel Valley**,
-**Rainy Window**, **Canyon**, **Cloudbank** and **Frost** with one. One is a
-room: **Sea Villa**, a sharp picture with small films in it. They are free for
-everyone, on macOS, Windows and Linux.
+**Rainy Window**, **Canyon**, **Cloudbank** and **Frost** with one. Two are
+rooms, sharp pictures with small films in them: **Sea Villa** and **Robot
+Room**. They are free for everyone, on macOS, Windows and Linux.
 
 ## Using them
 
@@ -56,6 +56,7 @@ everyone, on macOS, Windows and Linux.
 | Cloudbank     | Storm Light                       |
 | Frost         | Blue Ice                          |
 | Sea Villa     | Daylight                          |
+| Robot Room    | Neon                              |
 
 ## Where it moves, and where it shows a still
 

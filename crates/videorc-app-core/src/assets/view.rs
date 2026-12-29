@@ -142,6 +142,7 @@ pub fn live_background_name(id: &str) -> &'static str {
         "cloudbank" => "Cloudbank",
         "frost" => "Frost",
         "sea-villa" => "Sea Villa",
+        "robot-room" => "Robot Room",
         _ => "Live",
     }
 }
@@ -228,6 +229,7 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
         "cloudbank" => &[("storm-light", "Storm Light")],
         "frost" => &[("blue-ice", "Blue Ice")],
         "sea-villa" => &[("daylight", "Daylight")],
+        "robot-room" => &[("neon", "Neon")],
         _ => &[],
     }
 }
@@ -253,7 +255,7 @@ fn look_name(id: &str, look: &str) -> String {
 
 /// `liveBackgroundHasMotion`: a room plays films, which have one speed.
 pub fn live_background_has_motion(id: &str) -> bool {
-    id != "sea-villa"
+    !matches!(id, "sea-villa" | "robot-room")
 }
 
 /// `LIVE_BACKGROUND_MOTION_OPTIONS`: Motion's segments (value, label).
@@ -610,6 +612,7 @@ mod tests {
         assert!(live_background_has_motion("frost"));
         // A room's films have one speed.
         assert!(!live_background_has_motion("sea-villa"));
+        assert!(!live_background_has_motion("robot-room"));
         assert_eq!(
             LIVE_BACKGROUND_MOTION_OPTIONS,
             [("calm", "Calm"), ("normal", "Normal")]
