@@ -203,7 +203,7 @@ impl RenderOnce for Dialog {
             before: None,
             focused_open: false,
             initial_pending: false,
-            top: px(0.0),
+            top: None,
             held: None,
         });
         let focus = state.read(cx).inside.clone();
@@ -217,7 +217,7 @@ impl RenderOnce for Dialog {
             let inside = state.update(cx, |state, _| {
                 state.before = before;
                 state.focused_open = true;
-                state.held = None;
+                (state.top, state.held) = (None, None);
                 state.inside.clone()
             });
             let target = self.initial_focus.clone().unwrap_or(inside);
@@ -248,12 +248,21 @@ impl RenderOnce for Dialog {
         );
         let progress = shown.progress;
         let viewport_height = window.viewport_size().height;
+        // Another window height centres it again, for good.
+        if state
+            .read(cx)
+            .held
+            .is_some_and(|(_, height)| height != viewport_height)
+        {
+            state.update(cx, |state, _| state.held = None);
+        }
         let held = state
             .read(cx)
             .held
-            .filter(|(_, height)| self.hold_top && *height == viewport_height)
+            .filter(|_| self.hold_top)
             .map(|(top, _)| top);
-        let max_height = f32::from(viewport_height) - 16.0 - held.map_or(16.0, f32::from);
+        let max_height =
+            (f32::from(viewport_height) - 16.0 - held.map_or(16.0, f32::from)).max(0.0);
         // `max-w-[calc(100%-2rem)]`: a narrow window (Stream Manager down to
         // 320 px) keeps the card, its close button and its footer inside.
         let width = surface_width(self.size, f32::from(window.viewport_size().width));
@@ -353,8 +362,9 @@ impl RenderOnce for Dialog {
                 .child(
                     canvas(
                         |_, _, _| (),
-                        move |bounds: Bounds<Pixels>, _, _, cx| {
-                            seen.update(cx, |state, _| state.top = bounds.top());
+                        move |bounds: Bounds<Pixels>, _, window, cx| {
+                            let height = window.viewport_size().height;
+                            seen.update(cx, |state, _| state.top = Some((bounds.top(), height)));
                         },
                     )
                     .absolute()
@@ -408,7 +418,7 @@ impl RenderOnce for Dialog {
                                 state.before = before;
                                 state.focused_open = true;
                                 state.initial_pending = true;
-                                state.held = None;
+                                (state.top, state.held) = (None, None);
                             }
                             state.inside.clone()
                         });
@@ -458,24 +468,26 @@ fn modal(surface: Stateful<Div>, _open: bool) -> Stateful<Div> {
 /// A dialog's focus: its own handle, what had focus before it opened,
 /// whether this open cycle already moved focus in, and whether its
 /// `initial_focus` field still has to take it (opened through the handle).
-/// And its top edge at the last frame, with the one [`Dialog::hold_top`]
-/// keeps and the window height it was taken at.
+/// And its top edge at this open's last frame, with the one
+/// [`Dialog::hold_top`] keeps, each with the window height it was taken at.
 struct DialogFocus {
     inside: FocusHandle,
     before: Option<FocusHandle>,
     focused_open: bool,
     initial_pending: bool,
-    top: Pixels,
+    top: Option<(Pixels, Pixels)>,
     held: Option<(Pixels, Pixels)>,
 }
 
 impl DialogFocus {
+    /// Keeps the top edge the person sees; before a frame at this window
+    /// height has shown one there is none to keep.
     fn hold(&mut self, viewport_height: Pixels) {
-        if self
-            .held
-            .is_none_or(|(_, height)| height != viewport_height)
+        if self.held.is_none()
+            && let Some((top, height)) = self.top
+            && height == viewport_height
         {
-            self.held = Some((self.top, viewport_height));
+            self.held = Some((top.max(px(16.0)), height));
         }
     }
 }
@@ -666,6 +678,23 @@ mod tests {
         window.simulate_resize(size(px(800.0), px(500.0)));
         let resized = grow(100.0, window);
         assert_eq!(resized.center().y, px(250.0));
+        // And back at the first height the old edge is not taken up again.
+        window.simulate_resize(size(px(800.0), px(600.0)));
+        assert_eq!(grow(100.0, window).center().y, px(300.0));
+        // Nor by the next opening, which holds its own.
+        window.simulate_click(opened.center(), Modifiers::none());
+        let kept = grow(180.0, window);
+        assert_ne!(kept.center().y, px(300.0));
+        window.update(|window, cx| handle.close(window, cx));
+        for _ in 0..3 {
+            window.run_until_parked();
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            window.update(|window, _| window.refresh());
+        }
+        window.update(|window, cx| handle.open(window, cx));
+        assert_eq!(grow(100.0, window).center().y, px(300.0));
     }
 
     /// The bug hunt (visual #3): a 448 px dialog in a 320 px Stream Manager

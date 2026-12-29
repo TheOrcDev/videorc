@@ -29,7 +29,8 @@ use std::{collections::HashMap, time::Duration};
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, ElementId, Entity, Focusable, Hitbox, HitboxBehavior,
     IntoElement, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, ScrollHandle, SharedString, Task, Window, canvas, div, point, prelude::*, px,
+    PlatformInput, ScrollHandle, SharedString, Size, Task, Window, canvas, div, point, prelude::*,
+    px,
 };
 pub use gpui_base::input::TextareaState;
 use gpui_base::input::{InputAccessibility, InputEditorStyle};
@@ -92,6 +93,32 @@ impl Hold {
         self.selecting = false;
         self.scrolling = None;
     }
+
+    /// The pointer went down: what a later [`Hold::check`] compares with.
+    fn press(&mut self, window: &Window) {
+        self.window = (window.is_window_active(), window.viewport_size());
+    }
+
+    /// Ends what the button holds once its release may never be heard here:
+    /// the window went inactive or changed its size, or the text lost the
+    /// focus (the handle needs none). The editor ends its own gesture then.
+    fn check(&mut self, focused: bool, window: &Window) {
+        let (active, size) = self.window;
+        self.press(window);
+        let left = (active && !window.is_window_active()) || size != window.viewport_size();
+        if left {
+            self.resizing = None;
+        }
+        if left || !focused {
+            self.release();
+        }
+    }
+}
+
+/// Whether the field's text, or a selection in it, has the focus.
+fn has_focus(state: &Entity<TextareaState>, window: &Window, cx: &App) -> bool {
+    let state = state.read(cx);
+    state.focus_handle(cx).is_focused(window) || state.has_selection_focus(window, cx)
 }
 
 /// What a field remembers between its frames.
@@ -113,6 +140,8 @@ struct Hold {
     resizing: Option<(Pixels, Pixels)>,
     /// The field's bottom edge at the last frame.
     bottom: Pixels,
+    /// Whether the window was active, and its size, at the last look.
+    window: (bool, Size<Pixels>),
 }
 
 #[derive(IntoElement)]
@@ -240,10 +269,7 @@ impl RenderOnce for Textarea {
         };
         let text_size = self.text_size.unwrap_or(px(TEXT));
         let line_height = if plain { text_size * 1.45 } else { px(20.0) };
-        let focused = {
-            let state = self.state.read(cx);
-            state.focus_handle(cx).is_focused(window) || state.has_selection_focus(window, cx)
-        };
+        let focused = has_focus(&self.state, window, cx);
         let window_height = f32::from(window.viewport_size().height);
         let rows = self.state.read(cx).display_map().wrap_row_count();
         let height = self
@@ -260,6 +286,15 @@ impl RenderOnce for Textarea {
             cx,
             |_, _| Hold::default(),
         );
+        if hold.read(cx).selecting || hold.read(cx).resizing.is_some() {
+            hold.update(cx, |hold, _| {
+                hold.check(focused, window);
+                if disabled {
+                    hold.release();
+                    hold.resizing = None;
+                }
+            });
+        }
         self.state.update(cx, |state, cx| {
             // The editor keeps a row clear above the caret, so typing in the
             // first row on screen moved the text down under it.
@@ -356,7 +391,7 @@ impl RenderOnce for Textarea {
         }
         // Before the editor, so its capture listener hears the pointer first.
         frame = frame
-            .child(hold_still(&self.state, &hold))
+            .children((!disabled).then(|| hold_still(&self.state, &hold)))
             .child(self.state.clone())
             .child(keep_in_view(
                 &self.state,
@@ -384,12 +419,16 @@ fn hold_still(state: &Entity<TextareaState>, hold: &Entity<Hold>) -> impl IntoEl
                 let (state, hold) = (state.clone(), hold.clone());
                 move |event: &MouseDownEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
-                        let selecting = event.button == MouseButton::Left
-                            && hitbox.is_hovered(window)
-                            && state.read(cx).input_bounds().contains(&event.position);
+                        hold.update(cx, |hold, _| hold.release());
+                    } else if event.button == MouseButton::Left
+                        // Heard after the editor: a press its scrollbar takes
+                        // stops there.
+                        && hitbox.is_hovered(window)
+                        && state.read(cx).input_bounds().contains(&event.position)
+                    {
                         hold.update(cx, |hold, _| {
-                            hold.selecting = selecting;
-                            hold.scrolling = None;
+                            hold.press(window);
+                            hold.selecting = true;
                         });
                     }
                 }
@@ -437,9 +476,12 @@ fn hold_still(state: &Entity<TextareaState>, hold: &Entity<Hold>) -> impl IntoEl
                                         break;
                                     };
                                     let on = cx.update(|window, cx| {
-                                        select_step(&state, &hold, window, cx);
+                                        let focused = has_focus(&state, window, cx);
+                                        hold.update(cx, |hold, _| hold.check(focused, window));
+                                        hold.read(cx).selecting
+                                            && select_step(&state, &hold, window, cx)
                                     });
-                                    if on.is_err() {
+                                    if !on.unwrap_or(false) {
                                         break;
                                     }
                                 }
@@ -531,6 +573,8 @@ fn keep_in_view(
             let rewrapped = rows.is_some_and(|rows| rows != field.display_map().wrap_row_count());
             let now = (field.text().len(), field.cursor());
             let focused = field.focus_handle(cx).is_focused(window);
+            // Select All moves nothing, as in the editor.
+            let all = field.selected_range().len() == field.text().len() && now.0 > 0;
             let caret = field.prepaint_caret_geometry();
             let offset = field.scroll_y_f64();
             if rewrapped {
@@ -539,7 +583,7 @@ fn keep_in_view(
             let reveal = hold.update(cx, |hold, _| {
                 let changed = hold.seen.is_some_and(|seen| seen != now);
                 hold.seen = Some(now);
-                if !focused || hold.selecting {
+                if !focused || hold.selecting || all {
                     hold.reveal = 0;
                 } else if changed {
                     hold.reveal = 3;
@@ -620,6 +664,7 @@ fn resize_handle(hold: &Entity<Hold>, color: gpui::Hsla) -> impl IntoElement {
         .cursor(CursorStyle::ResizeUpDown)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             hold.update(cx, |hold, _| {
+                hold.press(window);
                 let grab = hold.bottom - event.position.y;
                 hold.resizing = Some((grab, event.position.y));
             });
@@ -663,6 +708,15 @@ fn follow_handle(id: ElementId, hold: &Entity<Hold>) -> impl IntoElement {
             window.on_mouse_event({
                 let hold = hold.clone();
                 move |_: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && hold.read(cx).resizing.is_some() {
+                        hold.update(cx, |hold, _| hold.resizing = None);
+                        window.refresh();
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let hold = hold.clone();
+                move |_: &MouseExitEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture && hold.read(cx).resizing.is_some() {
                         hold.update(cx, |hold, _| hold.resizing = None);
                         window.refresh();
@@ -879,6 +933,13 @@ mod tests {
         (state, page, window)
     }
 
+    /// The key that goes to the text's end.
+    const TO_END: &str = if cfg!(target_os = "macos") {
+        "cmd-down"
+    } else {
+        "ctrl-end"
+    };
+
     /// The frames a change takes to come to rest.
     fn settle(window: &mut gpui::VisualTestContext) {
         for _ in 0..4 {
@@ -980,6 +1041,97 @@ mod tests {
         assert_eq!(offset(&state, window), released);
     }
 
+    /// Half a second of a selection held below the field, and where it is.
+    fn hold_below(
+        state: &Entity<TextareaState>,
+        window: &mut gpui::VisualTestContext,
+    ) -> Point<Pixels> {
+        let text = text_area(state, window);
+        window.simulate_mouse_down(text.center(), MouseButton::Left, Modifiers::none());
+        let below = point(text.center().x, text.bottom() + px(4.0));
+        window.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        ticks(window, 30);
+        below
+    }
+
+    fn ticks(window: &mut gpui::VisualTestContext, count: usize) {
+        for _ in 0..count {
+            window.executor().advance_clock(SELECT_TICK);
+            window.run_until_parked();
+        }
+    }
+
+    /// The button comes up in another window, or under a dialog: nobody here
+    /// hears it, and the text must not scroll on.
+    #[gpui::test]
+    fn a_selection_stops_scrolling_without_its_window_or_focus(cx: &mut TestAppContext) {
+        let (state, _, window) = page(cx, &long_text(), |field, _| field);
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        hold_below(&state, window);
+        let away = offset(&state, window);
+        assert!(away < 0.0);
+        window.deactivate_window();
+        ticks(window, 30);
+        let gone = offset(&state, window);
+        assert!(away - gone < 10.0, "at most the tick under way: {gone}");
+
+        window.update(|window, _| window.activate_window());
+        window.run_until_parked();
+        hold_below(&state, window);
+        let before = offset(&state, window);
+        assert!(before < gone, "a new press scrolls again");
+        window.update(|window, cx| window.blur(cx));
+        ticks(window, 30);
+        assert!(before - offset(&state, window) < 10.0);
+    }
+
+    /// The editor's scrollbar lies inside the text's bounds: its thumb is
+    /// not a selection, and reaches both ends.
+    #[gpui::test]
+    fn the_scrollbar_drags_to_both_ends(cx: &mut TestAppContext) {
+        let (state, _, window) = page(cx, &long_text(), |field, _| field.grow(8, 16));
+        let text = text_area(&state, window);
+        for _ in 0..30 {
+            wheel(window, text.center(), 3.0);
+        }
+        let end = offset(&state, window);
+        for _ in 0..30 {
+            wheel(window, text.center(), -3.0);
+        }
+        settle(window);
+        let x = text.right() - px(6.0);
+        let grab = point(x, text.top() + px(10.0));
+        window.simulate_mouse_move(grab, None, Modifiers::none());
+        settle(window);
+        window.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+        settle(window);
+        let mut drag = |y: Pixels| {
+            window.simulate_mouse_move(point(x, y), MouseButton::Left, Modifiers::none());
+            // Longer than the scrollbar's own pause between two moves.
+            window.executor().advance_clock(Duration::from_millis(100));
+            window.simulate_mouse_move(point(x, y), MouseButton::Left, Modifiers::none());
+            settle(window);
+            offset(&state, window)
+        };
+        assert!((drag(text.bottom() - px(1.0)) - end).abs() < 1.0, "the end");
+        assert!(drag(text.top() + px(1.0)).abs() < 1.0, "the start");
+        let selected = state.read_with(window, |state, _| state.selected_range());
+        assert!(selected.is_empty(), "nothing is selected: {selected:?}");
+    }
+
+    #[gpui::test]
+    fn select_all_moves_nothing(cx: &mut TestAppContext) {
+        let (state, page, window) = page(cx, &long_text(), |field, page| {
+            field.min_height(900.0).page(page)
+        });
+        window.simulate_keystrokes("secondary-a");
+        settle(window);
+        let selected = state.read_with(window, |state, _| state.selected_range());
+        assert_eq!(selected, 0..long_text().len());
+        assert_eq!((offset(&state, window), page.offset().y), (0.0, px(0.0)));
+    }
+
     /// W404: a long paste left the text at its start and the caret out of
     /// sight, and the next key jumped to it.
     #[gpui::test]
@@ -1076,7 +1228,7 @@ mod tests {
             field.min_height(900.0).page(page)
         });
         assert_eq!(page.offset().y, px(0.0));
-        window.simulate_keystrokes("secondary-end");
+        window.simulate_keystrokes(TO_END);
         settle(window);
         let caret = state.read_with(window, |state, _| {
             state.prepaint_caret_geometry().unwrap().cursor_bounds()
@@ -1098,7 +1250,7 @@ mod tests {
         window.simulate_resize(size(px(600.0), px(240.0)));
         settle(window);
         assert_eq!(page.offset().y, px(0.0));
-        window.simulate_keystrokes("secondary-end");
+        window.simulate_keystrokes(TO_END);
         settle(window);
         let text = text_area(&state, window);
         assert!(text.bottom() + px(9.0 + MESSAGE) <= page.bounds().bottom());
