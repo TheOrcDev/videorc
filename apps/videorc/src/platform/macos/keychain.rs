@@ -24,15 +24,16 @@ const PROBE: &str = "ai.key.probe";
 
 const NOT_FOUND: i32 = -25300;
 /// This build isn't signed with an identity that has a place in the keychain.
-/// It says so when it saves; a look may just find nothing. Either way there
+/// Measured on macOS 15 (2026-12-29): a look answers "not found", and only
+/// saving answers this. Whichever comes, there
 /// is no entry of it, so nothing is saved, nothing is left, and a key lasts
 /// until Videorc closes.
 const NO_IDENTITY: i32 = -34018;
 
 pub struct Keychain;
 
-/// The keychain, no store at all for a build without Videorc's identity, or
-/// why it can't be opened now.
+/// The keychain, or why it can't be opened now. A build without Videorc's
+/// identity usually gets it as well and is refused at its first save.
 pub fn open() -> Opened<Keychain> {
     opened(generic_password(place(PROBE)).map(drop))
 }
