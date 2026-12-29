@@ -1412,7 +1412,9 @@ impl GlState {
             self.target(gl, "pack", view, TargetKind::BYTE, id)?;
         }
         match id {
-            LiveBackgroundId::SeaVilla => unsafe { self.room(gl, request) }?,
+            LiveBackgroundId::SeaVilla | LiveBackgroundId::RobotRoom => {
+                unsafe { self.room(gl, request) }?
+            }
             LiveBackgroundId::Silk => unsafe {
                 let field = silk_field_size(view);
                 self.target(gl, "silk-field", field, TargetKind::MIPMAPPED, id)?;

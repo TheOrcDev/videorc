@@ -1307,7 +1307,8 @@ impl LiveBackgroundD3d11Renderer {
             | LiveBackgroundId::Topography
             | LiveBackgroundId::DotField
             | LiveBackgroundId::RainyWindow
-            | LiveBackgroundId::SeaVilla => Scratch::None,
+            | LiveBackgroundId::SeaVilla
+            | LiveBackgroundId::RobotRoom => Scratch::None,
             LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
                 let plan = step_plan(id).ok_or(DrawError::Resources)?;
                 let mut pictures = Vec::with_capacity(plan.steps.len());
