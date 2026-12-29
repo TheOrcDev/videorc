@@ -63,6 +63,8 @@ pub struct Ask<'a> {
     messages: HashMap<String, &'a CohostTickMessage>,
     questions: HashMap<String, &'a str>,
     promises: HashMap<String, &'a str>,
+    /// The streamer was heard in this tick.
+    heard: bool,
     prompt_version: u32,
 }
 
@@ -140,6 +142,7 @@ pub fn ask(request: &CohostTickRequest) -> Option<Ask<'_>> {
             .into_iter()
             .map(|(short, id, _)| (short, id))
             .collect(),
+        heard: !heard.is_empty(),
         prompt_version: request.prompt_version,
     })
 }
@@ -421,9 +424,12 @@ impl Ask<'_> {
             })
             .take(MAX_WARNINGS)
             .collect();
+        // A promise is something the streamer said aloud. Without a word from
+        // them, a new or a kept one can only come from somebody in chat.
         let kept: Vec<String> = said
             .kept
             .iter()
+            .filter(|_| self.heard)
             .filter_map(|short| self.promises.get(short.trim()).copied())
             .map(str::to_string)
             .collect();
@@ -437,7 +443,8 @@ impl Ask<'_> {
                 let again = id.is_some_and(|id| {
                     kept.iter().any(|kept| kept == id) || !listed.insert(id.to_string())
                 });
-                (!text.is_empty() && !again).then(|| CohostTickPromise {
+                let new = id.is_none();
+                (!text.is_empty() && !again && (self.heard || !new)).then(|| CohostTickPromise {
                     id: id.map(str::to_string),
                     text,
                     trigger: trigger(&promise.when),

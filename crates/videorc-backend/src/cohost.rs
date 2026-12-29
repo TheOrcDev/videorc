@@ -11011,12 +11011,18 @@ pub(crate) async fn resume_listen_after_sign_in(state: &AppState) {
                     session.consent,
                     engine.settings.listen,
                     engine.settings.wake_word_required,
+                    session.own_key.is_some(),
                 )
             })
     };
-    let Some((session_id, generation, consent, listen, wake_word_required)) = running else {
+    let Some((session_id, generation, consent, listen, wake_word_required, on_own_key)) = running
+    else {
         return;
     };
+    if on_own_key {
+        // Plan 285: it never listened, and a sign-in changes nothing for it.
+        return;
+    }
     // Sign-out disarmed voice commands with the transcript; they resume with
     // listening (plan 140 S2).
     arm_command_detector(state, &session_id, generation, wake_word_required);
@@ -11208,10 +11214,6 @@ where
     if !params.consent_to_process_chat {
         crate::captions::retire_marker_voice(state).await;
     }
-    // Plan 285: an own key has its own OK, given for that company, in place
-    // of the one for Videorc's cloud.
-    let own_key = who_answers(state, AiFeature::SidekickReadsChat).own_key();
-    let consent = own_key.is_some() || params.consent_to_process_chat;
     // Chat replacement/retirement and co-host admission are one session
     // lifecycle transaction. Keep this fence from validation through the
     // authoritative state publication, but never hold the chat coordinator
@@ -11232,6 +11234,16 @@ where
     if !engine.settings.enabled {
         return Err(CohostError::Disabled);
     }
+    // Plan 285: decided once, under the lock a changed choice waits for. An
+    // own key that can't answer never starts a session on the cloud instead.
+    let own_key = match who_answers(state, AiFeature::SidekickReadsChat) {
+        WhoAnswers::OwnKeyCant { refusal, .. } => return Err(CohostError::OwnKey(refusal)),
+        who => who.own_key(),
+    };
+    // An own key has its own OK, given for that company, in place of the one
+    // for Videorc's cloud. What is said aloud needs the cloud's.
+    let consent = own_key.is_some() || params.consent_to_process_chat;
+    let hears = own_key.is_none() && params.consent_to_process_chat;
     if engine.is_running_for(&session_id) && engine.session_own_key() == own_key {
         let Some(ConsentUpdate {
             generation,
@@ -11252,8 +11264,10 @@ where
         crate::captions::retire_buddy_speech(state).await;
         crate::captions::stop_listen(state).await;
         clear_transcript(state);
-        arm_command_detector(state, &session_id, generation, wake_word_required);
-        if consent {
+        if own_key.is_none() {
+            arm_command_detector(state, &session_id, generation, wake_word_required);
+        }
+        if hears {
             crate::captions::grant_buddy_speech(state).await;
         }
         start_listen_if_wanted(state, &session_id, consent, listen).await;
@@ -11277,7 +11291,7 @@ where
     // Plan 225 D10: the memory pass after this stream needs the consent
     // this session was started with.
     // The memory pass is the cloud's, so an own key's OK doesn't count there.
-    crate::community_service::note_cohost_consent(state, &session_id, consent && own_key.is_none());
+    crate::community_service::note_cohost_consent(state, &session_id, hears);
     if let Some(session) = engine.session.as_mut() {
         session.own_key = own_key;
     }
@@ -11290,8 +11304,10 @@ where
     crate::captions::retire_buddy_speech(state).await;
     crate::captions::stop_listen(state).await;
     clear_transcript(state);
-    arm_command_detector(state, &session_id, generation, wake_word_required);
-    if consent {
+    if own_key.is_none() {
+        arm_command_detector(state, &session_id, generation, wake_word_required);
+    }
+    if hears {
         crate::captions::grant_buddy_speech(state).await;
     }
     // The listen intent joins after the session exists (it reports into the
@@ -25614,5 +25630,38 @@ mod tests {
             assert!(!seen[1].1.contains(never), "{never}");
         }
         stop_cohost(&state).await;
+    }
+
+    /// The review of #3609, 1: captions may run beside Sidekick, and still
+    /// nothing said aloud reaches a session on an own key.
+    #[tokio::test]
+    async fn captions_beside_an_own_key_teach_sidekick_nothing() {
+        let state = own_key_state("s-voice", true).await;
+        // The OK for Videorc's cloud is on as well: it covers other things.
+        start_cohost(&state, start_params("s-voice")).await.unwrap();
+        assert!(!crate::captions::buddy_speech_admitted_for_tests(&state).await);
+        resume_listen_after_sign_in(&state).await;
+        assert!(!crate::captions::buddy_speech_admitted_for_tests(&state).await);
+        stop_cohost(&state).await;
+    }
+
+    /// The review of #3609, 5: the choice changes after the first look and
+    /// before the session begins.
+    #[tokio::test]
+    async fn a_choice_made_during_the_start_is_the_one_that_counts() {
+        let state = own_key_state("s-late", true).await;
+        let ring = state.ai_keys.clone();
+        let started = start_cohost_after_chat_validation(
+            &state,
+            start_params("s-late"),
+            async move {
+                ring.remove(serde_json::json!({ "provider": "neon-gateway" }))
+                    .unwrap();
+            },
+            std::future::ready(()),
+        )
+        .await;
+        assert_eq!(started.unwrap_err().code(), "own-key");
+        assert!(state.cohost.lock().await.session.is_none());
     }
 }

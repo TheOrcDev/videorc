@@ -61,6 +61,8 @@ pub struct UseRow {
     pub line: String,
     /// The chosen company; `None` is Videorc's cloud.
     pub company: Option<AiKeyProvider>,
+    /// The company was chosen, but its OK is missing: pressing it asks again.
+    pub needs_ok: bool,
     /// The company offered beside the cloud. `None`: nothing to choose yet.
     pub offered: Option<AiKeyProvider>,
 }
@@ -90,12 +92,14 @@ pub fn uses(status: &AiKeysStatus) -> [UseRow; 2] {
             name: "Live captions",
             line: "Your own key isn't connected to this yet.".to_string(),
             company: None,
+            needs_ok: false,
             offered: None,
         },
         UseRow {
             name: "Sidekick",
             line: line.to_string(),
             company: chosen.map(|choice| choice.provider),
+            needs_ok: chosen.is_some_and(|choice| !choice.consented),
             offered: (has_key || chosen.is_some()).then_some(neon),
         },
     ]
@@ -446,6 +450,7 @@ mod tests {
         assert!(row(&now).line.contains("can't read YouTube chat"));
         now.choices[0].consented = false;
         assert!(row(&now).line.contains("waits for your OK"));
+        assert!(row(&now).needs_ok);
         now.keys.clear();
         assert!(row(&now).line.contains("no Neon key"));
         assert_eq!(

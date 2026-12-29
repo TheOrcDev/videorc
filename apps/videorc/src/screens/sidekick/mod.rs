@@ -845,6 +845,19 @@ impl SidekickScreen {
         .detach();
     }
 
+    /// What only Videorc's cloud can do: voice commands, automatic posts,
+    /// rules. On an own key it is locked with its own reason, Premium or not.
+    fn cloud_view(&self) -> LiveView {
+        let mut view = self.view();
+        if crate::app::ai_keys::sidekick_on_own_key() {
+            view.unlock = Some(Unlock {
+                action: None,
+                reason: words::NOT_ON_OWN_KEY.to_string(),
+            });
+        }
+        view
+    }
+
     fn view(&self) -> LiveView {
         // Plan 285: reading chat on an own key needs no sign-in, no Premium
         // and no OK for Videorc's cloud. It has an OK of its own.
@@ -1738,7 +1751,15 @@ impl Render for SidekickScreen {
                     .studio
                     .read_ui_settings(families::cohost_sensitivity)
                     .as_str();
-                render_chat(&view, settings, sensitivity, widgets, errors, window, cx)
+                render_chat(
+                    &self.cloud_view(),
+                    settings,
+                    sensitivity,
+                    widgets,
+                    errors,
+                    window,
+                    cx,
+                )
             }
             Tab::Community => {
                 let preview = self.render_community_preview(window, cx);
@@ -1754,7 +1775,7 @@ impl Render for SidekickScreen {
             Tab::Voice => {
                 let paused = command_availability_lines(self.state.command_availability.as_ref());
                 let rows = remove_messages_rows(&self.studio.platforms_now());
-                render_voice(&view, settings, &paused, &rows, window, cx)
+                render_voice(&self.cloud_view(), settings, &paused, &rows, window, cx)
             }
             Tab::Reports => {
                 let reports = self.reports.as_ref().expect("reports state");

@@ -144,12 +144,11 @@ impl KeyVault for Keyring {
 /// removing would ask.
 #[cfg(target_os = "linux")]
 pub fn open_vault_quietly() -> Opened<impl KeyVault> {
-    let store = crate::platform::linux::platform().quiet_secret_store()?;
-    if !store.status().available {
-        return Err("no keyring Videorc can use now".to_string());
-    }
+    // Not asked for `available` first: that check writes a test entry, and
+    // KeePassXC answers every new entry with a question, so an open database
+    // would never count (seen in the lab with 2.8.0). A read says enough.
     Ok(Some(Keyring {
-        store,
+        store: crate::platform::linux::platform().quiet_secret_store()?,
         one_of_several: false,
     }))
 }

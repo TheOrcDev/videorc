@@ -142,6 +142,9 @@ impl AiKeysPage {
                 .and_then(Result::ok)
                 .and_then(|value| serde_json::from_value::<AiKeysStatus>(value).ok());
             let _ = this.update(cx, |this, cx| {
+                if let Some(status) = status.as_ref().filter(|_| this.revision == revision) {
+                    note_status(status);
+                }
                 if this.revision == revision && this.status != status {
                     this.status = status;
                     cx.notify();
@@ -604,11 +607,12 @@ impl AiKeysPage {
                     SegmentedControl::new("ai-use-sidekick")
                         .small(true)
                         .accessibility_label("Who answers for Sidekick")
-                        .value(Some(if row.company.is_some() {
-                            offered.id()
-                        } else {
-                            CLOUD
-                        }))
+                        // Without its OK nothing is chosen, so the key can be pressed.
+                        .value(match row.company {
+                            _ if row.needs_ok => None,
+                            Some(_) => Some(offered.id()),
+                            None => Some(CLOUD),
+                        })
                         .disabled(self.pending)
                         .option(Segment::new(CLOUD, copy::VIDEORC_CLOUD))
                         .option(Segment::new(offered.id(), ai::your_key(offered)))
