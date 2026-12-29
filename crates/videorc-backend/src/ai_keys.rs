@@ -366,9 +366,12 @@ impl KeyStore for SecretsFile {
 // The key ring
 // ---------------------------------------------------------------------------
 
+/// The model an account answered with, once one did.
+pub type SettledModel = Arc<Mutex<Option<&'static str>>>;
+
 struct Held {
     /// The model this account answered with last. A new key asks anew.
-    model: Arc<Mutex<Option<&'static str>>>,
+    model: SettledModel,
     secret: Arc<Secret>,
     address: Option<String>,
     kept: AiKeyKept,
@@ -702,7 +705,7 @@ impl AiKeyRing {
     }
 
     /// Neon's client for the saved key, and the model it settled on.
-    pub fn neon(&self) -> Option<(Result<NeonText, Refusal>, Arc<Mutex<Option<&'static str>>>)> {
+    pub fn neon(&self) -> Option<(Result<NeonText, Refusal>, SettledModel)> {
         let model = self
             .held()
             .get(&AiKeyProvider::NeonGateway)
