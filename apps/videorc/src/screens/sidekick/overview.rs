@@ -32,6 +32,8 @@ use super::{
 pub struct OverviewState<'a> {
     pub view: &'a LiveView,
     pub listen: bool,
+    /// Plan 285: Sidekick answers on the person's own key.
+    pub own_key: bool,
     pub consented: bool,
     pub cloud_uses: [String; 6],
     pub cloud_keeps: &'static str,
@@ -39,6 +41,15 @@ pub struct OverviewState<'a> {
     pub allowance: Option<String>,
     /// A failed listening save, under its card.
     pub listen_error: Option<&'a str>,
+}
+
+/// What the listening card says.
+fn listen_line(own_key: bool) -> String {
+    if own_key {
+        words::LISTEN_NOT_ON_OWN_KEY.to_string()
+    } else {
+        words::listen_consent_sentence()
+    }
 }
 
 fn status_tone(kind: StatusKind) -> StatusTone {
@@ -229,9 +240,8 @@ pub fn render_overview(
     // `BuddyLiveSection`: whether Sidekick hears you, its allowance under
     // the sentence, a failed save under the card.
     let locked = view.unlock.is_some();
-    let mut listen_words =
-        field_text_xs(words::LISTEN_LABEL, words::listen_consent_sentence(), theme);
-    if let Some(line) = state.allowance {
+    let mut listen_words = field_text_xs(words::LISTEN_LABEL, listen_line(state.own_key), theme);
+    if let Some(line) = state.allowance.filter(|_| !state.own_key) {
         listen_words = listen_words.child(
             div()
                 .type_scale(text::META)
@@ -251,8 +261,9 @@ pub fn render_overview(
                     listen_words,
                     Switch::new("sidekick-listen")
                         .accessibility_label(words::LISTEN_LABEL)
-                        .checked(state.listen)
-                        .disabled(locked)
+                        // Listening is Videorc's cloud: never beside an own key.
+                        .checked(state.listen && !state.own_key)
+                        .disabled(locked || state.own_key)
                         .on_change({
                             let entity = entity.clone();
                             move |value, _, cx| {

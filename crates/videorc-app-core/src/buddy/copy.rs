@@ -105,6 +105,8 @@ pub fn live_section_description() -> String {
 
 /// `CohostListenField` (`components/cohost-settings-section.tsx`).
 pub const LISTEN_LABEL: &str = "Sidekick hears you while you're live";
+/// Plan 285: the card while Sidekick runs on the person's own key.
+pub const LISTEN_NOT_ON_OWN_KEY: &str = "Not on your own key yet. Sidekick reads your chat, but not YouTube's, and it can't hear you, remember people or post by itself. You choose who answers in Settings, AI.";
 
 /// `COHOST_LISTEN_CONSENT_SENTENCE` (`lib/cohost-view.ts`).
 pub fn listen_consent_sentence() -> String {

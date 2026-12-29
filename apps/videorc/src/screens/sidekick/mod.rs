@@ -1714,6 +1714,7 @@ impl Render for SidekickScreen {
         let overview = OverviewState {
             view: &view,
             listen,
+            own_key: crate::app::ai_keys::sidekick_on_own_key(),
             consented: self.consented,
             cloud_uses: cloud_ai_uses(),
             cloud_keeps: CLOUD_AI_KEEPS,
