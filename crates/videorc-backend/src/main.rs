@@ -249,6 +249,7 @@ mod overlay_layout;
     reason = "plan 260 S1.2: the cue frames and the card, chat and Sidekick painters switch on in S1.2c to S1.2e"
 )]
 mod overlay_raster;
+mod own_key_sidekick;
 mod own_key_text;
 mod panic_hook;
 mod performance_check;
