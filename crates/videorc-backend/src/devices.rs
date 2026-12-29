@@ -123,6 +123,9 @@ fn synthetic_microphone_devices(
 /// eight at once on the owner's Mac (2026-12-08). Callers now share: each one
 /// gets a list from an enumeration that started after it asked, so N callers
 /// at once cost at most two runs (the one in flight, then one fresh run).
+///
+/// A caller may give up on it at a deadline (the Health export does): the run
+/// goes on without it, see [`run_to_the_end`].
 pub async fn list_devices_shared(ffmpeg_path: &str) -> DeviceList {
     static SHARED: FreshSingleFlight<DeviceList> = FreshSingleFlight::new();
     static TALLY: Mutex<EnumerationTally> = Mutex::new(EnumerationTally::new());
@@ -144,12 +147,39 @@ pub async fn list_devices_shared(ffmpeg_path: &str) -> DeviceList {
         }
     };
     note(false);
-    SHARED
-        .run(ffmpeg_path, || {
-            note(true);
-            list_devices(ffmpeg_path)
-        })
-        .await
+    let key = ffmpeg_path.to_string();
+    let ffmpeg_path = key.clone();
+    run_to_the_end(&SHARED, key, move || async move {
+        note(true);
+        list_devices(&ffmpeg_path).await
+    })
+    .await
+}
+
+/// [`FreshSingleFlight::run`] on a task of its own, so a caller that stops
+/// waiting cannot take the run down with it. Dropped in the middle, a run
+/// would let the next one start beside a native enumeration that nothing can
+/// cancel, and everyone behind it would pay for a second one.
+async fn run_to_the_end<T, F, Fut>(flight: &'static FreshSingleFlight<T>, key: String, run: F) -> T
+where
+    T: Clone + Send + 'static,
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    joined(tokio::spawn(async move { flight.run(&key, run).await })).await
+}
+
+/// The answer of `task`, as if its work had run here: its panic is this
+/// caller's panic. Nothing aborts these tasks, so only a runtime that is
+/// shutting down cancels one, and then its callers end with it.
+async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+    match task.await {
+        Ok(answer) => answer,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => std::future::pending().await,
+        },
+    }
 }
 
 /// Enumerations per minute, for the log: a minute with
@@ -266,7 +296,14 @@ async fn list_platform_devices(ffmpeg_path: &str) -> DeviceList {
 
     #[cfg(target_os = "windows")]
     {
-        let list = list_windows_devices();
+        // DXGI, Media Foundation and driver calls that can take seconds on a
+        // busy machine, so they run off the async workers. Any thread will do:
+        // none of them joins an apartment of its own, the process holds the
+        // MTA they run in and a Media Foundation reference
+        // (`windows_com_lifetime`), and the pool's threads never enter an STA.
+        // Nothing can cancel the call: one that outlives every caller keeps
+        // its pool thread, and its turn in the single flight, until it ends.
+        let list = joined(tokio::task::spawn_blocking(list_windows_devices)).await;
         // Plan 065 (A1): enumerate DirectShow for the capture worker here, off
         // the session-start path, whenever the microphone set changed.
         crate::audio_capture_adapter::warm_dshow_inventory(
@@ -2196,6 +2233,64 @@ mod tests {
             assert_eq!(caller.await.unwrap(), 2);
         }
         assert_eq!(runs.load(Ordering::SeqCst), 2);
+    }
+
+    /// A caller that gives up at its deadline (#3200) neither ends the run nor
+    /// starts a second one beside it: the callers behind it get the next run,
+    /// and the flight is free afterwards.
+    #[tokio::test]
+    async fn a_caller_that_gives_up_leaves_the_run_and_the_flight_whole() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static FLIGHT: FreshSingleFlight<u32> = FreshSingleFlight::new();
+        static STARTED: AtomicU32 = AtomicU32::new(0);
+        static ENDED: AtomicU32 = AtomicU32::new(0);
+        let bound = Duration::from_secs(30);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (entered, running) = tokio::sync::oneshot::channel::<()>();
+        // The run blocks its pool thread, as a Windows enumeration does.
+        let impatient = tokio::spawn(run_to_the_end(&FLIGHT, "ffmpeg".into(), || {
+            joined(tokio::task::spawn_blocking(move || {
+                STARTED.fetch_add(1, Ordering::SeqCst);
+                let _ = entered.send(());
+                let _ = held.recv();
+                ENDED.fetch_add(1, Ordering::SeqCst);
+                1
+            }))
+        }));
+        timeout(bound, running).await.unwrap().unwrap();
+        impatient.abort();
+        assert!(impatient.await.unwrap_err().is_cancelled());
+
+        let next = || {
+            tokio::spawn(run_to_the_end(&FLIGHT, "ffmpeg".into(), || async {
+                // Never beside the abandoned run.
+                assert_eq!(ENDED.load(Ordering::SeqCst), 1);
+                STARTED.fetch_add(1, Ordering::SeqCst) + 1
+            }))
+        };
+        let behind = [next(), next(), next()];
+        // Let every one of them ask (and park behind the run) first.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(behind.iter().all(|caller| !caller.is_finished()));
+        drop(release);
+        for caller in behind {
+            assert_eq!(timeout(bound, caller).await.unwrap().unwrap(), 2);
+        }
+        assert_eq!(timeout(bound, next()).await.unwrap().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_run_reaches_its_caller_and_frees_the_flight() {
+        static FLIGHT: FreshSingleFlight<u32> = FreshSingleFlight::new();
+        let caller = tokio::spawn(run_to_the_end(&FLIGHT, "ffmpeg".into(), || async {
+            panic!("the enumeration broke")
+        }));
+        let panic = caller.await.unwrap_err().into_panic();
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"the enumeration broke"));
+        let next = run_to_the_end(&FLIGHT, "ffmpeg".into(), || async { 2 });
+        assert_eq!(timeout(Duration::from_secs(30), next).await.unwrap(), 2);
     }
 
     #[test]

@@ -27,6 +27,13 @@ const REDACTION_SUMMARY_FIELDS = [
 const SUPPORTED_SCHEMA_VERSION = 2
 const WINDOWS_ACCEPTANCE_REQUIRED_DEVICE_KINDS = ['screen', 'camera', 'microphone']
 
+const WINDOWS_ACCEPTANCE_REQUIRED_EXPORT_SECTIONS = [
+  'devices',
+  'diagnostics',
+  'recording',
+  'health.ffmpeg'
+]
+
 const AI_ARTIFACT_BODY_KEYS = new Set([
   'body',
   'chapters',
@@ -108,6 +115,7 @@ export function validateSupportBundle(bundle, options = {}) {
   }
 
   inspectBackendCrashRecords(bundle, failures)
+  inspectExportSections(bundle, failures, warnings)
 
   inspectValue(bundle, [], failures, warnings)
   if (options.windowsAcceptance === true) {
@@ -119,6 +127,34 @@ export function validateSupportBundle(bundle, options = {}) {
     failures,
     warnings
   }
+}
+
+// Issue #3200: exportSections says how each part of the bundle was read. A part
+// that was not read can look like an empty answer in its place. The field is
+// optional: older builds omit it.
+function inspectExportSections(bundle, failures, warnings) {
+  if (bundle.exportSections === undefined) {
+    return
+  }
+  if (!Array.isArray(bundle.exportSections)) {
+    failures.push('exportSections section must be an array.')
+    return
+  }
+  bundle.exportSections.forEach((section, index) => {
+    if (typeof section?.name !== 'string' || typeof section?.outcome !== 'string') {
+      failures.push(`exportSections.${index} must name a part and its outcome.`)
+    }
+  })
+  for (const section of unreadExportSections(bundle)) {
+    warnings.push(`${section.name} was not read for this bundle (${section.outcome}).`)
+  }
+}
+
+function unreadExportSections(bundle) {
+  const sections = Array.isArray(bundle.exportSections) ? bundle.exportSections : []
+  return sections.filter(
+    (section) => typeof section?.name === 'string' && section.outcome !== 'done'
+  )
 }
 
 // Live-feedback batch 3 (B1): rendererDiagnostics.runtimeInfo.backendCrashes
@@ -219,6 +255,12 @@ function inspectWindowsAcceptance(bundle, failures, warnings) {
   }
   if (typeof bundle.health?.ffmpeg?.version !== 'string' || !bundle.health.ffmpeg.version.trim()) {
     failures.push('windows acceptance requires health.ffmpeg.version to be present.')
+  }
+
+  for (const section of unreadExportSections(bundle)) {
+    if (WINDOWS_ACCEPTANCE_REQUIRED_EXPORT_SECTIONS.includes(section.name)) {
+      failures.push(`windows acceptance requires ${section.name} to be read (${section.outcome}).`)
+    }
   }
 
   const runtimeInfo = bundle.rendererDiagnostics?.runtimeInfo
