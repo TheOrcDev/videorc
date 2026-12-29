@@ -1,0 +1,63 @@
+# Check for 0.40.5, never merged: the signed Mac version installs over the
+# published 0.40.3 and 0.40.4 on a hosted Mac. "candidate" reads the files
+# from a private draft release; "live" reads the published feed.
+name: Check 0.40.5 on a hosted Mac
+on:
+  push:
+    branches: [check/0405-mac-update]
+permissions:
+  contents: write
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      DRAFT: check-0.40.5-mac-candidate
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The signed candidate, from the private draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/feed"; echo "SOURCE=live" >> "$GITHUB_ENV"
+          [ "$(cat scripts/check-0405/MODE)" = candidate ] || exit 0
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$DRAFT\")|.assets[]|\"\(.id) \(.name)\"" > list
+          while read -r id name; do gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/feed/$name"; done < list
+          cd "$RUNNER_TEMP/feed"; ls -l; shasum -a 256 -c "$GITHUB_WORKSPACE/scripts/check-0405/SHA256SUMS"
+          echo "SOURCE=$RUNNER_TEMP/feed" >> "$GITHUB_ENV"
+      - name: Update from the published 0.40.4
+        if: always()
+        run: |
+          D=scripts/check-0405; for m in sandbox plain; do /bin/zsh $D/update-hosted.sh "$SOURCE" 0.40.4 $m || true; cat $D/proof-0.40.4-$m/proof.log; grep -qx DONE $D/proof-0.40.4-$m/result && exit 0; done; exit 1
+      - name: Update from the published 0.40.3
+        if: always()
+        run: |
+          D=scripts/check-0405; for m in sandbox plain; do /bin/zsh $D/update-hosted.sh "$SOURCE" 0.40.3 $m || true; cat $D/proof-0.40.3-$m/proof.log; grep -qx DONE $D/proof-0.40.3-$m/result && exit 0; done; exit 1
+  dmg:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DRAFT: check-0.40.5-mac-candidate
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and start from the signed DMG
+        run: |
+          [ "$(cat scripts/check-0405/MODE)" = candidate ] || { echo "only before publishing"; exit 0; }
+          mkdir -p "$RUNNER_TEMP/dmg"; id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq ".[]|select(.draft and .tag_name==\"$DRAFT\")|.assets[]|select(.name|endswith(\".dmg\"))|.id")
+          gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/dmg/Videorc-0.40.5-mac-arm64.dmg"
+          (cd "$RUNNER_TEMP/dmg"; grep '\.dmg$' "$GITHUB_WORKSPACE/scripts/check-0405/SHA256SUMS" | shasum -a 256 -c -)
+          /bin/zsh scripts/check-0405/dmg-start.sh "$RUNNER_TEMP/dmg/Videorc-0.40.5-mac-arm64.dmg" 0.40.5
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          {
+            name: dmg-start,
+            path: '${{ runner.temp }}/dmgstart',
+            retention-days: 14,
+            if-no-files-found: ignore
+          }
