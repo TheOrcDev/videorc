@@ -23,10 +23,11 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
+    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FEATURE_CAPS_ALPHA_STREAM,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -430,9 +431,19 @@ enum SubmittedSurfaceSlot {
     CpuUpload(usize),
 }
 
+/// How a CPU frame reaches an encoder surface, which the CPU cannot write.
+enum Nv12Upload {
+    /// A CPU-writable copy of the surface: the frame is written straight into
+    /// it and the GPU copies it over.
+    Mapped(ID3D11Texture2D),
+    /// For a driver that refuses the above: the frame is written into memory
+    /// and the driver copies it once more, on this thread.
+    Memory(Vec<u8>),
+}
+
 struct D3D11CpuUploadSlot {
     texture: ID3D11Texture2D,
-    nv12_bytes: Vec<u8>,
+    upload: Nv12Upload,
     in_use: bool,
 }
 
@@ -1848,6 +1859,97 @@ const CPU_UPLOAD_DEVICE_FLAGS: D3D11_CREATE_DEVICE_FLAG = D3D11_CREATE_DEVICE_FL
     D3D11_CREATE_DEVICE_BGRA_SUPPORT.0 | D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0,
 );
 
+impl Nv12Upload {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        // SAFETY: the descriptor and output live for the call.
+        let created = unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) };
+        match (created, staging) {
+            (Ok(()), Some(staging)) => Ok(Self::Mapped(staging)),
+            (created, _) => {
+                tracing::warn!(
+                    error = ?created.err(),
+                    "The encoder's CPU-writable NV12 texture was refused; frames go through memory"
+                );
+                Self::memory(width, height)
+            }
+        }
+    }
+
+    fn memory(width: u32, height: u32) -> Result<Self> {
+        let luma = usize::try_from(u64::from(width) * u64::from(height))?;
+        Ok(Self::Memory(vec![0; luma + luma / 2]))
+    }
+
+    /// Puts `i420` into `texture`, which the GPU must be done with: mapping
+    /// waits for the last copy out of the staging texture.
+    fn write(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
+        i420: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        if let Self::Mapped(staging) = self {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // SAFETY: the staging texture belongs to this context's device
+            // and the output lives for the call.
+            match unsafe { context.Map(&*staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped)) } {
+                Ok(()) => {
+                    let pitch = mapped.RowPitch as usize;
+                    let rows = height as usize + height as usize / 2;
+                    // SAFETY: a mapped NV12 texture is `height` luma rows then
+                    // `height / 2` chroma rows at one pitch, writable and ours
+                    // until Unmap.
+                    let target = unsafe {
+                        std::slice::from_raw_parts_mut(mapped.pData.cast::<u8>(), pitch * rows)
+                    };
+                    let written = i420_to_nv12_strided(i420, width, height, pitch, target);
+                    // SAFETY: `target` is not used after this; both textures
+                    // have the same size and format.
+                    unsafe {
+                        context.Unmap(&*staging, 0);
+                        if written.is_ok() {
+                            context.CopyResource(texture, &*staging);
+                        }
+                    }
+                    return written;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "The encoder's NV12 texture could not be mapped; frames go through memory"
+                    );
+                    *self = Self::memory(width, height)?;
+                }
+            }
+        }
+        let Self::Memory(bytes) = self else {
+            unreachable!("a refused map leaves the memory path");
+        };
+        i420_to_nv12_strided(i420, width, height, width as usize, bytes)?;
+        // SAFETY: `bytes` holds the whole NV12 frame at a pitch of `width`.
+        unsafe { context.UpdateSubresource(texture, 0, None, bytes.as_ptr().cast(), width, 0) };
+        Ok(())
+    }
+}
+
 impl D3D11CpuUploadInput {
     fn new(
         config: &MediaFoundationEncoderConfig,
@@ -1936,7 +2038,6 @@ impl D3D11CpuUploadInput {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let nv12_len = config.i420_len()?;
         let mut surfaces = Vec::with_capacity(D3D11_INPUT_SURFACE_COUNT);
         for _ in 0..D3D11_INPUT_SURFACE_COUNT {
             let mut texture = None;
@@ -1947,7 +2048,7 @@ impl D3D11CpuUploadInput {
             }
             surfaces.push(D3D11CpuUploadSlot {
                 texture: texture.context("CreateTexture2D returned no CPU-upload texture")?,
-                nv12_bytes: vec![0; nv12_len],
+                upload: Nv12Upload::new(&device, config.width, config.height)?,
                 in_use: false,
             });
         }
@@ -1981,24 +2082,13 @@ impl D3D11CpuUploadInput {
             .position(|surface| !surface.in_use)
             .context("D3D11 CPU-upload encoder surface pool was exhausted")?;
         let surface = &mut self.surfaces[surface_slot];
-        let pitch = usize::try_from(self.width)?;
-        i420_to_nv12_strided(
+        surface.upload.write(
+            &self.immediate_context,
+            &surface.texture,
             i420,
             self.width,
             self.height,
-            pitch,
-            &mut surface.nv12_bytes,
         )?;
-        unsafe {
-            self.immediate_context.UpdateSubresource(
-                &surface.texture,
-                0,
-                None,
-                surface.nv12_bytes.as_ptr().cast(),
-                self.width,
-                0,
-            );
-        }
 
         let surface_unknown: IUnknown = surface
             .texture
@@ -5017,6 +5107,130 @@ mod tests {
         assert_eq!(&output[..8], &[1, 2, 3, 4, 0xff, 0xff, 0xff, 0xff]);
         assert_eq!(&output[8..16], &[5, 6, 7, 8, 0xff, 0xff, 0xff, 0xff]);
         assert_eq!(&output[16..], &[10, 20, 11, 21, 0xff, 0xff, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn both_cpu_uploads_put_the_same_frame_on_the_encoder_surface() {
+        // WARP always, then every card in the PC: the row pitch is the driver's.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.unwrap();
+        let mut adapters = vec![None];
+        // SAFETY: enumeration ends at the first index past the last adapter.
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(adapters.len() as u32 - 1) } {
+            adapters.push(Some(adapter.cast::<IDXGIAdapter>().unwrap()));
+        }
+        // 322 is no driver's row alignment, so a mapped row is longer than the
+        // picture's; 1080 is no multiple of 16, so a driver that pads the
+        // height would move the chroma.
+        for adapter in &adapters {
+            for size in [(322, 182), (1920, 1080)] {
+                cpu_uploads_agree(adapter.as_ref(), size);
+            }
+        }
+    }
+
+    fn cpu_uploads_agree(adapter: Option<&IDXGIAdapter>, (width, height): (u32, u32)) {
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::{D3D11_CPU_ACCESS_READ, D3D11_MAP_READ};
+
+        let (w, h) = (width as usize, height as usize);
+        let frame = |seed: usize| -> Vec<u8> {
+            (0..w * h * 3 / 2)
+                .map(|index| ((index * 31 + index / w * 7 + seed) % 251) as u8)
+                .collect()
+        };
+
+        let mut device = None;
+        let mut context = None;
+        // SAFETY: every output lives for the call.
+        let created = unsafe {
+            D3D11CreateDevice(
+                adapter,
+                adapter.map_or(D3D_DRIVER_TYPE_WARP, |_| D3D_DRIVER_TYPE_UNKNOWN),
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        let name = adapter.map_or("WARP".to_string(), |adapter| {
+            // SAFETY: the adapter is live for the call.
+            let desc = unsafe { adapter.GetDesc() }.unwrap();
+            String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .to_string()
+        });
+        if adapter.is_some() && created.is_err() {
+            eprintln!("{name}: no D3D11 device, left out");
+            return;
+        }
+        created.expect("a WARP device");
+        eprintln!("{name}: {width}x{height}");
+        let (device, context) = (device.unwrap(), context.unwrap());
+        let texture = |usage, access: u32, bind: u32| {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: usage,
+                BindFlags: bind,
+                CPUAccessFlags: access,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            // SAFETY: the descriptor and output live for the call.
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.unwrap();
+            texture.unwrap()
+        };
+        let readback = texture(D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ.0 as u32, 0);
+
+        let mapped = Nv12Upload::new(&device, width, height).unwrap();
+        assert!(matches!(mapped, Nv12Upload::Mapped(_)));
+        for mut upload in [mapped, Nv12Upload::memory(width, height).unwrap()] {
+            let surface = texture(D3D11_USAGE_DEFAULT, 0, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+            // Twice: a surface is used again once the encoder gives it back.
+            for seed in [0, 97] {
+                let i420 = frame(seed);
+                upload
+                    .write(&context, &surface, &i420, width, height)
+                    .unwrap();
+                let mut expected = vec![0; i420.len()];
+                i420_to_nv12_strided(&i420, width, height, w, &mut expected).unwrap();
+                let mut shown = Vec::with_capacity(expected.len());
+                let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: each row is read inside the mapping, before Unmap.
+                unsafe {
+                    context.CopyResource(&readback, &surface);
+                    context
+                        .Map(&readback, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                        .unwrap();
+                    for row in 0..h * 3 / 2 {
+                        let start = map.pData.cast::<u8>().add(row * map.RowPitch as usize);
+                        shown.extend_from_slice(std::slice::from_raw_parts(start, w));
+                    }
+                    context.Unmap(&readback, 0);
+                }
+                assert!(shown == expected, "{name} {width}x{height} seed {seed}");
+            }
+            // A frame of another size is refused, and leaves the texture
+            // unmapped for the next one.
+            assert!(
+                upload
+                    .write(&context, &surface, &[0; 6], width, height)
+                    .is_err()
+            );
+            upload
+                .write(&context, &surface, &frame(5), width, height)
+                .unwrap();
+        }
     }
 
     #[test]
