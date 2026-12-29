@@ -24,11 +24,14 @@
 //!   *t + n / fps*. The player thread paces frames to the clock and drops the
 //!   ones it is late for.
 //! - **The sound.** A second FFmpeg writes 48 kHz stereo f32 into a one-second
-//!   buffer the output pulls from while playing; muted pulls and plays
-//!   silence, so the picture and the sound stay together.
+//!   buffer the output pulls from while playing, with no lock between them;
+//!   muted pulls and plays silence. When the sound is not there in time the
+//!   output plays silence and later skips as many frames, so that silence
+//!   never leaves the sound behind the picture. Time the output device never
+//!   asked for (a device that went away and came back) is not made up until
+//!   the next seek.
 //! - **The clock** is the wall clock from the last play, seek or open.
 
-use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -53,9 +56,13 @@ const DEFAULT_MAX: (u32, u32) = (1920, 1080);
 const STATUS_TICK: Duration = Duration::from_millis(250);
 /// How long `playback.open` waits for the first frame before it answers.
 const FIRST_FRAME_WAIT: Duration = Duration::from_secs(5);
-/// The sound buffered ahead of the output (one second of 48 kHz stereo).
 const AUDIO_SAMPLE_RATE: u32 = 48_000;
-const AUDIO_BUFFER_SAMPLES: usize = AUDIO_SAMPLE_RATE as usize * 2;
+/// The sound buffered ahead of the output (one second).
+const AUDIO_BUFFER_FRAMES: usize = AUDIO_SAMPLE_RATE as usize;
+/// One stereo frame as the sound decoder writes it: two f32, left first.
+const AUDIO_FRAME_BYTES: usize = 8;
+/// How long the sound reader waits when the buffer is full.
+const AUDIO_FULL_WAIT: Duration = Duration::from_millis(10);
 /// Top-level MP4 boxes read while looking for `moov`.
 const MAX_TOP_LEVEL_BOXES: usize = 64;
 
@@ -320,24 +327,125 @@ fn audio_decoder(file: &Path, position_ms: u64) -> Result<Decoder, String> {
     Decoder::spawn(command)
 }
 
-/// The sound between its decoder and the output.
+/// The sound between its decoder and the output: a fixed ring of stereo
+/// frames that neither side locks. A slot holds a whole frame, so left and
+/// right can never swap.
+struct SoundRing {
+    /// One frame each: left's bits in the high half, right's in the low.
+    slots: Box<[AtomicU64]>,
+    /// Frames written and taken since the start. The writer alone moves
+    /// `written`, the output alone moves `taken`.
+    written: AtomicU64,
+    taken: AtomicU64,
+}
+
+impl SoundRing {
+    fn slot(&self, frame: u64) -> &AtomicU64 {
+        &self.slots[(frame % self.slots.len() as u64) as usize]
+    }
+}
+
+/// The ring's one writer and its one reader. Neither can be cloned.
+struct SoundWriter(Arc<SoundRing>);
+struct SoundReader(Arc<SoundRing>);
+
+fn sound_ring(capacity: usize) -> (SoundWriter, SoundReader) {
+    let ring = Arc::new(SoundRing {
+        slots: (0..capacity).map(|_| AtomicU64::new(0)).collect(),
+        written: AtomicU64::new(0),
+        taken: AtomicU64::new(0),
+    });
+    (SoundWriter(ring.clone()), SoundReader(ring))
+}
+
+impl SoundWriter {
+    /// Adds the whole frames of `bytes` that fit; answers how many did.
+    fn push(&mut self, bytes: &[u8]) -> usize {
+        let ring = &*self.0;
+        let written = ring.written.load(Ordering::Relaxed);
+        // Acquire: the output is done with the slots it gave back.
+        let buffered = written - ring.taken.load(Ordering::Acquire);
+        let room = ring.slots.len() - buffered as usize;
+        let mut at = written;
+        for frame in bytes.chunks_exact(AUDIO_FRAME_BYTES).take(room) {
+            let side =
+                |i: usize| u32::from_le_bytes([frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]);
+            let bits = (u64::from(side(0)) << 32) | u64::from(side(4));
+            ring.slot(at).store(bits, Ordering::Relaxed);
+            at += 1;
+        }
+        // Release: the slots are filled before the output may read them.
+        ring.written.store(at, Ordering::Release);
+        (at - written) as usize
+    }
+}
+
+impl SoundReader {
+    /// Drops up to `skip` frames, then takes frames into `out` (interleaved
+    /// stereo). Answers how many it dropped and how many it took. Nothing is
+    /// taken until all of `skip` is dropped.
+    fn take(&mut self, skip: u64, out: &mut [f32]) -> (u64, usize) {
+        let ring = &*self.0;
+        let taken = ring.taken.load(Ordering::Relaxed);
+        // One look for both steps: sound that arrives in between must not
+        // play while frames are still to be dropped.
+        let ready = ring.written.load(Ordering::Acquire) - taken;
+        let skipped = skip.min(ready);
+        let mut at = taken + skipped;
+        let first = at;
+        for frame in out.chunks_exact_mut(2).take((ready - skipped) as usize) {
+            let bits = ring.slot(at).load(Ordering::Relaxed);
+            frame[0] = f32::from_bits((bits >> 32) as u32);
+            frame[1] = f32::from_bits(bits as u32);
+            at += 1;
+        }
+        ring.taken.store(at, Ordering::Release);
+        (skipped, (at - first) as usize)
+    }
+}
+
+/// Where the player leaves the ring of the newest epoch for the output.
 #[derive(Default)]
-struct AudioBuffer {
-    samples: VecDeque<f32>,
-    /// Bumped by every seek: a reader from before it stops writing.
+struct SoundSlot {
     epoch: u64,
+    ring: Option<SoundReader>,
 }
 
 /// What the player thread and the output share.
 struct Shared {
     status: StdMutex<PlaybackStatus>,
-    playing: AtomicBool,
+    /// The epoch being played, 0 while nothing plays. Every restart (open,
+    /// seek, replay) is a new epoch with a ring of its own. One number says
+    /// both, so the output never plays one epoch's sound on another's clock.
+    playing: AtomicU64,
     muted: AtomicBool,
-    audio: StdMutex<AudioBuffer>,
+    /// Locked by the player only for the swap; the output only tries.
+    sound: StdMutex<SoundSlot>,
     audio_frames_played: AtomicU64,
+    audio_frames_skipped: AtomicU64,
 }
 
 impl Shared {
+    fn new(status: PlaybackStatus) -> Self {
+        Self {
+            status: StdMutex::new(status),
+            playing: AtomicU64::new(0),
+            muted: AtomicBool::new(false),
+            sound: StdMutex::new(SoundSlot::default()),
+            audio_frames_played: AtomicU64::new(0),
+            audio_frames_skipped: AtomicU64::new(0),
+        }
+    }
+
+    /// Starts a new epoch whose sound comes through `ring`; answers it. The
+    /// sound buffered before it is never heard again.
+    fn start_epoch(&self, ring: SoundReader) -> u64 {
+        let mut slot = self.sound.lock().unwrap_or_else(|p| p.into_inner());
+        slot.epoch += 1;
+        slot.ring = Some(ring);
+        slot.epoch
+    }
+
     fn status(&self) -> PlaybackStatus {
         let mut status = self
             .status
@@ -345,6 +453,7 @@ impl Shared {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         status.audio_frames_played = self.audio_frames_played.load(Ordering::Relaxed);
+        status.audio_frames_skipped = self.audio_frames_skipped.load(Ordering::Relaxed);
         status.muted = self.muted.load(Ordering::Relaxed);
         status
     }
@@ -362,76 +471,108 @@ impl Shared {
     }
 }
 
+/// What the output's callback keeps between two calls.
+#[derive(Default)]
+struct SoundOut {
+    epoch: u64,
+    ring: Option<SoundReader>,
+    /// The epoch `ring` belongs to.
+    ring_epoch: u64,
+    /// Frames of this epoch played as silence because the sound was not
+    /// there: as many are dropped before the sound plays on.
+    owed: u64,
+}
+
+impl SoundOut {
+    /// This epoch's ring, picked up from the player the first time. `None`
+    /// when the player holds the slot just now, or already moved on.
+    fn current_ring(&mut self, shared: &Shared) -> Option<&mut SoundReader> {
+        if self.ring_epoch != self.epoch {
+            // Never wait from the real-time thread.
+            let mut slot = shared.sound.try_lock().ok()?;
+            if slot.epoch != self.epoch {
+                return None;
+            }
+            // The old ring stays in the slot: the player frees it, not the
+            // real-time thread.
+            std::mem::swap(&mut self.ring, &mut slot.ring);
+            self.ring_epoch = self.epoch;
+        }
+        self.ring.as_mut()
+    }
+}
+
 /// The output's real-time side: the buffered sound while playing (silence
-/// when muted, still pulled), silence while paused.
+/// when muted, still pulled), silence while paused. Frame *n* of an epoch's
+/// playback is the sound's frame *n* or silence, never an earlier one.
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
-fn render_into(shared: &Shared, buffer: &mut [f32]) {
-    if !shared.playing.load(Ordering::Relaxed) {
+fn render_into(shared: &Shared, out: &mut SoundOut, buffer: &mut [f32]) {
+    let epoch = shared.playing.load(Ordering::Acquire);
+    if epoch == 0 {
         buffer.fill(0.0);
         return;
     }
-    let muted = shared.muted.load(Ordering::Relaxed);
-    // Never wait on the decoder from the real-time thread.
-    let Ok(mut audio) = shared.audio.try_lock() else {
+    if out.epoch != epoch {
+        out.epoch = epoch;
+        out.owed = 0;
+    }
+    let owed = out.owed;
+    let (skipped, played) = out
+        .current_ring(shared)
+        .map_or((0, 0), |ring| ring.take(owed, buffer));
+    let missing = buffer.len() / 2 - played;
+    out.owed = owed - skipped + missing as u64;
+    if shared.muted.load(Ordering::Relaxed) {
         buffer.fill(0.0);
-        return;
-    };
-    for sample in buffer.iter_mut() {
-        let next = audio.samples.pop_front().unwrap_or(0.0);
-        *sample = if muted { 0.0 } else { next };
+    } else {
+        buffer[played * 2..].fill(0.0);
     }
     shared
         .audio_frames_played
-        .fetch_add((buffer.len() / 2) as u64, Ordering::Relaxed);
+        .fetch_add(played as u64, Ordering::Relaxed);
+    shared
+        .audio_frames_skipped
+        .fetch_add(skipped, Ordering::Relaxed);
 }
 
-/// Reads the sound decoder into the buffer until the stream ends, a seek
+/// Reads the sound decoder into its ring until the stream ends, a seek
 /// starts another, or the player closes.
-fn spawn_audio_reader(
-    shared: Arc<Shared>,
-    mut decoder: Decoder,
-    epoch: u64,
-    stop: Arc<AtomicBool>,
-) {
+fn spawn_audio_reader(mut decoder: Decoder, mut ring: SoundWriter, stop: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new()
         .name("videorc-playback-audio".into())
-        .spawn(move || {
-            let mut bytes = vec![0_u8; 4096 * 8];
-            loop {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let full = {
-                    let audio = shared.audio.lock().unwrap_or_else(|p| p.into_inner());
-                    if audio.epoch != epoch {
-                        return;
-                    }
-                    audio.samples.len() >= AUDIO_BUFFER_SAMPLES
-                };
-                if full {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                let Ok(read) = decoder.stdout.read(&mut bytes) else {
-                    return;
-                };
-                if read == 0 {
-                    return;
-                }
-                let whole = read - read % 4;
-                let mut audio = shared.audio.lock().unwrap_or_else(|p| p.into_inner());
-                if audio.epoch != epoch {
-                    return;
-                }
-                audio.samples.extend(
-                    bytes[..whole]
-                        .chunks_exact(4)
-                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
-                );
-                // A partial sample (a short pipe read) is dropped; FFmpeg
-                // writes whole samples, so this is rare and one sample.
+        .spawn(move || read_sound(&mut decoder.stdout, &mut ring, &stop));
+}
+
+/// Moves f32 stereo bytes from `source` into `ring` until the source ends or
+/// `stop` is set. What does not fit waits here, and a frame split between two
+/// reads is put back together.
+fn read_sound(source: &mut impl Read, ring: &mut SoundWriter, stop: &AtomicBool) {
+    let mut bytes = vec![0_u8; 4096 * AUDIO_FRAME_BYTES];
+    // Bytes of a frame whose rest has not arrived, at the front of `bytes`.
+    let mut partial = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let read = match source.read(&mut bytes[partial..]) {
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let filled = partial + read;
+        partial = filled % AUDIO_FRAME_BYTES;
+        let whole = filled - partial;
+        let mut next = 0;
+        loop {
+            next += ring.push(&bytes[next..whole]) * AUDIO_FRAME_BYTES;
+            if next == whole {
+                break;
             }
-        });
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(AUDIO_FULL_WAIT);
+        }
+        bytes.copy_within(whole..filled, 0);
+    }
 }
 
 // --- the player ---
@@ -461,8 +602,9 @@ type Output = ();
 #[cfg(any(target_os = "linux", windows))]
 fn open_output(shared: &Arc<Shared>) -> Result<Output, String> {
     let shared = shared.clone();
+    let mut out = SoundOut::default();
     crate::sound_monitor::DeviceOutput::open_with(move |buffer: &mut [f32]| {
-        render_into(&shared, buffer)
+        render_into(&shared, &mut out, buffer)
     })
     .map_err(|error| format!("{error:#}"))
 }
@@ -492,6 +634,8 @@ struct Thread {
     decoded: u64,
     frame_id: u64,
     audio_stop: Arc<AtomicBool>,
+    /// What `Shared::playing` says while this plays (`Shared::start_epoch`).
+    epoch: u64,
     output: Option<Output>,
     output_failed: bool,
     last_status: Instant,
@@ -545,17 +689,11 @@ impl Thread {
             self.size,
             self.media.fps,
         )?);
-        let epoch = {
-            let mut audio = self.shared.audio.lock().unwrap_or_else(|p| p.into_inner());
-            audio.epoch += 1;
-            audio.samples.clear();
-            audio.epoch
-        };
+        let (writer, reader) = sound_ring(AUDIO_BUFFER_FRAMES);
+        self.epoch = self.shared.start_epoch(reader);
         if self.media.has_audio {
             match audio_decoder(&self.file, position_ms) {
-                Ok(decoder) => {
-                    spawn_audio_reader(self.shared.clone(), decoder, epoch, self.audio_stop.clone())
-                }
+                Ok(decoder) => spawn_audio_reader(decoder, writer, self.audio_stop.clone()),
                 Err(error) => eprintln!("[playback] the sound did not start: {error}"),
             }
         }
@@ -635,6 +773,9 @@ impl Thread {
                 self.fail(error);
                 return;
             }
+            // As a seek does: the first picture is up, and the sound decoder
+            // has had as long to start, before the clock runs.
+            self.show_first_frame();
         }
         if self.media.has_audio && self.output.is_none() && !self.output_failed {
             match open_output(&self.shared) {
@@ -649,7 +790,7 @@ impl Thread {
             }
         }
         self.started = Some(Instant::now());
-        self.shared.playing.store(true, Ordering::Relaxed);
+        self.shared.playing.store(self.epoch, Ordering::Release);
         self.set_state(PlaybackState::Playing, None);
     }
 
@@ -659,7 +800,7 @@ impl Thread {
         }
         self.base_ms = self.clock_ms();
         self.started = None;
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.playing.store(0, Ordering::Release);
         // The decoders keep their place: they wait behind a full pipe.
         self.set_state(PlaybackState::Paused, None);
     }
@@ -667,7 +808,7 @@ impl Thread {
     fn seek(&mut self, position_ms: u64) {
         let position_ms = position_ms.min(self.media.duration_ms);
         let playing = self.shared.status().state == PlaybackState::Playing;
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.playing.store(0, Ordering::Release);
         self.started = None;
         if let Err(error) = self.restart(position_ms) {
             self.fail(error);
@@ -676,7 +817,7 @@ impl Thread {
         self.show_first_frame();
         if playing {
             self.started = Some(Instant::now());
-            self.shared.playing.store(true, Ordering::Relaxed);
+            self.shared.playing.store(self.epoch, Ordering::Release);
             self.set_state(PlaybackState::Playing, None);
         } else {
             self.set_state(PlaybackState::Paused, None);
@@ -685,7 +826,7 @@ impl Thread {
 
     fn fail(&mut self, message: String) {
         self.video = None;
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.playing.store(0, Ordering::Release);
         self.started = None;
         self.set_state(PlaybackState::Failed, Some(message));
     }
@@ -693,7 +834,7 @@ impl Thread {
     fn end(&mut self) {
         self.base_ms = self.media.duration_ms;
         self.started = None;
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.playing.store(0, Ordering::Release);
         self.set_state(PlaybackState::Ended, None);
     }
 
@@ -764,7 +905,7 @@ impl Thread {
             }
         }
         self.audio_stop.store(true, Ordering::Relaxed);
-        self.shared.playing.store(false, Ordering::Relaxed);
+        self.shared.playing.store(0, Ordering::Release);
         self.video = None;
         self.output = None;
     }
@@ -999,24 +1140,18 @@ async fn open_ffmpeg(
     media: Media,
     size: (u32, u32),
 ) -> PlaybackStatus {
-    let shared = Arc::new(Shared {
-        status: StdMutex::new(PlaybackStatus {
-            state: PlaybackState::Opening,
-            playback_id: Some(playback_id.clone()),
-            session_id: Some(session_id.clone()),
-            duration_ms: media.duration_ms,
-            width: size.0,
-            height: size.1,
-            fps: media.fps,
-            has_audio: media.has_audio,
-            surface: surface(),
-            ..PlaybackStatus::closed(now())
-        }),
-        playing: AtomicBool::new(false),
-        muted: AtomicBool::new(false),
-        audio: StdMutex::new(AudioBuffer::default()),
-        audio_frames_played: AtomicU64::new(0),
-    });
+    let shared = Arc::new(Shared::new(PlaybackStatus {
+        state: PlaybackState::Opening,
+        playback_id: Some(playback_id.clone()),
+        session_id: Some(session_id.clone()),
+        duration_ms: media.duration_ms,
+        width: size.0,
+        height: size.1,
+        fps: media.fps,
+        has_audio: media.has_audio,
+        surface: surface(),
+        ..PlaybackStatus::closed(now())
+    }));
     let store: CompositorFrameStore = Arc::new(StdMutex::new(FrameStore::new(2)));
     if surface() == PlaybackSurface::CpuRing {
         state.playback_frames.install(Some(store.clone()));
@@ -1039,6 +1174,7 @@ async fn open_ffmpeg(
         decoded: 0,
         frame_id: 0,
         audio_stop: Arc::new(AtomicBool::new(false)),
+        epoch: 0,
         output: None,
         output_failed: false,
         last_status: Instant::now(),
@@ -1057,6 +1193,9 @@ async fn open_ffmpeg(
             let _ = ready_tx.send(first);
             if ok {
                 thread.run();
+            } else {
+                // `run` never gets to stop the sound reader this open started.
+                thread.audio_stop.store(true, Ordering::Relaxed);
             }
         });
     let handle = match spawned {
@@ -1417,29 +1556,308 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// How long a test waits for a reader thread before it fails.
+    const TEST_WAIT: Duration = Duration::from_secs(30);
+
+    /// Stream frames `range` as the decoder writes them: frame *n* is
+    /// (n + 1, -(n + 1)), so a frame names its place and silence is no frame.
+    fn sound_bytes(range: std::ops::Range<usize>) -> Vec<u8> {
+        range
+            .flat_map(|n| [(n + 1) as f32, -((n + 1) as f32)])
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    /// An output on a playback that plays epoch after epoch. It holds what
+    /// `render_into` promises for every frame it renders.
+    struct Listener {
+        shared: Shared,
+        out: SoundOut,
+        /// Frames rendered since the epoch started, while it played.
+        rendered: usize,
+    }
+
+    impl Listener {
+        fn new() -> Self {
+            Self {
+                shared: Shared::new(PlaybackStatus::closed(now())),
+                out: SoundOut::default(),
+                rendered: 0,
+            }
+        }
+
+        /// A restart, as the player does it: stop, swap the ring, play.
+        fn restart(&mut self, capacity: usize) -> SoundWriter {
+            self.shared.playing.store(0, Ordering::Release);
+            let (writer, reader) = sound_ring(capacity);
+            let epoch = self.shared.start_epoch(reader);
+            self.shared.playing.store(epoch, Ordering::Release);
+            self.rendered = 0;
+            writer
+        }
+
+        /// Renders `frames` and answers which of them were heard, after
+        /// checking that each is silence or the stream's frame at its place.
+        fn render(&mut self, frames: usize) -> Vec<bool> {
+            // Not silence, so a frame left unwritten shows.
+            let mut buffer = vec![0.25_f32; frames * 2];
+            render_into(&self.shared, &mut self.out, &mut buffer);
+            let heard = buffer
+                .chunks_exact(2)
+                .enumerate()
+                .map(|(index, frame)| {
+                    if frame == [0.0, 0.0] {
+                        return false;
+                    }
+                    let place = (self.rendered + index + 1) as f32;
+                    assert_eq!(frame, [place, -place], "a frame off its place");
+                    true
+                })
+                .collect();
+            self.rendered += frames;
+            heard
+        }
+
+        /// The status's played and skipped frames.
+        fn counted(&self) -> (u64, u64) {
+            let status = self.shared.status();
+            (status.audio_frames_played, status.audio_frames_skipped)
+        }
+    }
+
+    #[test]
+    fn the_sound_ring_is_empty_then_full_then_wraps() {
+        let (mut writer, mut reader) = sound_ring(4);
+        let mut out = [9.0_f32; 8];
+        assert_eq!(reader.take(0, &mut out), (0, 0));
+        assert_eq!(reader.take(3, &mut out), (0, 0), "nothing to skip");
+        assert_eq!(out, [9.0; 8]);
+        assert_eq!(writer.push(&sound_bytes(0..6)), 4, "only what fits");
+        assert_eq!(writer.push(&sound_bytes(4..6)), 0, "full");
+        assert_eq!(reader.take(1, &mut out[..4]), (1, 2));
+        assert_eq!(out[..4], [2.0, -2.0, 3.0, -3.0]);
+        assert_eq!(writer.push(&sound_bytes(4..9)), 3, "over the end");
+        assert_eq!(reader.take(0, &mut out), (0, 4));
+        assert_eq!(out, [4.0, -4.0, 5.0, -5.0, 6.0, -6.0, 7.0, -7.0]);
+        assert_eq!(reader.take(0, &mut out), (0, 0));
+        for n in 7..100 {
+            assert_eq!(writer.push(&sound_bytes(n..n + 1)), 1);
+            assert_eq!(reader.take(0, &mut out[..2]), (0, 1));
+            assert_eq!(out[0], (n + 1) as f32);
+        }
+        // Asked to skip more than there is: all of it goes, none is taken.
+        assert_eq!(writer.push(&sound_bytes(0..3)), 3);
+        assert_eq!(reader.take(5, &mut out), (3, 0));
+    }
+
+    #[test]
+    fn sound_that_came_late_is_skipped_not_played_late() {
+        let mut listener = Listener::new();
+        let mut writer = listener.restart(1000);
+        assert_eq!(listener.render(100), [false; 100]);
+        assert_eq!(listener.counted(), (0, 0), "silence is not played sound");
+        // Less than is owed: all of it is skipped and the rest stays owed.
+        writer.push(&sound_bytes(0..30));
+        assert_eq!(listener.render(50), [false; 50]);
+        assert_eq!(listener.counted(), (0, 30));
+        writer.push(&sound_bytes(30..400));
+        assert_eq!(listener.render(100), [true; 100]);
+        assert_eq!(listener.counted(), (100, 150));
+        assert_eq!(listener.render(100), [true; 100]);
+        assert_eq!(listener.counted(), (200, 150));
+    }
+
+    #[test]
+    fn a_partly_filled_buffer_ends_in_silence_and_owes_just_that() {
+        let mut listener = Listener::new();
+        let mut writer = listener.restart(1000);
+        writer.push(&sound_bytes(0..7));
+        let heard = listener.render(10);
+        assert_eq!(heard, [[true; 7].as_slice(), &[false; 3]].concat());
+        assert_eq!(listener.counted(), (7, 0));
+        writer.push(&sound_bytes(7..40));
+        assert_eq!(listener.render(10), [true; 10]);
+        assert_eq!(listener.counted(), (17, 3));
+    }
+
+    #[test]
+    fn a_ring_the_player_holds_costs_silence_that_is_skipped() {
+        let mut listener = Listener::new();
+        let mut writer = listener.restart(1000);
+        writer.push(&sound_bytes(0..100));
+        let (mut out, mut buffer) = (SoundOut::default(), [1.0_f32; 20]);
+        {
+            let _held = listener.shared.sound.lock().unwrap();
+            render_into(&listener.shared, &mut out, &mut buffer);
+        }
+        assert_eq!(buffer, [0.0; 20]);
+        assert_eq!(listener.counted(), (0, 0));
+        listener.out = out;
+        listener.rendered = 10;
+        assert_eq!(listener.render(10), [true; 10]);
+        assert_eq!(listener.counted(), (10, 10));
+    }
+
+    #[test]
+    fn a_restart_drops_the_old_sound_and_what_it_owed() {
+        let mut listener = Listener::new();
+        let mut old = listener.restart(1000);
+        listener.render(300);
+        // Buffered before the seek: none of it may be heard after it.
+        old.push(&sound_bytes(500..600));
+        let mut new = listener.restart(1000);
+        // The old reader's last read lands after the seek.
+        old.push(&sound_bytes(600..700));
+        assert_eq!(listener.render(10), [false; 10]);
+        new.push(&sound_bytes(0..100));
+        old.push(&sound_bytes(700..800));
+        assert_eq!(listener.render(20), [true; 20]);
+        assert_eq!(listener.counted(), (20, 10), "300 were owed before it");
+    }
+
+    #[test]
+    fn an_output_late_for_a_seek_leaves_the_new_sound_alone() {
+        let mut listener = Listener::new();
+        listener.restart(1000);
+        let late = listener.shared.playing.load(Ordering::Acquire);
+        let mut new = listener.restart(1000);
+        new.push(&sound_bytes(0..100));
+        listener.out.epoch = late;
+        assert!(listener.out.current_ring(&listener.shared).is_none());
+        assert_eq!(listener.render(10), [true; 10]);
+        assert_eq!(listener.counted(), (10, 0));
+    }
+
+    /// A sound decoder that writes `frames` frames in reads of `chunk` bytes
+    /// and says when each read begins: all before it is in the ring by then.
+    struct FakeSound {
+        bytes: std::io::Cursor<Vec<u8>>,
+        chunk: usize,
+        reads: Sender<()>,
+    }
+
+    impl FakeSound {
+        fn new(frames: usize, chunk: usize) -> (Self, Receiver<()>) {
+            let (reads, asked) = mpsc::channel();
+            let bytes = std::io::Cursor::new(sound_bytes(0..frames));
+            let sound = Self {
+                bytes,
+                chunk,
+                reads,
+            };
+            (sound, asked)
+        }
+    }
+
+    impl Read for FakeSound {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let _ = self.reads.send(());
+            let len = buffer.len().min(self.chunk);
+            self.bytes.read(&mut buffer[..len])
+        }
+    }
+
+    #[test]
+    fn the_reader_and_the_output_together_keep_every_frame_in_its_place() {
+        const FRAMES: usize = 200_000;
+        // Not a whole number of frames, so reads split them.
+        const CHUNK: usize = 8 * 1000 + 3;
+        let mut listener = Listener::new();
+        let mut writer = listener.restart(4000);
+        let (mut sound, asked) = FakeSound::new(FRAMES, CHUNK);
+        let reader = std::thread::spawn(move || {
+            read_sound(&mut sound, &mut writer, &AtomicBool::new(false));
+        });
+        asked.recv().unwrap();
+        // Render what each finished read brought while the reader goes on, and
+        // now and then more than there is, so silence is owed mid-stream.
+        let mut first = true;
+        for (read, ()) in asked.iter().enumerate() {
+            let heard = listener.render(1001);
+            if std::mem::take(&mut first) {
+                assert_eq!(heard[..1000], [true; 1000]);
+            }
+            if read % 16 == 15 {
+                listener.render(480);
+            }
+        }
+        reader.join().unwrap();
+        // Whatever is left, and then some: every frame was heard or skipped,
+        // once.
+        for _ in 0..FRAMES / 480 + 2 {
+            listener.render(480);
+        }
+        let (played, skipped) = listener.counted();
+        assert_eq!(played + skipped, FRAMES as u64);
+        assert!(played >= 1000);
+    }
+
+    #[test]
+    fn the_reader_keeps_what_a_full_ring_has_no_room_for() {
+        const FRAMES: usize = 1000;
+        let mut listener = Listener::new();
+        let mut writer = listener.restart(100);
+        // All of it in one read, ten times what the ring holds.
+        let (mut sound, _asked) = FakeSound::new(FRAMES, usize::MAX);
+        let reader = std::thread::spawn(move || {
+            read_sound(&mut sound, &mut writer, &AtomicBool::new(false));
+        });
+        let deadline = Instant::now() + TEST_WAIT;
+        while listener.counted().0 + listener.counted().1 < FRAMES as u64 {
+            assert!(Instant::now() < deadline, "the reader lost a frame");
+            listener.render(10);
+            std::thread::yield_now();
+        }
+        reader.join().unwrap();
+        listener.render(10);
+        let (played, skipped) = listener.counted();
+        assert_eq!(played + skipped, FRAMES as u64);
+    }
+
+    #[test]
+    fn a_stopped_reader_leaves_a_full_ring() {
+        let (mut writer, _reader) = sound_ring(10);
+        let (mut sound, asked) = FakeSound::new(1000, usize::MAX);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let (done, ended) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            read_sound(&mut sound, &mut writer, &stopped);
+            let _ = done.send(());
+        });
+        asked.recv().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        ended
+            .recv_timeout(TEST_WAIT)
+            .expect("the stop did not end a reader waiting on a full ring");
+        reader.join().unwrap();
+        assert!(asked.recv().is_err(), "it read on after the stop");
+    }
+
     #[test]
     fn muted_playback_still_pulls_the_sound_and_paused_does_not() {
-        let shared = Shared {
-            status: StdMutex::new(PlaybackStatus::closed(now())),
-            playing: AtomicBool::new(true),
-            muted: AtomicBool::new(true),
-            audio: StdMutex::new(AudioBuffer::default()),
-            audio_frames_played: AtomicU64::new(0),
-        };
-        shared.audio.lock().unwrap().samples.extend([0.5_f32; 8]);
-        let mut out = [1.0_f32; 4];
-        render_into(&shared, &mut out);
-        assert_eq!(out, [0.0; 4]);
-        assert_eq!(shared.audio.lock().unwrap().samples.len(), 4);
-        shared.muted.store(false, Ordering::Relaxed);
-        render_into(&shared, &mut out);
-        assert_eq!(out, [0.5; 4]);
-        shared.playing.store(false, Ordering::Relaxed);
-        shared.audio.lock().unwrap().samples.extend([0.5_f32; 4]);
-        render_into(&shared, &mut out);
-        assert_eq!(out, [0.0; 4]);
-        assert_eq!(shared.audio.lock().unwrap().samples.len(), 4);
-        assert_eq!(shared.audio_frames_played.load(Ordering::Relaxed), 4);
+        let mut listener = Listener::new();
+        let mut writer = listener.restart(1000);
+        writer.push(&sound_bytes(0..100));
+        listener.shared.muted.store(true, Ordering::Relaxed);
+        assert_eq!(listener.render(10), [false; 10]);
+        assert_eq!(listener.counted(), (10, 0));
+        listener.shared.muted.store(false, Ordering::Relaxed);
+        assert_eq!(listener.render(10), [true; 10]);
+        // Owe five, then pause: the pause neither takes nor owes.
+        assert_eq!(
+            listener.render(85),
+            [[true; 80].as_slice(), &[false; 5]].concat()
+        );
+        writer.push(&sound_bytes(100..200));
+        let epoch = listener.shared.playing.swap(0, Ordering::AcqRel);
+        let place = listener.rendered;
+        assert_eq!(listener.render(50), [false; 50]);
+        assert_eq!(listener.counted(), (100, 0));
+        listener.rendered = place;
+        listener.shared.playing.store(epoch, Ordering::Release);
+        assert_eq!(listener.render(10), [true; 10]);
+        assert_eq!(listener.counted(), (110, 5));
     }
 
     #[cfg(target_os = "linux")]
@@ -1458,13 +1876,7 @@ mod tests {
         let (control, _messages) = mpsc::channel();
         *state.playback.player.lock().unwrap() = Some(Player {
             playback_id: "playback-1".to_string(),
-            shared: Arc::new(Shared {
-                status: StdMutex::new(PlaybackStatus::closed(now())),
-                playing: AtomicBool::new(false),
-                muted: AtomicBool::new(false),
-                audio: StdMutex::new(AudioBuffer::default()),
-                audio_frames_played: AtomicU64::new(0),
-            }),
+            shared: Arc::new(Shared::new(PlaybackStatus::closed(now()))),
             control,
             thread: None,
         });
