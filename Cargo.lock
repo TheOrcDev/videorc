@@ -8365,6 +8365,7 @@ dependencies = [
  "objc2-system-extensions",
  "raw-window-handle",
  "reqwest",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",

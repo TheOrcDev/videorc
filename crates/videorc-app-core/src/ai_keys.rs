@@ -134,6 +134,20 @@ impl KeyEntry {
 /// holds isn't known.
 pub type Opened<V> = Result<Option<V>, String>;
 
+/// The system's key store as a person knows it.
+pub const KEY_STORE: &str = if cfg!(target_os = "macos") {
+    "Mac's keychain"
+} else {
+    "keyring"
+};
+
+/// What a person can do when it refuses.
+pub const WHAT_HELPS: &str = if cfg!(target_os = "macos") {
+    "Try again. If it keeps happening, restart your Mac."
+} else {
+    "Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc."
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyFailure {
     /// The engine refused or didn't answer, in its own words.
@@ -157,11 +171,13 @@ impl std::fmt::Display for KeyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             KeyFailure::Engine { message, .. } => f.write_str(message),
-            KeyFailure::NotRemoved => f.write_str(
-                "Videorc couldn't remove the key, so it is still saved. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.",
+            KeyFailure::NotRemoved => write!(
+                f,
+                "Videorc couldn't remove the key, so it is still saved. {WHAT_HELPS}"
             ),
-            KeyFailure::StoreClosed => f.write_str(
-                "Videorc can't look into your keyring, so the key may still be in it. Unlock your keyring and try again. With KeePassXC, unlock or close every locked database first, also those that have nothing to do with Videorc.",
+            KeyFailure::StoreClosed => write!(
+                f,
+                "Videorc can't look into your {KEY_STORE}, so the key may still be in it. {WHAT_HELPS}"
             ),
         }
     }

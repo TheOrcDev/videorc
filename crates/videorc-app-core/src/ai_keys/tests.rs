@@ -448,11 +448,7 @@ async fn a_key_for_this_run_can_go_although_the_store_refuses() {
 #[test]
 fn a_refused_removal_says_what_helps() {
     for failure in [KeyFailure::NotRemoved, KeyFailure::StoreClosed] {
-        assert!(
-            failure
-                .to_string()
-                .contains("unlock or close every locked database")
-        );
+        assert!(failure.to_string().contains(WHAT_HELPS));
     }
 }
 
