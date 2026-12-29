@@ -81,6 +81,16 @@ fn only_exactly_one_turns_own_keys_on() {
 }
 
 #[test]
+fn a_release_build_on_mac_and_linux_never_keeps_keys_in_the_engine() {
+    for asked in [None, Some("1"), Some("0")] {
+        assert!(!engine_keeps(false, false, asked), "{asked:?}");
+        assert!(engine_keeps(true, false, asked) && engine_keeps(true, true, asked));
+    }
+    assert!(engine_keeps(false, true, None));
+    assert!(!engine_keeps(false, true, Some("1")));
+}
+
+#[test]
 fn switched_off_nothing_is_read_kept_or_removed() {
     let store = FakeStore::default();
     engine_ring(&store)

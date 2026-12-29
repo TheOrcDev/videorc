@@ -34,7 +34,9 @@ use videorc_kit::{
 };
 use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyCheckState, AiKeyProvider, AiKeysStatus};
 
-use crate::app::ai_keys::{Engine, hand_overs, open_vault, store_was_shut};
+use crate::app::ai_keys::{
+    Engine, cant_tell, hand_overs, look_after_a_change, look_again, note_cant_tell, open_vault,
+};
 use crate::screens::dialogs::submit_on_enter;
 
 /// The open window: whose key, and what was typed.
@@ -59,10 +61,13 @@ pub struct AiKeysPage {
     form_dialog: DialogHandle,
     removing: Option<AiKeyProvider>,
     remove_dialog: DialogHandle,
-    /// A save or a removal is on its way.
+    /// A save, a removal or another look is on its way.
     pending: bool,
+    looking: bool,
     form_error: Option<String>,
     page_error: Option<String>,
+    /// The last change couldn't clean up the key store.
+    older_copy: bool,
     /// Bumped by every change: an older read never replaces a newer answer.
     revision: u64,
 }
@@ -79,7 +84,12 @@ impl AiKeysPage {
         let mut ended = hand_overs();
         cx.spawn(async move |this, cx| {
             while ended.changed().await.is_ok() {
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                let read = |this: &mut Self, cx: &mut Context<Self>| {
+                    this.refresh(cx);
+                    // What the look found is news even when the keys are the same.
+                    cx.notify();
+                };
+                if this.update(cx, read).is_err() {
                     break;
                 }
             }
@@ -98,8 +108,10 @@ impl AiKeysPage {
             removing: None,
             remove_dialog: DialogHandle::new(false),
             pending: false,
+            looking: false,
             form_error: None,
             page_error: None,
+            older_copy: false,
             revision: 0,
         }
     }
@@ -139,9 +151,17 @@ impl AiKeysPage {
     fn changed(&mut self, done: Done, provider: AiKeyProvider) {
         self.revision += 1;
         self.status = Some(done.status);
-        self.page_error = done
-            .older_copy_may_remain
-            .then(|| copy::OLDER_COPY.to_string());
+        self.page_error = None;
+        self.older_copy = done.older_copy_may_remain;
+        if self.older_copy {
+            // Every later save has to say so too, until a look settles it.
+            note_cant_tell();
+        } else if cant_tell() {
+            let engine = self.engine.clone();
+            let blocking = self.runtime.clone();
+            self.runtime
+                .spawn_blocking(move || look_after_a_change(&blocking, &engine));
+        }
         self.checks.retain(|check| check.provider != provider);
         self.checking.remove(&provider);
     }
@@ -204,9 +224,10 @@ impl AiKeysPage {
         let entry = KeyEntry::new(key.clone(), dialog.needs_address.then_some(address));
         let engine = self.engine.clone();
         let blocking = self.runtime.clone();
+        let could_look = !cant_tell();
         // The key store may ask for the keyring's password.
         let job = self.runtime.spawn_blocking(move || {
-            blocking.block_on(keys::save(&engine, open_vault, provider, entry))
+            blocking.block_on(keys::save(&engine, open_vault, provider, entry, could_look))
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;
@@ -305,6 +326,35 @@ impl AiKeysPage {
                         this.page_error = Some("Couldn't remove the key. Try again.".to_string());
                     }
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Looks into the key store again; its own unlock prompt may come up.
+    fn try_again(&mut self, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        self.pending = true;
+        self.looking = true;
+        let engine = self.engine.clone();
+        let blocking = self.runtime.clone();
+        let job = self
+            .runtime
+            .spawn_blocking(move || look_again(&blocking, &engine));
+        cx.spawn(async move |this, cx| {
+            let _ = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending = false;
+                this.looking = false;
+                if !cant_tell() {
+                    this.older_copy = false;
+                    this.page_error = None;
+                }
+                this.refresh(cx);
                 cx.notify();
             });
         })
@@ -413,8 +463,38 @@ impl AiKeysPage {
             .title(copy::KEYS)
             .description_text(copy::KEYS_DESCRIPTION)
             .child(list);
-        let shut = store_was_shut().then(|| copy::STORE_SHUT.to_string());
-        if let Some(error) = self.page_error.clone().or(shut) {
+        if self.pending && cfg!(target_os = "linux") {
+            saved = saved.child(
+                div()
+                    .id("ai-keys-waiting")
+                    .role(gpui::Role::Status)
+                    .type_scale(text::META)
+                    .child(static_text(copy::WAITING)),
+            );
+        }
+        if cant_tell() {
+            saved = saved.child(
+                Alert::new("ai-keys-cant-tell")
+                    .variant(AlertVariant::Warning)
+                    .title(if self.older_copy {
+                        copy::OLDER_COPY
+                    } else {
+                        copy::CANT_TELL
+                    })
+                    .action(
+                        Button::new("ai-keys-try-again")
+                            .label(if self.looking {
+                                copy::TRYING
+                            } else {
+                                copy::TRY_AGAIN
+                            })
+                            .variant(ButtonVariant::Outline)
+                            .disabled(self.pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.try_again(cx))),
+                    ),
+            );
+        }
+        if let Some(error) = self.page_error.clone() {
             saved = saved.child(
                 Alert::new("ai-keys-error")
                     .variant(AlertVariant::Warning)
@@ -508,6 +588,9 @@ impl AiKeysPage {
         }
         body = body.child(field).child(note(view.consent.to_string()));
         body = body.children(view.note.map(|words| note(words.to_string())));
+        if self.pending && cfg!(target_os = "linux") {
+            body = body.child(note(copy::WAITING.to_string()));
+        }
         let blocked = view.get_key_blocked.is_some();
         body = body.children(view.get_key_blocked.map(note));
         let url = view.get_key_url;
@@ -545,7 +628,7 @@ impl AiKeysPage {
         let Some(provider) = self.removing else {
             return div().into_any_element();
         };
-        let (title, description) = ai::remove_question(provider);
+        let (title, description) = ai::remove_question(provider, cfg!(target_os = "linux"));
         Dialog::new("ai-key-remove-question", &self.remove_dialog, title)
             .description(description)
             .footer(

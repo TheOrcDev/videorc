@@ -36,6 +36,10 @@ pub use videorc_protocol::ai_keys::{
 /// The hidden switch. Only exactly `1` turns own keys on.
 pub const SWITCH_ENV: &str = "VIDEORC_BYOK";
 
+/// Development builds only: `1` leaves the keys to the app, as a release build
+/// on macOS and Linux does.
+const APP_KEEPS_ENV: &str = "VIDEORC_BYOK_APP_KEEPS";
+
 /// Longer than any provider's key, short enough for one memory page.
 const MAX_KEY_BYTES: usize = 512;
 /// Shorter than this is a slip, never a key.
@@ -381,7 +385,10 @@ impl AiKeyRing {
         let enabled = switch_is_on(std::env::var(SWITCH_ENV).ok().as_deref());
         // macOS and Linux release builds keep keys in the app. A development
         // build keeps them here everywhere, so it needs no signing.
-        let engine_keeps = cfg!(windows) || cfg!(debug_assertions);
+        // For a test of the app's half it can be told not to.
+        let app_keeps = std::env::var(APP_KEEPS_ENV).ok();
+        let engine_keeps =
+            engine_keeps(cfg!(windows), cfg!(debug_assertions), app_keeps.as_deref());
         Self::new(
             enabled,
             engine_keeps.then(|| Box::new(SecretsFile) as Box<dyn KeyStore>),
@@ -610,6 +617,12 @@ fn not_saved() -> KeyError {
         "ai-key-not-saved",
         "Videorc couldn't save the key on this computer. Nothing was kept.",
     )
+}
+
+/// Windows always, a development build unless it is told otherwise, and never
+/// a macOS or Linux release build, whatever its environment says.
+fn engine_keeps(windows: bool, development: bool, app_keeps: Option<&str>) -> bool {
+    windows || (development && app_keeps != Some("1"))
 }
 
 fn switch_is_on(value: Option<&str>) -> bool {
