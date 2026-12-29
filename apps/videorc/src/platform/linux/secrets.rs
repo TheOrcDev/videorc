@@ -94,11 +94,19 @@ fn label(account: &str) -> String {
 
 pub struct SecretService {
     bus: Arc<Bus>,
+    /// Never opens a password window, for a start, where nobody asked: it
+    /// reads what is open and removes nothing.
+    quiet: bool,
 }
 
 impl SecretService {
     pub fn new(bus: Arc<Bus>) -> Self {
-        Self { bus }
+        Self { bus, quiet: false }
+    }
+
+    /// A service whose reads refuse whatever they would have to ask for.
+    pub fn quiet(bus: Arc<Bus>) -> Self {
+        Self { bus, quiet: true }
     }
 
     fn opaque_locked_count(&self) -> u32 {
@@ -863,6 +871,36 @@ async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, 
     Ok(Some(decrypted?))
 }
 
+/// [`read`] without ever asking the person: what an unlock would be needed
+/// for is refused, never called nothing.
+async fn read_quietly<B: SecretBus>(
+    bus: B,
+    account: String,
+) -> Result<Option<Vec<u8>>, SecretError> {
+    // Before any search: KeePassXC opens its own window for a search while no
+    // database is open or shared.
+    if bus.list_collections().await?.is_empty() {
+        return Err(no_collection());
+    }
+    if all_collections_locked(&bus).await? {
+        return Err(locked());
+    }
+    let (unlocked, locked_items) = search(&bus, &account).await?;
+    let Some(item) = unlocked.first() else {
+        return if locked_items.is_empty() && opaque_locked_collections(&bus).await?.is_empty() {
+            Ok(None)
+        } else {
+            Err(locked())
+        };
+    };
+    let session = open_session(&bus).await?;
+    let reply = bus.get_secret(item, &session.path).await;
+    let decrypted = reply
+        .and_then(|(_, parameters, value, _)| decrypt_secret(&session.key, &parameters, &value));
+    session.close().await;
+    Ok(Some(decrypted?))
+}
+
 /// Locked collections that cannot list their items while locked (such as a
 /// locked KeePassXC database, where `Items` is empty until unlocked).
 /// GNOME Keyring lists items inside locked collections, so an unrelated locked
@@ -996,6 +1034,10 @@ impl SecretBackend for SecretService {
     }
 
     fn get(&mut self, account: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        if self.quiet && account != PROBE_ACCOUNT {
+            let account = account.to_string();
+            return self.run(0, move |connection| read_quietly(connection, account));
+        }
         let prompts = if account == PROBE_ACCOUNT {
             0
         } else {
@@ -1006,6 +1048,10 @@ impl SecretBackend for SecretService {
     }
 
     fn delete(&mut self, account: &str) -> Result<(), SecretError> {
+        if self.quiet && account != PROBE_ACCOUNT {
+            // Removing looks into locked databases, so it would ask.
+            return Err(locked());
+        }
         let prompts = if account == PROBE_ACCOUNT {
             0
         } else {
@@ -2405,6 +2451,70 @@ mod tests {
             bus.state.lock().unwrap().unlock_prompts_requested,
             2,
             "Check must prompt once per locked unshared DB and stop before searching"
+        );
+    }
+
+    /// The review of #3607, 3: at the start nothing may ask, whatever is
+    /// locked, and nothing locked is called empty.
+    #[tokio::test]
+    async fn a_quiet_read_never_asks() {
+        let account = || "ai-provider-test".to_string();
+        let asked = |bus: &FakeSecretBus| bus.state.lock().unwrap().unlock_prompts_requested;
+
+        // GNOME Keyring: the default is open, the entry is in a locked one.
+        let gnome = FakeSecretBus::default();
+        gnome.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        let second =
+            gnome.add_collection("/org/freedesktop/secrets/collection/second", true, false);
+        gnome.add_item(
+            &second,
+            "/org/freedesktop/secrets/collection/second/1",
+            "ai-provider-test",
+            b"invented-quiet-secret",
+            false,
+        );
+        assert!(read_quietly(gnome.clone(), account()).await.is_err());
+        assert_eq!(asked(&gnome), 0);
+
+        // KeePassXC: everything locked, then one open beside a locked one.
+        for open_one in [false, true] {
+            let keepassxc = FakeSecretBus::default();
+            {
+                let mut state = keepassxc.state.lock().unwrap();
+                state.keepassxc_hides_locked = true;
+                state.keepassxc_search_prompts_when_all_locked = true;
+            }
+            keepassxc.add_collection("/org/freedesktop/secrets/collection/shared", true, true);
+            if open_one {
+                keepassxc.add_collection("/org/freedesktop/secrets/collection/open", false, false);
+            }
+            assert!(read_quietly(keepassxc.clone(), account()).await.is_err());
+            assert_eq!(asked(&keepassxc), 0);
+        }
+
+        // No database at all: no search, which would open an empty window.
+        let nothing = FakeSecretBus::default();
+        nothing
+            .state
+            .lock()
+            .unwrap()
+            .keepassxc_search_hangs_when_no_collections = true;
+        assert!(read_quietly(nothing, account()).await.is_err());
+
+        // What is open is read as always.
+        let open = FakeSecretBus::default();
+        let login = open.add_collection("/org/freedesktop/secrets/collection/login", false, true);
+        assert_eq!(read_quietly(open.clone(), account()).await.unwrap(), None);
+        open.add_item(
+            &login,
+            "/org/freedesktop/secrets/collection/login/1",
+            "ai-provider-test",
+            b"invented-quiet-secret",
+            false,
+        );
+        assert_eq!(
+            read_quietly(open, account()).await.unwrap().as_deref(),
+            Some(b"invented-quiet-secret".as_slice())
         );
     }
 }

@@ -116,6 +116,14 @@ pub enum KeyFailure {
     StoreClosed,
 }
 
+impl KeyFailure {
+    /// The engine looked at the key or its address and refused it.
+    fn is_about_the_key(&self) -> bool {
+        matches!(self, KeyFailure::Engine { code, .. }
+            if code == "ai-key-invalid" || code == "ai-key-address-invalid")
+    }
+}
+
 impl std::fmt::Display for KeyFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -175,8 +183,9 @@ pub struct HandOver {
     pub failed: Vec<(AiKeyProvider, String)>,
     /// Why the key store couldn't be opened: saved keys may be waiting in it.
     pub store_closed: Option<String>,
-    /// A place for a key couldn't be read (a locked database): nobody can
-    /// tell whether a key is saved there.
+    /// A place for a key couldn't be read (a locked database), or a saved key
+    /// didn't reach the engine: nobody can tell from the engine's keys what is
+    /// saved.
     pub unread: bool,
 }
 
@@ -207,6 +216,24 @@ pub async fn hand_over<V: KeyVault>(
         }
     };
     for provider in AiKeyProvider::ALL {
+        let held = status.keys.iter().find(|key| key.provider == provider);
+        match held.map(|key| key.kept) {
+            // The engine has it from this store already.
+            Some(AiKeyKept::App | AiKeyKept::Engine) => continue,
+            // Pasted later than whatever the store holds, and the store
+            // refused it then. The older one goes; it never takes its place.
+            Some(AiKeyKept::Session) => {
+                if let Err(cause) = vault.remove(&account(provider)) {
+                    done.unread = true;
+                    done.failed.push((provider, cause));
+                    if vault.shut() {
+                        break;
+                    }
+                }
+                continue;
+            }
+            None => {}
+        }
         let entry = match vault.read(&account(provider)) {
             Ok(None) => continue,
             // A serde error can quote what it read, so it isn't passed on.
@@ -214,17 +241,28 @@ pub async fn hand_over<V: KeyVault>(
                 .map_err(|_| "the saved entry is damaged".to_string()),
             Err(cause) => {
                 done.unread = true;
+                if vault.shut() {
+                    // One Cancel is one answer: the next read would ask again.
+                    done.failed.push((provider, cause));
+                    break;
+                }
                 Err(cause)
             }
         };
         let handed = match entry {
-            Ok(entry) => ask(engine, SET, entry.params(provider, AiKeyKept::App))
-                .await
-                .map_err(|failure| failure.to_string()),
+            Ok(entry) => match ask(engine, SET, entry.params(provider, AiKeyKept::App)).await {
+                Ok(_) => Ok(()),
+                Err(failure) => {
+                    // Refused as no key at all, the entry is damaged. Anything
+                    // else: a good key is saved and the engine lacks it.
+                    done.unread |= !failure.is_about_the_key();
+                    Err(failure.to_string())
+                }
+            },
             Err(cause) => Err(cause),
         };
         match handed {
-            Ok(_) => done.handed.push(provider),
+            Ok(()) => done.handed.push(provider),
             Err(cause) => done.failed.push((provider, cause)),
         }
     }
@@ -246,11 +284,7 @@ pub async fn save<V: KeyVault>(
     could_look: bool,
 ) -> Result<Done, KeyFailure> {
     let before = ask(engine, STATUS, Value::Null).await?;
-    let older_copy_possible = !could_look
-        || before
-            .keys
-            .iter()
-            .any(|key| key.provider == provider && key.kept == AiKeyKept::App);
+    let older_copy_possible = !could_look || before.keys.iter().any(|key| key.provider == provider);
     let status = ask(engine, SET, entry.params(provider, AiKeyKept::Session)).await?;
     if status.engine_keeps {
         return Ok(Done::clean(status));
