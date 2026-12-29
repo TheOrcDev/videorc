@@ -513,7 +513,7 @@ impl AiKeyRing {
     pub fn sidekick_on_neon_for_tests(with_key: bool) -> Self {
         let ring = Self::new(true, None);
         if with_key {
-            ring.set(json!({
+            ring.set(serde_json::json!({
                 "provider": "neon-gateway",
                 "key": "nt_live_invented0123456789",
                 "address": "https://br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech",
@@ -522,7 +522,7 @@ impl AiKeyRing {
             .unwrap();
         }
         ring.choose(
-            json!({ "part": "sidekick", "provider": "neon-gateway", "consented": true }),
+            serde_json::json!({ "part": "sidekick", "provider": "neon-gateway", "consented": true }),
             |_| Ok(()),
         )
         .unwrap();

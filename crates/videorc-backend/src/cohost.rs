@@ -9987,7 +9987,9 @@ fn command_parse_pause(error: &CohostApiError) -> Option<Duration> {
         CohostApiErrorKind::InvalidRequest
         | CohostApiErrorKind::GatewayError
         | CohostApiErrorKind::Network
-        | CohostApiErrorKind::MalformedResponse => return None,
+        | CohostApiErrorKind::MalformedResponse
+        // Spoken commands are only ever read by Videorc's cloud.
+        | CohostApiErrorKind::OwnKey { .. } => return None,
     };
     Some(pause.min(COMMAND_PARSE_MAX_PAUSE))
 }
