@@ -301,7 +301,10 @@ describe('live background WebGL runner (plan 190)', () => {
 
 describe('live background WebGL runner (plan 194 S5)', () => {
   it('runs every background', () => {
-    expect(render.backgrounds.map((entry) => entry.id)).toEqual(LIVE_BACKGROUND_IDS)
+    // A room is a still and films, not a shader alone: its poster shows here.
+    const drawn = LIVE_BACKGROUND_IDS.filter((id) => id !== 'sea-villa')
+    expect(render.backgrounds.map((entry) => entry.id)).toEqual(drawn)
+    expect(runner.runnable('sea-villa')).toBe(false)
     for (const entry of render.backgrounds) {
       expect(runner.runnable(entry.id), entry.id).toBe(true)
     }

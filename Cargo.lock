@@ -8336,19 +8336,24 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "videorc-app"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "anyhow",
  "ashpd",
  "block2 0.6.2",
+ "cbc",
  "chrono",
  "dispatch2",
  "embed-resource",
  "futures-util",
+ "getrandom 0.4.2",
  "global-hotkey",
  "gpui-base",
  "gpui-pre",
  "gpui-pre-platform",
+ "hkdf",
  "image",
  "libc",
+ "num-bigint",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
@@ -8362,6 +8367,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
  "uuid",
@@ -8375,6 +8381,7 @@ dependencies = [
  "windows-registry",
  "windows-sys 0.61.2",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]
@@ -8404,6 +8411,7 @@ dependencies = [
  "videorc-protocol",
  "videorc-updater",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -8476,6 +8484,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "x11rb",
+ "zeroize",
 ]
 
 [[package]]

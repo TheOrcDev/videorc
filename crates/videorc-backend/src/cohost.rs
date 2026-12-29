@@ -24,6 +24,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
+use crate::ai_route::{AiFeature, plan_allows};
 #[allow(unused_imports)] // the tests use the motion types through `super::*`.
 pub use crate::buddy_pet::{BuddyAvatar, BuddyMotionSettings, BuddyTrigger};
 use crate::captions::{CaptionUpdateKind, CaptionsUpdate, ListenStop};
@@ -8204,7 +8205,7 @@ async fn arm_auto_chat_pump(state: &AppState, due: Instant) {
         let mut next = Some(due);
         while let Some(due) = next {
             tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
-            let premium = premium_entitled();
+            let premium = plan_allows(&state, AiFeature::SidekickPosts);
             let bubble_visible = crate::buddy_overlay::buddy_visible(&state);
             let pass = {
                 let mut engine = state.cohost.lock().await;
@@ -8800,7 +8801,8 @@ pub(crate) fn dispatch_detected_command(
         return;
     };
     handle.spawn(async move {
-        run_detected_command(&state, &session, command, premium_entitled()).await;
+        let premium = plan_allows(&state, AiFeature::VoiceCommands);
+        run_detected_command(&state, &session, command, premium).await;
     });
 }
 
@@ -10182,7 +10184,7 @@ async fn finish_act_card(
     status: CohostCommandStatus,
     message: String,
 ) {
-    let ctx = command_context(state, premium_entitled()).await;
+    let ctx = command_context(state, plan_allows(state, AiFeature::VoiceCommands)).await;
     let lifecycle_delivery = state.live_chat_persistence.begin_delivery().await;
     let (effects, snapshot) = {
         let mut engine = state.cohost.lock().await;
@@ -10206,7 +10208,7 @@ async fn open_act_confirm_card(
     act: crate::buddy_act::PendingAct,
     question: &str,
 ) {
-    let ctx = command_context(state, premium_entitled()).await;
+    let ctx = command_context(state, plan_allows(state, AiFeature::VoiceCommands)).await;
     let lifecycle_delivery = state.live_chat_persistence.begin_delivery().await;
     let (effects, snapshot) = {
         let mut engine = state.cohost.lock().await;
@@ -10250,7 +10252,7 @@ pub async fn act_typed(
     if sentence.chars().count() > act::MAX_SENTENCE_CHARS {
         return answer(CohostActStatus::Refused, act::TOO_LONG);
     }
-    let premium = premium_entitled();
+    let premium = plan_allows(state, AiFeature::SidekickPlans);
     let voice_enabled = crate::service_flags::buddy_voice_commands_enabled(state);
     if let Some((status, message)) = act::typed_gate(
         premium,
@@ -10419,7 +10421,7 @@ pub(crate) async fn execute_resolved_command(
             // target: `countdown_allowed` is false either way.
             wake_word: true,
         },
-        premium_entitled(),
+        plan_allows(state, AiFeature::VoiceCommands),
     )
     .await;
 }
@@ -10808,7 +10810,7 @@ async fn answer_command_rpc(
         None,
         Some(command_id),
         answer,
-        premium_entitled(),
+        plan_allows(state, AiFeature::VoiceCommands),
         true,
     )
     .await
@@ -11085,7 +11087,8 @@ pub async fn start_cohost(
     state: &AppState,
     params: CohostStartParams,
 ) -> Result<CohostState, CohostError> {
-    start_cohost_if_entitled(state, params, premium_entitled()).await
+    let premium = plan_allows(state, AiFeature::SidekickReadsChat);
+    start_cohost_if_entitled(state, params, premium).await
 }
 
 /// Plan 140 S1: Buddy is Premium only, in the backend too. The renderer gate
@@ -11237,7 +11240,7 @@ pub async fn stop_cohost(state: &AppState) -> CohostState {
 /// tell the streamer in one line. A signed-out account has no Premium either;
 /// its reason says so instead. Returns whether a session was stopped.
 pub(crate) async fn stop_cohost_if_premium_lapsed(state: &AppState) -> bool {
-    if premium_entitled() {
+    if plan_allows(state, AiFeature::SidekickReadsChat) {
         return false;
     }
     crate::captions::retire_marker_voice(state).await;
@@ -11506,7 +11509,7 @@ pub(crate) async fn note_messages_under_lifecycle_fence(
     // Plan 164 Phase D: greetings run with or without the tick session. The
     // sends (and the AI greet call, plan 192) are spawned, never awaited
     // under the delivery fence.
-    let premium = premium_entitled();
+    let premium = plan_allows(state, AiFeature::SidekickPosts);
     // Plan 211 D9: read before the engine lock (it loads the overlay layout).
     let bubble_visible = crate::buddy_overlay::buddy_visible(state);
     let (auto_chat, buddy_events) = {
@@ -11852,6 +11855,8 @@ fn current_viewer_total(state: &AppState) -> Option<u64> {
         .and_then(|aggregator| aggregator.current_total(chrono::Utc::now()))
 }
 
+/// Premium itself, for what no own key can answer (avatars, the watchdog's
+/// phone push). An AI feature asks `ai_route` by its name instead.
 pub(crate) fn premium_entitled() -> bool {
     crate::entitlements::require_feature(
         &crate::entitlements::current_entitlements(),
@@ -11874,7 +11879,7 @@ fn spawn_scheduler(state: AppState, generation: u64) -> JoinHandle<()> {
 /// One scheduler pass. Returns false when the scheduler must exit.
 async fn run_scheduler_pass(state: &AppState, generation: u64) -> bool {
     let token = crate::account::stored_session_token();
-    let premium = premium_entitled();
+    let premium = plan_allows(state, AiFeature::SidekickReadsChat);
     let lifecycle_delivery = state.live_chat_persistence.begin_delivery().await;
     // Automatic on-stream cards: read the overlay first (its own lock, never
     // nested with the engine's), then let the engine decide. The Voice
@@ -12145,7 +12150,7 @@ where
 /// Returns false when the lane must exit.
 async fn run_spotlight_pass(state: &AppState, generation: u64) -> bool {
     let token = crate::account::stored_session_token();
-    let premium = premium_entitled();
+    let premium = plan_allows(state, AiFeature::SidekickFollowsTalk);
     let (lifecycle_delivery, expired, pass) = prepare_spotlight_pass(
         state,
         generation,
