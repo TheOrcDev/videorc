@@ -23,8 +23,8 @@ pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
 /// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
 /// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window, then Canyon,
-/// Cloudbank and Frost, then the room Sea Villa (`room.rs`).
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 20] = [
+/// Cloudbank and Frost, then the rooms Sea Villa and Robot Room (`room.rs`).
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 21] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -45,6 +45,7 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 20] = [
     LiveBackgroundId::Cloudbank,
     LiveBackgroundId::Frost,
     LiveBackgroundId::SeaVilla,
+    LiveBackgroundId::RobotRoom,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +91,7 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Cloudbank => "cloudbank",
         LiveBackgroundId::Frost => "frost",
         LiveBackgroundId::SeaVilla => "sea-villa",
+        LiveBackgroundId::RobotRoom => "robot-room",
     }
 }
 
@@ -116,6 +118,7 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Cloudbank => "Cloudbank",
         LiveBackgroundId::Frost => "Frost",
         LiveBackgroundId::SeaVilla => "Sea Villa",
+        LiveBackgroundId::RobotRoom => "Robot Room",
     }
 }
 
@@ -157,7 +160,8 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             canyon_looks(),
             cloudbank_looks(),
             frost_looks(),
-            sea_villa_looks(),
+            room_look("daylight", "Daylight"),
+            room_look("neon", "Neon"),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -2113,14 +2117,14 @@ fn frost_looks() -> Vec<LiveLook> {
     )]
 }
 
-// ---------------------------------------------------------------- Sea Villa
+// ------------------------------------------------- Sea Villa and Robot Room
 
 /// A room's phase is its seconds; its places and lights come from its files
 /// (`room.rs`), so the look carries no numbers.
-fn sea_villa_looks() -> Vec<LiveLook> {
+fn room_look(id: &'static str, name: &'static str) -> Vec<LiveLook> {
     vec![LiveLook {
-        id: "daylight",
-        name: "Daylight",
+        id,
+        name,
         rate: 1.0,
         period: 0.0,
         poster_phase: 0.0,

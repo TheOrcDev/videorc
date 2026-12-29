@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "calibrationNote": "Plan 280 ceilings calibrated ~5% above real measured post-#3296/#3301 builds (macOS ULMO DMG 89.88 MB, Windows 32 MiB NSIS 136.05 MB in run 50930711670, Linux gzip+ONNX 212.90 MB; videorc-mcp stays on reqwest at 4.44-5.94 MB until the hyper client PR lands). Tighten again when #3300 (stripped binaries), hyper videorc-mcp, and FFmpeg trim land.",
+  "calibrationNote": "Plan 280 ceilings calibrated ~5% above real measured post-#3296/#3301 builds (macOS ULMO DMG 89.88 MB, Windows 32 MiB NSIS 136.05 MB in run 50930711670, Linux gzip+ONNX 212.90 MB; videorc-mcp stays on reqwest at 4.44-5.94 MB until the hyper client PR lands). The Windows installer went from 143 to 150 MB for two approved room backgrounds, Sea Villa and Robot Room, which ship inside it. Tighten again when #3300 (stripped binaries), hyper videorc-mcp, and FFmpeg trim land.",
   "platforms": {
     "linux": {
       "packageBytes": 224000000,
@@ -27,7 +27,7 @@
       }
     },
     "windows": {
-      "packageBytes": 143000000,
+      "packageBytes": 150000000,
       "rawTotalBytes": 482000000,
       "files": {
         "Videorc.exe": 101000000,
