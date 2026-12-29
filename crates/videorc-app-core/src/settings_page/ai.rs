@@ -9,7 +9,7 @@
 //! what a person types stays in the field until it is sent.
 
 use videorc_protocol::ai_keys::{
-    AiKeyCheck, AiKeyCheckState, AiKeyKept, AiKeyProvider, AiKeysStatus,
+    AiKeyCheck, AiKeyCheckState, AiKeyKept, AiKeyPart, AiKeyProvider, AiKeysStatus,
 };
 
 pub mod copy {
@@ -48,16 +48,77 @@ pub mod copy {
     pub const USES: &str = "What uses them";
     pub const USES_DESCRIPTION: &str = "Choose who answers each feature.";
     pub const VIDEORC_CLOUD: &str = "Videorc's cloud";
+    pub const CHOICE_FAILED: &str = "Couldn't change who answers. Try again.";
 }
 
 /// Neon's own site; the person finds Billing there.
 pub const NEON_CONSOLE_URL: &str = "https://console.neon.tech";
 
-/// The features that will run on an own key. The choice comes with the first
-/// of them; until then the page says so instead of offering a dead control.
-pub fn uses() -> [(&'static str, &'static str); 2] {
-    const NOT_YET: &str = "Your own key isn't connected to this yet.";
-    [("Live captions", NOT_YET), ("Sidekick", NOT_YET)]
+/// One feature, who answers it, and what the person can choose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseRow {
+    pub name: &'static str,
+    pub line: String,
+    /// The chosen company; `None` is Videorc's cloud.
+    pub company: Option<AiKeyProvider>,
+    /// The company was chosen, but its OK is missing: pressing it asks again.
+    pub needs_ok: bool,
+    /// The company offered beside the cloud. `None`: nothing to choose yet.
+    pub offered: Option<AiKeyProvider>,
+}
+
+/// What uses the keys. Sidekick can run on a Neon key; captions follow.
+pub fn uses(status: &AiKeysStatus) -> [UseRow; 2] {
+    let neon = AiKeyProvider::NeonGateway;
+    let has_key = status.keys.iter().any(|key| key.provider == neon);
+    let chosen = status
+        .choices
+        .iter()
+        .find(|choice| choice.part == AiKeyPart::Sidekick);
+    let line = match chosen {
+        None => "Part of Premium on Videorc's cloud, or free with your own Neon key.",
+        Some(_) if !has_key => {
+            "Sidekick waits: there is no Neon key. Add one, or choose Videorc's cloud."
+        }
+        Some(choice) if !choice.consented => {
+            "Sidekick waits for your OK to send your chat to Neon. Choose your Neon key again to give it."
+        }
+        Some(_) => {
+            "Free with your Neon key. It reads chat, sorts questions and drafts replies, and it can miss more than on Videorc's cloud. It can't read YouTube chat, hear you or post by itself yet."
+        }
+    };
+    [
+        UseRow {
+            name: "Live captions",
+            line: "Your own key isn't connected to this yet.".to_string(),
+            company: None,
+            needs_ok: false,
+            offered: None,
+        },
+        UseRow {
+            name: "Sidekick",
+            line: line.to_string(),
+            company: chosen.map(|choice| choice.provider),
+            needs_ok: chosen.is_some_and(|choice| !choice.consented),
+            offered: (has_key || chosen.is_some()).then_some(neon),
+        },
+    ]
+}
+
+/// "Your Neon key", in the choice.
+pub fn your_key(provider: AiKeyProvider) -> String {
+    format!("Your {} key", company(provider))
+}
+
+/// The question before Sidekick's chat goes to a company.
+pub fn sidekick_question(provider: AiKeyProvider) -> (String, String) {
+    let company = company(provider);
+    (
+        format!("Send your chat to {company}?"),
+        format!(
+            "While Sidekick is on, your chat, your stream's title and your Sidekick notes go to {company} and the AI company behind it, and {company} bills your account. Videorc doesn't get them. YouTube chat isn't sent."
+        ),
+    )
 }
 
 /// Whether the tab may be shown at all.
@@ -234,6 +295,7 @@ mod tests {
         AiKeysStatus {
             enabled,
             engine_keeps: false,
+            choices: Vec::new(),
             keys: keys
                 .iter()
                 .map(|(provider, kept)| AiKeyStatus {
@@ -368,6 +430,38 @@ mod tests {
         for provider in AiKeyProvider::ALL {
             let blocked = key_dialog(provider, false, true).get_key_blocked.unwrap();
             assert!(blocked.contains("live or recording"));
+        }
+    }
+
+    #[test]
+    fn sidekicks_row_says_who_answers_and_what_is_missing() {
+        use videorc_protocol::ai_keys::AiKeyChoice;
+        let mut now = status(true, &[]);
+        let row = |now: &AiKeysStatus| uses(now)[1].clone();
+        assert_eq!((row(&now).company, row(&now).offered), (None, None));
+        now = status(true, &[(NeonGateway, AiKeyKept::App)]);
+        assert_eq!(row(&now).offered, Some(NeonGateway));
+        assert_eq!(row(&now).company, None, "a key alone chooses nothing");
+        now.choices = vec![AiKeyChoice {
+            part: AiKeyPart::Sidekick,
+            provider: NeonGateway,
+            consented: true,
+        }];
+        assert!(row(&now).line.contains("can't read YouTube chat"));
+        now.choices[0].consented = false;
+        assert!(row(&now).line.contains("waits for your OK"));
+        assert!(row(&now).needs_ok);
+        now.keys.clear();
+        assert!(row(&now).line.contains("no Neon key"));
+        assert_eq!(
+            row(&now).offered,
+            Some(NeonGateway),
+            "the choice stays visible"
+        );
+        let (title, words) = sidekick_question(NeonGateway);
+        assert!(title.contains("Neon"));
+        for told in ["chat", "title", "notes", "bills", "YouTube"] {
+            assert!(words.contains(told), "{told}");
         }
     }
 }

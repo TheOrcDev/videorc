@@ -30,7 +30,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::own_key_text::{NeonText, Refusal, neon_model};
 pub use videorc_protocol::ai_keys::{
-    AiKeyCheck, AiKeyCheckState, AiKeyKept, AiKeyProvider, AiKeyStatus, AiKeysStatus,
+    AiKeyCheck, AiKeyCheckState, AiKeyChoice, AiKeyKept, AiKeyPart, AiKeyProvider, AiKeyStatus,
+    AiKeysStatus,
 };
 
 /// The hidden switch. Only exactly `1` turns own keys on.
@@ -39,6 +40,10 @@ pub const SWITCH_ENV: &str = "VIDEORC_BYOK";
 /// Development builds only: `1` leaves the keys to the app, as a release build
 /// on macOS and Linux does.
 const APP_KEEPS_ENV: &str = "VIDEORC_BYOK_APP_KEEPS";
+
+/// Development builds only: a stand-in for Neon on this computer, as
+/// `http://127.0.0.1:<port>`, so a lab without internet can try a whole round.
+const NEON_STAND_IN_ENV: &str = "VIDEORC_BYOK_NEON_STAND_IN";
 
 /// Longer than any provider's key, short enough for one memory page.
 const MAX_KEY_BYTES: usize = 512;
@@ -365,18 +370,29 @@ impl KeyStore for SecretsFile {
 // The key ring
 // ---------------------------------------------------------------------------
 
+/// The model an account answered with, once one did.
+pub type SettledModel = Arc<Mutex<Option<&'static str>>>;
+
 struct Held {
+    /// The model this account answered with last. A new key asks anew.
+    model: SettledModel,
     secret: Arc<Secret>,
     address: Option<String>,
     kept: AiKeyKept,
     saved_at: String,
 }
 
-/// The keys of this run.
+/// Where the choices are kept: a plain setting, because they hold no secret.
+pub const CHOICES_SETTING: &str = "ai_key_choices";
+
+/// The keys of this run, and what the person chose them for.
 pub struct AiKeyRing {
     enabled: bool,
     store: Option<Box<dyn KeyStore>>,
     held: Mutex<BTreeMap<AiKeyProvider, Held>>,
+    choices: Mutex<BTreeMap<AiKeyPart, AiKeyChoice>>,
+    /// See [`NEON_STAND_IN_ENV`]. Always `None` in a release build.
+    neon_stand_in: Option<String>,
 }
 
 impl AiKeyRing {
@@ -389,10 +405,15 @@ impl AiKeyRing {
         let app_keeps = std::env::var(APP_KEEPS_ENV).ok();
         let engine_keeps =
             engine_keeps(cfg!(windows), cfg!(debug_assertions), app_keeps.as_deref());
-        Self::new(
+        let mut ring = Self::new(
             enabled,
             engine_keeps.then(|| Box::new(SecretsFile) as Box<dyn KeyStore>),
-        )
+        );
+        ring.neon_stand_in = neon_stand_in(
+            cfg!(debug_assertions),
+            std::env::var(NEON_STAND_IN_ENV).ok().as_deref(),
+        );
+        ring
     }
 
     fn new(enabled: bool, store: Option<Box<dyn KeyStore>>) -> Self {
@@ -400,10 +421,127 @@ impl AiKeyRing {
             enabled,
             store,
             held: Mutex::default(),
+            choices: Mutex::default(),
+            neon_stand_in: None,
         };
         if ring.enabled {
             ring.load();
         }
+        ring
+    }
+
+    /// The ring with the saved choices. Switched off they aren't even read.
+    pub fn with_choices(
+        self,
+        load: impl FnOnce() -> anyhow::Result<Option<Vec<AiKeyChoice>>>,
+    ) -> Self {
+        if self.enabled {
+            let saved = load()
+                .map(Option::unwrap_or_default)
+                .unwrap_or_else(|error| {
+                    // Not knowing isn't "Videorc's cloud": the part stops and asks
+                    // the person again.
+                    tracing::warn!(error = %format!("{error:#}"), "Could not read who answers");
+                    vec![AiKeyChoice {
+                        part: AiKeyPart::Sidekick,
+                        provider: AiKeyProvider::NeonGateway,
+                        consented: false,
+                    }]
+                });
+            self.choices()
+                .extend(saved.into_iter().map(|choice| (choice.part, choice)));
+        }
+        self
+    }
+
+    fn choices(&self) -> MutexGuard<'_, BTreeMap<AiKeyPart, AiKeyChoice>> {
+        self.choices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `ai.keys.choose`: who answers for a part from now on. No provider is
+    /// Videorc's cloud. A choice stays when its key goes, so the part stops
+    /// and says why; it never moves to the cloud by itself.
+    pub fn choose(
+        &self,
+        params: Value,
+        save: impl FnOnce(&[AiKeyChoice]) -> anyhow::Result<()>,
+    ) -> Result<AiKeysStatus, KeyError> {
+        if !self.enabled {
+            return Err(KeyError::off());
+        }
+        let ChooseParams {
+            part,
+            provider,
+            consented,
+        } = serde_json::from_value(params).map_err(|_| {
+            KeyError::new("invalid-params", "Expected { part, provider, consented }.")
+        })?;
+        let mut choices = self.choices();
+        let mut next = choices.clone();
+        match provider {
+            Some(provider) => {
+                if !crate::ai_route::part_runs_on(part, provider) {
+                    return Err(KeyError::new(
+                        "ai-key-choice-invalid",
+                        format!("Sidekick can't run on a {} key yet.", provider.label()),
+                    ));
+                }
+                next.insert(
+                    part,
+                    AiKeyChoice {
+                        part,
+                        provider,
+                        consented,
+                    },
+                );
+            }
+            None => {
+                next.remove(&part);
+            }
+        }
+        // Saved first: a choice that would be gone at the next start must not
+        // look made.
+        save(&next.values().cloned().collect::<Vec<_>>()).map_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "Could not save who answers");
+            KeyError::new(
+                "ai-key-choice-not-saved",
+                "Videorc couldn't save your choice. Try again.",
+            )
+        })?;
+        *choices = next;
+        drop(choices);
+        Ok(self.status())
+    }
+
+    /// The person's choice for `part`, and whether its key is here now.
+    pub fn choice(&self, part: AiKeyPart) -> Option<(AiKeyChoice, bool)> {
+        let choice = self.choices().get(&part).cloned()?;
+        let has_key = self.held().contains_key(&choice.provider);
+        Some((choice, has_key))
+    }
+
+    /// A ring that is on, with Sidekick set to a Neon key; `with_key` adds
+    /// an invented one.
+    #[cfg(test)]
+    pub fn sidekick_on_neon_for_tests(with_key: bool, stand_in: Option<String>) -> Self {
+        let mut ring = Self::new(true, None);
+        ring.neon_stand_in = stand_in;
+        if with_key {
+            ring.set(serde_json::json!({
+                "provider": "neon-gateway",
+                "key": "nt_live_invented0123456789",
+                "address": "https://br-test-moon-123-api.ai.c-2.us-east-1.aws.neon.tech",
+                "kept": "session",
+            }))
+            .unwrap();
+        }
+        ring.choose(
+            serde_json::json!({ "part": "sidekick", "provider": "neon-gateway", "consented": true }),
+            |_| Ok(()),
+        )
+        .unwrap();
         ring
     }
 
@@ -443,6 +581,7 @@ impl AiKeyRing {
             self.held().insert(
                 provider,
                 Held {
+                    model: Arc::default(),
                     secret: Arc::new(Secret::new(key)),
                     address,
                     kept: AiKeyKept::Engine,
@@ -465,6 +604,7 @@ impl AiKeyRing {
                     saved_at: held.saved_at.clone(),
                 })
                 .collect(),
+            choices: self.choices().values().cloned().collect(),
         }
     }
 
@@ -512,6 +652,7 @@ impl AiKeyRing {
         held.insert(
             provider,
             Held {
+                model: Arc::default(),
                 secret: Arc::new(Secret::new(key)),
                 address,
                 kept,
@@ -555,12 +696,12 @@ impl AiKeyRing {
             return Err(KeyError::off());
         }
         let provider = provider_of(params)?;
-        let Some((secret, address)) = self.for_call(provider) else {
+        if self.for_call(provider).is_none() {
             return Err(KeyError::new("ai-key-missing", "Add a key first."));
-        };
-        match (provider, address) {
-            (AiKeyProvider::NeonGateway, Some(address)) => {
-                let models = match NeonText::new(&address, secret) {
+        }
+        match (provider, self.neon()) {
+            (AiKeyProvider::NeonGateway, Some((neon, _))) => {
+                let models = match neon {
                     Ok(neon) => neon.models().await,
                     Err(refusal) => Err(refusal),
                 };
@@ -574,6 +715,20 @@ impl AiKeyRing {
                 message: "Key saved. Videorc will know when you use it.".to_string(),
             }),
         }
+    }
+
+    /// Neon's client for the saved key, and the model it settled on.
+    pub fn neon(&self) -> Option<(Result<NeonText, Refusal>, SettledModel)> {
+        let model = self
+            .held()
+            .get(&AiKeyProvider::NeonGateway)
+            .map(|held| held.model.clone())?;
+        let (secret, address) = self.for_call(AiKeyProvider::NeonGateway)?;
+        let neon = match &self.neon_stand_in {
+            Some(base) => NeonText::stand_in(base, secret),
+            None => NeonText::new(&address?, secret),
+        };
+        Some((neon, model))
     }
 
     /// What a call to `provider` needs: its key, and the address when the
@@ -625,6 +780,14 @@ fn engine_keeps(windows: bool, development: bool, app_keeps: Option<&str>) -> bo
     windows || (development && app_keeps != Some("1"))
 }
 
+/// Only in a development build, and only this computer itself: a key never
+/// goes to another address than the one it belongs to.
+fn neon_stand_in(development: bool, value: Option<&str>) -> Option<String> {
+    let port = value?.strip_prefix("http://127.0.0.1:")?;
+    (development && port.parse::<u16>().is_ok_and(|port| port > 0))
+        .then(|| format!("http://127.0.0.1:{port}"))
+}
+
 fn switch_is_on(value: Option<&str>) -> bool {
     value == Some("1")
 }
@@ -633,6 +796,15 @@ fn switch_is_on(value: Option<&str>) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OnlyProvider {
     provider: AiKeyProvider,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChooseParams {
+    part: AiKeyPart,
+    provider: Option<AiKeyProvider>,
+    #[serde(default)]
+    consented: bool,
 }
 
 fn provider_of(params: Value) -> Result<AiKeyProvider, KeyError> {

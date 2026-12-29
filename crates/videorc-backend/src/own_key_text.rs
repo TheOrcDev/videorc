@@ -192,6 +192,11 @@ impl NeonText {
         Self::over(address, secret, true)
     }
 
+    /// A stand-in on this computer, for a development build's own tests.
+    pub fn stand_in(base: &str, secret: Arc<Secret>) -> Result<Self, Refusal> {
+        Self::over(base, secret, false)
+    }
+
     fn over(address: &str, secret: Arc<Secret>, https_only: bool) -> Result<Self, Refusal> {
         let http = reqwest::Client::builder()
             .https_only(https_only)
@@ -263,7 +268,6 @@ impl NeonText {
     }
 
     /// One strict answer: exactly `schema`, or a refusal.
-    #[cfg_attr(not(test), allow(dead_code))] // plan 285 S10 calls it.
     pub async fn answer(
         &self,
         model: &str,

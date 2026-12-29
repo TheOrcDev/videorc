@@ -396,7 +396,12 @@ fn a_core_dump_leaves_the_key_out() {
 #[test]
 fn only_the_app_itself_may_change_keys() {
     use crate::backend_authority::{BackendRole, authorize_backend_method};
-    for method in ["ai.keys.set", "ai.keys.remove", "ai.keys.check"] {
+    for method in [
+        "ai.keys.set",
+        "ai.keys.remove",
+        "ai.keys.check",
+        "ai.keys.choose",
+    ] {
         assert!(authorize_backend_method(BackendRole::Admin, method, false).is_ok());
         for role in [
             BackendRole::Renderer,
@@ -475,4 +480,96 @@ fn a_check_says_refused_only_when_the_company_refused() {
         assert!(!check.message.is_empty());
         assert!(!check.message.contains("by itself"), "nobody tries again");
     }
+}
+
+fn sidekick_on(provider: &str, consented: bool) -> Value {
+    json!({ "part": "sidekick", "provider": provider, "consented": consented })
+}
+
+#[test]
+fn a_choice_outlives_its_key_and_the_engine() {
+    let mut saved = Vec::new();
+    let ring = app_ring();
+    let status = ring
+        .choose(sidekick_on("neon-gateway", true), |choices| {
+            saved = choices.to_vec();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(status.choices, saved);
+    assert_eq!(saved.len(), 1);
+    let (choice, has_key) = ring.choice(AiKeyPart::Sidekick).unwrap();
+    assert!(
+        choice.consented && !has_key,
+        "chosen before the key is there"
+    );
+    // The next engine knows it, key or not.
+    let next = app_ring().with_choices(|| Ok(Some(saved.clone())));
+    assert_eq!(next.status().choices, saved);
+    // Back to Videorc's cloud, only by asking for it.
+    let back = json!({ "part": "sidekick", "provider": null });
+    next.choose(back, |choices| {
+        assert!(choices.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert!(next.choice(AiKeyPart::Sidekick).is_none());
+}
+
+#[test]
+fn a_choice_that_isnt_saved_isnt_made() {
+    let ring = app_ring();
+    let refused = ring.choose(sidekick_on("neon-gateway", true), |_| {
+        anyhow::bail!("the disk is full")
+    });
+    assert_eq!(code(refused), "ai-key-choice-not-saved");
+    assert!(ring.choice(AiKeyPart::Sidekick).is_none());
+    // Nor one for a company Sidekick can't use, or with a word too many.
+    for (params, wanted) in [
+        (sidekick_on("deepgram", true), "ai-key-choice-invalid"),
+        (sidekick_on("vercel-gateway", true), "ai-key-choice-invalid"),
+        (json!({ "part": "captions" }), "invalid-params"),
+        (
+            json!({ "part": "sidekick", "provider": "neon-gateway", "key": "x" }),
+            "invalid-params",
+        ),
+    ] {
+        let refused = ring.choose(params, |_| panic!("nothing to save"));
+        assert_eq!(code(refused), wanted);
+    }
+}
+
+/// Not knowing the choice must never send chat to Videorc's cloud.
+#[test]
+fn an_unreadable_choice_stops_and_asks() {
+    let ring = app_ring().with_choices(|| anyhow::bail!("damaged"));
+    let (choice, _) = ring.choice(AiKeyPart::Sidekick).unwrap();
+    assert!(!choice.consented);
+}
+
+#[test]
+fn switched_off_there_is_no_choice() {
+    let off = AiKeyRing::new(false, None).with_choices(|| panic!("never read"));
+    let refused = off.choose(sidekick_on("neon-gateway", true), |_| panic!("never saved"));
+    assert_eq!(code(refused), "ai-keys-off");
+    assert!(off.choice(AiKeyPart::Sidekick).is_none() && off.status().choices.is_empty());
+}
+
+#[test]
+fn a_stand_in_is_for_development_and_on_this_computer() {
+    let here = "http://127.0.0.1:4321";
+    assert_eq!(neon_stand_in(true, Some(here)).as_deref(), Some(here));
+    assert_eq!(neon_stand_in(false, Some(here)), None, "never in a release");
+    for elsewhere in [
+        "http://127.0.0.1:4321/path",
+        "http://127.0.0.1:4321@example.com",
+        "http://127.0.0.1:0",
+        "http://127.0.0.10:4321",
+        "http://localhost:4321",
+        "https://example.com",
+        "",
+    ] {
+        assert_eq!(neon_stand_in(true, Some(elsewhere)), None, "{elsewhere}");
+    }
+    assert_eq!(neon_stand_in(true, None), None);
 }

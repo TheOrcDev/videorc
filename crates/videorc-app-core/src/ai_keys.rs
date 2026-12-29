@@ -18,7 +18,7 @@ use std::future::Future;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use videorc_protocol::ai_keys::{AiKeyKept, AiKeyProvider, AiKeysStatus};
+use videorc_protocol::ai_keys::{AiKeyKept, AiKeyPart, AiKeyProvider, AiKeysStatus};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::RpcError;
@@ -27,6 +27,35 @@ pub const STATUS: &str = "ai.keys.status";
 pub const SET: &str = "ai.keys.set";
 pub const REMOVE: &str = "ai.keys.remove";
 pub const CHECK: &str = "ai.keys.check";
+pub const CHOOSE: &str = "ai.keys.choose";
+
+/// What the engine knows now.
+pub async fn status(engine: &impl KeyEngine) -> Result<AiKeysStatus, KeyFailure> {
+    ask(engine, STATUS, Value::Null).await
+}
+
+/// Who answers for Sidekick from now on: a company, with the person's OK for
+/// it, or Videorc's cloud.
+pub async fn choose_sidekick(
+    engine: &impl KeyEngine,
+    provider: Option<AiKeyProvider>,
+) -> Result<AiKeysStatus, KeyFailure> {
+    let params = serde_json::json!({
+        "part": AiKeyPart::Sidekick,
+        "provider": provider,
+        "consented": provider.is_some(),
+    });
+    ask(engine, CHOOSE, params).await
+}
+
+/// The company the person chose for Sidekick, whether it can answer or not.
+pub fn sidekick_company(status: &AiKeysStatus) -> Option<AiKeyProvider> {
+    status
+        .choices
+        .iter()
+        .find(|choice| status.enabled && choice.part == AiKeyPart::Sidekick)
+        .map(|choice| choice.provider)
+}
 
 /// The system's key store, one entry per account name. Calls may block for as
 /// long as a keyring's password prompt: never on the main thread.
