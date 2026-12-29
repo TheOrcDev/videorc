@@ -63,6 +63,24 @@ pub struct AiKeyStatus {
     pub saved_at: String,
 }
 
+/// A part of Videorc that one choice covers: whoever answers for it answers
+/// for all of it, never half and half.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiKeyPart {
+    Sidekick,
+}
+
+/// A person's choice of their own key for a part. No choice: Videorc's cloud.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiKeyChoice {
+    pub part: AiKeyPart,
+    pub provider: AiKeyProvider,
+    /// The person agreed that this company gets what the part sends.
+    pub consented: bool,
+}
+
 /// `ai.keys.status`, and the answer of every `ai.keys.*` change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +90,8 @@ pub struct AiKeysStatus {
     /// Whether the engine keeps keys itself. When false, the app does.
     pub engine_keeps: bool,
     pub keys: Vec<AiKeyStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<AiKeyChoice>,
 }
 
 /// `ai.keys.check`: whether a saved key works, for the person to read.
@@ -120,6 +140,7 @@ mod tests {
                 kept: AiKeyKept::Session,
                 saved_at: "2026-12-28T20:00:00Z".into(),
             }],
+            choices: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&status).unwrap(),

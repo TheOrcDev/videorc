@@ -4,13 +4,19 @@
 //!
 //! Every Premium check of an AI feature asks [`who_answers`] by the feature's
 //! name, so one place decides and a feature can move to own keys alone.
-//! **No feature runs on an own key yet** ([`AiFeature::runs_on`]): until one
-//! does, every answer is the Premium check it replaced, word for word.
+//! Without a choice of their own, every answer is the Premium check it
+//! replaced, word for word.
+//!
+//! **An own key never falls back to the cloud.** Who chose their own key for
+//! a part ([`AiKeyPart`]) gets its answers from there or none, with the
+//! reason ([`WhoAnswers::OwnKeyCant`]). That holds for all of Sidekick, also
+//! for what can't run on an own key yet, and with Premium too: the chat went
+//! to the company they named, and to nobody else.
 //!
 //! Not asked here, because an own key can't change them: the phone push of
 //! the watchdog, avatars, Noise Cleanup and guests' captions.
 
-use videorc_protocol::ai_keys::AiKeyProvider;
+use videorc_protocol::ai_keys::{AiKeyPart, AiKeyProvider};
 
 use crate::protocol::{EntitlementsSnapshot, FeatureId};
 use crate::state::AppState;
@@ -61,9 +67,33 @@ impl AiFeature {
         }
     }
 
+    /// The part whose choice covers the feature. `None`: always the cloud.
+    /// Spoken markers and "look at this" listen through the captions'
+    /// speech, so they follow with those (S7).
+    fn part(self) -> Option<AiKeyPart> {
+        match self {
+            AiFeature::SidekickReadsChat
+            | AiFeature::SidekickFollowsTalk
+            | AiFeature::SidekickPosts
+            | AiFeature::VoiceCommands
+            | AiFeature::SidekickPlans
+            | AiFeature::SidekickRemembers
+            | AiFeature::WatchdogReadsChat => Some(AiKeyPart::Sidekick),
+            AiFeature::SpokenMarkers | AiFeature::PointByVoice | AiFeature::CleanCut => None,
+        }
+    }
+
     /// Whether this build can run the feature on a key from `provider`.
-    fn runs_on(self, _provider: AiKeyProvider) -> bool {
-        false
+    fn runs_on(self, provider: AiKeyProvider) -> bool {
+        self == AiFeature::SidekickReadsChat && provider == AiKeyProvider::NeonGateway
+    }
+}
+
+/// Whether a person may choose `provider` for `part`: its main feature runs
+/// there.
+pub fn part_runs_on(part: AiKeyPart, provider: AiKeyProvider) -> bool {
+    match part {
+        AiKeyPart::Sidekick => AiFeature::SidekickReadsChat.runs_on(provider),
     }
 }
 
@@ -77,9 +107,40 @@ struct OwnKeyChoice {
     consented: bool,
 }
 
+/// Why a chosen own key gives no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnKeyGap {
+    NoKey,
+    NoConsent,
+    /// The feature doesn't run on own keys yet.
+    NotYet,
+}
+
+impl OwnKeyGap {
+    fn message(self, provider: AiKeyProvider) -> String {
+        let company = provider.label();
+        match self {
+            OwnKeyGap::NoKey => {
+                format!("Sidekick is set to your own key, but there is no {company} key. Add it in Settings, AI, or choose Videorc's cloud there.")
+            }
+            OwnKeyGap::NoConsent => {
+                format!("Sidekick needs your OK to send your chat to {company}. Give it in Settings, AI.")
+            }
+            OwnKeyGap::NotYet => {
+                "This part of Sidekick doesn't work with your own key yet. To use it, choose Videorc's cloud in Settings, AI.".to_string()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WhoAnswers {
     OwnKey(AiKeyProvider),
+    /// Their own key was chosen and can't answer. Nobody else is asked.
+    OwnKeyCant {
+        gap: OwnKeyGap,
+        refusal: String,
+    },
     /// Videorc's cloud, with the plan's refusal when it refuses.
     VideorcCloud {
         refusal: Option<String>,
@@ -87,36 +148,42 @@ pub enum WhoAnswers {
 }
 
 impl WhoAnswers {
-    /// Whether the feature may run as far as the plan goes. Sign-in and
-    /// consent are the caller's own checks, in the caller's own order.
+    /// Whether the feature may run as far as this goes. Sign-in and consent
+    /// are the caller's own checks, in the caller's own order.
     pub fn plan_allows(&self) -> bool {
         self.plan_refusal().is_none()
     }
 
-    /// Why the plan refuses, in the capability's words.
+    /// Why not, in words for the person.
     pub fn plan_refusal(&self) -> Option<&str> {
         match self {
             WhoAnswers::OwnKey(_) => None,
+            WhoAnswers::OwnKeyCant { refusal, .. } => Some(refusal),
             WhoAnswers::VideorcCloud { refusal } => refusal.as_deref(),
         }
     }
 }
 
-/// The decision itself. An own key counts only with a key, a yes and a
-/// feature that can run on it; anything less is the cloud's answer, never a
-/// quiet half of both.
+/// The decision itself.
 fn decide(
     feature: AiFeature,
     choice: Option<OwnKeyChoice>,
-    runs_on: impl Fn(AiFeature, AiKeyProvider) -> bool,
     entitlements: &EntitlementsSnapshot,
 ) -> WhoAnswers {
-    if let Some(choice) = choice
-        && choice.has_key
-        && choice.consented
-        && runs_on(feature, choice.provider)
-    {
-        return WhoAnswers::OwnKey(choice.provider);
+    if let Some(choice) = choice {
+        let gap = if !feature.runs_on(choice.provider) {
+            OwnKeyGap::NotYet
+        } else if !choice.has_key {
+            OwnKeyGap::NoKey
+        } else if !choice.consented {
+            OwnKeyGap::NoConsent
+        } else {
+            return WhoAnswers::OwnKey(choice.provider);
+        };
+        return WhoAnswers::OwnKeyCant {
+            gap,
+            refusal: gap.message(choice.provider),
+        };
     }
     WhoAnswers::VideorcCloud {
         refusal: crate::entitlements::require_feature(entitlements, feature.premium_feature())
@@ -125,10 +192,14 @@ fn decide(
     }
 }
 
-/// What the person chose for `feature`. Nobody can choose yet: the choice
-/// arrives with the first feature that runs on an own key (S6).
-fn own_key_choice(_state: &AppState, _feature: AiFeature) -> Option<OwnKeyChoice> {
-    None
+/// What the person chose for `feature`. Switched off, the ring knows none.
+fn own_key_choice(state: &AppState, feature: AiFeature) -> Option<OwnKeyChoice> {
+    let (choice, has_key) = state.ai_keys.choice(feature.part()?)?;
+    Some(OwnKeyChoice {
+        provider: choice.provider,
+        has_key,
+        consented: choice.consented,
+    })
 }
 
 /// Who answers `feature` now.
@@ -142,12 +213,7 @@ pub fn who_answers_with(
     feature: AiFeature,
     entitlements: &EntitlementsSnapshot,
 ) -> WhoAnswers {
-    decide(
-        feature,
-        own_key_choice(state, feature),
-        AiFeature::runs_on,
-        entitlements,
-    )
+    decide(feature, own_key_choice(state, feature), entitlements)
 }
 
 /// The Premium checks' short form.
@@ -161,12 +227,6 @@ mod tests {
     use crate::entitlements::{basic_entitlements, premium_entitlements, require_feature};
     use crate::protocol::EntitlementSource;
 
-    const CHOICE: OwnKeyChoice = OwnKeyChoice {
-        provider: AiKeyProvider::VercelGateway,
-        has_key: true,
-        consented: true,
-    };
-
     fn snapshots() -> [EntitlementsSnapshot; 2] {
         [
             basic_entitlements(),
@@ -174,54 +234,31 @@ mod tests {
         ]
     }
 
-    /// The promise of S4: with own keys off, or on but unused, every answer
-    /// is the check that stood there before.
+    /// The promise of S4: who chose nothing keeps the check that stood there
+    /// before, word for word.
     #[test]
-    fn without_a_feature_on_own_keys_every_answer_is_the_old_premium_check() {
-        let choices = [
-            None,
-            Some(CHOICE),
-            Some(OwnKeyChoice {
-                has_key: false,
-                ..CHOICE
-            }),
-            Some(OwnKeyChoice {
-                consented: false,
-                ..CHOICE
-            }),
-        ];
+    fn without_a_choice_every_answer_is_the_old_premium_check() {
         for entitlements in snapshots() {
             for feature in AiFeature::ALL {
                 let before = require_feature(&entitlements, feature.premium_feature())
                     .map_err(|error| error.to_string());
-                for choice in choices {
-                    let now = decide(feature, choice, AiFeature::runs_on, &entitlements);
-                    assert_eq!(now.plan_allows(), before.is_ok(), "{feature:?} {choice:?}");
-                    assert_eq!(
-                        now.plan_refusal(),
-                        before.as_ref().err().map(String::as_str),
-                        "{feature:?} {choice:?}"
-                    );
-                    assert!(matches!(now, WhoAnswers::VideorcCloud { .. }));
-                }
+                let now = decide(feature, None, &entitlements);
+                assert_eq!(now.plan_allows(), before.is_ok(), "{feature:?}");
+                assert_eq!(
+                    now,
+                    WhoAnswers::VideorcCloud {
+                        refusal: before.err()
+                    },
+                    "{feature:?}"
+                );
             }
         }
     }
 
+    /// The promise of S10: a chosen own key answers or says why. The cloud is
+    /// never asked in its place, with Premium or without.
     #[test]
-    fn no_feature_of_this_build_runs_on_an_own_key() {
-        for feature in AiFeature::ALL {
-            for provider in AiKeyProvider::ALL {
-                assert!(!feature.runs_on(provider), "{feature:?} {provider:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn an_own_key_needs_a_key_a_yes_and_a_feature_that_runs_on_it() {
-        let reads_chat_on_vercel = |feature, provider| {
-            feature == AiFeature::SidekickReadsChat && provider == AiKeyProvider::VercelGateway
-        };
+    fn a_chosen_own_key_never_falls_back_to_the_cloud() {
         for entitlements in snapshots() {
             for feature in AiFeature::ALL {
                 for provider in AiKeyProvider::ALL {
@@ -232,24 +269,55 @@ mod tests {
                                 has_key,
                                 consented,
                             };
-                            let answer =
-                                decide(feature, Some(choice), reads_chat_on_vercel, &entitlements);
-                            let own =
-                                has_key && consented && reads_chat_on_vercel(feature, provider);
-                            if own {
-                                assert_eq!(answer, WhoAnswers::OwnKey(provider));
-                                assert!(answer.plan_allows(), "free, Premium or not");
-                            } else {
-                                assert_eq!(
-                                    answer,
-                                    decide(feature, None, reads_chat_on_vercel, &entitlements),
-                                    "{feature:?} {choice:?}"
-                                );
+                            let answer = decide(feature, Some(choice), &entitlements);
+                            let reads_on_neon = feature == AiFeature::SidekickReadsChat
+                                && provider == AiKeyProvider::NeonGateway;
+                            let gap = match (reads_on_neon, has_key, consented) {
+                                (false, _, _) => Some(OwnKeyGap::NotYet),
+                                (true, false, _) => Some(OwnKeyGap::NoKey),
+                                (true, true, false) => Some(OwnKeyGap::NoConsent),
+                                (true, true, true) => None,
+                            };
+                            match (&answer, gap) {
+                                (WhoAnswers::OwnKey(asked), None) => {
+                                    assert_eq!(*asked, provider);
+                                    assert!(answer.plan_allows(), "free, Premium or not");
+                                }
+                                (WhoAnswers::OwnKeyCant { gap: got, refusal }, Some(gap)) => {
+                                    assert_eq!(*got, gap);
+                                    assert!(!answer.plan_allows());
+                                    assert!(refusal.contains("Settings, AI"), "{refusal}");
+                                    assert!(!refusal.contains("Premium"), "{refusal}");
+                                }
+                                other => panic!("{feature:?} {choice:?}: {other:?}"),
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// One choice covers all of Sidekick; speech and Clean Cut aren't its.
+    #[test]
+    fn one_choice_covers_all_of_sidekick() {
+        let cloud: Vec<_> = AiFeature::ALL
+            .into_iter()
+            .filter(|feature| feature.part().is_none())
+            .collect();
+        assert_eq!(
+            cloud,
+            [
+                AiFeature::SpokenMarkers,
+                AiFeature::PointByVoice,
+                AiFeature::CleanCut
+            ]
+        );
+        for provider in AiKeyProvider::ALL {
+            assert_eq!(
+                part_runs_on(AiKeyPart::Sidekick, provider),
+                provider == AiKeyProvider::NeonGateway
+            );
         }
     }
 

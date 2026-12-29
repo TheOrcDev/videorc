@@ -30,7 +30,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::own_key_text::{NeonText, Refusal, neon_model};
 pub use videorc_protocol::ai_keys::{
-    AiKeyCheck, AiKeyCheckState, AiKeyKept, AiKeyProvider, AiKeyStatus, AiKeysStatus,
+    AiKeyCheck, AiKeyCheckState, AiKeyChoice, AiKeyKept, AiKeyPart, AiKeyProvider, AiKeyStatus,
+    AiKeysStatus,
 };
 
 /// The hidden switch. Only exactly `1` turns own keys on.
@@ -372,11 +373,15 @@ struct Held {
     saved_at: String,
 }
 
-/// The keys of this run.
+/// Where the choices are kept: a plain setting, because they hold no secret.
+pub const CHOICES_SETTING: &str = "ai_key_choices";
+
+/// The keys of this run, and what the person chose them for.
 pub struct AiKeyRing {
     enabled: bool,
     store: Option<Box<dyn KeyStore>>,
     held: Mutex<BTreeMap<AiKeyProvider, Held>>,
+    choices: Mutex<BTreeMap<AiKeyPart, AiKeyChoice>>,
 }
 
 impl AiKeyRing {
@@ -400,11 +405,104 @@ impl AiKeyRing {
             enabled,
             store,
             held: Mutex::default(),
+            choices: Mutex::default(),
         };
         if ring.enabled {
             ring.load();
         }
         ring
+    }
+
+    /// The ring with the saved choices. Switched off they aren't even read.
+    pub fn with_choices(
+        self,
+        load: impl FnOnce() -> anyhow::Result<Option<Vec<AiKeyChoice>>>,
+    ) -> Self {
+        if self.enabled {
+            let saved = load()
+                .map(Option::unwrap_or_default)
+                .unwrap_or_else(|error| {
+                    // Not knowing isn't "Videorc's cloud": the part stops and asks
+                    // the person again.
+                    tracing::warn!(error = %format!("{error:#}"), "Could not read who answers");
+                    vec![AiKeyChoice {
+                        part: AiKeyPart::Sidekick,
+                        provider: AiKeyProvider::NeonGateway,
+                        consented: false,
+                    }]
+                });
+            self.choices()
+                .extend(saved.into_iter().map(|choice| (choice.part, choice)));
+        }
+        self
+    }
+
+    fn choices(&self) -> MutexGuard<'_, BTreeMap<AiKeyPart, AiKeyChoice>> {
+        self.choices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// `ai.keys.choose`: who answers for a part from now on. No provider is
+    /// Videorc's cloud. A choice stays when its key goes, so the part stops
+    /// and says why; it never moves to the cloud by itself.
+    pub fn choose(
+        &self,
+        params: Value,
+        save: impl FnOnce(&[AiKeyChoice]) -> anyhow::Result<()>,
+    ) -> Result<AiKeysStatus, KeyError> {
+        if !self.enabled {
+            return Err(KeyError::off());
+        }
+        let ChooseParams {
+            part,
+            provider,
+            consented,
+        } = serde_json::from_value(params).map_err(|_| {
+            KeyError::new("invalid-params", "Expected { part, provider, consented }.")
+        })?;
+        let mut choices = self.choices();
+        let mut next = choices.clone();
+        match provider {
+            Some(provider) => {
+                if !crate::ai_route::part_runs_on(part, provider) {
+                    return Err(KeyError::new(
+                        "ai-key-choice-invalid",
+                        format!("Sidekick can't run on a {} key yet.", provider.label()),
+                    ));
+                }
+                next.insert(
+                    part,
+                    AiKeyChoice {
+                        part,
+                        provider,
+                        consented,
+                    },
+                );
+            }
+            None => {
+                next.remove(&part);
+            }
+        }
+        // Saved first: a choice that would be gone at the next start must not
+        // look made.
+        save(&next.values().cloned().collect::<Vec<_>>()).map_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "Could not save who answers");
+            KeyError::new(
+                "ai-key-choice-not-saved",
+                "Videorc couldn't save your choice. Try again.",
+            )
+        })?;
+        *choices = next;
+        drop(choices);
+        Ok(self.status())
+    }
+
+    /// The person's choice for `part`, and whether its key is here now.
+    pub fn choice(&self, part: AiKeyPart) -> Option<(AiKeyChoice, bool)> {
+        let choice = self.choices().get(&part).cloned()?;
+        let has_key = self.held().contains_key(&choice.provider);
+        Some((choice, has_key))
     }
 
     fn held(&self) -> MutexGuard<'_, BTreeMap<AiKeyProvider, Held>> {
@@ -465,6 +563,7 @@ impl AiKeyRing {
                     saved_at: held.saved_at.clone(),
                 })
                 .collect(),
+            choices: self.choices().values().cloned().collect(),
         }
     }
 
@@ -633,6 +732,15 @@ fn switch_is_on(value: Option<&str>) -> bool {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OnlyProvider {
     provider: AiKeyProvider,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ChooseParams {
+    part: AiKeyPart,
+    provider: Option<AiKeyProvider>,
+    #[serde(default)]
+    consented: bool,
 }
 
 fn provider_of(params: Value) -> Result<AiKeyProvider, KeyError> {

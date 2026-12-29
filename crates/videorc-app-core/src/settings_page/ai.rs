@@ -234,6 +234,7 @@ mod tests {
         AiKeysStatus {
             enabled,
             engine_keeps: false,
+            choices: Vec::new(),
             keys: keys
                 .iter()
                 .map(|(provider, kept)| AiKeyStatus {

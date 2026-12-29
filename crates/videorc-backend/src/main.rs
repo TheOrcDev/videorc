@@ -7061,6 +7061,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "discord.webhook.remove"
         | "ai.keys.set"
         | "ai.keys.remove"
+        | "ai.keys.choose"
         | "streamReport.email.set"
         | "streamReport.history.set"
         | "streamReport.email.sendLast"
@@ -14474,6 +14475,14 @@ async fn handle_text_message_with_role(
         "ai.keys.status" => ServerResponse::ok(command.id, state.ai_keys.status()),
         "ai.keys.set" => ai_keys_rpc(command.id, state.ai_keys.set(command.params)),
         "ai.keys.remove" => ai_keys_rpc(command.id, state.ai_keys.remove(command.params)),
+        "ai.keys.choose" => ai_keys_rpc(
+            command.id,
+            state.ai_keys.choose(command.params, |choices| {
+                state
+                    .database
+                    .save_setting(ai_keys::CHOICES_SETTING, &choices)
+            }),
+        ),
         "ai.keys.check" => ai_keys_rpc(command.id, state.ai_keys.check(command.params).await),
         "ai.quota.get" => match get_ai_quota().await {
             Ok(quota) => ServerResponse::ok(command.id, quota),

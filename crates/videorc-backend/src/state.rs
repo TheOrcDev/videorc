@@ -1587,6 +1587,10 @@ impl AppState {
         buddy_sprite.set_source(Box::new(
             crate::buddy_animator::BuddyAnimatorSource::for_persona(&cohost_settings.persona),
         ));
+        let ai_keys = Arc::new(
+            crate::ai_keys::AiKeyRing::from_env()
+                .with_choices(|| database.load_setting(crate::ai_keys::CHOICES_SETTING)),
+        );
         Self {
             chat_images: Arc::new(crate::chat_images::ChatImages::for_run(chat_image_dir)),
             comments_history: Arc::new(crate::comments_history::CommentsHistoryCache::default()),
@@ -1727,7 +1731,7 @@ impl AppState {
             usage_stats: Arc::default(),
             stream_report: Arc::default(),
             discord_announce: Arc::default(),
-            ai_keys: Arc::new(crate::ai_keys::AiKeyRing::from_env()),
+            ai_keys,
             warm_microphone: Arc::new(crate::warm_microphone::WarmMicrophoneSlot::default()),
             microphone_handover: Arc::default(),
             live_chat: Arc::new(tokio::sync::Mutex::new(LiveChatCoordinator::default())),
