@@ -25413,7 +25413,7 @@ mod tests {
     async fn own_key_state(session_id: &str, with_key: bool) -> AppState {
         let mut state = test_state();
         state.ai_keys = std::sync::Arc::new(crate::ai_keys::AiKeyRing::sidekick_on_neon_for_tests(
-            with_key,
+            with_key, None,
         ));
         state
             .live_chat
@@ -25549,5 +25549,70 @@ mod tests {
             assert_eq!(session.reason, Some(CohostReason::OwnKey));
             assert_eq!(session.next_attempt_at, Some(now + wait));
         }
+    }
+
+    /// The whole way of S10 with a stand-in for Neon: chat in, one question to
+    /// the person's own company, the answer in Sidekick's state.
+    #[tokio::test]
+    async fn a_whole_round_on_an_own_key() {
+        use axum::{Router, body::Bytes, extract::State, http::Uri};
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+        async fn neon(State(seen): State<Seen>, uri: Uri, body: Bytes) -> String {
+            let path = uri.path().to_string();
+            let models = path.ends_with("/models");
+            seen.lock()
+                .unwrap()
+                .push((path, String::from_utf8(body.to_vec()).unwrap()));
+            if models {
+                return serde_json::json!({ "data": [{ "id": "qwen3-next-80b-a3b-instruct" }] })
+                    .to_string();
+            }
+            let answer = serde_json::json!({
+                "questions": [{ "id": "", "text": "Which keyboard?", "messages": ["m1", "m2"],
+                                "urgent": true, "reply": "A Keychron Q1." }],
+                "answered": [], "warnings": [], "mood": "calm", "story": "A quiet start.",
+                "promises": [], "kept": [], "recap": ""
+            });
+            serde_json::json!({
+                "choices": [{ "message": { "content": answer.to_string() } }],
+                "usage": { "prompt_tokens": 900, "completion_tokens": 80 }
+            })
+            .to_string()
+        }
+        let seen = Seen::default();
+        let app = Router::new().fallback(neon).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut state = own_key_state("s-round", false).await;
+        state.ai_keys = std::sync::Arc::new(crate::ai_keys::AiKeyRing::sidekick_on_neon_for_tests(
+            true,
+            Some(base),
+        ));
+        start_cohost(&state, start_params("s-round")).await.unwrap();
+        let mut rows = messages("s-round", 0..6);
+        rows[5].platform = StreamPlatform::Youtube;
+        rows[5].id = "youtube-row".to_string();
+        rows[5].message_text = "hello from youtube".to_string();
+        note_messages(&state, &rows).await;
+        let generation = state.cohost.lock().await.generation;
+        assert!(run_scheduler_pass(&state, generation).await);
+
+        let shown = state.cohost.lock().await.snapshot();
+        assert_eq!(shown.status, CohostStatus::Listening, "{:?}", shown.detail);
+        assert_eq!(shown.questions.len(), 1);
+        assert_eq!(shown.questions[0].text, "Which keyboard?");
+        assert_eq!(shown.questions[0].suggested_reply, "A Keychron Q1.");
+        // No automatic card for a viewer's words nobody has checked.
+        assert_ne!(shown.questions[0].priority, CohostPriority::High);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the list once, then one question");
+        assert!(seen[0].0.ends_with("/models") && seen[1].0.ends_with("/chat/completions"));
+        assert!(seen[1].1.contains("What keyboard is that?"));
+        for never in ["youtube", "s-round", "viewer-0", "nt_live_"] {
+            assert!(!seen[1].1.contains(never), "{never}");
+        }
+        stop_cohost(&state).await;
     }
 }

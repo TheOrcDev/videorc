@@ -192,6 +192,11 @@ impl NeonText {
         Self::over(address, secret, true)
     }
 
+    /// A stand-in on this computer, for a development build's own tests.
+    pub fn stand_in(base: &str, secret: Arc<Secret>) -> Result<Self, Refusal> {
+        Self::over(base, secret, false)
+    }
+
     fn over(address: &str, secret: Arc<Secret>, https_only: bool) -> Result<Self, Refusal> {
         let http = reqwest::Client::builder()
             .https_only(https_only)

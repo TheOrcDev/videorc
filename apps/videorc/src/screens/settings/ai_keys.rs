@@ -613,7 +613,7 @@ impl AiKeysPage {
                         .option(Segment::new(CLOUD, copy::VIDEORC_CLOUD))
                         .option(Segment::new(offered.id(), ai::your_key(offered)))
                         .on_change(move |value, window, cx| {
-                            let provider = (value.to_string() != CLOUD).then_some(offered);
+                            let provider = (value.as_ref() != CLOUD).then_some(offered);
                             entity.update(cx, |this, cx| this.choose(provider, window, cx));
                         }),
                 ),

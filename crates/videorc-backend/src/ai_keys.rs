@@ -41,6 +41,10 @@ pub const SWITCH_ENV: &str = "VIDEORC_BYOK";
 /// on macOS and Linux does.
 const APP_KEEPS_ENV: &str = "VIDEORC_BYOK_APP_KEEPS";
 
+/// Development builds only: a stand-in for Neon on this computer, as
+/// `http://127.0.0.1:<port>`, so a lab without internet can try a whole round.
+const NEON_STAND_IN_ENV: &str = "VIDEORC_BYOK_NEON_STAND_IN";
+
 /// Longer than any provider's key, short enough for one memory page.
 const MAX_KEY_BYTES: usize = 512;
 /// Shorter than this is a slip, never a key.
@@ -387,6 +391,8 @@ pub struct AiKeyRing {
     store: Option<Box<dyn KeyStore>>,
     held: Mutex<BTreeMap<AiKeyProvider, Held>>,
     choices: Mutex<BTreeMap<AiKeyPart, AiKeyChoice>>,
+    /// See [`NEON_STAND_IN_ENV`]. Always `None` in a release build.
+    neon_stand_in: Option<String>,
 }
 
 impl AiKeyRing {
@@ -399,10 +405,15 @@ impl AiKeyRing {
         let app_keeps = std::env::var(APP_KEEPS_ENV).ok();
         let engine_keeps =
             engine_keeps(cfg!(windows), cfg!(debug_assertions), app_keeps.as_deref());
-        Self::new(
+        let mut ring = Self::new(
             enabled,
             engine_keeps.then(|| Box::new(SecretsFile) as Box<dyn KeyStore>),
-        )
+        );
+        ring.neon_stand_in = neon_stand_in(
+            cfg!(debug_assertions),
+            std::env::var(NEON_STAND_IN_ENV).ok().as_deref(),
+        );
+        ring
     }
 
     fn new(enabled: bool, store: Option<Box<dyn KeyStore>>) -> Self {
@@ -411,6 +422,7 @@ impl AiKeyRing {
             store,
             held: Mutex::default(),
             choices: Mutex::default(),
+            neon_stand_in: None,
         };
         if ring.enabled {
             ring.load();
@@ -513,8 +525,9 @@ impl AiKeyRing {
     /// A ring that is on, with Sidekick set to a Neon key; `with_key` adds
     /// an invented one.
     #[cfg(test)]
-    pub fn sidekick_on_neon_for_tests(with_key: bool) -> Self {
-        let ring = Self::new(true, None);
+    pub fn sidekick_on_neon_for_tests(with_key: bool, stand_in: Option<String>) -> Self {
+        let mut ring = Self::new(true, None);
+        ring.neon_stand_in = stand_in;
         if with_key {
             ring.set(serde_json::json!({
                 "provider": "neon-gateway",
@@ -683,12 +696,12 @@ impl AiKeyRing {
             return Err(KeyError::off());
         }
         let provider = provider_of(params)?;
-        let Some((secret, address)) = self.for_call(provider) else {
+        if self.for_call(provider).is_none() {
             return Err(KeyError::new("ai-key-missing", "Add a key first."));
-        };
-        match (provider, address) {
-            (AiKeyProvider::NeonGateway, Some(address)) => {
-                let models = match NeonText::new(&address, secret) {
+        }
+        match (provider, self.neon()) {
+            (AiKeyProvider::NeonGateway, Some((neon, _))) => {
+                let models = match neon {
                     Ok(neon) => neon.models().await,
                     Err(refusal) => Err(refusal),
                 };
@@ -711,7 +724,11 @@ impl AiKeyRing {
             .get(&AiKeyProvider::NeonGateway)
             .map(|held| held.model.clone())?;
         let (secret, address) = self.for_call(AiKeyProvider::NeonGateway)?;
-        Some((NeonText::new(&address?, secret), model))
+        let neon = match &self.neon_stand_in {
+            Some(base) => NeonText::stand_in(base, secret),
+            None => NeonText::new(&address?, secret),
+        };
+        Some((neon, model))
     }
 
     /// What a call to `provider` needs: its key, and the address when the
@@ -761,6 +778,14 @@ fn not_saved() -> KeyError {
 /// a macOS or Linux release build, whatever its environment says.
 fn engine_keeps(windows: bool, development: bool, app_keeps: Option<&str>) -> bool {
     windows || (development && app_keeps != Some("1"))
+}
+
+/// Only in a development build, and only this computer itself: a key never
+/// goes to another address than the one it belongs to.
+fn neon_stand_in(development: bool, value: Option<&str>) -> Option<String> {
+    let port = value?.strip_prefix("http://127.0.0.1:")?;
+    (development && port.parse::<u16>().is_ok_and(|port| port > 0))
+        .then(|| format!("http://127.0.0.1:{port}"))
 }
 
 fn switch_is_on(value: Option<&str>) -> bool {

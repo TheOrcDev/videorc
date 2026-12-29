@@ -554,3 +554,22 @@ fn switched_off_there_is_no_choice() {
     assert_eq!(code(refused), "ai-keys-off");
     assert!(off.choice(AiKeyPart::Sidekick).is_none() && off.status().choices.is_empty());
 }
+
+#[test]
+fn a_stand_in_is_for_development_and_on_this_computer() {
+    let here = "http://127.0.0.1:4321";
+    assert_eq!(neon_stand_in(true, Some(here)).as_deref(), Some(here));
+    assert_eq!(neon_stand_in(false, Some(here)), None, "never in a release");
+    for elsewhere in [
+        "http://127.0.0.1:4321/path",
+        "http://127.0.0.1:4321@example.com",
+        "http://127.0.0.1:0",
+        "http://127.0.0.10:4321",
+        "http://localhost:4321",
+        "https://example.com",
+        "",
+    ] {
+        assert_eq!(neon_stand_in(true, Some(elsewhere)), None, "{elsewhere}");
+    }
+    assert_eq!(neon_stand_in(true, None), None);
+}
