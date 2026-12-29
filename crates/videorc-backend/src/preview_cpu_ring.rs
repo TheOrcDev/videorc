@@ -260,6 +260,7 @@ impl PreviewCpuRingService {
             readback,
             WriterOptions {
                 viewport_scaling: default_viewport_scaling(cfg!(target_os = "linux")),
+                halve_large: cfg!(target_os = "windows"),
                 unchanged: UnchangedPictures::for_preview(held_total),
             },
         )
@@ -562,6 +563,8 @@ pub(crate) async fn handle_preview_cpu_ring_control(
 #[derive(Default)]
 struct WriterOptions {
     viewport_scaling: bool,
+    /// Halve CPU frames larger than [`HALVE_ABOVE`] (the Windows Preview).
+    halve_large: bool,
     unchanged: UnchangedPictures,
 }
 
@@ -573,6 +576,7 @@ struct Writer {
     last_store: Option<CompositorFrameStore>,
     last_frame: Option<FramePublication>,
     viewport_scaling: bool,
+    halve_large: bool,
     viewport_target: u64,
     last_viewport_change: Option<Instant>,
     resize_settle_at: Option<Instant>,
@@ -664,6 +668,17 @@ fn preview_ring_target_dimensions(
     (fit(source_width, max_width), fit(source_height, max_height))
 }
 
+/// The longest side a CPU frame keeps in the Windows Preview's ring.
+const HALVE_ABOVE: u32 = 1920;
+
+/// Half of a frame longer than [`HALVE_ABOVE`]; `None` for one that keeps its
+/// size. A 1440p or 4K program then costs the ring and the app a quarter of the
+/// bytes, as a D3D11 session's does (`preview_cpu_readback::ring_size`). 1080p
+/// keeps its full size here: it is cheap, and the sharper of the two.
+fn halved_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    (width.max(height) > HALVE_ABOVE && width.min(height) >= 2).then_some((width / 2, height / 2))
+}
+
 /// Linux zero-copy Wayland/X11 presenters pin the displayed + in-flight ring
 /// slots until the display server releases them, so Linux allocates 4 slots
 /// (displayed + in-flight + latest + writing) to guarantee 0 skipped frames.
@@ -673,8 +688,10 @@ const PREVIEW_RING_SLOTS: u32 = 4;
 const PREVIEW_RING_SLOTS: u32 = DEFAULT_SLOTS;
 
 /// Viewport-bounded CPU ring scaling and the 720p default cap are Linux-only;
-/// Windows and macOS keep full program / D3D11 read-back ring sizing without
+/// Windows and macOS keep program / D3D11 read-back ring sizing without
 /// nearest-neighbor downscaling or named-mapping churn during window resize.
+/// Windows halves a program above 1080p ([`halved_dimensions`]), whatever the
+/// window's size.
 const fn default_viewport_scaling(linux: bool) -> bool {
     linux
 }
@@ -725,6 +742,7 @@ impl Writer {
             last_store: None,
             last_frame: None,
             viewport_scaling: options.viewport_scaling,
+            halve_large: options.halve_large,
             viewport_target: 0,
             last_viewport_change: None,
             resize_settle_at: None,
@@ -962,12 +980,17 @@ impl Writer {
         } else {
             None
         };
-        let requested = preview_ring_target_dimensions(
-            source_width,
-            source_height,
-            viewport_target,
-            self.viewport_scaling,
-        );
+        let halved = (self.halve_large && can_scale)
+            .then(|| halved_dimensions(source_width, source_height))
+            .flatten();
+        let requested = halved.unwrap_or_else(|| {
+            preview_ring_target_dimensions(
+                source_width,
+                source_height,
+                viewport_target,
+                self.viewport_scaling,
+            )
+        });
         if !self.ensure_ring(requested, can_scale) {
             return;
         }
@@ -1056,6 +1079,8 @@ impl Writer {
         let dest = slot.pixels_mut();
         let written = if (width, height) == (source_width, source_height) {
             source.write_bgra(&frame, width, height, dest)
+        } else if halved == Some((width, height)) {
+            yuv420p_to_bgra_halved_into(source_width, source_height, &frame.bytes, dest)
         } else {
             let sampling = SamplingIndices::cached(
                 &mut self.sampling,
@@ -1402,6 +1427,78 @@ fn sampled_row_to_bgra(luma: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
         let g = level(luma_value + G_CB * cb + G_CR * cr);
         let r = level(luma_value + R_CR * cr);
         *pixel = (b | (g << 8) | (r << 16) | 0xFF00_0000).to_le_bytes();
+    }
+}
+
+/// Converts I420 into BGRA rows of half its width and height: a pixel is the
+/// average of a 2x2 block's luma with the one chroma sample the block has. An
+/// odd last column or row is left out. One thread, as in
+/// [`yuv420p_to_bgra_scaled_into`]; `false` when the sizes don't agree.
+fn yuv420p_to_bgra_halved_into(width: u32, height: u32, src: &[u8], dest: &mut [u8]) -> bool {
+    let (width, height) = (width as usize, height as usize);
+    let (columns, rows) = (width / 2, height / 2);
+    let chroma_width = width.div_ceil(2);
+    let chroma_len = chroma_width * height.div_ceil(2);
+    let row_bytes = columns * 4;
+    if columns == 0
+        || rows == 0
+        || src.len() < width * height + 2 * chroma_len
+        || dest.len() < rows * row_bytes
+    {
+        return false;
+    }
+    let (luma, chroma) = src.split_at(width * height);
+    let (cb_plane, cr_plane) = chroma.split_at(chroma_len);
+    let halve = luma_halver();
+    let convert = sampled_row_converter();
+    let mut averages = vec![0_u8; columns];
+    for (((luma_rows, cb), cr), out_row) in luma
+        .chunks_exact(2 * width)
+        .zip(cb_plane.chunks_exact(chroma_width))
+        .zip(cr_plane.chunks_exact(chroma_width))
+        .zip(dest.chunks_exact_mut(row_bytes))
+    {
+        let (top, bottom) = luma_rows.split_at(width);
+        halve(top, bottom, &mut averages);
+        convert(&averages, &cb[..columns], &cr[..columns], out_row);
+    }
+    true
+}
+
+/// Averages two luma rows into one of half their length.
+type LumaHalver = fn(&[u8], &[u8], &mut [u8]);
+
+fn luma_halver() -> LumaHalver {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return |top, bottom, out| {
+            // SAFETY: the CPU reported AVX2 just above.
+            unsafe { halve_luma_rows_avx2(top, bottom, out) }
+        };
+    }
+    halve_luma_rows
+}
+
+/// [`halve_luma_rows`], compiled for AVX2: the same code, so the same bytes.
+///
+/// # Safety
+/// The CPU must have AVX2 (`is_x86_feature_detected!("avx2")`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn halve_luma_rows_avx2(top: &[u8], bottom: &[u8], out: &mut [u8]) {
+    halve_luma_rows(top, bottom, out);
+}
+
+/// A pair of a row's pixels is read as one word, so the loop vectorizes.
+#[inline(always)]
+fn halve_luma_rows(top: &[u8], bottom: &[u8], out: &mut [u8]) {
+    let pairs = top.as_chunks::<2>().0.iter().zip(bottom.as_chunks::<2>().0);
+    for (out, (&top, &bottom)) in out.iter_mut().zip(pairs) {
+        let sum = |pair: [u8; 2]| {
+            let pair = u16::from_le_bytes(pair);
+            (pair & 0xFF) + (pair >> 8)
+        };
+        *out = ((sum(top) + sum(bottom) + 2) >> 2) as u8;
     }
 }
 
@@ -1803,6 +1900,115 @@ mod tests {
                 convert(luma, cb, cr, &mut out);
                 assert_eq!(out, expected, "{columns} columns");
             }
+        }
+    }
+
+    #[test]
+    fn only_a_frame_above_1080p_is_halved() {
+        for (source, halved) in [
+            ((3840, 2160), Some((1920, 1080))),
+            ((2560, 1440), Some((1280, 720))),
+            ((2160, 3840), Some((1080, 1920))),
+            ((1920, 1080), None),
+            ((1920, 1200), None),
+            ((1080, 1920), None),
+            ((640, 360), None),
+            ((4000, 1), None),
+        ] {
+            assert_eq!(halved_dimensions(source.0, source.1), halved, "{source:?}");
+        }
+    }
+
+    /// Each pixel is its 2x2 block's average luma with that block's chroma,
+    /// for noise and for lengths a vector leaves a tail of.
+    #[test]
+    fn a_halved_frame_averages_each_two_by_two_block() {
+        for (width, height) in [(2_u32, 2_u32), (14, 6), (35, 19), (1282, 722)] {
+            let (w, h) = (width as usize, height as usize);
+            let src = noise(i420_len(width, height), u64::from(width));
+            let chroma_width = w.div_ceil(2);
+            let (luma, chroma) = src.split_at(w * h);
+            let (cb, cr) = chroma.split_at(chroma_width * h.div_ceil(2));
+            let mut expected = Vec::new();
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    let at = |dx: usize, dy: usize| u32::from(luma[(2 * y + dy) * w + 2 * x + dx]);
+                    let average = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4;
+                    let block = y * chroma_width + x;
+                    let mut pixel = [0_u8; 4];
+                    yuv420p_to_bgra_row_scalar(
+                        &[average as u8],
+                        &[cb[block]],
+                        &[cr[block]],
+                        &mut pixel,
+                    );
+                    expected.extend(pixel);
+                }
+            }
+            let mut actual = vec![0_u8; (w / 2) * (h / 2) * 4];
+            assert!(yuv420p_to_bgra_halved_into(
+                width,
+                height,
+                &src,
+                &mut actual
+            ));
+            assert!(actual == expected, "{width}x{height}");
+
+            let (top, bottom) = luma[..2 * w].split_at(w);
+            let (mut plain, mut picked) = (vec![0; w / 2], vec![0; w / 2]);
+            halve_luma_rows(top, bottom, &mut plain);
+            luma_halver()(top, bottom, &mut picked);
+            assert_eq!(plain, picked, "{width}");
+        }
+        let mut dest = [7_u8; 4];
+        assert!(!yuv420p_to_bgra_halved_into(2, 2, &[0; 5], &mut dest));
+        assert!(!yuv420p_to_bgra_halved_into(4, 2, &[0; 12], &mut dest));
+        assert_eq!(dest, [7; 4]);
+    }
+
+    /// The Windows Preview's ring takes half of a 4K program and all of a
+    /// 1080p one; a playback's ring (the default options) is never halved.
+    #[test]
+    fn the_preview_ring_halves_a_program_above_1080p_and_a_playback_does_not() {
+        let _one_ring = RING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (halve_large, source, expected) in [
+            (true, (3840, 2160), (1920, 1080)),
+            (true, (1920, 1080), (1920, 1080)),
+            (false, (3840, 2160), (3840, 2160)),
+        ] {
+            let store = Arc::new(StdMutex::new(FrameStore::new(2)));
+            publish_i420(&store, 1, source.0, source.1);
+            let shared = Arc::new(Shared::default());
+            let mut writer = Writer::new(
+                shared.clone(),
+                Box::new(move || Some(store.clone())),
+                None,
+                None,
+                WriterOptions {
+                    halve_large,
+                    ..WriterOptions::default()
+                },
+            );
+            writer.tick(Instant::now());
+            let ring = shared.ring.lock().unwrap().clone().unwrap();
+            assert_eq!((ring.width, ring.height), expected);
+            let reader =
+                videorc_preview_ring::RingReader::open(&videorc_preview_ring::RingHandle {
+                    kind: videorc_preview_ring::handle_kind(&ring.handle_kind).unwrap(),
+                    name: ring.handle.clone(),
+                    bytes: ring.bytes,
+                })
+                .unwrap();
+            // `publish_i420` draws one grey, so every pixel is the same.
+            let lease = reader.lease_latest().unwrap();
+            let pixels = &lease.pixels()[..(expected.0 * expected.1 * 4) as usize];
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .all(|pixel| pixel == [130, 130, 130, 255])
+            );
         }
     }
 
@@ -2522,6 +2728,7 @@ mod tests {
                 Some(readback.clone()),
                 WriterOptions {
                     viewport_scaling: false,
+                    halve_large: false,
                     unchanged: UnchangedPictures::enabled_for_test(HeldTotal::default()),
                 },
             )
@@ -2635,6 +2842,7 @@ mod tests {
             None,
             WriterOptions {
                 viewport_scaling: false,
+                halve_large: false,
                 unchanged: UnchangedPictures::enabled_for_test(held_total.clone()),
             },
         );
