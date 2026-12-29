@@ -455,7 +455,6 @@ mod tests {
             "pixel-valley",
             "rainy-window",
             "canyon",
-            "cloudbank",
             "frost",
             "sea-villa",
             "robot-room",

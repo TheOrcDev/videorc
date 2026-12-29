@@ -14,7 +14,6 @@ import ditherAmber from '../assets/backgrounds/live-thumbs/live-dither-amber.web
 import ditherBlueprint from '../assets/backgrounds/live-thumbs/live-dither-blueprint.webp'
 import ditherClassic from '../assets/backgrounds/live-thumbs/live-dither-classic.webp'
 import canyonSandstone from '../assets/backgrounds/live-thumbs/live-canyon-sandstone.webp'
-import cloudbankStormLight from '../assets/backgrounds/live-thumbs/live-cloudbank-storm-light.webp'
 import frostBlueIce from '../assets/backgrounds/live-thumbs/live-frost-blue-ice.webp'
 import dotFieldDrumSkin from '../assets/backgrounds/live-thumbs/live-dot-field-drum-skin.webp'
 import dotFieldNightRelief from '../assets/backgrounds/live-thumbs/live-dot-field-night-relief.webp'
@@ -121,7 +120,6 @@ export const LIVE_BACKGROUND_THUMBNAILS: Readonly<Record<string, string>> = {
   'live-pixel-valley-dusk': pixelValleyDusk,
   'live-rainy-window-evening': rainyWindowEvening,
   'live-canyon-sandstone': canyonSandstone,
-  'live-cloudbank-storm-light': cloudbankStormLight,
   'live-frost-blue-ice': frostBlueIce,
   'live-sea-villa-daylight': seaVillaDaylight,
   'live-robot-room-neon': robotRoomNeon
