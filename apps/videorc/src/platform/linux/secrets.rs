@@ -83,6 +83,14 @@ fn secret_error(error: impl std::fmt::Display) -> SecretError {
     }
 }
 
+/// A locked database beside an open one, where an entry may be.
+fn one_unchecked() -> SecretError {
+    SecretError::NoStorageAccess(
+        "a locked keyring database could not be checked; unlock or close other databases and try again"
+            .to_string(),
+    )
+}
+
 fn locked() -> SecretError {
     SecretError::NoStorageAccess("the keyring is locked".to_string())
 }
@@ -95,7 +103,7 @@ fn label(account: &str) -> String {
 pub struct SecretService {
     bus: Arc<Bus>,
     /// Never opens a password window, for a start, where nobody asked: it
-    /// reads what is open and removes nothing.
+    /// reads what is open and changes nothing.
     quiet: bool,
 }
 
@@ -852,10 +860,7 @@ async fn read<B: SecretBus>(bus: B, account: String) -> Result<Option<Vec<u8>>, 
     let Some(item) = unlocked.first() else {
         return if locked_items.is_empty() {
             if account != PROBE_ACCOUNT && !opaque_locked_collections(&bus).await?.is_empty() {
-                Err(SecretError::NoStorageAccess(
-                    "a locked keyring database could not be checked; unlock or close other databases and try again"
-                        .to_string(),
-                ))
+                Err(one_unchecked())
             } else {
                 Ok(None)
             }
@@ -890,7 +895,8 @@ async fn read_quietly<B: SecretBus>(
         return if locked_items.is_empty() && opaque_locked_collections(&bus).await?.is_empty() {
             Ok(None)
         } else {
-            Err(locked())
+            // Only this entry is unknown: what is open can still be read.
+            Err(one_unchecked())
         };
     };
     let session = open_session(&bus).await?;
@@ -1022,6 +1028,9 @@ async fn remove<B: SecretBus>(bus: B, account: String) -> Result<(), SecretError
 
 impl SecretBackend for SecretService {
     fn set(&mut self, account: &str, secret: &[u8]) -> Result<(), SecretError> {
+        if self.quiet && account != PROBE_ACCOUNT {
+            return Err(locked());
+        }
         let prompts = if account == PROBE_ACCOUNT {
             0
         } else {
@@ -2488,7 +2497,11 @@ mod tests {
             if open_one {
                 keepassxc.add_collection("/org/freedesktop/secrets/collection/open", false, false);
             }
-            assert!(read_quietly(keepassxc.clone(), account()).await.is_err());
+            let refused = read_quietly(keepassxc.clone(), account())
+                .await
+                .unwrap_err();
+            // Beside an open database the look goes on with the next entry.
+            assert_eq!(refused == one_unchecked(), open_one);
             assert_eq!(asked(&keepassxc), 0);
         }
 

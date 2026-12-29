@@ -83,12 +83,15 @@ struct Keyring {
 
 #[cfg(target_os = "linux")]
 impl Keyring {
+    /// Only for a read: a save or a removal that met a locked database has
+    /// asked already.
     fn note<T>(
         &mut self,
         answer: Result<T, videorc_app_core::desktop::linux::secret_store::StoreError>,
+        read: bool,
     ) -> Result<T, String> {
         answer.map_err(|error| {
-            self.one_of_several = error.cause.contains("could not be checked");
+            self.one_of_several = read && error.cause.contains("could not be checked");
             error.cause
         })
     }
@@ -98,17 +101,17 @@ impl Keyring {
 impl KeyVault for Keyring {
     fn read(&mut self, account: &str) -> Result<Option<String>, String> {
         let answer = self.store.unseal(account);
-        self.note(answer)
+        self.note(answer, true)
     }
 
     fn write(&mut self, account: &str, value: &str) -> Result<(), String> {
         let answer = self.store.seal(account, value);
-        self.note(answer)
+        self.note(answer, false)
     }
 
     fn remove(&mut self, account: &str) -> Result<(), String> {
         let answer = self.store.forget(account);
-        self.note(answer)
+        self.note(answer, false)
     }
 
     fn shut(&self) -> bool {
