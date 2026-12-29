@@ -263,7 +263,6 @@ impl NeonText {
     }
 
     /// One strict answer: exactly `schema`, or a refusal.
-    #[cfg_attr(not(test), allow(dead_code))] // plan 285 S10 calls it.
     pub async fn answer(
         &self,
         model: &str,

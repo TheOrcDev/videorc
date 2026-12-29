@@ -154,6 +154,14 @@ impl WhoAnswers {
         self.plan_refusal().is_none()
     }
 
+    /// The company whose own key answers, when one does.
+    pub fn own_key(&self) -> Option<AiKeyProvider> {
+        match self {
+            WhoAnswers::OwnKey(provider) => Some(*provider),
+            _ => None,
+        }
+    }
+
     /// Why not, in words for the person.
     pub fn plan_refusal(&self) -> Option<&str> {
         match self {

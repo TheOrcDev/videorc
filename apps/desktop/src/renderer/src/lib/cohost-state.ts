@@ -172,7 +172,8 @@ export const COHOST_ERROR_TOAST_MESSAGES: Record<CohostReason, string> = {
   'quota-exhausted': 'Sidekick paused: daily AI quota is used up.',
   'server-unconfigured': 'Sidekick stopped: Videorc AI is unavailable right now.',
   network: 'Sidekick stopped: no connection to Videorc AI.',
-  'gateway-error': 'Sidekick stopped: Videorc AI returned an error.'
+  'gateway-error': 'Sidekick stopped: Videorc AI returned an error.',
+  'own-key': "Sidekick stopped: your own AI key can't answer."
 }
 
 /**

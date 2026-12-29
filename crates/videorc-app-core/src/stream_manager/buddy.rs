@@ -611,6 +611,7 @@ pub fn reason_label(reason: Option<&str>) -> Option<&'static str> {
         "server-unconfigured" => "Videorc AI is unavailable",
         "network" => "no connection",
         "gateway-error" => "Videorc AI error",
+        "own-key" => "your own AI key can't answer",
         _ => return None,
     })
 }

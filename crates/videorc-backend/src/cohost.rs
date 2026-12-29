@@ -24,7 +24,8 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
-use crate::ai_route::{AiFeature, plan_allows};
+use crate::ai_keys::AiKeyProvider;
+use crate::ai_route::{AiFeature, WhoAnswers, plan_allows, who_answers};
 #[allow(unused_imports)] // the tests use the motion types through `super::*`.
 pub use crate::buddy_pet::{BuddyAvatar, BuddyMotionSettings, BuddyTrigger};
 use crate::captions::{CaptionUpdateKind, CaptionsUpdate, ListenStop};
@@ -158,6 +159,12 @@ const BACKOFF_STEPS_SECS: [u64; 5] = [5, 10, 20, 40, 60];
 const QUOTA_DEFAULT_RETRY: Duration = Duration::from_secs(3600);
 /// How often a paused precondition (signed out, Basic, no consent) is re-read.
 const PRECONDITION_RECHECK: Duration = Duration::from_secs(5);
+/// Plan 285: how long Sidekick waits after an own key was refused for
+/// something only the person can change.
+const OWN_KEY_RECHECK: Duration = Duration::from_secs(5 * 60);
+const OWN_KEY_CHANGED: &str =
+    "You changed who answers for Sidekick. Turn Sidekick off and on again to use it.";
+const OWN_KEY_CANT_HEAR: &str = "Sidekick can't hear you on your own key yet.";
 const SCHEDULER_POLL: Duration = Duration::from_secs(1);
 const KNOWN_MESSAGE_IDS_CAP: usize = 5000;
 const FLAGS_CAP: usize = 50;
@@ -247,6 +254,9 @@ pub enum CohostReason {
     ServerUnconfigured,
     Network,
     GatewayError,
+    /// Plan 285: the person's own AI key can't answer now; `detail` says why
+    /// and what helps.
+    OwnKey,
 }
 
 /// When a promise reminder fires (plan 068 D8). `Unknown` is forward
@@ -1447,6 +1457,9 @@ pub enum CohostError {
     /// renderer's `liveCohostGate`.
     #[error("Sidekick requires Videorc Premium.")]
     PremiumRequired,
+    /// Plan 285: the person chose their own AI key and it can't answer.
+    #[error("{0}")]
+    OwnKey(String),
     #[error("Sidekick needs the active live chat session; sessionId did not match.")]
     SessionMismatch,
     #[error("sessionId and the question, message, promise or author id are required.")]
@@ -1477,6 +1490,7 @@ impl CohostError {
         match self {
             Self::Disabled => "cohost-disabled",
             Self::PremiumRequired => "premium-required",
+            Self::OwnKey(_) => "own-key",
             Self::SessionMismatch => "cohost-session-mismatch",
             Self::InvalidParams => "invalid-params",
             Self::NoSummary => "cohost-no-summary",
@@ -1842,6 +1856,10 @@ struct CohostSession {
     session_id: String,
     generation: u64,
     consent: bool,
+    /// Plan 285: the company whose own key answers this session, from its
+    /// start to its end. `None`: Videorc's cloud. What one of them was sent
+    /// never goes to the other.
+    own_key: Option<AiKeyProvider>,
     /// Whether Buddy hears the streamer this session (plan 068).
     listening: Option<CohostListening>,
     stream_title: Option<String>,
@@ -2854,6 +2872,7 @@ impl CohostSession {
             } else {
                 CohostStatus::Paused
             },
+            own_key: None,
             reason: (!consent).then_some(CohostReason::ConsentRequired),
             detail: None,
             questions: Vec::new(),
@@ -3116,6 +3135,11 @@ impl CohostSession {
     /// transcript. Returns how many chars were added.
     fn note_speech(&mut self, snapshot: &RecentSpeechSnapshot) -> usize {
         self.speech_version = Some(snapshot.version);
+        if self.own_key.is_some() {
+            // Plan 285: the person's OK covers their chat. Their voice needs
+            // its own, which comes with captions on an own key.
+            return 0;
+        }
         let mut added = 0;
         for final_ in &snapshot.finals {
             if self.speech_cursor.is_some_and(|cursor| final_.at <= cursor) {
@@ -3259,6 +3283,11 @@ impl CohostSession {
                     .any(|role| normalize_role(role).as_deref() == Some("owner")),
                 now,
             );
+            // Plan 285: no YouTube chat goes to an AI company on an own key,
+            // so it isn't taken in at all.
+            if self.own_key.is_some() && message.platform == StreamPlatform::Youtube {
+                continue;
+            }
             let Some(mapped) = tick_message_from_chat(message) else {
                 continue;
             };
@@ -4103,6 +4132,22 @@ impl CohostSession {
             CohostApiErrorKind::PremiumRequired | CohostApiErrorKind::ConsentRequired => {
                 self.status = CohostStatus::Paused;
                 self.next_attempt_at = Some(now + PRECONDITION_RECHECK);
+            }
+            CohostApiErrorKind::OwnKey {
+                may_pass: false, ..
+            } => {
+                self.status = CohostStatus::Paused;
+                self.next_attempt_at = Some(now + OWN_KEY_RECHECK);
+            }
+            CohostApiErrorKind::OwnKey {
+                may_pass: true,
+                again_in,
+            } => {
+                self.status = CohostStatus::Error;
+                let step = BACKOFF_STEPS_SECS[self.backoff_index.min(BACKOFF_STEPS_SECS.len() - 1)];
+                self.backoff_index = (self.backoff_index + 1).min(BACKOFF_STEPS_SECS.len() - 1);
+                let wait = Duration::from_secs(step).max(again_in.unwrap_or_default());
+                self.next_attempt_at = Some(now + wait);
             }
             _ => {
                 self.status = CohostStatus::Error;
@@ -6944,6 +6989,26 @@ impl CohostEngine {
             .is_some_and(|session| session.session_id == session_id)
     }
 
+    /// Whose own key answers the running session (plan 285).
+    fn session_own_key(&self) -> Option<AiKeyProvider> {
+        self.session.as_ref().and_then(|session| session.own_key)
+    }
+
+    /// The own key can't answer, or isn't who this session started with: it
+    /// waits and asks nobody. `None` when the session is gone, else whether
+    /// what a state shows changed.
+    fn pause_for_own_key(&mut self, generation: u64, why: &str, now: Instant) -> Option<bool> {
+        let session = self.session.as_mut()?;
+        if session.generation != generation {
+            return None;
+        }
+        let detail = Some(CohostErrorDetail::new("own-key", why, None));
+        let same = session.reason == Some(CohostReason::OwnKey) && session.detail == detail;
+        let changed = session.pause(CohostReason::OwnKey, now) || !same;
+        session.detail = detail;
+        Some(changed)
+    }
+
     /// Consent changes retire cloud work, not the chat session or its history.
     /// Return the replacement scheduler generation only when consent changed,
     /// with the voice removal its closed card was waiting on: the caller
@@ -7695,6 +7760,7 @@ impl CohostEngine {
         let settings = self.settings.clone();
         let session = self.session.as_mut()?;
         if session.generation != generation
+            || session.own_key.is_some()
             || session.status != CohostStatus::Listening
             || !session.consent
             || !session.speaks_v4()
@@ -10252,7 +10318,11 @@ pub async fn act_typed(
     if sentence.chars().count() > act::MAX_SENTENCE_CHARS {
         return answer(CohostActStatus::Refused, act::TOO_LONG);
     }
-    let premium = plan_allows(state, AiFeature::SidekickPlans);
+    let who = who_answers(state, AiFeature::SidekickPlans);
+    if let WhoAnswers::OwnKeyCant { refusal, .. } = &who {
+        return answer(CohostActStatus::Unavailable, refusal);
+    }
+    let premium = who.plan_allows();
     let voice_enabled = crate::service_flags::buddy_voice_commands_enabled(state);
     if let Some((status, message)) = act::typed_gate(
         premium,
@@ -10972,8 +11042,12 @@ async fn record_listening(state: &AppState, session_id: &str, listening: CohostL
 /// Start the listen intent for a running session when the setting and the
 /// per-session consent both allow it (plan 068 D2). Never fails the session.
 async fn start_listen_if_wanted(state: &AppState, session_id: &str, consent: bool, listen: bool) {
+    let on_own_key = state.cohost.lock().await.session_own_key().is_some();
     let listening = if !listen {
         CohostListening::off()
+    } else if on_own_key {
+        // Listening is Videorc's cloud: never beside an own key.
+        CohostListening::blocked("own-key", OWN_KEY_CANT_HEAR)
     } else if !consent {
         CohostListening::blocked(
             "consent-required",
@@ -11087,8 +11161,10 @@ pub async fn start_cohost(
     state: &AppState,
     params: CohostStartParams,
 ) -> Result<CohostState, CohostError> {
-    let premium = plan_allows(state, AiFeature::SidekickReadsChat);
-    start_cohost_if_entitled(state, params, premium).await
+    match who_answers(state, AiFeature::SidekickReadsChat) {
+        WhoAnswers::OwnKeyCant { refusal, .. } => Err(CohostError::OwnKey(refusal)),
+        who => start_cohost_if_entitled(state, params, who.plan_allows()).await,
+    }
 }
 
 /// Plan 140 S1: Buddy is Premium only, in the backend too. The renderer gate
@@ -11127,10 +11203,13 @@ where
     if session_id.is_empty() {
         return Err(CohostError::InvalidParams);
     }
-    let consent = params.consent_to_process_chat;
-    if !consent {
+    if !params.consent_to_process_chat {
         crate::captions::retire_marker_voice(state).await;
     }
+    // Plan 285: an own key has its own OK, given for that company, in place
+    // of the one for Videorc's cloud.
+    let own_key = who_answers(state, AiFeature::SidekickReadsChat).own_key();
+    let consent = own_key.is_some() || params.consent_to_process_chat;
     // Chat replacement/retirement and co-host admission are one session
     // lifecycle transaction. Keep this fence from validation through the
     // authoritative state publication, but never hold the chat coordinator
@@ -11151,7 +11230,7 @@ where
     if !engine.settings.enabled {
         return Err(CohostError::Disabled);
     }
-    if engine.is_running_for(&session_id) {
+    if engine.is_running_for(&session_id) && engine.session_own_key() == own_key {
         let Some(ConsentUpdate {
             generation,
             abandoned_removal,
@@ -11186,7 +11265,7 @@ where
     let replaced = engine.stop_session();
     let generation = engine.start_session(
         session_id.clone(),
-        params.consent_to_process_chat,
+        consent,
         params
             .stream_title
             .map(|title| title.trim().to_string())
@@ -11195,7 +11274,11 @@ where
     );
     // Plan 225 D10: the memory pass after this stream needs the consent
     // this session was started with.
-    crate::community_service::note_cohost_consent(state, &session_id, consent);
+    // The memory pass is the cloud's, so an own key's OK doesn't count there.
+    crate::community_service::note_cohost_consent(state, &session_id, consent && own_key.is_none());
+    if let Some(session) = engine.session.as_mut() {
+        session.own_key = own_key;
+    }
     engine.scheduler = Some(spawn_scheduler(state.clone(), generation));
     engine.spotlight_scheduler = Some(spawn_spotlight_scheduler(state.clone(), generation));
     let listen = engine.settings.listen;
@@ -11221,6 +11304,19 @@ where
     Ok(snapshot)
 }
 
+/// After `ai.keys.choose`: a session that began with somebody else ends, so
+/// what it gathered for one never reaches the other.
+pub async fn stop_cohost_if_choice_changed(state: &AppState) {
+    let own_key = who_answers(state, AiFeature::SidekickReadsChat).own_key();
+    let changed = {
+        let engine = state.cohost.lock().await;
+        engine.session.is_some() && engine.session_own_key() != own_key
+    };
+    if changed {
+        stop_cohost(state).await;
+    }
+}
+
 pub async fn stop_cohost(state: &AppState) -> CohostState {
     let lifecycle_delivery = state.live_chat_persistence.begin_delivery().await;
     stop_cohost_under_lifecycle_fence(
@@ -11240,16 +11336,27 @@ pub async fn stop_cohost(state: &AppState) -> CohostState {
 /// tell the streamer in one line. A signed-out account has no Premium either;
 /// its reason says so instead. Returns whether a session was stopped.
 pub(crate) async fn stop_cohost_if_premium_lapsed(state: &AppState) -> bool {
-    if plan_allows(state, AiFeature::SidekickReadsChat) {
+    let sidekick = plan_allows(state, AiFeature::SidekickReadsChat);
+    // Plan 285: Sidekick on an own key goes on without Premium. What listens
+    // through Videorc's cloud doesn't, so it is asked for by itself.
+    if sidekick && plan_allows(state, AiFeature::SpokenMarkers) {
         return false;
     }
     crate::captions::retire_marker_voice(state).await;
-    if state.cohost.lock().await.session.is_none() {
+    let nobody_listens = {
+        let engine = state.cohost.lock().await;
+        engine.session.is_none() || engine.session_own_key().is_some()
+    };
+    if nobody_listens {
         crate::captions::stop_listen(state).await;
     }
     // Plan 274 (Neon review, #3278): saying "look at this" is Premium too;
     // Point lets go of the stream and says why.
     crate::captions::sync_listen_for_point(state).await;
+    if sidekick || state.cohost.lock().await.session_own_key().is_some() {
+        // On an own key the plan isn't what stops it; its own pass says why.
+        return false;
+    }
     let reason = if crate::account::stored_session_token().is_some() {
         CohostReason::PremiumRequired
     } else {
@@ -11879,7 +11986,9 @@ fn spawn_scheduler(state: AppState, generation: u64) -> JoinHandle<()> {
 /// One scheduler pass. Returns false when the scheduler must exit.
 async fn run_scheduler_pass(state: &AppState, generation: u64) -> bool {
     let token = crate::account::stored_session_token();
-    let premium = plan_allows(state, AiFeature::SidekickReadsChat);
+    let who = who_answers(state, AiFeature::SidekickReadsChat);
+    let own_key = who.own_key();
+    let premium = who.plan_allows();
     let lifecycle_delivery = state.live_chat_persistence.begin_delivery().await;
     // Automatic on-stream cards: read the overlay first (its own lock, never
     // nested with the engine's), then let the engine decide. The Voice
@@ -11967,7 +12076,7 @@ async fn run_scheduler_pass(state: &AppState, generation: u64) -> bool {
     let bubble_visible = crate::buddy_overlay::buddy_visible(state);
     let banter = state.cohost.lock().await.prepare_banter(
         generation,
-        token.is_some() && premium,
+        token.is_some() && premium && plan_allows(state, AiFeature::SidekickPosts),
         bubble_visible,
         voice,
         Instant::now(),
@@ -11991,9 +12100,37 @@ async fn run_scheduler_pass(state: &AppState, generation: u64) -> bool {
         apply_auto_chat_pass(state, pass, Some(&lifecycle_delivery)).await;
         return true;
     }
+    // Plan 285: an own key that can't answer, or a choice made since this
+    // session began, sends nothing to anybody.
+    let paused = {
+        let mut engine = state.cohost.lock().await;
+        let why = match &who {
+            WhoAnswers::OwnKeyCant { refusal, .. } => Some(refusal.as_str()),
+            _ if engine.session_own_key() != own_key => Some(OWN_KEY_CHANGED),
+            _ => None,
+        };
+        why.map(|why| {
+            let changed = engine.pause_for_own_key(generation, why, Instant::now());
+            (changed, engine.snapshot())
+        })
+    };
+    if let Some((changed, snapshot)) = paused {
+        let Some(changed) = changed else {
+            return false;
+        };
+        if changed {
+            emit_state(state, &snapshot, &lifecycle_delivery);
+        }
+        return true;
+    }
     let prepared = {
         let mut engine = state.cohost.lock().await;
-        let prepared = engine.prepare_tick(generation, token.is_some(), premium, Instant::now());
+        let prepared = engine.prepare_tick(
+            generation,
+            token.is_some() || own_key.is_some(),
+            premium,
+            Instant::now(),
+        );
         match prepared {
             // The snapshot taken here carries tick_in_flight=true and the
             // drained delta; emitting it below is the "thinking..." signal.
@@ -12021,14 +12158,18 @@ async fn run_scheduler_pass(state: &AppState, generation: u64) -> bool {
     // both edges reach the renderer (this emit, and the post-tick emit below).
     emit_state(state, &in_flight_snapshot, &lifecycle_delivery);
     drop(lifecycle_delivery);
-    let Some(token) = token else {
-        return true;
-    };
     let dropped = prepared.request.dropped_messages;
     let message_count = prepared.request.messages.len();
-    let result = match VideorcApiClient::new() {
-        Ok(client) => client.post_cohost_tick(&token, &prepared.request).await,
-        Err(error) => Err(CohostApiError::network(error.to_string())),
+    let result = if let Some(provider) = own_key {
+        crate::own_key_sidekick::answer_tick(&state.ai_keys, provider, &prepared.request).await
+    } else {
+        let Some(token) = token else {
+            return true;
+        };
+        match VideorcApiClient::new() {
+            Ok(client) => client.post_cohost_tick(&token, &prepared.request).await,
+            Err(error) => Err(CohostApiError::network(error.to_string())),
+        }
     };
     let log = match &result {
         Ok(response) => Some((

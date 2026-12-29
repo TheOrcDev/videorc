@@ -8179,6 +8179,7 @@ export type CohostReason =
   | 'server-unconfigured'
   | 'network'
   | 'gateway-error'
+  | 'own-key'
 export type CohostPriority = 'high' | 'normal' | 'low'
 export type CohostMood = 'hype' | 'calm' | 'tense' | 'mixed'
 /**

@@ -367,6 +367,8 @@ impl KeyStore for SecretsFile {
 // ---------------------------------------------------------------------------
 
 struct Held {
+    /// The model this account answered with last. A new key asks anew.
+    model: Arc<Mutex<Option<&'static str>>>,
     secret: Arc<Secret>,
     address: Option<String>,
     kept: AiKeyKept,
@@ -541,6 +543,7 @@ impl AiKeyRing {
             self.held().insert(
                 provider,
                 Held {
+                    model: Arc::default(),
                     secret: Arc::new(Secret::new(key)),
                     address,
                     kept: AiKeyKept::Engine,
@@ -611,6 +614,7 @@ impl AiKeyRing {
         held.insert(
             provider,
             Held {
+                model: Arc::default(),
                 secret: Arc::new(Secret::new(key)),
                 address,
                 kept,
@@ -673,6 +677,16 @@ impl AiKeyRing {
                 message: "Key saved. Videorc will know when you use it.".to_string(),
             }),
         }
+    }
+
+    /// Neon's client for the saved key, and the model it settled on.
+    pub fn neon(&self) -> Option<(Result<NeonText, Refusal>, Arc<Mutex<Option<&'static str>>>)> {
+        let model = self
+            .held()
+            .get(&AiKeyProvider::NeonGateway)
+            .map(|held| held.model.clone())?;
+        let (secret, address) = self.for_call(AiKeyProvider::NeonGateway)?;
+        Some((NeonText::new(&address?, secret), model))
     }
 
     /// What a call to `provider` needs: its key, and the address when the

@@ -15,18 +15,28 @@
 //!   has checked here that it is fit to be seen.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::ai_keys::{AiKeyProvider, AiKeyRing};
 use crate::cohost::{
-    CohostFlagKind, CohostFlagSeverity, CohostMood, CohostPriority, CohostPromiseTriggerKind,
-    CohostTone,
+    CohostErrorDetail, CohostFlagKind, CohostFlagSeverity, CohostMood, CohostPriority,
+    CohostPromiseTriggerKind, CohostTone,
 };
+use crate::own_key_text::{Limits, Refusal, neon_model};
 use crate::streaming::StreamPlatform;
 use crate::videorc_api::{
-    CohostTickFlag, CohostTickMessage, CohostTickPromise, CohostTickPromiseTrigger,
-    CohostTickQuestion, CohostTickRequest, CohostTickResponse,
+    CohostApiError, CohostApiErrorKind, CohostTickFlag, CohostTickMessage, CohostTickPromise,
+    CohostTickPromiseTrigger, CohostTickQuestion, CohostTickRequest, CohostTickResponse,
+};
+
+/// One tick may take this long and write this much. The plan asks for nine
+/// seconds at most; a longer answer than this is no answer.
+const LIMITS: Limits = Limits {
+    max_tokens: 3000,
+    timeout: Duration::from_secs(9),
 };
 
 pub const INSTRUCTIONS: &str = include_str!("own_key_sidekick/instructions.md");
@@ -132,6 +142,83 @@ pub fn ask(request: &CohostTickRequest) -> Option<Ask<'_>> {
             .collect(),
         prompt_version: request.prompt_version,
     })
+}
+
+/// One tick answered by the person's own company: one request, and nobody
+/// else is ever asked.
+pub async fn answer_tick(
+    ring: &AiKeyRing,
+    provider: AiKeyProvider,
+    request: &CohostTickRequest,
+) -> Result<CohostTickResponse, CohostApiError> {
+    // The person's OK is for their chat. The session takes no speech in on an
+    // own key; this is the last guard.
+    let request = CohostTickRequest {
+        transcript: None,
+        ..request.clone()
+    };
+    let Some(ask) = ask(&request) else {
+        return serde_json::from_value(json!({
+            "promptVersion": request.prompt_version,
+            "keepQuestions": true,
+        }))
+        .map_err(|_| failure(Refusal::Unreadable));
+    };
+    let answer = match provider {
+        AiKeyProvider::NeonGateway => on_neon(ring, &ask).await,
+        AiKeyProvider::VercelGateway | AiKeyProvider::Deepgram => Err(Refusal::NoRight),
+    };
+    answer
+        .and_then(|json| ask.read(json).ok_or(Refusal::Unreadable))
+        .map_err(failure)
+}
+
+async fn on_neon(ring: &AiKeyRing, ask: &Ask<'_>) -> Result<Value, Refusal> {
+    // Removed a moment ago: the next pass says so.
+    let (neon, settled) = ring.neon().ok_or(Refusal::WrongKey)?;
+    let neon = neon?;
+    let settle = |model| {
+        *settled
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = model;
+    };
+    let known = *settled
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let model = match known {
+        Some(model) => model,
+        None => {
+            let model = neon_model(&neon.models().await?)?;
+            settle(Some(model));
+            model
+        }
+    };
+    match neon
+        .answer(model, INSTRUCTIONS, &ask.input, &schema(), LIMITS)
+        .await
+    {
+        Ok(answer) => Ok(answer.json),
+        Err(refusal) => {
+            if matches!(refusal, Refusal::UnknownModel | Refusal::BillingAddress) {
+                // The account's list changed: read it again next time.
+                settle(None);
+            }
+            Err(refusal)
+        }
+    }
+}
+
+fn failure(refusal: Refusal) -> CohostApiError {
+    CohostApiError {
+        kind: CohostApiErrorKind::OwnKey {
+            may_pass: refusal.may_pass(),
+            again_in: match refusal {
+                Refusal::TooFast(wait) => wait,
+                _ => None,
+            },
+        },
+        detail: CohostErrorDetail::new(refusal.code(), refusal.neon_message(), None),
+    }
 }
 
 /// The strict form of the answer.

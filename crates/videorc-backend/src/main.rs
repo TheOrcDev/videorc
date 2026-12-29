@@ -14475,14 +14475,17 @@ async fn handle_text_message_with_role(
         "ai.keys.status" => ServerResponse::ok(command.id, state.ai_keys.status()),
         "ai.keys.set" => ai_keys_rpc(command.id, state.ai_keys.set(command.params)),
         "ai.keys.remove" => ai_keys_rpc(command.id, state.ai_keys.remove(command.params)),
-        "ai.keys.choose" => ai_keys_rpc(
-            command.id,
-            state.ai_keys.choose(command.params, |choices| {
+        "ai.keys.choose" => {
+            let chosen = state.ai_keys.choose(command.params, |choices| {
                 state
                     .database
                     .save_setting(ai_keys::CHOICES_SETTING, &choices)
-            }),
-        ),
+            });
+            if chosen.is_ok() {
+                cohost::stop_cohost_if_choice_changed(state).await;
+            }
+            ai_keys_rpc(command.id, chosen)
+        }
         "ai.keys.check" => ai_keys_rpc(command.id, state.ai_keys.check(command.params).await),
         "ai.quota.get" => match get_ai_quota().await {
             Ok(quota) => ServerResponse::ok(command.id, quota),

@@ -5849,7 +5849,8 @@ const cohostStateSchema = objectSchema(
         'quota-exhausted',
         'server-unconfigured',
         'network',
-        'gateway-error'
+        'gateway-error',
+        'own-key'
       ])
     ),
     // Optional on the wire: a backend from before `detail` existed omits it.
