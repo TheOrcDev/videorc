@@ -298,6 +298,7 @@ fn admin_only_method(method: &str) -> bool {
                 | "ai.keys.set"
                 | "ai.keys.remove"
                 | "ai.keys.check"
+                | "ai.keys.choose"
         )
 }
 

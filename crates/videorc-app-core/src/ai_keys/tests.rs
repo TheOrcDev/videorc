@@ -105,6 +105,7 @@ impl Engine {
         AiKeysStatus {
             enabled: self.enabled,
             engine_keeps: self.keeps,
+            choices: Vec::new(),
             keys: self
                 .held
                 .lock()

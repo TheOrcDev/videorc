@@ -1620,6 +1620,12 @@ pub enum CohostApiErrorKind {
     Network,
     /// 200 with a body that does not match the contract.
     MalformedResponse,
+    /// Plan 285: a person's own AI key gave no answer. `may_pass`: it can
+    /// work later without their help.
+    OwnKey {
+        may_pass: bool,
+        again_in: Option<std::time::Duration>,
+    },
 }
 
 /// Detail codes the desktop assigns itself when no server envelope exists.
@@ -1640,6 +1646,7 @@ impl CohostApiError {
             | CohostApiErrorKind::GatewayError
             | CohostApiErrorKind::MalformedResponse => CohostReason::GatewayError,
             CohostApiErrorKind::Network => CohostReason::Network,
+            CohostApiErrorKind::OwnKey { .. } => CohostReason::OwnKey,
         }
     }
 

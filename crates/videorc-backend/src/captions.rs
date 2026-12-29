@@ -3982,6 +3982,11 @@ pub(crate) async fn retire_buddy_speech(state: &AppState) {
     coordinator.speech_started_at = None;
 }
 
+#[cfg(test)]
+pub(crate) async fn buddy_speech_admitted_for_tests(state: &AppState) -> bool {
+    state.captions.lock().await.speech_admitted
+}
+
 pub(crate) async fn grant_buddy_speech(state: &AppState) {
     if state.process_shutdown_requested() {
         return;
