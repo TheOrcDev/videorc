@@ -105,8 +105,11 @@ pub fn live_section_description() -> String {
 
 /// `CohostListenField` (`components/cohost-settings-section.tsx`).
 pub const LISTEN_LABEL: &str = "Sidekick hears you while you're live";
-/// Plan 285: above what only Videorc's cloud can do, on an own key.
-pub const NOT_ON_OWN_KEY: &str = "This doesn't work on your own key yet. On your own key, Sidekick reads chat, sorts questions and drafts replies. For the rest, choose Videorc's cloud in Settings, AI.";
+/// Plan 285: above the Chat tab on an own key. Reply tone and flag
+/// sensitivity do work there, so it never says that nothing does.
+pub const CHAT_ON_OWN_KEY: &str = "On your own key, Sidekick reads chat, sorts questions and drafts replies. The rest of this page doesn't work there yet. For all of it, choose Videorc's cloud in Settings, AI.";
+/// Above the Voice tab on an own key.
+pub const VOICE_ON_OWN_KEY: &str = "Voice commands don't work on your own key yet. To use them, choose Videorc's cloud in Settings, AI.";
 /// Plan 285: the card while Sidekick runs on the person's own key.
 pub const LISTEN_NOT_ON_OWN_KEY: &str = "Not on your own key yet. Sidekick reads your chat, but not YouTube's, and it can't hear you, remember people or post by itself. You choose who answers in Settings, AI.";
 

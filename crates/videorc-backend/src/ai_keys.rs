@@ -717,6 +717,24 @@ impl AiKeyRing {
         }
     }
 
+    /// What the support file must never hold, for its last pass by exact
+    /// match: every saved key, whatever its shape, and a person's own gateway
+    /// address, because it names their account. Nothing while switched off.
+    pub fn known_secrets(&self) -> Vec<String> {
+        self.held()
+            .values()
+            .flat_map(|held| {
+                let address = held
+                    .address
+                    .as_deref()
+                    .and_then(|address| address.strip_prefix("https://"))
+                    .map(str::to_string);
+                [Some(held.secret.expose().to_string()), address]
+            })
+            .flatten()
+            .collect()
+    }
+
     /// Neon's client for the saved key, and the model it settled on.
     pub fn neon(&self) -> Option<(Result<NeonText, Refusal>, SettledModel)> {
         let model = self
