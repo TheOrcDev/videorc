@@ -5,6 +5,7 @@
 pub mod camera_extension;
 pub mod contrast;
 pub mod front_app;
+pub mod keychain;
 pub mod menu_inspect;
 pub mod speech;
 pub mod spelling;

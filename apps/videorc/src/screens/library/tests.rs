@@ -606,6 +606,90 @@ fn a_recording_that_never_came_does_not_scroll_the_list_later(cx: &mut TestAppCo
     assert_eq!(ask(window, Some("not-here")).as_deref(), Some("not-here"));
 }
 
+/// A taller window ends the list higher up, which moves a list that stood at
+/// its end: that is not the user going on to something else.
+#[gpui::test]
+fn a_taller_window_keeps_waiting_for_the_recording(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (page, window) = library(&runtime, recordings(200), cx);
+    let size = |height: f32| gpui::size(gpui::px(1000.), gpui::px(height));
+    window.simulate_resize(size(600.));
+    settle(window);
+    page.update(window, |page, cx| {
+        page.scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    settle(window);
+    window.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.focus_session(Some("rec-new"), window, cx)
+        })
+    });
+    settle(window);
+    let stood = page.read_with(window, |page, _| page.scroll.offset().y);
+    window.simulate_resize(size(900.));
+    settle(window);
+    page.update(window, |page, cx| {
+        assert!(page.scroll.offset().y > stood, "the list was moved");
+        assert_eq!(page.show_row.as_deref(), Some("rec-new"));
+        let sessions = &mut page.test_data.as_mut().unwrap().sessions;
+        let mut new = sessions[0].clone();
+        new.id = "rec-new".into();
+        sessions.insert(0, new);
+        cx.notify();
+    });
+    settle(window);
+    let came = window
+        .debug_bounds("session-rec-new")
+        .expect("the row is drawn");
+    page.read_with(window, |page, _| {
+        let view = page.scroll.bounds();
+        assert!(
+            came.top() >= view.top() && came.bottom() <= view.bottom(),
+            "{came:?} is not in {view:?}"
+        );
+        assert_eq!(page.show_row, None);
+    });
+}
+
+/// An import is shown in the whole list: the search goes, from the field too.
+#[gpui::test]
+fn an_import_empties_the_search_field(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (page, window) = library(&runtime, recordings(200), cx);
+    window.update(|window, cx| {
+        page.update(cx, |page, cx| {
+            page.search.update(cx, |input, cx| input.focus(window, cx));
+        });
+    });
+    window.simulate_input("update 7");
+    settle(window);
+    let handle = window.update(|window, _| window.window_handle());
+    page.update(window, |page, cx| {
+        assert_eq!(page.ui.query, "update 7");
+        page.show_imported("rec-120".into(), handle, cx);
+        cx.notify();
+    });
+    settle(window);
+    page.read_with(window, |page, cx| {
+        assert_eq!(page.ui.query, "");
+        assert_eq!(page.search.read(cx).value().to_string(), "");
+    });
+    // The row is the selected one, which is drawn out of view too.
+    let imported = row(window, 120).expect("the row is drawn");
+    page.read_with(window, |page, _| {
+        let view = page.scroll.bounds();
+        assert!(
+            imported.top() >= view.top() && imported.bottom() <= view.bottom(),
+            "{imported:?} is not in {view:?}"
+        );
+    });
+}
+
 /// Space on the row at the foot of the view brings in the selection bar, which
 /// takes its height from the list: the row comes up with it.
 #[gpui::test]
@@ -740,6 +824,83 @@ fn a_notice_never_lies_over_load_more(cx: &mut TestAppContext) {
         assert!(
             button.x + button.width + 7. < f64::from(notice.left()),
             "at {width} px: {button:?} under {notice:?}"
+        );
+    }
+}
+
+/// A recording that downloads from the website: its status, its button and
+/// its menu item name the site that opens, also while `videorc.com` can't be
+/// reached (W111).
+#[gpui::test]
+fn a_cloud_recordings_labels_name_the_site_that_opens(cx: &mut TestAppContext) {
+    use crate::test_backend::{a11y_tree, install_accounts, press, reaches, sites_named};
+    use videorc_protocol::web_hosts::WEB_ORIGINS;
+
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let (backend, studio) = crate::test_backend::studio_alone();
+    let accounts = install_accounts(&runtime, &backend, &studio, cx);
+    let (page, window) = library(&runtime, LibraryData::default(), cx);
+    let now = chrono::Utc::now();
+    let recording = serde_json::from_value(json!({
+        "id": "node-1",
+        "showId": "show-1",
+        "orientation": "h",
+        "startedAt": (now - chrono::Duration::hours(2)).to_rfc3339(),
+        "expiresAt": (now + chrono::Duration::days(5)).to_rfc3339(),
+        "seconds": 600,
+        "bytes": 1_000_000,
+        "format": "mp4"
+    }))
+    .unwrap();
+    page.update(window, |page, _| {
+        page.cloud_shown = true;
+        page.cloud_signed_in = Some(true);
+        page.cloud.refreshed(&[recording]);
+    });
+    // There and back: the labels follow the site, whichever was first.
+    let first = "https://videorc.com/account#cloud-recordings";
+    let second = "https://www.videorc.app/account#cloud-recordings";
+    for (origin, address) in [
+        (WEB_ORIGINS[0], first),
+        (WEB_ORIGINS[1], second),
+        (WEB_ORIGINS[0], first),
+    ] {
+        reaches(&accounts, origin);
+        let site = origin.strip_prefix("https://www.").unwrap();
+        let open = format!("Open on {site}");
+        let named = sites_named(window);
+        assert!(named.contains(&open), "{named:?}");
+        assert!(
+            named
+                .iter()
+                .any(|text| text.ends_with(&format!("· On {site}"))),
+            "{named:?}"
+        );
+        assert!(named.iter().all(|text| text.contains(site)), "{named:?}");
+        let page_on_site = Some(address.to_string());
+        press(window, "button", &open);
+        assert_eq!(window.opened_url(), page_on_site);
+
+        window.update(|_, cx| cx.open_url("about:blank"));
+        press(
+            window,
+            "button",
+            videorc_app_core::library::cloud::ROW_MENU_LABEL,
+        );
+        settle(window);
+        let named = sites_named(window);
+        assert!(named.iter().all(|text| text.contains(site)), "{named:?}");
+        press(window, "menu-item", &open);
+        assert_eq!(window.opened_url(), page_on_site);
+        settle(window);
+        assert!(
+            a11y_tree(window)
+                .walk()
+                .iter()
+                .all(|node| node.role != "menu-item"),
+            "the menu closed"
         );
     }
 }

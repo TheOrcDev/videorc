@@ -11,7 +11,9 @@
 //!    has passed since the download, and that it is newer than the app in
 //!    place (which may have been replaced since);
 //! 4. swaps it in ([`crate::macos_install::swap_bundle`]);
-//! 5. opens the app again when the streamer asked for a restart: the new
+//! 5. leaves the reason for the next launch when the update was not
+//!    installed ([`crate::kept`]);
+//! 6. opens the app again when the streamer asked for a restart: the new
 //!    one, or the old one when the update could not be installed, on the
 //!    data folder the app ran on.
 //!
@@ -26,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::kept::{KeptBecause, mac_record};
 use crate::macos_install::{
     LocationRefusal, SwapFailure, Swapped, UnpackFailure, bundle_version, install_location_refusal,
     stage_beside, swap_bundle, versions_agree,
@@ -242,6 +245,9 @@ pub trait ApplySystem {
     fn swap(&mut self, installed: &Path, staged: &Path) -> Result<Swapped, SwapFailure> {
         swap_bundle(installed, staged)
     }
+    /// Keeps why `version` was not installed for the version that stays,
+    /// which says it at its next launch.
+    fn keep_reason(&mut self, version: &str, because: KeptBecause);
     /// Opens the app, on `profile` when there is one. `false` when it could
     /// not be opened.
     fn open(&mut self, bundle: &Path, profile: Option<&Path>) -> bool;
@@ -252,14 +258,17 @@ pub struct MacSystem {
     pub identity: SigningIdentity,
     pub exit_timeout: Duration,
     pub exit_poll: Duration,
+    /// Where the reason goes; `None` keeps none.
+    pub reason_file: Option<PathBuf>,
 }
 
 impl MacSystem {
-    pub fn new(identity: SigningIdentity) -> Self {
+    pub fn new(identity: SigningIdentity, reason_file: Option<PathBuf>) -> Self {
         Self {
             identity,
             exit_timeout: APP_EXIT_TIMEOUT,
             exit_poll: APP_EXIT_POLL,
+            reason_file,
         }
     }
 }
@@ -271,6 +280,13 @@ impl ApplySystem for MacSystem {
 
     fn verify(&mut self, bundle: &Path) -> Result<(), SignatureFailure> {
         verify_videorc_bundle(bundle, &self.identity)
+    }
+
+    fn keep_reason(&mut self, version: &str, because: KeptBecause) {
+        if let (Some(file), Some(record)) = (&self.reason_file, mac_record(version, because)) {
+            // The app reads a broken file as nothing to say.
+            let _ = fs::write(file, record);
+        }
     }
 
     fn open(&mut self, bundle: &Path, profile: Option<&Path>) -> bool {
@@ -338,6 +354,25 @@ impl fmt::Display for ApplyFailure {
 }
 
 impl std::error::Error for ApplyFailure {}
+
+impl ApplyFailure {
+    /// What the version that stays says about it. `None` when there is
+    /// nothing to say: the version in place is not older, or the app was not
+    /// put back and there is none to say it.
+    pub fn kept_because(&self) -> Option<KeptBecause> {
+        match self {
+            Self::AppStillRunning => Some(KeptBecause::NotQuit),
+            Self::Signature(_) | Self::Version { .. } => Some(KeptBecause::NotAccepted),
+            Self::Staging(_) => Some(KeptBecause::NotCopied),
+            Self::NotNewer { .. }
+            | Self::Swap(SwapFailure::Failed {
+                old_app_restored: false,
+                ..
+            }) => None,
+            Self::Location(_) | Self::Swap(_) => Some(KeptBecause::NotReplaced),
+        }
+    }
+}
 
 /// How the helper's run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,13 +446,21 @@ fn check_and_swap(plan: &ApplyPlan, system: &mut dyn ApplySystem) -> Result<Swap
     }
 }
 
+fn keep_reason(plan: &ApplyPlan, failure: &ApplyFailure, system: &mut dyn ApplySystem) {
+    if let Some(because) = failure.kept_because() {
+        system.keep_reason(&plan.version, because);
+    }
+}
+
 /// The helper's whole run.
 pub fn apply_update(plan: &ApplyPlan, system: &mut dyn ApplySystem) -> ApplyOutcome {
     if !system.wait_for_exit(plan.app_pid) {
         // The app is still there: nothing moves, and nothing is opened
         // over it.
+        let failure = ApplyFailure::AppStillRunning;
+        keep_reason(plan, &failure, system);
         return ApplyOutcome {
-            failure: Some(ApplyFailure::AppStillRunning),
+            failure: Some(failure),
             old_app_removed: false,
             opened: false,
         };
@@ -430,6 +473,10 @@ pub fn apply_update(plan: &ApplyPlan, system: &mut dyn ApplySystem) -> ApplyOutc
         if let Some(folder) = plan.staged.parent() {
             let _ = fs::remove_dir(folder);
         }
+    }
+    // Before the app opens again: it reads the reason as it starts.
+    if let Err(failure) = &result {
+        keep_reason(plan, failure, system);
     }
     // A failed swap that did not put the old app back leaves nothing to
     // open.
@@ -570,6 +617,10 @@ mod tests {
                 return Err(SwapFailure::OtherVolume);
             }
             swap_bundle(installed, staged)
+        }
+
+        fn keep_reason(&mut self, version: &str, because: KeptBecause) {
+            self.calls.push(format!("keep {version} {because:?}"));
         }
 
         fn open(&mut self, bundle: &Path, profile: Option<&Path>) -> bool {
@@ -825,7 +876,7 @@ mod tests {
         let outcome = apply_update(&plan, &mut system);
         assert_eq!(outcome.failure, Some(ApplyFailure::AppStillRunning));
         assert!(!outcome.opened);
-        assert_eq!(system.calls, ["wait 4242"]);
+        assert_eq!(system.calls, ["wait 4242", "keep 2.0.0 NotQuit"]);
         assert_eq!(said(&plan.installed), "#!/bin/sh\necho 1.0.0\n");
         assert_eq!(said(&plan.staged), "#!/bin/sh\necho 2.0.0\n");
     }
@@ -850,6 +901,7 @@ mod tests {
             [
                 "wait 4242",
                 "verify Videorc.app",
+                "keep 2.0.0 NotAccepted",
                 "open #!/bin/sh echo 1.0.0"
             ]
         );
@@ -903,7 +955,14 @@ mod tests {
             Some(ApplyFailure::Location(LocationRefusal::Translocated))
         );
         // Not even the signature is asked about.
-        assert_eq!(system.calls, ["wait 4242", "open #!/bin/sh echo 1.0.0"]);
+        assert_eq!(
+            system.calls,
+            [
+                "wait 4242",
+                "keep 2.0.0 NotReplaced",
+                "open #!/bin/sh echo 1.0.0"
+            ]
+        );
     }
 
     #[test]
@@ -984,6 +1043,9 @@ mod tests {
                     old_app_restored: false,
                 })
             }
+            fn keep_reason(&mut self, _: &str, _: KeptBecause) {
+                self.0.push("keep".to_string());
+            }
             fn open(&mut self, _: &Path, _: Option<&Path>) -> bool {
                 self.0.push("open".to_string());
                 true
@@ -1000,6 +1062,116 @@ mod tests {
         assert!(system.0.is_empty());
         // The unpacked app is kept: it is the only whole copy left.
         assert_eq!(said(&plan.staged), "#!/bin/sh\necho 2.0.0\n");
+    }
+
+    /// The real swap against an app macOS will not move (locked in Finder,
+    /// `chflags uchg`): the old app stays whole and opens, and its next
+    /// launch finds the reason.
+    #[test]
+    fn an_app_that_is_locked_stays_and_the_reason_waits_before_it_opens() {
+        let scratch = Scratch::new();
+        let plan = fixture(&scratch);
+        let reason_file = scratch.0.join(crate::kept::MAC_RECORD_FILE);
+        let flags = |flag: &str| {
+            let status = Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(&plan.installed)
+                .status()
+                .unwrap();
+            assert!(status.success(), "chflags {flag}");
+        };
+
+        /// The real swap and the real file; the rest stands in.
+        struct RealSwap {
+            mac: MacSystem,
+            at_open: Option<String>,
+        }
+        impl ApplySystem for RealSwap {
+            fn wait_for_exit(&mut self, _: u32) -> bool {
+                true
+            }
+            fn verify(&mut self, _: &Path) -> Result<(), SignatureFailure> {
+                Ok(())
+            }
+            fn keep_reason(&mut self, version: &str, because: KeptBecause) {
+                self.mac.keep_reason(version, because);
+            }
+            fn open(&mut self, _: &Path, _: Option<&Path>) -> bool {
+                let file = self.mac.reason_file.as_ref().unwrap();
+                self.at_open = fs::read_to_string(file).ok();
+                true
+            }
+        }
+        let mut system = RealSwap {
+            mac: MacSystem::new(
+                SigningIdentity {
+                    team_id: "C2PA37RB58".into(),
+                    bundle_id: "dev.theorcdev.videorc".into(),
+                },
+                Some(reason_file),
+            ),
+            at_open: None,
+        };
+
+        flags("uchg");
+        let outcome = apply_update(&plan, &mut system);
+        flags("nouchg");
+
+        assert!(
+            matches!(
+                outcome.failure,
+                Some(ApplyFailure::Swap(SwapFailure::NotStarted(_)))
+            ),
+            "{:?}",
+            outcome.failure
+        );
+        assert!(outcome.opened);
+        assert_eq!(said(&plan.installed), "#!/bin/sh\necho 1.0.0\n");
+        let record = system.at_open.expect("the reason is there before the app");
+        let failed = crate::kept::failed_mac_update(&record, "1.0.0").unwrap();
+        assert_eq!(failed.version, "2.0.0");
+        assert_eq!(failed.because, KeptBecause::NotReplaced);
+    }
+
+    #[test]
+    fn each_failure_has_a_reason_or_nothing_to_say() {
+        let swap = |old_app_restored| {
+            ApplyFailure::Swap(SwapFailure::Failed {
+                detail: "disk error".into(),
+                old_app_restored,
+            })
+        };
+        for (failure, because) in [
+            (ApplyFailure::AppStillRunning, Some(KeptBecause::NotQuit)),
+            (
+                ApplyFailure::Location(LocationRefusal::FolderNotWritable),
+                Some(KeptBecause::NotReplaced),
+            ),
+            (
+                ApplyFailure::Signature(SignatureFailure::Refused("broken".into())),
+                Some(KeptBecause::NotAccepted),
+            ),
+            (
+                ApplyFailure::Version { found: None },
+                Some(KeptBecause::NotAccepted),
+            ),
+            (
+                ApplyFailure::Staging(UnpackFailure::Refused("No space left on device".into())),
+                Some(KeptBecause::NotCopied),
+            ),
+            (swap(true), Some(KeptBecause::NotReplaced)),
+            // No app is there to say it.
+            (swap(false), None),
+            // The update, or a later version, is in place already.
+            (
+                ApplyFailure::NotNewer {
+                    installed: "2.0.0".into(),
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(failure.kept_because(), because, "{failure:?}");
+        }
     }
 
     #[test]

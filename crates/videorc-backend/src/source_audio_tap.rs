@@ -497,7 +497,7 @@ fn run_tap_writer(
 /// Finishes a whole chunk across partial / would-block writes; the FIFO is
 /// opened non-blocking so a reader that stops draining never wedges `close`.
 fn write_fully(
-    file: &mut std::fs::File,
+    file: &mut impl Write,
     bytes: &[u8],
     stop: &AtomicBool,
     taken_bytes: &AtomicU64,

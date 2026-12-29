@@ -105,6 +105,13 @@ pub fn live_section_description() -> String {
 
 /// `CohostListenField` (`components/cohost-settings-section.tsx`).
 pub const LISTEN_LABEL: &str = "Sidekick hears you while you're live";
+/// Plan 285: above the Chat tab on an own key. Reply tone and flag
+/// sensitivity do work there, so it never says that nothing does.
+pub const CHAT_ON_OWN_KEY: &str = "On your own key, Sidekick reads chat, sorts questions and drafts replies. The rest of this page doesn't work there yet. For all of it, choose Videorc's cloud in Settings, AI.";
+/// Above the Voice tab on an own key.
+pub const VOICE_ON_OWN_KEY: &str = "Voice commands don't work on your own key yet. To use them, choose Videorc's cloud in Settings, AI.";
+/// Plan 285: the card while Sidekick runs on the person's own key.
+pub const LISTEN_NOT_ON_OWN_KEY: &str = "Not on your own key yet. Sidekick reads your chat, but not YouTube's, and it can't hear you, remember people or post by itself. You choose who answers in Settings, AI.";
 
 /// `COHOST_LISTEN_CONSENT_SENTENCE` (`lib/cohost-view.ts`).
 pub fn listen_consent_sentence() -> String {
@@ -205,8 +212,7 @@ pub const LIBRARY_EDIT_PERSONALITY: &str = "Edit personality";
 pub const LIBRARY_DELETE: &str = "Delete";
 pub const LIBRARY_MAKE_ALIVE: &str = "Make it Alive";
 pub const LIBRARY_NEW_BUDDY: &str = "New avatar…";
-pub const LIBRARY_EMPTY_MINE: &str =
-    "Avatars you create show up here, on videorc.com and in the app.";
+pub const LIBRARY_EMPTY_MINE: &str = "Avatars you create show up here and in your Videorc account.";
 pub const LIBRARY_DELETE_BODY: &str = "Its pictures are removed from your Videorc account.";
 pub const LIBRARY_CANCEL: &str = "Cancel";
 pub const LIBRARY_SIGNED_OUT: &str = "Sign in to see the avatars you made on videorc.com.";
@@ -238,9 +244,10 @@ pub fn library_delete_title(name: &str) -> String {
     format!("Delete {name}?")
 }
 
-/// `buddyLibraryPickedElsewhere`.
+/// `buddyLibraryPickedElsewhere`. It names no site: nothing here opens one,
+/// and some networks block `videorc.com`.
 pub fn library_picked_elsewhere(name: &str) -> String {
-    format!("{name} was picked on videorc.com.")
+    format!("{name} was picked in your Videorc account.")
 }
 
 /// `buddyLibraryLocalOnly`.

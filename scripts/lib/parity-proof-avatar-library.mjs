@@ -178,9 +178,9 @@ export const ROWS = [
   text('P1060', 'Busy line', ['lib-busy'], "^Downloading Golmar's moves\\.$"),
   text(
     'P1061',
-    'Alert "Golmar was picked on videorc.com."',
+    'Alert "Golmar was picked in your Videorc account."',
     ['lib-elsewhere'],
-    '^Golmar was picked on videorc\\.com\\.$'
+    '^Golmar was picked in your Videorc account\\.$'
   ),
   control('P1061', '"Use"', ['lib-elsewhere'], '^Use$', 'button'),
   text('P1062', 'Group "Official"', OUT, '^Official$'),

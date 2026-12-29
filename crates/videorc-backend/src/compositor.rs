@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -32,7 +33,7 @@ use crate::color::{
 #[cfg(target_os = "linux")]
 use crate::linux_gl_compositor::{
     GpuCameraLook, GpuChromaKey, GpuCompositeOutput, GpuCompositeRequest, GpuFallbackReason,
-    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor,
+    GpuLayer, GpuLayerMask, GpuTextureSource, LinuxGlCompositor, releases,
 };
 use crate::overlay_layout::{OverlayOrientation, OverlayRect, OverlaySessionShape};
 
@@ -87,15 +88,17 @@ use crate::protocol::{
     SceneSource, SceneSourceKind, SceneTransform, StreamScreen,
 };
 use crate::scene_geometry::{
-    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, ChromaKeyJudge,
-    ChromaKeyMatte, ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, PixelRect, SceneCrop,
-    SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
+    BackgroundStage, CHROMA_KEY_MATTE_RADIUS, CellTap, ChromaKeyJudge, ChromaKeyMatte,
+    ChromaKeySpec, ChromaKeySpecks, ChromaKeySpillZone, KeyedAlphas, MatteTile, PixelRect,
+    SceneCrop, SceneFit, SceneMask, SceneMaskTester, SignedPixelRect, background_stage_margin,
     background_zoom_crop, camera_box_layout, camera_chroma_key, camera_mask,
-    chroma_key_edge_despill_rgb, chroma_key_guide_chroma_u8, chroma_key_guide_luma_u8,
-    chroma_key_matte_cell, chroma_key_reduction_level, chroma_key_speck_cell,
-    chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform, scene_source_fit,
-    scene_source_rect_pixels, scene_source_render_transform,
+    chroma_key_edge_despill_keeps, chroma_key_edge_despill_rgb_with, chroma_key_guide_chroma_u8,
+    chroma_key_guide_luma_u8, chroma_key_matte_cell, chroma_key_reduction_level,
+    chroma_key_speck_cell, chroma_key_spill_cell, contain_rect_pixels, scene_crop_from_transform,
+    scene_source_fit, scene_source_rect_pixels, scene_source_render_transform,
 };
+#[cfg(test)]
+use crate::scene_geometry::{CHROMA_KEY_NEIGHBOURHOOD_WEIGHTS, chroma_key_edge_despill_rgb};
 #[cfg(target_os = "macos")]
 pub use crate::source_mask::SourceMask;
 use crate::source_registry::SourceKey;
@@ -1329,8 +1332,14 @@ impl CompositorRuntime {
             return;
         }
         crate::live_background::runtime::sync(&mut self.live_background, spec, now);
-        if self.live_background.is_none() {
-            self.live_background_board.clear();
+        let background = self
+            .scene
+            .as_ref()
+            .and_then(|snapshot| snapshot.scene.as_ref())
+            .and_then(|scene| scene.background.as_ref());
+        match (self.live_background.as_mut(), background) {
+            (Some(runtime), Some(background)) => runtime.follow_room(background),
+            _ => self.live_background_board.clear(),
         }
     }
 
@@ -6174,7 +6183,11 @@ pub async fn stop_compositor(state: &AppState) -> CompositorStatus {
 /// WebSocket handlers have finished.
 pub async fn shutdown_compositor(state: &AppState) -> bool {
     let _lifecycle = state.compositor_lifecycle.lock().await;
-    stop_current_compositor(state).await
+    let stopped = stop_current_compositor(state).await;
+    // A room's FFmpeg ends with the app. A plain stop keeps it: it sleeps, and
+    // the next run (a recording's) goes on without a jump.
+    state.compositor.lock().await.live_background = None;
+    stopped
 }
 
 #[cfg(test)]
@@ -15205,6 +15218,8 @@ struct LinuxGlCompositorSlot {
     devices: [Option<SourceKey>; 2],
     present: [bool; 2],
     privacy_generation: u64,
+    /// [`releases`] when the worker was opened.
+    releases: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -15236,6 +15251,12 @@ impl LinuxGlCompositorSlot {
             {
                 self.disable(reason);
             }
+        }
+        // The user asked for the chip that was locked out.
+        if matches!(self.worker, Some(Err(GpuFallbackReason::Quarantined)))
+            && self.releases != releases()
+        {
+            self.worker = None;
         }
     }
 
@@ -15466,6 +15487,7 @@ fn try_linux_gl_compose(
         return LinuxGlComposeOutcome::UseCpu;
     };
     let worker = match slot.worker.get_or_insert_with(|| {
+        slot.releases = releases();
         let worker = LinuxGlCompositor::open();
         match &worker {
             Ok(_) => tracing::info!("Linux compositor using hardware EGL/GLES"),
@@ -16391,7 +16413,7 @@ struct SourceRenderOptions {
     camera_look: crate::protocol::CameraLook,
     /// Plan 200 D3: a scaled draw reads bilinear, like the Metal compositor's
     /// linear sampler for scaled draws; a 1:1 draw stays point-sampled. Only
-    /// the camera asks for it: the CPU compositor is the production path on
+    /// the camera and a live background's frame ask for it: the CPU compositor is the production path on
     /// Windows and Linux, and a full-frame bilinear screen would spend the
     /// per-pixel budget Linux plan 0014 won back (see `map_source_axis`).
     linear: bool,
@@ -16601,6 +16623,11 @@ fn render_scene_background_with_cache(
     };
     let crop = background_zoom_crop(Some(background));
     let contain = matches!(background.fit, BackgroundFit::Fit);
+    // A live frame is often drawn smaller than the canvas (`sizes.rs`, the
+    // guard's half size), so it scales up smoothly, as on Metal and D3D11.
+    // Point sampling shows its pixels as blocks. A 1:1 frame stays a copy.
+    let linear = background_image_source
+        .is_some_and(|source| source.image_path == LIVE_BACKGROUND_FRAME_IMAGE_PATH);
     let cache_key = background_image_source
         .and_then(|source| BackgroundYuvKey::new(source, width, height, crop, contain));
     if let Some(key) = cache_key.as_ref()
@@ -16627,7 +16654,10 @@ fn render_scene_background_with_cache(
             height,
         },
         true,
-        image_blit_options(crop, contain),
+        SourceRenderOptions {
+            linear,
+            ..image_blit_options(crop, contain)
+        },
     );
     if drawn && let Some(key) = cache_key {
         cache.store(key, bytes);
@@ -17421,6 +17451,8 @@ fn blit_rgba_to_yuv420p(
         && let Some(luma_columns) = luma_columns.iter().copied().collect::<Option<Vec<_>>>()
         && let Some(chroma_columns) = chroma_columns.iter().copied().collect::<Option<Vec<_>>>()
     {
+        #[cfg(test)]
+        RESIZED_ROW_DRAWS.with(|draws| draws.set(draws.get() + 1));
         on_compositor_cpu_pool(|| {
             blit_resized_rgba_to_yuv420p(
                 source,
@@ -17638,11 +17670,17 @@ struct LinearTap {
 /// shared by the luma and chroma passes. Separable: `[1 4 6 4 1]` across,
 /// then down, as integer sums over 256 (at most 255 × 256, so they fit a
 /// `u16`). Texels past the frame's edge repeat the edge.
+///
+/// The keyed picture judges the same sums a row at a time
+/// (`keyed_rows::JudgedRows`); this whole picture of them is what tests
+/// compare with.
+#[cfg(test)]
 struct KeyJudgedPlane {
     width: usize,
     sums: Vec<[u16; 3]>,
 }
 
+#[cfg(test)]
 impl KeyJudgedPlane {
     fn build(source: &RgbaSource<'_>) -> Self {
         let (width, height) = (source.width as usize, source.height as usize);
@@ -17949,10 +17987,43 @@ fn mix_across(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
     mix_across_portable(output, texels, columns);
 }
 
+/// Four pixels at a time, by hand: every pixel reads its own two texels, so
+/// the compiler makes only slow, one-pixel code of the portable loop. That
+/// was most of what a scaled camera cost the CPU compositor (2026-12-27).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 fn mix_across_avx2(output: &mut [u16], texels: &[[u8; 4]], columns: &[LinearTap]) {
-    mix_across_portable(output, texels, columns);
+    use std::arch::x86_64::*;
+    debug_assert_eq!(output.len(), columns.len() * 4);
+    let (blocks, output_tail) = output.as_chunks_mut::<16>();
+    let (taps, taps_tail) = columns.as_chunks::<4>();
+    let texel = |index: u32| i32::from_ne_bytes(texels[index as usize]);
+    // The weight once for each of a pixel's four channels.
+    let weights = |tap: LinearTap| i64::from(tap.weight) * 0x0001_0001_0001_0001;
+    for (block, [a, b, c, d]) in blocks.iter_mut().zip(taps) {
+        let left = _mm256_cvtepu8_epi16(_mm_setr_epi32(
+            texel(a.first),
+            texel(b.first),
+            texel(c.first),
+            texel(d.first),
+        ));
+        let right = _mm256_cvtepu8_epi16(_mm_setr_epi32(
+            texel(a.second),
+            texel(b.second),
+            texel(c.second),
+            texel(d.second),
+        ));
+        let weight = _mm256_setr_epi64x(weights(*a), weights(*b), weights(*c), weights(*d));
+        let rest = _mm256_sub_epi16(_mm256_set1_epi16(256), weight);
+        // At most 255 x 256: the low 16 bits are the whole sum.
+        let mixed = _mm256_add_epi16(
+            _mm256_mullo_epi16(left, rest),
+            _mm256_mullo_epi16(right, weight),
+        );
+        // SAFETY: a block is 16 `u16`, the 32 bytes the store writes.
+        unsafe { _mm256_storeu_si256(block.as_mut_ptr().cast(), mixed) };
+    }
+    mix_across_portable(output_tail, texels, taps_tail);
 }
 
 #[inline(always)]
@@ -18000,6 +18071,8 @@ mod keyed_plane_reference;
 #[cfg(test)]
 #[path = "compositor_keyed_plane_tests.rs"]
 mod keyed_plane_tests;
+#[path = "compositor_keyed_rows.rs"]
+mod keyed_rows;
 #[cfg(test)]
 #[path = "compositor_linear_blit_reference.rs"]
 mod linear_blit_reference;
@@ -18040,6 +18113,199 @@ struct KeyedLevelPlane {
     texels: Vec<[f32; 4]>,
 }
 
+/// Camera rows one task keys at a time. It sums four rows more than it keys,
+/// so not too few.
+const KEYED_BAND_CAMERA_ROWS: usize = 64;
+
+/// How many of a row's texels each `block` wide block has: the last may have
+/// fewer.
+fn block_widths(width: usize, block: usize) -> impl Iterator<Item = usize> {
+    (0..width).step_by(block).map(move |x| block.min(width - x))
+}
+
+/// The mean of `of` over block (`level_x`, `level_y`)'s camera texels, added
+/// left to right and top to bottom.
+#[inline]
+fn block_mean<const N: usize>(
+    source: &RgbaSource<'_>,
+    block: usize,
+    level_x: usize,
+    level_y: usize,
+    of: impl Fn([u8; 3]) -> [f32; N],
+) -> [f32; N] {
+    let at = |x: usize, y: usize| {
+        let (r, g, b, _) = read_source_rgba(source, x as u32, y as u32);
+        of([r, g, b])
+    };
+    if block == 1 {
+        return at(level_x, level_y);
+    }
+    let (width, height) = (source.width as usize, source.height as usize);
+    let rows = level_y * block..((level_y + 1) * block).min(height);
+    let columns = level_x * block..((level_x + 1) * block).min(width);
+    let mut sum = [0.0f32; N];
+    for y in rows.clone() {
+        for x in columns.clone() {
+            for (sum, value) in sum.iter_mut().zip(at(x, y)) {
+                *sum += value;
+            }
+        }
+    }
+    let count = (rows.len() * columns.len()) as f32;
+    sum.map(|sum| sum / count)
+}
+
+/// The keyed camera averaged over its blocks, before the matte and the colour
+/// treatment.
+struct KeyedBlocks<'a> {
+    /// Blocks a row.
+    width: usize,
+    of: Keyed<'a>,
+}
+
+enum Keyed<'a> {
+    /// One camera texel a block: the camera's colours and the key's alphas.
+    Texels {
+        source: &'a RgbaSource<'a>,
+        alphas: Vec<u8>,
+    },
+    /// `[r × a, g × a, b × a, a]`.
+    Means(Vec<[f32; 4]>),
+}
+
+impl<'a> KeyedBlocks<'a> {
+    fn build(source: &'a RgbaSource<'a>, spec: &ChromaKeySpec, block: usize) -> Self {
+        let (width, height) = (source.width as usize, source.height as usize);
+        let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
+        let judge = ChromaKeyJudge::new(spec);
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(source.width, source.height);
+        let key_row = |judged: &mut keyed_rows::JudgedRows<'_>, y: usize, alphas: &mut [u8]| {
+            let sums = judged.row(y);
+            if !kept_rows[y] {
+                alphas.fill(0);
+                return;
+            }
+            keyed_rows::judge_row(&judge, source.format, sums, alphas);
+            // The capture alpha threshold every CPU blit applies, and Hide
+            // edges (plan 227 B).
+            let texels = source.bytes[y * width * 4..][..width * 4]
+                .as_chunks::<4>()
+                .0;
+            for ((alpha, texel), &kept) in alphas.iter_mut().zip(texels).zip(&kept_columns) {
+                if texel[3] < 16 || !kept {
+                    *alpha = 0;
+                }
+            }
+        };
+        // A band of rows at a time: the key judges a texel by the rows around
+        // it, and the next row needs most of the same ones.
+        if block == 1 {
+            let mut alphas = vec![0u8; width * height];
+            alphas
+                .par_chunks_mut((width * KEYED_BAND_CAMERA_ROWS).max(1))
+                .enumerate()
+                .for_each(|(band, alphas)| {
+                    let first = band * KEYED_BAND_CAMERA_ROWS;
+                    let mut judged = keyed_rows::JudgedRows::starting_at(source, first);
+                    for (offset, alphas) in alphas.chunks_exact_mut(width).enumerate() {
+                        key_row(&mut judged, first + offset, alphas);
+                    }
+                });
+            return Self {
+                width,
+                of: Keyed::Texels { source, alphas },
+            };
+        }
+        let mut means = vec![[0.0f32; 4]; level_width * level_height];
+        let band_rows = (KEYED_BAND_CAMERA_ROWS / block).max(1);
+        means
+            .par_chunks_mut((level_width * band_rows).max(1))
+            .enumerate()
+            .for_each(|(band, means)| {
+                let first = band * band_rows * block;
+                let mut judged = keyed_rows::JudgedRows::starting_at(source, first);
+                let mut alphas = vec![0u8; width];
+                for (offset, sums) in means.chunks_exact_mut(level_width).enumerate() {
+                    let rows = first + offset * block..(first + (offset + 1) * block).min(height);
+                    for y in rows.clone() {
+                        key_row(&mut judged, y, &mut alphas);
+                        let texels = &source.bytes[y * width * 4..][..width * 4];
+                        keyed_rows::add_keyed_row(texels, source.format, &alphas, block, sums);
+                    }
+                    for (sum, columns) in sums.iter_mut().zip(block_widths(width, block)) {
+                        let count = (rows.len() * columns) as f32;
+                        *sum = sum.map(|channel| channel / count);
+                    }
+                }
+            });
+        Self {
+            width: level_width,
+            of: Keyed::Means(means),
+        }
+    }
+
+    /// Key out these rectangles of blocks.
+    fn drop_cells(&mut self, cells: impl Iterator<Item = (Range<usize>, Range<usize>)>) {
+        let width = self.width;
+        for (columns, rows) in cells {
+            for y in rows {
+                let row = y * width + columns.start..y * width + columns.end;
+                match &mut self.of {
+                    Keyed::Texels { alphas, .. } => alphas[row].fill(0),
+                    Keyed::Means(means) => means[row].fill([0.0; 4]),
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn texel(&self, index: usize) -> [f32; 4] {
+        match &self.of {
+            Keyed::Texels { source, alphas } => {
+                let alpha = keyed_rows::share(alphas[index]);
+                // The frame as one long row.
+                let (r, g, b, _) = read_source_rgba(source, index as u32, 0);
+                [
+                    f32::from(r) * alpha,
+                    f32::from(g) * alpha,
+                    f32::from(b) * alpha,
+                    alpha,
+                ]
+            }
+            Keyed::Means(means) => means[index],
+        }
+    }
+}
+
+impl KeyedAlphas for KeyedBlocks<'_> {
+    #[inline(always)]
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let index = y * self.width + x;
+        match &self.of {
+            Keyed::Texels { alphas, .. } => keyed_rows::share(alphas[index]),
+            Keyed::Means(means) => means[index][3],
+        }
+    }
+
+    fn same_in(&self, columns: Range<usize>, mut rows: Range<usize>) -> Option<f32> {
+        let row = |y: usize| y * self.width + columns.start..y * self.width + columns.end;
+        match &self.of {
+            Keyed::Texels { alphas, .. } => {
+                let first = alphas[row(rows.start).start];
+                rows.all(|y| keyed_rows::all_are(first, &alphas[row(y)]))
+                    .then(|| keyed_rows::share(first))
+            }
+            Keyed::Means(means) => {
+                let first = means[row(rows.start).start][3];
+                rows.all(|y| means[row(y)].iter().all(|mean| mean[3] == first))
+                    .then_some(first)
+            }
+        }
+    }
+}
+
 impl KeyedLevelPlane {
     /// One camera frame on its own: the CPU blit keeps no state between
     /// frames, so its guided matte has no temporal average (the Metal key
@@ -18065,115 +18331,55 @@ impl KeyedLevelPlane {
         previous: Option<&ChromaKeyMatte>,
         keep_history: bool,
     ) -> (Self, Option<ChromaKeyMatte>) {
-        let judged = KeyJudgedPlane::build(source);
-        let judge = ChromaKeyJudge::new(spec);
-        let (kept_columns, kept_rows) = spec
-            .edges
-            .kept_columns_and_rows(source.width, source.height);
         let block = 1usize << level.min(31);
         let (width, height) = (source.width as usize, source.height as usize);
         let (level_width, level_height) = (width.div_ceil(block), height.div_ceil(block));
-        let mut raw_texels = vec![[0.0f32; 4]; level_width * level_height];
-        let mut guide_luma = vec![0.0f32; level_width * level_height];
-        // The matte's temporal average alone reads the colour.
-        let keep_chroma = previous.is_some() || keep_history;
-        let mut guide_chroma = if keep_chroma {
-            vec![[0.0f32; 2]; level_width * level_height]
-        } else {
-            Vec::new()
-        };
-        // Pass 1: key every camera texel and average each block, premultiplied,
-        // while keeping the block's unkeyed BT.601 luma and CbCr for the
-        // guided matte refinement pass.
-        let key_row = |level_y: usize,
-                       row: &mut [[f32; 4]],
-                       luma_row: &mut [f32],
-                       mut chroma_row: Option<&mut [[f32; 2]]>| {
-            let rows = level_y * block..((level_y + 1) * block).min(height);
-            for (level_x, (out, out_luma)) in row.iter_mut().zip(luma_row.iter_mut()).enumerate() {
-                let columns = level_x * block..((level_x + 1) * block).min(width);
-                let mut sum = [0.0f32; 4];
-                let mut luma_sum = 0.0f32;
-                let mut chroma_sum = [0.0f32; 2];
-                for y in rows.clone() {
-                    for x in columns.clone() {
-                        let (r, g, b, a) = read_source_rgba(source, x as u32, y as u32);
-                        luma_sum += chroma_key_guide_luma_u8(r, g, b);
-                        if keep_chroma {
-                            let [cb, cr] = chroma_key_guide_chroma_u8(r, g, b);
-                            chroma_sum[0] += cb;
-                            chroma_sum[1] += cr;
-                        }
-                        // The capture alpha threshold every CPU blit
-                        // applies, and Hide edges (plan 227 B).
-                        if a < 16 || !kept_columns[x] || !kept_rows[y] {
-                            continue;
-                        }
-                        let alpha = f32::from(judge.alpha(judged.rgb(x as u32, y as u32))) / 255.0;
-                        sum[0] += f32::from(r) * alpha;
-                        sum[1] += f32::from(g) * alpha;
-                        sum[2] += f32::from(b) * alpha;
-                        sum[3] += alpha;
-                    }
-                }
-                let count = (rows.len() * columns.len()) as f32;
-                *out = sum.map(|channel| channel / count.max(1.0));
-                *out_luma = luma_sum / count.max(1.0);
-                if let Some(chroma_row) = chroma_row.as_deref_mut() {
-                    chroma_row[level_x] = chroma_sum.map(|channel| channel / count.max(1.0));
-                }
-            }
-        };
-        let keyed_rows = raw_texels
-            .par_chunks_mut(level_width.max(1))
-            .zip(guide_luma.par_chunks_mut(level_width.max(1)));
-        if keep_chroma {
-            keyed_rows
-                .zip(guide_chroma.par_chunks_mut(level_width.max(1)))
-                .enumerate()
-                .for_each(|(level_y, ((row, luma_row), chroma_row))| {
-                    key_row(level_y, row, luma_row, Some(chroma_row));
-                });
-        } else {
-            keyed_rows
-                .enumerate()
-                .for_each(|(level_y, (row, luma_row))| key_row(level_y, row, luma_row, None));
-        }
+        let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
+        // Pass 1: key every camera texel and average each block, premultiplied.
+        let mut keyed = KeyedBlocks::build(source, spec, block);
         // The speck cleanup, on pass 1's alpha (the Metal pass's three speck
         // kernels between its two passes).
-        let specks = ChromaKeySpecks::find(
+        let specks = ChromaKeySpecks::find_in(
             level_width,
             level_height,
             chroma_key_speck_cell(source.width, source.height, block as u32),
-            |x, y| raw_texels[y * level_width + x][3],
+            &keyed,
         );
         // How near the keyed-out area each level texel is: the spill zone's
         // cells, a share of the camera frame (the Metal pass's two spill
         // kernels). The despill is stronger where that is high.
-        let spill_zone = ChromaKeySpillZone::find(
+        let spill_zone = ChromaKeySpillZone::find_in(
             level_width,
             level_height,
             chroma_key_spill_cell(source.width, source.height, block as u32),
-            |x, y| raw_texels[y * level_width + x][3],
+            &keyed,
         );
+        // From here on a dropped texel is keyed out like any other.
+        keyed.drop_cells(specks.dropped_cells(level_width, level_height));
+        let keyed = keyed;
         // Guided luma matte refinement on 1:1 / lightly reduced draws (the
         // Metal pass's three matte kernels): suppresses shadow-edge boiling
         // while keeping edges snapped to the camera's full-resolution luma.
-        let matte_cell = chroma_key_matte_cell(source.width, source.height, block as u32);
+        // A block's unkeyed BT.601 luma, which the matte follows (and CbCr, for
+        // its temporal average).
+        let guide_luma = |x: usize, y: usize| {
+            let [luma] = block_mean(source, block, x, y, |[r, g, b]| {
+                [chroma_key_guide_luma_u8(r, g, b)]
+            });
+            luma
+        };
         let matte = (matte_cell > 0).then(|| {
-            ChromaKeyMatte::find_after(
+            ChromaKeyMatte::find_after_in(
                 level_width,
                 level_height,
                 matte_cell,
-                |x, y| guide_luma[y * level_width + x],
-                |x, y| guide_chroma[y * level_width + x],
+                guide_luma,
                 |x, y| {
-                    if specks.drops(x, y) {
-                        0.0
-                    } else {
-                        raw_texels[y * level_width + x][3]
-                    }
+                    block_mean(source, block, x, y, |[r, g, b]| {
+                        chroma_key_guide_chroma_u8(r, g, b)
+                    })
                 },
+                &keyed,
                 previous,
                 keep_history,
             )
@@ -18185,25 +18391,41 @@ impl KeyedLevelPlane {
         let mut texels = vec![[0.0f32; 4]; level_width * level_height];
         let gather_radius = CHROMA_KEY_MATTE_RADIUS as isize;
         let gather_step = matte_cell.max(1) as isize;
-        texels.par_iter_mut().enumerate().for_each(|(index, out)| {
-            let (x, y) = (index % level_width.max(1), index / level_width.max(1));
+        let spill_columns: Vec<_> = (0..level_width).map(|x| spill_zone.column(x)).collect();
+        // Hide edges again after the matte, which reaches across them.
+        let hide_edges = matte.is_some() && !spec.edges.is_none();
+        let (kept_columns, kept_rows) = spec
+            .edges
+            .kept_columns_and_rows(level_width as u32, level_height as u32);
+        let neutral = look.is_neutral();
+        let treat = |x: usize, spill_row: CellTap, colour: [f64; 3], alpha: f32| {
+            let colour = chroma_key_edge_despill_rgb_with(
+                spill_is_blue,
+                spec.spill,
+                || f64::from(spill_zone.proximity_at(spill_columns[x], spill_row)),
+                colour,
+            );
+            let colour = camera_look_rgb_f64(colour, look);
+            [
+                colour[0] as f32 * alpha,
+                colour[1] as f32 * alpha,
+                colour[2] as f32 * alpha,
+                alpha,
+            ]
+        };
+        let finish = |x: usize, y: usize, spill_row: CellTap, out: &mut [f32; 4]| {
+            let index = y * level_width + x;
             if specks.drops(x, y) {
                 return;
             }
-            if matte.is_some()
-                && !spec.edges.is_none()
-                && !spec.edges.keeps_uv(
-                    (x as f64 + 0.5) / level_width.max(1) as f64,
-                    (y as f64 + 0.5) / level_height.max(1) as f64,
-                )
-            {
+            if hide_edges && !kept_columns[x] {
                 return;
             }
-            let raw = raw_texels[index];
+            let raw = keyed.texel(index);
             let raw_alpha = raw[3];
             let alpha = matte
                 .as_ref()
-                .map_or(raw_alpha, |m| m.alpha_at(x, y, guide_luma[index]));
+                .map_or(raw_alpha, |m| m.alpha_at(x, y, guide_luma(x, y)));
             if alpha <= 0.0 {
                 return;
             }
@@ -18217,10 +18439,7 @@ impl KeyedLevelPlane {
                     for dx in -gather_radius..=gather_radius {
                         let nx = (x as isize + dx * gather_step).clamp(0, level_width as isize - 1)
                             as usize;
-                        if specks.drops(nx, ny) {
-                            continue;
-                        }
-                        let sample = raw_texels[ny * level_width + nx];
+                        let sample = keyed.texel(ny * level_width + nx);
                         for c in 0..4 {
                             nbr[c] += sample[c];
                         }
@@ -18231,20 +18450,54 @@ impl KeyedLevelPlane {
                 }
                 [nbr[0], nbr[1], nbr[2]].map(|channel| f64::from(channel / nbr[3]))
             };
-            let colour = chroma_key_edge_despill_rgb(
-                spill_is_blue,
-                spec.spill,
-                f64::from(spill_zone.proximity(x, y)),
-                colour,
-            );
-            let colour = camera_look_rgb_f64(colour, look);
-            *out = [
-                colour[0] as f32 * alpha,
-                colour[1] as f32 * alpha,
-                colour[2] as f32 * alpha,
-                alpha,
-            ];
-        });
+            *out = treat(x, spill_row, colour, alpha);
+        };
+        texels
+            .par_chunks_mut(level_width.max(1))
+            .enumerate()
+            .for_each(|(y, row)| {
+                if hide_edges && !kept_rows[y] {
+                    return;
+                }
+                let spill_row = spill_zone.row(y);
+                let Some(matte) = &matte else {
+                    for (x, out) in row.iter_mut().enumerate() {
+                        finish(x, y, spill_row, out);
+                    }
+                    return;
+                };
+                for (tile, columns) in matte.runs(y) {
+                    let start = columns.start;
+                    let texels = row[columns].iter_mut().enumerate();
+                    match tile {
+                        MatteTile::KeyedOut => {}
+                        // Kept before the matte and after it: the camera's own
+                        // colour, treated.
+                        MatteTile::Kept => {
+                            for (at, out) in texels {
+                                let x = start + at;
+                                if hide_edges && !kept_columns[x] {
+                                    continue;
+                                }
+                                let texel = keyed.texel(y * level_width + x);
+                                let colour = [texel[0], texel[1], texel[2]].map(f64::from);
+                                *out = if neutral
+                                    && chroma_key_edge_despill_keeps(spill_is_blue, colour)
+                                {
+                                    texel
+                                } else {
+                                    treat(x, spill_row, colour, 1.0)
+                                };
+                            }
+                        }
+                        MatteTile::Mixed => {
+                            for (at, out) in texels {
+                                finish(start + at, y, spill_row, out);
+                            }
+                        }
+                    }
+                }
+            });
         (
             Self {
                 width: level_width,
@@ -18285,6 +18538,15 @@ impl KeyedLevelPlane {
             top * (1.0 - wy) + bottom * wy
         })
     }
+}
+
+/// `value.round().clamp(0.0, 255.0) as u8` without the library call `round`
+/// is where the processor is not known to have the instruction.
+#[inline(always)]
+fn round_to_u8(value: f32) -> u8 {
+    let value = value.clamp(0.0, 255.0);
+    let whole = value as i32;
+    (whole + i32::from(value - whole as f32 >= 0.5)) as u8
 }
 
 /// Plan 233: the keyed camera's blit. The keyed plane at this draw's
@@ -18347,11 +18609,18 @@ fn blit_keyed_rgba_to_yuv420p(
     // camera keys fully out.
     let sample = |column: LinearTap, row: LinearTap| -> Option<(u8, u8, u8, u16)> {
         let [r, g, b, alpha] = plane.sample(column, row);
-        let key_alpha = (alpha * 255.0).round() as u16;
+        // Most of a picture is one or the other: nothing to divide by.
+        if alpha == 0.0 {
+            return None;
+        }
+        if alpha == 1.0 {
+            return Some((round_to_u8(r), round_to_u8(g), round_to_u8(b), 255));
+        }
+        let key_alpha = u16::from(round_to_u8(alpha * 255.0));
         if key_alpha == 0 {
             return None;
         }
-        let channel = |premultiplied: f32| (premultiplied / alpha).round().clamp(0.0, 255.0) as u8;
+        let channel = |premultiplied: f32| round_to_u8(premultiplied / alpha);
         Some((channel(r), channel(g), channel(b), key_alpha))
     };
     let luma_columns = (draw_left..draw_right.max(draw_left))
@@ -18431,6 +18700,12 @@ fn blit_keyed_rgba_to_yuv420p(
                 });
         },
     );
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The draws this thread sent to the resized row loops.
+    static RESIZED_ROW_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A nearest-neighbour draw with no mask, key or camera look: each row's
@@ -22105,6 +22380,9 @@ mod tests {
         for (index, ((canvas_w, canvas_h), (source_w, source_h), (x, y, width, height))) in
             cases.into_iter().enumerate()
         {
+            // The first chroma texel of a box at an odd left edge starts
+            // outside it, so that draw keeps the per-pixel loops.
+            let odd_left = x > 0 && x % 2 == 1;
             let pixels = noisy_rgba(source_w, source_h, 0x51_7cc1 + index as u64);
             let canvas = noisy_rgba(canvas_w, canvas_h, 11 + index as u64);
             let before = canvas[..raw_yuv420p_len(canvas_w, canvas_h)].to_vec();
@@ -22158,6 +22436,7 @@ mod tests {
                         needs_base,
                     );
                     let mut actual = before.clone();
+                    let draws = RESIZED_ROW_DRAWS.get();
                     assert!(blit_rgba_to_yuv420p(
                         &source,
                         &mut actual,
@@ -22168,6 +22447,11 @@ mod tests {
                         options,
                     ));
                     assert_eq!(
+                        RESIZED_ROW_DRAWS.get() - draws,
+                        u64::from(!odd_left),
+                        "case {index} contain {contain} mirror {mirror_x}"
+                    );
+                    assert_eq!(
                         actual, expected,
                         "case {index} {format:?} base {needs_base} contain {contain} mirror {mirror_x}"
                     );
@@ -22177,7 +22461,7 @@ mod tests {
         assert!(resized > 60, "{resized}");
     }
 
-    /// `cargo test -p videorc-backend --lib resized_1080p_cost -- --ignored --nocapture`
+    /// `cargo test -p videorc-backend --bin videorc-backend resized_1080p_cost -- --ignored --nocapture`
     #[test]
     #[ignore = "timing probe, run by hand"]
     fn resized_1080p_cost() {
@@ -22196,8 +22480,9 @@ mod tests {
                 width,
                 height,
             };
-            // A mask-free draw with a look that changes nothing visible takes
-            // the per-pixel loops, so it is the "before".
+            // A look too small to see keeps a draw on the per-pixel loops. It
+            // costs more than they did without one, which nothing takes any
+            // more, so it is an upper bound on them and not the "before".
             for (label, contrast) in [("row loops", 1.0), ("per pixel, with a look", 1.000_01)] {
                 let options = SourceRenderOptions {
                     crop: SceneCrop::none(),
@@ -24001,6 +24286,39 @@ mod tests {
                     LinuxGlComposeOutcome::UseCpu
                 ));
             }
+        }
+
+        #[test]
+        fn a_locked_out_chip_is_opened_again_only_when_the_user_asks() {
+            let off = |reason, pressed| {
+                let mut slot = LinuxGlCompositorSlot::default();
+                slot.disable(reason);
+                // What the button does to a slot: the count it opened at is behind.
+                slot.releases = releases().wrapping_sub(u64::from(pressed));
+                slot.observe_sources([None, None], None, None);
+                slot
+            };
+            assert!(off(GpuFallbackReason::Quarantined, false).worker.is_some());
+            assert!(
+                off(GpuFallbackReason::SoftwareRenderer, true)
+                    .worker
+                    .is_some()
+            );
+            assert!(off(GpuFallbackReason::ContextLost, true).worker.is_some());
+            let mut slot = off(GpuFallbackReason::Quarantined, true);
+            assert!(slot.worker.is_none());
+
+            // One press is one try: the next picture opens the chip and counts.
+            // Without the pin no chip is opened, so there is nothing to guard.
+            let _hardware = std::env::var_os(crate::live_background::gl::COMPOSITOR_DEVICE_PIN)
+                .map(|_| crate::linux_gl_compositor::hardware_test_guard());
+            let scene = test_scene_snapshot(LayoutPreset::ScreenOnly, Some("screen-1"), None);
+            let screen = screen_frame(Instant::now());
+            let inputs = screen_crop_inputs(&scene, &screen, 16, 8);
+            let mut bytes = vec![0; raw_yuv420p_len(16, 8)];
+            let _ = try_linux_gl_compose(&mut slot, inputs, &[], &mut bytes);
+            assert!(slot.worker.is_some());
+            assert_eq!(slot.releases, releases());
         }
 
         #[test]
@@ -39666,7 +39984,7 @@ mod live_background_cpu_tests {
     fn a_cpu_live_frame_draws_through_the_picture_resample() {
         let blue = solid_frame([255, 0, 0, 255]);
         let live = draw(&live_frame_image_source(&blue));
-        // Exactly what a picture with the same pixels draws.
+        // One colour everywhere: exactly what a picture with it draws.
         let picture = CompositorImageSource {
             image_path: "poster".to_string(),
             ..live_frame_image_source(&blue)
@@ -39676,6 +39994,159 @@ mod live_background_cpu_tests {
             live,
             draw(&live_frame_image_source(&solid_frame([0, 0, 255, 255])))
         );
+    }
+
+    /// A frame smaller than the canvas is enlarged smoothly: a hard edge in
+    /// it becomes a ramp, never two flat blocks. A picture keeps its blocks.
+    #[test]
+    fn a_small_live_frame_scales_up_without_blocks() {
+        let mut edge = solid_frame([0, 0, 0, 255]);
+        let pixels: Vec<u8> = (0..32 * 18)
+            .flat_map(|index| {
+                let level = if index % 32 < 16 { 0 } else { 255 };
+                [level, level, level, 255]
+            })
+            .collect();
+        edge.bgra = Arc::new(pixels);
+        let levels = |bytes: &[u8]| {
+            let mut row = bytes[64 * 18..64 * 19].to_vec();
+            assert!(row.is_sorted(), "{row:?}");
+            row.dedup();
+            row.len()
+        };
+        let live = live_frame_image_source(&edge);
+        let picture = CompositorImageSource {
+            image_path: "poster".to_string(),
+            ..live.clone()
+        };
+        assert_eq!(levels(&draw(&picture)), 2);
+        assert_eq!(levels(&draw(&live)), 4);
+    }
+
+    /// Only a live frame is smoothed: a screen, a window, a picture and a
+    /// takeover keep their hard pixels when they are scaled, so text stays
+    /// as sharp as it was.
+    #[test]
+    fn screens_windows_and_pictures_stay_point_sampled() {
+        let layout = crate::protocol::default_layout_settings();
+        let none = SceneCrop::none();
+        let draws = [
+            (
+                "screen",
+                scene_blit_options(&SceneSourceKind::Screen, &layout, none),
+            ),
+            (
+                "window",
+                scene_blit_options(&SceneSourceKind::Window, &layout, none),
+            ),
+            ("picture", image_blit_options(none, false)),
+            ("takeover", takeover_blit_options()),
+        ];
+        // Text on a screen: black and white columns, enlarged and reduced.
+        let pixels: Vec<u8> = (0..32 * 18)
+            .flat_map(|index| {
+                let level = if index % 32 % 2 == 0 { 0 } else { 255 };
+                [level, level, level, 255]
+            })
+            .collect();
+        for (name, options) in draws {
+            for (width, height) in [(64_u32, 36_u32), (80, 46), (24, 14)] {
+                let mut bytes = vec![0; raw_yuv420p_len(width, height)];
+                assert!(blit_rgba_to_yuv420p(
+                    &RgbaSource {
+                        bytes: &pixels,
+                        width: 32,
+                        height: 18,
+                        format: SourcePixelFormat::Bgra,
+                    },
+                    &mut bytes,
+                    width,
+                    height,
+                    PixelRect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    true,
+                    options,
+                ));
+                let mut luma = bytes[..(width * height) as usize].to_vec();
+                luma.sort_unstable();
+                luma.dedup();
+                assert!(luma.len() <= 2, "{name} at {width}x{height}: {luma:?}");
+            }
+        }
+    }
+
+    /// `cargo test -p videorc-backend --bin videorc-backend live_frame_scale_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "timing probe, run by hand"]
+    fn live_frame_scale_cost() {
+        let hd: &[(u32, u32)] = &[
+            (341, 192),
+            (683, 384),
+            (960, 540),
+            (1440, 810),
+            (1920, 1080),
+        ];
+        let uhd: &[(u32, u32)] = &[
+            (341, 192),
+            (683, 384),
+            (960, 540),
+            (1440, 810),
+            (1920, 1080),
+            (2048, 1152),
+        ];
+        for ((width, height), sizes) in [((1920_u32, 1080_u32), hd), ((3840, 2160), uhd)] {
+            let mut bytes = vec![0u8; raw_yuv420p_len(width, height)];
+            for &(w, h) in sizes {
+                let live = live_frame_image_source(&CpuLiveFrame {
+                    bgra: Arc::new((0..w * h * 4).map(|i| (i * 31 % 251) as u8).collect()),
+                    width: w,
+                    height: h,
+                    ..solid_frame([0; 4])
+                });
+                // Both ways in turn, so a load that passes hits both. The
+                // old way is the picture's; a new revision per frame keeps
+                // it out of the picture cache, as a live frame is.
+                let mut times = [Vec::new(), Vec::new()];
+                for revision in 0..100 {
+                    for (path, times) in ["poster", LIVE_BACKGROUND_FRAME_IMAGE_PATH]
+                        .into_iter()
+                        .zip(&mut times)
+                    {
+                        let source = CompositorImageSource {
+                            image_path: path.to_string(),
+                            content_revision: revision,
+                            ..live.clone()
+                        };
+                        let started = Instant::now();
+                        render_scene_background(
+                            Some(&background()),
+                            Some(&source),
+                            width,
+                            height,
+                            &mut bytes,
+                        );
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                let [before, after] = times.map(|mut times| {
+                    times.sort_by(f64::total_cmp);
+                    (times[50], times[95])
+                });
+                eprintln!(
+                    "{w}x{h} to {width}x{height}: median {:.2} -> {:.2} ms, p95 {:.2} -> {:.2} ms, {:.1} % of a frame at 30, {:.1} % at 60",
+                    before.0,
+                    after.0,
+                    before.1,
+                    after.1,
+                    after.0 * 3.0,
+                    after.0 * 6.0,
+                );
+            }
+        }
     }
 
     #[test]

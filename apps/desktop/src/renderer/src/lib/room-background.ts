@@ -21,7 +21,8 @@ import type { PreparedBackgroundAsset } from './room-scene-publisher'
  * at most `BACKGROUND_ASSET_MAX_SIDE`, encoded (WebP, JPEG where the encoder
  * has no WebP) under `BACKGROUND_ASSET_MAX_BYTES` and named by its SHA-256;
  * a live background is the shader's id, look, Dim and one phase clock that
- * continues across look and motion changes without a jump, as natively.
+ * continues across look and motion changes without a jump, as natively. A live
+ * background the page can't draw goes as its still, which is a picture.
  */
 export type PreparedBackground = {
   background: SceneBackground
@@ -55,9 +56,8 @@ export function createRoomBackgrounds(deps: RoomBackgroundDeps): {
   const pictures = new Map<string, Promise<PreparedBackgroundAsset>>()
   return {
     async prepare(background) {
-      if (background.live) {
+      if (background.live && isLiveBackgroundId(background.live.id)) {
         const { id, look, motion } = background.live
-        if (!isLiveBackgroundId(id)) throw new Error('This live background is not known here.')
         const spec = deps.clockSpec(id, look)
         if (!spec) throw new Error("This live background's look is not known here.")
         const rate = spec.rate * (motion === 'calm' ? 0.5 : 1)

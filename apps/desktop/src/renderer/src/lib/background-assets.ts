@@ -27,6 +27,7 @@ import {
 import {
   LIVE_BACKGROUND_DEFAULT_LOOKS,
   LIVE_BACKGROUND_IDS,
+  currentPosterAssetId,
   isLiveBackgroundId,
   livePosterAssetId,
   parseLivePosterAssetId,
@@ -457,13 +458,29 @@ export function normalizeLiveSettings(id: LiveBackgroundId, raw: unknown): LiveB
   }
 }
 
+/** The live background and look shown for one that left the catalogue. */
+function liveStandIn(gone: string, look: unknown): ReturnType<typeof parseLivePosterAssetId> {
+  const poster = `live-${gone}-${look}`
+  const current = currentPosterAssetId(poster)
+  return current === poster ? null : parseLivePosterAssetId(current)
+}
+
 function normalizeLiveState(raw: unknown): LiveBackgroundState {
   const data = (raw ?? {}) as Partial<LiveBackgroundState>
   const settings: LiveBackgroundState['settings'] = {}
   for (const id of LIVE_BACKGROUND_IDS) {
     if (data.settings?.[id]) settings[id] = normalizeLiveSettings(id, data.settings[id])
   }
-  return { activeId: isLiveBackgroundId(data.activeId) ? data.activeId : null, settings }
+  if (isLiveBackgroundId(data.activeId)) return { activeId: data.activeId, settings }
+  // The active one may be gone from the catalogue: its stand-in keeps the choices.
+  const gone: unknown = data.activeId
+  if (typeof gone !== 'string') return { activeId: null, settings }
+  const stored = (data.settings as Record<string, LiveBackgroundSettings> | undefined)?.[gone]
+  // Picked but never tuned, it has no look stored: it showed its first one.
+  const standIn = liveStandIn(gone, stored?.look) ?? liveStandIn(gone, 'silver-line')
+  if (!standIn) return { activeId: null, settings }
+  settings[standIn.id] = normalizeLiveSettings(standIn.id, { ...stored, look: standIn.look })
+  return { activeId: standIn.id, settings }
 }
 
 /** The scene background for a live background with its choices: its poster plus the shader. */

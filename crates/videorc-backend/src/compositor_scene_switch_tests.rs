@@ -2953,14 +2953,28 @@ async fn a_camera_that_is_only_ready_is_never_read_by_the_picture() {
 
     let mut sources = CompositorLiveSources::default();
     let mut cache = CompositorRenderCache::refresh_initial(&state).await;
-    for _ in 0..5 {
+    // A picture leaves the camera out while someone else holds its runtime (the
+    // keeper, a status read). Only the first ones can be without it: after that
+    // the picture keeps the camera it has.
+    let mut reads = 0;
+    for attempt in 0.. {
         publish(&state, &mut sources, &mut cache).await;
-        let read = sources
-            .camera
-            .as_ref()
-            .and_then(|camera| camera.source_key());
-        assert_eq!(read, Some(&shown), "the scene's camera is the one read");
-        assert!(sources.other_cameras.is_empty(), "and no other one");
+        assert!(sources.other_cameras.is_empty(), "no other camera is read");
+        let read = sources.camera.as_ref().map(|camera| camera.source_key());
+        if read.is_none() && reads == 0 {
+            assert!(attempt < 200, "the scene's camera was never read");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            continue;
+        }
+        assert_eq!(
+            read,
+            Some(Some(&shown)),
+            "the scene's camera is the one read"
+        );
+        reads += 1;
+        if reads == 5 {
+            break;
+        }
     }
     crate::preview_camera::shutdown_preview_camera(&state).await;
 }

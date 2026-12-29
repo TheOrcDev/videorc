@@ -210,6 +210,156 @@
         }
       ],
       "name": "Ghost Fibers"
+    },
+    {
+      "id": "veils",
+      "looks": [
+        {
+          "id": "cold-veil",
+          "name": "Cold Veil",
+          "posterAssetId": "live-veils-cold-veil"
+        },
+        {
+          "id": "ember",
+          "name": "Ember",
+          "posterAssetId": "live-veils-ember"
+        },
+        {
+          "id": "paper",
+          "name": "Paper",
+          "posterAssetId": "live-veils-paper"
+        }
+      ],
+      "name": "Veils"
+    },
+    {
+      "id": "smoke",
+      "looks": [
+        {
+          "id": "wisps",
+          "name": "Wisps",
+          "posterAssetId": "live-smoke-wisps"
+        },
+        {
+          "id": "low-fog",
+          "name": "Low Fog",
+          "posterAssetId": "live-smoke-low-fog"
+        },
+        {
+          "id": "incense",
+          "name": "Incense",
+          "posterAssetId": "live-smoke-incense"
+        }
+      ],
+      "name": "Smoke"
+    },
+    {
+      "id": "topography",
+      "looks": [
+        {
+          "id": "night-lines",
+          "name": "Night Lines",
+          "posterAssetId": "live-topography-night-lines"
+        },
+        {
+          "id": "guide-glow",
+          "name": "Guide Glow",
+          "posterAssetId": "live-topography-guide-glow"
+        },
+        {
+          "id": "graphite",
+          "name": "Graphite",
+          "posterAssetId": "live-topography-graphite"
+        }
+      ],
+      "name": "Topography"
+    },
+    {
+      "id": "dot-field",
+      "looks": [
+        {
+          "id": "night-relief",
+          "name": "Night Relief",
+          "posterAssetId": "live-dot-field-night-relief"
+        },
+        {
+          "id": "reeds",
+          "name": "Reeds",
+          "posterAssetId": "live-dot-field-reeds"
+        },
+        {
+          "id": "drum-skin",
+          "name": "Drum Skin",
+          "posterAssetId": "live-dot-field-drum-skin"
+        }
+      ],
+      "name": "Dot Field"
+    },
+    {
+      "id": "pixel-valley",
+      "looks": [
+        {
+          "id": "dusk",
+          "name": "Dusk",
+          "posterAssetId": "live-pixel-valley-dusk"
+        }
+      ],
+      "name": "Pixel Valley"
+    },
+    {
+      "id": "rainy-window",
+      "looks": [
+        {
+          "id": "evening",
+          "name": "Evening",
+          "posterAssetId": "live-rainy-window-evening"
+        }
+      ],
+      "name": "Rainy Window"
+    },
+    {
+      "id": "canyon",
+      "looks": [
+        {
+          "id": "sandstone",
+          "name": "Sandstone",
+          "posterAssetId": "live-canyon-sandstone"
+        }
+      ],
+      "name": "Canyon"
+    },
+    {
+      "id": "frost",
+      "looks": [
+        {
+          "id": "blue-ice",
+          "name": "Blue Ice",
+          "posterAssetId": "live-frost-blue-ice"
+        }
+      ],
+      "name": "Frost"
+    },
+    {
+      "id": "sea-villa",
+      "looks": [
+        {
+          "id": "daylight",
+          "name": "Daylight",
+          "posterAssetId": "live-sea-villa-daylight"
+        }
+      ],
+      "name": "Sea Villa"
+    },
+    {
+      "id": "robot-room",
+      "looks": [
+        {
+          "id": "neon",
+          "name": "Neon",
+          "posterAssetId": "live-robot-room-neon"
+        }
+      ],
+      "name": "Robot Room"
     }
   ]
 }

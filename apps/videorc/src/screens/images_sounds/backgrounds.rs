@@ -14,9 +14,9 @@ use videorc_app_core::assets::{
     BackgroundAssetSlot, BackgroundAssetSlotStatus, BackgroundFit, BackgroundStyle,
     BackgroundStylePatch, LIVE_BACKGROUND_MOTION_OPTIONS, LiveBackgroundMotion,
     LiveBackgroundSettings, LiveBackgroundSettingsPatch, NumericStyleField,
-    default_background_style, live_background_looks, live_background_shown_look,
-    live_background_style_fields, normalize_live_settings, resolve_asset_disk_path, slot_asset,
-    slot_display_status, slot_name,
+    default_background_style, live_background_has_motion, live_background_looks,
+    live_background_shown_look, live_background_style_fields, normalize_live_settings,
+    resolve_asset_disk_path, slot_asset, slot_display_status, slot_name,
 };
 use videorc_app_core::studio::camera_background_view::{
     CAMERA_PICTURE_TURNS_OFF, ChoiceId, ON_CAMERA_BADGE, PICTURE_UNAVAILABLE,
@@ -408,7 +408,8 @@ pub(super) fn live_background_style_popover(
                         );
                     });
                 });
-            for (value, label) in live_background_looks(live_id) {
+            let looks = live_background_looks(live_id);
+            for (value, label) in looks {
                 look_select = look_select.option(*value, *label);
             }
 
@@ -441,22 +442,27 @@ pub(super) fn live_background_style_popover(
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(Label::new(assets::LIVE_LOOK))
-                        .child(look_select),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(Label::new(assets::LIVE_MOTION))
-                        .child(motion_control),
-                );
+                // A single look leaves nothing to choose.
+                .when(looks.len() > 1, |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(Label::new(assets::LIVE_LOOK))
+                            .child(look_select),
+                    )
+                })
+                .when(live_background_has_motion(live_id), |body| {
+                    body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(Label::new(assets::LIVE_MOTION))
+                            .child(motion_control),
+                    )
+                });
             for (spec, (field, state)) in live_background_style_fields()
                 .iter()
                 .zip(slider_states.iter())

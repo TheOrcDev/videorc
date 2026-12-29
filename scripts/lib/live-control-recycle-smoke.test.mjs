@@ -112,7 +112,13 @@ test('production lane cannot dispatch without an independent deadline', () => {
   assert.ok(responseOwner, 'production mutation response owner must exist')
   assert.match(
     wrapper,
-    /spawn_websocket_mutation_execution_with_deadline\(\s*executor,\s*state,\s*text,\s*handler,\s*retention,\s*stateful_tracker,\s*move \|deadline_state\| \{\s*arm_runtime_independent_mutation_deadline\(deadline_state, max_execution_age\)\s*\},\s*\)/
+    /spawn_websocket_mutation_execution_with_deadline\(\s*executor,\s*state,\s*text,\s*handler,\s*retention,\s*stateful_tracker,\s*move \|deadline_state\| \{\s*arm_runtime_independent_mutation_deadline\(deadline_state, work, max_execution_age\)\s*\},\s*\)/
+  )
+  // What the deadline may leave out is read from the command itself, so no
+  // caller can hand a longer patience in.
+  assert.match(
+    wrapper,
+    /let work = websocket_method_work\(websocket_command_method\(text\.as_str\(\)\)\.as_str\(\)\);/
   )
   const missingDeadline = helper.match(
     /let Some\(execution_deadline_completion\) = arm\(state\.clone\(\)\) else \{[\s\S]*?return Err\(WebSocketMutationStartFailure::DeadlineUnavailable\);\s*\};/

@@ -1095,6 +1095,35 @@ describe('hydrateScenes and normalizeScene', () => {
     expect(read).not.toHaveProperty('cameras')
   })
 
+  it('opens a scene saved with Horizon (0.40.3), with its stand-in', () => {
+    const background = (id: string, look: string): Scene['background'] => ({
+      assetId: `live-${id}-${look}`,
+      fit: 'fill',
+      scale: 100,
+      offsetX: 0,
+      offsetY: 0,
+      blurPx: 0,
+      dimPercent: 20,
+      saturationPercent: 100,
+      vignettePercent: 0,
+      visibilityPercent: 30,
+      live: { id: id as 'veils', look, motion: 'calm' }
+    })
+    const stored = (id: string, looks: string[]): SceneLibrary => {
+      const base = library()
+      return {
+        ...base,
+        scenes: base.scenes.map((entry, index) =>
+          looks[index] ? { ...entry, background: background(id, looks[index]) } : entry
+        )
+      }
+    }
+    const result = hydrateScenes(stored('horizon', ['orbit', 'coal-edge']))
+    expect(result.error).toBeNull()
+    expect(result.library).toEqual(hydrateScenes(stored('veils', ['cold-veil', 'ember'])).library)
+    expect(result.library!.scenes[0]!.background).toEqual(background('veils', 'cold-veil'))
+  })
+
   it('rejects only the malformed entries, and says so', () => {
     const good = library()
     const result = hydrateScenes({

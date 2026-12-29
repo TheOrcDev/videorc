@@ -132,13 +132,28 @@ pub fn live_background_name(id: &str) -> &'static str {
         "dither" => "Dither",
         "ferrofluid" => "Ferrofluid",
         "ghost-fibers" => "Ghost Fibers",
+        "veils" => "Veils",
+        "smoke" => "Smoke",
+        "topography" => "Topography",
+        "dot-field" => "Dot Field",
+        "pixel-valley" => "Pixel Valley",
+        "rainy-window" => "Rainy Window",
+        "canyon" => "Canyon",
+        "frost" => "Frost",
+        "sea-villa" => "Sea Villa",
+        "robot-room" => "Robot Room",
         _ => "Live",
     }
 }
 
-/// `liveBackgroundLabel`: "Silk · Satin".
+/// `liveBackgroundLabel`: "Silk · Satin", or only the name of a background
+/// with a single look.
 pub fn live_background_label(id: &str, look: &str) -> String {
-    format!("{} · {}", live_background_name(id), look_name(id, look))
+    let name = live_background_name(id);
+    if live_background_looks(id).len() == 1 {
+        return name.to_string();
+    }
+    format!("{name} · {}", look_name(id, look))
 }
 
 /// `LIVE_BACKGROUND_CATALOG[id].looks`: each look's id and name, in the
@@ -187,6 +202,32 @@ pub fn live_background_looks(id: &str) -> &'static [(&'static str, &'static str)
             ("fiber", "Fiber Optic"),
             ("ember", "Ember"),
         ],
+        "veils" => &[
+            ("cold-veil", "Cold Veil"),
+            ("ember", "Ember"),
+            ("paper", "Paper"),
+        ],
+        "smoke" => &[
+            ("wisps", "Wisps"),
+            ("low-fog", "Low Fog"),
+            ("incense", "Incense"),
+        ],
+        "topography" => &[
+            ("night-lines", "Night Lines"),
+            ("guide-glow", "Guide Glow"),
+            ("graphite", "Graphite"),
+        ],
+        "dot-field" => &[
+            ("night-relief", "Night Relief"),
+            ("reeds", "Reeds"),
+            ("drum-skin", "Drum Skin"),
+        ],
+        "pixel-valley" => &[("dusk", "Dusk")],
+        "rainy-window" => &[("evening", "Evening")],
+        "canyon" => &[("sandstone", "Sandstone")],
+        "frost" => &[("blue-ice", "Blue Ice")],
+        "sea-villa" => &[("daylight", "Daylight")],
+        "robot-room" => &[("neon", "Neon")],
         _ => &[],
     }
 }
@@ -208,6 +249,11 @@ fn look_name(id: &str, look: &str) -> String {
         .find(|(known, _)| *known == look)
         .map(|(_, name)| (*name).to_string())
         .unwrap_or_else(|| look.to_string())
+}
+
+/// `liveBackgroundHasMotion`: a room plays films, which have one speed.
+pub fn live_background_has_motion(id: &str) -> bool {
+    !matches!(id, "sea-villa" | "robot-room")
 }
 
 /// `LIVE_BACKGROUND_MOTION_OPTIONS`: Motion's segments (value, label).
@@ -289,9 +335,15 @@ pub fn wants_live_background_status(working_background: Option<&Value>) -> bool 
         .is_some_and(|id| !id.is_empty())
 }
 
-/// The ten live backgrounds the Images page offers, in catalogue order.
+/// The live backgrounds the Images page offers, in catalogue order.
 pub fn live_backgrounds_offered() -> &'static [&'static str] {
     &LIVE_BACKGROUND_IDS
+}
+
+/// The live backgrounds first-run setup offers: the first ten, so its picker
+/// keeps three rows (Electron's `LIVE_BACKGROUND_SETUP`).
+pub fn live_backgrounds_in_setup() -> &'static [&'static str] {
+    &LIVE_BACKGROUND_IDS[..10]
 }
 
 /// Takeover import button label.
@@ -318,18 +370,7 @@ pub fn background_import_label(importing: bool) -> &'static str {
 /// Resolve by saved identity so live shader metadata and all style defaults
 /// follow the scene background normalizer.
 pub fn live_background_style(id: &str) -> Option<serde_json::Value> {
-    let look = match id {
-        "silk" => "satin",
-        "side-rays" => "sunbeam",
-        "plasma-wave" => "plasma",
-        "liquid-chrome" => "polished",
-        "line-waves" => "silk",
-        "beams" | "ferrofluid" => "studio",
-        "color-bends" => "default",
-        "dither" => "classic",
-        "ghost-fibers" => "violet",
-        _ => return None,
-    };
+    let look = super::live_background_default_look(id)?;
     crate::scenes::background::normalize_saved_background(Some(&serde_json::json!({
         "assetId": format!("live-{id}-{look}"),
     })))
@@ -537,10 +578,9 @@ mod tests {
     }
 
     #[test]
-    fn every_live_background_has_three_looks_in_catalogue_order() {
+    fn every_live_background_starts_with_its_default_look() {
         for id in live_backgrounds_offered() {
             let looks = live_background_looks(id);
-            assert_eq!(looks.len(), 3, "{id}");
             // The first look is the default the registry falls back to.
             assert_eq!(
                 Some(looks[0].0),
@@ -552,6 +592,11 @@ mod tests {
             live_background_label("ghost-fibers", "fiber"),
             "Ghost Fibers · Fiber Optic"
         );
+        // A single look needs no name beside it.
+        assert_eq!(
+            live_background_label("pixel-valley", "dusk"),
+            "Pixel Valley"
+        );
         assert_eq!(
             live_background_shown_look("silk", "midnight"),
             Some("midnight")
@@ -562,6 +607,10 @@ mod tests {
 
     #[test]
     fn adjust_style_offers_motion_visibility_and_dim_with_their_ranges() {
+        assert!(live_background_has_motion("frost"));
+        // A room's films have one speed.
+        assert!(!live_background_has_motion("sea-villa"));
+        assert!(!live_background_has_motion("robot-room"));
         assert_eq!(
             LIVE_BACKGROUND_MOTION_OPTIONS,
             [("calm", "Calm"), ("normal", "Normal")]
@@ -708,6 +757,9 @@ mod tests {
     fn live_names() {
         assert_eq!(live_background_name("silk"), "Silk");
         assert_eq!(live_background_label("silk", "satin"), "Silk · Satin");
-        assert_eq!(live_backgrounds_offered().len(), 10);
+        for id in live_backgrounds_offered() {
+            assert_ne!(live_background_name(id), "Live", "{id}");
+        }
+        assert_eq!(live_backgrounds_in_setup().last(), Some(&"ghost-fibers"));
     }
 }

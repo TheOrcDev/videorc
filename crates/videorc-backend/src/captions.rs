@@ -323,6 +323,7 @@ async fn produce_caption_contract_test_audio_at_peak(
         tokio::time::sleep_until(tokio::time::Instant::from_std(buffer_end)).await;
         let mut frame = AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 2,
@@ -3981,6 +3982,11 @@ pub(crate) async fn retire_buddy_speech(state: &AppState) {
     coordinator.speech_started_at = None;
 }
 
+#[cfg(test)]
+pub(crate) async fn buddy_speech_admitted_for_tests(state: &AppState) -> bool {
+    state.captions.lock().await.speech_admitted
+}
+
 pub(crate) async fn grant_buddy_speech(state: &AppState) {
     if state.process_shutdown_requested() {
         return;
@@ -4086,7 +4092,7 @@ pub(crate) async fn configure_marker_voice(
             "room-ownership-lost",
             "Turn listening off and on again after continuing this show here.",
         ))
-    } else if !crate::cohost::premium_entitled() {
+    } else if !crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::SpokenMarkers) {
         Some(CohostListening::blocked(
             "premium-required",
             "Sidekick voice markers require Videorc Premium.",
@@ -4298,7 +4304,7 @@ async fn sync_listen_for_point_now(state: &AppState) -> (crate::protocol::PointH
     let block = point_voice_block(
         settings.enabled,
         settings.consent,
-        crate::cohost::premium_entitled(),
+        crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::PointByVoice),
         crate::account::stored_session_token().is_some(),
         crate::service_flags::buddy_voice_commands_enabled(state),
     )
@@ -4410,7 +4416,7 @@ fn point_audio_owned(
         && !coordinator.privacy_teardown_failed
         && session.source_valid()
         && !session.stop.load(Ordering::Acquire)
-        && crate::cohost::premium_entitled()
+        && crate::ai_route::plan_allows(&session.state, crate::ai_route::AiFeature::PointByVoice)
         && crate::account::stored_session_token().is_some()
         && crate::service_flags::buddy_voice_commands_enabled(&session.state)
 }
@@ -4809,7 +4815,7 @@ fn marker_audio_owned(
             .or_else(|| target.map(|target| target.session_id.as_str())),
     ) && session.source_valid()
         && !session.stop.load(Ordering::Acquire)
-        && crate::cohost::premium_entitled()
+        && crate::ai_route::plan_allows(&session.state, crate::ai_route::AiFeature::SpokenMarkers)
         && crate::account::stored_session_token().is_some()
         && crate::service_flags::buddy_voice_commands_enabled(&session.state)
 }
@@ -10581,6 +10587,7 @@ mod tests {
         let session = test_caption_session(&state, false);
         let old = AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 2,
@@ -10603,6 +10610,7 @@ mod tests {
             // This known past buffer ends at most 10ms after the first grant.
             // Its 20ms PCM crosses that boundary; no future wall-clock stamp.
             let crossing = AudioFrame {
+                captured_within: None,
                 captured_at: first_grant
                     + first_grant
                         .elapsed()
@@ -11242,6 +11250,7 @@ mod tests {
     async fn handover_backlog_replays_before_live_frames() {
         let frame = |timestamp_micros| AudioFrame {
             timestamp_micros,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -13281,6 +13290,7 @@ mod tests {
         let probe = install_caption_sign_out_test_session(&state).await;
         offer_caption_frame(&crate::audio::AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 1,
@@ -13959,6 +13969,7 @@ mod tests {
         // Must never panic or block from the audio thread when captions are off.
         offer_caption_frame(&AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: std::time::Instant::now(),
             sample_rate: 48_000,
             channels: 2,
@@ -17125,6 +17136,7 @@ mod tests {
         session.receiver = queued_rx;
         let raw_frame = |captured_at| AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at,
             sample_rate: 16_000,
             channels: 1,

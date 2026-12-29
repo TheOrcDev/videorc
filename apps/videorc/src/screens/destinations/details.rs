@@ -228,6 +228,7 @@ impl DestinationsPanel {
                 title_error: title_issue,
                 description: &inputs.description,
                 description_error: description_issue,
+                page: &self.setup_scroll,
                 privacy: youtube_on
                     .then(|| draft_now.map(|d| d.default_privacy).unwrap_or_default()),
                 disabled: disabled || state.save_pending,

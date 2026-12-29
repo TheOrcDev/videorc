@@ -1497,7 +1497,6 @@ describe('backend RPC contract', () => {
     }
     // Every catalogue id passes, the plan 194 five included: the strict
     // contract once rejected a status by omission (plan 190 S11).
-    expect(LIVE_BACKGROUND_IDS).toHaveLength(10)
     for (const id of LIVE_BACKGROUND_IDS) {
       const liveBackground = { ...shader, id, look: LIVE_BACKGROUND_DEFAULT_LOOKS[id] }
       expect(validateBackendRpcResult('compositor.status', { ...status, liveBackground })).toEqual({
@@ -5167,6 +5166,15 @@ describe('diagnostics.linuxDesktop (plan 257 S18)', () => {
       groups: []
     }
     expect(validateBackendRpcResult('diagnostics.linuxDesktop', bare)).toStrictEqual(bare)
+    const lockedOut = { ...answer, graphicsCardLockedOut: true }
+    expect(validateBackendRpcResult('diagnostics.linuxDesktop', lockedOut)).toStrictEqual(lockedOut)
+  })
+
+  it('answers whether the graphics card works again', () => {
+    expect(validateBackendRpcResult('graphicsCard.tryAgain', { works: false })).toEqual({
+      works: false
+    })
+    expect(() => validateBackendRpcResult('graphicsCard.tryAgain', {})).toThrow()
   })
 
   it('refuses unknown states, nulls and extra fields', () => {

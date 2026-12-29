@@ -48,6 +48,7 @@ import {
 
 import { spawnProcessGroup } from './process-group.mjs'
 import { ALLOW_REAL_DEVICES_ENV, SMOKE_RUN_ENV } from './smoke-fixture-devices.mjs'
+import { createStopHangTrap } from './stop-hang-trap.mjs'
 
 import { assertSmokeCommandConnection } from './smoke-command-client.mjs'
 
@@ -687,13 +688,25 @@ export async function launchDevApp({
     const spawnedAt = performance.now()
     const child = spawn(spawnSpec.command, spawnSpec.args, spawnSpec.options)
     if (child.pid) onSpawn?.(child.pid, child)
+    // Hosted Macs only, and only when the job asks for it.
+    const stopHangTrap = createStopHangTrap({
+      env: { ...process.env, ...env },
+      log: (line) => {
+        if (!stopping) onLine?.(line)
+      }
+    })
 
     const stop = async () => {
       stopping = true
       if (launchPollTimer) clearInterval(launchPollTimer)
-      return launchViaMacosLaunchServices
-        ? stopMacosLaunchServicesApp(child, connections, spawnSpec.appOwnership)
-        : stopProcess(child)
+      try {
+        return await (launchViaMacosLaunchServices
+          ? stopMacosLaunchServicesApp(child, connections, spawnSpec.appOwnership)
+          : stopProcess(child))
+      } finally {
+        // Only waits when a hung Stop is being saved; never throws.
+        await stopHangTrap?.dispose()
+      }
     }
     const launchError = (message) => new Error(devAppFailureMessage(message, recentOutput))
     const rejectAfterStop = async (message) => {
@@ -735,6 +748,7 @@ export async function launchDevApp({
     const handleLine = (line) => {
       if (!line.trim()) return
       rememberRecentOutput(recentOutput, redactMarkerPayload(line))
+      stopHangTrap?.onLine(line)
       if (onLine && !stopping) onLine(line)
       const idx = line.indexOf(MARKER_PREFIX)
       if (idx === -1) return
@@ -809,6 +823,7 @@ export async function launchDevApp({
       if (launchPollTimer) clearInterval(launchPollTimer)
       stdoutLines.flush()
       stderrLines.flush()
+      void stopHangTrap?.dispose()
       void rejectAfterStop(
         `Dev app exited before handshake completed: code=${code} signal=${signal}`
       )

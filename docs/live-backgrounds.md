@@ -1,42 +1,61 @@
 # Live backgrounds
 
 A live background is an animated background behind your screen and camera
-(plan 190). Ten ship, from React Bits by David Haz: **Silk**, **Side
-Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan 190), and
-**Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost Fibers**
-(plan 194). Each has three looks. They are free for everyone, on macOS,
-Windows and Linux.
+(plan 190). Twenty ship. Ten are from React Bits by David Haz: **Silk**,
+**Side Rays**, **Plasma Wave**, **Liquid Chrome** and **Line Waves** (plan
+190), and **Beams**, **Color Bends**, **Dither**, **Ferrofluid** and **Ghost
+Fibers** (plan 194). Eight are looped designs: **Veils**, **Smoke**,
+**Topography** and **Dot Field** with three looks each, and **Pixel Valley**,
+**Rainy Window**, **Canyon** and **Frost** with one. Two are
+rooms, sharp pictures with small films in them: **Sea Villa** and **Robot
+Room**. They are free for everyone, on macOS, Windows and Linux.
 
 ## Using them
 
-- **Pick** one in Assets → Backgrounds, in the **Live** group (two rows of
-  five). A click puts
-  it on the scene, and a click on the active tile takes it off. Picking a
-  picture takes a live background off, and the other way round: a scene has
-  one background.
+- **Pick** one in Assets → Backgrounds, in the **Live** group (rows of
+  five). A click puts it on the scene, and a click on the active tile takes it
+  off. Picking a picture takes a live background off, and the other way round:
+  a scene has one background.
+- **First-run setup** offers the first ten.
 - **Adjust style** on a live tile has four controls:
-  - **Look**: three per background.
-  - **Motion**: Calm (the default) or Normal. Calm is half the React Bits
-    speed: classier behind content and cheaper for a stream's encoder.
+  - **Look**: three per background; not shown for one with a single look.
+  - **Motion**: Calm (the default) or Normal. Calm is half speed:
+    classier behind content and cheaper for a stream's encoder. Not shown for
+    a room: its films have one speed.
   - **Visibility**: how much of the frame the background shows around the
     screen, as for pictures.
   - **Dim**: darkens the background.
 - **Saved scenes** remember the live background, its look and its motion.
+  Horizon was in 0.40.3 only. A scene that has it gets a stand-in when it is
+  read and keeps its other settings: Orbit becomes Cold Veil, Coal Edge
+  becomes Ember, Silver Line becomes Wisps (`currentPosterAssetId`,
+  `current_poster_asset_id`). The native app leaves the stored scene as it was
+  until someone changes its background.
 - The animation starts on the frame the tile shows, so the first frame is
   the picture you clicked.
 
-| Background    | Looks                         |
-| ------------- | ----------------------------- |
-| Silk          | Satin, Champagne, Midnight    |
-| Side Rays     | Sunbeam, Moonlight, Spotlight |
-| Plasma Wave   | Plasma, Ember, Glacier        |
-| Liquid Chrome | Polished, Gold, Mercury       |
-| Line Waves    | Silk, Gold, Aurora            |
-| Beams         | Studio, Chrome, Ember         |
-| Color Bends   | Default, Ember, Ocean         |
-| Dither        | Classic, Amber, Blueprint     |
-| Ferrofluid    | Studio, Ember, Frost          |
-| Ghost Fibers  | Violet, Fiber Optic, Ember    |
+| Background    | Looks                             |
+| ------------- | --------------------------------- |
+| Silk          | Satin, Champagne, Midnight        |
+| Side Rays     | Sunbeam, Moonlight, Spotlight     |
+| Plasma Wave   | Plasma, Ember, Glacier            |
+| Liquid Chrome | Polished, Gold, Mercury           |
+| Line Waves    | Silk, Gold, Aurora                |
+| Beams         | Studio, Chrome, Ember             |
+| Color Bends   | Default, Ember, Ocean             |
+| Dither        | Classic, Amber, Blueprint         |
+| Ferrofluid    | Studio, Ember, Frost              |
+| Ghost Fibers  | Violet, Fiber Optic, Ember        |
+| Veils         | Cold Veil, Ember, Paper           |
+| Smoke         | Wisps, Low Fog, Incense           |
+| Topography    | Night Lines, Guide Glow, Graphite |
+| Dot Field     | Night Relief, Reeds, Drum Skin    |
+| Pixel Valley  | Dusk                              |
+| Rainy Window  | Evening                           |
+| Canyon        | Sandstone                         |
+| Frost         | Blue Ice                          |
+| Sea Villa     | Daylight                          |
+| Robot Room    | Neon                              |
 
 ## Where it moves, and where it shows a still
 
@@ -59,6 +78,7 @@ already exists, and says why in `CompositorStatus.liveBackground.reason`.
 | A software GPU (llvmpipe, SwiftShader)                       | No, the poster      | `software-gpu`                                                                                                                                                 |
 | Windows on WARP (no D3D11 session)                           | No, the poster      | `cpu-fallback`                                                                                                                                                 |
 | Linux without EGL/GLES or a usable render node               | No, the poster      | `no-gpu`, `quarantined-node`                                                                                                                                   |
+| Cloud show, talk show: Veils and all after it                | No, the poster      | The room page can't draw these yet, so their poster goes as a picture; the first ten move (`cloud-scene.ts`, `cloud_scene/types.rs`)                           |
 | Vertical simulcast leg, ISO legs, Clean cut                  | No, as for pictures | Windows' vertical leg draws the poster; the others draw no background                                                                                          |
 
 ### Welcome screen
@@ -204,7 +224,9 @@ With one on, measured on an Apple M4 (plan 190 "Measured cost", plan 194
 - **Memory**: scratch beside the live frame (8 MB at 1080p):
   - 0–2 MB for Silk, Side Rays, Liquid Chrome, Line Waves, Color Bends,
     Dither (at 1080p) and Ferrofluid;
-  - about 7 MB for Beams, 13 MB for Plasma Wave and 22 MB for Ghost Fibers.
+  - about 7 MB for Beams, 13 MB for Plasma Wave and 22 MB for Ghost Fibers;
+  - by their sizes 4 MB for Canyon and 15 MB for Frost, most of it pictures
+    that are drawn once and kept.
 
 ### The budget guard
 
@@ -226,7 +248,7 @@ interval and checks the compositor's missed deadlines:
   deadlines. The "graphics card is busy" event is sent once each time the
   background lands on the poster.
 - A new look or motion keeps the level and the wait. A different background
-  starts again at full size, since the ten cost very different amounts
+  starts again at full size, since they cost very different amounts
   (`live_background/guard.rs`).
 - It takes no reading while a takeover screen is up, nor for 2 s after one
   comes off, and the level it had stays. A takeover uploads its picture on
@@ -244,11 +266,40 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   - `u[1]` = the background's internal size and Dim;
   - `u[2..16]` = per-look constants.
 - `sizes.rs`: internal sizes and scratch:
-  - soft backgrounds render at most 1080 on the short side, Ferrofluid at
-    most 810 (its march is the costliest; owner call, plan 194);
-  - Line Waves and Dither render at full size;
+  - `max_short_side`: the longest short side each background renders at, above
+    which its frame is drawn up. 1080 for most, 810 for Ferrofluid (its march
+    is the costliest; owner call, plan 194), 432 for Veils, 384 for
+    Smoke, 648 for Canyon, 864 for Frost, 960 for Rainy Window, 1152 for
+    Topography and Dot Field. Line Waves, Dither, Pixel Valley and a room
+    always render at full size;
+  - `min_half_short_side`: where the guard's Half level stops. Veils stays at
+    270, because half its size shows steps on its bright edges;
   - plus Silk's field, Plasma Wave's chain, Beams' mipmapped field,
     Dither's cell field, Ferrofluid's grid and Ghost Fibers' bloom chain.
+- `looks.rs` again, `period`: a looped design repeats after this many seconds
+  without a seam, and its phase is wrapped into one loop before it becomes a
+  32-bit float, so its fine steps stay even after a day. 0 never repeats.
+- `steps.rs`: Canyon and Frost draw a list of steps, each a
+  full-screen pass into its own half-float picture, then the live frame. A
+  **kept** step holds what never moves: the light in the canyon and the shape of
+  its walls, and the fibres of the paper.
+  It is drawn with the first frame and again only for another background, look or
+  size. All four renderers run the same list (the desktop gets it as `plan` in the
+  render JSON), so a new background of this kind needs no code of its own in them.
+- `room.rs`: a **room** is no shader alone. Its poster is the whole room in 4K,
+  and beside it lie `room-<id>.json`, one to six small films and up to three
+  lights. One FFmpeg decodes all films side by side into one strip, and
+  `glsl/room.frag` (`room.metal`, `room.hlsl`) lays them over the still:
+  - a film's outer 16 pixels go over into the still, except on the picture's own
+    edge; a light is added on straight values, as strong as its curve says;
+  - a renderer asks for the picture that is due at the tick, so nothing is
+    decoded while nobody looks, and films of one length stay in step for good;
+  - without a decoder the still stays with its lights; without the list or a
+    picture the poster shows;
+  - Electron's own Preview (Windows idle, Linux) shows the poster.
+  - `node scripts/pack-room.mjs <parts> <out>` checks an artist's parts (still
+    border, first picture, seam) and packs them. No golden grid covers a room;
+    `room::for_tests` is a small one every renderer has to draw the same.
 - `clock.rs`: the phase clock. Re-based on every change, so a look or motion
   change never jumps; a new background starts at its poster phase.
 - `guard.rs`: the budget guard.
@@ -256,6 +307,16 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   source of truth. Metal and D3D11 run hand ports that must match golden
   grids rendered from these
   (`crates/videorc-backend/tests/fixtures/live-background-golden.json`).
+- `glsl/field_kit.glsl`: what the looped designs share (loop, noise, OKLab
+  palette, sRGB). `glsl.rs` puts it before each of their files. Their ports are
+  `looped.metal` and `looped.hlsl`, and `kept.metal` and `kept.hlsl` for the ones
+  with steps, function by function in the same order.
+- `glsl/folded_sheet.glsl`: the thin folded sheet that Veils and Smoke draw.
+- `glsl/dice.glsl`: the random numbers of Pixel Valley and Rainy Window.
+- **Pixel Valley has two passes.** The first paints the landscape small, one
+  texel for each square (120 on the picture's short side); the second draws the
+  squares up with sharp edges. So it is cheap, and the same landscape at any
+  size. Its colours are numbers in `looks.rs`, four in a row of `u`.
 - `glsl.rs`: each background's passes. A pass is `FullScreen` (one triangle)
   or `Instanced { vertices, instances, blend }`: Ghost Fibers draws its dots
   and dust as instanced quads, additively blended into a cleared scene, then
@@ -264,6 +325,10 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
   target each frame; Videorc evaluates the settled target directly (a pure
   function of the phase), so every leg and every frame agree and nothing is
   carried between frames.
+- **Frost remembers nothing either.** Ink that runs into paper is usually worked
+  out from the frame before. Here it only ever moves straight away from its drop,
+  so a pixel walks back along that line to where its ink came from, and how much
+  the ink thinned out is the ratio of the speeds at both ends.
 - `export.rs`: writes `apps/desktop/src/shared/live-backgrounds.*.generated.json`
   for the desktop. Regenerate with
   `VIDEORC_UPDATE_LIVE_BACKGROUND_JSON=1 cargo test -p videorc-backend live_background::export`.
@@ -285,7 +350,8 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 
 ### Adding a look
 
-1. Add it to its background in `looks.rs`, from the React Bits preset file.
+1. Add it to its background in `looks.rs` (for the first ten, from the React
+   Bits preset file).
 2. Regenerate the desktop JSON and add the name to
    `apps/desktop/src/shared/live-background-catalog.ts` (a test pins them).
 3. `pnpm probe:live-background-cost -- --mode golden` and `-- --mode posters`.
@@ -295,8 +361,9 @@ The backend owns everything in `crates/videorc-backend/src/live_background/`:
 ### macOS (Metal)
 
 `live_background/metal.rs` runs the MSL ports on the primary leg's device
-and queue. The MSL itself is `live_background/live_background.metal`, a file
-of its own because the GPUI app compiles it too: first-run setup's backdrop
+and queue. The MSL itself is `live_background/live_background.metal` and, for the
+looped designs, `looped.metal` and `kept.metal`. The first is a file of its own because the GPUI
+app compiles it too: first-run setup's backdrop
 draws its Liquid Chrome pass in the app's own process
 (`apps/videorc/src/screens/first_run/backdrop.rs`, rules in
 `videorc_app_core::first_run::backdrop`), as Electron's renderer does with
@@ -324,8 +391,8 @@ In the backend:
 
 ### Windows (D3D11)
 
-`live_background/d3d11.rs` runs `d3d11.hlsl`, the hand port, on the D3D11
-media thread:
+`live_background/d3d11.rs` runs `d3d11.hlsl`, `looped.hlsl` and `kept.hlsl`, the hand
+ports, on the D3D11 media thread:
 
 - **Where.** The session pump sends the primary leg's live background as a
   `LiveBackground` composition source. The media thread renders the live
@@ -365,7 +432,9 @@ Windows CI compiles every entry point and runs the golden grids on WARP.
   and packs the frame flipped and swizzled to BGRA in one more pass. It
   reads that back through a pixel buffer and publishes it latest-wins. The
   CPU compositor never waits: it draws the newest frame like a picture, and
-  the poster until the first frame lands.
+  the poster until the first frame lands. A frame drawn smaller than the
+  canvas is enlarged smoothly, as on macOS and Windows; pictures, screens
+  and windows stay point sampled.
 - **Lifecycle.** The thread starts with the first composed frame (the idle
   Linux preview composes none; the proof surface draws it in WebGL2) and
   stops when composition stops or the live background leaves. Its status
@@ -397,7 +466,8 @@ driver reproduces (`golden_bound` in `gl.rs` has the measurements).
 
 ## Credit and licence
 
-The ten shaders are ported from React Bits by David Haz
+Silk, Side Rays, Plasma Wave, Liquid Chrome, Line Waves, Beams, Color Bends,
+Dither, Ferrofluid and Ghost Fibers are ported from React Bits by David Haz
 (https://reactbits.dev), MIT + Commons Clause. They are used in Videorc with
 the author's permission (2026-10-24). Videorc never offers them for export
 or as a separate pack. See `THIRD_PARTY_NOTICES.md`.

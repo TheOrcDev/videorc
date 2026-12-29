@@ -12,10 +12,14 @@ import {
   isAccent,
   isHighlight,
   judgeMarks,
+  machineAllowance,
   marksFromFrames,
+  pointSmokeRefusal,
   readMark,
+  recordingGates,
   ringSize
 } from './point-smoke-gate.mjs'
+import { DEFAULT_GATES, evaluateGates } from './recording-analyzer.mjs'
 
 const WIDTH = 960
 const HEIGHT = 540
@@ -73,8 +77,10 @@ test('a ring is found where it is, beside a yellow block and stray pixels', () =
   assert.ok(Math.abs(found.x - 0.25) < 0.005 && Math.abs(found.y - 0.75) < 0.005)
 })
 
-test('no ring, half a ring and an accent slab are no ring', () => {
+test('no ring, most of a ring and an accent slab are no ring', () => {
   assert.equal(findRing(picture()), null)
+  // Clock digits of the test pattern came to 0.71 of a circle on a hosted Mac.
+  assert.equal(findRing(picture(ringAt(0.5, 0.5, 0.78)), undefined, { boxes: false }), null)
   assert.equal(findRing(picture(ringAt(0.5, 0.5, 0.5))), null)
   assert.equal(
     findRing(picture((x, y) => (Math.hypot(x - 300, y - 300) < 60 ? RING_ACCENT : null)))?.kind,
@@ -113,6 +119,22 @@ test('a highlight dims all four sides, only where it is', () => {
     x: 0.7,
     y: 0.6
   })
+})
+
+test('a highlight around words is found though their letters fill it', () => {
+  const spot = POINT_PANEL.error
+  const [halfWidth, halfHeight] = [(spot.size.w * WIDTH) / 2, (spot.size.h * HEIGHT) / 2]
+  // Point leaves 12 pixels around the words at 1080p: 6 here. The letters are
+  // darker than the dimmed page around the box.
+  const words = (keeps) => (x, y) => {
+    const [dx, dy] = [Math.abs(x - spot.x * WIDTH), Math.abs(y - spot.y * HEIGHT)]
+    if (dx <= halfWidth - 6 && dy <= halfHeight - 6 && x % 6 < 4) return [200, 48, 40]
+    const page = [240, 241, 243]
+    return dx <= halfWidth && dy <= halfHeight ? page : page.map((channel) => channel * keeps)
+  }
+  assert.ok(isHighlight(dimAround(picture(words(0.6)), spot)))
+  assert.equal(isHighlight(dimAround(picture(words(1)), spot)), false)
+  assert.equal(isHighlight(dimAround(picture(words(0.8)), spot)), false)
 })
 
 test('the test pattern moving through a mark changes nothing', () => {
@@ -282,4 +304,67 @@ test('the zoom is read from the size of the Deploy button', () => {
     judgeMarks(marks, [{ ...zoomed, zoom: 1.5 }]).failures.join(),
     /1\.99 times the size, not 1\.5/
   )
+})
+
+test('only a hosted machine is excused, and only for being slow', () => {
+  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' }
+  assert.deepEqual(machineAllowance({}), {
+    hosted: false,
+    frameLoss: 0.02,
+    shortMarkSeconds: 0.1,
+    nameTries: 1
+  })
+  assert.equal(machineAllowance({ GITHUB_ACTIONS: 'true' }).hosted, false)
+  assert.equal(machineAllowance({ ...hosted, RUNNER_ENVIRONMENT: 'self-hosted' }).hosted, false)
+  const allowed = machineAllowance(hosted)
+  assert.equal(allowed.hosted, true)
+  // Run 5 lost 8.7 % of its pictures. A half-empty recording still fails.
+  assert.ok(allowed.frameLoss > 0.087 && allowed.frameLoss < 0.25)
+  // A 2 s mark gone after half its time still fails.
+  assert.ok(allowed.shortMarkSeconds < 0.5)
+  // A name is said again, but not for ever.
+  assert.equal(allowed.nameTries, 3)
+})
+
+test('the pictures a machine may lose pass every gate they show in, and no more', () => {
+  const failuresAt = (loss, frameLoss) => {
+    const observedFrames = Math.round(900 * (1 - loss))
+    const metrics = {
+      expectedFrames: 900,
+      observedFrames,
+      intendedFps: 30,
+      durationSeconds: 30,
+      frameDerivedDurationSeconds: observedFrames / 30,
+      durationStretchRatio: 900 / observedFrames
+    }
+    const { failures } = evaluateGates(metrics, {
+      ...DEFAULT_GATES,
+      ...recordingGates({ frameLoss })
+    })
+    return failures.filter((line) => /^(frame count|timestamp\/duration stretch)/.test(line)).length
+  }
+  assert.equal(failuresAt(0.02, 0.02), 0)
+  assert.equal(failuresAt(0.03, 0.02), 1)
+  assert.equal(failuresAt(0.15, 0.02), 2)
+  assert.equal(failuresAt(0.15, 0.2), 0)
+  assert.equal(failuresAt(0.2, 0.2), 0)
+  assert.equal(failuresAt(0.25, 0.2), 2)
+  assert.equal(recordingGates({ frameLoss: 0.2 }).cadenceMismatchTolerancePct, 20)
+  // Off a hosted Mac the length keeps the analyzer's own limit.
+  assert.equal(
+    recordingGates(machineAllowance({})).maxDurationStretchRatio,
+    DEFAULT_GATES.maxDurationStretchRatio
+  )
+})
+
+test('the smoke refuses every Mac but a hosted one', () => {
+  const hosted = { GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'github-hosted' }
+  assert.match(pointSmokeRefusal({}, 'darwin'), /hosted Macs only/)
+  assert.match(
+    pointSmokeRefusal({ ...hosted, RUNNER_ENVIRONMENT: 'self-hosted' }, 'darwin'),
+    /hosted Macs only/
+  )
+  assert.equal(pointSmokeRefusal(hosted, 'darwin'), null)
+  assert.equal(pointSmokeRefusal({}, 'linux'), null)
+  assert.equal(pointSmokeRefusal({}, 'win32'), null)
 })
