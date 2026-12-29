@@ -65,6 +65,15 @@ pub fn tab_shown(status: Option<&AiKeysStatus>) -> bool {
     status.is_some_and(|status| status.enabled)
 }
 
+/// The company itself, whose site a person goes to.
+fn company(provider: AiKeyProvider) -> &'static str {
+    match provider {
+        AiKeyProvider::VercelGateway => "Vercel",
+        AiKeyProvider::NeonGateway => "Neon",
+        AiKeyProvider::Deepgram => "Deepgram",
+    }
+}
+
 /// What a company's key does in Videorc.
 pub fn gives(provider: AiKeyProvider) -> &'static str {
     match provider {
@@ -160,11 +169,7 @@ pub struct KeyDialog {
 }
 
 pub fn key_dialog(provider: AiKeyProvider, replacing: bool, on_air: bool) -> KeyDialog {
-    let company = match provider {
-        AiKeyProvider::VercelGateway => "Vercel",
-        AiKeyProvider::NeonGateway => "Neon",
-        AiKeyProvider::Deepgram => "Deepgram",
-    };
+    let company = company(provider);
     let (consent, note, get_key_url) = match provider {
         AiKeyProvider::VercelGateway => (
             "While captions are on, your microphone goes to Vercel and the speech company behind it. While Sidekick is on, your chat goes to Vercel and the AI company behind it. Videorc gets neither.",
@@ -209,8 +214,8 @@ pub fn can_save(dialog: &KeyDialog, key: &str, address: &str) -> bool {
 /// The question before a key goes.
 pub fn remove_question(provider: AiKeyProvider, linux: bool) -> (String, String) {
     let mut words = format!(
-        "Videorc deletes it from this computer. The key itself still works until you delete it at {}.",
-        provider.label()
+        "Videorc deletes it from this computer. The key itself still works until you delete it at {} too.",
+        company(provider)
     );
     if linux {
         // Videorc can't see such a copy, so it can't promise anything about it.

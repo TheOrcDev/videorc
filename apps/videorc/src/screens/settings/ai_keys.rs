@@ -206,9 +206,10 @@ impl AiKeysPage {
         let entry = KeyEntry::new(key.clone(), dialog.needs_address.then_some(address));
         let engine = self.engine.clone();
         let blocking = self.runtime.clone();
+        let could_look = !cant_tell();
         // The key store may ask for the keyring's password.
         let job = self.runtime.spawn_blocking(move || {
-            blocking.block_on(keys::save(&engine, open_vault, provider, entry))
+            blocking.block_on(keys::save(&engine, open_vault, provider, entry, could_look))
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;

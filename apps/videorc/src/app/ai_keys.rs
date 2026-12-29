@@ -100,6 +100,10 @@ pub fn open_vault() -> Opened<impl KeyVault> {
         fn remove(&mut self, account: &str) -> Result<(), String> {
             self.0.forget(account).map_err(|error| error.cause)
         }
+
+        fn shut(&self) -> bool {
+            !self.0.status().available
+        }
     }
 
     let store = crate::platform::linux::platform().secret_store()?;
@@ -124,6 +128,10 @@ pub fn open_vault() -> Opened<impl KeyVault> {
 
         fn remove(&mut self, _: &str) -> Result<(), String> {
             Ok(())
+        }
+
+        fn shut(&self) -> bool {
+            true
         }
     }
 

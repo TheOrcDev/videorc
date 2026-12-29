@@ -35,6 +35,9 @@ pub trait KeyVault: Send {
     fn write(&mut self, account: &str, value: &str) -> Result<(), String>;
     /// `Ok` only when the entry is gone; none there is fine.
     fn remove(&mut self, account: &str) -> Result<(), String>;
+    /// Asked after a refusal: whether the store is shut, by a cancelled
+    /// password window above all. Every further call would ask again.
+    fn shut(&self) -> bool;
 }
 
 /// The engine, over the app's own (admin) connection.
@@ -231,12 +234,23 @@ pub async fn hand_over<V: KeyVault>(
 /// Saves a key a person just pasted. The engine checks it first, so a slip
 /// never reaches the key store. Where the store can't take it, the key works
 /// until Videorc closes, and the status says so (`kept: session`).
+///
+/// `could_look`: the last look into the store saw everything in it
+/// ([`HandOver::cant_tell`] was false), so a key the engine doesn't have
+/// isn't there either.
 pub async fn save<V: KeyVault>(
     engine: &impl KeyEngine,
     open: impl FnOnce() -> Opened<V>,
     provider: AiKeyProvider,
     entry: KeyEntry,
+    could_look: bool,
 ) -> Result<Done, KeyFailure> {
+    let before = ask(engine, STATUS, Value::Null).await?;
+    let older_copy_possible = !could_look
+        || before
+            .keys
+            .iter()
+            .any(|key| key.provider == provider && key.kept == AiKeyKept::App);
     let status = ask(engine, SET, entry.params(provider, AiKeyKept::Session)).await?;
     if status.engine_keeps {
         return Ok(Done::clean(status));
@@ -247,7 +261,7 @@ pub async fn save<V: KeyVault>(
         Err(_) => {
             return Ok(Done {
                 status,
-                older_copy_may_remain: true,
+                older_copy_may_remain: older_copy_possible,
             });
         }
     };
@@ -259,6 +273,13 @@ pub async fn save<V: KeyVault>(
     if written.is_ok() {
         let status = ask(engine, SET, entry.params(provider, AiKeyKept::App)).await?;
         return Ok(Done::clean(status));
+    }
+    if vault.shut() {
+        // One Cancel is one answer: looking or cleaning up would ask again.
+        return Ok(Done {
+            status,
+            older_copy_may_remain: older_copy_possible,
+        });
     }
     // An older key must not come back at the next start in this one's place.
     // Without one there is nothing to worry about.
