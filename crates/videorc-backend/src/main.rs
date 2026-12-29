@@ -5653,6 +5653,14 @@ const WEBSOCKET_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(10);
 const WEBSOCKET_LIVE_LAYOUT_MAX_EXECUTION_AGE: Duration = Duration::from_secs(30);
 const WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(30);
 const WEBSOCKET_PROVIDER_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(25);
+// A Health export answers by itself, with its slow part named, well inside its
+// contract (#3200). Past the contract the backend still restarts when nothing
+// is captured; while something is, `command_clock` leaves the export's time
+// out (`CommandWork::OwnFiles`, #3579).
+const _: () = assert!(
+    support_bundle::EXPORT_LIMITS.worst_case().as_secs() + 10
+        <= WEBSOCKET_PROVIDER_MUTATION_MAX_EXECUTION_AGE.as_secs()
+);
 const WEBSOCKET_MEDIA_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(9 * 60);
 const WEBSOCKET_PROBE_MUTATION_MAX_EXECUTION_AGE: Duration = Duration::from_secs(110);
 #[cfg(not(test))]
@@ -22474,11 +22482,15 @@ async fn get_ai_quota() -> Result<protocol::AiQuotaStatus> {
 }
 
 async fn backend_health(state: &AppState, ffmpeg_path: &str) -> BackendHealth {
+    backend_health_with(state, ffmpeg_status(ffmpeg_path).await)
+}
+
+fn backend_health_with(state: &AppState, ffmpeg: ToolStatus) -> BackendHealth {
     BackendHealth {
         status: "ok".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
-        ffmpeg: ffmpeg_status(ffmpeg_path).await,
+        ffmpeg,
         database_path: state.database.path().display().to_string(),
         secret_store_backend: secrets::secret_store_backend_kind().to_string(),
     }
@@ -22549,56 +22561,203 @@ async fn export_support_bundle_for_state(
     params: support_bundle::SupportBundleExportParams,
     ffmpeg_path: &str,
 ) -> Result<support_bundle::SupportBundleExportResult> {
-    let sessions = state.database.list_sessions(20)?;
-    // Plan 215 A6: the account the app shows, against the store it reads.
-    let account = {
-        let session = state.account_session.lock().await;
-        support_bundle::SupportBundleAccount::from_state(
-            &account::current_account(session.as_ref()),
-            &account::session_state(),
-        )
+    let (probed, listed) = (ffmpeg_path.to_string(), ffmpeg_path.to_string());
+    export_support_bundle_from(
+        state,
+        params,
+        ffmpeg_path,
+        support_bundle::EXPORT_LIMITS,
+        async move { ffmpeg_status(&probed).await },
+        async move { devices::list_devices_shared(&listed).await },
+    )
+    .await
+}
+
+/// Reads every part of the bundle side by side, each under its own limit
+/// (#3200), and writes it with the parts that answered. A part that is stuck
+/// costs the bundle that part and is named in it; the export itself answers
+/// well inside the command's contract, past which the backend would restart
+/// if nothing is captured.
+async fn export_support_bundle_from(
+    state: &AppState,
+    params: support_bundle::SupportBundleExportParams,
+    ffmpeg_path: &str,
+    limits: support_bundle::ExportLimits,
+    ffmpeg: impl Future<Output = ToolStatus> + Send + 'static,
+    devices: impl Future<Output = protocol::DeviceList> + Send + 'static,
+) -> Result<support_bundle::SupportBundleExportResult> {
+    let parts = support_bundle::ExportSections::default();
+    let read = QuickParts {
+        parts: &parts,
+        limit: limits.quick,
+        state,
     };
-    let live_chat = support_bundle::SupportBundleLiveChat::from_snapshot(
-        &live_chat::current_status(state).await,
+    let (
+        account,
+        live_chat,
+        recording,
+        diagnostics,
+        last_audio_meter,
+        captured,
+        displays,
+        sessions,
+        performance_check,
+        metrics_journal,
+        machine,
+        ffmpeg,
+        devices,
+    ) = tokio::join!(
+        // Plan 215 A6: the account the app shows, against the store it reads.
+        // The store is read under the lock on purpose: read outside it, a
+        // sign-out in between would show as the two disagreeing. A store that
+        // is stuck keeps the lock until its read returns, even after this part
+        // was given up on.
+        read.quick("account", |state| async move {
+            let session = state.account_session.lock().await;
+            support_bundle::SupportBundleAccount::from_state(
+                &account::current_account(session.as_ref()),
+                &account::session_state(),
+            )
+        }),
+        read.quick("liveChat", |state| async move {
+            support_bundle::SupportBundleLiveChat::from_snapshot(
+                &live_chat::current_status(&state).await,
+            )
+        }),
+        read.quick("recording", |state| async move {
+            current_recording_status(&state).await
+        }),
+        read.quick("diagnostics", |state| async move {
+            current_diagnostics_stats(&state).await
+        }),
+        read.quick("lastAudioMeter", |state| async move {
+            state.last_audio_meter.lock().await.clone()
+        }),
+        read.quick("displays.captured", |state| async move {
+            support_bundle::SupportBundleCapturedDisplay::from_status(
+                &preview_screen::preview_screen_status(&state).await,
+            )
+        }),
+        read.quick("displays", |_| async { screen_capture::display_facts() }),
+        parts.read("sessions", limits.quick, {
+            let state = state.clone();
+            async move {
+                state
+                    .database
+                    .list_sessions(20)
+                    .inspect_err(|error| {
+                        // Into the backend's log, which this bundle carries:
+                        // it then says why its sessions are missing.
+                        state.emit_log(
+                            "warn",
+                            format!("[support-bundle] the sessions could not be read: {error:#}"),
+                        );
+                    })
+                    .ok()
+            }
+        }),
+        read.quick("performanceCheck", |state| async move {
+            performance_check::current_state(&state).await.result
+        }),
+        read.quick("metricsJournal", |_| async {
+            metrics_journal::support_bundle_lines()
+        }),
+        parts.read(
+            "machine",
+            limits.quick,
+            machine_facts::sample_within(limits.quick)
+        ),
+        parts.read("health.ffmpeg", limits.ffmpeg, async move {
+            let status = ffmpeg.await;
+            (!status.timed_out()).then_some(status)
+        }),
+        parts.read(
+            "devices",
+            limits.devices,
+            async move { Some(devices.await) }
+        ),
     );
-    support_bundle::export_support_bundle(support_bundle::SupportBundleExportInput {
+    let export_sections = parts.finish();
+    let summary = support_bundle::export_sections_summary(&export_sections);
+    let input = support_bundle::SupportBundleExportInput {
         output_directory: params.output_directory.map(PathBuf::from),
         app_version: params.app_version,
         renderer_diagnostics: params.renderer_diagnostics,
         database_path: state.database.path().clone(),
-        health: backend_health(state, ffmpeg_path).await,
-        devices: devices::list_devices(ffmpeg_path).await,
+        health: backend_health_with(
+            state,
+            ffmpeg.unwrap_or_else(|| ToolStatus {
+                path: ffmpeg_path.to_string(),
+                available: false,
+                version: None,
+                message: Some(protocol::TOOL_STATUS_TIMED_OUT_MESSAGE.to_string()),
+            }),
+        ),
+        devices: devices.unwrap_or_else(|| protocol::DeviceList {
+            devices: Vec::new(),
+            warnings: vec!["The device list was not read in time.".to_string()],
+        }),
         displays: support_bundle::SupportBundleDisplays {
-            displays: tokio::task::spawn_blocking(screen_capture::display_facts)
-                .await
-                .unwrap_or_default(),
-            captured: support_bundle::SupportBundleCapturedDisplay::from_status(
-                &preview_screen::preview_screen_status(state).await,
-            ),
+            displays: displays.unwrap_or_default(),
+            captured: captured.flatten(),
             capture_log: capture_log::global().lines(),
         },
-        last_audio_meter: state.last_audio_meter.lock().await.clone(),
+        last_audio_meter: last_audio_meter.flatten(),
         entitlements: entitlements::current_entitlements(),
-        recording: current_recording_status(state).await,
-        diagnostics: current_diagnostics_stats(state).await,
+        recording,
+        diagnostics,
         logs: state.recent_logs(200),
-        sessions,
-        performance_check: performance_check::current_state(state).await.result,
-        metrics_journal: metrics_journal::support_bundle_lines(),
+        sessions: sessions.unwrap_or_default(),
+        performance_check: performance_check.flatten(),
+        metrics_journal: metrics_journal.flatten(),
         account,
         live_chat,
-        machine: machine_facts::sample_within(Duration::from_secs(2)).await,
+        machine,
         known_secrets: Vec::new(),
+        export_sections,
+    };
+    let writing = std::time::Instant::now();
+    let result = support_bundle::write_within(limits.write, move || {
+        support_bundle::export_support_bundle(input)
     })
+    .await;
+    tracing::info!(
+        "[support-bundle] export {}: {summary}; write {} ms",
+        if result.is_ok() { "written" } else { "failed" },
+        writing.elapsed().as_millis()
+    );
+    result
 }
 
+/// The parts of an export that answer at once unless something is stuck.
+struct QuickParts<'a> {
+    parts: &'a support_bundle::ExportSections,
+    limit: Duration,
+    state: &'a AppState,
+}
+
+impl QuickParts<'_> {
+    async fn quick<T, Fut>(
+        &self,
+        name: &'static str,
+        read: impl FnOnce(AppState) -> Fut + Send + 'static,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        Fut: Future<Output = T> + Send + 'static,
+    {
+        let state = self.state.clone();
+        self.parts
+            .read(name, self.limit, async move { Some(read(state).await) })
+            .await
+    }
+}
+
+/// How long a health check waits for `ffmpeg -version`.
+const FFMPEG_STATUS_LIMIT: Duration = Duration::from_secs(4);
+
 async fn ffmpeg_status(ffmpeg_path: &str) -> ToolStatus {
-    ffmpeg_status_within(
-        ffmpeg_path,
-        Command::new(ffmpeg_path),
-        Duration::from_secs(4),
-    )
-    .await
+    ffmpeg_status_within(ffmpeg_path, Command::new(ffmpeg_path), FFMPEG_STATUS_LIMIT).await
 }
 
 async fn ffmpeg_status_within(
@@ -32417,6 +32576,170 @@ mod tests {
                 .message
                 .contains("raw outputDirectory is not accepted")
         );
+    }
+
+    /// Exports with `devices` as the device list into a folder of its own, and
+    /// reads the bundle back. Only the parts a test makes hang reach a limit.
+    async fn support_bundle_with(
+        state: &AppState,
+        limits: support_bundle::ExportLimits,
+        devices: impl Future<Output = protocol::DeviceList> + Send + 'static,
+    ) -> serde_json::Value {
+        let directory = test_temp_dir::TestTempDir::new("export-limits");
+        let params = support_bundle::SupportBundleExportParams {
+            output_directory: Some(directory.display().to_string()),
+            ffmpeg_path: None,
+            app_version: None,
+            renderer_diagnostics: None,
+        };
+        let ffmpeg = async {
+            ToolStatus {
+                path: "ffmpeg".to_string(),
+                available: true,
+                version: Some("ffmpeg version test".to_string()),
+                message: None,
+            }
+        };
+        let result = timeout(
+            WEBSOCKET_PROVIDER_MUTATION_MAX_EXECUTION_AGE,
+            export_support_bundle_from(state, params, "ffmpeg", limits, ffmpeg, devices),
+        )
+        .await
+        .expect("the export answers inside its contract")
+        .expect("the export is written");
+        let text = std::fs::read_to_string(&result.path).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn support_bundle_outcome(bundle: &serde_json::Value, name: &str) -> String {
+        bundle["exportSections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|section| section["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is timed"))["outcome"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    const PATIENT_EXPORT: support_bundle::ExportLimits = support_bundle::ExportLimits {
+        quick: Duration::from_secs(60),
+        ffmpeg: Duration::from_secs(60),
+        devices: Duration::from_secs(60),
+        write: Duration::from_secs(60),
+    };
+
+    /// #3200: a device list that never answers costs the bundle the device
+    /// list, not the backend.
+    #[tokio::test]
+    async fn support_bundle_export_survives_a_device_list_that_hangs() {
+        let limits = support_bundle::ExportLimits {
+            devices: Duration::from_millis(50),
+            ..PATIENT_EXPORT
+        };
+        let bundle = support_bundle_with(&test_state(), limits, std::future::pending()).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "timed-out");
+        assert_eq!(bundle["devices"]["devices"], json!([]));
+        assert_eq!(
+            bundle["devices"]["warnings"],
+            json!(["The device list was not read in time."])
+        );
+        for name in [
+            "account",
+            "liveChat",
+            "recording",
+            "diagnostics",
+            "lastAudioMeter",
+            "displays",
+            "displays.captured",
+            "sessions",
+            "performanceCheck",
+            "metricsJournal",
+            "health.ffmpeg",
+        ] {
+            assert_eq!(support_bundle_outcome(&bundle, name), "done", "{name}");
+        }
+        assert_eq!(bundle["health"]["ffmpeg"]["available"], json!(true));
+        assert_eq!(bundle["recording"]["state"], json!("idle"));
+        assert!(bundle["account"]["signedIn"].is_boolean());
+        // Not asserted "done": one read of the machine runs at a time in a
+        // process, and another test may hold it.
+        support_bundle_outcome(&bundle, "machine");
+    }
+
+    /// The same on the kind of runtime the backend runs on, with a list that
+    /// blocks its thread in a native call instead of waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn support_bundle_export_survives_a_device_list_that_blocks_its_thread() {
+        let limits = support_bundle::ExportLimits {
+            devices: Duration::from_millis(50),
+            ..PATIENT_EXPORT
+        };
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (ended, end) = tokio::sync::oneshot::channel::<()>();
+        let devices = async move {
+            let _ = held.recv();
+            let _ = ended.send(());
+            no_devices()
+        };
+        let bundle = support_bundle_with(&test_state(), limits, devices).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "timed-out");
+        assert_eq!(support_bundle_outcome(&bundle, "recording"), "done");
+        assert_eq!(bundle["recording"]["state"], json!("idle"));
+        drop(release);
+        timeout(Duration::from_secs(60), end)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A database that answers with an error costs the bundle its sessions.
+    #[tokio::test]
+    async fn support_bundle_export_survives_sessions_that_cannot_be_read() {
+        let state = test_state();
+        state
+            .database
+            .lock()
+            .unwrap()
+            .execute_batch("ALTER TABLE sessions RENAME TO sessions_elsewhere")
+            .unwrap();
+        let bundle = support_bundle_with(&state, PATIENT_EXPORT, async { no_devices() }).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "sessions"), "not-read");
+        assert_eq!(bundle["sessions"], json!([]));
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "done");
+        // The bundle says why.
+        let logs = bundle["logs"].to_string();
+        assert!(
+            logs.contains("the sessions could not be read"),
+            "no reason in the bundle's log: {logs}"
+        );
+    }
+
+    fn no_devices() -> protocol::DeviceList {
+        protocol::DeviceList {
+            devices: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    /// #3200: neither does a lock that somebody never gives back.
+    #[tokio::test]
+    async fn support_bundle_export_survives_a_stuck_lock() {
+        let state = test_state();
+        let _stuck = state.account_session.lock().await;
+        let limits = support_bundle::ExportLimits {
+            quick: Duration::from_millis(200),
+            ..PATIENT_EXPORT
+        };
+        let bundle = support_bundle_with(&state, limits, async { no_devices() }).await;
+
+        assert_eq!(support_bundle_outcome(&bundle, "account"), "timed-out");
+        assert_eq!(bundle["account"], json!({ "notRead": true }));
+        assert_eq!(support_bundle_outcome(&bundle, "devices"), "done");
     }
 
     /// Plan 225 D12: Export… and Import… take main's single-use capabilities,

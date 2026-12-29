@@ -843,6 +843,13 @@ Included sections:
   what explains a "Backend crashed, restarting" toast after the restart already
   happened
 - recent session summaries with media paths reduced to redacted basenames
+- how long each part took to read (`exportSections`, the slowest first), and
+  which are missing: `done`, `timed-out` or `not-read`. A missing `recording`,
+  `diagnostics`, `account` or `liveChat` also says `{ "notRead": true }` in its
+  place, `devices` has a warning and `health.ffmpeg` a timed-out message. A
+  missing `sessions`, `displays`, `displays.captured`, `lastAudioMeter`,
+  `performanceCheck`, `metricsJournal` or `machine` looks empty in its place:
+  only `exportSections` says it was not read
 - redaction summary counters
 
 Durable backend evidence outside the bundle (both under Electron's `userData`
@@ -881,6 +888,10 @@ Windows Alpha acceptance is stricter and must use:
 ```powershell
 pnpm support-bundle:verify -- <support-bundle.json> --windows-acceptance
 ```
+
+The verifier warns about every part `exportSections` says was not read; Windows
+acceptance fails when that is `devices`, `diagnostics`, `recording` or
+`health.ffmpeg`.
 
 The verifier checks required sections and fails if secret-shaped values, raw
 database/media paths, unredacted RTMP URLs, or AI artifact bodies appear. Attach
