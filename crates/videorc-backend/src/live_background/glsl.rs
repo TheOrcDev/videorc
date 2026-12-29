@@ -372,7 +372,7 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             LivePass::FrostFingers,
             LivePass::Frost,
         ],
-        LiveBackgroundId::SeaVilla => &[LivePass::Room],
+        LiveBackgroundId::SeaVilla | LiveBackgroundId::RobotRoom => &[LivePass::Room],
     }
 }
 
@@ -397,7 +397,7 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Canyon => CANYON,
         LiveBackgroundId::Cloudbank => CLOUDBANK,
         LiveBackgroundId::Frost => FROST,
-        LiveBackgroundId::SeaVilla => ROOM,
+        LiveBackgroundId::SeaVilla | LiveBackgroundId::RobotRoom => ROOM,
     }
 }
 
@@ -514,7 +514,9 @@ mod tests {
         for id in ALL_LIVE_BACKGROUNDS {
             let mut keys = Vec::new();
             for pass in passes(id) {
-                assert_eq!(pass.background(), id);
+                // Every room is drawn by the one pass, which names the first.
+                let named = room_name(id).map_or(id, |_| LiveBackgroundId::SeaVilla);
+                assert_eq!(pass.background(), named);
                 assert!(!keys.contains(&pass.key()), "{id:?} {pass:?}");
                 keys.push(pass.key());
             }

@@ -27,7 +27,8 @@ pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
         LiveBackgroundId::LineWaves
         | LiveBackgroundId::Dither
         | LiveBackgroundId::PixelValley
-        | LiveBackgroundId::SeaVilla => None,
+        | LiveBackgroundId::SeaVilla
+        | LiveBackgroundId::RobotRoom => None,
         LiveBackgroundId::Topography | LiveBackgroundId::DotField => Some(1152.0),
         LiveBackgroundId::Ferrofluid => Some(FERROFLUID_MAX_SHORT_SIDE),
         LiveBackgroundId::Veils => Some(432.0),

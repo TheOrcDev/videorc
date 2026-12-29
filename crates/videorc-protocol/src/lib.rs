@@ -1178,6 +1178,7 @@ pub enum LiveBackgroundId {
     Cloudbank,
     Frost,
     SeaVilla,
+    RobotRoom,
 }
 
 /// Calm runs at half the React Bits speed, Normal at the React Bits speed.

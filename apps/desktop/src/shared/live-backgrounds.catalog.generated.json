@@ -360,6 +360,17 @@
         }
       ],
       "name": "Sea Villa"
+    },
+    {
+      "id": "robot-room",
+      "looks": [
+        {
+          "id": "neon",
+          "name": "Neon",
+          "posterAssetId": "live-robot-room-neon"
+        }
+      ],
+      "name": "Robot Room"
     }
   ]
 }

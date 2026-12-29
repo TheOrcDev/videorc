@@ -13,7 +13,7 @@ import {
   liveBackgroundStillLine,
   liveBackgroundThumbnail
 } from './live-backgrounds'
-import { livePosterAssetId } from '../../../shared/live-background-ids'
+import { LIVE_BACKGROUND_ROOMS, livePosterAssetId } from '../../../shared/live-background-ids'
 
 const POSTER_DIR = new URL('../assets/backgrounds/', import.meta.url)
 const THUMBNAIL_DIR = new URL('../assets/backgrounds/live-thumbs/', import.meta.url)
@@ -65,7 +65,8 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'canyon',
       'cloudbank',
       'frost',
-      'sea-villa'
+      'sea-villa',
+      'robot-room'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)
     expect(LIVE_BACKGROUND_SETUP.at(-1)?.id).toBe('ghost-fibers')
@@ -78,8 +79,10 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
     // All since plan 194. Line Waves (plan 190) shipped over both limits
     // (510-570 KB and 42-45 KB) and stays as shipped. A room's poster is its
     // sharp 4K still, which the engine draws all the time.
+    const rooms = LIVE_BACKGROUND_ROOMS.map((id) => `live-${id}-`)
     for (const posterId of posterIds.slice(15)) {
-      const limit = posterId === 'live-sea-villa-daylight' ? 4_000_000 : 250_000
+      const room = rooms.some((start) => posterId.startsWith(start))
+      const limit = room ? 4_000_000 : 250_000
       expect(statSync(new URL(`${posterId}.webp`, POSTER_DIR)).size).toBeLessThanOrEqual(limit)
       expect(statSync(new URL(`${posterId}.webp`, THUMBNAIL_DIR)).size).toBeLessThanOrEqual(20_000)
     }
