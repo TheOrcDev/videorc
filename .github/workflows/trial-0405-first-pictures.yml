@@ -1,0 +1,55 @@
+# Never merged: the same short takes with the last green build (a3ca85186) and the 0.40.5 build, turn by turn on the same machine.
+name: Trial 0.40.5 first pictures
+on:
+  push:
+    branches: [trial/0405-win-first-pictures]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ab:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VIDEORC_SMOKE_ALLOW_REAL_DEVICES: '0'
+      VIDEORC_APP: gpui
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - uses: pnpm/action-setup@v4
+        with: { version: 11.0.9, run_install: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.6.0', cache: pnpm }
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          {
+            name: gpui-windows-debug-build-52400858619-1,
+            run-id: 52400858619,
+            github-token: '${{ github.token }}',
+            path: 'D:\b\old'
+          }
+      - uses: actions/download-artifact@v4
+        with:
+          {
+            name: gpui-windows-debug-build-52587057527-1,
+            run-id: 52587057527,
+            github-token: '${{ github.token }}',
+            path: 'D:\b\new'
+          }
+      - name: Takes, old and new by turns
+        shell: pwsh
+        env: { N: '${{ matrix.n }}' }
+        run: ./scripts/trial-0405-first-pictures.ps1
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          {
+            name: 'first-pictures-${{ matrix.n }}',
+            path: '${{ runner.temp }}/ab',
+            retention-days: 14
+          }
