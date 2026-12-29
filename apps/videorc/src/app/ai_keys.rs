@@ -61,53 +61,90 @@ pub fn hand_overs() -> watch::Receiver<u64> {
     HANDED_OVER.subscribe()
 }
 
+/// Something may be left in the key store that the page doesn't show.
+pub fn note_cant_tell() {
+    CANT_TELL.store(true, Ordering::Relaxed);
+}
+
 pub fn cant_tell() -> bool {
     CANT_TELL.load(Ordering::Relaxed)
 }
 
-/// The key store without ever asking the person for anything: for the start,
-/// where a password prompt out of nowhere would only frighten.
-pub fn open_vault_quietly() -> Opened<impl KeyVault> {
-    #[cfg(target_os = "linux")]
-    {
-        let store = crate::platform::linux::platform().secret_store()?;
-        if !store.status().available {
-            return Err("no keyring Videorc can use now".to_string());
-        }
+/// The Secret Service as the core's key store.
+#[cfg(target_os = "linux")]
+struct Keyring {
+    store: videorc_app_core::desktop::linux::secret_store::SecretStore<
+        crate::platform::linux::secrets::SecretService,
+    >,
+    /// The last refusal was about one locked database beside an open one: the
+    /// others can still be read, and nobody was asked anything.
+    one_of_several: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Keyring {
+    fn note<T>(
+        &mut self,
+        answer: Result<T, videorc_app_core::desktop::linux::secret_store::StoreError>,
+    ) -> Result<T, String> {
+        answer.map_err(|error| {
+            self.one_of_several = error.cause.contains("could not be checked");
+            error.cause
+        })
     }
+}
+
+#[cfg(target_os = "linux")]
+impl KeyVault for Keyring {
+    fn read(&mut self, account: &str) -> Result<Option<String>, String> {
+        let answer = self.store.unseal(account);
+        self.note(answer)
+    }
+
+    fn write(&mut self, account: &str, value: &str) -> Result<(), String> {
+        let answer = self.store.seal(account, value);
+        self.note(answer)
+    }
+
+    fn remove(&mut self, account: &str) -> Result<(), String> {
+        let answer = self.store.forget(account);
+        self.note(answer)
+    }
+
+    fn shut(&self) -> bool {
+        !self.store.status().available && !self.one_of_several
+    }
+}
+
+/// The key store without ever asking the person for anything: for the start,
+/// where a password window out of nowhere would only frighten. It only reads:
+/// removing would ask.
+#[cfg(target_os = "linux")]
+pub fn open_vault_quietly() -> Opened<impl KeyVault> {
+    let store = crate::platform::linux::platform().quiet_secret_store()?;
+    if !store.status().available {
+        return Err("no keyring Videorc can use now".to_string());
+    }
+    Ok(Some(Keyring {
+        store,
+        one_of_several: false,
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_vault_quietly() -> Opened<impl KeyVault> {
     open_vault()
 }
 
 /// The Secret Service, for something the person just asked for: reading,
-/// saving and removing may show the keyring's own unlock prompt. What it
+/// saving and removing may show the keyring's own unlock window. What it
 /// refuses is an error, never "no key".
 #[cfg(target_os = "linux")]
 pub fn open_vault() -> Opened<impl KeyVault> {
-    use crate::platform::linux::secrets::SecretService;
-    use videorc_app_core::desktop::linux::secret_store::SecretStore;
-
-    struct Keyring(SecretStore<SecretService>);
-
-    impl KeyVault for Keyring {
-        fn read(&mut self, account: &str) -> Result<Option<String>, String> {
-            self.0.unseal(account).map_err(|error| error.cause)
-        }
-
-        fn write(&mut self, account: &str, value: &str) -> Result<(), String> {
-            self.0.seal(account, value).map_err(|error| error.cause)
-        }
-
-        fn remove(&mut self, account: &str) -> Result<(), String> {
-            self.0.forget(account).map_err(|error| error.cause)
-        }
-
-        fn shut(&self) -> bool {
-            !self.0.status().available
-        }
-    }
-
-    let store = crate::platform::linux::platform().secret_store()?;
-    Ok(Some(Keyring(store)))
+    Ok(Some(Keyring {
+        store: crate::platform::linux::platform().secret_store()?,
+        one_of_several: false,
+    }))
 }
 
 /// macOS: the keychain follows with the signed test build; until then a key
@@ -147,7 +184,11 @@ fn look<V: KeyVault>(
 ) -> Result<(), String> {
     let done = handle
         .block_on(hand_over(engine, open))
-        .map_err(|failure| failure.to_string())?;
+        .map_err(|failure| {
+            // A saved key may not have arrived: the page offers another try.
+            note_cant_tell();
+            failure.to_string()
+        })?;
     CANT_TELL.store(done.cant_tell(), Ordering::Relaxed);
     if let Some(cause) = &done.store_closed {
         eprintln!("[videorc-app] saved AI keys may be waiting: {cause}");
@@ -164,6 +205,15 @@ fn look<V: KeyVault>(
 /// Settings' Try again: the person is there, so the keyring may ask.
 pub fn look_again(handle: &Handle, engine: &Engine) {
     if let Err(failure) = look(handle, engine, open_vault) {
+        eprintln!("[videorc-app] the saved AI keys weren't handed over: {failure}");
+    }
+    HANDED_OVER.send_modify(|ended| *ended += 1);
+}
+
+/// After a change the key store took: a notice from before may be outdated.
+/// Never asks the person for anything.
+pub fn look_after_a_change(handle: &Handle, engine: &Engine) {
+    if let Err(failure) = look(handle, engine, open_vault_quietly) {
         eprintln!("[videorc-app] the saved AI keys weren't handed over: {failure}");
     }
     HANDED_OVER.send_modify(|ended| *ended += 1);

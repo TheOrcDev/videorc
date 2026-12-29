@@ -280,6 +280,12 @@ impl Linux {
         Ok(SecretStore::new(SecretService::new(self.bus()?)))
     }
 
+    /// The keyring for a look nobody asked for: it never opens a password
+    /// window.
+    pub fn quiet_secret_store(&self) -> OsResult<SecretStore<SecretService>> {
+        Ok(SecretStore::new(SecretService::quiet(self.bus()?)))
+    }
+
     /// The GlobalShortcuts portal client (Wayland's global shortcuts).
     pub fn portal_shortcuts(&self) -> OsResult<PortalShortcutsHandle> {
         PortalShortcutsHandle::start(self.bus()?)

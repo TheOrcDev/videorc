@@ -78,6 +78,8 @@ impl KeyVault for Vault {
 struct Engine {
     enabled: bool,
     keeps: bool,
+    /// Gone in the middle of a hand-over.
+    silent: bool,
     held: Mutex<BTreeMap<AiKeyProvider, (String, AiKeyKept, String)>>,
 }
 
@@ -86,6 +88,7 @@ impl Engine {
         Self {
             enabled,
             keeps,
+            silent: false,
             held: Mutex::default(),
         }
     }
@@ -121,6 +124,9 @@ impl KeyEngine for Engine {
     async fn admin_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         if method != STATUS && !self.enabled {
             return Err(RpcError::new(method, "ai-keys-off", "Not available yet."));
+        }
+        if method != STATUS && self.silent {
+            return Err(RpcError::new(method, "timeout", "No answer."));
         }
         if method != STATUS {
             let provider: AiKeyProvider =
@@ -254,11 +260,18 @@ async fn a_first_key_the_store_refuses_works_until_videorc_closes() {
     // A store that says nothing at all may hold an older one, unless the last
     // look saw everything in it.
     for could_look in [true, false] {
+        let engine = Engine::new(true, false);
         let saved = save(&engine, shut, VERCEL, entry(KEY), could_look)
             .await
             .unwrap();
         assert_eq!(kept(&saved), [(VERCEL, AiKeyKept::Session)]);
         assert_eq!(saved.older_copy_may_remain, !could_look);
+        // In place of a key for this run it always may: that one can stand
+        // for a saved one the store wouldn't change.
+        let saved = save(&engine, shut, VERCEL, entry(OTHER), could_look)
+            .await
+            .unwrap();
+        assert!(saved.older_copy_may_remain);
     }
 }
 
@@ -396,6 +409,9 @@ async fn one_bad_entry_doesnt_hold_back_the_others_and_names_no_key() {
     let done = hand_over(&engine, || Ok(Some(vault.clone())))
         .await
         .unwrap();
+    assert_eq!(done.failed.len(), 2, "the engine has the third one already");
+    let next = Engine::new(true, false);
+    let done = hand_over(&next, || Ok(Some(vault.clone()))).await.unwrap();
     assert_eq!(done.failed.len(), 3, "a locked keyring is told, not hidden");
     assert!(done.cant_tell());
 }
@@ -437,4 +453,74 @@ fn a_refused_removal_says_what_helps() {
                 .contains("unlock or close every locked database")
         );
     }
+}
+
+/// The review of #3607, 1: the warning stays true however often a person
+/// tries and cancels.
+#[tokio::test]
+async fn an_old_key_is_told_of_after_every_cancelled_try() {
+    let vault = Vault::default();
+    let open = || Ok(Some(vault.clone()));
+    let engine = Engine::new(true, false);
+    save(&engine, open, VERCEL, entry(KEY), true).await.unwrap();
+    vault.0.lock().unwrap().cancelled = true;
+    for _ in 0..3 {
+        let saved = save(&engine, open, VERCEL, entry(OTHER), true)
+            .await
+            .unwrap();
+        assert!(saved.older_copy_may_remain);
+    }
+    assert!(vault.entries().values().any(|text| text.contains(KEY)));
+}
+
+/// The review of #3607, 2.
+#[tokio::test]
+async fn one_cancel_ends_a_look_too() {
+    let vault = Vault::default();
+    vault.0.lock().unwrap().cancelled = true;
+    let engine = Engine::new(true, false);
+    let done = hand_over(&engine, || Ok(Some(vault.clone())))
+        .await
+        .unwrap();
+    assert!(done.cant_tell());
+    assert_eq!(vault.0.lock().unwrap().asked, 1);
+}
+
+/// Try again after a cancelled replacement: the newer key stays, the older
+/// one leaves the store.
+#[tokio::test]
+async fn a_look_never_puts_an_old_key_over_a_newer_one() {
+    let vault = Vault::default();
+    let open = || Ok(Some(vault.clone()));
+    let engine = Engine::new(true, false);
+    save(&engine, open, VERCEL, entry(KEY), true).await.unwrap();
+    vault.0.lock().unwrap().cancelled = true;
+    save(&engine, open, VERCEL, entry(OTHER), true)
+        .await
+        .unwrap();
+    let done = hand_over(&engine, open).await.unwrap();
+    assert!(
+        done.cant_tell(),
+        "cancelled again: the old one is still there"
+    );
+    assert_eq!(engine.key(VERCEL).as_deref(), Some(OTHER));
+
+    vault.0.lock().unwrap().cancelled = false;
+    let done = hand_over(&engine, open).await.unwrap();
+    assert!(!done.cant_tell());
+    assert_eq!(engine.key(VERCEL).as_deref(), Some(OTHER));
+    assert!(vault.entries().is_empty());
+}
+
+#[tokio::test]
+async fn a_good_key_the_engine_never_got_is_no_missing_key() {
+    let vault = Vault::default();
+    let open = || Ok(Some(vault.clone()));
+    save(&Engine::new(true, false), open, VERCEL, entry(KEY), true)
+        .await
+        .unwrap();
+    let mut engine = Engine::new(true, false);
+    engine.silent = true;
+    let done = hand_over(&engine, open).await.unwrap();
+    assert!(done.handed.is_empty() && done.cant_tell());
 }

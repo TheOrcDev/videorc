@@ -34,7 +34,9 @@ use videorc_kit::{
 };
 use videorc_protocol::ai_keys::{AiKeyCheck, AiKeyCheckState, AiKeyProvider, AiKeysStatus};
 
-use crate::app::ai_keys::{Engine, cant_tell, hand_overs, look_again, open_vault};
+use crate::app::ai_keys::{
+    Engine, cant_tell, hand_overs, look_after_a_change, look_again, note_cant_tell, open_vault,
+};
 use crate::screens::dialogs::submit_on_enter;
 
 /// The open window: whose key, and what was typed.
@@ -64,6 +66,8 @@ pub struct AiKeysPage {
     looking: bool,
     form_error: Option<String>,
     page_error: Option<String>,
+    /// The last change couldn't clean up the key store.
+    older_copy: bool,
     /// Bumped by every change: an older read never replaces a newer answer.
     revision: u64,
 }
@@ -80,7 +84,12 @@ impl AiKeysPage {
         let mut ended = hand_overs();
         cx.spawn(async move |this, cx| {
             while ended.changed().await.is_ok() {
-                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                let read = |this: &mut Self, cx: &mut Context<Self>| {
+                    this.refresh(cx);
+                    // What the look found is news even when the keys are the same.
+                    cx.notify();
+                };
+                if this.update(cx, read).is_err() {
                     break;
                 }
             }
@@ -102,6 +111,7 @@ impl AiKeysPage {
             looking: false,
             form_error: None,
             page_error: None,
+            older_copy: false,
             revision: 0,
         }
     }
@@ -141,9 +151,17 @@ impl AiKeysPage {
     fn changed(&mut self, done: Done, provider: AiKeyProvider) {
         self.revision += 1;
         self.status = Some(done.status);
-        self.page_error = done
-            .older_copy_may_remain
-            .then(|| copy::OLDER_COPY.to_string());
+        self.page_error = None;
+        self.older_copy = done.older_copy_may_remain;
+        if self.older_copy {
+            // Every later save has to say so too, until a look settles it.
+            note_cant_tell();
+        } else if cant_tell() {
+            let engine = self.engine.clone();
+            let blocking = self.runtime.clone();
+            self.runtime
+                .spawn_blocking(move || look_after_a_change(&blocking, &engine));
+        }
         self.checks.retain(|check| check.provider != provider);
         self.checking.remove(&provider);
     }
@@ -332,6 +350,10 @@ impl AiKeysPage {
             let _ = this.update(cx, |this, cx| {
                 this.pending = false;
                 this.looking = false;
+                if !cant_tell() {
+                    this.older_copy = false;
+                    this.page_error = None;
+                }
                 this.refresh(cx);
                 cx.notify();
             });
@@ -454,7 +476,11 @@ impl AiKeysPage {
             saved = saved.child(
                 Alert::new("ai-keys-cant-tell")
                     .variant(AlertVariant::Warning)
-                    .title(copy::CANT_TELL)
+                    .title(if self.older_copy {
+                        copy::OLDER_COPY
+                    } else {
+                        copy::CANT_TELL
+                    })
                     .action(
                         Button::new("ai-keys-try-again")
                             .label(if self.looking {
