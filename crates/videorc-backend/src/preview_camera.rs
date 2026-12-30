@@ -6523,6 +6523,9 @@ enum WindowsCameraCaptureAttempt {
 impl WindowsCameraCaptureAttempt {
     fn kind(&self) -> WindowsCameraAttemptKind {
         match self {
+            Self::Mode { mode, .. } if mode.packets_refused => {
+                WindowsCameraAttemptKind::DecodedRetry
+            }
             Self::Mode {
                 best_listed: true, ..
             } => WindowsCameraAttemptKind::BestListedMode,
@@ -6896,6 +6899,8 @@ fn windows_dshow_error_is_mode_independent(stderr: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowsCameraAttemptKind {
     BestListedMode,
+    /// The mode the camera just sent packets in, now through FFmpeg's decoder.
+    DecodedRetry,
     ExplicitMode,
     ExactRate,
     NegotiatedDefault,
@@ -6907,14 +6912,19 @@ impl WindowsCameraAttemptKind {
     fn reserve(self) -> Duration {
         match self {
             Self::ExplicitMode => WINDOWS_CAMERA_DEFAULT_FORMAT_RESERVE,
-            Self::BestListedMode | Self::ExactRate => WINDOWS_CAMERA_NEGOTIATED_DEFAULT_RESERVE,
+            Self::BestListedMode | Self::DecodedRetry | Self::ExactRate => {
+                WINDOWS_CAMERA_NEGOTIATED_DEFAULT_RESERVE
+            }
             Self::NegotiatedDefault => Duration::ZERO,
         }
     }
 }
 
 /// First-frame deadline for one attempt, or `None` to skip it. Every attempt
-/// but the last leaves its kind's reserve of the start budget unspent.
+/// but the last leaves its kind's reserve of the start budget unspent. A
+/// decoded retry is never skipped for it: the camera has shown that it opens
+/// and sends in this mode, which no attempt after it has, so when both don't
+/// fit the retry takes what is left.
 #[cfg(any(target_os = "windows", test))]
 fn windows_camera_attempt_first_frame_timeout(
     remaining: Duration,
@@ -6925,7 +6935,8 @@ fn windows_camera_attempt_first_frame_timeout(
         .min(WINDOWS_CAMERA_ATTEMPT_FIRST_FRAME_TIMEOUT);
     let has_fallback = kind != WindowsCameraAttemptKind::NegotiatedDefault;
     if timeout.is_zero() || (has_fallback && timeout < WINDOWS_CAMERA_MIN_EARLY_ATTEMPT) {
-        return None;
+        return (kind == WindowsCameraAttemptKind::DecodedRetry && !remaining.is_zero())
+            .then(|| remaining.min(WINDOWS_CAMERA_ATTEMPT_FIRST_FRAME_TIMEOUT));
     }
     Some(timeout)
 }
@@ -15470,6 +15481,11 @@ mod tests {
         let (decoded, _) = ladder.next_attempt().unwrap();
         assert_eq!(decoded.label(), first.label());
         assert!(!windows_camera_packets_fit_pipe(&decoded, (1920, 1080)));
+        // Also late in the start budget, where the first try would be skipped.
+        let late = Duration::from_millis(2300);
+        let timeout = windows_camera_attempt_first_frame_timeout;
+        assert_eq!(timeout(late, first.kind()), None);
+        assert_eq!(timeout(late, decoded.kind()), Some(late));
         // Then what a plain failure of the first try leads to.
         ladder.on_failure(false);
         let mut plain = new_ladder();
@@ -15492,6 +15508,7 @@ mod tests {
         let (decoded, _) = ladder.next_attempt().unwrap();
         assert_eq!(decoded.label(), lower.label());
         assert!(!windows_camera_packets_fit_pipe(&decoded, (1280, 720)));
+        assert_eq!(timeout(late, decoded.kind()), Some(late));
     }
 
     /// FFmpeg names a mode's colors in brackets at the end of its line, and
@@ -16322,7 +16339,7 @@ Error opening input file video=HP HD Camera."#;
     #[test]
     fn windows_camera_early_attempts_leave_time_for_their_fallbacks() {
         use WindowsCameraAttemptKind::{
-            BestListedMode, ExactRate, ExplicitMode as Mjpeg, NegotiatedDefault,
+            BestListedMode, DecodedRetry, ExactRate, ExplicitMode as Mjpeg, NegotiatedDefault,
         };
         let secs = Duration::from_secs_f64;
         let mode = |best_listed| WindowsCameraCaptureAttempt::Mode {
@@ -16424,6 +16441,23 @@ Error opening input file video=HP HD Camera."#;
             windows_camera_attempt_first_frame_timeout(Duration::ZERO, NegotiatedDefault),
             None
         );
+
+        // A decoded retry leaves the negotiated default its share when both
+        // fit, and takes the rest when they don't.
+        for (remaining, timeout) in [
+            (6.0, Some(4.0)),
+            (4.0, Some(2.5)),
+            (2.5, Some(1.0)),
+            (2.3, Some(2.3)),
+            (0.8, Some(0.8)),
+            (0.0, None),
+        ] {
+            assert_eq!(
+                windows_camera_attempt_first_frame_timeout(secs(remaining), DecodedRetry),
+                timeout.map(secs),
+                "{remaining} s left"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
