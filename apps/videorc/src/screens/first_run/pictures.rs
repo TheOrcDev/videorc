@@ -85,7 +85,6 @@ const THUMBS: &[(&str, &str, &[u8])] = &[
     thumb!("pixel-valley", "dusk"),
     thumb!("rainy-window", "evening"),
     thumb!("canyon", "sandstone"),
-    thumb!("cloudbank", "storm-light"),
     thumb!("frost", "blue-ice"),
     thumb!("sea-villa", "daylight"),
     thumb!("robot-room", "neon"),

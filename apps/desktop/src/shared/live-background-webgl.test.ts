@@ -556,12 +556,8 @@ function drawsOf(calls: Call[], constants: Record<string, number>) {
 describe('live backgrounds that keep pictures', () => {
   const withPlan = render.backgrounds.filter((candidate) => candidate.plan)
 
-  it('has Canyon, Cloudbank and Frost', () => {
-    expect(withPlan.map((candidate) => candidate.id)).toStrictEqual([
-      'canyon',
-      'cloudbank',
-      'frost'
-    ])
+  it('has Canyon and Frost', () => {
+    expect(withPlan.map((candidate) => candidate.id)).toStrictEqual(['canyon', 'frost'])
   })
 
   for (const { id, plan } of withPlan) {

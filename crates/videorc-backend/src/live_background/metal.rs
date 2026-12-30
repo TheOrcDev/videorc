@@ -158,13 +158,6 @@ fn pass_function(pass: LivePass) -> &'static str {
         LivePass::CanyonWalls => "canyon_walls",
         LivePass::CanyonShape => "canyon_shape",
         LivePass::Canyon => "canyon_main",
-        LivePass::CloudbankBump => "cloudbank_bump",
-        LivePass::CloudbankMass => "cloudbank_mass",
-        LivePass::CloudbankVolume => "cloudbank_volume",
-        LivePass::CloudbankRoof => "cloudbank_roof",
-        LivePass::CloudbankShape => "cloudbank_shape",
-        LivePass::CloudbankLook => "cloudbank_look",
-        LivePass::Cloudbank => "cloudbank_main",
         LivePass::FrostPaper => "frost_paper",
         LivePass::FrostFingers => "frost_fingers",
         LivePass::Frost => "frost_main",
@@ -192,12 +185,6 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::CanyonBounce
         | LivePass::CanyonWalls
         | LivePass::CanyonShape
-        | LivePass::CloudbankBump
-        | LivePass::CloudbankMass
-        | LivePass::CloudbankVolume
-        | LivePass::CloudbankRoof
-        | LivePass::CloudbankShape
-        | LivePass::CloudbankLook
         | LivePass::FrostPaper
         | LivePass::FrostFingers => STEP_FORMAT,
         LivePass::SilkComposite
@@ -218,7 +205,6 @@ fn pass_format(pass: LivePass, light: MTLPixelFormat) -> MTLPixelFormat {
         | LivePass::PixelValleyComposite
         | LivePass::RainyWindow
         | LivePass::Canyon
-        | LivePass::Cloudbank
         | LivePass::Frost
         | LivePass::Room => FRAME_FORMAT,
     }
@@ -1104,7 +1090,7 @@ impl LiveBackgroundMetalRenderer {
             | LiveBackgroundId::RainyWindow
             | LiveBackgroundId::SeaVilla
             | LiveBackgroundId::RobotRoom => Scratch::None,
-            LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank | LiveBackgroundId::Frost => {
+            LiveBackgroundId::Canyon | LiveBackgroundId::Frost => {
                 let plan = step_plan(id).ok_or(DrawError::Resources)?;
                 let mut pictures = Vec::with_capacity(plan.steps.len());
                 for step in plan.steps {
@@ -2144,7 +2130,7 @@ mod tests {
         assert_eq!(renderer.resources(), (0, 0));
     }
 
-    /// Canyon, Cloudbank and Frost: their kept steps give the same picture
+    /// Canyon and Frost: their kept steps give the same picture
     /// whether they were drawn with this frame or long before it, at any
     /// moment of the loop, which closes; another size draws them anew.
     #[test]

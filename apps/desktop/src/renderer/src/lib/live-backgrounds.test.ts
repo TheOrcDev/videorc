@@ -63,7 +63,6 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'pixel-valley',
       'rainy-window',
       'canyon',
-      'cloudbank',
       'frost',
       'sea-villa',
       'robot-room'

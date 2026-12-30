@@ -66,7 +66,6 @@
     'pixel-valley': true,
     'rainy-window': true,
     canyon: true,
-    cloudbank: true,
     frost: true
   }
 
