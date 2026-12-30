@@ -1791,17 +1791,16 @@ async fn watchdog(
         }
         // #3631: the engine came back, but a performance check holds the
         // Preview before its first picture. What the lost engine left on
-        // screen ("Preview failed") is over: this opening starts now. Only
+        // screen ("Preview failed") is over, and the time under the check
+        // is no part of the opening: it starts when the check ends. Only
         // with a live surface, so one that is refused still says it failed.
         let no_picture_yet = !was_connected || matches!(mode, Mode::FirstFrame { .. });
-        if t.held_by_check
-            && t.surface_live
-            && no_picture_yet
-            && matches!(current.phase, Phase::Fallback | Phase::Disconnected)
-        {
+        if t.held_by_check && t.surface_live && no_picture_yet {
             opening_since = tokio::time::Instant::now();
             failures_at_opening = t.failed_sessions;
-            publish(base(Phase::Starting, None), &mut current);
+            if matches!(current.phase, Phase::Fallback | Phase::Disconnected) {
+                publish(base(Phase::Starting, None), &mut current);
+            }
         }
         if t.hidden_by_host || t.held_by_check || t.resting {
             // The host hid the video on purpose (its page is away, a dialog
@@ -2343,6 +2342,51 @@ mod tests {
         // first picture is on its way.
         phase_after(|t| t.held_by_check = false, &telemetry).await;
         assert_ne!(phase(), Phase::Fallback);
+        task.abort();
+    }
+
+    /// Neon's reading of #3634: the time under a long check counted as time
+    /// spent opening, so one failed session right after it said "Preview
+    /// failed" at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_check_is_no_part_of_the_time_the_preview_may_take_to_open() {
+        let budget = Duration::from_millis(Budgets::FIRST_FRAME.declare_fallback_after_ms);
+        let mut initial = Telemetry::default();
+        initial.connected = true;
+        initial.surface_live = true;
+        initial.held_by_check = true;
+        let telemetry = Arc::new(Mutex::new(initial));
+        let (commands, _inbox) = tokio::sync::mpsc::unbounded_channel();
+        let (status_tx, status) = watch::channel(PreviewStatus::initial());
+        let task = tokio::spawn(watchdog(
+            telemetry.clone(),
+            commands,
+            Arc::new(|_| {}),
+            Logger::silent(),
+            status_tx,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let phase = || status.borrow().phase;
+
+        tokio::time::sleep(budget * 3).await;
+        assert_eq!(phase(), Phase::Starting);
+
+        // The check ends, and the session fails before the first picture.
+        telemetry.lock().unwrap().held_by_check = false;
+        tokio::time::sleep(TICK * 3).await;
+        {
+            let mut t = telemetry.lock().unwrap();
+            t.connected = false;
+            t.surface_live = false;
+            t.failed_sessions += 1;
+        }
+        tokio::time::sleep(TICK * 3).await;
+        assert_eq!(phase(), Phase::Disconnected, "the feed tries again first");
+
+        // Still nothing after the full time: now it has failed.
+        tokio::time::sleep(budget).await;
+        assert_eq!(phase(), Phase::Fallback);
         task.abort();
     }
 
