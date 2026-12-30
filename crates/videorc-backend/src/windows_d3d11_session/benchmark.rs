@@ -69,8 +69,8 @@ use super::runtime::{
     CAPTURE_SOURCE_ID, benchmark_scene_plan, encoder_config, is_transient_pressure, ticket_for_role,
 };
 use super::{
-    WINDOWS_D3D11_RENDER_POOL_SLOTS, WindowsD3d11SessionPlan, WindowsD3d11VideoPlan,
-    windows_d3d11_primary_encoder_plan,
+    WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS, WINDOWS_D3D11_RENDER_POOL_SLOTS, WindowsD3d11SessionPlan,
+    WindowsD3d11VideoPlan, take_capture_answer, windows_d3d11_primary_encoder_plan,
 };
 
 /// How long the drain after the last slot may take before the rung fails it
@@ -635,34 +635,35 @@ fn compose_loop(
     }
 }
 
-/// One step of the take's capture poll (`begin_capture_poll` with no wait,
-/// answered on a later tick). A captured frame is counted and its lease
-/// released: the copy into the pool is the load the rung wants.
+/// One tick of the take's capture poll, in the take's order: the answer is
+/// taken and used, then the next picture is asked for with the take's wait.
+/// Asking only on a tick that began with no request captured on every second
+/// one, half the load of a take (#3615). A captured frame is counted and its
+/// lease released: the copy into the pool is the load the rung wants.
 fn poll_capture(
     client: &WindowsD3d11MediaClient,
     pending: &mut Option<WindowsD3d11CapturePoll>,
     counters: &ComposeCounters,
 ) -> Result<(), String> {
-    if pending.is_none() {
-        match client.begin_capture_poll(0, vec![WindowsD3d11MediaRole::Compositor]) {
-            Ok(poll) => *pending = Some(poll),
-            Err(error) if is_transient_pressure(&error) => return Ok(()),
-            Err(error) => return Err(format!("the display capture stopped: {error}")),
-        }
-    }
-    let Some(answer) = pending.as_mut().and_then(WindowsD3d11CapturePoll::poll) else {
-        return Ok(());
-    };
-    *pending = None;
-    match answer {
+    let (answer, turn) = take_capture_answer(pending, WindowsD3d11CapturePoll::poll);
+    match answer.unwrap_or(Ok(None)) {
         Ok(Some(frame)) => {
             drop(frame);
             if counters.measuring.load(Ordering::Acquire) {
                 counters.captured.fetch_add(1, Ordering::AcqRel);
             }
-            Ok(())
         }
-        Ok(None) => Ok(()),
+        Ok(None) => {}
+        Err(error) if is_transient_pressure(&error) => {}
+        Err(error) => return Err(format!("the display capture stopped: {error}")),
+    }
+    match turn.ask_next(pending, true, || {
+        client.begin_capture_poll(
+            WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS,
+            vec![WindowsD3d11MediaRole::Compositor],
+        )
+    }) {
+        Ok(()) => Ok(()),
         Err(error) if is_transient_pressure(&error) => Ok(()),
         Err(error) => Err(format!("the display capture stopped: {error}")),
     }
