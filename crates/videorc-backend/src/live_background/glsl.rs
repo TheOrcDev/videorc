@@ -50,7 +50,6 @@ pub const DOT_FIELD: &str = looped_source!(4, "glsl/dot_field.frag");
 pub const PIXEL_VALLEY: &str = looped_source!(1, "glsl/dice.glsl", "glsl/pixel_valley.frag");
 pub const RAINY_WINDOW: &str = looped_source!(1, "glsl/dice.glsl", "glsl/rainy_window.frag");
 pub const CANYON: &str = looped_source!(4, "glsl/canyon.frag");
-pub const CLOUDBANK: &str = looped_source!(4, "glsl/cloudbank.frag");
 pub const FROST: &str = looped_source!(5, "glsl/frost.frag");
 /// Every room (`room.rs`).
 pub const ROOM: &str = include_str!("glsl/room.frag");
@@ -79,7 +78,7 @@ void main() {
 ///   level, as Plasma's does) → `GhostFibersComposite` (scene and up level 0).
 /// - Pixel Valley: `PixelValleyField` (one texel per square) →
 ///   `PixelValleyComposite`.
-/// - Canyon, Cloudbank and Frost: their list in `steps.rs`.
+/// - Canyon and Frost: their list in `steps.rs`.
 /// - A room: `Room`, which reads the room's own pictures (`room.rs`).
 /// - The rest, the other looped designs included: one pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,13 +119,6 @@ pub enum LivePass {
     CanyonWalls,
     CanyonShape,
     Canyon,
-    CloudbankBump,
-    CloudbankMass,
-    CloudbankVolume,
-    CloudbankRoof,
-    CloudbankShape,
-    CloudbankLook,
-    Cloudbank,
     FrostPaper,
     FrostFingers,
     Frost,
@@ -194,13 +186,6 @@ impl LivePass {
             | Self::CanyonWalls
             | Self::CanyonShape
             | Self::Canyon => LiveBackgroundId::Canyon,
-            Self::CloudbankBump
-            | Self::CloudbankMass
-            | Self::CloudbankVolume
-            | Self::CloudbankRoof
-            | Self::CloudbankShape
-            | Self::CloudbankLook
-            | Self::Cloudbank => LiveBackgroundId::Cloudbank,
             Self::FrostPaper | Self::FrostFingers | Self::Frost => LiveBackgroundId::Frost,
             Self::Room => LiveBackgroundId::SeaVilla,
         }
@@ -233,19 +218,12 @@ impl LivePass {
             | Self::DotField
             | Self::RainyWindow
             | Self::Canyon
-            | Self::Cloudbank
             | Self::Frost
             | Self::Room => "main",
             Self::CanyonFirst => "first",
             Self::CanyonBounce => "bounce",
             Self::CanyonWalls => "walls",
             Self::CanyonShape => "shape",
-            Self::CloudbankBump => "bump",
-            Self::CloudbankMass => "mass",
-            Self::CloudbankVolume => "volume",
-            Self::CloudbankRoof => "roof",
-            Self::CloudbankShape => "shape",
-            Self::CloudbankLook => "look",
             Self::FrostPaper => "paper",
             Self::FrostFingers => "fingers",
             Self::DitherWave => "wave",
@@ -300,12 +278,6 @@ impl LivePass {
             Self::CanyonBounce => Some("VIDEORC_PASS_BOUNCE"),
             Self::CanyonWalls => Some("VIDEORC_PASS_WALLS"),
             Self::CanyonShape => Some("VIDEORC_PASS_SHAPE"),
-            Self::CloudbankBump => Some("VIDEORC_PASS_BUMP"),
-            Self::CloudbankMass => Some("VIDEORC_PASS_MASS"),
-            Self::CloudbankVolume => Some("VIDEORC_PASS_VOLUME"),
-            Self::CloudbankRoof => Some("VIDEORC_PASS_ROOF"),
-            Self::CloudbankShape => Some("VIDEORC_PASS_SHAPE"),
-            Self::CloudbankLook => Some("VIDEORC_PASS_LOOK"),
             Self::FrostPaper => Some("VIDEORC_PASS_PAPER"),
             Self::FrostFingers => Some("VIDEORC_PASS_FINGERS"),
             _ => None,
@@ -358,15 +330,6 @@ pub fn passes(id: LiveBackgroundId) -> &'static [LivePass] {
             LivePass::CanyonShape,
             LivePass::Canyon,
         ],
-        LiveBackgroundId::Cloudbank => &[
-            LivePass::CloudbankBump,
-            LivePass::CloudbankMass,
-            LivePass::CloudbankVolume,
-            LivePass::CloudbankRoof,
-            LivePass::CloudbankShape,
-            LivePass::CloudbankLook,
-            LivePass::Cloudbank,
-        ],
         LiveBackgroundId::Frost => &[
             LivePass::FrostPaper,
             LivePass::FrostFingers,
@@ -395,7 +358,6 @@ pub fn background_source(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::PixelValley => PIXEL_VALLEY,
         LiveBackgroundId::RainyWindow => RAINY_WINDOW,
         LiveBackgroundId::Canyon => CANYON,
-        LiveBackgroundId::Cloudbank => CLOUDBANK,
         LiveBackgroundId::Frost => FROST,
         LiveBackgroundId::SeaVilla | LiveBackgroundId::RobotRoom => ROOM,
     }

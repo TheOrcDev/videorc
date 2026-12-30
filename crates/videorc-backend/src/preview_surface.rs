@@ -51,6 +51,15 @@ pub struct PreviewSurfaceRuntime {
     retirement_retry_scheduled: bool,
     #[cfg(any(target_os = "windows", test))]
     d3d11_compositor_suspension: Option<PreviewCompositorSuspensionReservation>,
+    /// The D3D11 session that draws the Preview now, whatever happens to the
+    /// surface meanwhile: a Preview opened, resized or opened again during it
+    /// must not start the CPU compositor beside it. Its suspension clears it.
+    #[cfg(any(target_os = "windows", test))]
+    d3d11_preview_generation: Option<u64>,
+    /// A live surface found a capture holding the compositor; one task waits
+    /// for the capture to end and reconciles again.
+    #[cfg(any(target_os = "windows", test))]
+    reconcile_after_capture_scheduled: bool,
     /// Exact presenter identity authorized by the most recent backend
     /// configure attempt. Teardown clears it under the lifecycle lock so a
     /// delayed monitor refresh cannot resurrect a retired presenter status.
@@ -106,6 +115,10 @@ struct PreviewCompositorSuspensionReservation {
 pub(crate) struct PreviewCompositorSuspension {
     state: AppState,
     media_generation: u64,
+    /// Whether a CPU run was suspended for this session. Without one (the
+    /// Preview was closed, or had no run) there is only the claim to give
+    /// back.
+    reserved: bool,
     restored: bool,
 }
 
@@ -123,7 +136,12 @@ impl std::fmt::Debug for PreviewCompositorSuspension {
 #[cfg(any(target_os = "windows", test))]
 impl PreviewCompositorSuspension {
     pub(crate) async fn restore(mut self) {
-        restore_suspended_preview_compositor(self.state.clone(), self.media_generation).await;
+        restore_suspended_preview_compositor(
+            self.state.clone(),
+            self.media_generation,
+            self.reserved,
+        )
+        .await;
         self.restored = true;
     }
 }
@@ -139,8 +157,9 @@ impl Drop for PreviewCompositorSuspension {
         };
         let state = self.state.clone();
         let media_generation = self.media_generation;
+        let reserved = self.reserved;
         runtime.spawn(async move {
-            restore_suspended_preview_compositor(state, media_generation).await;
+            restore_suspended_preview_compositor(state, media_generation, reserved).await;
         });
     }
 }
@@ -153,29 +172,39 @@ pub(crate) async fn suspend_preview_compositor_for_d3d11(
     if media_generation == 0 {
         return None;
     }
+    let suspension = |reserved| PreviewCompositorSuspension {
+        state: state.clone(),
+        media_generation,
+        reserved,
+        restored: false,
+    };
     let run_id = {
         let _surface_lifecycle = state.preview_surface_lifecycle.lock().await;
         let mut surface = state.preview_surface.lock().await;
-        if surface.status.state != PreviewSurfaceState::Live {
+        let newest = surface
+            .d3d11_compositor_suspension
+            .as_ref()
+            .map(|reservation| reservation.media_generation)
+            .max(surface.d3d11_preview_generation);
+        if newest.is_some_and(|newest| media_generation <= newest) {
             return None;
         }
+        surface.d3d11_preview_generation = Some(media_generation);
+        if surface.status.state != PreviewSurfaceState::Live {
+            return Some(suspension(false));
+        }
         if let Some(reservation) = surface.d3d11_compositor_suspension.as_mut() {
-            if media_generation <= reservation.media_generation {
-                return None;
-            }
             reservation.media_generation = media_generation;
             match reservation.stop_pending_run_id.clone() {
                 Some(run_id) => run_id,
                 None => {
-                    return Some(PreviewCompositorSuspension {
-                        state: state.clone(),
-                        media_generation,
-                        restored: false,
-                    });
+                    return Some(suspension(true));
                 }
             }
         } else {
-            let run_id = surface.run_id.clone()?;
+            let Some(run_id) = surface.run_id.clone() else {
+                return Some(suspension(false));
+            };
             let surface_started_at = surface.status.started_at.clone();
             surface.d3d11_compositor_suspension = Some(PreviewCompositorSuspensionReservation {
                 media_generation,
@@ -198,26 +227,29 @@ pub(crate) async fn suspend_preview_compositor_for_d3d11(
             .d3d11_compositor_suspension
             .as_ref()
             .is_some_and(|reservation| {
-                reservation.stop_pending_run_id.as_deref() == Some(run_id.as_str())
+                reservation.media_generation == media_generation
+                    && reservation.stop_pending_run_id.as_deref() == Some(run_id.as_str())
             })
         {
             surface.d3d11_compositor_suspension = None;
         }
+        release_d3d11_preview(&mut surface, media_generation);
         return None;
     }
     let _surface_lifecycle = state.preview_surface_lifecycle.lock().await;
     let mut surface = state.preview_surface.lock().await;
-    let reservation = surface.d3d11_compositor_suspension.as_ref()?;
+    let Some(reservation) = surface.d3d11_compositor_suspension.as_ref() else {
+        return Some(suspension(false));
+    };
     if reservation.stop_pending_run_id.is_none() {
-        return (surface.status.state == PreviewSurfaceState::Live
-            && surface.run_id.is_none()
-            && reservation.surface_started_at == surface.status.started_at
-            && reservation.media_generation == media_generation)
-            .then(|| PreviewCompositorSuspension {
-                state: state.clone(),
-                media_generation,
-                restored: false,
-            });
+        if reservation.media_generation != media_generation {
+            return None;
+        }
+        return Some(suspension(
+            surface.status.state == PreviewSurfaceState::Live
+                && surface.run_id.is_none()
+                && reservation.surface_started_at == surface.status.started_at,
+        ));
     }
     if surface.status.state != PreviewSurfaceState::Live
         || surface.run_id.as_deref() != Some(run_id.as_str())
@@ -231,7 +263,7 @@ pub(crate) async fn suspend_preview_compositor_for_d3d11(
         drop(surface);
         drop(_surface_lifecycle);
         reconcile_live_preview_compositor(state).await;
-        return None;
+        return Some(suspension(false));
     }
     surface.run_id = None;
     let reservation = surface
@@ -242,11 +274,28 @@ pub(crate) async fn suspend_preview_compositor_for_d3d11(
     if reservation.media_generation != media_generation {
         return None;
     }
-    Some(PreviewCompositorSuspension {
-        state: state.clone(),
-        media_generation,
-        restored: false,
-    })
+    Some(suspension(true))
+}
+
+/// The session of `media_generation` no longer draws the Preview. A newer
+/// session's claim stays.
+#[cfg(any(target_os = "windows", test))]
+fn release_d3d11_preview(surface: &mut PreviewSurfaceRuntime, media_generation: u64) {
+    if surface.d3d11_preview_generation == Some(media_generation) {
+        surface.d3d11_preview_generation = None;
+    }
+}
+
+/// Drops the reservation of `media_generation`, never a newer session's.
+#[cfg(any(target_os = "windows", test))]
+fn release_d3d11_reservation(surface: &mut PreviewSurfaceRuntime, media_generation: u64) {
+    if surface
+        .d3d11_compositor_suspension
+        .as_ref()
+        .is_some_and(|reservation| reservation.media_generation == media_generation)
+    {
+        surface.d3d11_compositor_suspension = None;
+    }
 }
 
 /// Why a suspended CPU preview compositor could not be restored on the exact
@@ -331,20 +380,42 @@ fn report_preview_compositor_restore_skip(
 }
 
 #[cfg(any(target_os = "windows", test))]
-async fn restore_suspended_preview_compositor(state: AppState, media_generation: u64) {
+async fn restore_suspended_preview_compositor(
+    state: AppState,
+    media_generation: u64,
+    reserved: bool,
+) {
+    if !reserved {
+        {
+            let mut surface = state.preview_surface.lock().await;
+            release_d3d11_preview(&mut surface, media_generation);
+            release_d3d11_reservation(&mut surface, media_generation);
+        }
+        reconcile_live_preview_compositor(&state).await;
+        return;
+    }
     if let Err(skip) =
         restore_suspended_preview_compositor_on_reservation(&state, media_generation).await
     {
-        report_preview_compositor_restore_skip(&state, media_generation, skip);
-        // A newer generation still owns the preview pixels; its own restore
-        // runs when it ends. Every other skip may leave the surface with no
-        // producer, so start one whenever the surface is live and idle.
-        if !matches!(
+        if matches!(
             skip,
             PreviewCompositorRestoreSkip::GenerationMismatch { .. }
         ) {
-            ensure_live_preview_surface_has_compositor(&state, media_generation).await;
+            // A handover, not a failure: the newer generation draws the
+            // Preview, and its own restore runs when it ends.
+            state.emit_log("info", skip.message(media_generation));
+            return;
         }
+        if capture_owns_compositor(&state) {
+            // Nothing failed: the ending take, or the one that follows it,
+            // holds the capture. The reconcile runs again when it ends.
+            reconcile_live_preview_compositor(&state).await;
+            return;
+        }
+        report_preview_compositor_restore_skip(&state, media_generation, skip);
+        // Every skip left may leave the surface with no producer, so start
+        // one whenever the surface is live and idle.
+        ensure_live_preview_surface_has_compositor(&state, media_generation).await;
     }
 }
 
@@ -369,6 +440,11 @@ async fn restore_suspended_preview_compositor_on_reservation_with_hook(
     let _reservation = {
         let _surface_lifecycle = state.preview_surface_lifecycle.lock().await;
         let mut surface = state.preview_surface.lock().await;
+        release_d3d11_preview(&mut surface, media_generation);
+        if let Some(reserved) = surface.d3d11_preview_generation {
+            release_d3d11_reservation(&mut surface, media_generation);
+            return Err(PreviewCompositorRestoreSkip::GenerationMismatch { reserved });
+        }
         let Some(reservation) = surface.d3d11_compositor_suspension.as_ref() else {
             return Err(PreviewCompositorRestoreSkip::NoReservation);
         };
@@ -404,7 +480,8 @@ async fn restore_suspended_preview_compositor_on_reservation_with_hook(
             surface
                 .d3d11_compositor_suspension
                 .as_ref()
-                .map(|reservation| reservation.media_generation),
+                .map(|reservation| reservation.media_generation)
+                .max(surface.d3d11_preview_generation),
         )
     };
     if let Some(reserved) = suspended_generation {
@@ -438,12 +515,15 @@ async fn ensure_live_preview_surface_has_compositor(state: &AppState, media_gene
         (
             surface.status.state.clone(),
             surface.run_id.clone(),
-            surface.d3d11_compositor_suspension.is_some(),
+            preview_compositor_is_suspended(&surface),
         )
     };
+    if suspended {
+        // A newer D3D11 session draws the Preview; its own end restores it.
+        return;
+    }
     let compositor = crate::compositor::compositor_status(state).await;
     let restored = surface_state == PreviewSurfaceState::Live
-        && !suspended
         && surface_run_id.is_some()
         && surface_run_id == compositor.run_id
         && compositor.state == CompositorState::Live
@@ -475,6 +555,10 @@ pub fn initial_preview_surface_state() -> PreviewSurfaceRuntime {
         retirement_retry_scheduled: false,
         #[cfg(any(target_os = "windows", test))]
         d3d11_compositor_suspension: None,
+        #[cfg(any(target_os = "windows", test))]
+        d3d11_preview_generation: None,
+        #[cfg(any(target_os = "windows", test))]
+        reconcile_after_capture_scheduled: false,
         #[cfg(any(target_os = "windows", test))]
         d3d11_presenter_configuration: None,
         native_host: NativePreviewHostLifecycle::default(),
@@ -1488,6 +1572,22 @@ async fn claim_preview_retirement_retry(state: &AppState) -> bool {
     }
 }
 
+/// A Windows D3D11 take has no compositor run to give back when it ends, and
+/// its monitor restores the Preview while the take still holds the capture
+/// permit, so the live surface is reconciled again once that is released.
+#[cfg(any(target_os = "windows", test))]
+fn spawn_reconcile_after_capture(state: AppState) {
+    tokio::spawn(async move {
+        state.ffmpeg_work.wait_until_capture_released().await;
+        state
+            .preview_surface
+            .lock()
+            .await
+            .reconcile_after_capture_scheduled = false;
+        reconcile_live_preview_compositor(&state).await;
+    });
+}
+
 fn spawn_preview_retirement_retry(retry_state: AppState) {
     tokio::spawn(async move {
         let mut resolved = false;
@@ -1727,6 +1827,10 @@ async fn reconcile_live_preview_compositor_with_hook(
                 queue_retiring_preview_run(&mut slot, run_id);
             }
             if slot.retiring_run_ids.is_empty() {
+                #[cfg(any(target_os = "windows", test))]
+                if !std::mem::replace(&mut slot.reconcile_after_capture_scheduled, true) {
+                    spawn_reconcile_after_capture(state.clone());
+                }
                 return;
             }
             continue;
@@ -1884,6 +1988,15 @@ async fn reconcile_live_preview_compositor_with_hook(
                 lifecycle_revision,
                 run_id: run_id.clone(),
             });
+            // A D3D11 session took the Preview while this run started: the
+            // surface had no run for it to stop, so it goes here.
+            #[cfg(any(target_os = "windows", test))]
+            {
+                let mut slot = state.preview_surface.lock().await;
+                if preview_compositor_is_suspended(&slot) && slot.run_id.is_none() {
+                    queue_retiring_preview_run(&mut slot, run_id.clone());
+                }
+            }
         }
         // Never install from the captured pre-start surface. Re-enter via the
         // global-run adoption branch, which reads the latest desired revision.
@@ -1901,7 +2014,7 @@ async fn reconcile_live_preview_compositor_with_hook(
 fn preview_compositor_is_suspended(slot: &PreviewSurfaceRuntime) -> bool {
     #[cfg(any(target_os = "windows", test))]
     {
-        slot.d3d11_compositor_suspension.is_some()
+        slot.d3d11_compositor_suspension.is_some() || slot.d3d11_preview_generation.is_some()
     }
     #[cfg(not(any(target_os = "windows", test)))]
     {
@@ -4273,6 +4386,288 @@ mod tests {
                     .contains("Started a replacement CPU preview compositor")),
             "fallback start must be logged: {logs:?}"
         );
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    async fn live_test_surface(state: &AppState) {
+        create_preview_surface(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(640.0, 360.0),
+                target_fps: 60,
+                source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+    }
+
+    /// What the app does by itself once a take ended: its Preview commits the
+    /// Studio's scene again.
+    async fn commit_the_studio_scene_again(state: &AppState) {
+        let sources = crate::protocol::SourceSelection {
+            screen_id: None,
+            window_id: None,
+            camera_id: None,
+            cameras: Vec::new(),
+            microphone_id: None,
+            test_pattern: true,
+        };
+        crate::live_layout::commit_idle_scene_with_layout(
+            state,
+            &crate::scene::default_scene(),
+            crate::protocol::default_layout_settings(),
+            None,
+            &sources,
+        )
+        .await
+        .expect("the idle scene commits");
+    }
+
+    /// The live surface's own run, producing frames for the Preview.
+    async fn wait_for_the_idle_preview(state: &AppState) {
+        let running = async {
+            loop {
+                let compositor = compositor_status(state).await;
+                let surface_run_id = state.preview_surface.lock().await.run_id.clone();
+                if surface_run_id.is_some()
+                    && surface_run_id == compositor.run_id
+                    && compositor.state == CompositorState::Live
+                    && compositor.frame_pipeline.consumer.as_deref() == Some("native-preview")
+                    && compositor.frames_rendered > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("the idle Preview's compositor runs again");
+    }
+
+    fn assert_no_restore_warning(state: &AppState) {
+        let logs = state.recent_logs(50);
+        assert!(
+            !logs.iter().any(|log| log.level == "warn"
+                && (log.message.contains("was not restored on its reservation")
+                    || log.message.contains("no proven live compositor"))),
+            "a restore that only waits for the capture is no warning: {logs:?}"
+        );
+    }
+
+    /// W104: at the end of a Windows D3D11 take the monitor restores the
+    /// Preview while the take still holds its capture permit. With Clips off
+    /// no session follows, and nothing started the Preview's compositor again.
+    #[tokio::test]
+    async fn the_idle_preview_runs_again_once_a_d3d11_take_lets_go_of_the_capture() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let take = state.ffmpeg_work.begin_capture_when_available().await;
+        let suspension = suspend_preview_compositor_for_d3d11(&state, 61)
+            .await
+            .expect("live preview owns a suspendable compositor");
+
+        // The Windows monitor's order: restore, then the take is dropped.
+        suspension.restore().await;
+        assert!(
+            compositor_status(&state).await.run_id.is_none(),
+            "the take still owns the compositor"
+        );
+        drop(take);
+        commit_the_studio_scene_again(&state).await;
+
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    async fn assert_no_cpu_compositor(state: &AppState, when: &str) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            compositor_status(state).await.run_id.is_none(),
+            "the D3D11 session draws the Preview alone {when}"
+        );
+    }
+
+    /// The Clips ring that follows a take draws the Preview itself: the CPU
+    /// compositor stays out until the ring ends, a resize included.
+    #[tokio::test]
+    async fn the_idle_preview_waits_for_a_clips_ring_that_follows_the_take() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let take = state.ffmpeg_work.begin_capture_when_available().await;
+        let suspension = suspend_preview_compositor_for_d3d11(&state, 63)
+            .await
+            .expect("live preview owns a suspendable compositor");
+        suspension.restore().await;
+        // The ring starts before the ended take lets go of the capture.
+        let ring_permit = state.ffmpeg_work.begin_light_capture_when_available().await;
+        let ring = suspend_preview_compositor_for_d3d11(&state, 64)
+            .await
+            .expect("the ring claims the Preview, with no run to suspend");
+        drop(take);
+        assert_no_cpu_compositor(&state, "after the take").await;
+        update_preview_surface_bounds(
+            &state,
+            PreviewSurfaceBoundsParams {
+                bounds: bounds(800.0, 450.0),
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        assert_no_cpu_compositor(&state, "after a resize").await;
+
+        ring.restore().await;
+        drop(ring_permit);
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    /// A Preview opened, closed and opened again while a Clips ring runs.
+    #[tokio::test]
+    async fn a_preview_opened_during_a_clips_ring_starts_no_second_compositor() {
+        let state = test_state();
+        let ring_permit = state.ffmpeg_work.begin_light_capture_when_available().await;
+        let ring = suspend_preview_compositor_for_d3d11(&state, 65)
+            .await
+            .expect("the ring claims a Preview that is still closed");
+        live_test_surface(&state).await;
+        assert_no_cpu_compositor(&state, "when the Preview opens").await;
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        live_test_surface(&state).await;
+        assert_no_cpu_compositor(&state, "when it opens again").await;
+
+        ring.restore().await;
+        drop(ring_permit);
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    /// The Preview was opened again during a take, and the next session
+    /// claimed it with no run to suspend: the take's restore is a handover.
+    #[tokio::test]
+    async fn an_older_restore_leaves_a_newer_claim_alone_and_warns_of_nothing() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let older = suspend_preview_compositor_for_d3d11(&state, 71)
+            .await
+            .expect("live preview owns a suspendable compositor");
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+        live_test_surface(&state).await;
+        let newer = suspend_preview_compositor_for_d3d11(&state, 72)
+            .await
+            .expect("the next session claims the Preview");
+
+        older.restore().await;
+        assert_no_cpu_compositor(&state, "after the older restore").await;
+        assert_eq!(
+            state.preview_surface.lock().await.d3d11_preview_generation,
+            Some(72)
+        );
+        assert_no_restore_warning(&state);
+
+        newer.restore().await;
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
+        destroy_preview_surface(&state)
+            .await
+            .expect("preview surface lifecycle available");
+    }
+
+    #[tokio::test]
+    async fn a_claim_during_a_restore_is_named_as_the_newer_generation() {
+        let state = test_state();
+        live_test_surface(&state).await;
+        let mut older = suspend_preview_compositor_for_d3d11(&state, 73)
+            .await
+            .expect("live preview owns a suspendable compositor");
+        older.restored = true; // restored by hand below
+        let claimed = state.clone();
+        let restored =
+            restore_suspended_preview_compositor_on_reservation_with_hook(&state, 73, |point| {
+                if matches!(point, PreviewCompositorReconcilePoint::BeforeStart { .. }) {
+                    claimed
+                        .preview_surface
+                        .try_lock()
+                        .expect("no one holds the surface at this point")
+                        .d3d11_preview_generation = Some(74);
+                }
+            })
+            .await;
+        assert_eq!(
+            restored,
+            Err(PreviewCompositorRestoreSkip::GenerationMismatch { reserved: 74 })
+        );
+        assert_no_cpu_compositor(&state, "after the claim").await;
+    }
+
+    /// The session claims the Preview while the idle run is starting, before
+    /// the surface holds that run.
+    #[tokio::test]
+    async fn an_idle_run_that_started_under_a_d3d11_claim_is_stopped() {
+        let state = test_state();
+        let claimed = state.clone();
+        create_preview_surface_with_reconcile_hook(
+            state.clone(),
+            PreviewSurfaceCreateParams {
+                bounds: bounds(640.0, 360.0),
+                target_fps: 60,
+                source: PreviewSurfaceSource::Synthetic,
+                client_surface: None,
+            },
+            move |point| {
+                if matches!(
+                    point,
+                    PreviewCompositorReconcilePoint::AfterStartBeforeAdopt { .. }
+                ) {
+                    claimed
+                        .preview_surface
+                        .try_lock()
+                        .expect("no one holds the surface at this point")
+                        .d3d11_preview_generation = Some(66);
+                }
+            },
+        )
+        .await
+        .expect("preview surface lifecycle available");
+        assert_no_cpu_compositor(&state, "after the start it overtook").await;
+        let surface = state.preview_surface.lock().await;
+        assert!(surface.run_id.is_none());
+        assert!(surface.retiring_run_ids.is_empty());
+    }
+
+    /// A Preview opened during a take has no CPU run to restore.
+    #[tokio::test]
+    async fn a_preview_opened_during_a_take_runs_once_the_take_ends() {
+        let state = test_state();
+        let take = state.ffmpeg_work.begin_capture_when_available().await;
+        let suspension = suspend_preview_compositor_for_d3d11(&state, 62).await;
+        live_test_surface(&state).await;
+        assert_no_cpu_compositor(&state, "during the take").await;
+        if let Some(suspension) = suspension {
+            suspension.restore().await;
+        }
+        drop(take);
+        commit_the_studio_scene_again(&state).await;
+
+        wait_for_the_idle_preview(&state).await;
+        assert_no_restore_warning(&state);
         destroy_preview_surface(&state)
             .await
             .expect("preview surface lifecycle available");
