@@ -7310,6 +7310,12 @@ fn websocket_method_work(method: &str) -> CommandWork {
         | "sounds.import"
         | "scheduledThumbnail.import"
         | "backgrounds.import"
+        // Checked, not written. Registering a background also hands it to a
+        // camera that waits for it, as `backgrounds.import` does at its end:
+        // a few values under that camera's own lock.
+        | "resource.capability.issue"
+        | "resource.capability.register_background"
+        | "resource.capability.register_thumbnail"
         | "cohost.avatar.keep"
         | "cohost.pet.import"
         | "cohost.pet.save"
