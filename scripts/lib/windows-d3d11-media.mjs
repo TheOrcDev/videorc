@@ -288,6 +288,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_session::tests::windows_d3d11_hide_edge_holds_only_the_frame_last_published',
     'windows_d3d11_session::tests::windows_d3d11_hide_edge_holds_the_frame_on_air_until_the_still',
     'windows_d3d11_session::tests::windows_d3d11_media_env_selects_auto_required_and_disabled',
+    'windows_d3d11_session::tests::windows_d3d11_media_remembers_a_refused_setup_and_not_the_card',
     'windows_d3d11_session::tests::windows_d3d11_media_tries_the_monitors_adapter_first_and_remembers_the_one_that_worked',
     'windows_d3d11_session::tests::windows_d3d11_overlay_layer_geometry_follows_the_shared_rect_oracle',
     'windows_d3d11_session::tests::windows_d3d11_preview_store_copies_slow_only_while_the_native_capture_draws',

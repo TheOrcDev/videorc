@@ -708,7 +708,35 @@ fn fallback_or_required(
     }
 }
 
-/// Where a monitor's sessions could encode, per monitor adapter (#3619).
+/// What a start asks of the encoders: width, height and rate of the primary
+/// output and of the second encoder, when there is one.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct MediaEncoderSetup {
+    primary: (u32, u32, u32),
+    auxiliary: Option<(u32, u32, u32)>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl MediaEncoderSetup {
+    fn new(primary: WindowsD3d11VideoPlan, auxiliary: Option<WindowsD3d11VideoPlan>) -> Self {
+        let video = |plan: WindowsD3d11VideoPlan| (plan.width, plan.height, plan.fps);
+        Self {
+            primary: video(primary),
+            auxiliary: auxiliary.map(video),
+        }
+    }
+}
+
+/// Where a monitor's sessions could encode (#3619), per monitor adapter and
+/// setup: a card that refused a heavy take says nothing about a light one,
+/// which stays on the monitor's own card.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct MediaAdapterMemories(
+    std::collections::BTreeMap<(DxgiAdapterLuid, MediaEncoderSetup), MediaAdapterMemory>,
+);
+
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MediaAdapterMemory {
@@ -719,8 +747,46 @@ struct MediaAdapterMemory {
 }
 
 #[cfg(target_os = "windows")]
-static MEDIA_ADAPTERS: std::sync::Mutex<std::collections::BTreeMap<u64, MediaAdapterMemory>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static MEDIA_ADAPTERS: std::sync::Mutex<MediaAdapterMemories> =
+    std::sync::Mutex::new(MediaAdapterMemories(std::collections::BTreeMap::new()));
+
+#[cfg(any(target_os = "windows", test))]
+impl MediaAdapterMemories {
+    fn order(
+        &self,
+        monitor: DxgiAdapterLuid,
+        setup: MediaEncoderSetup,
+        hardware: &[DxgiAdapterLuid],
+    ) -> Vec<DxgiAdapterLuid> {
+        media_adapter_order(monitor, hardware, self.0.get(&(monitor, setup)))
+    }
+
+    fn remember(
+        &mut self,
+        monitor: DxgiAdapterLuid,
+        setup: MediaEncoderSetup,
+        hardware: &[DxgiAdapterLuid],
+        works_on: DxgiAdapterLuid,
+    ) {
+        self.0.insert(
+            (monitor, setup),
+            MediaAdapterMemory {
+                hardware: hardware.to_vec(),
+                works_on,
+            },
+        );
+    }
+}
+
+/// Whether an encoder's refusal says anything about the next start. A wait
+/// that ran out (a busy PC) and a card whose encoder sessions are all taken
+/// do not.
+#[cfg(any(target_os = "windows", test))]
+fn encoder_refusal_lasts(error: &crate::windows_d3d11_device::WindowsD3d11Error) -> bool {
+    use crate::windows_mf_rejections::{FailureMemory, failure_memory};
+    error.code != crate::windows_d3d11_device::WindowsD3d11ErrorCode::ResponseTimeout
+        && failure_memory(&error.detail) == FailureMemory::Week
+}
 
 /// The adapters a session tries, in order: the one that drives the monitor,
 /// then the others. A start that already had to look elsewhere is remembered,
@@ -765,30 +831,6 @@ pub(crate) fn recovered_generation_follows(
     Err(format!(
         "D3D11 recovery expected generation {expected}, received {recovered_generation} (first try {first_try_generation})"
     ))
-}
-
-#[cfg(target_os = "windows")]
-fn media_adapters(monitor: DxgiAdapterLuid, hardware: &[DxgiAdapterLuid]) -> Vec<DxgiAdapterLuid> {
-    let memory = MEDIA_ADAPTERS.lock().unwrap_or_else(|p| p.into_inner());
-    media_adapter_order(monitor, hardware, memory.get(&monitor.as_u64()))
-}
-
-#[cfg(target_os = "windows")]
-fn remember_media_adapter(
-    monitor: DxgiAdapterLuid,
-    hardware: &[DxgiAdapterLuid],
-    works_on: DxgiAdapterLuid,
-) {
-    MEDIA_ADAPTERS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(
-            monitor.as_u64(),
-            MediaAdapterMemory {
-                hardware: hardware.to_vec(),
-                works_on,
-            },
-        );
 }
 
 pub(crate) fn select_windows_d3d11_session(
@@ -2180,13 +2222,18 @@ mod runtime {
         message: String,
         /// No encoder attached: another adapter's may.
         encoder: bool,
+        /// See [`super::encoder_refusal_lasts`].
+        lasts: bool,
     }
 
     impl WindowsD3d11MediaOpenError {
-        fn encoder(message: String) -> Self {
+        fn encoder(role: WindowsD3d11MediaRole, error: &WindowsD3d11Error) -> Self {
             Self {
-                message,
+                message: format!(
+                    "could not attach the {role:?} Media Foundation surface encoder: {error}"
+                ),
                 encoder: true,
+                lasts: super::encoder_refusal_lasts(error),
             }
         }
     }
@@ -2196,6 +2243,7 @@ mod runtime {
             Self {
                 message,
                 encoder: false,
+                lasts: false,
             }
         }
     }
@@ -2254,7 +2302,11 @@ mod runtime {
         ) -> Result<WindowsD3d11OpenedMedia, String> {
             let hardware = crate::windows_d3d11_capture::dxgi_hardware_adapter_luids();
             let own = monitor.adapter_luid;
-            let adapters = super::media_adapters(own, &hardware);
+            let setup = super::MediaEncoderSetup::new(plan.primary, plan.auxiliary);
+            let adapters = super::MEDIA_ADAPTERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .order(own, setup, &hardware);
             let mut refusals: Vec<String> = Vec::new();
             let mut remember = true;
             let mut first_try_generation = None;
@@ -2284,7 +2336,10 @@ mod runtime {
                             );
                         }
                         if remember && !refusals.is_empty() {
-                            super::remember_media_adapter(own, &hardware, *adapter);
+                            super::MEDIA_ADAPTERS
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .remember(own, setup, &hardware, *adapter);
                         }
                         return Ok(opened);
                     }
@@ -2296,17 +2351,12 @@ mod runtime {
                             refusals.push(error.message);
                             return Err(refusals.join(" | "));
                         }
-                        // Every session of that card is taken for now, which
-                        // says nothing about the next start.
-                        remember &= !crate::windows_mf_rejections::is_encoder_session_exhaustion(
-                            &error.message,
-                        );
+                        remember &= error.lasts;
                         refusals.push(error.message);
                     }
                 }
             }
-            // Not remembered: another size or rate may start where this one did
-            // not, so the next start tries every adapter again.
+            // Not remembered: the next start tries every adapter again.
             Err(refusals.join(" | "))
         }
 
@@ -2445,10 +2495,7 @@ mod runtime {
                     // It waits for the capture to close: the next adapter's
                     // capture needs its place (two may be open at once).
                     let _ = client.stop_capture();
-                    WindowsD3d11MediaOpenError::encoder(format!(
-                        "could not attach the {:?} Media Foundation surface encoder: {error}",
-                        plan.primary_role
-                    ))
+                    WindowsD3d11MediaOpenError::encoder(plan.primary_role, &error)
                 })?;
             if primary_encoder.role != plan.primary_role
                 || !primary_encoder.diagnostics.d3d11_aware
@@ -2491,9 +2538,10 @@ mod runtime {
                     Err(error) => {
                         let _ = client.shutdown_encoder(plan.primary_role, 2_000);
                         let _ = client.stop_capture();
-                        return Err(WindowsD3d11MediaOpenError::encoder(format!(
-                            "could not attach the Stream Media Foundation surface encoder: {error}"
-                        )));
+                        return Err(WindowsD3d11MediaOpenError::encoder(
+                            WindowsD3d11MediaRole::Stream,
+                            &error,
+                        ));
                     }
                 }
             }
@@ -7710,6 +7758,55 @@ mod tests {
             media_adapter_order(nvidia, &three, Some(&remembered)),
             [luid(3), nvidia, intel]
         );
+    }
+
+    /// Review of #3625: the monitor's own card refused one heavy take. A light
+    /// one still starts there, and so does the same size without the stream.
+    #[test]
+    fn windows_d3d11_media_remembers_a_refused_setup_and_not_the_card() {
+        use crate::windows_d3d11_device::{WindowsD3d11Error, WindowsD3d11ErrorCode};
+
+        let luid = crate::windows_d3d11_device::DxgiAdapterLuid::from_u64;
+        let (own, other) = (luid(1), luid(2));
+        let hardware = [own, other];
+        let video = |width, height, fps| WindowsD3d11VideoPlan {
+            width,
+            height,
+            fps,
+            bitrate_kbps: 12_000,
+        };
+        let light = MediaEncoderSetup::new(video(1920, 1080, 30), None);
+        let heavy = MediaEncoderSetup::new(video(2560, 1440, 60), Some(video(1920, 1080, 60)));
+        let heavy_without_stream = MediaEncoderSetup::new(video(2560, 1440, 60), None);
+
+        let mut memories = MediaAdapterMemories::default();
+        memories.remember(own, heavy, &hardware, other);
+        assert_eq!(memories.order(own, heavy, &hardware), [other, own]);
+        assert_eq!(memories.order(own, light, &hardware), [own, other]);
+        assert_eq!(
+            memories.order(own, heavy_without_stream, &hardware),
+            [own, other]
+        );
+        assert_eq!(memories.order(other, heavy, &hardware), [other, own]);
+
+        // A slow moment and taken sessions are no verdict on the card.
+        let refusal = |code, detail: &str| {
+            encoder_refusal_lasts(&WindowsD3d11Error {
+                code,
+                detail: detail.to_string(),
+            })
+        };
+        let refused = WindowsD3d11ErrorCode::EncoderUnavailable;
+        assert!(refusal(refused, "stage=process-output HRESULT=0x8000FFFF"));
+        assert!(!refusal(refused, "stage=need-input: no credit"));
+        assert!(!refusal(
+            refused,
+            "stage=set-output-type HRESULT=0xC00D6D76"
+        ));
+        assert!(!refusal(
+            WindowsD3d11ErrorCode::ResponseTimeout,
+            "D3D11 media response was not received"
+        ));
     }
 
     /// #3619: a recovery whose first adapter refused the encoder runs one
