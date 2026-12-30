@@ -4844,14 +4844,29 @@ struct RecordingStartupSceneLease {
 /// Commits the scene the D3D11 pump draws from its first tick: the app's, or
 /// with other cameras the one the capture config gives, because only a scene
 /// names them (plan 279 M10). Without the commit the pump would start with what
-/// the idle Preview showed. `None`: the pump starts from the layout alone.
+/// the idle Preview showed. `None`: the pump draws the scene the compositor
+/// already has.
+///
+/// #3622: a Clips buffer can start before the Preview's first scene commit,
+/// which the engine then refuses. With no scene in the compositor at all, the
+/// session would run without a scene revision and the Preview would wait for
+/// one until it ends, so the capture config's scene is committed here, as the
+/// CPU path does.
 #[cfg(any(target_os = "windows", test))]
 async fn commit_d3d11_startup_scene(
     state: &AppState,
     params: &StartSessionParams,
     active_screen: Option<StreamScreen>,
 ) -> Option<RecordingStartupSceneLease> {
-    if params.scene.is_none() && params.sources.cameras.is_empty() {
+    if params.scene.is_none()
+        && params.sources.cameras.is_empty()
+        && state
+            .compositor
+            .lock()
+            .await
+            .source_edit_snapshot()
+            .is_some()
+    {
         return None;
     }
     Some(
@@ -41509,7 +41524,7 @@ mod tests {
             commit_d3d11_startup_scene(&state, &params, None)
                 .await
                 .is_none(),
-            "one camera and no scene start from the layout alone"
+            "one camera and no scene keep the committed scene"
         );
         assert_eq!(cameras_on_air(&state).await, [""; 0]);
 
@@ -41519,6 +41534,42 @@ mod tests {
         let mut shown = cameras_on_air(&state).await;
         shown.sort();
         assert_eq!(shown, ["camera:avfoundation:0", "camera:avfoundation:7"]);
+    }
+
+    /// #3622: a Clips buffer that starts before the Preview's first scene
+    /// commit gives the compositor a scene, and so a revision the Preview can
+    /// match. A session after it keeps that scene.
+    #[tokio::test]
+    async fn a_d3d11_start_with_no_scene_anywhere_commits_the_capture_configs() {
+        let state = test_state();
+        assert_eq!(state.compositor.lock().await.status.scene_revision, None);
+
+        let params = base_params(true, false);
+        let lease = commit_d3d11_startup_scene(&state, &params, None).await;
+        let revision = lease
+            .as_ref()
+            .expect("nothing else committed a scene")
+            .scene_revision;
+        {
+            let compositor = state.compositor.lock().await;
+            assert_eq!(compositor.status.scene_revision, Some(revision));
+            let edit = compositor
+                .source_edit_snapshot()
+                .expect("the pump has a scene to draw");
+            assert_eq!(
+                edit.scenes().next(),
+                Some(&requested_session_scene(&params)),
+                "the scene is the one the capture config gives"
+            );
+        }
+        drop(lease);
+
+        assert!(
+            commit_d3d11_startup_scene(&state, &params, None)
+                .await
+                .is_none(),
+            "the next session draws the committed scene"
+        );
     }
 
     #[test]
