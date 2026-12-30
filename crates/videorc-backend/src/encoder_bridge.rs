@@ -11712,7 +11712,7 @@ mod tests {
         let params = WindowsD3d11RecordingWriterParams {
             session_id: "d3d11-epoch".to_string(),
             target_fps: 30,
-            fifo: File::create(&fifo_path).unwrap(),
+            fifo: std::fs::File::create(&fifo_path).unwrap().into(),
             input,
             stop: stop.clone(),
             terminal_failure: Arc::default(),
