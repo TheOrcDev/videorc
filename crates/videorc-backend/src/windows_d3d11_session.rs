@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 
+#[cfg(any(target_os = "windows", test))]
+use crate::windows_d3d11_device::DxgiAdapterLuid;
 use crate::windows_d3d11_device::WindowsD3d11MediaRole;
 use crate::windows_displays::WindowsScreenId;
 
@@ -701,6 +703,66 @@ fn fallback_or_required(
     }
 }
 
+/// Where a monitor's sessions could encode, per monitor adapter (#3619).
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MediaAdapterMemory {
+    /// The hardware adapters in DXGI's order. It changes with the displays,
+    /// and which encoders start changes with it, so another order starts over.
+    hardware: Vec<DxgiAdapterLuid>,
+    /// `None`: no adapter's encoder started.
+    works_on: Option<DxgiAdapterLuid>,
+}
+
+#[cfg(target_os = "windows")]
+static MEDIA_ADAPTERS: std::sync::Mutex<std::collections::BTreeMap<u64, MediaAdapterMemory>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The adapters a session tries, in order: the one that drives the monitor,
+/// then the others. A start that already had to look elsewhere is remembered,
+/// so the next one does not wait for the same refusal again.
+#[cfg(any(target_os = "windows", test))]
+fn media_adapter_order(
+    monitor: DxgiAdapterLuid,
+    hardware: &[DxgiAdapterLuid],
+    memory: Option<&MediaAdapterMemory>,
+) -> Vec<DxgiAdapterLuid> {
+    match memory.filter(|memory| memory.hardware == hardware) {
+        Some(MediaAdapterMemory {
+            works_on: Some(works_on),
+            ..
+        }) => vec![*works_on, monitor],
+        Some(_) => vec![monitor],
+        None => std::iter::once(monitor)
+            .chain(hardware.iter().copied().filter(|luid| *luid != monitor))
+            .collect(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn media_adapters(monitor: DxgiAdapterLuid, hardware: &[DxgiAdapterLuid]) -> Vec<DxgiAdapterLuid> {
+    let memory = MEDIA_ADAPTERS.lock().unwrap_or_else(|p| p.into_inner());
+    media_adapter_order(monitor, hardware, memory.get(&monitor.as_u64()))
+}
+
+#[cfg(target_os = "windows")]
+fn remember_media_adapter(
+    monitor: DxgiAdapterLuid,
+    hardware: &[DxgiAdapterLuid],
+    works_on: Option<DxgiAdapterLuid>,
+) {
+    MEDIA_ADAPTERS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            monitor.as_u64(),
+            MediaAdapterMemory {
+                hardware: hardware.to_vec(),
+                works_on,
+            },
+        );
+}
+
 pub(crate) fn select_windows_d3d11_session(
     mode: WindowsD3d11MediaMode,
     request: WindowsD3d11SessionRequest,
@@ -1178,8 +1240,8 @@ mod runtime {
     };
     use crate::windows_d3d11_device::{
         DxgiAdapterLuid, WindowsD3d11BgraTextureDescriptor, WindowsD3d11ComposedTextureKind,
-        WindowsD3d11CompositionConsumers, WindowsD3d11CompositionSource, WindowsD3d11Error,
-        WindowsD3d11ErrorCode, WindowsD3d11MediaClient, WindowsD3d11MediaRole,
+        WindowsD3d11CompositionConsumers, WindowsD3d11CompositionSource, WindowsD3d11DeviceStatus,
+        WindowsD3d11Error, WindowsD3d11ErrorCode, WindowsD3d11MediaClient, WindowsD3d11MediaRole,
         WindowsD3d11Nv12TextureDescriptor, WindowsD3d11TextureFormat,
         WindowsD3d11TextureLeaseTicket, WindowsD3d11TexturePoolConfig, WindowsD3d11TicketedTexture,
         WindowsD3d11UploadPixels, WindowsDxgiOutputSelection,
@@ -2021,6 +2083,49 @@ mod runtime {
         }
     }
 
+    /// What [`WindowsD3d11SessionPump::open_media_on`] opened, ready for the
+    /// pump.
+    struct WindowsD3d11OpenedMedia {
+        selection: WindowsDxgiOutputSelection,
+        roles: Vec<WindowsD3d11MediaRoleHandle>,
+        client: WindowsD3d11MediaClient,
+        status: WindowsD3d11DeviceStatus,
+        startup_trace: Vec<(RecordingStartPhase, Instant)>,
+        capture_adapter_luid: u64,
+        primary_encoder_adapter_luid: u64,
+        auxiliary_encoder_adapter_luid: Option<u64>,
+    }
+
+    struct WindowsD3d11MediaOpenError {
+        message: String,
+        /// No encoder attached: another adapter's may.
+        encoder: bool,
+    }
+
+    impl WindowsD3d11MediaOpenError {
+        fn encoder(message: String) -> Self {
+            Self {
+                message,
+                encoder: true,
+            }
+        }
+    }
+
+    impl From<String> for WindowsD3d11MediaOpenError {
+        fn from(message: String) -> Self {
+            Self {
+                message,
+                encoder: false,
+            }
+        }
+    }
+
+    impl From<&str> for WindowsD3d11MediaOpenError {
+        fn from(message: &str) -> Self {
+            message.to_string().into()
+        }
+    }
+
     impl WindowsD3d11SessionPump {
         /// The session's texture pool with `primary_nv12_slots` encoder
         /// surfaces on the primary leg.
@@ -2052,6 +2157,270 @@ mod runtime {
                     .map_err(|error: WindowsD3d11Error| error.to_string())?,
             )
             .map_err(|error| error.to_string())
+        }
+
+        /// The media device, the monitor's capture and the encoders. It starts
+        /// on the adapter that drives the monitor. When no encoder starts
+        /// there, it tries the other hardware adapters, with the monitor read
+        /// through Windows Graphics Capture (#3619): NVIDIA's H.264 MFT only
+        /// starts while NVIDIA is the process's first adapter, so a monitor on
+        /// the second card used to leave this path.
+        fn open_media(
+            coordinator: &WindowsD3d11MediaCoordinatorSlot,
+            monitor: WindowsDxgiOutputSelection,
+            plan: &WindowsD3d11SessionPlan,
+            live_sources: &mut WindowsLiveSources,
+            resuming: bool,
+        ) -> Result<WindowsD3d11OpenedMedia, String> {
+            let hardware = crate::windows_d3d11_capture::dxgi_hardware_adapter_luids();
+            let own = monitor.adapter_luid;
+            let adapters = super::media_adapters(own, &hardware);
+            let mut refusals: Vec<String> = Vec::new();
+            let mut remember = true;
+            for adapter in &adapters {
+                match Self::open_media_on(
+                    coordinator,
+                    monitor.on_adapter(*adapter),
+                    plan,
+                    live_sources,
+                    resuming,
+                ) {
+                    Ok(opened) => {
+                        if opened.selection.crosses_adapters() {
+                            tracing::warn!(
+                                "D3D11 session for {} runs on adapter {adapter} because no encoder started on adapter {own}, which drives this monitor{}",
+                                plan.screen_id,
+                                if refusals.is_empty() {
+                                    " (remembered from an earlier start)".to_string()
+                                } else {
+                                    format!(": {}", refusals.join(" | "))
+                                }
+                            );
+                        }
+                        if remember && !refusals.is_empty() {
+                            super::remember_media_adapter(own, &hardware, Some(*adapter));
+                        }
+                        return Ok(opened);
+                    }
+                    Err(error) => {
+                        // Before the next try: a claim belongs to the media
+                        // generation that just ended.
+                        live_sources.authority = None;
+                        if !error.encoder {
+                            refusals.push(error.message);
+                            return Err(refusals.join(" | "));
+                        }
+                        // Every session of that card is taken for now, which
+                        // says nothing about the next start.
+                        remember &= !crate::windows_mf_rejections::is_encoder_session_exhaustion(
+                            &error.message,
+                        );
+                        refusals.push(error.message);
+                    }
+                }
+            }
+            if remember && adapters.len() > 1 {
+                super::remember_media_adapter(own, &hardware, None);
+            }
+            Err(refusals.join(" | "))
+        }
+
+        fn open_media_on(
+            coordinator: &WindowsD3d11MediaCoordinatorSlot,
+            selection: WindowsDxgiOutputSelection,
+            plan: &WindowsD3d11SessionPlan,
+            live_sources: &mut WindowsLiveSources,
+            resuming: bool,
+        ) -> Result<WindowsD3d11OpenedMedia, WindowsD3d11MediaOpenError> {
+            let encoder_plans = super::windows_d3d11_primary_encoder_plans(
+                plan.primary_role == WindowsD3d11MediaRole::Record,
+                plan.auxiliary.is_some(),
+                plan.primary.fps,
+            );
+            let mut attempt = 0;
+            // #3113: a device that cannot allocate the deeper Record pool
+            // starts at the depth #1042 shipped instead of leaving the path.
+            let (encoder_plan, roles) = loop {
+                let encoder_plan = encoder_plans[attempt];
+                let pool = Self::texture_pool(plan, encoder_plan.nv12_slots)?;
+                let mut roles = Vec::with_capacity(plan.roles.len());
+                let mut failure = None;
+                for role in &plan.roles {
+                    match acquire_windows_d3d11_media(coordinator, selection, *role, pool) {
+                        Ok(handle) => roles.push(handle),
+                        Err(error) => {
+                            failure = Some((*role, error));
+                            break;
+                        }
+                    }
+                }
+                let Some((role, error)) = failure else {
+                    break (encoder_plan, roles);
+                };
+                drop(roles);
+                if let Some(next) = encoder_plans.get(attempt + 1)
+                    && super::windows_d3d11_retry_at_shallower_depth(error.code)
+                {
+                    tracing::warn!(
+                        "D3D11 {role:?} pool of {} NV12 surfaces could not be created ({error}); retrying with {}",
+                        encoder_plan.nv12_slots,
+                        next.nv12_slots
+                    );
+                    attempt += 1;
+                    continue;
+                }
+                return Err(format!("could not acquire D3D11 {role:?} authority: {error}").into());
+            };
+            let client = roles
+                .first()
+                .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
+                .client();
+            let status = client.status().map_err(|error| error.to_string())?;
+            if status.generation == 0
+                || status.adapter_luid != selection.adapter_luid
+                || status.output_index != selection.output_index
+                || !status.compositor_ready
+            {
+                return Err(format!(
+                    "D3D11 media authority status did not confirm compositor/output ownership for {}",
+                    plan.screen_id
+                )
+                .into());
+            }
+            let mut startup_trace = Vec::with_capacity(4);
+            startup_trace.push((RecordingStartPhase::D3d11Roles, Instant::now()));
+            live_sources.generation = status.generation;
+            live_sources.authority = Some({
+                let compositor = live_sources
+                    .compositor
+                    .try_lock()
+                    .map_err(|_| "source output authority is busy")?;
+                if resuming {
+                    live_sources
+                        .coordinator
+                        .try_lock()
+                        .map_err(|_| "source authority is busy")?
+                        .running_snapshot(&live_sources.session_id)
+                        .map_err(|error| error.message())?;
+                }
+                compositor.claim_native_source_output(&live_sources.session_id, status.generation)
+            });
+            let capture_plan = WindowsD3d11CapturePlan::for_selection(
+                selection,
+                true,
+                status.adapter_luid,
+                status.generation,
+                WindowsD3d11WgcCursorExclusionProbe::default(),
+            )
+            .map_err(|error| error.to_string())?;
+            let authority_adapter_luid = status.adapter_luid.as_u64();
+            let capture_adapter_luid = if resuming {
+                // Recovery retains GPU/encoder affinity but never reopens the
+                // startup display. Current committed BGRA/None supplies frames.
+                authority_adapter_luid
+            } else {
+                // Record pressed during a display change: the capture's first
+                // picture must be the chosen monitor's.
+                let asked_at = Instant::now();
+                if !crate::windows_displays::wait_until_still(|| {
+                    asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
+                }) {
+                    return Err("the displays keep changing".into());
+                }
+                let capture = client
+                    .start_capture(capture_plan)
+                    .map_err(|error| format!("could not start D3D11 capture: {error}"))?;
+                if let Some(reason) = capture.diagnostics.duplication_fallback_reason {
+                    // Issue #906: the session stays on the D3D11 path, so the
+                    // route change is named here rather than as a fallback.
+                    tracing::warn!(
+                        "D3D11 session for {} captures through {} ({}) because Desktop Duplication could not open on this GPU",
+                        plan.screen_id,
+                        capture.plan.backend.as_str(),
+                        reason.as_str()
+                    );
+                }
+                capture.diagnostics.adapter_luid
+            };
+            if capture_adapter_luid != authority_adapter_luid {
+                let _ = client.stop_capture();
+                return Err(format!(
+                    "D3D11 capture adapter {capture_adapter_luid:016x} does not match authority adapter {authority_adapter_luid:016x}"
+                )
+                .into());
+            }
+            startup_trace.push((RecordingStartPhase::D3d11CaptureStart, Instant::now()));
+            let primary_encoder = client
+                .create_encoder(
+                    plan.primary_role,
+                    encoder_config(plan.primary, encoder_plan.low_latency),
+                    encoder_plan.in_flight,
+                )
+                .map_err(|error| {
+                    format!(
+                        "could not attach the {:?} Media Foundation surface encoder: {error}",
+                        plan.primary_role
+                    )
+                })
+                .map_err(WindowsD3d11MediaOpenError::encoder)?;
+            if primary_encoder.role != plan.primary_role
+                || !primary_encoder.diagnostics.d3d11_aware
+                || !primary_encoder.diagnostics.dxgi_manager_bound
+                || primary_encoder.diagnostics.adapter_luid != authority_adapter_luid
+            {
+                let _ = client.shutdown_encoder(plan.primary_role, 2_000);
+                let _ = client.stop_capture();
+                return Err(format!(
+                    "Media Foundation {:?} encoder did not confirm the D3D11/DXGI authority",
+                    plan.primary_role
+                )
+                .into());
+            }
+            let primary_encoder_adapter_luid = primary_encoder.diagnostics.adapter_luid;
+            let mut auxiliary_encoder_adapter_luid = None;
+            if let Some(auxiliary) = plan.auxiliary {
+                match client.create_encoder(
+                    WindowsD3d11MediaRole::Stream,
+                    encoder_config(auxiliary, true),
+                    2,
+                ) {
+                    Ok(status)
+                        if status.role == WindowsD3d11MediaRole::Stream
+                            && status.diagnostics.d3d11_aware
+                            && status.diagnostics.dxgi_manager_bound
+                            && status.diagnostics.adapter_luid == authority_adapter_luid =>
+                    {
+                        auxiliary_encoder_adapter_luid = Some(status.diagnostics.adapter_luid);
+                    }
+                    Ok(_) => {
+                        let _ = client.shutdown_encoder(WindowsD3d11MediaRole::Stream, 2_000);
+                        let _ = client.shutdown_encoder(plan.primary_role, 2_000);
+                        let _ = client.stop_capture();
+                        return Err(
+                            "Media Foundation stream encoder did not confirm the D3D11/DXGI authority"
+                                .into(),
+                        );
+                    }
+                    Err(error) => {
+                        let _ = client.shutdown_encoder(plan.primary_role, 2_000);
+                        let _ = client.stop_capture();
+                        return Err(WindowsD3d11MediaOpenError::encoder(format!(
+                            "could not attach the Stream Media Foundation surface encoder: {error}"
+                        )));
+                    }
+                }
+            }
+            startup_trace.push((RecordingStartPhase::D3d11Encoder, Instant::now()));
+            Ok(WindowsD3d11OpenedMedia {
+                selection,
+                roles,
+                client,
+                status,
+                startup_trace,
+                capture_adapter_luid,
+                primary_encoder_adapter_luid,
+                auxiliary_encoder_adapter_luid,
+            })
         }
 
         pub(crate) fn start(
@@ -2099,186 +2468,20 @@ mod runtime {
                         .to_string(),
                 );
             }
-            let encoder_plans = super::windows_d3d11_primary_encoder_plans(
-                plan.primary_role == WindowsD3d11MediaRole::Record,
-                plan.auxiliary.is_some(),
-                plan.primary.fps,
-            );
             // Once for the whole session, so every role and the capture agree.
-            let selection = WindowsDxgiOutputSelection::resolve(&plan.screen_id)
+            let monitor = WindowsDxgiOutputSelection::resolve(&plan.screen_id)
                 .map_err(|error| error.to_string())?;
-            let mut attempt = 0;
-            // #3113: a device that cannot allocate the deeper Record pool
-            // starts at the depth #1042 shipped instead of leaving the path.
-            let (encoder_plan, roles) = loop {
-                let encoder_plan = encoder_plans[attempt];
-                let pool = Self::texture_pool(&plan, encoder_plan.nv12_slots)?;
-                let mut roles = Vec::with_capacity(plan.roles.len());
-                let mut failure = None;
-                for role in &plan.roles {
-                    match acquire_windows_d3d11_media(coordinator, selection, *role, pool) {
-                        Ok(handle) => roles.push(handle),
-                        Err(error) => {
-                            failure = Some((*role, error));
-                            break;
-                        }
-                    }
-                }
-                let Some((role, error)) = failure else {
-                    break (encoder_plan, roles);
-                };
-                drop(roles);
-                if let Some(next) = encoder_plans.get(attempt + 1)
-                    && super::windows_d3d11_retry_at_shallower_depth(error.code)
-                {
-                    tracing::warn!(
-                        "D3D11 {role:?} pool of {} NV12 surfaces could not be created ({error}); retrying with {}",
-                        encoder_plan.nv12_slots,
-                        next.nv12_slots
-                    );
-                    attempt += 1;
-                    continue;
-                }
-                return Err(format!(
-                    "could not acquire D3D11 {role:?} authority: {error}"
-                ));
-            };
-            let client = roles
-                .first()
-                .ok_or_else(|| "D3D11 session plan acquired no roles".to_string())?
-                .client();
-            let status = client.status().map_err(|error| error.to_string())?;
-            if status.generation == 0
-                || status.adapter_luid != selection.adapter_luid
-                || status.output_index != selection.output_index
-                || !status.compositor_ready
-            {
-                return Err(format!(
-                    "D3D11 media authority status did not confirm compositor/output ownership for {}",
-                    plan.screen_id
-                ));
-            }
-            let mut startup_trace = Vec::with_capacity(4);
-            startup_trace.push((RecordingStartPhase::D3d11Roles, Instant::now()));
-            live_sources.generation = status.generation;
-            live_sources.authority = Some({
-                let compositor = live_sources
-                    .compositor
-                    .try_lock()
-                    .map_err(|_| "source output authority is busy")?;
-                if resuming {
-                    live_sources
-                        .coordinator
-                        .try_lock()
-                        .map_err(|_| "source authority is busy")?
-                        .running_snapshot(&live_sources.session_id)
-                        .map_err(|error| error.message())?;
-                }
-                compositor.claim_native_source_output(&live_sources.session_id, status.generation)
-            });
-            let capture_plan = WindowsD3d11CapturePlan::for_selection(
+            let WindowsD3d11OpenedMedia {
                 selection,
-                true,
-                status.adapter_luid,
-                status.generation,
-                WindowsD3d11WgcCursorExclusionProbe::default(),
-            )
-            .map_err(|error| error.to_string())?;
+                roles,
+                client,
+                status,
+                mut startup_trace,
+                capture_adapter_luid,
+                primary_encoder_adapter_luid,
+                auxiliary_encoder_adapter_luid,
+            } = Self::open_media(coordinator, monitor, &plan, &mut live_sources, resuming)?;
             let authority_adapter_luid = status.adapter_luid.as_u64();
-            let capture_adapter_luid = if resuming {
-                // Recovery retains GPU/encoder affinity but never reopens the
-                // startup display. Current committed BGRA/None supplies frames.
-                authority_adapter_luid
-            } else {
-                // Record pressed during a display change: the capture's first
-                // picture must be the chosen monitor's.
-                let asked_at = Instant::now();
-                if !crate::windows_displays::wait_until_still(|| {
-                    asked_at.elapsed() > 2 * crate::windows_displays::STAND_STILL
-                }) {
-                    return Err("the displays keep changing".to_string());
-                }
-                let capture = client
-                    .start_capture(capture_plan)
-                    .map_err(|error| format!("could not start D3D11 capture: {error}"))?;
-                if let Some(reason) = capture.diagnostics.duplication_fallback_reason {
-                    // Issue #906: the session stays on the D3D11 path, so the
-                    // route change is named here rather than as a fallback.
-                    tracing::warn!(
-                        "D3D11 session for {} captures through {} ({}) because Desktop Duplication could not open on this GPU",
-                        plan.screen_id,
-                        capture.plan.backend.as_str(),
-                        reason.as_str()
-                    );
-                }
-                capture.diagnostics.adapter_luid
-            };
-            if capture_adapter_luid != authority_adapter_luid {
-                let _ = client.stop_capture();
-                return Err(format!(
-                    "D3D11 capture adapter {capture_adapter_luid:016x} does not match authority adapter {authority_adapter_luid:016x}"
-                ));
-            }
-            startup_trace.push((RecordingStartPhase::D3d11CaptureStart, Instant::now()));
-            let primary_encoder = client
-                .create_encoder(
-                    plan.primary_role,
-                    encoder_config(plan.primary, encoder_plan.low_latency),
-                    encoder_plan.in_flight,
-                )
-                .map_err(|error| {
-                    format!(
-                        "could not attach the {:?} Media Foundation surface encoder: {error}",
-                        plan.primary_role
-                    )
-                })?;
-            if primary_encoder.role != plan.primary_role
-                || !primary_encoder.diagnostics.d3d11_aware
-                || !primary_encoder.diagnostics.dxgi_manager_bound
-                || primary_encoder.diagnostics.adapter_luid != authority_adapter_luid
-            {
-                let _ = client.shutdown_encoder(plan.primary_role, 2_000);
-                let _ = client.stop_capture();
-                return Err(format!(
-                    "Media Foundation {:?} encoder did not confirm the D3D11/DXGI authority",
-                    plan.primary_role
-                ));
-            }
-            let primary_encoder_adapter_luid = primary_encoder.diagnostics.adapter_luid;
-            let mut auxiliary_encoder_adapter_luid = None;
-            if let Some(auxiliary) = plan.auxiliary {
-                match client.create_encoder(
-                    WindowsD3d11MediaRole::Stream,
-                    encoder_config(auxiliary, true),
-                    2,
-                ) {
-                    Ok(status)
-                        if status.role == WindowsD3d11MediaRole::Stream
-                            && status.diagnostics.d3d11_aware
-                            && status.diagnostics.dxgi_manager_bound
-                            && status.diagnostics.adapter_luid == authority_adapter_luid =>
-                    {
-                        auxiliary_encoder_adapter_luid = Some(status.diagnostics.adapter_luid);
-                    }
-                    Ok(_) => {
-                        let _ = client.shutdown_encoder(WindowsD3d11MediaRole::Stream, 2_000);
-                        let _ = client.shutdown_encoder(plan.primary_role, 2_000);
-                        let _ = client.stop_capture();
-                        return Err(
-                            "Media Foundation stream encoder did not confirm the D3D11/DXGI authority"
-                                .to_string(),
-                        );
-                    }
-                    Err(error) => {
-                        let _ = client.shutdown_encoder(plan.primary_role, 2_000);
-                        let _ = client.stop_capture();
-                        return Err(format!(
-                            "could not attach the Stream Media Foundation surface encoder: {error}"
-                        ));
-                    }
-                }
-            }
-            startup_trace.push((RecordingStartPhase::D3d11Encoder, Instant::now()));
 
             let stop = Arc::new(AtomicBool::new(false));
             let preview_store = new_frame_store();
@@ -7361,6 +7564,45 @@ mod tests {
         ] {
             assert!(!windows_d3d11_retry_at_shallower_depth(code), "{code:?}");
         }
+    }
+
+    /// #3619: a monitor on the second card, whose encoder does not start
+    /// there. The first start tries the monitor's own adapter, then the
+    /// other; later starts go straight to the one that worked, until DXGI
+    /// lists the adapters in another order.
+    #[test]
+    fn windows_d3d11_media_tries_the_monitors_adapter_first_and_remembers_the_one_that_worked() {
+        let luid = crate::windows_d3d11_device::DxgiAdapterLuid::from_u64;
+        let (intel, nvidia) = (luid(1), luid(2));
+        let hardware = [intel, nvidia];
+        assert_eq!(
+            media_adapter_order(nvidia, &hardware, None),
+            [nvidia, intel],
+            "the monitor's own adapter first"
+        );
+        assert_eq!(media_adapter_order(intel, &[intel], None), [intel]);
+
+        let mut memory = MediaAdapterMemory {
+            hardware: hardware.to_vec(),
+            works_on: Some(intel),
+        };
+        assert_eq!(
+            media_adapter_order(nvidia, &hardware, Some(&memory)),
+            [intel, nvidia],
+            "no second wait for the refusal"
+        );
+        assert_eq!(
+            media_adapter_order(nvidia, &[nvidia, intel], Some(&memory)),
+            [nvidia, intel],
+            "the monitor's card is first now, and its encoder may start"
+        );
+
+        memory.works_on = None;
+        assert_eq!(
+            media_adapter_order(nvidia, &hardware, Some(&memory)),
+            [nvidia],
+            "nothing to try elsewhere"
+        );
     }
 
     #[test]

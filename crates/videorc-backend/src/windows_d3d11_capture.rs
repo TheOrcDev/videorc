@@ -289,18 +289,34 @@ impl WindowsD3d11CapturePlan {
         {
             return None;
         }
-        Some(Self {
-            selection: self.selection,
-            generation: self.generation,
+        Some(Self::wgc_cursor_embedded(
+            self.selection,
+            self.generation,
+            self.cursor_requested,
+            error.reason,
+        ))
+    }
+
+    /// The monitor through Windows Graphics Capture with the cursor drawn by
+    /// WGC, in place of a Desktop Duplication that `reason` rules out.
+    const fn wgc_cursor_embedded(
+        selection: WindowsDxgiOutputSelection,
+        generation: u64,
+        cursor_requested: bool,
+        reason: WindowsD3d11CaptureFallbackReason,
+    ) -> Self {
+        Self {
+            selection,
+            generation,
             backend: WindowsD3d11CaptureBackend::WindowsGraphicsCaptureMonitor,
-            cursor_requested: self.cursor_requested,
+            cursor_requested,
             cursor_mode: Some(WindowsD3d11CursorMode::EmbeddedWgc),
             cursor_pixels_source: Some(
                 WindowsD3d11CursorPixelsSource::WindowsGraphicsCaptureSurface,
             ),
             cursor_exclusion_guaranteed: false,
-            duplication_fallback: Some(error.reason),
-        })
+            duplication_fallback: Some(reason),
+        }
     }
 
     /// True for the WGC plan that embeds the cursor instead of excluding it.
@@ -362,6 +378,17 @@ impl WindowsD3d11CapturePlan {
                     "screen adapter {} does not match session adapter {}",
                     selection.adapter_luid, session_adapter_luid
                 ),
+            ));
+        }
+        if capture_cursor && selection.crosses_adapters() {
+            // #3619: the media device is not on the monitor's adapter, so
+            // Desktop Duplication can't run there. The same route as a
+            // hybrid laptop's (issue #906), known before anything opens.
+            return Ok(Self::wgc_cursor_embedded(
+                selection,
+                generation,
+                true,
+                WindowsD3d11CaptureFallbackReason::DesktopDuplicationCrossAdapter,
             ));
         }
         if capture_cursor {
@@ -1273,7 +1300,7 @@ mod runtime {
 
     use crate::windows_d3d11_device::WindowsD3d11Device;
     use crate::windows_displays::{CaptureHold, OpenedBy, ScreenLookupError, ScreenWatch};
-    use windows::Foundation::{IClosable, TypedEventHandler};
+    use windows::Foundation::{IClosable, TimeSpan, TypedEventHandler};
     use windows::Graphics::Capture::{
         Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
         GraphicsCaptureSession,
@@ -1362,14 +1389,19 @@ mod runtime {
             ));
         }
         let display = crate::windows_displays::lookup(selection.screen).map_err(screen_gone)?;
-        if display.adapter_luid != selection.adapter_luid.as_u64() {
+        if display.adapter_luid != selection.monitor_adapter_luid.as_u64() {
             return Err(WindowsD3d11CaptureError::new(
                 WindowsD3d11CaptureFallbackReason::AdapterMismatch,
                 "the chosen monitor is on another graphics adapter now",
             ));
         }
-        // SAFETY: the monitor's output index is enumerated on the selected
-        // adapter; not-found remains a named capability failure.
+        let adapter = if selection.crosses_adapters() {
+            hardware_adapter(selection.monitor_adapter_luid)?
+        } else {
+            adapter
+        };
+        // SAFETY: the monitor's output index is enumerated on the adapter
+        // that drives it; not-found remains a named capability failure.
         let output = unsafe { adapter.EnumOutputs(display.output_index) }.map_err(|error| {
             let reason = if error.code() == DXGI_ERROR_NOT_FOUND {
                 WindowsD3d11CaptureFallbackReason::OutputUnavailable
@@ -1892,15 +1924,16 @@ mod runtime {
         }))
     }
 
-    /// Hardware DXGI adapters on this host (software adapters such as the
-    /// Microsoft Basic Render Driver are not counted). 0 when DXGI cannot be
-    /// asked, which keeps a `DXGI_ERROR_UNSUPPORTED` a plain unavailability.
-    fn dxgi_hardware_adapter_count() -> usize {
+    /// Hardware DXGI adapters on this host, in DXGI's order (software adapters
+    /// such as the Microsoft Basic Render Driver are left out). Empty when
+    /// DXGI cannot be asked, which keeps a `DXGI_ERROR_UNSUPPORTED` a plain
+    /// unavailability.
+    fn dxgi_hardware_adapters() -> Vec<(DxgiAdapterLuid, IDXGIAdapter1)> {
         // SAFETY: DXGI returns an owned COM interface.
         let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
-            return 0;
+            return Vec::new();
         };
-        let mut count = 0;
+        let mut adapters = Vec::new();
         let mut index = 0u32;
         loop {
             // SAFETY: the index is bounded by DXGI's not-found answer.
@@ -1912,10 +1945,38 @@ mod runtime {
             if let Ok(description) = unsafe { adapter.GetDesc1() }
                 && description.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
             {
-                count += 1;
+                let luid = (u64::from(description.AdapterLuid.HighPart as u32) << 32)
+                    | u64::from(description.AdapterLuid.LowPart);
+                adapters.push((DxgiAdapterLuid::from_u64(luid), adapter));
             }
         }
-        count
+        adapters
+    }
+
+    /// The hardware adapters' LUIDs, in DXGI's order.
+    pub(crate) fn dxgi_hardware_adapter_luids() -> Vec<DxgiAdapterLuid> {
+        dxgi_hardware_adapters()
+            .into_iter()
+            .map(|(luid, _)| luid)
+            .collect()
+    }
+
+    fn hardware_adapter(luid: DxgiAdapterLuid) -> Result<IDXGIAdapter, WindowsD3d11CaptureError> {
+        let adapter = dxgi_hardware_adapters()
+            .into_iter()
+            .find_map(|(candidate, adapter)| (candidate == luid).then_some(adapter))
+            .ok_or_else(|| {
+                WindowsD3d11CaptureError::new(
+                    WindowsD3d11CaptureFallbackReason::OutputUnavailable,
+                    format!("the monitor's DXGI adapter {luid} was not found"),
+                )
+            })?;
+        adapter.cast().map_err(|error| {
+            WindowsD3d11CaptureError::new(
+                WindowsD3d11CaptureFallbackReason::OutputUnavailable,
+                format!("DXGI adapter {luid} does not expose IDXGIAdapter: {error}"),
+            )
+        })
     }
 
     /// Where an E_ACCESSDENIED from DuplicateOutput comes from, as far as the
@@ -1988,7 +2049,7 @@ mod runtime {
     /// plain Desktop Duplication unavailability.
     fn map_duplication_create_error(error: windows::core::Error) -> WindowsD3d11CaptureError {
         if error.code() == DXGI_ERROR_UNSUPPORTED {
-            let hardware_adapters = dxgi_hardware_adapter_count();
+            let hardware_adapters = dxgi_hardware_adapters().len();
             let reason =
                 duplication_create_fallback_reason(error.code().0 as u32, hardware_adapters);
             let detail = match reason {
@@ -2041,6 +2102,11 @@ mod runtime {
                 .finish_non_exhaustive()
         }
     }
+
+    /// 8 ms: under the frame time of a 60 Hz or 120 Hz display, so neither
+    /// loses a picture to it, while a 240 Hz display delivers only half of
+    /// what a take of at most 60 fps would throw away.
+    const WGC_MONITOR_MIN_UPDATE_INTERVAL_100NS: i64 = 80_000;
 
     impl WindowsD3d11WgcMonitorCapture {
         pub(crate) fn create(
@@ -2181,6 +2247,13 @@ mod runtime {
                     "WGC monitor capture keeps the yellow capture border; other captures of this display may record it"
                 );
             }
+            // Windows holds a capture to one picture per 16.7 ms unless told
+            // otherwise. On a 60 Hz display that drops every picture that comes
+            // a hair early: a 60 fps take got 46 new ones a second (#3619).
+            // Windows before the property keeps its own pace.
+            let _ = session.SetMinUpdateInterval(TimeSpan {
+                Duration: WGC_MONITOR_MIN_UPDATE_INTERVAL_100NS,
+            });
             let callback_count = Arc::new(AtomicU64::new(0));
             let callback_counter = callback_count.clone();
             let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
@@ -2347,7 +2420,7 @@ mod runtime {
 #[allow(unused_imports)]
 pub(crate) use runtime::{
     WindowsD3d11DesktopDuplicationCapture, WindowsD3d11PointerShapeUpdate,
-    WindowsD3d11RuntimeAcquisition, WindowsD3d11WgcMonitorCapture,
+    WindowsD3d11RuntimeAcquisition, WindowsD3d11WgcMonitorCapture, dxgi_hardware_adapter_luids,
 };
 
 #[cfg(test)]
@@ -2933,6 +3006,50 @@ mod tests {
         assert_eq!(
             error.reason,
             WindowsD3d11CaptureFallbackReason::WgcCursorExclusionUnconfirmed
+        );
+    }
+
+    /// #3619: the media device runs on the other card because no encoder
+    /// started on the monitor's own. Desktop Duplication can't run there, so
+    /// the plan is Windows Graphics Capture from the start, with the pointer.
+    #[test]
+    fn windows_d3d11_capture_reads_a_monitor_on_another_adapter_through_wgc() {
+        let other = DxgiAdapterLuid::from_u64(0x99);
+        let monitor = WindowsDxgiOutputSelection::resolve("screen:dxgi:00000000000003f1:2")
+            .expect("a monitor");
+        assert!(!monitor.crosses_adapters());
+        let selection = monitor.on_adapter(other);
+        assert!(selection.crosses_adapters());
+        assert_eq!(selection.screen, monitor.screen);
+        assert_eq!(selection.monitor_adapter_luid, adapter());
+
+        let plan = WindowsD3d11CapturePlan::for_selection(
+            selection,
+            true,
+            other,
+            7,
+            WindowsD3d11WgcCursorExclusionProbe::default(),
+        )
+        .expect("the media device's own adapter");
+        assert!(plan.is_wgc_cursor_embedded());
+        assert!(plan.cursor_requested);
+        assert_eq!(
+            plan.duplication_fallback,
+            Some(WindowsD3d11CaptureFallbackReason::DesktopDuplicationCrossAdapter)
+        );
+
+        // The capture still belongs to the media device it was planned for.
+        assert_eq!(
+            WindowsD3d11CapturePlan::for_selection(
+                selection,
+                true,
+                adapter(),
+                7,
+                WindowsD3d11WgcCursorExclusionProbe::default(),
+            )
+            .unwrap_err()
+            .reason,
+            WindowsD3d11CaptureFallbackReason::AdapterMismatch
         );
     }
 
