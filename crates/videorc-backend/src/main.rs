@@ -22713,7 +22713,7 @@ async fn export_support_bundle_from(
         account,
         live_chat,
         machine,
-        known_secrets: Vec::new(),
+        known_secrets: state.ai_keys.known_secrets(),
         export_sections,
     };
     let writing = std::time::Instant::now();

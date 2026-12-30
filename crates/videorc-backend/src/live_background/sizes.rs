@@ -34,7 +34,7 @@ pub fn max_short_side(id: LiveBackgroundId) -> Option<f64> {
         LiveBackgroundId::Veils => Some(432.0),
         LiveBackgroundId::Smoke => Some(384.0),
         LiveBackgroundId::RainyWindow => Some(960.0),
-        LiveBackgroundId::Canyon | LiveBackgroundId::Cloudbank => Some(648.0),
+        LiveBackgroundId::Canyon => Some(648.0),
         LiveBackgroundId::Frost => Some(864.0),
         _ => Some(SOFT_MAX_SHORT_SIDE),
     }
@@ -322,7 +322,6 @@ mod tests {
             (LiveBackgroundId::Smoke, (683, 384)),
             (LiveBackgroundId::RainyWindow, (1707, 960)),
             (LiveBackgroundId::Canyon, (1152, 648)),
-            (LiveBackgroundId::Cloudbank, (1152, 648)),
             (LiveBackgroundId::Frost, (1536, 864)),
         ] {
             assert_eq!(

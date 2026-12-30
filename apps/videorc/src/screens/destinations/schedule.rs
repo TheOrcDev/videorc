@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, Focusable, KeyDownEvent, ObjectFit,
-    PathPromptOptions, SharedString, Window, div, img, prelude::*, px,
+    PathPromptOptions, ScrollHandle, SharedString, Window, div, img, prelude::*, px,
 };
 use gpui_base::input::InputEvent;
 use videorc_app_core::livestream::copy as page_copy;
@@ -18,7 +18,7 @@ use videorc_app_core::studio::scheduled::{ScheduleSubmission, ScheduleSubmitFail
 use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::dialog::{Dialog, DialogHandle, DialogSize};
-use videorc_kit::field::Field as KitField;
+use videorc_kit::field::{Field as KitField, FieldError};
 use videorc_kit::icon::{IconName, icon};
 use videorc_kit::input::{Input, InputState};
 use videorc_kit::label::static_text_with_id;
@@ -30,14 +30,14 @@ use videorc_kit::select::Select;
 use videorc_kit::shortcut_keys::ShortcutKeys;
 use videorc_kit::switch::Switch;
 use videorc_kit::tabular_nums::TabularNums;
-use videorc_kit::textarea::{Textarea, TextareaState};
+use videorc_kit::textarea::TextareaState;
 use videorc_kit::theme::{self, TypeScale, hsla};
 use videorc_kit::tokens::{Color, Theme, radius, text};
 use videorc_kit::tooltip::tooltip;
 
 use super::thumbnail::{ThumbnailProbe, fit_preview_box, scheduled_thumbnail_path};
 use super::{DestinationsPanel, DestinationsTab};
-use crate::screens::broadcast_fields::{privacy_from_value, privacy_value};
+use crate::screens::broadcast_fields::{description_box, privacy_from_value, privacy_value};
 use crate::screens::dialogs::{after_open_change, hold_on_enter, submit_on_enter};
 
 /// Debounce before asking the backend to confirm a wall time (`150 ms`).
@@ -135,6 +135,8 @@ pub(super) struct ScheduleEditor {
     pub thumbnail_import_epoch: u64,
     pub title: Entity<InputState>,
     pub description: Entity<TextareaState>,
+    /// The dialog's body, which follows the description's caret.
+    pub scroll: ScrollHandle,
     pub start: Entity<InputState>,
     pub planned_end: Entity<InputState>,
     pub zone_search: Entity<InputState>,
@@ -455,6 +457,7 @@ impl DestinationsPanel {
             thumbnail_import_epoch: 0,
             title,
             description,
+            scroll: ScrollHandle::new(),
             start,
             planned_end,
             zone_search,
@@ -928,16 +931,22 @@ impl DestinationsPanel {
                     .disabled(editor.saving)
                     .invalid(title_issue.is_some()),
             ))
-            .when_some(title_issue, |field, error| field.error(error));
+            // On the label line, as in Stream details: nothing below moves.
+            .when_some(title_issue, |field, error| {
+                field.label_after(FieldError::new(error))
+            });
 
         let description_field = KitField::new("schedule-description")
             .label(page_copy::DESCRIPTION)
             .child(
-                Textarea::new("schedule-description-input", &editor.description)
-                    .accessibility_label(page_copy::DESCRIPTION)
-                    .min_height(80.)
-                    .disabled(editor.saving)
-                    .invalid(description_issue.is_some()),
+                description_box(
+                    "schedule-description-input",
+                    &editor.description,
+                    &editor.scroll,
+                )
+                .accessibility_label(page_copy::DESCRIPTION)
+                .disabled(editor.saving)
+                .invalid(description_issue.is_some()),
             )
             .when_some(description_issue, |field, error| field.error(error));
 
@@ -1361,6 +1370,8 @@ impl DestinationsPanel {
 
         let mut dialog = Dialog::new("schedule-stream", &editor.dialog, heading)
             .size(DialogSize::Lg)
+            .scroll_handle(&editor.scroll)
+            .hold_top()
             .description(description)
             .child(form_body)
             .on_open_change({

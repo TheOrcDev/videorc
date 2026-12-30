@@ -555,7 +555,6 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "pixel-valley" => "dusk",
         "rainy-window" => "evening",
         "canyon" => "sandstone",
-        "cloudbank" => "storm-light",
         "frost" => "blue-ice",
         "sea-villa" => "daylight",
         "robot-room" => "neon",
