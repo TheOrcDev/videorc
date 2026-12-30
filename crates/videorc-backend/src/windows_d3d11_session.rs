@@ -715,8 +715,7 @@ struct MediaAdapterMemory {
     /// The hardware adapters in DXGI's order. It changes with the displays,
     /// and which encoders start changes with it, so another order starts over.
     hardware: Vec<DxgiAdapterLuid>,
-    /// `None`: no adapter's encoder started.
-    works_on: Option<DxgiAdapterLuid>,
+    works_on: DxgiAdapterLuid,
 }
 
 #[cfg(target_os = "windows")]
@@ -732,15 +731,12 @@ fn media_adapter_order(
     hardware: &[DxgiAdapterLuid],
     memory: Option<&MediaAdapterMemory>,
 ) -> Vec<DxgiAdapterLuid> {
-    let memory = memory.filter(|memory| memory.hardware == hardware);
-    if memory.is_some_and(|memory| memory.works_on.is_none()) {
-        return vec![monitor];
-    }
     // The remembered adapter comes first, and the others still follow it: its
     // encoder can stop starting too.
     let mut order = Vec::with_capacity(hardware.len() + 1);
     for luid in memory
-        .and_then(|memory| memory.works_on)
+        .filter(|memory| memory.hardware == hardware)
+        .map(|memory| memory.works_on)
         .into_iter()
         .chain([monitor])
         .chain(hardware.iter().copied())
@@ -781,7 +777,7 @@ fn media_adapters(monitor: DxgiAdapterLuid, hardware: &[DxgiAdapterLuid]) -> Vec
 fn remember_media_adapter(
     monitor: DxgiAdapterLuid,
     hardware: &[DxgiAdapterLuid],
-    works_on: Option<DxgiAdapterLuid>,
+    works_on: DxgiAdapterLuid,
 ) {
     MEDIA_ADAPTERS
         .lock()
@@ -2288,7 +2284,7 @@ mod runtime {
                             );
                         }
                         if remember && !refusals.is_empty() {
-                            super::remember_media_adapter(own, &hardware, Some(*adapter));
+                            super::remember_media_adapter(own, &hardware, *adapter);
                         }
                         return Ok(opened);
                     }
@@ -2309,9 +2305,8 @@ mod runtime {
                     }
                 }
             }
-            if remember && adapters.len() > 1 {
-                super::remember_media_adapter(own, &hardware, None);
-            }
+            // Not remembered: another size or rate may start where this one did
+            // not, so the next start tries every adapter again.
             Err(refusals.join(" | "))
         }
 
@@ -7686,7 +7681,7 @@ mod tests {
 
         let mut memory = MediaAdapterMemory {
             hardware: hardware.to_vec(),
-            works_on: Some(intel),
+            works_on: intel,
         };
         assert_eq!(
             media_adapter_order(nvidia, &hardware, Some(&memory)),
@@ -7701,7 +7696,7 @@ mod tests {
 
         // The monitor's own adapter worked after the remembered one failed:
         // it is tried once, and the others stay in reach.
-        memory.works_on = Some(nvidia);
+        memory.works_on = nvidia;
         assert_eq!(
             media_adapter_order(nvidia, &hardware, Some(&memory)),
             [nvidia, intel]
@@ -7709,18 +7704,11 @@ mod tests {
         let three = [intel, nvidia, luid(3)];
         let remembered = MediaAdapterMemory {
             hardware: three.to_vec(),
-            works_on: Some(luid(3)),
+            works_on: luid(3),
         };
         assert_eq!(
             media_adapter_order(nvidia, &three, Some(&remembered)),
             [luid(3), nvidia, intel]
-        );
-
-        memory.works_on = None;
-        assert_eq!(
-            media_adapter_order(nvidia, &hardware, Some(&memory)),
-            [nvidia],
-            "nothing to try elsewhere"
         );
     }
 
