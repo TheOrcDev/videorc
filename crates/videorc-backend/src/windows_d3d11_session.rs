@@ -1813,6 +1813,21 @@ mod runtime {
             }
         }
 
+        /// A source without a pump, for tests that drive the writer.
+        #[cfg(test)]
+        pub(crate) fn without_pump(
+            client: WindowsD3d11MediaClient,
+            frame_store: CompositorFrameStore,
+            role: WindowsD3d11MediaRole,
+            generation: u64,
+        ) -> Self {
+            let snapshot = WindowsD3d11SessionPumpSnapshot {
+                generation,
+                ..Default::default()
+            };
+            Self::new(client, frame_store, role, Arc::new(StdMutex::new(snapshot)))
+        }
+
         pub(crate) fn current(&self) -> WindowsD3d11EncoderTicketSourceSnapshot {
             let current = self
                 .slot
