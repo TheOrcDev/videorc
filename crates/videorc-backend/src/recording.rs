@@ -2564,6 +2564,8 @@ pub struct ActiveRecording {
     pub output_path: Option<PathBuf>,
     pub stream_url: Option<String>,
     pub ffmpeg_path: String,
+    /// What the running clock and the length at Stop count from
+    /// ([`running_clock`]). The Library row and the file name keep the press.
     pub started_at: String,
     /// First authoritative video-content instant for encoder-bridge sessions.
     /// Captions use it to align cues when the user opts in after capture began.
@@ -4619,6 +4621,31 @@ fn linux_default_recordings_dir(
         .filter(|dir| dir.is_absolute() && dir.as_path() != home)
         .unwrap_or_else(|| home.join("Videos"));
     videos.join("Videorc").join("Recordings")
+}
+
+/// The `startedAt` of a session that is still starting. A recording has none
+/// yet: its clock starts with its first picture ([`running_clock`]). A
+/// livestream keeps the press, as before.
+fn starting_clock(streams: bool, pressed_at: DateTime<Utc>) -> Option<String> {
+    streams.then(|| pressed_at.to_rfc3339())
+}
+
+/// The `startedAt` of a running session. A recording counts from its first
+/// picture, as markers, clips and captions do
+/// ([`ActiveRecording::capture_elapsed_seconds`]): on a slow start the clock
+/// showed seconds that are not in the file. The encoder bridge has set that
+/// moment before the session runs; FFmpeg's own graph never does and counts
+/// from now, when its output began.
+fn running_clock(
+    streams: bool,
+    pressed_at: DateTime<Utc>,
+    first_picture: Option<Instant>,
+) -> DateTime<Utc> {
+    if streams {
+        return pressed_at;
+    }
+    let recorded = first_picture.map_or(Duration::ZERO, |at| at.elapsed());
+    Utc::now() - recorded
 }
 
 /// FX8: Library titles read in the user's wall clock. Generic over the zone so
@@ -7740,7 +7767,7 @@ async fn start_session_with_timeline(
             session_id: Some(session_id.clone()),
             output_path: output_path.as_ref().map(|path| path.display().to_string()),
             stream_url: stream_url.clone(),
-            started_at: Some(started_at.to_rfc3339()),
+            started_at: starting_clock(params.output.stream_enabled, started_at),
             audio_tracks: audio_tracks.clone(),
             pipeline: Some(pipeline.status()),
             duration_ms: None,
@@ -8813,7 +8840,12 @@ async fn start_session_with_timeline(
         output_path: output_path.clone(),
         stream_url,
         ffmpeg_path: ffmpeg_path.clone(),
-        started_at: started_at.to_rfc3339(),
+        started_at: running_clock(
+            params.output.stream_enabled,
+            started_at,
+            video_epoch.get().copied(),
+        )
+        .to_rfc3339(),
         capture_epoch: video_epoch.clone(),
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
@@ -35569,6 +35601,38 @@ mod tests {
             sound_missing_words(12_000, false, true, true),
             "This computer couldn't keep up, so about 12 seconds of sound are missing from your stream. Next time, close other apps or choose a lower resolution in Output settings."
         );
+    }
+
+    /// On a slow start the clock showed 0:04 with 1.7 s in the file.
+    #[test]
+    fn a_recording_counts_from_its_first_picture_and_a_livestream_from_the_press() {
+        let pressed_at = Utc::now() - chrono::Duration::seconds(10);
+        assert_eq!(starting_clock(false, pressed_at), None);
+        assert_eq!(
+            starting_clock(true, pressed_at),
+            Some(pressed_at.to_rfc3339())
+        );
+
+        let first_picture = Instant::now()
+            .checked_sub(Duration::from_secs(3))
+            .expect("this computer runs for more than 3 s");
+        let live = running_clock(true, pressed_at, Some(first_picture));
+        assert_eq!(live, pressed_at);
+
+        // What the app shows is what markers and clips count.
+        let mut take = test_active_recording_stub("take");
+        take.capture_epoch.set(first_picture).unwrap();
+        take.started_at = running_clock(false, pressed_at, Some(first_picture)).to_rfc3339();
+        let status = take.status(RecordingState::Recording, None);
+        let shown_ms =
+            recording_duration_ms(&status.started_at.unwrap(), &Utc::now().to_rfc3339()).unwrap();
+        let marked_ms = (take.capture_elapsed_seconds() * 1000.0) as i64;
+        assert!(shown_ms >= 3_000, "{shown_ms}");
+        assert!((shown_ms - marked_ms).abs() < 500, "{shown_ms} {marked_ms}");
+
+        // FFmpeg's own graph names no first picture.
+        let legacy = running_clock(false, pressed_at, None);
+        assert!(legacy > pressed_at + chrono::Duration::seconds(9));
     }
 
     /// Clips alone and the performance check keep no take to warn about.
