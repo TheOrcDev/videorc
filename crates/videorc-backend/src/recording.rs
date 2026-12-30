@@ -12666,10 +12666,25 @@ const CLIPS_RESTART_AFTER_PAUSE: Duration = Duration::from_secs(10);
 
 /// Whether this computer slept, or paused all of Videorc, under a session
 /// that only keeps Clips. A recording is never restarted: it is the user's.
-fn clips_buffer_slept(replay_only: bool, stop_requested: bool, tick_took: Duration) -> bool {
+fn clips_buffer_slept(replay_only: bool, stop_requested: bool, since_last: Duration) -> bool {
     replay_only
         && !stop_requested
-        && tick_took >= NATIVE_AUDIO_SAMPLE_INTERVAL + CLIPS_RESTART_AFTER_PAUSE
+        && since_last >= NATIVE_AUDIO_SAMPLE_INTERVAL + CLIPS_RESTART_AFTER_PAUSE
+}
+
+/// The time from one sample to the next, the sampler's own work included: a
+/// computer can sleep while the sampler waits for a lock, not only for its tick.
+struct SampleGap {
+    last_sample: Instant,
+}
+impl SampleGap {
+    fn new(now: Instant) -> Self {
+        Self { last_sample: now }
+    }
+
+    fn sample(&mut self, now: Instant) -> Duration {
+        now.saturating_duration_since(std::mem::replace(&mut self.last_sample, now))
+    }
 }
 
 /// End the buffer the way a source change does. The app's Clips switch is
@@ -12709,10 +12724,10 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
     let mut audio_output_failure_reported = false;
     let mut microphone_generation = 0;
     let microphone_reopen_attempts = Arc::new(AtomicU32::new(0));
+    let mut sample_gap = SampleGap::new(Instant::now());
     loop {
-        let waiting_since = Instant::now();
         ticker.tick().await;
-        let tick_took = waiting_since.elapsed();
+        let since_last = sample_gap.sample(Instant::now());
         let counters = {
             let recording = state.recording.lock().await;
             match recording.as_ref() {
@@ -12772,7 +12787,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             return;
         };
 
-        if clips_buffer_slept(replay_only, stop_requested, tick_took) {
+        if clips_buffer_slept(replay_only, stop_requested, since_last) {
             restart_clips_buffer_after_pause(state, &session_id).await;
             return;
         }
@@ -41734,6 +41749,21 @@ mod tests {
             .filter_map(|event| event.payload["state"].as_str().map(str::to_string))
             .find(|state| state == "idle" || state == "failed")
             .expect("a terminal status")
+    }
+
+    /// The computer slept while the sampler did its own work, after its tick:
+    /// the next tick is overdue and returns at once, and still sees the pause.
+    #[test]
+    fn a_sleep_during_the_samplers_own_work_restarts_clips() {
+        let start = Instant::now();
+        let mut gap = SampleGap::new(start);
+        let ticked = start + NATIVE_AUDIO_SAMPLE_INTERVAL;
+        assert!(!clips_buffer_slept(true, false, gap.sample(ticked)));
+        let woke = ticked + Duration::from_secs(40);
+        assert!(clips_buffer_slept(true, false, gap.sample(woke)));
+        // One sleep is seen once.
+        let next = woke + NATIVE_AUDIO_SAMPLE_INTERVAL;
+        assert!(!clips_buffer_slept(true, false, gap.sample(next)));
     }
 
     /// After a sleep a Clips buffer gets a planned stop, not a crash, so the

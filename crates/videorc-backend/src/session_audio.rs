@@ -9051,7 +9051,9 @@ fn write_rendered_chunk(
     let mut deadline = started + OUTPUT_WRITE_DEADLINE;
     // Only time this loop ran counts against the output. A computer that
     // slept, or paused the whole backend, comes back with the deadline long
-    // past, and FFmpeg slept too: it has not refused anything yet.
+    // past, and FFmpeg slept too: it has not refused anything yet. Each gap
+    // still costs [`BUS_UNWATCHED_AFTER`], so a loop that only ever runs late
+    // reaches the deadline too.
     let mut watch = BusWatch::new(started);
     bytes.clear();
     bytes.resize(samples * 4, 0);
@@ -9066,7 +9068,7 @@ fn write_rendered_chunk(
             ));
         }
         let clock = now();
-        deadline += watch.look(clock);
+        deadline += watch.look(clock).saturating_sub(BUS_UNWATCHED_AFTER);
         if clock >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -10723,7 +10725,28 @@ mod tests {
         );
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
         let waited = now.get() - started;
-        assert_eq!(waited, Duration::from_secs(60) + OUTPUT_WRITE_DEADLINE);
+        let allowed = Duration::from_secs(60) + OUTPUT_WRITE_DEADLINE;
+        assert!(waited <= allowed && waited + Duration::from_millis(400) > allowed);
+
+        // A starved computer that comes round only every 300 ms still gives
+        // up: every one of those gaps counts for 250 ms.
+        let started = now.get();
+        let result = write_chunk_with_clock(
+            &mut Wedged,
+            &[0.8; 960],
+            &settings,
+            FoldPlan::one_shot(&[0.8; 960], 2),
+            PeakLimiter::default(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            || now.get(),
+            || {
+                let next = now.get() + Duration::from_millis(300);
+                assert!(next - started < OUTPUT_WRITE_DEADLINE * 2, "never gives up");
+                now.set(next);
+            },
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
         let stop = AtomicBool::new(false);
         let mut writer = BlockOnce {
             bytes: vec![],
