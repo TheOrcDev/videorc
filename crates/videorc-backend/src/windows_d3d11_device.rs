@@ -6306,7 +6306,7 @@ mod runtime {
                         next_sequence,
                     } => {
                         let timestamp = capture
-                            .copy_latest_into(device, destination)
+                            .copy_latest_into(device, destination, timeout_ms)
                             .map_err(map_capture_error)?;
                         let Some(timestamp) = timestamp else {
                             return Ok(None);

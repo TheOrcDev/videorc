@@ -1290,6 +1290,41 @@ impl WindowsD3d11DuplicationFrameContract {
     }
 }
 
+/// How many pictures Windows Graphics Capture has announced. Its callback runs
+/// on a thread of Windows' own; the capture owner waits here for the next one.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Default)]
+struct FrameArrivals {
+    count: std::sync::Mutex<u64>,
+    arrived: std::sync::Condvar,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl FrameArrivals {
+    fn note(&self) {
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count = count.saturating_add(1);
+        self.arrived.notify_all();
+    }
+
+    /// The count, at once when it is past `seen` already, else as soon as a
+    /// picture arrives, or unchanged after `timeout`.
+    fn wait_past(&self, seen: u64, timeout: std::time::Duration) -> u64 {
+        let count = self
+            .count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *self
+            .arrived
+            .wait_timeout_while(count, timeout, |count| *count <= seen)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod runtime {
     use super::*;
@@ -2086,7 +2121,7 @@ mod runtime {
         session: GraphicsCaptureSession,
         frame_arrived_token: i64,
         item_closed_token: Option<i64>,
-        callback_count: Arc<AtomicU64>,
+        arrivals: Arc<FrameArrivals>,
         drained_callback_count: u64,
         diagnostics: WindowsD3d11CaptureDiagnostics,
         _thread_affinity: PhantomData<Rc<()>>,
@@ -2254,11 +2289,11 @@ mod runtime {
             let _ = session.SetMinUpdateInterval(TimeSpan {
                 Duration: WGC_MONITOR_MIN_UPDATE_INTERVAL_100NS,
             });
-            let callback_count = Arc::new(AtomicU64::new(0));
-            let callback_counter = callback_count.clone();
+            let arrivals = Arc::new(FrameArrivals::default());
+            let arrived = arrivals.clone();
             let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |_sender, _args| {
-                    callback_counter.fetch_add(1, Ordering::Release);
+                    arrived.note();
                     Ok(())
                 },
             );
@@ -2297,7 +2332,7 @@ mod runtime {
                 session,
                 frame_arrived_token,
                 item_closed_token,
-                callback_count,
+                arrivals,
                 drained_callback_count: 0,
                 diagnostics: WindowsD3d11CaptureDiagnostics::for_plan(plan),
                 _thread_affinity: PhantomData,
@@ -2308,6 +2343,7 @@ mod runtime {
             &mut self,
             device: &WindowsD3d11Device,
             destination: &ID3D11Texture2D,
+            timeout_ms: u32,
         ) -> Result<Option<i64>, WindowsD3d11CaptureError> {
             if device.adapter_luid() != self.selection.adapter_luid {
                 return Err(WindowsD3d11CaptureError::new(
@@ -2315,7 +2351,13 @@ mod runtime {
                     "WGC frame destination no longer matches the selected adapter",
                 ));
             }
-            let callback_count = self.callback_count.load(Ordering::Acquire);
+            // Desktop Duplication's `AcquireNextFrame` waits the same way: a
+            // request made just before the refresh would find nothing, and
+            // the next one two pictures (#3615).
+            let callback_count = self.arrivals.wait_past(
+                self.drained_callback_count,
+                std::time::Duration::from_millis(u64::from(timeout_ms)),
+            );
             self.diagnostics.wgc_frame_callbacks = callback_count;
             if callback_count == self.drained_callback_count {
                 // No picture: a pulled monitor sends none, so ask anyway.
@@ -3007,6 +3049,28 @@ mod tests {
             error.reason,
             WindowsD3d11CaptureFallbackReason::WgcCursorExclusionUnconfirmed
         );
+    }
+
+    /// #3615 on the Windows Graphics Capture route: a request made just before
+    /// the refresh gets the picture that comes with it, not an empty answer.
+    #[test]
+    fn windows_d3d11_capture_waits_for_the_next_wgc_picture() {
+        use std::time::{Duration, Instant};
+        let long = Duration::from_secs(30);
+        let arrivals = std::sync::Arc::new(super::FrameArrivals::default());
+        assert_eq!(arrivals.wait_past(0, Duration::ZERO), 0);
+        // One is there already: no wait.
+        arrivals.note();
+        let asked = Instant::now();
+        assert_eq!(arrivals.wait_past(0, long), 1);
+        // None is: the wait ends with the next one, long before the timeout.
+        let windows = arrivals.clone();
+        let announces = std::thread::spawn(move || windows.note());
+        assert_eq!(arrivals.wait_past(1, long), 2);
+        announces.join().expect("the callback");
+        assert!(asked.elapsed() < long);
+        // Nothing comes: the count is unchanged.
+        assert_eq!(arrivals.wait_past(2, Duration::from_millis(1)), 2);
     }
 
     /// #3619: the media device runs on the other card because no encoder
