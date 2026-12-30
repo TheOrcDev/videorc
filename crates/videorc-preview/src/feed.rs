@@ -1958,15 +1958,16 @@ async fn commit_scene(
 /// `resync-scene` while a session holds the scene: the backend's committed
 /// scene becomes the app's (Electron's renderer presents committed
 /// compositor truth again rather than authoring a scene).
-async fn adopt_compositor_scene(
-    control: &BackendSocket,
+async fn adopt_compositor_scene<S: LeaseSocket>(
+    control: &S,
     config: &FeedConfig,
     telemetry: &Arc<Mutex<Telemetry>>,
 ) -> Result<Option<u64>> {
     let status = control
-        .call::<CompositorStatusGet>(&())
+        .request(CompositorStatusGet::NAME, json!({}))
         .await
         .context("compositor.status")?;
+    let status = decode_result::<CompositorStatusGet>(status).context("compositor.status")?;
     let Some(revision) = status.scene_revision else {
         return Ok(None);
     };
@@ -2398,6 +2399,31 @@ fn retry_superseded_commit(policy: &mut ScenePolicy, config: &FeedConfig) {
     );
 }
 
+/// #3622: the engine refused the Studio's scene because a session holds its
+/// slot. The session draws a scene of its own, so while the app knows no scene
+/// revision that one is the app's: a Clips buffer keeps the slot for as long as
+/// it runs, and without a revision the Preview's first-frame contract could not
+/// be met until it let go. The status event that named it may have gone out
+/// before this connection listened.
+async fn adopt_session_scene_if_unknown<S: LeaseSocket>(
+    control: &S,
+    config: &FeedConfig,
+    telemetry: &Arc<Mutex<Telemetry>>,
+) {
+    let known = telemetry
+        .lock()
+        .is_ok_and(|t| t.renderer_scene_revision.is_some());
+    if known {
+        return;
+    }
+    if let Err(error) = adopt_compositor_scene(control, config, telemetry).await {
+        config.logger.log(
+            Level::Warn,
+            &format!("[preview] the session's scene could not be read: {error:#}"),
+        );
+    }
+}
+
 /// How soon a commit naming a picture the backend doesn't know yet is tried
 /// again, and how many times (10 s in all) before it is the warning it was.
 /// Registering every bundled picture took about 4.6 s on the Win11 VM, so the
@@ -2720,7 +2746,10 @@ async fn session_body(
     match first {
         Some(params) => match commit_scene(control, &params, config, telemetry, "connected").await {
             Ok(_) => policy.committed(params),
-            Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
+            Err(error) if scene_reload_was_superseded(&error) => {
+                retry_superseded_commit(&mut policy, config);
+                adopt_session_scene_if_unknown(control.as_ref(), config, telemetry).await;
+            }
             Err(error) if scene_waits_for_a_background(&error, &policy) => retry_background_commit(&mut policy, config),
             Err(error) => config.logger.log(
                 Level::Warn,
@@ -2861,6 +2890,7 @@ async fn session_body(
                             if let Some(due) = policy.due.take() {
                                 retry_delay = due.saturating_duration_since(tokio::time::Instant::now());
                             }
+                            adopt_session_scene_if_unknown(control.as_ref(), config, telemetry).await;
                             StartupScene::SessionOwned
                         }
                         Err(error) => {
@@ -2937,7 +2967,10 @@ async fn session_body(
                 if let Some(params) = policy.due(request, adopted.as_ref()) {
                     match commit_scene(control, &params, config, telemetry, "the Studio's scene changed").await {
                         Ok(_) => policy.committed(params),
-                        Err(error) if scene_reload_was_superseded(&error) => retry_superseded_commit(&mut policy, config),
+                        Err(error) if scene_reload_was_superseded(&error) => {
+                            retry_superseded_commit(&mut policy, config);
+                            adopt_session_scene_if_unknown(control.as_ref(), config, telemetry).await;
+                        }
                         Err(error) if scene_waits_for_a_background(&error, &policy) => retry_background_commit(&mut policy, config),
                         Err(error) => config.logger.log(Level::Warn, &format!("[preview] the Studio's scene was not committed: {error:#}")),
                     }
@@ -2992,18 +3025,28 @@ async fn session_body(
                 Some(FeedCommand::ResyncScene) => {
                     let request = scene_rx.borrow().clone();
                     let outcome = match request {
-                        Some(params) => commit_scene(control, &params, config, telemetry, "resync-scene").await.map(|_| {
-                            let current = scene_rx.borrow().clone();
-                            let startup_resolved = startup.complete_scene_if_current(&params, current.as_ref());
-                            policy.committed(params);
-                            if startup_resolved {
-                                policy.due = None;
-                                if config.frame_source == FrameSource::NativeLease {
-                                    pending = frames.borrow().clone();
+                        Some(params) => match commit_scene(control, &params, config, telemetry, "resync-scene").await {
+                            Ok(_) => {
+                                let current = scene_rx.borrow().clone();
+                                let startup_resolved = startup.complete_scene_if_current(&params, current.as_ref());
+                                policy.committed(params);
+                                if startup_resolved {
+                                    policy.due = None;
+                                    if config.frame_source == FrameSource::NativeLease {
+                                        pending = frames.borrow().clone();
+                                    }
                                 }
+                                Ok(())
                             }
-                        }),
-                        None => adopt_compositor_scene(control, config, telemetry).await.map(|_| ()),
+                            // A session holds the slot (a Clips buffer does so for
+                            // as long as it runs): its scene is what shows, and the
+                            // policy still owes the Studio's (#3622).
+                            Err(error) if scene_reload_was_superseded(&error) => {
+                                adopt_compositor_scene(control.as_ref(), config, telemetry).await.map(|_| ())
+                            }
+                            Err(error) => Err(error),
+                        },
+                        None => adopt_compositor_scene(control.as_ref(), config, telemetry).await.map(|_| ()),
                     };
                     if let Err(error) = outcome {
                         config.logger.log(Level::Warn, &format!("[preview] resync-scene: {error:#}"));
@@ -4481,6 +4524,78 @@ mod tests {
             record_stats: false,
             logger: Logger::silent(),
         }
+    }
+
+    /// A control socket whose `compositor.status` names `revision`.
+    struct CompositorSocket {
+        revision: Option<u64>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LeaseSocket for CompositorSocket {
+        async fn request(
+            &self,
+            method: &str,
+            _params: Value,
+        ) -> std::result::Result<Value, RpcError> {
+            assert_eq!(method, "compositor.status");
+            self.asked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut status = json!({
+                "state": "live",
+                "targetFps": 30,
+                "width": 1920,
+                "height": 1080,
+                "framesRendered": 3,
+                "repeatedFrames": 0,
+                "droppedFrames": 0,
+                "updatedAt": "2026-12-30T00:00:00Z",
+            });
+            if let Some(revision) = self.revision {
+                status["sceneRevision"] = json!(revision);
+                status["frameSceneRevision"] = json!(revision);
+            }
+            Ok(status)
+        }
+        async fn close(&self) {}
+        fn is_open(&self) -> bool {
+            true
+        }
+    }
+
+    /// #3622: a Clips buffer took the engine's slot before the Studio's first
+    /// scene landed. The buffer's scene is the app's then, so the first-frame
+    /// contract can be met while the buffer (or the recording that takes it
+    /// over) runs. A scene the app already knows is never replaced here.
+    #[tokio::test]
+    async fn a_refused_first_scene_takes_the_sessions_revision() {
+        let telemetry = Arc::new(Mutex::new(Telemetry::default()));
+        let socket = |revision| CompositorSocket {
+            revision,
+            asked: Default::default(),
+        };
+
+        let unknown = socket(None);
+        adopt_session_scene_if_unknown(&unknown, &surface_config(), &telemetry).await;
+        assert_eq!(telemetry.lock().unwrap().renderer_scene_revision, None);
+
+        let session = socket(Some(42));
+        adopt_session_scene_if_unknown(&session, &surface_config(), &telemetry).await;
+        {
+            let t = telemetry.lock().unwrap();
+            assert_eq!(t.renderer_scene_revision, Some(42));
+            assert_eq!(t.compositor_scene_revision, Some(42));
+            assert_eq!(t.compositor_frame_scene_revision, Some(42));
+        }
+
+        let newer = socket(Some(43));
+        adopt_session_scene_if_unknown(&newer, &surface_config(), &telemetry).await;
+        assert_eq!(
+            newer.asked.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "not even asked"
+        );
+        assert_eq!(telemetry.lock().unwrap().renderer_scene_revision, Some(42));
     }
 
     /// #3113: the telemetry outlives a connection. A session's first
