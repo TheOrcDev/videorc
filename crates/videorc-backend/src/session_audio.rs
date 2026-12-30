@@ -9048,7 +9048,11 @@ fn write_rendered_chunk(
     mut wait: impl FnMut(),
 ) -> io::Result<WrittenChunk> {
     let started = now();
-    let deadline = started + OUTPUT_WRITE_DEADLINE;
+    let mut deadline = started + OUTPUT_WRITE_DEADLINE;
+    // Only time this loop ran counts against the output. A computer that
+    // slept, or paused the whole backend, comes back with the deadline long
+    // past, and FFmpeg slept too: it has not refused anything yet.
+    let mut watch = BusWatch::new(started);
     bytes.clear();
     bytes.resize(samples * 4, 0);
     let mut written = 0;
@@ -9062,6 +9066,7 @@ fn write_rendered_chunk(
             ));
         }
         let clock = now();
+        deadline += watch.look(clock);
         if clock >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -10676,10 +10681,49 @@ mod tests {
             &AtomicBool::new(false),
             &AtomicBool::new(false),
             || now.get(),
-            || now.set(now.get() + OUTPUT_WRITE_DEADLINE),
+            || now.set(now.get() + OUTPUT_WRITE_DEADLINE + Duration::from_secs(8)),
+        )
+        .expect("a computer that slept has refused nothing")
+        .written;
+        // The slept-through chunk is stale, so it is silence, but the output
+        // goes on.
+        assert!(result.samples.iter().all(|sample| *sample == 0.0));
+        assert_eq!(writer.bytes.len(), 960 * 4);
+
+        /// An FFmpeg that never reads again.
+        struct Wedged;
+        impl Write for Wedged {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let started = now.get();
+        let slept = std::cell::Cell::new(false);
+        let result = write_chunk_with_clock(
+            &mut Wedged,
+            &[0.8; 960],
+            &settings,
+            FoldPlan::one_shot(&[0.8; 960], 2),
+            PeakLimiter::default(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            || now.get(),
+            || {
+                // One sleep in the middle buys no more than its own length.
+                let step = if slept.replace(true) {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(60)
+                };
+                now.set(now.get() + step);
+            },
         );
         assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
-        assert!(writer.bytes.is_empty());
+        let waited = now.get() - started;
+        assert_eq!(waited, Duration::from_secs(60) + OUTPUT_WRITE_DEADLINE);
         let stop = AtomicBool::new(false);
         let mut writer = BlockOnce {
             bytes: vec![],
