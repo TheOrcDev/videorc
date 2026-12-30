@@ -138,6 +138,10 @@ pub struct AudioTimeline {
     lost_ahead: LostSound,
     /// The source's last sample, once Stop has come.
     stops_at: Option<u64>,
+    /// The end of the newest packet a mute silenced as a whole, because its
+    /// source has no capture times. Its silence says nothing about the
+    /// microphone, however long after the mute it plays.
+    silenced_to: u64,
 }
 
 /// What [`AudioTimeline::push_outcome`] did with one packet.
@@ -179,7 +183,8 @@ pub struct BusLosses {
     pub discarded_duplicate: u64,
     /// Queued packets discarded when the wall clock moved past the buffer.
     pub discarded_behind_cap: u64,
-    /// Chunk frames replaced by silence because the FIFO stayed full for 100 ms.
+    /// Chunk frames replaced by silence because the FIFO stayed full for longer
+    /// than the chunk was kept ([`OutputStall::chunk_kept_for`]).
     pub stale_written: u64,
     /// Captured since the recording's start, but the bus began too late to
     /// place it (W242). Also counted where it was turned away.
@@ -213,6 +218,7 @@ impl AudioTimeline {
             ahead_limit: MAX_BUFFERED_FRAMES,
             lost_ahead: LostSound::default(),
             stops_at: None,
+            silenced_to: 0,
         }
     }
 
@@ -526,6 +532,8 @@ const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 /// the recording and the stream with it (ogre, 2026-11-04 and 2026-11-06).
 /// Stop still ends a blocked write at once, and its drain has its own deadline.
 const OUTPUT_WRITE_DEADLINE: Duration = crate::encoder_bridge::OUTPUT_WEDGED_TIMEOUT;
+/// A chunk keeps its sound for this long at least while the FIFO is full.
+const CHUNK_KEPT_AT_LEAST: Duration = Duration::from_millis(100);
 const EPOCH_DEADLINE: Duration = Duration::from_secs(30);
 static OWNED_WRITERS: AtomicU64 = AtomicU64::new(0);
 
@@ -1050,7 +1058,7 @@ struct CaptureWorkerTestFaults {
     /// Discard the worker's frames for this long after the open, so
     /// readiness sees its first fresh frame then (the slow laptop microphone).
     first_pcm_delay: Option<Duration>,
-    /// Fail readiness at once, which drives the direct DirectShow fallback.
+    /// Fail readiness at once, which drives the backup capture.
     fail: bool,
 }
 
@@ -2232,7 +2240,7 @@ pub async fn prepare_initial_adapter(
 ) -> anyhow::Result<InitialAudioSource> {
     // Incident reproduction only: a shipping release cannot enable this hook.
     // Returning through the real acquisition boundary preserves the production
-    // DirectShow fallback and its diagnostics instead of simulating success.
+    // backup capture and its diagnostics instead of simulating success.
     #[cfg(all(target_os = "windows", debug_assertions))]
     if incident_worker_open_failure_enabled(
         cfg!(debug_assertions),
@@ -2249,6 +2257,58 @@ pub async fn prepare_initial_adapter(
         ffmpeg_path,
         Arc::new(AtomicBool::new(false)),
         count.clone(),
+    )
+    .await?;
+    Ok(InitialAudioSource {
+        source: InitialInput::Owned { producer, count },
+    })
+}
+
+/// What a session start may spend until its microphone is ready, a failed
+/// capture worker included. The app gives the start 30 s (`backendClient.ts`),
+/// and FFmpeg still has to start.
+const MICROPHONE_START_SHARE: Duration = Duration::from_secs(22);
+const BACKUP_BUDGET_LEAST: Duration = Duration::from_secs(3);
+
+/// How long the backup may take to deliver once the start has spent `spent`.
+fn backup_readiness_budget(device_id: &str, spent: Duration) -> Option<Duration> {
+    let whole =
+        microphone_readiness_budget(device_id) + crate::audio_capture_adapter::BACKUP_SETTLING;
+    let budget = whole.min(MICROPHONE_START_SHARE.saturating_sub(spent));
+    (budget >= BACKUP_BUDGET_LEAST).then_some(budget)
+}
+
+/// Opens the microphone with a plain FFmpeg after the capture worker failed on
+/// it with `failed`.
+pub async fn prepare_initial_backup(
+    device_id: String,
+    ffmpeg_path: String,
+    failed: &anyhow::Error,
+    spent: Duration,
+) -> anyhow::Result<InitialAudioSource> {
+    if failed
+        .chain()
+        .any(|error| error.is::<PreparationCleanupPending>())
+    {
+        anyhow::bail!("The capture worker still holds the microphone.");
+    }
+    let budget = backup_readiness_budget(&device_id, spent)
+        .ok_or_else(|| anyhow::anyhow!("The session start had no time left for it."))?;
+    let count = Arc::new(AtomicU64::new(0));
+    let producer = prepare_producer_in(
+        SourceRole::Microphone,
+        move || {
+            crate::audio_capture_adapter::open_plain(&ffmpeg_path, &device_id)
+                .map(|source| ProducerSource::worker(device_id, source))
+        },
+        Arc::new(AtomicBool::new(false)),
+        count.clone(),
+        spawn_owner,
+        |_| {},
+        Some(ReadinessPolicy {
+            budget,
+            ..ReadinessPolicy::standard()
+        }),
     )
     .await?;
     Ok(InitialAudioSource {
@@ -2574,6 +2634,10 @@ impl SessionAudio {
         slot: &Arc<MicrophoneHandover>,
         device_id: &str,
     ) -> bool {
+        // The next session tries the capture worker again.
+        if self.stats().is_backup() {
+            return false;
+        }
         let mut shared = self.handle.shared.lock().unwrap_or_else(|p| p.into_inner());
         let selected = shared.owner_present
             && shared.status.selected_input
@@ -3027,6 +3091,13 @@ pub fn attach_prepared_with(
     options: SessionAudioOptions,
 ) -> SessionAudio {
     let stats = Arc::new(AudioCaptureStats::default());
+    // The session counts for itself, so it has to be told.
+    if source
+        .as_ref()
+        .is_some_and(|source| source.stats_handle().is_backup())
+    {
+        stats.mark_backup();
+    }
     let shared = Arc::new(std::sync::Mutex::new(AudioShared {
         owner_present: source.is_some(),
         retiring: Vec::new(),
@@ -3753,12 +3824,27 @@ impl OutputStall {
     /// has yet to reach is not (plan 257 S1), so the floor leaves room for all
     /// the backlog may hold.
     fn stale_floor(&self, wall_cursor: u64) -> u64 {
+        wall_cursor.saturating_sub(self.kept_frames())
+    }
+
+    fn kept_frames(&self) -> u64 {
         let backlog = if self.late_start {
             LATE_START_BACKLOG_FRAMES
         } else {
             OUTPUT_BACKLOG_FRAMES
         };
-        wall_cursor.saturating_sub(MAX_BUFFERED_FRAMES + backlog)
+        MAX_BUFFERED_FRAMES + backlog
+    }
+
+    /// How long the chunk at `cursor` keeps its sound while the reader takes
+    /// nothing: until [`Self::stale_floor`] has passed it, as for the capture
+    /// queued behind it. FFmpeg places this sound by counting samples, so what
+    /// is written late still lands in its place, and silence would come no
+    /// sooner.
+    fn chunk_kept_for(&self, cursor: u64, wall_cursor: u64) -> Duration {
+        let left = (cursor + CHUNK_FRAMES as u64 + self.kept_frames()).saturating_sub(wall_cursor);
+        let left = Duration::from_nanos(left * 1_000_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE));
+        left.max(CHUNK_KEPT_AT_LEAST)
     }
 
     /// `lag` is how far the cursor trails the wall clock.
@@ -4113,7 +4199,10 @@ fn ingest_pending(
                 stats.record_capture_evidence(frame.frame_count() as u64, peak);
                 totals.record_capture_evidence(frame.frame_count() as u64, peak);
                 // However long it now waits: a mute goes by when it was captured.
-                settings.silence_muted(&mut frame);
+                let without_times = frame.captured_within.is_some();
+                if settings.silence_muted(&mut frame) && without_times {
+                    timeline.silenced_to = timeline.silenced_to.max(start + frames as u64);
+                }
                 match timeline.push_outcome_at(
                     generation,
                     start,
@@ -4402,7 +4491,7 @@ impl MixWindowTrace {
     }
 
     /// Frames of the window the bus wrote as silence because the FIFO held
-    /// that chunk's write for 100 ms (`stale_written`), or `None` while a
+    /// that chunk's write for too long (`stale_written`), or `None` while a
     /// write in the window is untraced or the bus has not written past it.
     fn stale_written_frames(&self) -> Option<u64> {
         if self.omitted_writes > 0 || !self.write_successor {
@@ -5060,6 +5149,7 @@ pub(crate) fn test_current_audio_on_epoch(
                 started + Duration::from_secs_f64((next_frame + packet_frames) as f64 / 48_000.0);
             let frame = AudioFrame {
                 timestamp_micros: next_frame as u64 * 1_000_000 / 48_000,
+                captured_within: None,
                 captured_at,
                 sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
                 channels: NATIVE_AUDIO_CHANNELS,
@@ -6667,7 +6757,7 @@ fn silence_after_source_boundary(samples: &mut [f32], start: u64, end: u64) {
 /// Where the bus writes.
 enum BusOutput {
     /// The main recording's pipe.
-    Main(std::fs::File),
+    Main(crate::fifo::WriteEnd),
     /// The main recording has its end; the bus goes on only for the separate
     /// files, which are not behind this.
     SeparateFilesOnly,
@@ -6768,6 +6858,8 @@ struct BusChunk<'a> {
     system_settings: &'a AudioProcessingSettingsHandle,
     sounds: Option<&'a [f32]>,
     limiter: PeakLimiter,
+    /// [`OutputStall::chunk_kept_for`].
+    kept_for: Duration,
 }
 
 impl BusChunk<'_> {
@@ -6794,6 +6886,7 @@ impl BusChunk<'_> {
                 self.system_settings,
                 self.sounds,
                 self.limiter,
+                self.kept_for,
                 stop,
                 draining,
                 now,
@@ -6809,6 +6902,7 @@ impl BusChunk<'_> {
                 self.prepared,
                 self.fold,
                 self.limiter,
+                self.kept_for,
                 stop,
                 draining,
                 now,
@@ -7830,6 +7924,7 @@ fn run_bus_owned(
                 && !ramp_old
                 && !settings.load().muted
                 && !settings.muted_within(captured, captured + CHUNK_DURATION)
+                && start >= timeline.silenced_to
                 && stats.input_state() == NativeAudioInputState::Live;
             sync_microphone_reference(
                 &mut microphone_reference,
@@ -7924,6 +8019,8 @@ fn run_bus_owned(
             system_settings,
             sounds: sounds_raw.as_deref(),
             limiter,
+            kept_for: stall
+                .chunk_kept_for(start, wall_cursor_at(Instant::now(), epoch, playout_delay)),
         };
         if let Some(rest) = separate_rest.as_ref() {
             chunk.write_for_separate_files(&mut separate_writer, draining)?;
@@ -8150,6 +8247,7 @@ fn run_bus_owned(
         }
         let frame = AudioFrame {
             timestamp_micros: start * 1_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+            captured_within: None,
             captured_at: epoch
                 + Duration::from_nanos(start * 1_000_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE)),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
@@ -8721,6 +8819,7 @@ fn write_prepared_chunk_with_clock(
         prepared,
         fold,
         limiter,
+        CHUNK_KEPT_AT_LEAST,
         stop,
         draining,
         now,
@@ -8765,6 +8864,7 @@ fn write_prepared_chunk_into(
     prepared: bool,
     fold: FoldPlan,
     limiter: PeakLimiter,
+    kept_for: Duration,
     stop: &AtomicBool,
     draining: &AtomicBool,
     now: impl FnMut() -> Instant,
@@ -8808,6 +8908,7 @@ fn write_prepared_chunk_into(
             limiter_after = chunk_limiter;
             encode_pcm_from(rendered, from, bytes);
         },
+        kept_for,
         stop,
         draining,
         now,
@@ -8850,6 +8951,7 @@ fn write_prepared_mixed_chunk_into(
     system_settings: &AudioProcessingSettingsHandle,
     sounds_raw: Option<&[f32]>,
     limiter: PeakLimiter,
+    kept_for: Duration,
     stop: &AtomicBool,
     draining: &AtomicBool,
     now: impl FnMut() -> Instant,
@@ -8890,6 +8992,7 @@ fn write_prepared_mixed_chunk_into(
             clipped[from..].copy_from_slice(&mix.clipped[from..]);
             encode_pcm_from(&mix.output, from, bytes);
         },
+        kept_for,
         stop,
         draining,
         now,
@@ -8930,6 +9033,7 @@ fn encode_pcm_from(samples: &[f32], from: usize, bytes: &mut [u8]) {
 /// was written into `decoded`. `render(from, bytes)` encodes the processed
 /// chunk from the current controls into `bytes` before each attempt; only the
 /// values from sample index `from` (always a whole stereo frame) are used.
+/// What is not written after `kept_for` becomes silence.
 #[allow(clippy::too_many_arguments)]
 fn write_rendered_chunk(
     file: &mut impl Write,
@@ -8937,6 +9041,7 @@ fn write_rendered_chunk(
     decoded: &mut Vec<f32>,
     samples: usize,
     mut render: impl FnMut(usize, &mut [u8]),
+    kept_for: Duration,
     stop: &AtomicBool,
     draining: &AtomicBool,
     mut now: impl FnMut() -> Instant,
@@ -8971,7 +9076,7 @@ fn write_rendered_chunk(
         if draining.load(Ordering::Acquire) {
             bytes[replace_from..].fill(0);
             silent_from.get_or_insert(replace_from / 8);
-        } else if clock.duration_since(started) >= Duration::from_millis(100) {
+        } else if clock.duration_since(started) >= kept_for {
             bytes[replace_from..].fill(0);
             stale_from.get_or_insert(replace_from / 8);
         } else {
@@ -9414,6 +9519,7 @@ mod tests {
         sender
             .send(AudioFrame {
                 timestamp_micros: 1,
+                captured_within: None,
                 captured_at: now,
                 sample_rate: 48000,
                 channels: 2,
@@ -9622,6 +9728,7 @@ mod tests {
     fn frame(value: f32, count: usize) -> AudioFrame {
         AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -10505,6 +10612,7 @@ mod tests {
         );
         let frame = AudioFrame {
             timestamp_micros: 20_000,
+            captured_within: None,
             captured_at: now,
             sample_rate: 48_000,
             channels: 2,
@@ -10640,6 +10748,81 @@ mod tests {
         assert_eq!(writer.bytes.len(), 960 * 4);
         assert!(written.samples.iter().all(|sample| *sample == 0.0));
         assert_eq!(written.stale_from, Some(0));
+    }
+
+    /// A chunk keeps its sound as long as the capture queued behind it, and for
+    /// 100 ms at least. Then it is silent as ever.
+    #[test]
+    fn a_waiting_chunk_keeps_its_sound_as_long_as_the_queue_behind_it() {
+        struct TakesNothingFor<'a> {
+            bytes: Vec<u8>,
+            now: &'a std::cell::Cell<Instant>,
+            until: Instant,
+        }
+        impl Write for TakesNothingFor<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                // As in the field: 64 frames went in before the pipe was full.
+                let count = match self.bytes.len() {
+                    0 => 512,
+                    _ if self.now.get() < self.until => {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    _ => bytes.len(),
+                };
+                self.bytes.extend_from_slice(&bytes[..count]);
+                Ok(count)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let started = Instant::now();
+        let raw = [0.25; 960];
+        let write = |kept_for: Duration, waits: Duration| {
+            let now = std::cell::Cell::new(started);
+            let mut writer = TakesNothingFor {
+                bytes: Vec::new(),
+                now: &now,
+                until: started + waits,
+            };
+            let mut scratch = WriterScratch::default();
+            let write = write_prepared_chunk_into(
+                &mut scratch,
+                &mut writer,
+                &raw,
+                &unmuted(),
+                false,
+                FoldPlan::one_shot(&raw, 2),
+                PeakLimiter::default(),
+                kept_for,
+                &AtomicBool::new(false),
+                &AtomicBool::new(false),
+                || now.get(),
+                || now.set(now.get() + Duration::from_millis(1)),
+            )
+            .unwrap();
+            assert_eq!(writer.bytes.len(), 960 * 4);
+            let sound = scratch.written.iter().filter(|sample| **sample == 0.25);
+            (write.written.stale_from, sound.count())
+        };
+        let ms = Duration::from_millis;
+        let cursor = 1_000_000;
+        let stall = OutputStall::default();
+        let kept = stall.chunk_kept_for(cursor, cursor + CHUNK_FRAMES as u64);
+        let queue = MAX_BUFFERED_FRAMES + OUTPUT_BACKLOG_FRAMES;
+        assert_eq!(kept, Duration::from_secs(queue / 48_000));
+        assert!(kept < OUTPUT_WRITE_DEADLINE);
+        assert_eq!(write(kept, ms(300)), (None, 960));
+        assert_eq!(write(kept, kept - ms(1)), (None, 960));
+        assert_eq!(write(kept, kept + ms(1)), (Some(64), 128));
+        // The mix is behind already: only what is left of that time.
+        let left = stall.chunk_kept_for(cursor, cursor + CHUNK_FRAMES as u64 + 24_000);
+        assert_eq!(left, kept - ms(500));
+        // The queue is at its end: 100 ms, so that a reader that is there gets it.
+        assert_eq!(stall.chunk_kept_for(cursor, cursor + 2 * queue), ms(100));
+        // Together with what waits behind it.
+        let wall_cursor = cursor + CHUNK_FRAMES as u64 + queue;
+        assert_eq!(stall.stale_floor(wall_cursor), cursor + CHUNK_FRAMES as u64);
     }
 
     #[test]
@@ -11107,6 +11290,118 @@ mod tests {
             assert_eq!(*completion.borrow(), ProducerCompletion::Closed, "{exit}");
             assert_eq!(count.load(Ordering::Acquire), 0, "{exit}");
         }
+    }
+
+    /// A plain FFmpeg feeds the real mix: heard, silent for a mute and for what
+    /// can still come from it, heard again, never handed to the next session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_backup_microphone_goes_through_the_mix() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
+            return;
+        };
+        let program = std::env::temp_dir().join(format!("backup-mic-{}", uuid::Uuid::new_v4()));
+        // It stands in for the device: 0.5 on both channels, in real time.
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nexec '{ffmpeg}' -hide_banner -nostdin -loglevel error -re -f lavfi \\\n\
+                 -i 'aevalsrc=0.5|0.5:s=48000' -c:a pcm_f32le -f f32le -flush_packets 1 pipe:1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let id = crate::linux_pulse_audio::linux_pulse_microphone_id("lab_mic");
+        let failed = anyhow::anyhow!("the worker failed");
+        let source = prepare_initial_backup(
+            id.clone(),
+            program.to_string_lossy().into_owned(),
+            &failed,
+            Duration::ZERO,
+        )
+        .await
+        .expect("the backup opens");
+        let InitialInput::Owned { count, .. } = &source.source else {
+            panic!("the backup is owned");
+        };
+        let count = count.clone();
+        let (path, close_reader, mut received, reader) = handover_pcm_reader("backup");
+        let session = attach_prepared(
+            Some(source),
+            path,
+            None,
+            AudioProcessingSettings::default(),
+            Duration::from_secs(1),
+        );
+        await_captured_pcm(&mut received).await;
+        let slot = Arc::new(MicrophoneHandover::default());
+        assert!(!session.offer_microphone_handover(&slot, &id));
+        let muted = |muted| AudioProcessingSettings {
+            muted,
+            ..AudioProcessingSettings::default()
+        };
+        session.update_processing_settings(muted(true));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        session.update_processing_settings(muted(false));
+        let mut silent = 0;
+        let whole = async {
+            loop {
+                let samples = received.recv().await.expect("the mix runs");
+                if samples.iter().all(|sample| *sample == 0.0) {
+                    silent += 1;
+                } else if silent > 0 && samples.iter().all(|sample| *sample > 0.4) {
+                    break;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), whole)
+            .await
+            .expect("heard again after the mute");
+        // 300 ms, the release of 40 ms, and 250 ms on the way: 590 ms.
+        assert!((56..150).contains(&silent), "{silent} silent chunks");
+        drop(session);
+        close_reader.store(true, Ordering::Release);
+        reader.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the backup closes with its session");
+        std::fs::remove_file(&program).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_backup_never_starts_while_the_worker_is_still_there() {
+        let id = crate::linux_pulse_audio::linux_pulse_microphone_id("lab_mic");
+        let failed = anyhow::Error::from(PreparationCleanupPending("It failed.".into()))
+            .context("Microphone opening failed");
+        let refused = prepare_initial_backup(id, "/no/ffmpeg".into(), &failed, Duration::ZERO)
+            .await
+            .expect_err("refused");
+        assert!(refused.to_string().contains("still holds"), "{refused:#}");
+    }
+
+    #[test]
+    fn the_backup_gets_only_the_start_time_that_is_left() {
+        let windows = "microphone:windows-dshow:00";
+        let linux = "microphone:linux-pulse:00";
+        let seconds = Duration::from_secs;
+        assert_eq!(microphone_readiness_budget(windows), seconds(10));
+        assert_eq!(
+            backup_readiness_budget(windows, seconds(1)),
+            Some(seconds(11))
+        );
+        assert_eq!(backup_readiness_budget(linux, seconds(1)), Some(seconds(3)));
+        // The worker took 8 s for its check and 10 s to say nothing.
+        assert_eq!(
+            backup_readiness_budget(windows, seconds(18)),
+            Some(seconds(4))
+        );
+        assert_eq!(backup_readiness_budget(windows, seconds(20)), None);
+        assert_eq!(backup_readiness_budget(windows, seconds(60)), None);
     }
 
     /// A window that closed before the bus ended (the new session failed or
@@ -12703,7 +12998,7 @@ mod tests {
                 error.clone()
             ))
             .is_none(),
-            "an injected failure drives the direct DirectShow fallback, never silence"
+            "an injected failure drives the backup capture, never silence"
         );
         assert_source_closed_and_capacity_released(&count, &closed_rx);
     }
@@ -13411,6 +13706,7 @@ mod mix_tests {
         }
         AudioFrame {
             timestamp_micros: (first as u64) * 1_000_000 / 48_000,
+            captured_within: None,
             captured_at: epoch
                 + Duration::from_nanos(((first + FIXTURE_PACKET) as u64) * 1_000_000_000 / 48_000),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
@@ -13960,6 +14256,7 @@ mod mix_tests {
             }
             packets.push(AudioFrame {
                 timestamp_micros: 7_000_000_000 + (start as u64) * 1_000_000 / 48_000,
+                captured_within: None,
                 captured_at: epoch
                     + Duration::from_nanos(((start + count) as u64) * 1_000_000_000 / 48_000),
                 sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
@@ -14250,8 +14547,8 @@ mod mix_tests {
 
     /// The fixture microphone (left sample `value`) fills `from..to`, except
     /// the frames the bus wrote as silence because the FIFO held a chunk for
-    /// 100 ms (`stale_written`, plan 076: an output stall, never a source
-    /// loss). A busy host that starves the fixture reader can hold a write
+    /// longer than it is kept (`stale_written`, plan 076: an output stall, never
+    /// a source loss). A busy host that starves the fixture reader can hold a write
     /// anywhere, not only in the staged stall (a macOS runner wrote 64 frames
     /// of a chunk and silenced the other 416). Every other frame must still
     /// be the microphone, and at most two chunks (the Linux branch's
@@ -18239,6 +18536,99 @@ mod mix_tests {
         }
     }
 
+    /// The output takes nothing for 350 ms, less than the mix keeps sound for it:
+    /// every file has every sample in its place. The queue holds a second past
+    /// the cursor, and the delay of these tests takes half of it: a mix that is
+    /// further behind than the rest loses the newest sound on macOS and Windows,
+    /// as it should.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_short_pause_of_the_output_loses_no_sound() {
+        const PAUSES_AT: usize = 72_000;
+        const END: usize = PAUSES_AT + 96_000;
+        const ROOM: usize = MAX_BUFFERED_FRAMES as usize - SEPARATE_FILES_DELAY_FRAMES;
+        for attempt in 1..=5 {
+            let pause = (PAUSES_AT, Duration::from_millis(350));
+            let run = SeparateFilesBus::start(480, pause).await;
+            // How far behind the mix was for certain, and how far it can have
+            // been between two looks.
+            let (mut behind, mut at_most, mut before) = (0, 0, 0);
+            loop {
+                let written = *run.bus.progress.borrow();
+                let due = sample_at(run.epoch, Instant::now().max(run.epoch));
+                let due = due.saturating_sub(SEPARATE_FILES_DELAY_FRAMES);
+                behind = due.saturating_sub(written).max(behind);
+                at_most = due.saturating_sub(before).max(at_most);
+                before = written;
+                if written >= END {
+                    break;
+                }
+                assert!(due < 480_000, "only {written} written");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let files = run.stop_at(Instant::now());
+            if behind < 14_400 || (OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM) {
+                println!("attempt {attempt} shows nothing: {behind} to {at_most} behind");
+                continue;
+            }
+            let wrong = |samples: &[f32], expected: &dyn Fn(usize) -> f32| {
+                let at = |position: &usize| (samples[position * 2] - expected(*position)).abs();
+                (36_000..END)
+                    .filter(|position| at(position) > 1.0e-4)
+                    .count()
+            };
+            let microphone = |position| placed_microphone(position).0;
+            let system = |position| placed_system(position).0;
+            let both = |position| microphone(position) + system(position);
+            assert_eq!(
+                [
+                    wrong(&files.main, &both),
+                    wrong(&files.camera, &microphone),
+                    wrong(&files.screen, &system),
+                ],
+                [0, 0, 0],
+                "main, Camera and Screen, {behind} to {at_most} behind"
+            );
+            return;
+        }
+        panic!("five attempts showed nothing");
+    }
+
+    /// The backup's sound is silent for up to 15 s after a mute when its device
+    /// had a gap. That is Videorc's silence, not the microphone's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sound_silenced_by_its_span_never_counts_as_a_silent_microphone() {
+        for within in [true, false] {
+            let epoch = Instant::now() + Duration::from_millis(100);
+            // Without a span: a microphone that really is silent is reported.
+            let sound = |_| if within { (0.5, 0.5) } else { (0.0, 0.0) };
+            let mut packets = signal_packets(epoch, 0, 240_000, 480, sound);
+            for packet in packets.iter_mut().filter(|_| within) {
+                packet.captured_within = Some((epoch, packet.captured_at));
+            }
+            let settings = |muted| AudioProcessingSettings {
+                muted,
+                ..AudioProcessingSettings::default()
+            };
+            let bus = start_bus_observed(
+                epoch,
+                Some(packets),
+                settings(true),
+                SessionAudioOptions {
+                    echo_guard: false,
+                    ..system_options()
+                },
+                None,
+                None,
+            )
+            .await;
+            bus.wait_for_frames(9_600).await;
+            bus.session.update_processing_settings(settings(false));
+            bus.wait_for_frames(210_000).await;
+            let events = bus.session.observation(false).silence_events;
+            assert_eq!(events.len(), usize::from(!within), "span: {within}");
+        }
+    }
+
     /// Nothing the user muted, and nothing after a silent drain, gets into the
     /// separate files while only they still take sound.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -18483,6 +18873,7 @@ mod mix_tests {
     fn a_timeline_counts_what_it_lost_of_the_sound_owed_at_stop() {
         let packet = |frames: usize| AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -19346,6 +19737,7 @@ mod rnnoise_bus_tests {
     fn frame(samples: &[f32]) -> AudioFrame {
         AudioFrame {
             timestamp_micros: 0,
+            captured_within: None,
             captured_at: Instant::now(),
             sample_rate: 48000,
             channels: 2,
@@ -20034,6 +20426,7 @@ mod writer_scratch_tests {
                 system,
                 scenario.sounds.then(|| &inputs.sounds[..samples]),
                 limiter,
+                CHUNK_KEPT_AT_LEAST,
                 &stop,
                 &draining,
                 now,
@@ -20055,6 +20448,7 @@ mod writer_scratch_tests {
                 scenario.prepared,
                 fold,
                 limiter,
+                CHUNK_KEPT_AT_LEAST,
                 &stop,
                 &draining,
                 now,

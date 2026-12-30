@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 
 use crate::scenes::background::{
     BUNDLED_BACKGROUNDS, LIVE_BACKGROUND_IDS, MANAGED_BACKGROUND_ROOT, bundled_background_name,
-    decode_uri_component, encode_uri_component, parse_live_poster_asset_id,
+    current_poster_asset_id, decode_uri_component, encode_uri_component,
+    parse_live_poster_asset_id,
 };
 use crate::settings_page::obs_import::{BackgroundLibrary, BackgroundTarget, ManagedBackground};
 use crate::studio::js_value::{finite_number, number_value, stored_text};
@@ -547,6 +548,16 @@ pub fn live_background_default_look(id: &str) -> Option<&'static str> {
         "color-bends" => "default",
         "dither" => "classic",
         "ghost-fibers" => "violet",
+        "veils" => "cold-veil",
+        "smoke" => "wisps",
+        "topography" => "night-lines",
+        "dot-field" => "night-relief",
+        "pixel-valley" => "dusk",
+        "rainy-window" => "evening",
+        "canyon" => "sandstone",
+        "frost" => "blue-ice",
+        "sea-villa" => "daylight",
+        "robot-room" => "neon",
         _ => return None,
     })
 }
@@ -778,6 +789,15 @@ pub fn normalize_live_settings(id: &str, raw: Option<&Value>) -> LiveBackgroundS
     }
 }
 
+/// The live background and look shown for one that left the catalogue.
+fn live_stand_in(gone: &str, look: &str) -> Option<(&'static str, String)> {
+    let poster = format!("live-{gone}-{look}");
+    let current = current_poster_asset_id(&poster);
+    (current != poster)
+        .then(|| parse_live_poster_asset_id(current))
+        .flatten()
+}
+
 fn normalize_live_state(raw: Option<&Value>) -> LiveBackgroundState {
     let Some(obj) = raw.and_then(Value::as_object) else {
         return LiveBackgroundState::default();
@@ -790,11 +810,26 @@ fn normalize_live_state(raw: Option<&Value>) -> LiveBackgroundState {
             }
         }
     }
-    let active_id = obj
-        .get("activeId")
-        .and_then(Value::as_str)
+    let stored_id = obj.get("activeId").and_then(Value::as_str);
+    let mut active_id = stored_id
         .filter(|id| is_live_background_id(id))
         .map(str::to_string);
+    // The active one may be gone from the catalogue: its stand-in keeps the choices.
+    if active_id.is_none()
+        && let Some(gone) = stored_id
+    {
+        let stored = obj.get("settings").and_then(|settings| settings.get(gone));
+        let look = stored.and_then(|stored| stored.get("look")?.as_str());
+        // Picked but never tuned, it has no look stored: it showed its first one.
+        if let Some((id, look)) = look
+            .and_then(|look| live_stand_in(gone, look))
+            .or_else(|| live_stand_in(gone, "silver-line"))
+        {
+            let choices = normalize_live_settings(id, stored);
+            settings.insert(id.to_string(), LiveBackgroundSettings { look, ..choices });
+            active_id = Some(id.to_string());
+        }
+    }
     LiveBackgroundState {
         active_id,
         settings,
@@ -1531,6 +1566,56 @@ impl BackgroundLibrary for BackgroundAssetRegistry {
 mod tests {
     use super::*;
     use crate::settings_page::obs_import::{ObsImportPlan, with_obs_background};
+
+    #[test]
+    fn an_active_horizon_moves_to_its_looks_stand_in_with_its_choices() {
+        let stored = |active: Value, look: &str| {
+            let mut json = create_default_registry().to_json();
+            json["live"] = json!({
+                "activeId": active,
+                "settings": {
+                    "horizon": {
+                        "look": look, "motion": "normal", "dimPercent": 35, "visibilityPercent": 30
+                    },
+                    "silk": { "look": "midnight" },
+                },
+            });
+            reconcile_registry(Some(&json)).live
+        };
+        for (look, id, stand_in) in [
+            ("silver-line", "smoke", "wisps"),
+            ("orbit", "veils", "cold-veil"),
+            ("coal-edge", "veils", "ember"),
+        ] {
+            let live = stored(json!("horizon"), look);
+            assert_eq!(live.active_id.as_deref(), Some(id));
+            let settings = &live.settings[id];
+            assert_eq!(settings.look, stand_in);
+            assert_eq!(settings.motion, LiveBackgroundMotion::Normal);
+            assert_eq!(
+                (settings.dim_percent, settings.visibility_percent),
+                (35.0, 30.0)
+            );
+            assert_eq!(live.settings["silk"].look, "midnight");
+            assert_eq!(live.settings.len(), 2);
+        }
+        // Picked in the first setup and never tuned: no look is stored.
+        for settings in [json!({}), json!({ "horizon": { "dimPercent": 35 } })] {
+            let mut json = create_default_registry().to_json();
+            json["live"] = json!({ "activeId": "horizon", "settings": settings });
+            let live = reconcile_registry(Some(&json)).live;
+            assert_eq!(live.active_id.as_deref(), Some("smoke"));
+            assert_eq!(live.settings["smoke"].look, "wisps");
+        }
+        // An id nobody ever shipped stays unknown.
+        let mut json = create_default_registry().to_json();
+        json["live"] = json!({ "activeId": "silk-x", "settings": {} });
+        assert_eq!(reconcile_registry(Some(&json)).live.active_id, None);
+        // One that was not on the scene leaves nothing behind.
+        let idle = stored(Value::Null, "orbit");
+        assert_eq!(idle.active_id, None);
+        assert_eq!(idle.settings.keys().collect::<Vec<_>>(), ["silk"]);
+    }
 
     #[test]
     fn default_registry_has_ten_curated_slots_and_matching_v2_json() {

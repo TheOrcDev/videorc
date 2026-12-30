@@ -453,3 +453,322 @@ fn a_tap_on_one_texel_is_that_texel() {
     }
     assert!(one_to_one > 1_000);
 }
+
+/// A key's alphas: whole areas of screen and of subject, outlines between
+/// them, and some in-between texels and small patches here and there.
+fn patchy_alphas(width: usize, height: usize, noise: &mut Noise) -> Vec<f32> {
+    let mut alpha = vec![0.0f32; width * height];
+    for patch in 0..14 {
+        let small = patch % 3 == 2;
+        let side = |len: usize, noise: &mut Noise| {
+            let most = if small { 4 } else { len };
+            let from = noise.next() as usize % len;
+            from..(from + 1 + noise.next() as usize % most).min(len)
+        };
+        let (columns, rows) = (side(width, noise), side(height, noise));
+        let value = match patch % 4 {
+            3 => 0.0,
+            2 => noise.unit(),
+            _ => 1.0,
+        };
+        for y in rows {
+            alpha[y * width..][columns.clone()].fill(value);
+        }
+    }
+    alpha
+}
+
+/// Where a picture is all screen or all subject the matte skips its sums:
+/// the refined alpha is still what they gave, on both sides of every border
+/// between the two, for frames on their own and one after another.
+#[test]
+fn the_matte_skips_only_what_it_knows() {
+    let mut known = [0u32; 2];
+    for (width, height, cell) in [
+        (200usize, 131usize, 1usize),
+        (50, 163, 1),
+        (97, 17, 1),
+        (230, 187, 2),
+        (331, 290, 3),
+    ] {
+        for seed in 1..=12 {
+            let mut noise = Noise(seed * 7919);
+            let mut was_before: Option<before::ChromaKeyMatte> = None;
+            let mut now_before: Option<ChromaKeyMatte> = None;
+            for frame in 0..2 {
+                let count = width * height;
+                let luma: Vec<f32> = (0..count).map(|_| noise.unit()).collect();
+                let chroma = vec![[0.05f32, 0.02]; count];
+                let alpha = patchy_alphas(width, height, &mut noise);
+                let was = before::ChromaKeyMatte::find_after(
+                    width,
+                    height,
+                    cell,
+                    |x, y| luma[y * width + x],
+                    |x, y| chroma[y * width + x],
+                    |x, y| alpha[y * width + x],
+                    was_before.as_ref(),
+                );
+                let alone = ChromaKeyMatte::find(
+                    width,
+                    height,
+                    cell,
+                    |x, y| luma[y * width + x],
+                    |x, y| alpha[y * width + x],
+                );
+                let now = ChromaKeyMatte::find_after(
+                    width,
+                    height,
+                    cell,
+                    |x, y| luma[y * width + x],
+                    |x, y| chroma[y * width + x],
+                    |x, y| alpha[y * width + x],
+                    now_before.as_ref(),
+                    true,
+                );
+                let mattes: &[&ChromaKeyMatte] = if frame == 0 { &[&now, &alone] } else { &[&now] };
+                for matte in mattes {
+                    for y in 0..height {
+                        let mut covered = 0;
+                        for (tile, columns) in matte.runs(y) {
+                            assert_eq!(columns.start, covered);
+                            covered = columns.end;
+                            for x in columns {
+                                let guide = luma[y * width + x];
+                                let is = matte.alpha_at(x, y, guide);
+                                let name =
+                                    format!("{width}x{height} cell {cell} seed {seed} at {x},{y}");
+                                assert_eq!(
+                                    is.to_bits(),
+                                    was.alpha_at(x, y, guide).to_bits(),
+                                    "{name}"
+                                );
+                                match tile {
+                                    MatteTile::KeyedOut => {
+                                        assert_eq!(is, 0.0, "{name}");
+                                        known[0] += 1;
+                                    }
+                                    MatteTile::Kept => {
+                                        assert_eq!(is, 1.0, "{name}");
+                                        known[1] += 1;
+                                    }
+                                    MatteTile::Mixed => {}
+                                }
+                            }
+                        }
+                        assert_eq!(covered, width);
+                    }
+                }
+                (was_before, now_before) = (Some(was), Some(now));
+            }
+        }
+    }
+    assert!(known.iter().all(|&texels| texels > 50_000), "{known:?}");
+}
+
+/// A camera with no see-through pixels, as real ones are: the subject's
+/// inside is copied and the screen skipped, bit for bit as before.
+#[test]
+fn an_opaque_cameras_keyed_picture_is_the_same_bit_for_bit() {
+    use crate::scene_geometry::ChromaKeyEdges;
+    let (width, height) = (1280u32, 720u32);
+    let mut pixels = camera(width, height, [35, 128, 52], 0x0bad_cafe);
+    for texel in pixels.as_chunks_mut::<4>().0 {
+        texel[3] = 255;
+    }
+    let source = RgbaSource {
+        bytes: &pixels,
+        width,
+        height,
+        format: SourcePixelFormat::Bgra,
+    };
+    let red_first = RgbaSource {
+        format: SourcePixelFormat::Rgba,
+        ..source
+    };
+    let plain = crate::protocol::CameraLook::default();
+    let graded = crate::protocol::CameraLook {
+        brightness: -0.03,
+        contrast: 1.2,
+        saturation: 1.1,
+    };
+    for (source, edges, look) in [
+        (&red_first, ChromaKeyEdges::NONE, plain),
+        (&red_first, SOME_EDGES, graded),
+        (&source, ChromaKeyEdges::NONE, plain),
+    ] {
+        let spec = spec([0, 255, 0], edges);
+        for level in [0, 2] {
+            let (was, _) = before::KeyedLevelPlane::build_after(source, &spec, look, level, None);
+            let now = on_threads(4, || KeyedLevelPlane::build(source, &spec, look, level));
+            assert_same_plane(&format!("level {level} {edges:?}"), &now, &was);
+        }
+    }
+}
+
+/// The rows the keyed picture judges are the whole picture's, wherever a band
+/// of rows starts.
+#[test]
+fn a_row_of_judged_colours_is_the_whole_pictures() {
+    for (width, height) in [(1u32, 1u32), (2, 7), (3, 4), (67, 41)] {
+        let mut noise = Noise(11 + width);
+        let bytes: Vec<u8> = (0..width * height * 4)
+            .map(|_| match noise.next() % 4 {
+                0 => 255,
+                _ => noise.next() as u8,
+            })
+            .collect();
+        for format in [SourcePixelFormat::Rgba, SourcePixelFormat::Bgra] {
+            let source = RgbaSource {
+                bytes: &bytes,
+                width,
+                height,
+                format,
+            };
+            let whole = KeyJudgedPlane::build(&source);
+            for first in 0..height as usize {
+                let mut rows = keyed_rows::JudgedRows::starting_at(&source, first);
+                for y in first..height as usize {
+                    for (x, sum) in rows.row(y).as_chunks::<4>().0.iter().enumerate() {
+                        let rgb = match format {
+                            SourcePixelFormat::Rgba => [sum[0], sum[1], sum[2]],
+                            SourcePixelFormat::Bgra => [sum[2], sum[1], sum[0]],
+                        };
+                        assert_eq!(
+                            rgb.map(|sum| f64::from(sum) / 256.0),
+                            whole.rgb(x as u32, y as u32),
+                            "{width}x{height} from row {first} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Several texels judged at once get the alpha each gets on its own: every
+/// key a streamer can set and a few they can't, over colours from the whole
+/// cube and close to the key, the floor and grey, in rows of every width.
+#[test]
+fn a_judged_row_is_every_texel_judged_alone() {
+    let mut noise = Noise(0x1234_5678);
+    let mut colours: Vec<[u16; 3]> = Vec::new();
+    for _ in 0..60_000 {
+        colours.push(std::array::from_fn(|_| (noise.next() % 65281) as u16));
+    }
+    // Around greens, blues and greys of every brightness: where the limits are.
+    for _ in 0..140_000 {
+        let level = noise.next() % 60_000;
+        let reach = 1 + noise.next() % 9_000;
+        let lift = noise.next() % 3;
+        colours.push(std::array::from_fn(|channel| {
+            let lifted = if channel as u32 == lift { reach } else { 0 };
+            (level + lifted + noise.next() % 700).min(65_280) as u16
+        }));
+    }
+    let (mut in_between, mut decided) = (0u32, 0u32);
+    for key_rgb in [
+        [0u8, 255, 0],
+        [0, 0, 255],
+        [35, 128, 52],
+        [255, 0, 255],
+        [90, 90, 90],
+    ] {
+        for (max_angle_deg, band_deg) in [
+            (0.0, 0.0),
+            (24.0, 0.0),
+            (24.0, 4.8),
+            (60.0, 60.0),
+            (150.0, 30.0),
+            (170.0, 40.0),
+            (200.0, 5.0),
+            (-1.0, 3.0),
+        ] {
+            let spec = ChromaKeySpec {
+                max_angle_deg,
+                band_deg,
+                ..spec(key_rgb, crate::scene_geometry::ChromaKeyEdges::NONE)
+            };
+            let judge = ChromaKeyJudge::new(&spec);
+            for format in [SourcePixelFormat::Rgba, SourcePixelFormat::Bgra] {
+                let mut widths = (1usize..40).cycle();
+                let mut left = colours.as_slice();
+                while !left.is_empty() {
+                    let (row, rest) = left.split_at(widths.next().unwrap().min(left.len()));
+                    left = rest;
+                    let sums: Vec<u16> = row
+                        .iter()
+                        .flat_map(|&[r, g, b]| match format {
+                            SourcePixelFormat::Rgba => [r, g, b, 65_280],
+                            SourcePixelFormat::Bgra => [b, g, r, 65_280],
+                        })
+                        .collect();
+                    let mut alphas = vec![77u8; row.len()];
+                    keyed_rows::judge_row(&judge, format, &sums, &mut alphas);
+                    for (sums, alpha) in row.iter().zip(alphas) {
+                        let rgb = sums.map(|sum| f64::from(sum) / 256.0);
+                        let was = crate::scene_geometry::chroma_key_alpha_rgb(&spec, rgb);
+                        assert_eq!(alpha, was, "{spec:?} {sums:?}");
+                        in_between += u32::from(was > 0 && was < 255);
+                        decided += u32::from(was == 0);
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        in_between > 10_000 && decided > 10_000,
+        "{in_between} {decided}"
+    );
+}
+
+/// The rounding of a drawn channel, at and around every half.
+#[test]
+fn a_channel_rounds_as_the_library_rounds() {
+    for whole in -2..=258 {
+        for off in [0.0f32, 0.25, 0.5, 0.75] {
+            let value = whole as f32 + off;
+            for value in [value.next_down(), value, value.next_up()] {
+                assert_eq!(
+                    round_to_u8(value),
+                    value.round().clamp(0.0, 255.0) as u8,
+                    "{value}"
+                );
+            }
+        }
+    }
+    assert_eq!(round_to_u8(f32::NAN), 0);
+}
+
+/// `cargo test -p videorc-backend keyed_camera_cost -- --ignored --nocapture`
+#[test]
+#[ignore = "a timing, not a check"]
+fn keyed_camera_cost() {
+    let (width, height) = (1920u32, 1080u32);
+    let pixels = camera(width, height, [35, 128, 52], 3);
+    let source = RgbaSource {
+        bytes: &pixels,
+        width,
+        height,
+        format: SourcePixelFormat::Bgra,
+    };
+    let spec = spec([0, 255, 0], crate::scene_geometry::ChromaKeyEdges::NONE);
+    for level in [2, 0] {
+        for threads in [1, 4] {
+            on_threads(threads, || {
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..25 {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(KeyedLevelPlane::build(
+                        &source,
+                        &spec,
+                        crate::protocol::CameraLook::default(),
+                        level,
+                    ));
+                    best = best.min(start.elapsed());
+                }
+                println!("level {level}, {threads} threads: {best:?}");
+            });
+        }
+    }
+}

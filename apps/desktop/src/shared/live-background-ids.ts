@@ -15,12 +15,25 @@ export const LIVE_BACKGROUND_DEFAULT_LOOKS = {
   'color-bends': 'default',
   dither: 'classic',
   ferrofluid: 'studio',
-  'ghost-fibers': 'violet'
+  'ghost-fibers': 'violet',
+  veils: 'cold-veil',
+  smoke: 'wisps',
+  topography: 'night-lines',
+  'dot-field': 'night-relief',
+  'pixel-valley': 'dusk',
+  'rainy-window': 'evening',
+  canyon: 'sandstone',
+  frost: 'blue-ice',
+  'sea-villa': 'daylight',
+  'robot-room': 'neon'
 } as const
 
 export type LiveBackgroundId = keyof typeof LIVE_BACKGROUND_DEFAULT_LOOKS
 
 export const LIVE_BACKGROUND_IDS = Object.keys(LIVE_BACKGROUND_DEFAULT_LOOKS) as LiveBackgroundId[]
+
+/** The rooms: a sharp still with small films in it, drawn by the engine only. */
+export const LIVE_BACKGROUND_ROOMS: readonly LiveBackgroundId[] = ['sea-villa', 'robot-room']
 
 /** Calm runs at half the React Bits speed (plan 190 D5). */
 export type LiveBackgroundMotion = 'calm' | 'normal'
@@ -44,6 +57,21 @@ export function livePosterAssetId(id: LiveBackgroundId, look: string): string {
 /** The poster's file in the bundled backgrounds folder. */
 export function livePosterFileName(id: LiveBackgroundId, look: string): string {
   return `${livePosterAssetId(id, look)}.webp`
+}
+
+/**
+ * The looks of Horizon, which shipped in 0.40.3 only, and what stands in for
+ * each: a scene that has one keeps its other settings and never notices.
+ */
+const RETIRED_POSTERS: Readonly<Record<string, string>> = {
+  'live-horizon-silver-line': 'live-smoke-wisps',
+  'live-horizon-orbit': 'live-veils-cold-veil',
+  'live-horizon-coal-edge': 'live-veils-ember'
+}
+
+/** A stored asset id, or its stand-in when it names a live background that is gone. */
+export function currentPosterAssetId(assetId: string): string {
+  return Object.hasOwn(RETIRED_POSTERS, assetId) ? RETIRED_POSTERS[assetId] : assetId
 }
 
 /** Splits a poster asset id back into its background and look, or null. */

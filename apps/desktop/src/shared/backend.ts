@@ -5282,6 +5282,8 @@ export interface LinuxDesktopCheck {
   groups: LinuxDeviceGroupCheck[]
   /** `XDG_CURRENT_DESKTOP`. */
   currentDesktop?: string
+  /** Left alone since a probe of it never came back; absent when it is not. */
+  graphicsCardLockedOut?: boolean
 }
 
 export interface RuntimeInfo {
@@ -8177,6 +8179,7 @@ export type CohostReason =
   | 'server-unconfigured'
   | 'network'
   | 'gateway-error'
+  | 'own-key'
 export type CohostPriority = 'high' | 'normal' | 'low'
 export type CohostMood = 'hype' | 'calm' | 'tense' | 'mixed'
 /**

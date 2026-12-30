@@ -108,7 +108,22 @@ const CASES = (
     'ferrofluid:1080p30',
     'ghost-fibers:1080p60',
     'ghost-fibers:2160p30+stream1080p30',
-    'dither:2160p30+stream1080p30'
+    'dither:2160p30+stream1080p30',
+    // One recording each, and Dot Field's marks from the 4K recording's
+    // frame (2048 × 1152) into the 1080p stream.
+    'veils:1080p30',
+    'smoke:1080p30',
+    'topography:1080p30',
+    'dot-field:1080p30',
+    'dot-field:2160p30+stream1080p30',
+    // Pixel Valley draws its squares at full size, also in 4K.
+    'pixel-valley:1080p30',
+    'pixel-valley:2160p30+stream1080p30',
+    'rainy-window:1080p30',
+    // The ones that keep pictures between frames.
+    'canyon:1080p30',
+    'frost:1080p30',
+    'canyon:2160p30+stream1080p30'
   ].join(',')
 )
   .split(',')
@@ -130,7 +145,17 @@ const CASES = (
           'color-bends': 'default',
           dither: 'classic',
           ferrofluid: 'studio',
-          'ghost-fibers': 'violet'
+          'ghost-fibers': 'violet',
+          veils: 'cold-veil',
+          smoke: 'wisps',
+          topography: 'night-lines',
+          'dot-field': 'night-relief',
+          'pixel-valley': 'dusk',
+          'rainy-window': 'evening',
+          canyon: 'sandstone',
+          frost: 'blue-ice',
+          'sea-villa': 'daylight',
+          'robot-room': 'neon'
         }[id] ?? null,
       width: widthFor(height),
       height,

@@ -6,13 +6,14 @@ import type { LiveBackgroundStillReason } from '@/lib/backend'
 import {
   LIVE_BACKGROUND_CATALOG,
   LIVE_BACKGROUND_OFFERED,
+  LIVE_BACKGROUND_SETUP,
   LIVE_BACKGROUND_THUMBNAILS,
   liveBackgroundLabel,
   liveBackgroundLook,
   liveBackgroundStillLine,
   liveBackgroundThumbnail
 } from './live-backgrounds'
-import { livePosterAssetId } from '../../../shared/live-background-ids'
+import { LIVE_BACKGROUND_ROOMS, livePosterAssetId } from '../../../shared/live-background-ids'
 
 const POSTER_DIR = new URL('../assets/backgrounds/', import.meta.url)
 const THUMBNAIL_DIR = new URL('../assets/backgrounds/live-thumbs/', import.meta.url)
@@ -33,7 +34,6 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
     const posterIds = LIVE_BACKGROUND_OFFERED.flatMap((entry) =>
       entry.looks.map((look) => livePosterAssetId(entry.id, look.id))
     )
-    expect(posterIds).toHaveLength(30)
     expect(Object.keys(LIVE_BACKGROUND_THUMBNAILS).sort()).toEqual([...posterIds].sort())
     for (const posterId of posterIds) {
       expect(LIVE_BACKGROUND_THUMBNAILS[posterId]).toContain(`live-thumbs/${posterId}.webp`)
@@ -42,7 +42,7 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
     expect(files.map((file) => file.replace(/\.webp$/, '')).sort()).toEqual([...posterIds].sort())
   })
 
-  it('offers all ten, the plan 190 five first, each with a thumbnail for every look (plan 194 S6)', () => {
+  it('offers every one, the plan 190 five first, each with a thumbnail for every look (plan 194 S6)', () => {
     // The plan 194 five joined Assets with their thumbnails, so no tile ever
     // shows without a picture.
     expect(LIVE_BACKGROUND_OFFERED.map((entry) => entry.id)).toEqual([
@@ -55,20 +55,34 @@ describe('live background thumbnails (plans 190 S8 and 194 S6)', () => {
       'color-bends',
       'dither',
       'ferrofluid',
-      'ghost-fibers'
+      'ghost-fibers',
+      'veils',
+      'smoke',
+      'topography',
+      'dot-field',
+      'pixel-valley',
+      'rainy-window',
+      'canyon',
+      'frost',
+      'sea-villa',
+      'robot-room'
     ])
     expect(LIVE_BACKGROUND_OFFERED).toEqual(LIVE_BACKGROUND_CATALOG)
+    expect(LIVE_BACKGROUND_SETUP.at(-1)?.id).toBe('ghost-fibers')
   })
 
   it('keeps every bundled live picture inside its size limit (plan 190: 250 KB, 20 KB)', () => {
     const posterIds = LIVE_BACKGROUND_OFFERED.flatMap((entry) =>
       entry.looks.map((look) => livePosterAssetId(entry.id, look.id))
     )
-    // Plan 194's fifteen. Line Waves (plan 190) shipped over both limits
-    // (510-570 KB and 42-45 KB) and stays as shipped.
-    const PLAN_194 = /^live-(beams|color-bends|dither|ferrofluid|ghost-fibers)-/
-    for (const posterId of posterIds.filter((id) => PLAN_194.test(id))) {
-      expect(statSync(new URL(`${posterId}.webp`, POSTER_DIR)).size).toBeLessThanOrEqual(250_000)
+    // All since plan 194. Line Waves (plan 190) shipped over both limits
+    // (510-570 KB and 42-45 KB) and stays as shipped. A room's poster is its
+    // sharp 4K still, which the engine draws all the time.
+    const rooms = LIVE_BACKGROUND_ROOMS.map((id) => `live-${id}-`)
+    for (const posterId of posterIds.slice(15)) {
+      const room = rooms.some((start) => posterId.startsWith(start))
+      const limit = room ? 4_000_000 : 250_000
+      expect(statSync(new URL(`${posterId}.webp`, POSTER_DIR)).size).toBeLessThanOrEqual(limit)
       expect(statSync(new URL(`${posterId}.webp`, THUMBNAIL_DIR)).size).toBeLessThanOrEqual(20_000)
     }
   })

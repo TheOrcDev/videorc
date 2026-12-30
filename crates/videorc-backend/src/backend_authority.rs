@@ -293,6 +293,12 @@ fn admin_only_method(method: &str) -> bool {
                 // Plan 260 S1.5c: it writes a bridge path into another app's
                 // config; only main knows where its own bridge is.
                 | "agents.config.add"
+                // Plan 285: a person's own AI key goes in from the app itself,
+                // never from a page that draws other people's chat.
+                | "ai.keys.set"
+                | "ai.keys.remove"
+                | "ai.keys.check"
+                | "ai.keys.choose"
         )
 }
 

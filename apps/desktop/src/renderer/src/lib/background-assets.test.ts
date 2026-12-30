@@ -724,6 +724,41 @@ describe('live backgrounds in the registry (plan 190)', () => {
     expect(reconcileRegistry(legacy).live).toStrictEqual({ activeId: null, settings: {} })
   })
 
+  it("moves an active Horizon (0.40.3) to its look's stand-in with its choices", () => {
+    const choices = { motion: 'normal', dimPercent: 35, visibilityPercent: 30 }
+    const stored = (activeId: string | null, look: string): unknown => ({
+      ...createDefaultRegistry(),
+      live: { activeId, settings: { horizon: { ...choices, look }, silk: { look: 'midnight' } } }
+    })
+    for (const [look, id, standIn] of [
+      ['silver-line', 'smoke', 'wisps'],
+      ['orbit', 'veils', 'cold-veil'],
+      ['coal-edge', 'veils', 'ember']
+    ] as const) {
+      const { live } = reconcileRegistry(stored('horizon', look))
+      expect(live.activeId).toBe(id)
+      expect(live.settings[id]).toStrictEqual({ ...choices, look: standIn })
+      expect(live.settings.silk?.look).toBe('midnight')
+      expect(Object.keys(live.settings).sort()).toStrictEqual(['silk', id].sort())
+    }
+    // Picked in the first setup and never tuned: no look is stored.
+    for (const settings of [{}, { horizon: { dimPercent: 35 } }]) {
+      const { live } = reconcileRegistry({
+        ...createDefaultRegistry(),
+        live: { activeId: 'horizon', settings }
+      })
+      expect(live.activeId).toBe('smoke')
+      expect(live.settings.smoke?.look).toBe('wisps')
+    }
+    // An id nobody ever shipped stays unknown.
+    const unknown = { ...createDefaultRegistry(), live: { activeId: 'silk-x', settings: {} } }
+    expect(reconcileRegistry(unknown).live.activeId).toBeNull()
+    // One that was not on the scene leaves nothing behind.
+    const idle = reconcileRegistry(stored(null, 'orbit')).live
+    expect(idle.activeId).toBeNull()
+    expect(Object.keys(idle.settings)).toStrictEqual(['silk'])
+  })
+
   it('takes a committed live background as the registry truth', () => {
     const registry = applySlot(createDefaultRegistry(), 'bg-03')
     const committed = liveSceneBackground('liquid-chrome', {

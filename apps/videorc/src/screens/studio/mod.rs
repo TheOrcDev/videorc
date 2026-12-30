@@ -441,7 +441,9 @@ impl StudioPage {
             SpaceAction::Pass => cx.propagate(),
             SpaceAction::Swallow => {}
             SpaceAction::Stop => self.transport.read(cx).stop(StopOrigin::Space),
-            SpaceAction::Record => self.transport.read(cx).record(RecordOrigin::Space),
+            SpaceAction::Record => self.transport.update(cx, |transport, cx| {
+                transport.record(RecordOrigin::Space, cx);
+            }),
         }
     }
 }

@@ -1,8 +1,10 @@
-//! The live background catalogue: names, looks (from React Bits' own presets,
-//! plan 190 D4 and plan 194) and the uniform packing every renderer shares.
+//! The live background catalogue: names, looks (the first ten from React Bits'
+//! own presets, plan 190 D4 and plan 194) and the uniform packing every
+//! renderer shares.
 
 use std::sync::OnceLock;
 
+use super::steps::CANYON_LIGHT;
 use crate::protocol::{LiveBackgroundId, LiveBackgroundMotion};
 
 /// `uniform vec4 u[16]` in every shader. Plan 194 widened it from 9: Color
@@ -19,8 +21,10 @@ pub type Uniforms = [[f32; 4]; UNIFORM_VEC4_COUNT];
 /// studio stage, `#050506`. Silk and Dither are opaque and ignore it.
 pub const BASE_COLOR: [f32; 3] = [5.0 / 255.0, 5.0 / 255.0, 6.0 / 255.0];
 
-/// Catalogue order: the plan 190 five, then the plan 194 five (N4).
-pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 10] = [
+/// Catalogue order: the plan 190 five, the plan 194 five (N4), then Veils,
+/// Smoke, Topography, Dot Field, Pixel Valley and Rainy Window, then Canyon and
+/// Frost, then the rooms Sea Villa and Robot Room (`room.rs`).
+pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 20] = [
     LiveBackgroundId::Silk,
     LiveBackgroundId::SideRays,
     LiveBackgroundId::PlasmaWave,
@@ -31,14 +35,28 @@ pub const ALL_LIVE_BACKGROUNDS: [LiveBackgroundId; 10] = [
     LiveBackgroundId::Dither,
     LiveBackgroundId::Ferrofluid,
     LiveBackgroundId::GhostFibers,
+    LiveBackgroundId::Veils,
+    LiveBackgroundId::Smoke,
+    LiveBackgroundId::Topography,
+    LiveBackgroundId::DotField,
+    LiveBackgroundId::PixelValley,
+    LiveBackgroundId::RainyWindow,
+    LiveBackgroundId::Canyon,
+    LiveBackgroundId::Frost,
+    LiveBackgroundId::SeaVilla,
+    LiveBackgroundId::RobotRoom,
 ];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveLook {
     pub id: &'static str,
     pub name: &'static str,
-    /// React Bits time units per second at Normal motion.
+    /// Phase per second at Normal motion: React Bits time units, or seconds
+    /// for a look with a `period`.
     pub rate: f64,
+    /// The phase after which the picture repeats, or 0 for a look that never
+    /// does. A shader gets the phase inside one period ([`wrapped_phase`]).
+    pub period: f64,
     /// The phase the poster, the thumbnail and the golden frames are rendered
     /// at, and where the animation starts when the background is applied, so
     /// the first frame is the poster.
@@ -62,6 +80,16 @@ pub fn css_id(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => "dither",
         LiveBackgroundId::Ferrofluid => "ferrofluid",
         LiveBackgroundId::GhostFibers => "ghost-fibers",
+        LiveBackgroundId::Veils => "veils",
+        LiveBackgroundId::Smoke => "smoke",
+        LiveBackgroundId::Topography => "topography",
+        LiveBackgroundId::DotField => "dot-field",
+        LiveBackgroundId::PixelValley => "pixel-valley",
+        LiveBackgroundId::RainyWindow => "rainy-window",
+        LiveBackgroundId::Canyon => "canyon",
+        LiveBackgroundId::Frost => "frost",
+        LiveBackgroundId::SeaVilla => "sea-villa",
+        LiveBackgroundId::RobotRoom => "robot-room",
     }
 }
 
@@ -78,14 +106,17 @@ pub fn display_name(id: LiveBackgroundId) -> &'static str {
         LiveBackgroundId::Dither => "Dither",
         LiveBackgroundId::Ferrofluid => "Ferrofluid",
         LiveBackgroundId::GhostFibers => "Ghost Fibers",
+        LiveBackgroundId::Veils => "Veils",
+        LiveBackgroundId::Smoke => "Smoke",
+        LiveBackgroundId::Topography => "Topography",
+        LiveBackgroundId::DotField => "Dot Field",
+        LiveBackgroundId::PixelValley => "Pixel Valley",
+        LiveBackgroundId::RainyWindow => "Rainy Window",
+        LiveBackgroundId::Canyon => "Canyon",
+        LiveBackgroundId::Frost => "Frost",
+        LiveBackgroundId::SeaVilla => "Sea Villa",
+        LiveBackgroundId::RobotRoom => "Robot Room",
     }
-}
-
-/// Soft backgrounds render at most 1080 on their short side and are drawn
-/// up. Line Waves' 1–2 px lines and Dither's per-pixel cells render at full
-/// size.
-pub fn is_soft(id: LiveBackgroundId) -> bool {
-    !matches!(id, LiveBackgroundId::LineWaves | LiveBackgroundId::Dither)
 }
 
 /// Calm runs at half the React Bits speed (plan 190 D5).
@@ -104,7 +135,7 @@ pub fn poster_asset_id(id: LiveBackgroundId, look: &str) -> String {
 
 /// The looks of a background, built on first use.
 pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
-    static CATALOGUE: OnceLock<[Vec<LiveLook>; 10]> = OnceLock::new();
+    static CATALOGUE: OnceLock<[Vec<LiveLook>; ALL_LIVE_BACKGROUNDS.len()]> = OnceLock::new();
     let catalogue = CATALOGUE.get_or_init(|| {
         [
             silk_looks(),
@@ -117,6 +148,16 @@ pub fn looks(id: LiveBackgroundId) -> &'static [LiveLook] {
             dither_looks(),
             ferrofluid_looks(),
             ghost_fibers_looks(),
+            veils_looks(),
+            smoke_looks(),
+            topography_looks(),
+            dot_field_looks(),
+            pixel_valley_looks(),
+            rainy_window_looks(),
+            canyon_looks(),
+            frost_looks(),
+            room_look("daylight", "Daylight"),
+            room_look("neon", "Neon"),
         ]
     });
     let index = ALL_LIVE_BACKGROUNDS
@@ -136,6 +177,17 @@ pub fn look_or_first(id: LiveBackgroundId, look: &str) -> (&'static LiveLook, bo
     }
 }
 
+/// The phase a shader gets: inside one period for a look that repeats, taken
+/// in `f64` before it becomes an `f32`, so motion is as fine after a day as in
+/// the first second.
+pub fn wrapped_phase(look: &LiveLook, phase: f64) -> f64 {
+    if look.period <= 0.0 {
+        return phase;
+    }
+    let wrapped = phase - (phase / look.period).floor() * look.period;
+    if wrapped < look.period { wrapped } else { 0.0 }
+}
+
 /// The sixteen `vec4`s for one pass: `target` is the pass's render target,
 /// `view` the background's full internal size, `phase` the clock and `dim`
 /// the Dim style as 0–0.8.
@@ -148,7 +200,12 @@ pub fn uniforms(
 ) -> Uniforms {
     let pixel_scale = view.0.min(view.1).max(1) as f32 / 1080.0;
     let mut out = [[0.0; 4]; UNIFORM_VEC4_COUNT];
-    out[0] = [target.0 as f32, target.1 as f32, phase as f32, pixel_scale];
+    out[0] = [
+        target.0 as f32,
+        target.1 as f32,
+        wrapped_phase(look, phase) as f32,
+        pixel_scale,
+    ];
     out[1] = [view.0 as f32, view.1 as f32, dim.clamp(0.0, 0.8), 0.0];
     out[2..].copy_from_slice(&look.statics);
     out
@@ -168,7 +225,7 @@ fn linear(color: [f32; 3]) -> [f32; 3] {
 }
 
 /// The exact sRGB transfer, as Dither's `toLinear` (its shader applies the
-/// inverse).
+/// inverse) and the palettes of the looped designs.
 fn srgb_linear(color: [f32; 3]) -> [f32; 3] {
     color.map(|channel| {
         if channel <= 0.04045 {
@@ -254,6 +311,7 @@ fn silk(id: &'static str, name: &'static str, props: Silk) -> LiveLook {
         id,
         name,
         rate: props.speed * 0.1,
+        period: 0.0,
         poster_phase: 3.0,
         statics: pad([
             [props.scale, props.rotation, props.wave, props.ripple],
@@ -318,8 +376,6 @@ struct SideRays {
     tilt_degrees: f32,
     falloff: f32,
     glow: f32,
-    saturation: f32,
-    dust: f32,
 }
 
 const SIDE_RAYS_LOOK: SideRays = SideRays {
@@ -335,8 +391,6 @@ const SIDE_RAYS_LOOK: SideRays = SideRays {
     tilt_degrees: 0.0,
     falloff: 1.6,
     glow: 1.0,
-    saturation: 1.0,
-    dust: 0.0,
 };
 
 fn side_rays(id: &'static str, name: &'static str, props: SideRays) -> LiveLook {
@@ -349,21 +403,21 @@ fn side_rays(id: &'static str, name: &'static str, props: SideRays) -> LiveLook 
         id,
         name,
         rate: props.speed,
+        period: 0.0,
         poster_phase: 15.0,
         statics: pad([
             with(hex(props.ray_color1), props.blend),
             with(hex(props.ray_color2), props.intensity),
             [props.spread, props.density, props.sharpness, props.falloff],
-            [props.glow, props.saturation, props.dust, 1.0],
+            [props.glow, 0.0, 0.0, 1.0],
             [
                 frame[0],
                 frame[1],
                 frame[2],
                 props.tilt_degrees.to_radians(),
             ],
-            // Focus (angle, width, strength) rests at strength 0 without a
-            // pointer; sway is on.
-            [0.0, (props.spread * 0.25).max(0.06), 0.0, 1.0],
+            // Sway is on.
+            [0.0, 0.0, 0.0, 1.0],
             base(0.0),
         ]),
     }
@@ -442,6 +496,7 @@ fn plasma_wave(id: &'static str, name: &'static str, props: PlasmaWave) -> LiveL
         id,
         name,
         rate: props.speed,
+        period: 0.0,
         poster_phase: 6.0,
         statics: pad([
             [
@@ -452,8 +507,8 @@ fn plasma_wave(id: &'static str, name: &'static str, props: PlasmaWave) -> LiveL
             ],
             [props.dir2, props.bend1, props.bend2, props.thickness],
             // Exposure is React Bits' 2.4 × brightness ÷ range (range = 1 on
-            // float targets). Grain changes every frame, so Videorc sets it
-            // to 0 (a stream would spend bits on it).
+            // float targets). Its grain changes every frame, so the port
+            // leaves it out (a stream would spend bits on it).
             [props.core, 2.4 * props.brightness, props.glow, 0.0],
             with(linear(hex(props.color1)), 1.0),
             with(linear(hex(props.color2)), 0.0),
@@ -522,6 +577,7 @@ fn liquid_chrome(id: &'static str, name: &'static str, props: LiquidChrome) -> L
         id,
         name,
         rate: props.speed,
+        period: 0.0,
         poster_phase: 1.2,
         statics: pad([
             [
@@ -624,6 +680,7 @@ fn line_waves(id: &'static str, name: &'static str, props: LineWaves) -> LiveLoo
         name,
         // React Bits advances Line Waves' time at speed × 2.5.
         rate: props.speed * 2.5,
+        period: 0.0,
         poster_phase: 4.5,
         statics: pad([
             [
@@ -719,6 +776,7 @@ fn beams(id: &'static str, name: &'static str, props: Beams) -> LiveLook {
         id,
         name,
         rate: props.speed,
+        period: 0.0,
         poster_phase: 24.0,
         statics: pad([
             // Beam width and wave length in CSS pixels, depth, GGX roughness.
@@ -835,6 +893,7 @@ fn color_bends(id: &'static str, name: &'static str, props: ColorBends) -> LiveL
         id,
         name,
         rate: props.speed,
+        period: 0.0,
         poster_phase: 3.0,
         statics,
     }
@@ -936,6 +995,7 @@ fn dither(id: &'static str, name: &'static str, props: Dither) -> LiveLook {
         // React Bits advances Dither's time by the wall clock; the wave speed
         // is a look constant inside the shader.
         rate: 1.0,
+        period: 0.0,
         poster_phase: 12.0,
         statics,
     }
@@ -1065,6 +1125,7 @@ fn ferrofluid(id: &'static str, name: &'static str, props: Ferrofluid) -> LiveLo
         id,
         name,
         rate: props.speed.max(0.0),
+        period: 0.0,
         poster_phase: 5.0,
         statics: pad([
             [flow[0], flow[1], turbulence, props.magnetism.max(0.0)],
@@ -1333,6 +1394,7 @@ fn ghost_fibers(id: &'static str, name: &'static str, props: GhostFibers) -> Liv
         id,
         name,
         rate: speed,
+        period: 0.0,
         poster_phase: 9.0,
         statics,
     }
@@ -1383,18 +1445,678 @@ fn ghost_fibers_looks() -> Vec<LiveLook> {
     ]
 }
 
+// ---------------------------------------------------------------- The looped designs
+//
+// Veils, Smoke, Topography and Dot Field: one full-screen pass
+// each, one seamless loop, and a palette of up to six stops. `glsl/field_kit.glsl`
+// says what the shared rows hold; each design's file lists its own.
+
+/// `u[10..16]`: the palette's stops. A shorter palette repeats its last one.
+pub const PALETTE_STOPS: usize = 6;
+/// `u[3..10]`: a looped design's own constants.
+const LOOPED_ROWS: usize = STATIC_VEC4_COUNT - PALETTE_STOPS - 1;
+/// One pixel of a 1080-line picture, in short sides of the picture: the unit
+/// of these designs' widths and spacings.
+const LINE_PIXEL: f64 = 1.0 / 1080.0;
+
+/// A place on the palette, 0 to 1, and its colour.
+type Stop = (f32, &'static str);
+
+/// OKLab (Björn Ottosson, <https://bottosson.github.io/posts/oklab/>) of an
+/// sRGB colour. Taken in `f64`, so every platform packs the same bits.
+fn oklab(color: &str) -> [f32; 3] {
+    let [r, g, b] = hex(color).map(|channel| {
+        // The byte behind the `f32`, exactly.
+        let channel = (f64::from(channel) * 255.0).round() / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [
+        (0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s) as f32,
+        (1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s) as f32,
+        (0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s) as f32,
+    ]
+}
+
+/// What every looped look names beside its design's own constants.
+struct Looped {
+    id: &'static str,
+    name: &'static str,
+    /// Seconds of one loop at Normal motion.
+    period: f64,
+    /// The second of the loop the still shows.
+    still: f64,
+    seed: f32,
+    /// `u[2].zw`: which variants of the design the shader draws.
+    variant: [f32; 2],
+    colors: &'static [Stop],
+}
+
+fn looped<const ROWS: usize>(look: Looped, rows: [[f32; 4]; ROWS]) -> LiveLook {
+    const { assert!(ROWS <= LOOPED_ROWS) };
+    let mut statics = [[0.0; 4]; STATIC_VEC4_COUNT];
+    statics[0] = [
+        look.period as f32,
+        look.seed,
+        look.variant[0],
+        look.variant[1],
+    ];
+    statics[1..=ROWS].copy_from_slice(&rows);
+    for (slot, row) in statics[1 + LOOPED_ROWS..].iter_mut().enumerate() {
+        let (at, color) = look.colors[slot.min(look.colors.len() - 1)];
+        *row = with(oklab(color), at);
+    }
+    LiveLook {
+        id: look.id,
+        name: look.name,
+        rate: 1.0,
+        period: look.period,
+        poster_phase: look.still,
+        statics,
+    }
+}
+
+// ---------------------------------------------------------------- Veils
+
+#[derive(Clone, Copy)]
+enum VeilsForm {
+    /// They lie across the picture.
+    Stream = 0,
+    /// They rise from the ground.
+    Flame = 1,
+    /// They turn around a middle.
+    Ring = 2,
+}
+
+struct Veils {
+    form: VeilsForm,
+    /// The brightest place, from the lower left corner.
+    core: [f32; 2],
+    size: f32,
+    count: f32,
+    folds: f32,
+    sharpness: f32,
+}
+
+fn veils(id: &'static str, name: &'static str, colors: &'static [Stop], props: Veils) -> LiveLook {
+    looped(
+        Looped {
+            id,
+            name,
+            period: 24.0,
+            still: 17.0,
+            seed: 0.0,
+            variant: [props.form as i32 as f32, 0.0],
+            colors,
+        },
+        [
+            [props.core[0], props.core[1], props.size, props.count],
+            [props.folds, props.sharpness, 0.0, 0.0],
+        ],
+    )
+}
+
+fn veils_looks() -> Vec<LiveLook> {
+    vec![
+        veils(
+            "cold-veil",
+            "Cold Veil",
+            &[
+                (0.0, "#04040d"),
+                (0.25, "#2c1a96"),
+                (0.5, "#2f6dff"),
+                (0.75, "#6fdcff"),
+                (1.0, "#f8fdff"),
+            ],
+            Veils {
+                form: VeilsForm::Stream,
+                core: [0.68, 0.52],
+                size: 0.85,
+                count: 3.0,
+                folds: 0.6,
+                sharpness: 0.65,
+            },
+        ),
+        veils(
+            "ember",
+            "Ember",
+            &[
+                (0.0, "#070302"),
+                (0.25, "#6a0d0c"),
+                (0.5, "#d8360c"),
+                (0.75, "#ffa33c"),
+                (1.0, "#fff3d0"),
+            ],
+            Veils {
+                form: VeilsForm::Flame,
+                core: [0.72, 0.02],
+                size: 1.0,
+                count: 4.0,
+                folds: 0.55,
+                sharpness: 0.65,
+            },
+        ),
+        veils(
+            "paper",
+            "Paper",
+            &[
+                (0.0, "#f5f1ea"),
+                (0.25, "#f7c9ae"),
+                (0.5, "#f2877c"),
+                (0.75, "#c04a9c"),
+                (1.0, "#43279a"),
+            ],
+            Veils {
+                form: VeilsForm::Ring,
+                core: [1.0, 0.55],
+                size: 1.08,
+                count: 3.0,
+                folds: 0.55,
+                sharpness: 0.85,
+            },
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- Smoke
+
+#[derive(Clone, Copy)]
+enum SmokeOrigin {
+    /// One thread that rises and opens.
+    Thread = 0,
+    /// Sheets on the ground.
+    Ground = 1,
+}
+
+struct Smoke {
+    origin: SmokeOrigin,
+    seed: f32,
+    amount: f32,
+    sheets: f32,
+    curl: f32,
+    rise: f32,
+    softness: f32,
+}
+
+const SMOKE_LOOK: Smoke = Smoke {
+    origin: SmokeOrigin::Thread,
+    seed: 9.0,
+    amount: 0.55,
+    sheets: 3.0,
+    curl: 0.45,
+    rise: 0.95,
+    softness: 0.18,
+};
+
+fn smoke(id: &'static str, name: &'static str, colors: &'static [Stop], props: Smoke) -> LiveLook {
+    looped(
+        Looped {
+            id,
+            name,
+            period: 40.0,
+            still: 12.9,
+            seed: props.seed,
+            variant: [props.origin as i32 as f32, 0.0],
+            colors,
+        },
+        [
+            [props.amount, props.sheets, props.curl, props.rise],
+            [props.softness, 0.0, 0.0, 0.0],
+        ],
+    )
+}
+
+fn smoke_looks() -> Vec<LiveLook> {
+    vec![
+        smoke(
+            "wisps",
+            "Wisps",
+            &[
+                (0.0, "#0b0c0e"),
+                (0.4, "#4d545c"),
+                (0.75, "#a9adb0"),
+                (1.0, "#f3efe6"),
+            ],
+            SMOKE_LOOK,
+        ),
+        smoke(
+            "low-fog",
+            "Low Fog",
+            &[
+                (0.0, "#10161a"),
+                (0.4, "#3f4d54"),
+                (0.75, "#8b989b"),
+                (1.0, "#e4e2d8"),
+            ],
+            Smoke {
+                origin: SmokeOrigin::Ground,
+                seed: 0.0,
+                amount: 0.85,
+                sheets: 4.0,
+                curl: 0.7,
+                rise: 0.55,
+                softness: 0.6,
+            },
+        ),
+        smoke(
+            "incense",
+            "Incense",
+            &[
+                (0.0, "#140d0a"),
+                (0.4, "#5a4034"),
+                (0.75, "#c39a78"),
+                (1.0, "#ffe9cc"),
+            ],
+            Smoke {
+                seed: 4.0,
+                amount: 0.8,
+                sheets: 1.0,
+                curl: 0.75,
+                rise: 1.2,
+                softness: 0.1,
+                ..SMOKE_LOOK
+            },
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- Topography
+
+#[derive(Clone, Copy)]
+enum TopographyDrawing {
+    /// Lines on shaded ground.
+    Map = 0,
+    /// The guides glow.
+    Glow = 1,
+}
+
+struct Topography {
+    drawing: TopographyDrawing,
+    seed: f32,
+    summit: [f32; 2],
+    size: f64,
+    contours: f32,
+    guides: f32,
+    width: f64,
+    relief: f32,
+}
+
+const TOPOGRAPHY_LOOK: Topography = Topography {
+    drawing: TopographyDrawing::Map,
+    seed: 23.0,
+    summit: [0.84, 0.2],
+    size: 440.0,
+    contours: 30.0,
+    guides: 5.0,
+    width: 1.0,
+    relief: 0.4,
+};
+
+fn topography(
+    id: &'static str,
+    name: &'static str,
+    colors: &'static [Stop],
+    props: Topography,
+) -> LiveLook {
+    looped(
+        Looped {
+            id,
+            name,
+            period: 60.0,
+            still: 10.0,
+            seed: props.seed,
+            variant: [props.drawing as i32 as f32, 0.0],
+            colors,
+        },
+        [
+            [
+                props.summit[0],
+                props.summit[1],
+                (props.size * LINE_PIXEL) as f32,
+                props.contours,
+            ],
+            [
+                props.guides,
+                (props.width * LINE_PIXEL) as f32,
+                props.relief,
+                0.0,
+            ],
+        ],
+    )
+}
+
+fn topography_looks() -> Vec<LiveLook> {
+    vec![
+        topography(
+            "night-lines",
+            "Night Lines",
+            &[
+                (0.0, "#080b0f"),
+                (0.3, "#0b151b"),
+                (0.8, "#123440"),
+                (1.0, "#a9e3da"),
+            ],
+            TOPOGRAPHY_LOOK,
+        ),
+        topography(
+            "guide-glow",
+            "Guide Glow",
+            &[
+                (0.0, "#07060c"),
+                (0.35, "#5a2bd6"),
+                (0.7, "#ff4f6d"),
+                (1.0, "#ffb06a"),
+            ],
+            Topography {
+                drawing: TopographyDrawing::Glow,
+                seed: 28.0,
+                summit: [0.76, 0.2],
+                size: 820.0,
+                contours: 24.0,
+                guides: 4.0,
+                width: 1.4,
+                relief: 0.8,
+            },
+        ),
+        topography(
+            "graphite",
+            "Graphite",
+            &[
+                (0.0, "#0a0a0b"),
+                (0.3, "#131416"),
+                (0.8, "#2c2e32"),
+                (1.0, "#b4b7bd"),
+            ],
+            Topography {
+                seed: 31.0,
+                summit: [0.22, 0.72],
+                size: 520.0,
+                contours: 26.0,
+                relief: 0.45,
+                ..TOPOGRAPHY_LOOK
+            },
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- Dot Field
+
+#[derive(Clone, Copy)]
+enum DotFieldWave {
+    /// Long crests that come in from one side.
+    Swell = 0,
+    /// Round hills that swell and sink where they are.
+    Hills = 1,
+    /// Rings that leave the focus.
+    Rings = 2,
+}
+
+#[derive(Clone, Copy)]
+enum DotFieldMark {
+    Dot = 0,
+    Dash = 1,
+}
+
+struct DotField {
+    wave: DotFieldWave,
+    mark: DotFieldMark,
+    seed: f32,
+    spacing: f64,
+    size: f32,
+    height: f32,
+    scale: f32,
+}
+
+const DOT_FIELD_LOOK: DotField = DotField {
+    wave: DotFieldWave::Swell,
+    mark: DotFieldMark::Dot,
+    seed: 0.0,
+    spacing: 10.0,
+    size: 0.64,
+    height: 0.85,
+    scale: 1.15,
+};
+
+/// Where the wave is strongest, from the lower left corner.
+const DOT_FIELD_FOCUS: [f32; 2] = [0.74, 0.46];
+
+fn dot_field(
+    id: &'static str,
+    name: &'static str,
+    colors: &'static [Stop],
+    props: DotField,
+) -> LiveLook {
+    looped(
+        Looped {
+            id,
+            name,
+            period: 24.0,
+            still: 10.0,
+            seed: props.seed,
+            variant: [props.wave as i32 as f32, props.mark as i32 as f32],
+            colors,
+        },
+        [
+            [
+                DOT_FIELD_FOCUS[0],
+                DOT_FIELD_FOCUS[1],
+                (props.spacing * LINE_PIXEL) as f32,
+                props.size,
+            ],
+            [props.height, props.scale, 0.0, 0.0],
+        ],
+    )
+}
+
+fn dot_field_looks() -> Vec<LiveLook> {
+    vec![
+        dot_field(
+            "night-relief",
+            "Night Relief",
+            &[
+                (0.0, "#07080c"),
+                (0.35, "#39415a"),
+                (0.7, "#a9b6d8"),
+                (1.0, "#fff6e6"),
+            ],
+            DOT_FIELD_LOOK,
+        ),
+        dot_field(
+            "reeds",
+            "Reeds",
+            &[
+                (0.0, "#0d0b08"),
+                (0.35, "#4d3a22"),
+                (0.7, "#d99a4a"),
+                (1.0, "#fff0cf"),
+            ],
+            DotField {
+                wave: DotFieldWave::Hills,
+                mark: DotFieldMark::Dash,
+                seed: 3.0,
+                spacing: 15.0,
+                size: 0.66,
+                height: 0.6,
+                scale: 1.1,
+            },
+        ),
+        dot_field(
+            "drum-skin",
+            "Drum Skin",
+            &[
+                (0.0, "#160a2b"),
+                (0.35, "#5a2069"),
+                (0.7, "#ff5f57"),
+                (1.0, "#ffe3a8"),
+            ],
+            DotField {
+                wave: DotFieldWave::Rings,
+                spacing: 14.0,
+                size: 0.82,
+                height: 0.7,
+                scale: 0.55,
+                ..DOT_FIELD_LOOK
+            },
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- Pixel Valley
+
+/// The landscape's colours, in the order of the numbers in
+/// `glsl/pixel_valley.frag`.
+const PIXEL_VALLEY_DUSK: [&str; 34] = [
+    // The sky from the horizon up.
+    "#ffd9a0", "#ffbe8f", "#f59a86", "#d97b8c", "#a8659a", "#71559a", "#4a4585",
+    // A star, the sun and the ring around it.
+    "#ffeeda", "#fff0c4", "#ffe3ae", // A cloud, its top and its foot.
+    "#ee9f9c", "#ffd2b0", "#c7749a",
+    // The mountains and their snow, the ridge and the hill with their edges.
+    "#8a5a95", "#f1b2a6", "#5d4681", "#7a5590", "#3a3a69", "#4d4a7d",
+    // The far pines, the near ones, their lit side and their trunks.
+    "#2c3560", "#182544", "#2f4a63", "#1a1a33",
+    // The lake near and far, the sun and the glints on it, the far shore.
+    "#38467c", "#b9708f", "#ffe0ab", "#e39a9c", "#f7c4a4",
+    // The near bank and its edge.
+    "#141d38", "#2a3f5a", // The cabin: wall, roof and its two windows.
+    "#3b2340", "#5a2f4c", "#ffd27a", "#ffc062",
+];
+
+/// An sRGB colour as one number (0xffd9a0), which an `f32` holds exactly.
+fn color_number(color: &str) -> f32 {
+    hex(color).iter().fold(0.0, |number, channel| {
+        number * 256.0 + (channel * 255.0).round()
+    })
+}
+
+fn pixel_valley_looks() -> Vec<LiveLook> {
+    let period = 20.0;
+    let mut statics = [[0.0; 4]; STATIC_VEC4_COUNT];
+    statics[0][0] = period as f32;
+    for (index, color) in PIXEL_VALLEY_DUSK.iter().enumerate() {
+        statics[1 + index / 4][index % 4] = color_number(color);
+    }
+    vec![LiveLook {
+        id: "dusk",
+        name: "Dusk",
+        rate: 1.0,
+        period,
+        poster_phase: 19.0,
+        statics,
+    }]
+}
+
+// ---------------------------------------------------------------- Rainy Window
+
+fn rainy_window_looks() -> Vec<LiveLook> {
+    let period = 16.0;
+    let light = |color: &str, strength: f32, w: f32| {
+        with(srgb_linear(hex(color)).map(|channel| channel * strength), w)
+    };
+    vec![LiveLook {
+        id: "evening",
+        name: "Evening",
+        rate: 1.0,
+        period,
+        poster_phase: 4.0,
+        statics: pad([
+            [period as f32, 0.0, 0.0, 0.0],
+            light("#0e1826", 1.0, 0.0),
+            light("#3a5d7c", 1.0, 0.0),
+            light("#f0a052", 0.62, 0.0),
+            light("#3f9a9a", 0.42, 0.0),
+            light("#6a8194", 1.0, 0.26),
+            light("#e6f0f7", 1.0, 0.0),
+            light("#ffd6a0", 0.88, 0.0),
+        ]),
+    }]
+}
+
+// ---------------------------------------------------------------- Canyon
+
+fn canyon_looks() -> Vec<LiveLook> {
+    vec![looped(
+        Looped {
+            id: "sandstone",
+            name: "Sandstone",
+            period: 48.0,
+            still: 6.0,
+            seed: 0.0,
+            variant: [0.0; 2],
+            colors: &[
+                (0.0, "#f0d9b8"),
+                (0.35, "#efb594"),
+                (0.7, "#a9bfe8"),
+                (1.0, "#fff0d8"),
+            ],
+        },
+        // Where the way leads, how long it is until it repeats, and the haze.
+        // The size of the map the light is worked out in.
+        [
+            [0.40, 0.36, 7.0, 0.10],
+            [CANYON_LIGHT.0 as f32, CANYON_LIGHT.1 as f32, 0.0, 0.0],
+        ],
+    )]
+}
+
+// ---------------------------------------------------------------- Frost
+
+fn frost_looks() -> Vec<LiveLook> {
+    vec![looped(
+        Looped {
+            id: "blue-ice",
+            name: "Blue Ice",
+            period: 40.0,
+            still: 7.6,
+            seed: 2.0,
+            variant: [0.0; 2],
+            colors: &[
+                (0.0, "#e6e1d6"),
+                (0.3, "#f3efe6"),
+                (0.7, "#16202c"),
+                (0.85, "#5a86a8"),
+                (1.0, "#2a2230"),
+            ],
+        },
+        // Where the two drops fall; their size, strength, uneven edge and softness.
+        [[0.88, 0.68, 0.60, 0.04], [0.18, 0.15, 0.5, 0.12]],
+    )]
+}
+
+// ------------------------------------------------- Sea Villa and Robot Room
+
+/// A room's phase is its seconds; its places and lights come from its files
+/// (`room.rs`), so the look carries no numbers.
+fn room_look(id: &'static str, name: &'static str) -> Vec<LiveLook> {
+    vec![LiveLook {
+        id,
+        name,
+        rate: 1.0,
+        period: 0.0,
+        poster_phase: 0.0,
+        statics: [[0.0; 4]; STATIC_VEC4_COUNT],
+    }]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_background_has_three_looks_with_unique_ids() {
+    fn every_background_has_looks_with_unique_ids() {
         for id in ALL_LIVE_BACKGROUNDS {
             let all = looks(id);
-            assert_eq!(all.len(), 3, "{id:?}");
+            assert!(!all.is_empty(), "{id:?}");
             let mut ids: Vec<_> = all.iter().map(|look| look.id).collect();
+            ids.sort_unstable();
             ids.dedup();
-            assert_eq!(ids.len(), 3, "{id:?}");
+            assert_eq!(ids.len(), all.len(), "{id:?}");
             assert!(all.iter().all(|look| look.rate > 0.0));
         }
     }
@@ -1569,5 +2291,75 @@ mod tests {
         let ember = &looks(LiveBackgroundId::Beams)[2];
         assert!((ember.statics[3][0] - (0xff as f32 / 255.0).powf(2.2)).abs() < 1e-6);
         assert!((ember.statics[3][1] - (0x8a as f32 / 255.0).powf(2.2)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_looped_look_repeats_and_keeps_its_fine_steps_after_a_day() {
+        for id in [
+            LiveBackgroundId::Veils,
+            LiveBackgroundId::Smoke,
+            LiveBackgroundId::Topography,
+            LiveBackgroundId::DotField,
+            LiveBackgroundId::PixelValley,
+            LiveBackgroundId::RainyWindow,
+            LiveBackgroundId::Canyon,
+            LiveBackgroundId::Frost,
+        ] {
+            for look in looks(id) {
+                assert_eq!(look.rate, 1.0, "{id:?} {}: seconds", look.id);
+                assert!(look.poster_phase > 0.0 && look.poster_phase < look.period);
+                assert_eq!(f64::from(look.statics[0][0]), look.period);
+                let size = (1920, 1080);
+                let at = |phase: f64| uniforms(look, size, size, phase, 0.0);
+                assert_eq!(at(look.period), at(0.0), "{id:?} {}", look.id);
+                assert_eq!(at(look.period * 7.0 + 3.0), at(3.0));
+                // Calm at 60 fps after a day: every frame still moves, by an even step.
+                let day = look.poster_phase + 86_400.0 * 0.5;
+                for frame in 0..600 {
+                    let now = wrapped_phase(look, day + f64::from(frame) / 120.0);
+                    let next = wrapped_phase(look, day + f64::from(frame + 1) / 120.0);
+                    if next < now {
+                        continue;
+                    }
+                    let step = next as f32 - now as f32;
+                    assert!((step - 1.0 / 120.0).abs() < 1e-4, "{step}");
+                }
+            }
+        }
+        // A look without a period gets its phase as it is.
+        let satin = &looks(LiveBackgroundId::Silk)[0];
+        assert_eq!(satin.period, 0.0);
+        assert_eq!(wrapped_phase(satin, 12_345.5), 12_345.5);
+    }
+
+    #[test]
+    fn looped_palettes_run_from_0_to_1_and_repeat_their_last_stop() {
+        for id in &ALL_LIVE_BACKGROUNDS[10..14] {
+            for look in looks(*id) {
+                let stops = &look.statics[1 + LOOPED_ROWS..];
+                assert_eq!(stops.len(), PALETTE_STOPS);
+                assert_eq!((stops[0][3], stops[5][3]), (0.0, 1.0), "{}", look.id);
+                assert!(stops.windows(2).all(|pair| pair[0][3] <= pair[1][3]));
+            }
+        }
+        // White is lightness 1 with no colour.
+        let white = oklab("#ffffff");
+        assert!((white[0] - 1.0).abs() < 1e-6);
+        assert!(white[1].abs() < 1e-6 && white[2].abs() < 1e-6);
+        // Red's known values.
+        let red = oklab("#ff0000");
+        assert!((red[0] - 0.62796).abs() < 1e-4, "{red:?}");
+        assert!((red[1] - 0.22486).abs() < 1e-4, "{red:?}");
+        assert!((red[2] - 0.12585).abs() < 1e-4, "{red:?}");
+    }
+
+    #[test]
+    fn pixel_valleys_colours_travel_as_whole_numbers() {
+        let look = &looks(LiveBackgroundId::PixelValley)[0];
+        assert_eq!(look.statics[1][0], 0xffd9a0 as f32);
+        assert_eq!(look.statics[9][1], 0xffc062 as f32);
+        let numbers = look.statics[1..].iter().flatten();
+        assert_eq!(numbers.clone().filter(|number| **number > 0.0).count(), 34);
+        assert!(numbers.clone().all(|number| number.fract() == 0.0));
     }
 }

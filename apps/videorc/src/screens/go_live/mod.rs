@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, Entity, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div, prelude::*,
-    px,
+    Context, Entity, FocusHandle, Focusable, KeyDownEvent, ScrollHandle, SharedString, Window, div,
+    prelude::*, px,
 };
 use gpui_base::actions::Confirm;
 use gpui_base::input::InputEvent;
@@ -143,6 +143,8 @@ pub struct GoLiveDialog {
     /// The dialog's own focus when there is no title to take it (no
     /// destination on, a partial setup): its keys work before any click.
     body_focus: FocusHandle,
+    /// The dialog's body, which follows the description's caret.
+    body_scroll: ScrollHandle,
 }
 
 impl GoLiveDialog {
@@ -211,6 +213,7 @@ impl GoLiveDialog {
             srt_dialog: DialogHandle::new(false),
             srt_detail: None,
             body_focus: cx.focus_handle(),
+            body_scroll: ScrollHandle::new(),
         };
         panel.rebuild(cx);
         panel
@@ -494,6 +497,7 @@ impl GoLiveDialog {
         description.update(cx, |input, cx| {
             input.set_value(draft.description.clone(), window, cx)
         });
+        self.body_scroll.set_offset(gpui::point(px(0.), px(0.)));
         // Electron's dialog opens with the title focused (`titleRef`, its
         // initial focus). An empty title says so only after a blur or a
         // press (audit U3).
@@ -1137,6 +1141,7 @@ impl Render for GoLiveDialog {
                                     ),
                                     description,
                                     description_error: self.description_issue.clone(),
+                                    page: &self.body_scroll,
                                     privacy: self.instant_youtube,
                                     disabled: fields_disabled,
                                 },
@@ -1476,6 +1481,8 @@ impl Render for GoLiveDialog {
         let owner = entity.downgrade();
         let dialog = Dialog::new("go-live-dialog", &self.dialog, copy::GO_LIVE)
             .size(DialogSize::Xl)
+            .scroll_handle(&self.body_scroll)
+            .hold_top()
             .description(copy::GO_LIVE_DESCRIPTION)
             // No × while Go Live prepares or starts: a close then is ignored.
             .close_button(!pending)

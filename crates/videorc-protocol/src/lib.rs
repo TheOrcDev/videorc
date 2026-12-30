@@ -11,6 +11,7 @@
 //! the desktop mirrors in `apps/desktop/src/shared/` and the fixtures under
 //! `protocol-fixtures/`.
 
+pub mod ai_keys;
 pub mod backend_proof;
 pub mod buddy_pet;
 pub mod camera_timing;
@@ -432,8 +433,20 @@ pub enum DeviceStatus {
     PermissionRequired,
 }
 
+/// `session.start.ready` params.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionStartReadyParams {
+    /// Somebody pressed Record or Go Live and this start is waiting: a
+    /// performance check that runs is asked to end. Without it the question
+    /// only reads.
+    #[serde(default)]
+    pub start_pressed: bool,
+}
+
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session to end, and what to say if it never does.
+/// last session to end (or, for a press, the performance check), and what to
+/// say if it never does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStartReadiness {
@@ -1140,8 +1153,8 @@ pub struct EffectiveSceneBackground {
 
 pub const DEFAULT_BACKGROUND_VISIBILITY_PERCENT: f64 = 20.0;
 
-/// The ten live backgrounds, from React Bits: five from plan 190 and five
-/// more from plan 194.
+/// The live backgrounds. The first ten are from React Bits: five from plan
+/// 190 and five more from plan 194.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum LiveBackgroundId {
@@ -1155,6 +1168,16 @@ pub enum LiveBackgroundId {
     Dither,
     Ferrofluid,
     GhostFibers,
+    Veils,
+    Smoke,
+    Topography,
+    DotField,
+    PixelValley,
+    RainyWindow,
+    Canyon,
+    Frost,
+    SeaVilla,
+    RobotRoom,
 }
 
 /// Calm runs at half the React Bits speed, Normal at the React Bits speed.

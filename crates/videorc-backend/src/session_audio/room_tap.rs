@@ -293,6 +293,7 @@ mod tests {
     fn frame(epoch: Instant, index: u64, value: f32) -> AudioFrame {
         AudioFrame {
             timestamp_micros: index * 10000,
+            captured_within: None,
             captured_at: epoch + Duration::from_millis((index + 1) * 10),
             sample_rate: 48000,
             channels: 2,

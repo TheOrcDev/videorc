@@ -243,7 +243,7 @@ pub struct LibraryView {
     pub official: Vec<Card>,
     /// None when signed out or not loaded (the group shows its line).
     pub mine: Option<Vec<Card>>,
-    /// The account's choice, picked on videorc.com, that sync would not apply.
+    /// The account's choice, picked elsewhere, that sync would not apply.
     pub picked_elsewhere: Option<(String, String)>,
     pub syncing: bool,
     pub busy: bool,

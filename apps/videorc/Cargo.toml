@@ -101,8 +101,21 @@ x11rb = { version = "0.13", features = ["randr", "screensaver", "shape"] }
 # The ring light's Wayland probe: layer shell present, output names (plan
 # 263 R6). The version the preview's crate already uses.
 wayland-client = "0.31"
+# Encrypted Secret Service sessions (plan 285 S2, dh-ietf1024-sha256-aes128-cbc-pkcs7).
+# Every version matches a crate already pinned in Cargo.lock.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+getrandom = "0.4"
+hkdf = "0.12"
+num-bigint = "0.4"
+sha2 = "0.10"
+zeroize = "1.8"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# A person's AI keys in the keychain that asks for no password (plan 285 S3).
+# Both versions are already pinned in Cargo.lock.
+security-framework = { version = "3.7", default-features = false, features = ["OSX_10_15"] }
+zeroize = "1.8"
 # The smoke driver asks its own window's view for its accessibility children,
 # as VoiceOver does first, so GPUI builds the tree in a smoke run (L6).
 # AppKit and IOKit, as spike S0.7 proved them under GPUI 0.3.14 (S2.6a).

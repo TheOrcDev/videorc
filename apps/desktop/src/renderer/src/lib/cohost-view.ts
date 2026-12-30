@@ -144,7 +144,8 @@ const REASON_LABELS: Record<CohostReason, string> = {
   'quota-exhausted': 'daily AI allowance used up',
   'server-unconfigured': 'Videorc AI is unavailable',
   network: 'no connection',
-  'gateway-error': 'Videorc AI error'
+  'gateway-error': 'Videorc AI error',
+  'own-key': "your own AI key can't answer"
 }
 
 export function cohostReasonLabel(reason: CohostReason | null): string | null {

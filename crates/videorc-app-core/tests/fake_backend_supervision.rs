@@ -59,7 +59,9 @@ case "$1" in
   crash-once)
     if [ ! -e "$FAKE_STATE/crashed" ]; then
       : > "$FAKE_STATE/crashed"
-      sleep 0.3
+      # The test says when: a fixed time is over before a busy machine has
+      # recorded this generation and called it ready.
+      while [ ! -e "$FAKE_STATE/crash-now" ]; do sleep 0.05; done
       exit 3
     fi
     ;;
@@ -110,10 +112,12 @@ const WRAPPER: &str = r#"#!/bin/sh
 exit $?
 "#;
 
-/// A wrapper that dies on its own while its backend keeps running.
+/// A wrapper that dies on its own while its backend keeps running, once, when
+/// the test says so.
 const WRAPPER_DIES: &str = r#"#!/bin/sh
 /bin/sh "$FAKE_DIR/backend.sh" "$@" &
-sleep 1
+while [ ! -e "$FAKE_STATE/wrapper-exits" ]; do sleep 0.05; done
+rm "$FAKE_STATE/wrapper-exits"
 exit 4
 "#;
 
@@ -618,6 +622,8 @@ async fn a_crash_restarts_and_clears_the_dead_generation_from_the_ledger() {
         .await
         .unwrap();
     let first_pids = fake.ledger_pids();
+    assert!(first_pids.contains(&first.pid), "{first_pids:?}");
+    std::fs::write(fake.dir.path().join("crash-now"), b"").unwrap();
     let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the restart", |s| {
         matches!(s, BackendState::Restarting { .. })
     })
@@ -665,6 +671,7 @@ async fn a_backend_that_outlives_its_wrapper_is_killed_exactly() {
     assert_eq!(owned.len(), 2, "{owned:?}");
     // The wrapper exits with 4; the backend behind it is still running until
     // the supervisor kills it by its recorded identity.
+    std::fs::write(fake.dir.path().join("wrapper-exits"), b"").unwrap();
     let restarting = wait_for_state(&supervisor, Duration::from_secs(10), "the restart", |s| {
         matches!(s, BackendState::Restarting { .. })
     })

@@ -31,6 +31,7 @@ import {
   LIVE_BACKGROUND_MOTION_OPTIONS,
   LIVE_BACKGROUND_OFFERED,
   liveBackgroundEntry,
+  liveBackgroundHasMotion,
   liveBackgroundLook,
   liveBackgroundStillLine,
   liveBackgroundThumbnail
@@ -220,38 +221,43 @@ export function LiveBackgroundStylePopover({
         <TooltipContent>Adjust style</TooltipContent>
       </Tooltip>
       <PopoverContent align="end" className="w-80" data-videorc-live-background-style={id}>
-        <Field className="gap-1.5">
-          <FieldLabel>Look</FieldLabel>
-          <Select
-            items={looks.map((entry) => ({ value: entry.id, label: entry.name }))}
-            value={look.id}
-            onValueChange={(next) => {
-              if (next !== null) onChange({ look: next })
-            }}
-          >
-            <SelectTrigger className="w-full">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {looks.map((entry) => (
-                  <SelectItem key={entry.id} value={entry.id}>
-                    {entry.name}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        </Field>
-        <Field className="gap-1.5">
-          <FieldLabel>Motion</FieldLabel>
-          <SegmentedControl
-            className="w-full"
-            options={LIVE_BACKGROUND_MOTION_OPTIONS}
-            value={settings.motion}
-            onValueChange={(motion) => onChange({ motion })}
-          />
-        </Field>
+        {/* A single look leaves nothing to choose. */}
+        {looks.length > 1 && (
+          <Field className="gap-1.5">
+            <FieldLabel>Look</FieldLabel>
+            <Select
+              items={looks.map((entry) => ({ value: entry.id, label: entry.name }))}
+              value={look.id}
+              onValueChange={(next) => {
+                if (next !== null) onChange({ look: next })
+              }}
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectGroup>
+                  {looks.map((entry) => (
+                    <SelectItem key={entry.id} value={entry.id}>
+                      {entry.name}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          </Field>
+        )}
+        {liveBackgroundHasMotion(id) && (
+          <Field className="gap-1.5">
+            <FieldLabel>Motion</FieldLabel>
+            <SegmentedControl
+              className="w-full"
+              options={LIVE_BACKGROUND_MOTION_OPTIONS}
+              value={settings.motion}
+              onValueChange={(motion) => onChange({ motion })}
+            />
+          </Field>
+        )}
         {LIVE_STYLE_FIELDS.map((field) => (
           <PowerSlider
             key={field.key}

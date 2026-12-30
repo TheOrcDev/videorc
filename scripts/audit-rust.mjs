@@ -73,7 +73,57 @@ export const acceptedUnmaintainedAdvisories = [
   }
 ]
 
-export function rustAuditCommands({ databasePath, databaseExists }) {
+// Real vulnerabilities we accept for a while, each with a reason and a last day.
+// After that day the entry no longer counts and the audit is red again, so an
+// exception can't outlive its review.
+export const acceptedVulnerabilities = [
+  // Another program of the same user on a Linux desktop can send our app one
+  // D-Bus message that cuts it off from the desktop's services (choosing a
+  // screen, shortcuts, the keyring) until it is restarted; it can read nothing,
+  // change nothing and run nothing. zbus is built into the Linux app only.
+  // Fixed in zbus 6.9.0. Remove this once no zbus below that is left.
+  {
+    id: 'RUSTSEC-2026-0724',
+    crate: 'zbus',
+    via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
+    reviewed: '2026-12-27',
+    until: '2027-01-31'
+  },
+  // Same-user local session-bus DoS on Linux only (memory amplification, bus
+  // disconnect on invalid messages, or Structure conversion panic); zero
+  // macOS or Windows impact and no confidentiality or integrity impact.
+  // Patched in zbus 5.19.2 and 6.10.0 (published 2026-12-29, still soaking
+  // before the Cargo.lock bump in PR #3590). Remove once updated.
+  {
+    id: 'RUSTSEC-2026-0740',
+    crate: 'zbus',
+    via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
+    reviewed: '2026-12-30',
+    until: '2027-01-31'
+  },
+  // Same-user local session-bus DoS on Linux only (Value signature memory
+  // amplification or Structure conversion panic); zero macOS or Windows impact
+  // and no confidentiality or integrity impact. Patched in zvariant 5.15.2
+  // (published 2026-12-29, still soaking before the Cargo.lock bump in
+  // PR #3590). Remove once updated.
+  {
+    id: 'RUSTSEC-2026-0741',
+    crate: 'zvariant',
+    via: 'zvariant 5.15.0 (zbus 5, oo7 0.6, atspi-common 0.13, accesskit_atspi_common 0.19)',
+    reviewed: '2026-12-30',
+    until: '2027-01-31'
+  }
+]
+
+/** The advisories the audit leaves out on `today` (YYYY-MM-DD, UTC). */
+export function ignoredAdvisories(today = new Date().toISOString().slice(0, 10)) {
+  return [
+    ...acceptedUnmaintainedAdvisories,
+    ...acceptedVulnerabilities.filter(({ until }) => today <= until)
+  ].map(({ id }) => id)
+}
+
+export function rustAuditCommands({ databasePath, databaseExists, today }) {
   const refresh = databaseExists
     ? ['git', ['-C', databasePath, 'pull', '--ff-only', '--quiet']]
     : ['git', ['clone', '--quiet', advisoryDatabaseUrl, databasePath]]
@@ -91,7 +141,7 @@ export function rustAuditCommands({ databasePath, databaseExists }) {
         '--no-fetch',
         '--deny',
         'warnings',
-        ...acceptedUnmaintainedAdvisories.flatMap(({ id }) => ['--ignore', id])
+        ...ignoredAdvisories(today).flatMap((id) => ['--ignore', id])
       ]
     ]
   ]

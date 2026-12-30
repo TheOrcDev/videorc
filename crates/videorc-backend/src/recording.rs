@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -482,23 +481,6 @@ async fn prewarm_noise_reduction() -> Result<()> {
     Ok(())
 }
 
-/// What a session does when the capture worker cannot open its microphone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkerMicrophoneFallback {
-    /// Keep the resolved Windows DirectShow input; FFmpeg opens it directly
-    /// as it did before the worker existed. Live replacement is unavailable.
-    DirectDshow,
-    /// Keep the resolved Linux Pulse input, FFmpeg opening it directly as it
-    /// did before Linux microphones joined the session audio bus (release
-    /// test 147, plan 0001). The soundboard can't reach such a session.
-    DirectPulse,
-    /// Record silence: no Windows input to fall back to, or the device is
-    /// not in the DirectShow inventory or the Pulse source list (unplugged),
-    /// so a direct input would fail too or, on Linux, fall back to another
-    /// microphone (retest 154, C4).
-    Silence,
-}
-
 /// Opts a Linux session back into FFmpeg's direct Pulse microphone input,
 /// the path before release test 147 plan 0001 (sounds can't reach it).
 const LINUX_MICROPHONE_DIRECT_ENV: &str = "VIDEORC_LINUX_MICROPHONE_DIRECT";
@@ -522,21 +504,24 @@ fn linux_pulse_worker_device(
     }
 }
 
-fn worker_microphone_fallback(
-    resolved: Option<&MicrophoneInput>,
-    error: &anyhow::Error,
-) -> WorkerMicrophoneFallback {
+/// Whether the backup capture may try a microphone the capture worker could not
+/// open. Not one that is missing from the DirectShow inventory or the Pulse
+/// source list (unplugged): it would fail too or, on Linux, take another
+/// microphone (retest 154, C4). The session records silence then.
+fn backup_microphone_applies(resolved: Option<&MicrophoneInput>, error: &anyhow::Error) -> bool {
     let device_missing = crate::audio_capture_adapter::worker_start_failure_kind(error)
         == Some(crate::audio_capture_adapter::WorkerStartFailureKind::DeviceNotInInventory);
-    match resolved {
-        Some(MicrophoneInput::WindowsDshow { .. }) if !device_missing => {
-            WorkerMicrophoneFallback::DirectDshow
-        }
-        Some(MicrophoneInput::LinuxPulse { .. }) if !device_missing => {
-            WorkerMicrophoneFallback::DirectPulse
-        }
-        _ => WorkerMicrophoneFallback::Silence,
-    }
+    !device_missing
+        && matches!(
+            resolved,
+            Some(MicrophoneInput::WindowsDshow { .. } | MicrophoneInput::LinuxPulse { .. })
+        )
+}
+
+/// Whether a running session can take another microphone. A backup capture
+/// can't be replaced: the worker that would open the next one has just failed.
+fn microphone_replaceable(on_the_mix: bool, backup: bool, platform_can: bool) -> bool {
+    on_the_mix && !backup && platform_can
 }
 
 /// Retest 154 (C4): FFmpeg's direct Pulse input is pinned to its source like
@@ -549,15 +534,7 @@ fn pin_direct_pulse_microphone(command: &mut Command, microphone: Option<&Microp
 
 fn worker_microphone_fallback_message(reason: &str) -> String {
     format!(
-        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it ({reason}), so Videorc is recording it directly."
-    )
-}
-
-/// Release test 147, plan 0001: the direct Pulse input bypasses the session
-/// audio bus, so the soundboard can't reach this session; say so.
-fn linux_direct_microphone_message(reason: &str) -> String {
-    format!(
-        "The microphone is live, but soundboard sounds can't reach this recording or stream: Videorc couldn't put the microphone on its audio mix ({reason}), so it is recording it directly."
+        "The microphone is live, but it can't be changed until this session ends. The capture worker could not open it ({reason}), so Videorc opened it another way."
     )
 }
 
@@ -1987,6 +1964,21 @@ const fn defers_ffmpeg_output_startup_proof(output: EncoderBridgeVideoOutput) ->
     }
 }
 
+/// W259: whether a start gives a slow FFmpeg more time to open its pipes.
+/// Windows only, where a busy computer was seen to need more than 5 s. Not
+/// with separate files: their members set the take's clock before they open
+/// their pipes, so a long wait would cost the take its first seconds. Not for
+/// Clips or the performance check either, which nobody waits for and which
+/// would hold up a Record.
+const fn start_waits_for_slow_ffmpeg(
+    windows: bool,
+    separate_files: bool,
+    replay_only: bool,
+    performance_check: bool,
+) -> bool {
+    windows && !separate_files && !replay_only && !performance_check
+}
+
 /// `deadline` is absolute from `started_at` (the process spawn); see
 /// [`ffmpeg_output_startup_deadline`] for its value per input topology.
 async fn wait_for_ffmpeg_output_startup(
@@ -2699,7 +2691,7 @@ pub struct ActiveRecording {
     /// Signals the process monitor at the exact user-stop edge. The monitor
     /// orders this against FFmpeg exit readiness before it touches the shared
     /// recording slot, so a late Stop cannot legitimize an earlier clean exit.
-    stop_intent_sender: Option<oneshot::Sender<()>>,
+    stop_intent_sender: Option<oneshot::Sender<StopIntent>>,
     /// Renderer/status hint only. Successful finalization uses the ordered
     /// monitor result above rather than sampling this flag after process exit.
     pub stop_requested: bool,
@@ -3752,6 +3744,36 @@ pub(crate) async fn windows_d3d11_preview_monitor(
 pub async fn active_session_accepts_banners(state: &AppState) -> Option<bool> {
     let recording = state.recording.lock().await;
     recording.as_ref().map(ActiveRecording::accepts_banners)
+}
+
+/// Do `job` on a thread of its own while nothing is recorded or streamed,
+/// here or through a talk show's room; `None` otherwise, and then `job` is
+/// never begun. A session that starts or stops holds the fence, for minutes
+/// when a long file is written, so this gives up after a second: the command
+/// that asked has a deadline. One that wants to start meanwhile waits for
+/// `job`, which keeps the fence even when nobody waits for its answer. The
+/// Clips ring alone is none.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) async fn while_nothing_records<T: Send + 'static>(
+    state: &AppState,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let fence = state.session_start_publication_fence.clone();
+    let no_start = tokio::time::timeout(Duration::from_secs(1), fence.lock_owned())
+        .await
+        .ok()?;
+    let runs = {
+        let recording = state.recording.lock().await;
+        recording.as_ref().is_some_and(|active| !active.replay_only)
+    };
+    if runs || state.process_shutdown_requested() || crate::cloud_talk_show_open(state) {
+        return None;
+    }
+    let done = tokio::task::spawn_blocking(move || {
+        let _no_start = no_start;
+        job()
+    });
+    Some(done.await)
 }
 
 /// Plan 232 D9: `Some(accepts)` for the recording or livestream that runs,
@@ -4936,7 +4958,8 @@ async fn suspend_preview_compositor_then_reset_session_diagnostics(
 }
 
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
-    if !params.purpose.is_performance_check() {
+    let performance_check = params.purpose.is_performance_check();
+    if !performance_check {
         // The user's Record always wins over a background benchmark.
         crate::performance_check::yield_to_capture(&state).await;
     }
@@ -4975,6 +4998,11 @@ pub async fn start_session(state: AppState, params: StartSessionParams) -> Resul
     let snapshot = timeline.snapshot(outcome);
     let summary = timeline.summary_line(outcome);
     let publish_state = state.clone();
+    // Every session the user's app starts, the Replay buffer's own included;
+    // a check's rungs share the line the check logged.
+    if result.is_ok() && !performance_check {
+        crate::performance_check::log_machine_power(&state, "session start");
+    }
     tokio::spawn(async move {
         publish_recording_timeline(
             &publish_state,
@@ -5709,10 +5737,9 @@ async fn start_session_with_timeline(
         let _ = crate::fifo::cleanup(&prepared.fifo_path);
     }
     // Capture-only workers own replaceable device inputs; the encoder reads
-    // one persistent PCM track. Older Windows development bundles keep their
-    // initial DirectShow path until the separately verified worker is present.
-    // When the worker cannot start, a present Windows microphone keeps that
-    // direct input instead of turning into silence (plan 065, A3).
+    // one persistent PCM track. When the worker cannot start, or a Windows
+    // bundle has none, a plain capture opens the microphone instead of turning
+    // into silence (plan 065, A3), on the same mix.
     let resolved_microphone = capture.microphone.clone();
     let mut worker_fallback_reason: Option<String> = None;
     let worker_device = match capture.microphone.as_ref() {
@@ -5722,11 +5749,7 @@ async fn start_session_with_timeline(
         Some(MicrophoneInput::AvFoundation { index }) => {
             Some(format!("microphone:avfoundation:{index}"))
         }
-        Some(MicrophoneInput::WindowsDshow { .. })
-            if crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file() =>
-        {
-            params.sources.microphone_id.clone()
-        }
+        Some(MicrophoneInput::WindowsDshow { .. }) => params.sources.microphone_id.clone(),
         microphone @ Some(MicrophoneInput::LinuxPulse { .. }) => linux_pulse_worker_device(
             microphone,
             params.sources.microphone_id.as_ref(),
@@ -5751,11 +5774,52 @@ async fn start_session_with_timeline(
                 );
                 return Ok(carried);
             }
-            crate::session_audio::prepare_initial_adapter(id, ffmpeg_path.clone()).await
+            let worker_missing =
+                matches!(
+                    resolved_microphone,
+                    Some(MicrophoneInput::WindowsDshow { .. })
+                ) && !crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file();
+            let worker = if worker_missing {
+                Err(anyhow::anyhow!("its program is missing"))
+            } else {
+                crate::session_audio::prepare_initial_adapter(id.clone(), ffmpeg_path.clone()).await
+            };
+            let error = match worker {
+                Err(error) if backup_microphone_applies(resolved_microphone.as_ref(), &error) => {
+                    error
+                }
+                other => return other,
+            };
+            let reason = format!("{error:#}");
+            state.emit_log(
+                "warn",
+                format!("Capture-worker microphone falls back to the backup capture: {reason}"),
+            );
+            let backup = crate::session_audio::prepare_initial_backup(
+                id,
+                ffmpeg_path.clone(),
+                &error,
+                Duration::from_millis(timeline.elapsed_ms()),
+            )
+            .await
+            .map_err(|backup| {
+                anyhow::anyhow!("{reason} The backup capture could not open it either: {backup:#}")
+            })?;
+            worker_fallback_reason = Some(reason);
+            Ok(backup)
         }
         .await;
         match prepared {
             Ok(source) => {
+                if let Some(reason) = worker_fallback_reason.as_deref() {
+                    let _ = emit_health_event(
+                        &state,
+                        Some(&session_id),
+                        HealthLevel::Warn,
+                        WORKER_MICROPHONE_FALLBACK_CODE,
+                        &worker_microphone_fallback_message(reason),
+                    );
+                }
                 capture.microphone = Some(MicrophoneInput::SessionPcm {
                     fifo_path: path.clone(),
                 });
@@ -5766,74 +5830,36 @@ async fn start_session_with_timeline(
             }
             Err(error) => {
                 let _ = crate::fifo::cleanup(&path);
-                match worker_microphone_fallback(resolved_microphone.as_ref(), &error) {
-                    WorkerMicrophoneFallback::DirectDshow => {
-                        capture.microphone = resolved_microphone.clone();
-                        let reason = format!("{error:#}");
-                        state.emit_log(
-                            "warn",
-                            format!("Capture-worker microphone fell back to DirectShow: {reason}"),
-                        );
-                        let _ = emit_health_event(
-                            &state,
-                            Some(&session_id),
-                            HealthLevel::Warn,
-                            WORKER_MICROPHONE_FALLBACK_CODE,
-                            &worker_microphone_fallback_message(&reason),
-                        );
-                        worker_fallback_reason = Some(reason);
+                capture.microphone = None;
+                state.emit_log(
+                    "warn",
+                    format!("Capture-worker microphone unavailable: {error:#}"),
+                );
+                // Retest 154 (C4): an unplugged Linux mic says so
+                // in the "Going on without a microphone" toast.
+                let message = match &resolved_microphone {
+                    Some(MicrophoneInput::LinuxPulse { source_name })
+                        if crate::audio_capture_adapter::worker_start_failure_kind(
+                            &error,
+                        ) == Some(
+                            crate::audio_capture_adapter::WorkerStartFailureKind::DeviceNotInInventory,
+                        ) =>
+                    {
+                        crate::linux_pulse_audio::pulse_source_not_connected_message(
+                            source_name,
+                        )
                     }
-                    WorkerMicrophoneFallback::DirectPulse => {
-                        capture.microphone = resolved_microphone.clone();
-                        let reason = format!("{error:#}");
-                        state.emit_log(
-                            "warn",
-                            format!(
-                                "Linux microphone capture fell back to FFmpeg's direct Pulse input: {reason}"
-                            ),
-                        );
-                        let _ = emit_health_event(
-                            &state,
-                            Some(&session_id),
-                            HealthLevel::Warn,
-                            WORKER_MICROPHONE_FALLBACK_CODE,
-                            &linux_direct_microphone_message(&reason),
-                        );
-                        worker_fallback_reason = Some(reason);
-                    }
-                    WorkerMicrophoneFallback::Silence => {
-                        capture.microphone = None;
-                        state.emit_log(
-                            "warn",
-                            format!("Capture-worker microphone unavailable: {error:#}"),
-                        );
-                        // Retest 154 (C4): an unplugged Linux mic says so
-                        // in the "Going on without a microphone" toast.
-                        let message = match &resolved_microphone {
-                            Some(MicrophoneInput::LinuxPulse { source_name })
-                                if crate::audio_capture_adapter::worker_start_failure_kind(
-                                    &error,
-                                ) == Some(
-                                    crate::audio_capture_adapter::WorkerStartFailureKind::DeviceNotInInventory,
-                                ) =>
-                            {
-                                crate::linux_pulse_audio::pulse_source_not_connected_message(
-                                    source_name,
-                                )
-                            }
-                            _ => format!(
-                                "The selected microphone could not supply timestamped audio: {error:#}"
-                            ),
-                        };
-                        let _ = emit_health_event(
-                            &state,
-                            Some(&session_id),
-                            HealthLevel::Warn,
-                            "microphone-capture-worker-unavailable",
-                            &message,
-                        );
-                    }
-                }
+                    _ => format!(
+                        "The selected microphone could not supply timestamped audio: {error:#}"
+                    ),
+                };
+                let _ = emit_health_event(
+                    &state,
+                    Some(&session_id),
+                    HealthLevel::Warn,
+                    "microphone-capture-worker-unavailable",
+                    &message,
+                );
             }
         }
     }
@@ -8469,6 +8495,15 @@ async fn start_session_with_timeline(
                 return Err(error);
             }
         };
+        let waits_for_slow_ffmpeg = start_waits_for_slow_ffmpeg(
+            cfg!(target_os = "windows"),
+            source_iso_start_barrier.is_some(),
+            replay_only,
+            params.purpose.is_performance_check(),
+        );
+        if waits_for_slow_ffmpeg && let Some(bridge) = recording_bridge.as_mut() {
+            bridge.wait_for_slow_ffmpeg();
+        }
         let mut stream_bridge = None;
         let bridge_startup = async {
             stream_bridge = match (
@@ -8531,6 +8566,10 @@ async fn start_session_with_timeline(
                 .as_mut()
                 .expect("recording bridge was just started");
             if let Some(stream_bridge) = stream_bridge.as_mut() {
+                // FFmpeg opens this pipe after the recording's.
+                if waits_for_slow_ffmpeg {
+                    stream_bridge.wait_for_slow_ffmpeg();
+                }
                 let _ = tokio::try_join!(
                     recording_bridge.wait_until_ready(),
                     stream_bridge.wait_until_ready()
@@ -8938,11 +8977,13 @@ async fn start_session_with_timeline(
                 CAMERA_CHANGE_REFUSED_MESSAGE,
             );
         }
-        if pending_active.native_audio.is_some()
-            && (cfg!(target_os = "macos")
+        if microphone_replaceable(
+            pending_active.native_audio.is_some(),
+            worker_fallback_reason.is_some(),
+            cfg!(target_os = "macos")
                 || (cfg!(target_os = "windows")
-                    && crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file()))
-        {
+                    && crate::audio_capture_adapter::windows_worker_path(&ffmpeg_path).is_file()),
+        ) {
             sources.enable_microphone();
         } else if let Some(reason) = worker_fallback_reason.as_deref() {
             sources.microphone_unavailable(&format!(
@@ -9748,7 +9789,7 @@ async fn stop_recording_serialized(state: AppState) -> Result<RecordingStatus> {
         // process exit priority over this signal, closing the old wait -> lock
         // window where a late Stop changed an unsolicited exit into success.
         if let Some(stop_intent_sender) = active.stop_intent_sender.take() {
-            let _ = stop_intent_sender.send(());
+            let _ = stop_intent_sender.send(StopIntent::of(active.replay_only));
         }
         active.stop_requested = true;
         state.invalidate_layout_source_work();
@@ -13729,22 +13770,49 @@ fn persist_finalization_or_recovery_with_fault(
     Ok(())
 }
 
+/// What a planned Stop ends, told to the session's monitor before anything
+/// touches FFmpeg.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopIntent {
+    /// A session with a file or a stream of its own.
+    Recording,
+    /// Plan 181: the Clips buffer alone, which keeps nothing.
+    ClipsBuffer,
+}
+
+impl StopIntent {
+    const fn of(replay_only: bool) -> Self {
+        if replay_only {
+            Self::ClipsBuffer
+        } else {
+            Self::Recording
+        }
+    }
+}
+
 async fn wait_for_process_exit_ordered<F>(
     process_exit: F,
-    stop_intent: oneshot::Receiver<()>,
+    mut stop_intent: oneshot::Receiver<StopIntent>,
 ) -> (F::Output, bool)
 where
     F: std::future::Future,
 {
     tokio::pin!(process_exit);
-    tokio::pin!(stop_intent);
 
     tokio::select! {
         // Fail closed when both are ready in the same scheduler turn. This also
         // covers a monitor that was descheduled after FFmpeg exited and resumed
         // only after the user clicked Stop.
         biased;
-        status = &mut process_exit => (status, false),
+        status = &mut process_exit => {
+            // The Clips buffer has no file such an exit could cut short, and
+            // Record ends its FFmpeg at once: the exit is often there before
+            // this task runs again. The stop is told before FFmpeg is touched,
+            // so a planned end always finds it waiting here. A crash in that
+            // same instant reads as planned too: the buffer was ending anyway.
+            let planned = stop_intent.try_recv() == Ok(StopIntent::ClipsBuffer);
+            (status, planned)
+        }
         intent = &mut stop_intent => {
             let stop_intent_preceded_exit = intent.is_ok();
             let status = process_exit.await;
@@ -13783,7 +13851,7 @@ async fn abort_ffmpeg_preview_monitor(monitor: Option<tokio::task::JoinHandle<()
 async fn monitor_session(
     state: AppState,
     mut child: tokio::process::Child,
-    stop_intent: oneshot::Receiver<()>,
+    stop_intent: oneshot::Receiver<StopIntent>,
     session_id: String,
     context: SessionMonitorContext,
 ) {
@@ -22687,12 +22755,43 @@ impl MediaFoundationProbeRejections {
 #[cfg(target_os = "windows")]
 const WINDOWS_MF_HARDWARE_PROBE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Probe threads that outlived their deadline and are still inside the
-/// driver. They cannot be cancelled, so new probes are refused while one is
-/// stuck instead of stacking another blocked thread per click.
 #[cfg(target_os = "windows")]
-static WINDOWS_MF_WEDGED_PROBES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static WINDOWS_MF_PROBES: BlockingProbes = BlockingProbes::new();
+
+/// Probe threads nobody waits for any more.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Debug)]
+struct BlockingProbes {
+    /// Outlived their deadline and are still inside the driver. They cannot
+    /// be cancelled, so new probes are refused while one is stuck instead of
+    /// stacking another blocked thread per click.
+    wedged: std::sync::atomic::AtomicUsize,
+    /// Their caller was dropped (a performance check that makes way for a
+    /// recording). They were told to stop and end at their next frame.
+    cut_off: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl BlockingProbes {
+    const fn new() -> Self {
+        Self {
+            wedged: std::sync::atomic::AtomicUsize::new(0),
+            cut_off: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Whether an encoder check whose caller was dropped is still in the driver.
+pub(crate) fn cut_off_encoder_check_runs() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        WINDOWS_MF_PROBES.cut_off.load(Ordering::Acquire) > 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
 
 #[cfg(any(test, target_os = "windows"))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -22706,43 +22805,103 @@ enum BlockingProbeOutcome<T> {
     Panicked(String),
 }
 
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_RUNNING: u8 = 0;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_FINISHED: u8 = 1;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_ABANDONED: u8 = 2;
+#[cfg(any(test, target_os = "windows"))]
+const PROBE_CUT_OFF: u8 = 3;
+
+/// Tells the probe to stop, and counts its thread until it returns, when the
+/// caller is dropped before it has an answer.
+#[cfg(any(test, target_os = "windows"))]
+struct CutOffProbe {
+    probes: &'static BlockingProbes,
+    stop: Arc<AtomicBool>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    answered: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl Drop for CutOffProbe {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        self.stop.store(true, Ordering::Release);
+        self.probes.cut_off.fetch_add(1, Ordering::AcqRel);
+        if self
+            .phase
+            .compare_exchange(
+                PROBE_RUNNING,
+                PROBE_CUT_OFF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            self.probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Runs a blocking probe on the blocking pool with a deadline it cannot
-/// overrun from the caller's point of view. `wedged` counts abandoned probes
-/// until their thread finally returns.
+/// overrun from the caller's point of view. `probes` counts the ones nobody
+/// waits for any more until their thread finally returns; `stop` is what
+/// `probe` looks at.
 #[cfg(any(test, target_os = "windows"))]
 async fn blocking_probe_with_deadline<T, Probe>(
-    wedged: &'static std::sync::atomic::AtomicUsize,
+    probes: &'static BlockingProbes,
     deadline: Duration,
+    stop: Arc<AtomicBool>,
     probe: Probe,
 ) -> BlockingProbeOutcome<T>
 where
     T: Send + 'static,
     Probe: FnOnce() -> T + Send + 'static,
 {
-    const RUNNING: u8 = 0;
-    const FINISHED: u8 = 1;
-    const ABANDONED: u8 = 2;
-    if wedged.load(Ordering::Acquire) > 0 {
+    if probes.wedged.load(Ordering::Acquire) > 0 {
         return BlockingProbeOutcome::Refused;
     }
-    let phase = Arc::new(std::sync::atomic::AtomicU8::new(RUNNING));
+    let phase = Arc::new(std::sync::atomic::AtomicU8::new(PROBE_RUNNING));
     let probe_phase = phase.clone();
     let task = tokio::task::spawn_blocking(move || {
         let result = probe();
-        if probe_phase.swap(FINISHED, Ordering::AcqRel) == ABANDONED {
-            wedged.fetch_sub(1, Ordering::AcqRel);
+        match probe_phase.swap(PROBE_FINISHED, Ordering::AcqRel) {
+            PROBE_ABANDONED => {
+                probes.wedged.fetch_sub(1, Ordering::AcqRel);
+            }
+            PROBE_CUT_OFF => {
+                probes.cut_off.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
         }
         result
     });
-    match timeout(deadline, task).await {
+    let mut cut_off = CutOffProbe {
+        probes,
+        stop,
+        phase: phase.clone(),
+        answered: false,
+    };
+    let answer = timeout(deadline, task).await;
+    cut_off.answered = true;
+    match answer {
         Ok(Ok(result)) => BlockingProbeOutcome::Finished(result),
         Ok(Err(error)) => BlockingProbeOutcome::Panicked(error.to_string()),
         Err(_) => {
             if phase
-                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    PROBE_RUNNING,
+                    PROBE_ABANDONED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                wedged.fetch_add(1, Ordering::AcqRel);
+                probes.wedged.fetch_add(1, Ordering::AcqRel);
             }
             BlockingProbeOutcome::TimedOut
         }
@@ -23351,8 +23510,9 @@ async fn run_windows_native_encoded_check(
     };
     let stopped = stop.clone();
     let probe = match blocking_probe_with_deadline(
-        &WINDOWS_MF_WEDGED_PROBES,
+        &WINDOWS_MF_PROBES,
         WINDOWS_MF_HARDWARE_PROBE_DEADLINE,
+        stop.clone(),
         move || probe_hardware_encoder(config, &stop),
     )
     .await
@@ -25580,18 +25740,26 @@ const REPLAY_HANDOVER_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const LAST_SESSION_STILL_FINISHING: &str =
     "The last session is still finishing. Try again in a moment.";
 const CLIPS_STILL_STARTING: &str = "Clips are still starting. Try again in a moment.";
+const PERFORMANCE_CHECK_STILL_ENDING: &str =
+    "The performance check is still ending. Try again in a moment.";
 
 /// How long the database may stay taken before a start counts it as held up:
 /// longer than any ordinary query, far shorter than a disk that stalls.
 const DATABASE_HELD_AFTER: Duration = Duration::from_millis(20);
 
 /// `session.start.ready`: whether a start sent now would sit waiting for the
-/// last session, or for Clips to come up first. The app asks this before it
-/// sends Record or Go Live, because a start holds back every command that
-/// arrives behind it (Hide screen, a takeover, a mute, its own Stop) until it
-/// answers. Only reads, and never waits for the disk itself.
+/// last session, for Clips to come up first, or for the performance check to
+/// end. The app asks this before it sends Record or Go Live, because a start
+/// holds back every command that arrives behind it (Hide screen, a takeover,
+/// a mute, its own Stop) until it answers. Never waits for the disk itself.
+///
+/// Only for a press (`start_pressed`) a running performance check is asked to
+/// end, and the start is not ready until it has. Left to `session.start`, the
+/// check went on through the app's wait and into its next rung, and Record
+/// met that one (2026-12-27). Any other caller only reads.
 pub(crate) async fn session_start_readiness(
     state: &AppState,
+    params: crate::protocol::SessionStartReadyParams,
 ) -> crate::protocol::SessionStartReadiness {
     let ending = match state.recording.lock().await.as_ref() {
         // Clips stopping: Record would wait for that stop to end.
@@ -25600,11 +25768,16 @@ pub(crate) async fn session_start_readiness(
     };
     // A start stores its Library row first, behind whatever holds the
     // database (the ended session's notes on a busy disk).
-    let message = if ending || database_is_held(state).await {
+    let message = if params.start_pressed && state.performance_check.makes_way() {
+        Some(PERFORMANCE_CHECK_STILL_ENDING)
+    } else if ending || database_is_held(state).await {
         Some(LAST_SESSION_STILL_FINISHING)
     } else if crate::replay_buffer::start_in_flight(state) {
         // The hand-over waits for that start to become its session.
         Some(CLIPS_STILL_STARTING)
+    } else if state.capture_interruption.session_is_starting() {
+        // A start that was cut off and is not gone yet.
+        Some(LAST_SESSION_STILL_FINISHING)
     } else {
         None
     };
@@ -27207,7 +27380,10 @@ fn create_screen_overlay_fifo(path: &Path) -> Result<()> {
         .with_context(|| format!("Could not create Screen overlay FIFO {}", path.display()))
 }
 
-fn open_screen_overlay_fifo_writer(path: &Path, stop: &AtomicBool) -> io::Result<File> {
+fn open_screen_overlay_fifo_writer(
+    path: &Path,
+    stop: &AtomicBool,
+) -> io::Result<crate::fifo::WriteEnd> {
     crate::fifo::open_writer(
         path,
         stop,
@@ -35423,6 +35599,49 @@ mod tests {
         assert_eq!(sound_missing_message(&active, 2_000, false), None);
     }
 
+    /// The job may freeze the computer: during a take it is not even begun.
+    #[tokio::test]
+    async fn a_job_for_idle_times_never_begins_during_a_take() {
+        let state = test_state();
+        let begun = Arc::new(AtomicU64::new(0));
+        let job = || {
+            let begun = begun.clone();
+            move || begun.fetch_add(1, Ordering::SeqCst)
+        };
+        let take = test_active_recording_stub("take");
+        *state.recording.lock().await = Some(take);
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(begun.load(Ordering::SeqCst), 0);
+
+        let mut clips = test_active_recording_stub("clips");
+        clips.replay_only = true;
+        *state.recording.lock().await = Some(clips);
+        assert!(while_nothing_records(&state, job()).await.is_some());
+
+        // A session that starts or stops holds the fence.
+        let starts = state
+            .session_start_publication_fence
+            .clone()
+            .lock_owned()
+            .await;
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        drop(starts);
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+        // A talk show's room records and streams with nothing running here.
+        *state.recording.lock().await = None;
+        let _runner =
+            crate::cloud_talk::open_talk_show_for_tests(&state.cloud_show, "sh_idle", true);
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+
+        let state = test_state();
+        state.request_process_shutdown();
+        assert!(while_nothing_records(&state, job()).await.is_none());
+        assert_eq!(begun.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn audio_output_stalled_message_names_no_platform() {
         // #1175: the warning reached Windows testers as "this Mac was busy".
@@ -36749,9 +36968,8 @@ mod tests {
     #[tokio::test]
     async fn an_ffmpeg_that_exits_during_bridge_priming_fails_the_start_at_once_with_its_reason() {
         let (mut process, progress) = capture_process_rejecting_an_argument();
-        // Priming never resolves here; for real it would wait out its 4 s
-        // deadline and report only "Encoder bridge first-frame priming timed
-        // out".
+        // Priming never resolves here; for real it would wait out its
+        // deadline and report only that the recorder was slow.
         let (origin, error) = timeout(
             Duration::from_secs(2),
             process.prime_bridges(&progress, std::future::pending()),
@@ -36801,6 +37019,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_windows_record_or_go_live_waits_for_a_slow_ffmpeg() {
+        assert!(start_waits_for_slow_ffmpeg(true, false, false, false));
+        for (windows, separate_files, replay_only, performance_check) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+        ] {
+            assert!(!start_waits_for_slow_ffmpeg(
+                windows,
+                separate_files,
+                replay_only,
+                performance_check
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn bridge_priming_keeps_its_own_result_while_ffmpeg_runs() {
         let mut command = long_running_capture_command();
@@ -36818,7 +37054,7 @@ mod tests {
         let (origin, error) = process
             .prime_bridges(&progress, async {
                 Err(anyhow::anyhow!(
-                    "Encoder bridge first-frame priming timed out"
+                    "Could not open recording encoder bridge FIFO"
                 ))
             })
             .await
@@ -36826,7 +37062,7 @@ mod tests {
         assert_eq!(origin, PublishedSessionStartFailureOrigin::EncoderBridge);
         assert_eq!(
             format!("{error:#}"),
-            "Encoder bridge first-frame priming timed out"
+            "Could not open recording encoder bridge FIFO"
         );
 
         process.terminate_and_reap_before_fifo_writer_join().await;
@@ -36978,7 +37214,7 @@ mod tests {
         let c_path = CString::new(path.display().to_string()).expect("valid FIFO path");
         let reader_fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK) };
         assert!(reader_fd >= 0, "open startup-order FIFO reader");
-        let reader = unsafe { File::from_raw_fd(reader_fd) };
+        let reader = unsafe { std::fs::File::from_raw_fd(reader_fd) };
 
         let mut command = long_running_capture_command();
         command.kill_on_drop(true).stdin(Stdio::from(reader));
@@ -37115,7 +37351,7 @@ mod tests {
             "videorc-screen-overlay-stop-{}.rgba",
             Uuid::new_v4()
         ));
-        let mut file = File::create(&path).expect("create overlay test file");
+        let mut file = std::fs::File::create(&path).expect("create overlay test file");
         let stop = AtomicBool::new(true);
 
         let wrote_frame =
@@ -37132,7 +37368,7 @@ mod tests {
             "videorc-screen-overlay-write-{}.rgba",
             Uuid::new_v4()
         ));
-        let mut file = File::create(&path).expect("create overlay test file");
+        let mut file = std::fs::File::create(&path).expect("create overlay test file");
         let stop = AtomicBool::new(false);
         let frame = vec![7; 256];
 
@@ -39449,40 +39685,43 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn blocking_probe_deadline_abandons_a_stuck_probe_and_refuses_to_stack_another() {
-        static WEDGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let go_on = Arc::<AtomicBool>::default;
 
         let finished =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || 7_u32).await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || 7_u32).await;
         assert!(matches!(finished, BlockingProbeOutcome::Finished(7)));
-        assert_eq!(WEDGED.load(Ordering::Acquire), 0);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 0);
 
         // A probe stuck in the driver: the caller gets an answer at the
         // deadline while the thread stays blocked on the release channel.
         let (release, blocked) = std::sync::mpsc::channel::<()>();
         let (entered_tx, entered) = oneshot::channel::<()>();
-        let stuck = blocking_probe_with_deadline(&WEDGED, Duration::from_millis(100), move || {
-            let _ = entered_tx.send(());
-            let _ = blocked.recv();
-        })
-        .await;
+        let stuck =
+            blocking_probe_with_deadline(&PROBES, Duration::from_millis(100), go_on(), move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv();
+            })
+            .await;
         assert!(matches!(stuck, BlockingProbeOutcome::TimedOut));
         entered.await.expect("the stuck probe started");
-        assert_eq!(WEDGED.load(Ordering::Acquire), 1);
+        assert_eq!(PROBES.wedged.load(Ordering::Acquire), 1);
 
         // A second check while the first is still stuck never starts.
         let started = Arc::new(AtomicBool::new(false));
         let started_flag = started.clone();
-        let refused = blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), move || {
-            started_flag.store(true, Ordering::Release);
-        })
-        .await;
+        let refused =
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), move || {
+                started_flag.store(true, Ordering::Release);
+            })
+            .await;
         assert!(matches!(refused, BlockingProbeOutcome::Refused));
         assert!(!started.load(Ordering::Acquire));
 
         // Once the driver finally returns, probing is allowed again.
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while WEDGED.load(Ordering::Acquire) != 0 {
+        while PROBES.wedged.load(Ordering::Acquire) != 0 {
             assert!(
                 Instant::now() < deadline,
                 "the abandoned probe never returned"
@@ -39490,8 +39729,48 @@ mod tests {
             tokio::task::yield_now().await;
         }
         let recovered =
-            blocking_probe_with_deadline(&WEDGED, Duration::from_secs(5), || "ok").await;
+            blocking_probe_with_deadline(&PROBES, Duration::from_secs(5), go_on(), || "ok").await;
         assert!(matches!(recovered, BlockingProbeOutcome::Finished("ok")));
+    }
+
+    /// A performance check that makes way drops its start in the middle of an
+    /// encoder check: the thread is told to stop, and counted until it has.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_encoder_check_is_stopped_and_counted_until_it_ends() {
+        static PROBES: BlockingProbes = BlockingProbes::new();
+        let stop = Arc::<AtomicBool>::default();
+        let seen = stop.clone();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut check = Box::pin(blocking_probe_with_deadline(
+            &PROBES,
+            Duration::from_secs(30),
+            stop.clone(),
+            move || {
+                let _ = entered_tx.send(());
+                let _ = blocked.recv_timeout(Duration::from_secs(5));
+                seen.load(Ordering::Acquire)
+            },
+        ));
+        tokio::select! {
+            _ = &mut check => panic!("the check waits for its release"),
+            entered = entered => entered.expect("the check started"),
+        }
+        assert!(!stop.load(Ordering::Acquire));
+        drop(check);
+        assert!(stop.load(Ordering::Acquire), "it is told to stop");
+        assert_eq!(PROBES.cut_off.load(Ordering::Acquire), 1);
+        assert_eq!(
+            PROBES.wedged.load(Ordering::Acquire),
+            0,
+            "not a stuck driver"
+        );
+        release.send(()).expect("the thread still runs");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PROBES.cut_off.load(Ordering::Acquire) != 0 {
+            assert!(Instant::now() < deadline, "the check never returned");
+            tokio::task::yield_now().await;
+        }
     }
 
     /// A scripted stand-in for `run_linux_vaapi_probe`: the outcome per
@@ -41332,6 +41611,168 @@ mod tests {
         assert!(!claim_unflushed_handover(&state, "handover-none").await);
     }
 
+    /// A buffer-only session whose FFmpeg is a stand-in process, with its ring.
+    async fn running_clips_buffer(
+        state: &AppState,
+        session_id: &str,
+    ) -> (
+        crate::replay_buffer::RingGuard,
+        tokio::process::Child,
+        oneshot::Receiver<StopIntent>,
+    ) {
+        let recordings =
+            std::env::temp_dir().join(format!("videorc-clips-handover-test-{}", Uuid::new_v4()));
+        let ring = crate::replay_buffer::prepare(
+            state,
+            crate::replay_buffer::RingRequest {
+                session_id,
+                params: &crate::replay_buffer::replay_only_test_params(),
+                replay_only: true,
+                recordings_dir: &recordings,
+                ffmpeg_path: "ffmpeg",
+            },
+        )
+        .expect("a ring");
+        let (child, stdin) = spawn_test_stdin_sink().await;
+        let (stop_intent_sender, stop_intent_receiver) = oneshot::channel();
+        let mut active = test_active_recording_stub(session_id);
+        active.pid = child.id().expect("owned stdin-sink pid");
+        active.stdin = Some(stdin);
+        active.replay_only = true;
+        active.stop_intent_sender = Some(stop_intent_sender);
+        active._capture_permit = Some(state.ffmpeg_work.begin_capture_when_available().await);
+        *state.recording.lock().await = Some(active);
+        (ring, child, stop_intent_receiver)
+    }
+
+    fn monitor_clips_buffer(
+        state: &AppState,
+        session_id: &str,
+        child: tokio::process::Child,
+        stop_intent: oneshot::Receiver<StopIntent>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(monitor_session(
+            state.clone(),
+            child,
+            stop_intent,
+            session_id.to_string(),
+            SessionMonitorContext {
+                display_read: None,
+                ffmpeg_live_audio_session: None,
+                ffmpeg_stderr_monitor: None,
+                output_path: None,
+                post_recording_gate: PostRecordingGate {
+                    intended_fps: None,
+                    expect_audio: false,
+                    still_by_design: false,
+                },
+            },
+        ))
+    }
+
+    async fn wait_until_exited(child: &mut tokio::process::Child) {
+        timeout(Duration::from_secs(5), async {
+            while child.try_wait().expect("child status").is_none() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the process ends");
+    }
+
+    /// The state the session ended with, as the app hears it.
+    fn end_of_session(
+        events: &mut tokio::sync::broadcast::Receiver<crate::protocol::ServerEvent>,
+        session_id: &str,
+    ) -> String {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| event.event == "recording.status")
+            .filter(|event| event.payload["sessionId"] == session_id)
+            .filter_map(|event| event.payload["state"].as_str().map(str::to_string))
+            .find(|state| state == "idle" || state == "failed")
+            .expect("a terminal status")
+    }
+
+    /// Record takes over from Clips and kills its FFmpeg at once. The
+    /// session's monitor can come round only after both the stop and the exit
+    /// are there: that end is still the planned one, or the app reads "Clips
+    /// stopped" and leaves Clips off after the recording.
+    #[tokio::test]
+    async fn a_handover_whose_kill_lands_before_the_monitor_looks_is_not_a_crash() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-handover-tie";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+        let mut events = state.events.subscribe();
+        let handing_over = state.clone();
+        let handover =
+            tokio::spawn(
+                async move { hand_over_replay_only_session(&handing_over, None, None).await },
+            );
+        // The monitor is not running yet, so stop and exit are both ready the
+        // first time it looks.
+        wait_until_exited(&mut child).await;
+        let monitor = monitor_clips_buffer(&state, session_id, child, stop_intent);
+
+        timeout(Duration::from_secs(10), handover)
+            .await
+            .expect("the hand-over settles")
+            .expect("hand-over task")
+            .expect("Record may start");
+        monitor.await.expect("monitor task");
+        assert_eq!(end_of_session(&mut events, session_id), "idle");
+        let ring = crate::replay_buffer::snapshot(&state);
+        assert_eq!(ring.state, crate::protocol::ReplayBufferState::Off);
+        assert_eq!(ring.reason, None);
+    }
+
+    /// The other side: Clips' FFmpeg died by itself just before Record. The
+    /// monitor saw that exit with no stop asked for, so it is a failure, and
+    /// Record still starts.
+    #[tokio::test]
+    async fn a_clips_buffer_that_crashed_just_before_record_is_still_a_crash() {
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-crash-before-record";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+        let mut events = state.events.subscribe();
+        child.start_kill().expect("end the stand-in FFmpeg");
+        wait_until_exited(&mut child).await;
+        // Hold the slot: the monitor has seen the exit and waits here, while
+        // Record's hand-over comes in behind it.
+        let slot = state.recording.clone().lock_owned().await;
+        let monitor = monitor_clips_buffer(&state, session_id, child, stop_intent);
+        let intent = slot
+            .as_ref()
+            .and_then(|active| active.stop_intent_sender.as_ref())
+            .expect("no stop was asked for");
+        timeout(Duration::from_secs(5), async {
+            while !intent.is_closed() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the monitor saw the exit");
+        let handing_over = state.clone();
+        let handover =
+            tokio::spawn(
+                async move { hand_over_replay_only_session(&handing_over, None, None).await },
+            );
+        tokio::task::yield_now().await;
+        drop(slot);
+
+        timeout(Duration::from_secs(10), handover)
+            .await
+            .expect("the hand-over settles")
+            .expect("hand-over task")
+            .expect("Record may start");
+        monitor.await.expect("monitor task");
+        assert_eq!(end_of_session(&mut events, session_id), "failed");
+        let ring = crate::replay_buffer::snapshot(&state);
+        assert_eq!(ring.state, crate::protocol::ReplayBufferState::Error);
+        assert!(ring.reason.is_some());
+    }
+
     #[tokio::test]
     async fn a_refused_request_is_refused_before_the_clip_buffer_hands_over() {
         // Retest 152: separate files refused on Linux, but only after Record
@@ -41666,7 +42107,7 @@ mod tests {
             }
             assert_eq!(args, &expected, "{name}");
         }
-        assert_eq!(pairs, 338, "every pair the golden holds was dropped");
+        assert_eq!(pairs, 340, "every pair the golden holds was dropped");
     }
 
     /// #2786: the session-start line names the startup scene's camera
@@ -42135,6 +42576,7 @@ mod tests {
                 };
                 let frame = |samples: Vec<f32>| crate::audio::AudioFrame {
                     timestamp_micros: (sequence - 1) * 10_000,
+                    captured_within: None,
                     captured_at,
                     sample_rate: 48_000,
                     channels: 2,
@@ -44695,26 +45137,31 @@ mod tests {
         assert!(waited_from.elapsed() < Duration::from_millis(100));
     }
 
+    const PRESSED: crate::protocol::SessionStartReadyParams =
+        crate::protocol::SessionStartReadyParams {
+            start_pressed: true,
+        };
+
     /// 2026-12-22: a busy disk held a Clips stop for 9.5 s and Record gave up
     /// at 5. The app asks this until the last session has ended.
     #[tokio::test]
     async fn a_start_is_not_ready_while_the_last_session_ends_or_holds_the_database() {
         let state = test_state();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         state
             .capture_interruption
             .try_begin_session_start()
             .expect("idle admission")
             .commit();
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(
             waiting.message.as_deref(),
             Some(LAST_SESSION_STILL_FINISHING)
         );
         state.capture_interruption.capture_finished();
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Its notes are still on their way to a slow disk.
         let (locked_sender, locked) = oneshot::channel();
@@ -44727,22 +45174,57 @@ mod tests {
         });
         locked.await.expect("the database is busy");
         let asked = Instant::now();
-        assert!(!session_start_readiness(&state).await.ready);
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
         assert!(
             asked.elapsed() < Duration::from_secs(1),
             "asking never waits"
         );
         release.send(()).expect("the writer still holds it");
         busy_disk.join().expect("the writer");
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
 
         // Clips coming back on: the hand-over would wait for that start.
         let clips_starting = crate::replay_buffer::begin_start_in_flight(&state);
-        let waiting = session_start_readiness(&state).await;
+        let waiting = session_start_readiness(&state, PRESSED).await;
         assert!(!waiting.ready);
         assert_eq!(waiting.message.as_deref(), Some(CLIPS_STILL_STARTING));
         drop(clips_starting);
-        assert!(session_start_readiness(&state).await.ready);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+
+        // A start that was cut off and has not given its admission back.
+        let cut_off = state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle admission");
+        assert!(!session_start_readiness(&state, PRESSED).await.ready);
+        drop(cut_off);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
+    }
+
+    /// Signed 0.40.3 on a slow Windows PC, 2026-12-27: nothing asked the
+    /// check to end at the press, only when `session.start` arrived 8 s later.
+    #[tokio::test]
+    async fn only_a_press_ends_the_performance_check_and_waits_until_it_has() {
+        let state = test_state();
+        let running = crate::performance_check::test_running(&state);
+
+        let read = crate::protocol::SessionStartReadyParams::default();
+        assert!(session_start_readiness(&state, read).await.ready);
+        assert!(
+            !crate::performance_check::test_cancelled(&state),
+            "asking without a press leaves the check alone"
+        );
+
+        let waiting = session_start_readiness(&state, PRESSED).await;
+        assert!(!waiting.ready);
+        assert_eq!(
+            waiting.message.as_deref(),
+            Some(PERFORMANCE_CHECK_STILL_ENDING)
+        );
+        assert!(crate::performance_check::test_cancelled(&state));
+
+        drop(running);
+        assert!(session_start_readiness(&state, PRESSED).await.ready);
     }
 
     /// Stop on a Clips-only session while another write holds the database, as
@@ -50039,48 +50521,33 @@ mod tests {
             "The capture worker lacks DirectShow clock protocol 1",
         ));
         for error in [&probe_timeout, &open_budget, &protocol] {
-            assert_eq!(
-                worker_microphone_fallback(Some(&dshow), error),
-                WorkerMicrophoneFallback::DirectDshow,
-                "{error}"
-            );
+            assert!(backup_microphone_applies(Some(&dshow), error), "{error}");
         }
-        // A device missing from the DirectShow inventory cannot be opened by a
-        // direct input either: silence keeps the session alive.
+        // A device missing from the DirectShow inventory cannot be opened by the
+        // backup either: silence keeps the session alive.
         let missing = anyhow::Error::from(WorkerStartError::for_test(
             WorkerStartFailureKind::DeviceNotInInventory,
             "The selected DirectShow device is missing or its friendly name is ambiguous",
         ))
         .context("Microphone opening failed");
-        assert_eq!(
-            worker_microphone_fallback(Some(&dshow), &missing),
-            WorkerMicrophoneFallback::Silence
-        );
-        // macOS worker inputs and an empty selection have no direct fallback here.
+        assert!(!backup_microphone_applies(Some(&dshow), &missing));
+        // macOS worker inputs and an empty selection have no backup here.
         let avfoundation = MicrophoneInput::AvFoundationUid {
             uid_hex: "00".to_string(),
         };
-        assert_eq!(
-            worker_microphone_fallback(Some(&avfoundation), &probe_timeout),
-            WorkerMicrophoneFallback::Silence
-        );
-        assert_eq!(
-            worker_microphone_fallback(None, &probe_timeout),
-            WorkerMicrophoneFallback::Silence
-        );
+        assert!(!backup_microphone_applies(
+            Some(&avfoundation),
+            &probe_timeout
+        ));
+        assert!(!backup_microphone_applies(None, &probe_timeout));
         let message = worker_microphone_fallback_message("probe timed out");
         assert!(message.contains("microphone is live") && message.contains("probe timed out"));
-        // Release test 147, plan 0001: a Linux worker failure keeps the direct
-        // Pulse input and says the soundboard is out...
+        // A Linux worker failure keeps the microphone too...
         let pulse = MicrophoneInput::LinuxPulse {
             source_name: "videorc_test_tone".to_string(),
         };
         for error in [&probe_timeout, &open_budget] {
-            assert_eq!(
-                worker_microphone_fallback(Some(&pulse), error),
-                WorkerMicrophoneFallback::DirectPulse,
-                "{error}"
-            );
+            assert!(backup_microphone_applies(Some(&pulse), error), "{error}");
         }
         // ...unless the source is unplugged (retest 154, C4): the session
         // records silence, never the default (built-in) microphone.
@@ -50090,14 +50557,16 @@ mod tests {
         ))
         .context("Microphone opening failed");
         for error in [&missing, &unplugged] {
-            assert_eq!(
-                worker_microphone_fallback(Some(&pulse), error),
-                WorkerMicrophoneFallback::Silence,
-                "{error}"
-            );
+            assert!(!backup_microphone_applies(Some(&pulse), error), "{error}");
         }
-        let linux = linux_direct_microphone_message("pulse refused");
-        assert!(linux.contains("soundboard") && linux.contains("pulse refused"));
+    }
+
+    #[test]
+    fn a_backup_microphone_cannot_be_changed_in_the_session() {
+        assert!(microphone_replaceable(true, false, true));
+        assert!(!microphone_replaceable(true, true, true));
+        assert!(!microphone_replaceable(false, false, true));
+        assert!(!microphone_replaceable(true, false, false));
     }
 
     #[test]
@@ -58541,7 +59010,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     #[tokio::test]
     async fn ready_process_exit_wins_a_tie_with_late_stop_intent() {
         let (stop_intent_sender, stop_intent) = oneshot::channel();
-        stop_intent_sender.send(()).unwrap();
+        stop_intent_sender.send(StopIntent::Recording).unwrap();
 
         let (status, stop_intent_preceded_exit) =
             wait_for_process_exit_ordered(std::future::ready("clean exit"), stop_intent).await;
@@ -58561,9 +59030,40 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
     }
 
     #[tokio::test]
+    async fn a_planned_stop_of_the_clips_buffer_wins_a_tie_with_its_exit() {
+        let (stop_intent_sender, stop_intent) = oneshot::channel();
+        stop_intent_sender.send(StopIntent::ClipsBuffer).unwrap();
+
+        let (status, stop_intent_preceded_exit) =
+            wait_for_process_exit_ordered(std::future::ready("killed"), stop_intent).await;
+
+        assert_eq!(status, "killed");
+        assert!(
+            stop_intent_preceded_exit,
+            "the stop was asked for before FFmpeg was touched"
+        );
+    }
+
+    /// The Clips buffer's FFmpeg died by itself: no stop was asked for when the
+    /// monitor saw it, however soon Record comes after.
+    #[tokio::test]
+    async fn a_clips_buffer_that_died_before_any_stop_is_a_failure() {
+        let (stop_intent_sender, stop_intent) = oneshot::channel::<StopIntent>();
+
+        let (_, stop_intent_preceded_exit) =
+            wait_for_process_exit_ordered(std::future::ready("crashed"), stop_intent).await;
+
+        assert!(!stop_intent_preceded_exit);
+        assert!(
+            stop_intent_sender.send(StopIntent::ClipsBuffer).is_err(),
+            "a later stop no longer reaches the monitor"
+        );
+    }
+
+    #[tokio::test]
     async fn stop_intent_observed_before_process_exit_allows_clean_finalization() {
         let (stop_intent_sender, stop_intent) = oneshot::channel();
-        stop_intent_sender.send(()).unwrap();
+        stop_intent_sender.send(StopIntent::Recording).unwrap();
         let mut first_exit_poll = true;
         let process_exit = std::future::poll_fn(move |context| {
             if first_exit_poll {
@@ -65066,6 +65566,7 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                         if sender
                             .send(crate::audio::AudioFrame {
                                 timestamp_micros: position * 1_000_000 / 48_000,
+                                captured_within: None,
                                 captured_at: std::time::Instant::now(),
                                 sample_rate: 48_000,
                                 channels: 2,
@@ -66287,7 +66788,7 @@ mod low_end_windows_recording_tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000))
             .expect("lock the folder");
         // Root reads through a locked folder; the case only exists without it.
-        if File::open(&path).is_err() {
+        if std::fs::File::open(&path).is_err() {
             assert!(recording_file_gone_failure(true, Some(&path)).is_none());
         }
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))

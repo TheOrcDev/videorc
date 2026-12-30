@@ -22,7 +22,7 @@
 //!   requested per minute.
 //! - One bounded retry on a transient failure (5xx, 429, network, timeout). A
 //!   404 means the message is already gone and counts as removed.
-//! - `orcle-voice` requests need Premium (`FeatureId::LiveCohost`), checked at
+//! - `orcle-voice` requests need Premium (`ai_route`), checked at
 //!   request and again at execution, and obey the remote kill switch
 //!   (`serviceFlags.orcle.remove`). Manual removal is free for everyone.
 //!
@@ -60,7 +60,6 @@ use crate::live_chat::{
     ChatSenderConfig, FakeChatDeleteBehavior, FakeChatSendBehavior, LiveChatEventType,
     LiveChatMessage,
 };
-use crate::protocol::FeatureId;
 use crate::state::AppState;
 use crate::streaming::{StreamPlatform, stream_platform_label};
 
@@ -298,6 +297,7 @@ pub enum ProviderDeleteOutcome {
 
 // --- Runtime slot -------------------------------------------------------------------
 
+#[cfg(test)]
 type PremiumCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// In-memory state next to the durable rows: the one-in-flight-per-message
@@ -309,7 +309,8 @@ pub struct ModerationRuntime {
     timers: HashMap<String, tokio::task::JoinHandle<()>>,
     /// When each accepted request arrived, for the rolling-minute limit.
     recent_requests: VecDeque<Instant>,
-    premium_check: PremiumCheck,
+    #[cfg(test)]
+    premium_check: Option<PremiumCheck>,
 }
 
 pub type ModerationSlot = Arc<tokio::sync::Mutex<ModerationRuntime>>;
@@ -319,7 +320,8 @@ pub fn new_moderation_slot() -> ModerationSlot {
         pending_by_message: HashMap::new(),
         timers: HashMap::new(),
         recent_requests: VecDeque::new(),
-        premium_check: Arc::new(premium_entitled),
+        #[cfg(test)]
+        premium_check: None,
     }))
 }
 
@@ -329,13 +331,7 @@ pub(crate) async fn buddy_removal_gate(state: &AppState) -> Result<(), Moderatio
     if !crate::service_flags::buddy_remove_enabled(state) {
         return Err(ModerationRefusal::new("disabled", REMOVE_PAUSED_MESSAGE));
     }
-    let premium = state
-        .live_chat_moderation
-        .lock()
-        .await
-        .premium_check
-        .clone();
-    if !premium() {
+    if !plan_allows_removal(state).await {
         return Err(ModerationRefusal::new(
             "premium-required",
             PREMIUM_REQUIRED_MESSAGE,
@@ -344,12 +340,21 @@ pub(crate) async fn buddy_removal_gate(state: &AppState) -> Result<(), Moderatio
     Ok(())
 }
 
-fn premium_entitled() -> bool {
-    crate::entitlements::require_feature(
-        &crate::entitlements::current_entitlements(),
-        FeatureId::LiveCohost,
-    )
-    .is_ok()
+/// The plan, asked at the moment of the removal.
+async fn plan_allows_removal(state: &AppState) -> bool {
+    #[cfg(test)]
+    {
+        let check = state
+            .live_chat_moderation
+            .lock()
+            .await
+            .premium_check
+            .clone();
+        if let Some(check) = check {
+            return check();
+        }
+    }
+    crate::ai_route::plan_allows(state, crate::ai_route::AiFeature::VoiceCommands)
 }
 
 impl ModerationRuntime {
@@ -382,7 +387,7 @@ impl ModerationRuntime {
 /// without touching the process-wide entitlement hydration.
 #[cfg(test)]
 pub(crate) async fn set_premium_check_for_tests(state: &AppState, check: PremiumCheck) {
-    state.live_chat_moderation.lock().await.premium_check = check;
+    state.live_chat_moderation.lock().await.premium_check = Some(check);
 }
 
 // --- Pure rules (unit-tested) ----------------------------------------------------------
@@ -940,13 +945,7 @@ async fn run_execution(
             operation.outcome = Some(format!("{REMOVE_PAUSED_MESSAGE} Nothing was removed."));
             return finish(state, operation).await;
         }
-        let premium = state
-            .live_chat_moderation
-            .lock()
-            .await
-            .premium_check
-            .clone();
-        if !premium() {
+        if !plan_allows_removal(state).await {
             operation.phase = ModerationPhase::Cancelled;
             operation.outcome = Some(format!("{PREMIUM_REQUIRED_MESSAGE} Nothing was removed."));
             return finish(state, operation).await;
@@ -1339,7 +1338,7 @@ mod tests {
             .live_chat_moderation
             .try_lock()
             .expect("fresh moderation slot")
-            .premium_check = Arc::new(|| true);
+            .premium_check = Some(Arc::new(|| true));
         (state, receiver)
     }
 

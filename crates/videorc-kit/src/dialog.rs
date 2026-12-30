@@ -11,8 +11,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Div, ElementId, FocusHandle, FontWeight, IntoElement, ParentElement,
-    SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px,
+    AnyElement, App, Bounds, Div, ElementId, FocusHandle, FontWeight, IntoElement, ParentElement,
+    Pixels, ScrollHandle, SharedString, Stateful, Window, WindowControlArea, canvas, div,
+    prelude::*, px,
 };
 pub use gpui_base::{DialogChangeReason, DialogHandle};
 use smallvec::SmallVec;
@@ -67,6 +68,8 @@ pub struct Dialog {
     palette: bool,
     appearance: Option<Appearance>,
     initial_focus: Option<FocusHandle>,
+    scroll: Option<ScrollHandle>,
+    hold_top: bool,
     on_open_change: Option<OpenChange>,
 }
 
@@ -90,6 +93,8 @@ impl Dialog {
             palette: false,
             appearance: None,
             initial_focus: None,
+            scroll: None,
+            hold_top: false,
             on_open_change: None,
         }
     }
@@ -116,6 +121,22 @@ impl Dialog {
     /// `autoFocus`): a field inside it. Without one, the dialog itself.
     pub fn initial_focus(mut self, focus: FocusHandle) -> Self {
         self.initial_focus = Some(focus);
+        self
+    }
+
+    /// Scrolls the body with this handle (a field in it that keeps its caret
+    /// in view, [`Textarea::page`](crate::textarea::Textarea::page)).
+    pub fn scroll_handle(mut self, handle: &ScrollHandle) -> Self {
+        self.scroll = Some(handle.clone());
+        self
+    }
+
+    /// Keeps the top edge where it is from the first key or press inside: a
+    /// field that grows takes the space below it, then the body scrolls, and
+    /// nothing moves under the person typing. Centred until then, and again
+    /// when the window's height changes.
+    pub fn hold_top(mut self) -> Self {
+        self.hold_top = true;
         self
     }
 
@@ -182,6 +203,8 @@ impl RenderOnce for Dialog {
             before: None,
             focused_open: false,
             initial_pending: false,
+            top: None,
+            held: None,
         });
         let focus = state.read(cx).inside.clone();
         let open = self.handle.is_open();
@@ -194,6 +217,7 @@ impl RenderOnce for Dialog {
             let inside = state.update(cx, |state, _| {
                 state.before = before;
                 state.focused_open = true;
+                (state.top, state.held) = (None, None);
                 state.inside.clone()
             });
             let target = self.initial_focus.clone().unwrap_or(inside);
@@ -223,7 +247,22 @@ impl RenderOnce for Dialog {
             cx,
         );
         let progress = shown.progress;
-        let max_height = f32::from(window.viewport_size().height) - 32.0;
+        let viewport_height = window.viewport_size().height;
+        // Another window height centres it again, for good.
+        if state
+            .read(cx)
+            .held
+            .is_some_and(|(_, height)| height != viewport_height)
+        {
+            state.update(cx, |state, _| state.held = None);
+        }
+        let held = state
+            .read(cx)
+            .held
+            .filter(|_| self.hold_top)
+            .map(|(top, _)| top);
+        let max_height =
+            (f32::from(viewport_height) - 16.0 - held.map_or(16.0, f32::from)).max(0.0);
         // `max-w-[calc(100%-2rem)]`: a narrow window (Stream Manager down to
         // 320 px) keeps the card, its close button and its footer inside.
         let width = surface_width(self.size, f32::from(window.viewport_size().width));
@@ -258,6 +297,9 @@ impl RenderOnce for Dialog {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
+            .when_some(self.scroll.as_ref(), |body, scroll| {
+                body.track_scroll(scroll)
+            })
             .flex()
             .flex_col()
             .gap(px(if self.palette { 0.0 } else { 12.0 }))
@@ -313,6 +355,28 @@ impl RenderOnce for Dialog {
         .font_family(FONT)
         .text_size(px(14.0))
         .text_color(hsla(t.popover_foreground))
+        .when_some(held, |surface, top| surface.mt(top))
+        .when(self.hold_top, |surface| {
+            let (seen, key, press) = (state.clone(), state.clone(), state.clone());
+            surface
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds: Bounds<Pixels>, _, window, cx| {
+                            let height = window.viewport_size().height;
+                            seen.update(cx, |state, _| state.top = Some((bounds.top(), height)));
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .capture_key_down(move |_, window, cx| {
+                    key.update(cx, |state, _| state.hold(window.viewport_size().height));
+                })
+                .capture_any_mouse_down(move |_, window, cx| {
+                    press.update(cx, |state, _| state.hold(window.viewport_size().height));
+                })
+        })
         .children(close);
 
         // Every open dialog takes its own backdrop press. A stacked dialog's
@@ -340,6 +404,7 @@ impl RenderOnce for Dialog {
                     .bg(hsla(with_alpha(SCRIM, progress)))
                     .window_control_area(WindowControlArea::Drag),
             )
+            .when(held.is_some(), |dialog| dialog.items_start())
             .popup(surface);
         if open || !shown.should_render() {
             dialog
@@ -353,6 +418,7 @@ impl RenderOnce for Dialog {
                                 state.before = before;
                                 state.focused_open = true;
                                 state.initial_pending = true;
+                                (state.top, state.held) = (None, None);
                             }
                             state.inside.clone()
                         });
@@ -402,11 +468,28 @@ fn modal(surface: Stateful<Div>, _open: bool) -> Stateful<Div> {
 /// A dialog's focus: its own handle, what had focus before it opened,
 /// whether this open cycle already moved focus in, and whether its
 /// `initial_focus` field still has to take it (opened through the handle).
+/// And its top edge at this open's last frame, with the one
+/// [`Dialog::hold_top`] keeps, each with the window height it was taken at.
 struct DialogFocus {
     inside: FocusHandle,
     before: Option<FocusHandle>,
     focused_open: bool,
     initial_pending: bool,
+    top: Option<(Pixels, Pixels)>,
+    held: Option<(Pixels, Pixels)>,
+}
+
+impl DialogFocus {
+    /// Keeps the top edge the person sees; before a frame at this window
+    /// height has shown one there is none to keep.
+    fn hold(&mut self, viewport_height: Pixels) {
+        if self.held.is_none()
+            && let Some((top, height)) = self.top
+            && height == viewport_height
+        {
+            self.held = Some((top.max(px(16.0)), height));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +613,88 @@ mod tests {
         let presses = page.read_with(window, |page, _| page.presses);
         assert_eq!(presses, 1, "Enter pressed the focused button once");
         assert_eq!(is_open(&page, window), (true, false));
+    }
+
+    /// A dialog that holds its top, its body as tall as `height`.
+    struct Growing {
+        handle: DialogHandle,
+        height: f32,
+    }
+
+    impl Render for Growing {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Dialog::new("growing", &self.handle, "Go live")
+                    .hold_top()
+                    .child(div().h(px(self.height)).flex_none()),
+            )
+        }
+    }
+
+    /// W404: a centred dialog moved up under the person typing whenever its
+    /// text field grew a row.
+    #[gpui::test]
+    fn a_dialog_that_holds_its_top_grows_downwards(cx: &mut TestAppContext) {
+        cx.update(gpui_base::init);
+        let (page, window) = cx.add_window_view(|_, _| Growing {
+            handle: DialogHandle::new(false),
+            height: 100.0,
+        });
+        window.simulate_resize(size(px(800.0), px(600.0)));
+        window.run_until_parked();
+        let handle = page.read_with(window, |page, _| page.handle.clone());
+        window.update(|window, cx| handle.open(window, cx));
+        window.run_until_parked();
+        let grow = |height: f32, window: &mut VisualTestContext| {
+            page.update(window, |page, cx| {
+                page.height = height;
+                cx.notify();
+            });
+            window.run_until_parked();
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            window.update(|window, _| window.refresh());
+            window.run_until_parked();
+            window
+                .debug_bounds("floating-glass")
+                .expect("the dialog's glass")
+        };
+        // Until something is pressed it stays centred, whatever arrives.
+        let short = grow(100.0, window);
+        let opened = grow(140.0, window);
+        assert!(opened.top() < short.top());
+        window.simulate_click(opened.center(), Modifiers::none());
+        let taller = grow(180.0, window);
+        assert_eq!(taller.top(), opened.top());
+        assert_eq!(taller.bottom(), opened.bottom() + px(40.0));
+        // As far as the window goes; then the body scrolls.
+        let full = grow(2000.0, window);
+        assert_eq!(full.top(), opened.top());
+        assert_eq!(full.bottom(), px(600.0 - 16.0));
+        // Shorter again: still no move.
+        assert_eq!(grow(100.0, window).top(), opened.top());
+        // Another window height centres it again.
+        window.simulate_resize(size(px(800.0), px(500.0)));
+        let resized = grow(100.0, window);
+        assert_eq!(resized.center().y, px(250.0));
+        // And back at the first height the old edge is not taken up again.
+        window.simulate_resize(size(px(800.0), px(600.0)));
+        assert_eq!(grow(100.0, window).center().y, px(300.0));
+        // Nor by the next opening, which holds its own.
+        window.simulate_click(opened.center(), Modifiers::none());
+        let kept = grow(180.0, window);
+        assert_ne!(kept.center().y, px(300.0));
+        window.update(|window, cx| handle.close(window, cx));
+        for _ in 0..3 {
+            window.run_until_parked();
+            window
+                .executor()
+                .advance_clock(std::time::Duration::from_secs(1));
+            window.update(|window, _| window.refresh());
+        }
+        window.update(|window, cx| handle.open(window, cx));
+        assert_eq!(grow(100.0, window).center().y, px(300.0));
     }
 
     /// The bug hunt (visual #3): a 448 px dialog in a 320 px Stream Manager

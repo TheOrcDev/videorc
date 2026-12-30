@@ -27,6 +27,7 @@ use crate::banners::{
     banner_thumbnail_file_name,
 };
 use crate::chat_commands::{ChatCommand, ChatCommandDraft, ChatCommandsState};
+use crate::command_clock::{BusyClock, BusyGuard};
 use crate::diagnostics::permission_pane_for_log;
 use crate::live_chat::{
     CommentsSendOperation, CommentsSendOperationPhase, LiveChatAuthorVerified,
@@ -72,6 +73,29 @@ const SCREEN_IMAGE_OPTIMIZER_TIMEOUT: Duration = Duration::from_secs(20);
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
+    /// How long the connection was held or waited for (`command_clock`).
+    busy: Arc<BusyClock>,
+}
+
+/// The connection, while its holder counts as busy with the disk.
+pub(crate) struct ConnectionGuard<'a> {
+    // Dropped in this order: the connection is free before the clock stops.
+    conn: std::sync::MutexGuard<'a, Connection>,
+    _busy: BusyGuard<'a>,
+}
+
+impl std::ops::Deref for ConnectionGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for ConnectionGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
 }
 
 /// The `app_settings` namespace of the UI settings store (plan 220 S1.4a):
@@ -947,6 +971,10 @@ struct ChatContribution {
     gift_parent: bool,
     gift_child: bool,
 }
+
+/// `app_settings` key: when YouTube was last disconnected. Written with the
+/// account's removal, read by [`Database::youtube_numbers_allowed`].
+const YOUTUBE_DISCONNECTED_AT: &str = "youtubeDisconnectedAt";
 
 const MAX_CHAT_TOTAL: u64 = 9_007_199_254_740_991;
 const MAX_CHAT_CURRENCIES: usize = 256;
@@ -1988,6 +2016,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
+            busy: BusyClock::of_process().clone(),
         };
         database.migrate()?;
         if let Err(error) = database.recover_cloud_recording_library() {
@@ -2001,6 +2030,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -2016,6 +2046,7 @@ impl Database {
         let database = Self {
             conn: Arc::new(Mutex::new(conn)),
             path: path.to_path_buf(),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -4793,6 +4824,90 @@ impl Database {
         Ok(exists.then(|| SessionChatTotals::LegacyUnavailable {
             session_id: session_id.to_string(),
         }))
+    }
+
+    /// Takes YouTube's part out of a session's support totals: the members,
+    /// tips and anything else its own messages added. YouTube's gifts carry
+    /// no gift group, so each message's part is the whole of what it added.
+    pub fn remove_youtube_support(
+        &self,
+        session_id: &str,
+        totals: &mut SessionChatTotals,
+    ) -> Result<()> {
+        let SessionChatTotals::Available {
+            platforms,
+            supporters,
+            bits,
+            tips,
+            raids,
+            ..
+        } = totals
+        else {
+            return Ok(());
+        };
+        let conn = self.lock()?;
+        let mut statement = conn.prepare(
+            "SELECT contributions.contribution_json
+             FROM live_chat_messages AS messages
+             JOIN live_chat_contributions AS contributions
+               ON contributions.message_id = messages.id
+             WHERE messages.session_id = ?1 AND messages.platform = ?2",
+        )?;
+        let rows = statement.query_map(
+            params![session_id, stream_platform_id(StreamPlatform::Youtube)],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let part: ChatContribution = serde_json::from_str(&row?)?;
+            *supporters = supporters.saturating_sub(part.supporters.unsigned_abs());
+            *bits = bits.saturating_sub(part.bits.unsigned_abs());
+            *raids = raids.saturating_sub(part.raids.unsigned_abs());
+            if let Some(tip) = tips
+                .iter_mut()
+                .find(|tip| Some(&tip.currency) == part.currency.as_ref())
+            {
+                tip.amount_micros = tip
+                    .amount_micros
+                    .saturating_sub(part.amount_micros.unsigned_abs());
+            }
+        }
+        tips.sort_by_key(|tip| std::cmp::Reverse(tip.amount_micros));
+        platforms.retain(|platform| *platform != StreamPlatform::Youtube);
+        Ok(())
+    }
+
+    /// Whether YouTube's numbers of a stream may still be sent anywhere: a
+    /// YouTube account is connected, it was by the time the stream ended, and
+    /// none was disconnected since the stream began. Disconnecting deletes the
+    /// account row, so a reconnect, with the same channel or another, starts a
+    /// new `connected_at` and brings no earlier stream's numbers back. That
+    /// also covers a disconnect made in a version before
+    /// [`YOUTUBE_DISCONNECTED_AT`].
+    pub fn youtube_numbers_allowed(
+        &self,
+        started_at: chrono::DateTime<Utc>,
+        ended_at: chrono::DateTime<Utc>,
+    ) -> Result<bool> {
+        let at = |value: &str| chrono::DateTime::parse_from_rfc3339(value).ok();
+        let connected_at = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT connected_at FROM platform_accounts WHERE platform = ?1",
+                params![stream_platform_id(StreamPlatform::Youtube)],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        };
+        if !connected_at
+            .as_deref()
+            .and_then(at)
+            .is_some_and(|connected_at| connected_at <= ended_at)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .load_setting::<String>(YOUTUBE_DISCONNECTED_AT)?
+            .is_none_or(|value| at(&value).is_some_and(|disconnected| disconnected < started_at)))
     }
 
     /// Every row of a session, oldest first (the memory pass reads a
@@ -7765,6 +7880,15 @@ impl Database {
             "DELETE FROM platform_accounts WHERE platform = ?1",
             params![platform_id],
         )?;
+        if platform == StreamPlatform::Youtube {
+            let now = Utc::now().to_rfc3339();
+            transaction.execute(
+                "INSERT INTO app_settings (key, value_json, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+                params![YOUTUBE_DISCONNECTED_AT, serde_json::to_string(&now)?, now],
+            )?;
+        }
         self.set_platform_account_generation_locked(
             &transaction,
             platform,
@@ -10219,20 +10343,35 @@ impl Database {
         )
     }
 
-    pub(crate) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
+    pub(crate) fn lock(&self) -> Result<ConnectionGuard<'_>> {
+        // Busy from here on: whoever waits for the connection waits for the
+        // disk under its holder.
+        let busy = self.busy.enter();
         // A panic on another thread while it held the connection must not
         // turn every later database call into a permanent error for the rest
         // of the process (chat persistence terminal, session rows unwritable).
         // rusqlite rolls an open transaction back when its guard drops, so the
         // connection behind a poisoned lock is still consistent.
         // Clearing the flag makes one panic one warning, not one per query.
-        Ok(self.conn.lock().unwrap_or_else(|poisoned| {
+        let conn = self.conn.lock().unwrap_or_else(|poisoned| {
             tracing::warn!(
                 "[storage] SQLite connection lock was poisoned by a panic; recovering the connection"
             );
             self.conn.clear_poison();
             poisoned.into_inner()
-        }))
+        });
+        Ok(ConnectionGuard { conn, _busy: busy })
+    }
+
+    /// How long, in total, the connection was held or waited for.
+    pub(crate) fn busy_for(&self) -> Duration {
+        self.busy.busy_for()
+    }
+
+    /// How many hold or wait for the connection right now.
+    #[cfg(test)]
+    pub(crate) fn users_for_tests(&self) -> usize {
+        self.busy.users()
     }
 }
 
@@ -12227,6 +12366,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         {
@@ -12292,6 +12432,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         {
@@ -13149,6 +13290,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database.migrate().unwrap();
         database
@@ -14765,6 +14907,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         database
             .conn
@@ -15370,6 +15513,7 @@ mod tests {
         let database = Database {
             conn: Arc::new(Mutex::new(Connection::open_in_memory().unwrap())),
             path: PathBuf::from(":memory:"),
+            busy: Arc::default(),
         };
         let names = |database: &Database| -> Vec<String> {
             let conn = database.lock().unwrap();
@@ -17230,6 +17374,7 @@ mod tests {
         let reopened = Database {
             conn: Arc::new(Mutex::new(Connection::open(&database_path).unwrap())),
             path: database_path.clone(),
+            busy: Arc::default(),
         };
         reopened.migrate().unwrap();
         let summary = reopened
@@ -18430,6 +18575,7 @@ mod tests {
         let reopened = Database {
             conn: Arc::new(Mutex::new(Connection::open(&database_path).unwrap())),
             path: database_path.clone(),
+            busy: Arc::default(),
         };
         reopened.migrate().unwrap();
 

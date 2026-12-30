@@ -121,21 +121,13 @@ void main() {
   outColor = sum / 12.0 + texture(t1, uv);
 }
 #else
-float hash(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
-}
-
 void main() {
   vec2 uv = gl_FragCoord.xy / u[0].xy;
   float exposure = u[4].y;
   vec3 hdr = texture(t0, uv).rgb * exposure;
   hdr += texture(t1, uv).rgb * exposure * u[4].z * 0.18;
-  float grain = (hash(gl_FragCoord.xy + fract(u[0].z * 7.31) * 113.0) - 0.5) * u[4].w;
   vec3 mapped = 1.0 - exp(-hdr);
-  float level = max(mapped.r, max(mapped.g, mapped.b));
-  mapped = clamp(mapped + grain * level, 0.0, 1.0) * u[5].w;
+  mapped = clamp(mapped, 0.0, 1.0) * u[5].w;
   float alpha = max(mapped.r, max(mapped.g, mapped.b));
   outColor = vec4((mapped + u[8].rgb * (1.0 - alpha)) * (1.0 - u[1].z), 1.0);
 }

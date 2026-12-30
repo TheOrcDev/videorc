@@ -44,13 +44,14 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::account;
+use crate::ai_route::{self, AiFeature};
 use crate::entitlements;
 use crate::protocol::{
     AiCapabilities, CleanCutCancelParams, CleanCutCondensedKeep, CleanCutEdl, CleanCutGetParams,
     CleanCutGetResult, CleanCutJob, CleanCutJobDetail, CleanCutJobState, CleanCutMode,
     CleanCutRenderParams, CleanCutStartParams, CleanCutTranscript, CleanCutTranscriptParams,
     CleanCutTranscriptSegment, CleanCutTranscriptWord, CleanCutUpdateEdlParams,
-    EntitlementsSnapshot, FeatureId,
+    EntitlementsSnapshot,
 };
 use crate::state::AppState;
 use crate::storage::{CleanCutJobCreation, CleanCutSource, PersistedCleanCutJob};
@@ -159,8 +160,11 @@ fn prepare_start(
             "Sign in to use Clean cut.",
         ));
     };
-    entitlements::require_feature(snapshot, FeatureId::CloudAi)
-        .map_err(|error| CleanCutRefusal::new(REFUSAL_PREMIUM_REQUIRED, error.to_string()))?;
+    if let Some(reason) =
+        ai_route::who_answers_with(state, AiFeature::CleanCut, snapshot).plan_refusal()
+    {
+        return Err(CleanCutRefusal::new(REFUSAL_PREMIUM_REQUIRED, reason));
+    }
     Ok(PreparedStart {
         session_id: session_id.to_string(),
         mode: params.mode,
@@ -735,14 +739,12 @@ async fn run_job(state: AppState, job_id: String, control: Arc<JobControl>) {
         }
 
         // The gates, every turn: the account may have changed while queued.
-        if let Err(error) =
-            entitlements::require_feature(&entitlements::current_entitlements(), FeatureId::CloudAi)
-        {
+        if let Some(reason) = ai_route::who_answers(&state, AiFeature::CleanCut).plan_refusal() {
             drop(permit);
             fail_job(
                 &state,
                 &mut persisted,
-                JobFailure::new(ERROR_PREMIUM_REQUIRED, error.to_string()),
+                JobFailure::new(ERROR_PREMIUM_REQUIRED, reason),
             );
             return;
         }

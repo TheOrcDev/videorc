@@ -510,6 +510,41 @@ describe('saved scenes keep live backgrounds (plan 190)', () => {
       })?.live
     ).toStrictEqual({ id: 'silk', look: 'champagne', motion: 'normal' })
   })
+
+  it("moves a scene saved with Horizon (0.40.3) to that look's stand-in", () => {
+    for (const [look, id, standIn] of [
+      ['silver-line', 'smoke', 'wisps'],
+      ['orbit', 'veils', 'cold-veil'],
+      ['coal-edge', 'veils', 'ember']
+    ]) {
+      const style = {
+        ...snapshotBackground(
+          liveSceneBackground('silk', {
+            look: 'satin',
+            motion: 'normal',
+            dimPercent: 35,
+            visibilityPercent: 30
+          })
+        )!,
+        scale: 120
+      }
+      const saved = {
+        ...style,
+        assetId: `live-horizon-${look}`,
+        live: { id: 'horizon', look, motion: 'normal' }
+      }
+      const moved = {
+        ...style,
+        assetId: `live-${id}-${standIn}`,
+        live: { id, look: standIn, motion: 'normal' }
+      }
+      expect(normalizeSavedBackground(saved)).toStrictEqual(moved)
+      expect(resolveSavedBackground(saved as never)?.managedAssetPath).toBe(
+        `videorc-asset://background/live-${id}-${standIn}.webp`
+      )
+      expect(normalizeSavedBackground(moved)).toStrictEqual(moved)
+    }
+  })
 })
 
 describe('saved scenes keep the microphone and system audio (owner, 2026-10-27)', () => {

@@ -436,52 +436,60 @@ fn marker_replay(
     }
 }
 
-pub async fn create_manual(
+/// Where on the capture's timeline a press lands, or why it can't.
+async fn press_on_timeline(
     state: &AppState,
-    params: CreateMarkerParams,
-) -> std::result::Result<SessionMarker, MarkerError> {
-    let params = normalize_create(params)?;
-    if let Some(marker) = state
-        .database
-        .marker_replay(&params, ClipMarkSource::Manual)?
-    {
-        return Ok(marker);
-    }
-    let status = crate::current_recording_status(state).await;
-    if !matches!(
-        status.state,
-        crate::protocol::RecordingState::Recording | crate::protocol::RecordingState::Streaming
-    ) {
-        return Err(refused(
-            "marker-session-unavailable",
-            "Start a recording or livestream before making a marker.",
-        ));
-    }
+    session_id: &str,
+) -> std::result::Result<f64, MarkerError> {
     let recording = state.recording.lock().await;
-    let active = recording.as_ref().ok_or_else(|| {
-        refused(
-            "no-active-session",
-            "No recording or livestream is running.",
-        )
-    })?;
-    if active.session_id != params.session_id {
+    let active = recording
+        .as_ref()
+        .filter(|active| !active.stop_requested)
+        .ok_or_else(|| {
+            refused(
+                "marker-session-unavailable",
+                "Start a recording or livestream before making a marker.",
+            )
+        })?;
+    if active.session_id != session_id {
         return Err(refused(
             "stale-session",
             "That recording or livestream is no longer active.",
         ));
     }
-    if active.stop_requested || state.process_shutdown_requested() {
+    if state.process_shutdown_requested() {
         return Err(refused(
             "session-stopping",
             "The session is stopping; no new marker was saved.",
         ));
     }
-    let (marker, inserted) = state.database.insert_marker(
-        &params,
-        ClipMarkSource::Manual,
-        active.capture_elapsed_seconds(),
-    )?;
-    drop(recording);
+    Ok(active.capture_elapsed_seconds())
+}
+
+pub async fn create_manual(
+    state: &AppState,
+    params: CreateMarkerParams,
+) -> std::result::Result<SessionMarker, MarkerError> {
+    let params = normalize_create(params)?;
+    // The moment first, then the disk. A slow save can take many seconds: the
+    // marker keeps the time of its press, and nobody else (Stop, the status,
+    // a scene change) waits for the recording slot meanwhile.
+    let (marker, inserted) = match press_on_timeline(state, &params.session_id).await {
+        Ok(at_seconds) => {
+            state
+                .database
+                .insert_marker(&params, ClipMarkSource::Manual, at_seconds)?
+        }
+        // A repeat of a press that was saved is answered after the capture's
+        // end too.
+        Err(refusal) => match state
+            .database
+            .marker_replay(&params, ClipMarkSource::Manual)?
+        {
+            Some(marker) => (marker, false),
+            None => return Err(refusal),
+        },
+    };
     if inserted {
         state.emit_event("session.marker.created", marker.clone())
     }
@@ -571,6 +579,48 @@ mod tests {
             label: label.map(str::to_string),
         }
     }
+    /// The disk was slow, not the press: the marker lands where it was made,
+    /// and Stop never waits for the recording slot behind its save.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_marker_saved_late_keeps_the_time_of_its_press() {
+        let (events, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState::new("test-token".to_string(), 1234, events, database());
+        *state.recording.lock().await = Some(crate::recording::test_active_recording_stub("a"));
+        let slow_disk = state.database.clone();
+        let (held_tx, held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let disk = std::thread::spawn(move || {
+            let _held = slow_disk.lock().unwrap();
+            let _ = held_tx.send(());
+            let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+        });
+        held.recv().unwrap();
+
+        let press_state = state.clone();
+        let press = tokio::spawn(async move { create_manual(&press_state, request(None)).await });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while state.database.users_for_tests() < 2 {
+            assert!(std::time::Instant::now() < until, "it waits for the disk");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let pressed_by = state
+            .recording
+            .try_lock()
+            .expect("nobody waits for the recording slot behind a save")
+            .as_ref()
+            .unwrap()
+            .capture_elapsed_seconds();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        release.send(()).unwrap();
+        let marker = press.await.unwrap().unwrap();
+        assert!(
+            marker.at_seconds <= pressed_by,
+            "made by {pressed_by}, stored at {}",
+            marker.at_seconds
+        );
+        disk.join().unwrap();
+    }
+
     #[test]
     fn label_validation_preserves_unicode_and_does_not_truncate() {
         assert_eq!(

@@ -266,6 +266,8 @@ pub fn render_chat(
     let border = hsla(theme.border);
     let (replies_error, moderation_error) = errors;
     let locked = view.unlock.is_some();
+    // Plan 285: these two shape what an own key's company answers, too.
+    let reading_locked = locked && !crate::app::ai_keys::sidekick_on_own_key();
     let auto = auto_chat(settings);
     let name =
         chat::display_name(settings.and_then(|s| s.persona.as_ref().map(|p| p.name.as_str())));
@@ -300,7 +302,7 @@ pub fn render_chat(
         .small(true)
         .accessibility_label(REPLY_TONE)
         .value(Some(tone))
-        .disabled(locked);
+        .disabled(reading_locked);
     for (id, label) in TONES {
         tone_control = tone_control.option(Segment::new(id, label));
     }
@@ -476,7 +478,7 @@ pub fn render_chat(
         .small(true)
         .accessibility_label(FLAG_SENSITIVITY)
         .value(Some(sensitivity))
-        .disabled(locked);
+        .disabled(reading_locked);
     for (id, label) in SENSITIVITIES {
         sensitivity_control = sensitivity_control.option(Segment::new(id, label));
     }
