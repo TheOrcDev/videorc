@@ -718,6 +718,9 @@ pub(crate) struct WindowsD3d11CaptureDecision {
     pub(crate) publish: bool,
     pub(crate) sequence: Option<u64>,
     pub(crate) qpc_timestamp: Option<i64>,
+    /// When Windows presented the desktop this frame shows, whatever the
+    /// pointer did since. `None` before the first desktop.
+    pub(crate) desktop_qpc: Option<i64>,
     pub(crate) liveness_qpc: i64,
     pub(crate) content_change: Option<WindowsD3d11CaptureContentChange>,
     pub(crate) cursor_mode: WindowsD3d11CursorMode,
@@ -753,6 +756,11 @@ pub(crate) struct WindowsD3d11CaptureSubmissionMetadata {
     pub(crate) capture_backend: WindowsD3d11CaptureBackend,
     pub(crate) sequence: u64,
     pub(crate) source_timestamp: i64,
+    /// When the desktop pixels were presented, on `timestamp_kind`'s clock.
+    /// `source_timestamp` also counts pointer moves, so a frame dated after a
+    /// Show can still hold the desktop from before it: Hide screen judges
+    /// this date (plan 210 D8). `None` is undated.
+    pub(crate) desktop_timestamp: Option<i64>,
     pub(crate) timestamp_kind: WindowsD3d11CaptureTimestampKind,
     pub(crate) accumulated_frames: u32,
     pub(crate) content_change: WindowsD3d11CaptureContentChange,
@@ -778,6 +786,7 @@ impl WindowsD3d11CaptureSubmissionMetadata {
             capture_backend: WindowsD3d11CaptureBackend::DesktopDuplication,
             sequence: decision.sequence?,
             source_timestamp: decision.qpc_timestamp?,
+            desktop_timestamp: decision.desktop_qpc,
             timestamp_kind: WindowsD3d11CaptureTimestampKind::QueryPerformanceCounter,
             accumulated_frames: observation.accumulated_frames,
             content_change: decision.content_change?,
@@ -829,6 +838,8 @@ impl WindowsD3d11CaptureSubmissionMetadata {
             capture_backend: plan.backend,
             sequence,
             source_timestamp: system_relative_hundred_nanoseconds,
+            // Windows composes and dates the whole picture at once.
+            desktop_timestamp: Some(system_relative_hundred_nanoseconds),
             timestamp_kind: WindowsD3d11CaptureTimestampKind::SystemRelativeHundredNanoseconds,
             accumulated_frames: 1,
             content_change: WindowsD3d11CaptureContentChange::WindowsGraphicsCaptureFrame,
@@ -849,6 +860,9 @@ pub(crate) struct WindowsD3d11DesktopDuplicationState {
     cursor_mode: WindowsD3d11CursorMode,
     previous_pointer: Option<WindowsD3d11PointerObservation>,
     has_uncomposited_desktop: bool,
+    /// The present the last acquired desktop came with, published or not: a
+    /// later pointer-only frame draws on that desktop.
+    desktop_qpc: Option<i64>,
     timeline: WindowsD3d11CaptureTimeline,
 }
 
@@ -869,6 +883,7 @@ impl WindowsD3d11DesktopDuplicationState {
             cursor_mode: WindowsD3d11CursorMode::Embedded,
             previous_pointer: None,
             has_uncomposited_desktop: false,
+            desktop_qpc: None,
             timeline: WindowsD3d11CaptureTimeline::new(),
         })
     }
@@ -918,6 +933,7 @@ impl WindowsD3d11DesktopDuplicationState {
         };
 
         if desktop_changed {
+            self.desktop_qpc = Some(observation.last_present_qpc);
             self.cursor_mode = if self.capture_cursor && observation.pointer.visible {
                 WindowsD3d11CursorMode::Separate
             } else if self.capture_cursor && self.cursor_mode == WindowsD3d11CursorMode::Separate {
@@ -966,6 +982,7 @@ impl WindowsD3d11DesktopDuplicationState {
             publish,
             sequence,
             qpc_timestamp,
+            desktop_qpc: self.desktop_qpc,
             liveness_qpc,
             content_change,
             cursor_mode: self.cursor_mode,
@@ -2484,6 +2501,37 @@ mod tests {
         assert_eq!(timeline.next(100), (2, 101, true));
         assert_eq!(timeline.next(99), (3, 102, true));
         assert_eq!(timeline.next(110), (4, 110, false));
+    }
+
+    /// Plan 210 D8: after a Show, a frame may only go on air when its desktop
+    /// was presented after it. A mouse move dates the frame, not the desktop.
+    #[test]
+    fn windows_d3d11_capture_dates_the_desktop_apart_from_the_pointer() {
+        let plan = WindowsD3d11CapturePlan::resolve(
+            "screen:dxgi:00000000000003f1:2",
+            true,
+            adapter(),
+            7,
+            WindowsD3d11WgcCursorExclusionProbe::default(),
+        )
+        .expect("Desktop Duplication");
+        let mut state = WindowsD3d11DesktopDuplicationState::new(7, true).expect("valid state");
+        let mut frame = |present, mouse, x| {
+            let observation = duplication_observation(present, mouse, pointer(true, x, 30, 1));
+            let decision = state.observe(observation).expect("a frame");
+            WindowsD3d11CaptureSubmissionMetadata::desktop_duplication(
+                plan,
+                decision,
+                observation,
+                WindowsD3d11OutputRotation::Identity,
+            )
+            .map(|metadata| (metadata.source_timestamp, metadata.desktop_timestamp))
+        };
+        // Presented at 100, the mouse moved at 250: one acquisition.
+        assert_eq!(frame(100, 250, 20), Some((250, Some(100))));
+        // The mouse alone, drawn on the desktop of 100.
+        assert_eq!(frame(0, 300, 21), Some((300, Some(100))));
+        assert_eq!(frame(400, 390, 22), Some((400, Some(400))));
     }
 
     #[test]
