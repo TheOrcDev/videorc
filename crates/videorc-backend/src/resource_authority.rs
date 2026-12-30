@@ -252,6 +252,23 @@ impl ResourceAuthority {
             .is_some()
     }
 
+    /// Stands for a disk that does not answer: until the guards drop, no
+    /// capability is stored and no background is registered.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self) -> impl Drop + '_ {
+        struct Held<'a> {
+            _entries: std::sync::MutexGuard<'a, HashMap<String, ResourceCapability>>,
+            _backgrounds: std::sync::MutexGuard<'a, HashMap<String, PathBuf>>,
+        }
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {}
+        }
+        Held {
+            _entries: self.entries.lock().unwrap(),
+            _backgrounds: self.managed_backgrounds.lock().unwrap(),
+        }
+    }
+
     #[cfg(test)]
     fn active_entry_count_at(&self, now: Instant) -> usize {
         let mut entries = self
