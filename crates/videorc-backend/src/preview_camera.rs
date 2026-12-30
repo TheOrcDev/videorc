@@ -9897,20 +9897,26 @@ mod windows {
                     }
                 }
                 Err(error) => {
+                    let refused =
+                        packets.is_some() && error.kind() == std::io::ErrorKind::InvalidData;
+                    if refused {
+                        // The pipe did not end, so FFmpeg is still running.
+                        // End it before anything else, also on Stop: the
+                        // killer leaves once `done` is set, and the `wait`
+                        // below has no limit.
+                        let _ = child
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .kill();
+                    }
                     if startup_sent {
                         // Ran and then ended (stop, unplug, or EOF); the caller
                         // must not retry a preview that already went live.
                         outcome = Some(CameraPreviewAttempt::ProducedFrames);
                     } else if stop_flag.load(Ordering::Acquire) {
                         outcome = Some(CameraPreviewAttempt::Stopped);
-                    } else if packets.is_some() && error.kind() == std::io::ErrorKind::InvalidData {
+                    } else if refused {
                         outcome = Some(CameraPreviewAttempt::PacketsRefused(error.to_string()));
-                        // FFmpeg is still running: free the camera for the
-                        // next attempt.
-                        let _ = child
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .kill();
                     } else {
                         read_error = Some(error);
                     }
