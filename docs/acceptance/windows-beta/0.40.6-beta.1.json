@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "kind": "videorc-windows-beta-owner-waiver",
+  "status": "OWNER_WAIVED",
+  "app": "gpui",
+  "releaseId": "0.40.6-beta.1",
+  "sourceCommit": "46986cdef4f9a9e896d8fcac737b361b293821c4",
+  "candidateIdentity": "windows:gpui:0.40.6-beta.1:46986cdef4f9a9e896d8fcac737b361b293821c4:sha256:71976679aacefc3f1811de7aaccde63f0d9d617d00e2a3e9325ef9c6331769b2",
+  "signRun": "https://github.com/TheOrcDev/videorc/actions/runs/52808367540",
+  "installer": {
+    "filename": "Videorc-0.40.6-win-x64.exe",
+    "sha256": "71976679aacefc3f1811de7aaccde63f0d9d617d00e2a3e9325ef9c6331769b2",
+    "sizeBytes": 142788584,
+    "publisherName": "Uros Miric"
+  },
+  "decidedAt": "2026-12-30T19:15:00.000Z",
+  "decidedBy": "release-owner",
+  "basis": "virtual-machine-acceptance",
+  "statement": "This Windows Beta ships on the release owner's waiver. No physical acceptance pass ran on a Windows PC. Its basis is the virtual machine acceptance run linked in this record.",
+  "virtualMachineAcceptance": {
+    "result": "PASS",
+    "passedChecks": 5,
+    "totalChecks": 5,
+    "evidenceUrl": "https://github.com/TheOrcDev/videorc/pull/3638#issuecomment-8232194024"
+  },
+  "physicalAcceptance": {
+    "performed": false
+  }
+}
