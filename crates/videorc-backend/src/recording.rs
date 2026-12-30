@@ -26448,9 +26448,12 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
 /// time it did not run (this computer slept) as an explicit gap and the audio
 /// bus fills it with silence. FFmpeg closes an MPEG-TS gap over 10 s on its
 /// own: it then reads the sound at the picture's pace, so the bus trails by
-/// the whole gap for good and drops every later sound. An hour of silence is
-/// about 700 MB of PCM; past that the gap is closed as before.
-const BRIDGE_KEPT_GAP_SECONDS: u32 = 3_600;
+/// the whole gap for good and drops every later sound. While FFmpeg works
+/// through the silence it takes no pictures, and a picture that cannot get
+/// into the pipe for 2 s (`MEDIA_FOUNDATION_FIFO_WRITE_HARD_TIMEOUT`) ends the
+/// output: on half a core at 50 Mbit/s a 10 minute gap already takes 1.6 s
+/// (review of #3633). Past 5 minutes the gap is closed as before.
+const BRIDGE_KEPT_GAP_SECONDS: u32 = 300;
 
 pub(crate) fn bridge_ffmpeg_base_args() -> Vec<String> {
     vec![
