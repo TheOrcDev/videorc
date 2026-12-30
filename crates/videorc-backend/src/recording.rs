@@ -5276,6 +5276,30 @@ fn restore_selected_sources(params: &mut StartSessionParams) -> bool {
     selected
 }
 
+/// The cameras this start may show, in its sources, layouts and scenes. An
+/// empty scene gets its sources in between: after a camera that may not run
+/// has left the selection, so the scene keeps no black box for it, and with
+/// the names the running cameras go by.
+async fn settle_session_sources(state: &AppState, params: &mut StartSessionParams) {
+    let renamed =
+        crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout).await;
+    renamed.in_layout(&mut params.layout);
+    if restore_selected_sources(params) {
+        tracing::warn!(
+            "[session-start] the app's scene had no source; the session uses the selected screen and camera"
+        );
+    }
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
+}
+
 /// Plan 181: a buffer-only session composes exactly like a record-only
 /// session (same bridge, encoder posture, overlay plan) and writes no file;
 /// the replay ring is its only output. The request shape is kept in the
@@ -5302,23 +5326,7 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
-    if restore_selected_sources(&mut params) {
-        tracing::warn!(
-            "[session-start] the app's scene had no source; the session uses the selected screen and camera"
-        );
-    }
-    let renamed =
-        crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
-    renamed.in_layout(&mut params.layout);
-    if let Some(scene) = params.scene.as_mut() {
-        renamed.in_scene(scene);
-    }
-    if let Some(simulcast) = params.simulcast.as_mut() {
-        renamed.in_layout(&mut simulcast.layout);
-        if let Some(scene) = simulcast.scene.as_mut() {
-            renamed.in_scene(scene);
-        }
-    }
+    settle_session_sources(&state, &mut params).await;
     // The app's word about this session's camera, noted once, as it arrives.
     // The start takes seconds and opens the camera again on its way: what the
     // app says meanwhile stays. A performance check records nobody's camera.
@@ -51339,6 +51347,16 @@ mod tests {
         assert_eq!(scene.sources, configured.sources);
         assert_eq!(scene.background, empty.background);
 
+        // A screen the layout hides comes back hidden.
+        let mut screen_hidden = params.clone();
+        screen_hidden.layout.source_visibility.capture = false;
+        screen_hidden.scene = Some(empty.clone());
+        assert!(restore_selected_sources(&mut screen_hidden));
+        let scene_hidden = screen_hidden.scene.expect("a scene");
+        assert!(scene_hidden.sources.iter().all(|source| {
+            source.device_id.as_deref() != Some("screen:one") || !source.visible
+        }));
+
         // A scene with its sources stays as sent, hidden or turned off too.
         let mut hidden = scene.clone();
         hidden.sources.truncate(1);
@@ -51359,6 +51377,40 @@ mod tests {
         params.scene = None;
         assert!(!restore_selected_sources(&mut params));
         assert!(params.scene.is_none());
+    }
+
+    /// Review of #3627: a second camera that may not run leaves the start
+    /// before the empty scene is filled, so the main camera has the whole
+    /// picture and no box stays black.
+    #[tokio::test]
+    async fn an_empty_scene_is_filled_without_a_camera_that_is_not_ready() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = None;
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:main".into());
+        params.sources.cameras = vec!["camera:not-ready".into()];
+        params.sources.test_pattern = false;
+        params.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        let both = requested_session_scene(&params);
+        assert_eq!(both.sources.len(), 2, "the split has a box for each");
+        params.scene = Some(Scene {
+            sources: Vec::new(),
+            ..both
+        });
+
+        settle_session_sources(&test_state(), &mut params).await;
+
+        assert!(params.sources.cameras.is_empty());
+        let scene = params.scene.clone().expect("a scene");
+        let cameras: Vec<_> = scene
+            .sources
+            .iter()
+            .map(|source| source.device_id.as_deref())
+            .collect();
+        assert_eq!(cameras, [Some("camera:main")]);
+        params.scene = None;
+        assert_eq!(scene.sources, requested_session_scene(&params).sources);
     }
 
     #[test]
