@@ -69,7 +69,7 @@ use videorc_app_core::client::socket::decode_result;
 use videorc_app_core::client::{BackendSocket, Method, RpcError, codes};
 use videorc_app_core::process::BackendBootstrap;
 use videorc_app_core::studio::scene_switch::{
-    is_scene_reload_superseded, scene_reload_retry_delay,
+    is_background_unregistered, is_scene_reload_superseded, scene_reload_retry_delay,
 };
 use videorc_app_core::supervisor::BackendState;
 use videorc_app_core::{Level, Logger};
@@ -2415,10 +2415,9 @@ const BACKGROUND_WAITS: u32 = 40;
 fn scene_waits_for_a_background(error: &anyhow::Error, policy: &ScenePolicy) -> bool {
     policy.background_waits < BACKGROUND_WAITS
         && error.chain().any(|cause| {
-            cause.downcast_ref::<RpcError>().is_some_and(|error| {
-                error.code == "managed-background-rejected"
-                    && error.message.contains("is not registered")
-            })
+            cause
+                .downcast_ref::<RpcError>()
+                .is_some_and(is_background_unregistered)
         })
 }
 

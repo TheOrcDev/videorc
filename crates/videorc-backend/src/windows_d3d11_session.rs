@@ -7,9 +7,14 @@ use crate::windows_displays::WindowsScreenId;
 
 pub(crate) const WINDOWS_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_D3D11_MEDIA";
 pub(crate) const WINDOWS_REQUIRE_D3D11_MEDIA_ENV: &str = "VIDEORC_WINDOWS_REQUIRE_D3D11_MEDIA";
-// CFR is deadline-paced by the session pump. A blocking AcquireNextFrame
-// would consume essentially the entire 60-fps budget on a static desktop.
-const WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS: u32 = 0;
+// How long the capture owner may wait for a picture. It waits on its own
+// thread and the pump takes the answer on its next tick, so this never spends
+// the pump's deadline. With no wait, a request made within about a millisecond
+// before the display's refresh finds nothing and the next one finds two
+// pictures: a 60 fps take that starts in that phase stays there and shows
+// every second picture (#3615, measured on a GTX 1650 SUPER). It stays well
+// under half a 60 fps tick, so the answer is there when the pump looks.
+const WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS: u32 = 4;
 // The D3D11 capture/compositor/Media Foundation path takes every output a
 // level 5.1 H.264 encoder must accept (#173): 1440p60 and 4K30 measured on the
 // GTX 1650 SUPER host. An encoder that still refuses the size fails the pump's
@@ -1076,6 +1081,48 @@ impl WindowsD3d11CfrSequencer {
             source_sequence,
             repeated_source,
         }))
+    }
+}
+
+/// The second half of one render tick's native capture poll: the right to ask
+/// for the next picture, which only [`take_capture_answer`] hands out.
+///
+/// The capture owner answers a request on its own thread, so an answer is
+/// usually there on the next tick. Each tick takes that answer, uses it, and
+/// then asks for the next picture. Asking only on a tick that began with no
+/// request outstanding brought a new picture on every second tick, half the
+/// output rate (#3615). Asking before the answer is used would need one more
+/// capture texture, and would ask a capture that has just failed.
+#[cfg(any(target_os = "windows", test))]
+#[must_use = "a tick that never asks gets no picture on the next one"]
+struct CaptureTurn(());
+
+/// Takes the answer to the outstanding request, if it is ready.
+#[cfg(any(target_os = "windows", test))]
+fn take_capture_answer<P, A>(
+    pending: &mut Option<P>,
+    poll: impl FnOnce(&mut P) -> Option<A>,
+) -> (Option<A>, CaptureTurn) {
+    let answer = pending.as_mut().and_then(poll);
+    if answer.is_some() {
+        *pending = None;
+    }
+    (answer, CaptureTurn(()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl CaptureTurn {
+    /// Asks for the next picture, unless a request is still outstanding.
+    fn ask_next<P, E>(
+        self,
+        pending: &mut Option<P>,
+        may_ask: bool,
+        ask: impl FnOnce() -> Result<P, E>,
+    ) -> Result<(), E> {
+        if may_ask && pending.is_none() {
+            *pending = Some(ask()?);
+        }
+        Ok(())
     }
 }
 
@@ -3386,7 +3433,12 @@ mod runtime {
             if seen_privacy.edge(privacy_now) {
                 privacy_hidden = privacy_hidden_now;
                 privacy_resume_pending = !privacy_hidden_now;
-                pending_capture = None;
+                // The outstanding request stays, and its answer is judged
+                // below: dropped while hidden, and after Show unless it is
+                // dated after the Show. Dropping only this side of it here
+                // left the media thread working on it, so a quick Show asked
+                // again too early, and that error ended the native capture
+                // for the rest of the take.
                 if privacy_hidden_now
                     && super::privacy_edge_may_hold(cfr.source_frame(), published_source_frame)
                 {
@@ -3542,27 +3594,8 @@ mod runtime {
                     slow_source.map(|(identity, source)| (identity, source.slow_cpu_copies()));
             }
             let mut new_capture_sequence = None;
-            if native_capture && !privacy_hidden && pending_capture.is_none() {
-                match client.begin_capture_poll(
-                    super::WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS,
-                    vec![WindowsD3d11MediaRole::Compositor],
-                ) {
-                    Ok(pending) => pending_capture = Some(pending),
-                    Err(error) if is_transient_pressure(&error) => {
-                        update_snapshot(&snapshot, |current| {
-                            current.pressure_skips = current.pressure_skips.saturating_add(1)
-                        });
-                    }
-                    Err(error) => {
-                        finish_with_error(&snapshot, &mut startup_tx, error.to_string());
-                        break;
-                    }
-                }
-            }
-            let acquired = pending_capture.as_mut().and_then(|pending| pending.poll());
-            if acquired.is_some() {
-                pending_capture = None;
-            }
+            let (acquired, capture_turn) =
+                super::take_capture_answer(&mut pending_capture, |pending| pending.poll());
             match acquired.unwrap_or(Ok(None)) {
                 Ok(Some(capture)) if privacy_hidden => {
                     // Hidden between the poll and its answer: the lease is
@@ -3650,6 +3683,27 @@ mod runtime {
                         &mut startup_tx,
                         format!("D3D11 capture stopped: {error}"),
                     );
+                    break;
+                }
+            }
+            match capture_turn.ask_next(
+                &mut pending_capture,
+                native_capture && !privacy_hidden,
+                || {
+                    client.begin_capture_poll(
+                        super::WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS,
+                        vec![WindowsD3d11MediaRole::Compositor],
+                    )
+                },
+            ) {
+                Ok(()) => {}
+                Err(error) if is_transient_pressure(&error) => {
+                    update_snapshot(&snapshot, |current| {
+                        current.pressure_skips = current.pressure_skips.saturating_add(1)
+                    });
+                }
+                Err(error) => {
+                    finish_with_error(&snapshot, &mut startup_tx, error.to_string());
                     break;
                 }
             }
@@ -7696,10 +7750,13 @@ mod tests {
 
     #[test]
     fn windows_d3d11_cfr_repeats_retained_static_source_at_render_cadence() {
-        assert_eq!(
-            WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS, 0,
-            "static-source CFR must not spend its 60-fps deadline blocking on capture"
-        );
+        // The capture owner waits on its own thread (the pump only looks for
+        // the answer), so a static source costs the pump nothing. The wait
+        // must span the refresh, and end long before the next 60 fps tick.
+        const {
+            assert!(WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS >= 2);
+            assert!(WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS * 2 < 1000 / 60);
+        }
         let mut sequencer = WindowsD3d11CfrSequencer::default();
         let first = sequencer.advance(Some(41)).unwrap().unwrap();
         let repeats = [
@@ -7716,6 +7773,122 @@ mod tests {
             [(2, 41), (3, 41), (4, 41)]
         );
         assert!(repeats.iter().all(|tick| tick.repeated_source));
+    }
+
+    /// A capture owner with `textures` textures. It answers a request
+    /// `answer_after` ticks later, never within the tick that asked.
+    struct FakeCapture {
+        textures: usize,
+        answer_after: u64,
+        fails_on_tick: Option<u64>,
+        asked: Vec<u64>,
+    }
+
+    /// Runs the poll the way the media loop does (take the answer, use it, ask
+    /// again) and returns the ticks that got a new picture.
+    fn ticks_with_a_new_picture(ticks: u64, capture: &mut FakeCapture) -> Vec<u64> {
+        let mut pending: Option<u64> = None;
+        let mut picture_in_hand = false;
+        let mut native_capture = true;
+        let mut fresh = Vec::new();
+        for tick in 0..ticks {
+            let (answer, turn) = take_capture_answer(&mut pending, |asked_on| {
+                (tick >= *asked_on + capture.answer_after)
+                    .then_some(capture.fails_on_tick != Some(tick))
+            });
+            match answer {
+                // The new picture replaces the one in hand and frees it.
+                Some(true) => {
+                    picture_in_hand = true;
+                    fresh.push(tick);
+                }
+                Some(false) => native_capture = false,
+                None => {}
+            }
+            turn.ask_next(&mut pending, native_capture, || {
+                assert!(
+                    usize::from(picture_in_hand) < capture.textures,
+                    "no free texture on tick {tick}"
+                );
+                capture.asked.push(tick);
+                Ok::<_, ()>(tick)
+            })
+            .unwrap();
+        }
+        fresh
+    }
+
+    #[test]
+    fn windows_d3d11_capture_poll_takes_a_new_picture_on_every_tick() {
+        let mut capture = FakeCapture {
+            textures: 2,
+            answer_after: 1,
+            fails_on_tick: None,
+            asked: Vec::new(),
+        };
+        assert_eq!(
+            ticks_with_a_new_picture(30, &mut capture),
+            (1..30).collect::<Vec<_>>(),
+            "a moving screen must give every tick after the first a new picture"
+        );
+        // An owner that needs two ticks is asked again as soon as it answers.
+        capture.answer_after = 2;
+        assert_eq!(
+            ticks_with_a_new_picture(9, &mut capture),
+            vec![2, 4, 6, 8],
+            "a slow answer is waited for, never asked for twice"
+        );
+    }
+
+    #[test]
+    fn windows_d3d11_capture_poll_asks_for_nothing_while_it_may_not() {
+        // Hidden (plan 210 D8) or retired: no request may start.
+        let mut pending: Option<u8> = None;
+        let (answer, turn) = take_capture_answer(&mut pending, |_| Some(()));
+        assert!(answer.is_none());
+        turn.ask_next(&mut pending, false, || -> Result<u8, ()> {
+            panic!("asked while it may not")
+        })
+        .unwrap();
+        assert!(pending.is_none());
+        // The answer in flight is still collected, so the caller can drop it.
+        pending = Some(1);
+        let (answer, turn) = take_capture_answer(&mut pending, |_| Some(()));
+        assert!(answer.is_some());
+        turn.ask_next(&mut pending, false, || -> Result<u8, ()> {
+            panic!("asked while it may not")
+        })
+        .unwrap();
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn windows_d3d11_capture_poll_never_asks_a_failed_capture_again() {
+        let mut capture = FakeCapture {
+            textures: 2,
+            answer_after: 1,
+            fails_on_tick: Some(4),
+            asked: Vec::new(),
+        };
+        // The failure is seen before the tick asks: tick 4 asks for nothing.
+        assert_eq!(ticks_with_a_new_picture(8, &mut capture), vec![1, 2, 3]);
+        assert_eq!(capture.asked, vec![0, 1, 2, 3]);
+    }
+
+    /// A Hide and a Show inside one request: it stays the only one, so the
+    /// capture never refuses a second one as already in flight.
+    #[test]
+    fn windows_d3d11_capture_poll_keeps_one_request_across_a_quick_hide_and_show() {
+        let mut pending = Some(1_u8);
+        for hidden in [true, false] {
+            let (answer, turn) = take_capture_answer(&mut pending, |_| None::<()>);
+            assert!(answer.is_none(), "still in flight");
+            turn.ask_next(&mut pending, !hidden, || -> Result<u8, ()> {
+                panic!("asked again while a request is in flight")
+            })
+            .unwrap();
+        }
+        assert_eq!(pending, Some(1));
     }
 
     #[test]

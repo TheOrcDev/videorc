@@ -15286,6 +15286,8 @@ describe('real StudioProvider lifecycle', () => {
         mp4Path: `/recordings/${sessionId}.mp4`,
         updatedAt: now
       })
+      // The first one goes through a lazy import, however long that takes.
+      await waitForObservation(() => starts().length > 0)
       await settle()
     }
     expect(starts()).toEqual([
@@ -15310,8 +15312,12 @@ describe('real StudioProvider lifecycle', () => {
     const listsBefore = backend.sentCommands.filter(
       (command) => command.method === 'sessions.list'
     ).length
+    const readyEntries = () =>
+      notifications.snapshot().filter((entry) => entry.title.startsWith('Your clean cut is ready'))
     await emit('cleanCut.status', completed)
-    await settle()
+    // The entry comes through two lazy imports; a busy machine needs longer
+    // for them than a fixed pause.
+    await waitForObservation(() => readyEntries().length > 0)
     await emit('cleanCut.status', completed)
     await settle()
     // Work that finished out of view waits behind the bell: one entry, no
@@ -15321,9 +15327,7 @@ describe('real StudioProvider lifecycle', () => {
         ([title]) => typeof title === 'string' && title.startsWith('Your clean cut is ready')
       )
     ).toHaveLength(0)
-    const ready = notifications
-      .snapshot()
-      .filter((entry) => entry.title.startsWith('Your clean cut is ready'))
+    const ready = readyEntries()
     expect(ready).toHaveLength(1)
     expect(ready[0]).toMatchObject({
       title: 'Your clean cut is ready (10:00 → 7:30)',

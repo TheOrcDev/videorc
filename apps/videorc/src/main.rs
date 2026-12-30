@@ -621,6 +621,14 @@ fn main() -> Result<()> {
         supervisor.state(),
         logger.clone(),
         &paths.user_data_dir,
+        {
+            let snapshots = studio.watch();
+            move || {
+                let snapshot = snapshots.borrow();
+                let background = snapshot.scenes.working_background.as_ref()?;
+                Some(background.get("assetId")?.as_str()?.to_string())
+            }
+        },
     );
     // Videorc Camera's extension: activated when the backend's switch is on.
     let camera_controller = camera::Camera::install(
