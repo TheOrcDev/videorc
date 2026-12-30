@@ -1087,7 +1087,9 @@ fn privacy_edge_hold_ends(
 /// acquired after a Show may take over from the store's stand-in. Only one
 /// the capture dated at or after the Show: Desktop Duplication hands over the
 /// last frame it presented, which can be from before the Show, and Windows
-/// Graphics Capture can have one queued. An undated frame never takes over;
+/// Graphics Capture can have one queued. The date is the desktop's, never the
+/// pointer's: a mouse move after the Show also hands over a frame, drawn on
+/// the desktop from before it. An undated frame never takes over;
 /// the stand-in keeps drawing the store, whose own gate holds anything it
 /// can't trust.
 #[cfg(any(target_os = "windows", test))]
@@ -1192,21 +1194,20 @@ mod runtime {
         WindowsD3d11StartupEvidence, tick_held_screen_frame, windows_d3d11_terminal_source_error,
     };
 
-    /// Plan 210 D8: a native capture frame's time on `Instant`'s clock, from
-    /// its own counter (Desktop Duplication's QPC present time, or Windows
+    /// Plan 210 D8: when a native frame's desktop was presented, on `Instant`'s clock, from
+    /// its own counter (the QPC time of its desktop's last present, or Windows
     /// Graphics Capture's `SystemRelativeTime`).
-    fn native_capture_instant(
+    fn native_desktop_instant(
         metadata: &crate::windows_d3d11_capture::WindowsD3d11CaptureSubmissionMetadata,
     ) -> Option<Instant> {
         use crate::windows_d3d11_capture::WindowsD3d11CaptureTimestampKind;
+        let presented = metadata.desktop_timestamp?;
         match metadata.timestamp_kind {
             WindowsD3d11CaptureTimestampKind::QueryPerformanceCounter => {
-                crate::screen_privacy::windows_clock::instant_for_qpc(metadata.source_timestamp)
+                crate::screen_privacy::windows_clock::instant_for_qpc(presented)
             }
             WindowsD3d11CaptureTimestampKind::SystemRelativeHundredNanoseconds => {
-                crate::screen_privacy::windows_clock::instant_for_system_relative_100ns(
-                    metadata.source_timestamp,
-                )
+                crate::screen_privacy::windows_clock::instant_for_system_relative_100ns(presented)
             }
         }
     }
@@ -3369,7 +3370,7 @@ mod runtime {
                 Ok(Some(capture))
                     if privacy_resume_pending
                         && !super::native_frame_may_take_over_after_show(
-                            native_capture_instant(&capture.metadata),
+                            native_desktop_instant(&capture.metadata),
                             screen_privacy.view().shown_at,
                         ) =>
                 {

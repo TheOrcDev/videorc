@@ -132,6 +132,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
   ]),
   capture: Object.freeze([
     'windows_d3d11_capture::tests::windows_d3d11_capture_copies_before_releasing_duplication_frame',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_dates_the_desktop_apart_from_the_pointer',
     'windows_d3d11_capture::tests::windows_d3d11_capture_draws_a_returning_pointer_on_the_latest_desktop',
     'windows_d3d11_capture::tests::windows_d3d11_capture_draws_no_pointer_before_its_shape_arrives',
     'windows_d3d11_capture::tests::windows_d3d11_capture_keeps_drawing_a_pointer_that_does_not_move',
