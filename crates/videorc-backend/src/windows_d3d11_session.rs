@@ -732,16 +732,43 @@ fn media_adapter_order(
     hardware: &[DxgiAdapterLuid],
     memory: Option<&MediaAdapterMemory>,
 ) -> Vec<DxgiAdapterLuid> {
-    match memory.filter(|memory| memory.hardware == hardware) {
-        Some(MediaAdapterMemory {
-            works_on: Some(works_on),
-            ..
-        }) => vec![*works_on, monitor],
-        Some(_) => vec![monitor],
-        None => std::iter::once(monitor)
-            .chain(hardware.iter().copied().filter(|luid| *luid != monitor))
-            .collect(),
+    let memory = memory.filter(|memory| memory.hardware == hardware);
+    if memory.is_some_and(|memory| memory.works_on.is_none()) {
+        return vec![monitor];
     }
+    // The remembered adapter comes first, and the others still follow it: its
+    // encoder can stop starting too.
+    let mut order = Vec::with_capacity(hardware.len() + 1);
+    for luid in memory
+        .and_then(|memory| memory.works_on)
+        .into_iter()
+        .chain([monitor])
+        .chain(hardware.iter().copied())
+    {
+        if !order.contains(&luid) {
+            order.push(luid);
+        }
+    }
+    order
+}
+
+/// Whether a recovery's new generation follows the one the device lost. The
+/// start's first try must be the immediate successor, so nothing else came in
+/// between; when no encoder started there, its later tries on the other
+/// adapters (#3619) took the generations after it.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn recovered_generation_follows(
+    failed_generation: u64,
+    first_try_generation: u64,
+    recovered_generation: u64,
+) -> Result<(), String> {
+    let expected = failed_generation.saturating_add(1);
+    if first_try_generation == expected && recovered_generation >= expected {
+        return Ok(());
+    }
+    Err(format!(
+        "D3D11 recovery expected generation {expected}, received {recovered_generation} (first try {first_try_generation})"
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -1748,6 +1775,9 @@ mod runtime {
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub(crate) struct WindowsD3d11SessionPumpSnapshot {
         pub(crate) generation: u64,
+        /// The generation of this start's first try. It differs from
+        /// `generation` when another adapter had to take over (#3619).
+        pub(crate) first_try_generation: u64,
         pub(crate) authority_adapter_luid: u64,
         pub(crate) capture_adapter_luid: u64,
         pub(crate) compositor_adapter_luid: u64,
@@ -1942,8 +1972,9 @@ mod runtime {
         }
 
         /// Atomically rebinds every clone of this role's source handle. The
-        /// failed generation may be replaced only by its immediate successor;
-        /// delayed callbacks cannot overwrite a newer recovery.
+        /// failed generation may be replaced only by the start that directly
+        /// follows it (see [`super::recovered_generation_follows`]); delayed
+        /// callbacks cannot overwrite a newer recovery.
         pub(crate) fn replace_generation(
             &self,
             expected_generation: u64,
@@ -1989,13 +2020,17 @@ mod runtime {
                     self.role, replacement.role
                 ));
             }
-            let replacement = replacement.current();
-            let replacement_generation = replacement.generation();
-            if replacement_generation != expected_generation.saturating_add(1) {
-                return Err(format!(
-                    "D3D11 ticket source recovery expected generation {}, received {replacement_generation}",
-                    expected_generation.saturating_add(1)
-                ));
+            {
+                let replacement = replacement.current();
+                let replacement = replacement
+                    .snapshot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                super::recovered_generation_follows(
+                    expected_generation,
+                    replacement.first_try_generation,
+                    replacement.generation,
+                )?;
             }
             let current = self
                 .slot
@@ -2137,6 +2172,8 @@ mod runtime {
         roles: Vec<WindowsD3d11MediaRoleHandle>,
         client: WindowsD3d11MediaClient,
         status: WindowsD3d11DeviceStatus,
+        /// See [`WindowsD3d11SessionPumpSnapshot::first_try_generation`].
+        first_try_generation: u64,
         startup_trace: Vec<(RecordingStartPhase, Instant)>,
         capture_adapter_luid: u64,
         primary_encoder_adapter_luid: u64,
@@ -2224,15 +2261,21 @@ mod runtime {
             let adapters = super::media_adapters(own, &hardware);
             let mut refusals: Vec<String> = Vec::new();
             let mut remember = true;
+            let mut first_try_generation = None;
             for adapter in &adapters {
-                match Self::open_media_on(
+                let opened = Self::open_media_on(
                     coordinator,
                     monitor.on_adapter(*adapter),
                     plan,
                     live_sources,
                     resuming,
-                ) {
-                    Ok(opened) => {
+                );
+                // An encoder refuses only after its try got a generation.
+                let first_try_generation =
+                    *first_try_generation.get_or_insert(live_sources.generation);
+                match opened {
+                    Ok(mut opened) => {
+                        opened.first_try_generation = first_try_generation;
                         if opened.selection.crosses_adapters() {
                             tracing::warn!(
                                 "D3D11 session for {} runs on adapter {adapter} because no encoder started on adapter {own}, which drives this monitor{}",
@@ -2404,12 +2447,14 @@ mod runtime {
                     encoder_plan.in_flight,
                 )
                 .map_err(|error| {
-                    format!(
+                    // It waits for the capture to close: the next adapter's
+                    // capture needs its place (two may be open at once).
+                    let _ = client.stop_capture();
+                    WindowsD3d11MediaOpenError::encoder(format!(
                         "could not attach the {:?} Media Foundation surface encoder: {error}",
                         plan.primary_role
-                    )
-                })
-                .map_err(WindowsD3d11MediaOpenError::encoder)?;
+                    ))
+                })?;
             if primary_encoder.role != plan.primary_role
                 || !primary_encoder.diagnostics.d3d11_aware
                 || !primary_encoder.diagnostics.dxgi_manager_bound
@@ -2462,6 +2507,7 @@ mod runtime {
                 selection,
                 roles,
                 client,
+                first_try_generation: status.generation,
                 status,
                 startup_trace,
                 capture_adapter_luid,
@@ -2523,6 +2569,7 @@ mod runtime {
                 roles,
                 client,
                 status,
+                first_try_generation,
                 mut startup_trace,
                 capture_adapter_luid,
                 primary_encoder_adapter_luid,
@@ -2536,6 +2583,7 @@ mod runtime {
             let auxiliary_store = plan.auxiliary.map(|_| new_frame_store());
             let snapshot = Arc::new(StdMutex::new(WindowsD3d11SessionPumpSnapshot {
                 generation: status.generation,
+                first_try_generation,
                 authority_adapter_luid,
                 capture_adapter_luid,
                 compositor_adapter_luid: selection.adapter_luid.as_u64(),
@@ -7651,12 +7699,43 @@ mod tests {
             "the monitor's card is first now, and its encoder may start"
         );
 
+        // The monitor's own adapter worked after the remembered one failed:
+        // it is tried once, and the others stay in reach.
+        memory.works_on = Some(nvidia);
+        assert_eq!(
+            media_adapter_order(nvidia, &hardware, Some(&memory)),
+            [nvidia, intel]
+        );
+        let three = [intel, nvidia, luid(3)];
+        let remembered = MediaAdapterMemory {
+            hardware: three.to_vec(),
+            works_on: Some(luid(3)),
+        };
+        assert_eq!(
+            media_adapter_order(nvidia, &three, Some(&remembered)),
+            [luid(3), nvidia, intel]
+        );
+
         memory.works_on = None;
         assert_eq!(
             media_adapter_order(nvidia, &hardware, Some(&memory)),
             [nvidia],
             "nothing to try elsewhere"
         );
+    }
+
+    /// #3619: a recovery whose first adapter refused the encoder runs one
+    /// generation later. Any other gap is still refused.
+    #[test]
+    fn windows_d3d11_recovery_accepts_its_own_later_try_and_no_other_gap() {
+        assert!(recovered_generation_follows(7, 8, 8).is_ok());
+        assert!(recovered_generation_follows(7, 8, 9).is_ok());
+        for (first_try, recovered) in [(9, 9), (7, 8), (7, 7), (8, 7), (0, 0)] {
+            assert!(
+                recovered_generation_follows(7, first_try, recovered).is_err(),
+                "{first_try} then {recovered}"
+            );
+        }
     }
 
     #[test]

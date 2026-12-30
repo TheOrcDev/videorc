@@ -292,6 +292,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_session::tests::windows_d3d11_overlay_layer_geometry_follows_the_shared_rect_oracle',
     'windows_d3d11_session::tests::windows_d3d11_preview_store_copies_slow_only_while_the_native_capture_draws',
     'windows_d3d11_session::tests::windows_d3d11_pump_snapshot_defaults_render_telemetry_to_zero',
+    'windows_d3d11_session::tests::windows_d3d11_recovery_accepts_its_own_later_try_and_no_other_gap',
     'windows_d3d11_session::tests::windows_d3d11_render_tick_overrun_accounting_is_interval_relative',
     'windows_d3d11_session::tests::windows_d3d11_required_fails_closed_for_unsupported_session',
     'windows_d3d11_session::tests::windows_d3d11_scene_with_a_background_stays_on_d3d11',
