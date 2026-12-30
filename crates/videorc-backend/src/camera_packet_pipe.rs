@@ -4,7 +4,7 @@
 //! decoding, only passing on. A bare `rawvideo` pipe carries no lengths,
 //! though, so one packet cut short on the bus would shift every picture after
 //! it. AVI puts a tag and a length before each packet, at no measurable cost,
-//! and lets [`CameraPacketReader`] leave out a packet that is not a whole
+//! and lets [`CameraPacketReader`] leave out a packet that holds no whole
 //! frame.
 
 use std::io::{self, Read};
@@ -15,26 +15,39 @@ use std::io::{self, Read};
 /// timestamps and the backend reads none: it fills a gap with empty frames,
 /// and stops for good when the camera's clock steps back or jumps ahead by
 /// more than 60,000 frames, as it may when the computer wakes from sleep.
+/// `prescale` counts them in the new time base: in the camera's own, 100 ns,
+/// they all round to 0, and FFmpeg prints a warning for each one.
 pub(crate) const CAMERA_PACKET_PIPE_ARGS: [&str; 7] = [
     "-c:v",
     "copy",
     "-bsf:v",
-    "setts=ts=N:time_base=1/30",
+    "setts=ts=N:time_base=1/30:prescale=1",
     "-f",
     "avi",
     "-",
 ];
 
+/// Short packets in a row, before the first whole frame, that tell a camera
+/// whose packets are not the pipe's frames from one that starts unevenly.
+const SHORT_PACKETS_BEFORE_GIVING_UP: u32 = 5;
+
 /// Takes whole frames out of FFmpeg's AVI output.
 #[derive(Debug, Default)]
 pub(crate) struct CameraPacketReader {
     opened: bool,
-    warned: bool,
+    delivered: bool,
+    short_packets: u32,
 }
 
 impl CameraPacketReader {
-    /// Fills `frame` with the next packet of exactly its length, leaving out
-    /// any other. Fails when the pipe ends or does not carry AVI.
+    /// Fills `frame` from the next packet that holds a whole one. As FFmpeg's
+    /// raw decoder does, it ignores what a packet carries after the frame and
+    /// leaves out a packet that is too short.
+    ///
+    /// Fails when the pipe ends, and with [`io::ErrorKind::InvalidData`] when
+    /// it does not carry the camera's frames: it is not AVI, or it starts with
+    /// [`SHORT_PACKETS_BEFORE_GIVING_UP`] short packets. Once a frame has come
+    /// through, short packets never end it: the camera may recover.
     pub(crate) fn read_frame(&mut self, pipe: &mut impl Read, frame: &mut [u8]) -> io::Result<()> {
         if !self.opened {
             let mut riff = [0; 12];
@@ -56,19 +69,32 @@ impl CameraPacketReader {
                 // A list's chunks follow its type; its own length is unknown
                 // on a pipe.
                 b"LIST" => skip(pipe, 4)?,
-                b"00dc" | b"00db" => {
-                    if size as usize == frame.len() {
-                        pipe.read_exact(frame)?;
-                        return skip(pipe, padding(size));
-                    }
-                    if !std::mem::replace(&mut self.warned, true) {
+                b"00dc" | b"00db" if size as usize >= frame.len() => {
+                    pipe.read_exact(frame)?;
+                    self.delivered = true;
+                    let rest = u64::from(size) - frame.len() as u64;
+                    return skip(pipe, rest + padding(size));
+                }
+                // An empty one is FFmpeg's own, for a gap in the timestamps.
+                b"00dc" | b"00db" if size > 0 => {
+                    skip(pipe, u64::from(size) + padding(size))?;
+                    self.short_packets = self.short_packets.saturating_add(1);
+                    if self.short_packets == 1 {
                         tracing::warn!(
                             size,
                             expected = frame.len(),
-                            "The camera sent a packet that is not a whole frame; leaving it out"
+                            "The camera sent a packet shorter than a frame; leaving it out"
                         );
                     }
-                    skip(pipe, u64::from(size) + padding(size))?;
+                    if !self.delivered && self.short_packets >= SHORT_PACKETS_BEFORE_GIVING_UP {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "the camera's packets are shorter than a frame: {size} of {} bytes",
+                                frame.len()
+                            ),
+                        ));
+                    }
                 }
                 _ => skip(pipe, u64::from(size) + padding(size))?,
             }
@@ -127,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn a_packet_that_is_not_a_whole_frame_never_shifts_the_next() {
+    fn a_packet_of_another_length_never_shifts_the_next() {
         let pipe = avi(&[
             chunk(b"00dc", &[1; 8]),
             chunk(b"00dc", &[2; 5]),
@@ -137,8 +163,40 @@ mod tests {
             chunk(b"00db", &[5; 8]),
         ]);
         let (frames, end) = frames(&pipe, 8);
-        assert_eq!(frames, [[1; 8], [3; 8], [5; 8]]);
+        // The one that is too long still holds a whole frame.
+        assert_eq!(frames, [[1; 8], [3; 8], [4; 8], [5; 8]]);
         assert_eq!(end, io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn only_a_camera_that_starts_with_short_packets_is_given_up() {
+        let given_up = SHORT_PACKETS_BEFORE_GIVING_UP as usize;
+        let short = |count: usize| vec![chunk(b"00dc", &[2; 6]); count];
+        let whole = || vec![chunk(b"00dc", &[1; 8])];
+        for (chunks, frames_read, end_kind) in [
+            (short(given_up), 0, io::ErrorKind::InvalidData),
+            // An uneven start.
+            (
+                [short(given_up - 1), whole()].concat(),
+                1,
+                io::ErrorKind::UnexpectedEof,
+            ),
+            // Running: the camera may recover.
+            (
+                [whole(), short(3 * given_up), whole()].concat(),
+                2,
+                io::ErrorKind::UnexpectedEof,
+            ),
+            // FFmpeg's own empty packets say nothing about the camera.
+            (
+                [vec![chunk(b"00dc", &[]); 3 * given_up], whole()].concat(),
+                1,
+                io::ErrorKind::UnexpectedEof,
+            ),
+        ] {
+            let (frames, end) = frames(&avi(&chunks), 8);
+            assert_eq!((frames.len(), end), (frames_read, end_kind));
+        }
     }
 
     #[test]
@@ -164,10 +222,11 @@ mod tests {
     }
 
     /// FFmpeg itself, with the arguments the camera uses: every packet comes
-    /// through byte for byte, also when the camera's clock jumps or steps back.
+    /// through byte for byte, also when the camera's clock jumps or steps back,
+    /// and nothing is printed: the backend keeps all FFmpeg says until it ends.
     #[test]
     fn ffmpeg_hands_on_every_packet_whatever_the_clock_does() {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
         let Some(ffmpeg) = crate::ffmpeg::for_tests::real_ffmpeg() else {
             return;
         };
@@ -188,20 +247,27 @@ mod tests {
             "if(gte(N,4),(N-4)*333333,N*333333)",
         ] {
             let output = Command::new(&ffmpeg)
-                .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+                .args(["-hide_banner", "-loglevel", "warning", "-nostdin"])
                 .args(["-f", "rawvideo", "-video_size", "64x36"])
                 .args(["-pixel_format", "yuyv422", "-i"])
                 .arg(&input)
                 .args(CAMERA_PACKET_PIPE_ARGS.map(|arg| {
                     if arg.starts_with("setts=") {
-                        format!("setts=ts='{clock}':time_base=1/10000000,{arg}")
+                        // DirectShow's time base.
+                        format!("setts=ts='{clock}':time_base=1/10000000:prescale=1,{arg}")
                     } else {
                         arg.to_string()
                     }
                 }))
-                .stderr(Stdio::inherit())
                 .output()
                 .unwrap();
+            let printed = String::from_utf8_lossy(&output.stderr);
+            // Only about the raw file that stands in for the camera.
+            let printed = printed
+                .lines()
+                .filter(|line| !line.contains("Estimating duration from bitrate"))
+                .collect::<Vec<_>>();
+            assert_eq!(printed, Vec::<&str>::new(), "{clock}");
             let (received, end) = frames(&output.stdout, FRAME);
             assert!(received == sent, "{clock}: {} frames", received.len());
             assert_eq!(end, io::ErrorKind::UnexpectedEof, "{clock}");

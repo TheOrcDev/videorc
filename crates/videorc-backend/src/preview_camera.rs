@@ -5993,6 +5993,7 @@ fn windows_camera_packets_fit_pipe(
         && mode.format == DshowModeFormat::Raw("yuyv422".to_string())
         && (mode.width, mode.height) == (width, height)
         && !mode.color_tagged
+        && !mode.packets_refused
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -6216,6 +6217,8 @@ struct DshowVideoMode {
     /// says it doesn't (a mode the listing never showed). Its frames may then
     /// need the conversion in [`WINDOWS_CAMERA_YUYV_COLOR`].
     color_tagged: bool,
+    /// Its packets were tried as they are and are not the pipe's frames.
+    packets_refused: bool,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -6354,8 +6357,7 @@ fn parse_dshow_advertised_video_modes(stderr: &str) -> DshowAdvertisedVideoModes
     /// FFmpeg ends a mode's line with `(range, space/primaries/transfer)`
     /// when the camera names any of them, and with nothing when it names none.
     fn color_tagged(line: &str) -> bool {
-        line.rfind("fps=")
-            .is_some_and(|at| line[at..].contains('('))
+        line.rfind("fps=").is_none_or(|at| line[at..].contains('('))
     }
 
     /// `(size, fps)` after `min` or `max`: the `s=WxH` and `fps=F` tokens.
@@ -6415,6 +6417,7 @@ fn parse_dshow_advertised_video_modes(stderr: &str) -> DshowAdvertisedVideoModes
                 min_fps,
                 max_fps,
                 color_tagged: color_tagged(line),
+                packets_refused: false,
             });
         }
     }
@@ -6627,6 +6630,7 @@ fn windows_bus_step_down_attempts(
             min_fps: f64::from(rung.fps),
             max_fps: f64::from(rung.fps),
             color_tagged: true,
+            packets_refused: false,
         });
         let same_as_first = matches!(
             first_attempt,
@@ -6718,6 +6722,18 @@ impl WindowsAttemptLadder {
             self.on_bus_step_down = false;
         }
     }
+
+    /// The camera opened in this mode, but its packets are not the pipe's
+    /// frames. The same mode through FFmpeg's decoder and filter comes next,
+    /// before any other mode: this camera ran that way before packets were
+    /// passed through.
+    fn on_packets_refused(&mut self, mut attempt: WindowsCameraCaptureAttempt) {
+        self.on_failure(false);
+        if let WindowsCameraCaptureAttempt::Mode { mode, .. } = &mut attempt {
+            mode.packets_refused = true;
+            self.normal.push_front(attempt);
+        }
+    }
 }
 
 /// The DirectShow attempt ladder (issue #1271): the camera's own modes, best
@@ -6750,6 +6766,7 @@ fn windows_camera_capture_attempts(
                 min_fps: f64::from(fps),
                 max_fps: f64::from(fps),
                 color_tagged: true,
+                packets_refused: false,
             })
             .collect(),
     };
@@ -9585,6 +9602,17 @@ mod windows {
                     return;
                 }
                 CameraPreviewAttempt::Stopped => return,
+                CameraPreviewAttempt::PacketsRefused(reason) => {
+                    tracing::warn!(
+                        camera = %config.unique_id,
+                        attempt = attempt_index,
+                        attempt_ms,
+                        "Windows camera preview can't pass {mode} on as sent, trying it decoded: {reason}"
+                    );
+                    last_failure_was_bus_refusal = false;
+                    failures.push(format!("{mode}: {reason}"));
+                    ladder.on_packets_refused(attempt);
+                }
                 CameraPreviewAttempt::FailedBeforeFirstFrame(reason) => {
                     tracing::warn!(
                         camera = %config.unique_id,
@@ -9718,6 +9746,8 @@ mod windows {
         ProducedFrames,
         Stopped,
         FailedBeforeFirstFrame(String),
+        /// Packets came, but they are not the pipe's frames.
+        PacketsRefused(String),
     }
 
     /// One rung of the start ladder, sized: the box the camera fills, the
@@ -9873,6 +9903,14 @@ mod windows {
                         outcome = Some(CameraPreviewAttempt::ProducedFrames);
                     } else if stop_flag.load(Ordering::Acquire) {
                         outcome = Some(CameraPreviewAttempt::Stopped);
+                    } else if packets.is_some() && error.kind() == std::io::ErrorKind::InvalidData {
+                        outcome = Some(CameraPreviewAttempt::PacketsRefused(error.to_string()));
+                        // FFmpeg is still running: free the camera for the
+                        // next attempt.
+                        let _ = child
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .kill();
                     } else {
                         read_error = Some(error);
                     }
@@ -15396,6 +15434,60 @@ mod tests {
         }
     }
 
+    /// A camera whose packets don't fit keeps its mode: the next try is the same
+    /// one with the filter, and only then a different one.
+    #[test]
+    fn windows_camera_whose_packets_do_not_fit_tries_the_same_mode_decoded_next() {
+        use crate::camera_topology::PlannedCameraMode;
+        let advertised = DshowAdvertisedVideoModes {
+            modes: vec![
+                test_dshow_mode(yuy2(), 1920, 1080, 30.0, 30.0),
+                test_dshow_mode(yuy2(), 1280, 720, 30.0, 30.0),
+            ],
+        };
+        let new_ladder = || {
+            WindowsAttemptLadder::new(
+                1920,
+                1080,
+                30,
+                Some(&advertised),
+                &PlannedCameraMode::Unconstrained {
+                    preferred: None,
+                    estimated_mbps: 0.0,
+                },
+            )
+        };
+        let mut ladder = new_ladder();
+        let (first, _) = ladder.next_attempt().unwrap();
+        assert!(windows_camera_packets_fit_pipe(&first, (1920, 1080)));
+        ladder.on_packets_refused(first.clone());
+        let (decoded, _) = ladder.next_attempt().unwrap();
+        assert_eq!(decoded.label(), first.label());
+        assert!(!windows_camera_packets_fit_pipe(&decoded, (1920, 1080)));
+        // Then what a plain failure of the first try leads to.
+        ladder.on_failure(false);
+        let mut plain = new_ladder();
+        plain.next_attempt();
+        plain.on_failure(false);
+        assert_eq!(ladder.next_attempt(), plain.next_attempt());
+
+        // A lower mode the shared USB bus made it take keeps its size too.
+        let mut ladder = new_ladder();
+        ladder.next_attempt();
+        let lower = ladder.normal.pop_front().unwrap();
+        ladder.step_downs = [
+            lower.clone(),
+            WindowsCameraCaptureAttempt::NegotiatedDefault,
+        ]
+        .into();
+        ladder.on_failure(true);
+        let (stepped, _) = ladder.next_attempt().unwrap();
+        ladder.on_packets_refused(stepped);
+        let (decoded, _) = ladder.next_attempt().unwrap();
+        assert_eq!(decoded.label(), lower.label());
+        assert!(!windows_camera_packets_fit_pipe(&decoded, (1280, 720)));
+    }
+
     /// FFmpeg names a mode's colors in brackets at the end of its line, and
     /// one tagged line is enough: either line's mode may be the one it opens.
     #[test]
@@ -15472,6 +15564,7 @@ mod tests {
             min_fps,
             max_fps,
             color_tagged: false,
+            packets_refused: false,
         }
     }
 
@@ -15523,7 +15616,7 @@ mod tests {
         assert!(!input.iter().any(|arg| arg == "-vcodec"));
         // Piped at the mode's own size, as the camera sent it.
         assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
-        assert!(!args.iter().any(|arg| arg.contains("scale=")));
+        assert!(!args.iter().any(|arg| arg == "-vf"));
         assert!(!args.iter().any(|arg| arg.contains("prev_selected_t")));
     }
 
@@ -16545,6 +16638,7 @@ Error opening input file video=HP HD Camera."#;
             min_fps: 5.0,
             max_fps: 30.0,
             color_tagged: false,
+            packets_refused: false,
         };
         assert_eq!(
             windows_camera_attempt_output_dimensions(
