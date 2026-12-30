@@ -5238,6 +5238,44 @@ fn requested_session_scene(params: &StartSessionParams) -> Scene {
     })
 }
 
+/// A start whose scene has no source at all, though its capture config selects
+/// a screen or a camera the layout shows, gets the capture config's sources;
+/// the background and the rest of the scene stay as sent. Returns whether it
+/// did.
+///
+/// The app sends its copy of the committed scene. Just after the backend
+/// started that is the default scene, which has no source, and the reload the
+/// app asks for is refused while a live background's picture is still being
+/// registered. The Clips buffer then ran with only the background, and as
+/// long as it ran it also refused the reload before Record: the take had no
+/// screen. A streamer's scene never has an empty source list: a source turned
+/// off stays in it, without a device or hidden.
+fn restore_selected_sources(params: &mut StartSessionParams) -> bool {
+    let Some(scene) = params
+        .scene
+        .as_ref()
+        .filter(|scene| scene.sources.is_empty())
+    else {
+        return false;
+    };
+    let configured = scene_from_capture_config(SceneConfigParams {
+        transition_ms: None,
+        sources: params.sources.clone(),
+        layout: params.layout.clone(),
+        video: Some(params.output.video.clone()),
+        background: scene.background.clone(),
+        protected_overlay_window_ids: Vec::new(),
+    });
+    let selected = configured.sources.iter().any(|source| {
+        source.kind == SceneSourceKind::TestPattern
+            || source.device_id.as_deref().is_some_and(|id| !id.is_empty())
+    });
+    if let Some(scene) = params.scene.as_mut().filter(|_| selected) {
+        scene.sources = configured.sources;
+    }
+    selected
+}
+
 /// Plan 181: a buffer-only session composes exactly like a record-only
 /// session (same bridge, encoder posture, overlay plan) and writes no file;
 /// the replay ring is its only output. The request shape is kept in the
@@ -5264,6 +5302,11 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
+    if restore_selected_sources(&mut params) {
+        tracing::warn!(
+            "[session-start] the app's scene had no source; the session uses the selected screen and camera"
+        );
+    }
     let renamed =
         crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
     renamed.in_layout(&mut params.layout);
@@ -51257,6 +51300,65 @@ mod tests {
         assert!(!source_iso_video_output_supported(
             EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
         ));
+    }
+
+    #[test]
+    fn a_start_with_an_empty_scene_gets_the_selected_sources() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = Some("screen:one".into());
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:one".into());
+        params.sources.test_pattern = false;
+        params.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
+        params.layout.layout_preset = LayoutPreset::ScreenCamera;
+        let configured = requested_session_scene(&params);
+        assert_eq!(configured.sources.len(), 2);
+        let background: EffectiveSceneBackground = serde_json::from_value(serde_json::json!({
+            "assetId": "live-side-rays",
+            "managedAssetPath": "/managed/side-rays.png",
+            "fit": "fill",
+            "scale": 100.0,
+            "offsetX": 0.0,
+            "offsetY": 0.0,
+            "blurPx": 0.0,
+            "dimPercent": 0.0,
+            "saturationPercent": 100.0,
+            "vignettePercent": 0.0,
+            "visibilityPercent": 20.0,
+        }))
+        .expect("a background");
+        let empty = Scene {
+            sources: Vec::new(),
+            background: Some(background),
+            ..configured.clone()
+        };
+
+        params.scene = Some(empty.clone());
+        assert!(restore_selected_sources(&mut params));
+        let scene = params.scene.clone().expect("a scene");
+        assert_eq!(scene.sources, configured.sources);
+        assert_eq!(scene.background, empty.background);
+
+        // A scene with its sources stays as sent, hidden or turned off too.
+        let mut hidden = scene.clone();
+        hidden.sources.truncate(1);
+        hidden.sources[0].visible = false;
+        hidden.sources[0].device_id = None;
+        params.scene = Some(hidden.clone());
+        assert!(!restore_selected_sources(&mut params));
+        assert_eq!(params.scene.as_ref(), Some(&hidden));
+
+        // Nothing selected: nothing to bring back.
+        params.sources.screen_id = None;
+        params.sources.camera_id = None;
+        params.scene = Some(empty.clone());
+        assert!(!restore_selected_sources(&mut params));
+        assert_eq!(params.scene, Some(empty));
+
+        // No scene: the capture config describes it already.
+        params.scene = None;
+        assert!(!restore_selected_sources(&mut params));
+        assert!(params.scene.is_none());
     }
 
     #[test]
