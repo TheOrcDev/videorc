@@ -1,8 +1,8 @@
-# Never merged: the signed Windows files of 0.40.5 on a hosted Windows machine (install, start, record, update).
-name: Check 0.40.5 on hosted Windows
+# Never merged: the signed Windows files of 0.40.6 on a hosted Windows machine (install, start, record, update).
+name: Check 0.40.6 on hosted Windows
 on:
   push:
-    branches: [check/0405-windows]
+    branches: [check/0406-windows]
 permissions:
   contents: read
   actions: read
@@ -20,7 +20,7 @@ jobs:
       - name: Check
         shell: pwsh
         env: { GH_TOKEN: '${{ github.token }}' }
-        run: ./scripts/check-0405-win/check.ps1
+        run: ./scripts/check-0406-win/check.ps1
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with: { name: win-check, path: '${{ runner.temp }}/records', retention-days: 14 }
