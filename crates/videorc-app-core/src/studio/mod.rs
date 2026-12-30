@@ -3515,6 +3515,13 @@ impl<B: StudioBackend> Studio<B> {
                     }
                     params.requested_at_ms = Some(requested_at_ms);
                     params.scene = scene;
+                    // Issue #3626: never the empty scene of a backend that
+                    // just started. The backend builds it from these sources.
+                    if clips::drop_scene_without_sources(&mut params) {
+                        self.config.logger.warn(
+                            "[session-start] the committed scene still has no source; starting with the selected ones, without the background",
+                        );
+                    }
                     // The session's sources serve both streams.
                     if let Some(leg) = &simulcast {
                         inner.add_vertical_cameras(&mut params.sources, &params.layout, leg);
