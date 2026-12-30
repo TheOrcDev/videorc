@@ -839,13 +839,22 @@ pub fn scene_misses_selected_sources(
 /// Such a scene is not sent (issue #3626: the take held only the background);
 /// without one the backend builds the scene from the same start's layout and
 /// sources.
-pub fn scene_has_lost_its_sources(
+fn scene_has_lost_its_sources(
     scene: Option<&Scene>,
     sources: &SourceSelection,
     layout: &LayoutSettings,
 ) -> bool {
     scene.is_some_and(|scene| scene.sources.is_empty())
         && scene_misses_selected_sources(scene, sources, layout)
+}
+
+/// Takes such a scene off a start; whether there was one.
+pub fn drop_scene_without_sources(params: &mut StartSessionParams) -> bool {
+    let lost = scene_has_lost_its_sources(params.scene.as_ref(), &params.sources, &params.layout);
+    if lost {
+        params.scene = None;
+    }
+    lost
 }
 
 /// `startBufferOnlySession`'s request: the Record session's params with no

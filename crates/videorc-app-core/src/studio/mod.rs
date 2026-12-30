@@ -3517,15 +3517,10 @@ impl<B: StudioBackend> Studio<B> {
                     params.scene = scene;
                     // Issue #3626: never the empty scene of a backend that
                     // just started. The backend builds it from these sources.
-                    if clips::scene_has_lost_its_sources(
-                        params.scene.as_ref(),
-                        &params.sources,
-                        &params.layout,
-                    ) {
+                    if clips::drop_scene_without_sources(&mut params) {
                         self.config.logger.warn(
                             "[session-start] the committed scene still has no source; starting with the selected ones, without the background",
                         );
-                        params.scene = None;
                     }
                     // The session's sources serve both streams.
                     if let Some(leg) = &simulcast {

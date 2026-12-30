@@ -15,7 +15,7 @@
 //! [`camera_images`] is the one list every camera picker shows: the Images
 //! library, imports included.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -24,7 +24,6 @@ use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use videorc_app_core::assets::BackgroundAssetRegistry;
-use videorc_app_core::client::BackendSocket;
 use videorc_app_core::desktop::camera_extension::admin_request;
 use videorc_app_core::scenes::background::BUNDLED_BACKGROUNDS;
 use videorc_app_core::studio::camera_background_view::{
@@ -34,7 +33,6 @@ use videorc_app_core::studio::room_background::MANAGED_BACKGROUND_DIR;
 use videorc_app_core::{BackendState, Logger};
 
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
-const REGISTER_BACKGROUND: &str = "resource.capability.register_background";
 
 /// Where `backgrounds.import` copies a picture: the user data folder's
 /// `background-assets`, set once at launch by [`install`].
@@ -125,12 +123,14 @@ pub fn bundled_pictures(dir: &Path) -> Vec<(String, PathBuf)> {
 }
 
 /// Registers the bundled and imported pictures at each backend READY (once
-/// per generation). A refusal is logged, never fatal.
+/// per generation). A refusal is logged, never fatal. `in_use` names the
+/// scene's background once the Studio knows it: its picture goes next.
 pub fn install(
     runtime: &Handle,
     mut backend: watch::Receiver<BackendState>,
     logger: Logger,
     user_data_dir: &Path,
+    in_use: impl Fn() -> Option<String> + Clone + Send + Sync + 'static,
 ) {
     let _ = IMPORTED_DIR.set(user_data_dir.join(MANAGED_BACKGROUND_DIR));
     runtime.spawn(async move {
@@ -147,7 +147,8 @@ pub fn install(
                 let bootstrap = backend.borrow().bootstrap().cloned();
                 if let Some(bootstrap) = bootstrap {
                     let logger = logger.clone();
-                    tokio::spawn(async move { register(&bootstrap, &logger).await });
+                    let in_use = in_use.clone();
+                    tokio::spawn(async move { register(&bootstrap, &logger, in_use).await });
                 }
             }
             if backend.changed().await.is_err() {
@@ -175,7 +176,23 @@ pub fn pictures_to_register(
     pictures
 }
 
-async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logger) {
+/// The picture to register next: the one the scene uses, while it is still
+/// to come (a start waits for it, issue #3626), else the first.
+fn next_picture(
+    left: &mut VecDeque<(String, PathBuf)>,
+    in_use: Option<&str>,
+) -> Option<(String, PathBuf)> {
+    let index = in_use
+        .and_then(|in_use| left.iter().position(|(id, _)| id == in_use))
+        .unwrap_or(0);
+    left.remove(index)
+}
+
+async fn register(
+    bootstrap: &videorc_app_core::BackendBootstrap,
+    logger: &Logger,
+    in_use: impl Fn() -> Option<String>,
+) {
     let dir = &videorc_app_core::bundled::current().backgrounds;
     let bundled = bundled_pictures(dir);
     if bundled.is_empty() {
@@ -184,26 +201,19 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
             dir.display()
         ));
     }
-    let pictures = pictures_to_register(bundled, imported_dir());
-    // One connection for all of them: with one each, a scene waited seconds
-    // for its background at launch (issue #3626).
-    let socket = BackendSocket::connect(&bootstrap.admin(), ADMIN_TIMEOUT, ADMIN_TIMEOUT)
-        .await
-        .ok();
+    let mut left = VecDeque::from(pictures_to_register(bundled, imported_dir()));
+    let count = left.len();
     let mut refused = 0usize;
-    for (asset_id, path) in &pictures {
+    while let Some((asset_id, path)) = next_picture(&mut left, in_use().as_deref()) {
         let params = json!({ "assetId": asset_id, "path": path.to_string_lossy() });
-        let answer = match socket
-            .as_ref()
-            .filter(|socket| socket.closed_reason().is_none())
+        if let Err(error) = admin_request(
+            bootstrap,
+            "resource.capability.register_background",
+            params,
+            ADMIN_TIMEOUT,
+        )
+        .await
         {
-            Some(socket) => socket
-                .request_with_timeout(REGISTER_BACKGROUND, params, ADMIN_TIMEOUT)
-                .await
-                .map_err(|error| error.message),
-            None => admin_request(bootstrap, REGISTER_BACKGROUND, params, ADMIN_TIMEOUT).await,
-        };
-        if let Err(error) = answer {
             refused += 1;
             if refused == 1 {
                 logger.warn(format!(
@@ -212,13 +222,9 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
             }
         }
     }
-    if let Some(socket) = socket {
-        socket.close().await;
-    }
     if refused > 0 {
         logger.warn(format!(
-            "{refused} of {} background pictures were refused.",
-            pictures.len()
+            "{refused} of {count} background pictures were refused."
         ));
     }
 }
@@ -241,6 +247,21 @@ mod tests {
             .map(|id| live_background_looks(id).len())
             .sum();
         assert_eq!(ids.len(), 10 + looks);
+    }
+
+    /// Issue #3626: the scene's background is known a moment after READY; its
+    /// picture is then the next one, once, and the others keep their order.
+    #[test]
+    fn the_picture_in_use_goes_next_and_the_others_keep_their_order() {
+        let mut left: VecDeque<(String, PathBuf)> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|id| (id.to_string(), PathBuf::from(id)))
+            .collect();
+        let mut order = Vec::new();
+        for in_use in [None, Some("c"), Some("c"), Some("gone"), Some("d")] {
+            order.extend(next_picture(&mut left, in_use).map(|(id, _)| id));
+        }
+        assert_eq!(order, vec!["a", "c", "b", "d"]);
     }
 
     /// Plan 264 C1: imports register under their stem; thumbnails, bad

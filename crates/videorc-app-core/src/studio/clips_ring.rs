@@ -44,6 +44,11 @@ use crate::cameras::sync::MicrophoneMove;
 
 /// `scheduleReplayReconcile`'s default delay.
 pub const PASS_DELAY: Duration = Duration::from_millis(150);
+/// Issue #3626: how soon a ring whose background picture isn't registered yet
+/// asks again, and how often (10 s in all) before it starts without it. The
+/// Preview's feed waits the same way.
+pub const BACKGROUND_RETRY: Duration = Duration::from_millis(250);
+pub const BACKGROUND_WAITS: u32 = 40;
 
 /// What the driver does for the ring.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +96,10 @@ pub struct StudioFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartOutcome {
     Started,
+    /// Not sent: the scene's background picture isn't registered yet.
+    NoBackgroundYet,
+    /// Not sent: a Record or Go Live is on its way and brings its own ring.
+    MadeWay,
     Refused {
         code: Option<String>,
         message: String,
@@ -154,6 +163,7 @@ pub struct ClipsRing {
     /// The ring's own stop has not answered.
     stopping: bool,
     failed_starts: u32,
+    background_waits: u32,
     waiting_for_camera: bool,
     camera_wait: CameraWait,
     /// A live camera's refusal watches its status for a first frame.
@@ -195,6 +205,7 @@ impl ClipsRing {
             starting: false,
             stopping: false,
             failed_starts: 0,
+            background_waits: 0,
             waiting_for_camera: false,
             camera_wait: CameraWait::default(),
             watching_camera: false,
@@ -238,8 +249,14 @@ impl ClipsRing {
         self.portal_share.as_deref()
     }
 
+    /// Whether a start may still step back for its background picture.
+    pub fn may_wait_for_background(&self) -> bool {
+        self.background_waits < BACKGROUND_WAITS
+    }
+
     fn reset_attempts(&mut self) {
         self.failed_starts = 0;
+        self.background_waits = 0;
         self.waiting_for_camera = false;
         self.camera_wait = CameraWait::default();
     }
@@ -656,8 +673,16 @@ impl ClipsRing {
         match outcome {
             StartOutcome::Started => {
                 self.failed_starts = 0;
+                self.background_waits = 0;
                 self.blocked_reason = None;
             }
+            // Neither is a failed start. Between two tries the ring isn't
+            // starting, so a scene change or a Record never waits for it.
+            StartOutcome::NoBackgroundYet => {
+                self.background_waits += 1;
+                commands.push(ClipsCommand::Schedule(BACKGROUND_RETRY));
+            }
+            StartOutcome::MadeWay => commands.push(ClipsCommand::Schedule(PASS_DELAY)),
             StartOutcome::Refused { code, message } => {
                 self.start_refused(
                     code.as_deref(),

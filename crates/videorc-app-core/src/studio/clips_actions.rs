@@ -59,12 +59,11 @@ use crate::user_error::{
     UserErrorContext, backend_error_toast, backend_error_toast_without_context, toast_offline,
 };
 
-/// How often a scene reload is tried again while its background picture is
-/// still being registered, and for how long before the Clips ring or a Record
-/// goes on without it (issue #3626).
-const BACKGROUND_WAIT: Duration = Duration::from_millis(100);
-const RING_BACKGROUND_LIMIT: Duration = Duration::from_secs(10);
-const START_BACKGROUND_LIMIT: Duration = Duration::from_secs(5);
+/// Issue #3626: how often a Record or Go Live tries its scene reload again
+/// while the background picture isn't registered yet, and for how long before
+/// it starts without the background.
+const BACKGROUND_POLL: Duration = Duration::from_millis(100);
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(1);
 
 /// `replay.status`: the ring's state, read at the bootstrap.
 pub const REPLAY_STATUS_METHOD: &str = "replay.status";
@@ -670,71 +669,82 @@ impl<B: StudioBackend> Studio<B> {
     /// answer. A
     /// transaction held for this start runs once it is answered.
     async fn start_ring(&self) -> Vec<ClipsCommand> {
-        let answer: Result<RecordingStatus, (Option<String>, String)> =
-            match self.recordings_folder_capability().await {
-                Err(message) => Err((None, message)),
-                Ok(folder) => {
-                    let params = {
-                        let mut guard = self.lock();
-                        let inner = &mut *guard;
-                        let view = inner.settings_view();
-                        build_start_params(
-                            &view.capture,
-                            &view.studio,
+        let refused = |code, message| clips_ring::StartOutcome::Refused { code, message };
+        let answer: Result<RecordingStatus, clips_ring::StartOutcome> = match self
+            .recordings_folder_capability()
+            .await
+        {
+            Err(message) => Err(refused(None, message)),
+            Ok(folder) => {
+                let params = {
+                    let mut guard = self.lock();
+                    let inner = &mut *guard;
+                    let view = inner.settings_view();
+                    build_start_params(
+                        &view.capture,
+                        &view.studio,
+                        &inner.sources.devices.devices,
+                        SessionStartIntent::RECORD,
+                        None,
+                    )
+                    .map(|mut params| {
+                        crate::cameras::ids::say_off_at_start(
+                            &mut params.layout,
+                            &view.capture.sources,
                             &inner.sources.devices.devices,
-                            SessionStartIntent::RECORD,
-                            None,
+                            &view.studio,
+                        );
+                        // As a Record start sends it (`start_scene`), and
+                        // as Electron's `startBufferOnlySession` did: the
+                        // committed scene with the working background.
+                        // Without it the backend rebuilds the scene from
+                        // the capture config with no background, and every
+                        // ring start (at launch, after each Stop) took the
+                        // background and its stage margin off the Preview
+                        // (owner report 2026-11-26).
+                        params.scene = inner.start_scene().unwrap_or_else(|error| {
+                            self.config.logger.warn(format!(
+                                "[clips] the working background isn't sendable: {error}"
+                            ));
+                            None
+                        });
+                        clips::buffer_only_params(
+                            params,
+                            inner.clips.smoke_seconds,
+                            view.capture.replay_buffer.explicit,
                         )
-                        .map(|mut params| {
-                            crate::cameras::ids::say_off_at_start(
-                                &mut params.layout,
-                                &view.capture.sources,
-                                &inner.sources.devices.devices,
-                                &view.studio,
-                            );
-                            // As a Record start sends it (`start_scene`), and
-                            // as Electron's `startBufferOnlySession` did: the
-                            // committed scene with the working background.
-                            // Without it the backend rebuilds the scene from
-                            // the capture config with no background, and every
-                            // ring start (at launch, after each Stop) took the
-                            // background and its stage margin off the Preview
-                            // (owner report 2026-11-26).
-                            params.scene = inner.start_scene().unwrap_or_else(|error| {
-                                self.config.logger.warn(format!(
-                                    "[clips] the working background isn't sendable: {error}"
-                                ));
-                                None
-                            });
-                            clips::buffer_only_params(
-                                params,
-                                inner.clips.smoke_seconds,
-                                view.capture.replay_buffer.explicit,
-                            )
-                        })
-                    };
-                    let params = match params {
-                        Ok(params) => self.ring_start_with_its_sources(
-                            self.ring_scene_with_its_sources(params).await,
-                        ),
-                        Err(message) => Err(message),
-                    };
-                    match params {
-                        Err(message) => Err((None, message)),
-                        Ok(params) => {
+                    })
+                };
+                match params {
+                    Err(message) => Err(refused(None, message)),
+                    Ok(params) => match self.ring_scene_with_its_sources(params).await {
+                        None => Err(clips_ring::StartOutcome::NoBackgroundYet),
+                        Some(mut params) => {
+                            if clips::drop_scene_without_sources(&mut params) {
+                                self.config.logger.warn(
+                                        "[clips] the committed scene still has no source; the ring starts with the selected ones, without the background",
+                                    );
+                            }
                             // As a Record start does: the backend refuses a
                             // session whose screen preview produced no
                             // frames, and only Electron's renderer starts
                             // that preview at idle.
                             self.prepare_session_capture(&params).await;
-                            self.backend
-                                .session_start_into(params, folder)
-                                .await
-                                .map_err(|error| (Some(error.code), error.message))
+                            // The last look before it is sent: a Record
+                            // pressed meanwhile always goes first.
+                            if self.start_in_flight() {
+                                Err(clips_ring::StartOutcome::MadeWay)
+                            } else {
+                                self.backend
+                                    .session_start_into(params, folder)
+                                    .await
+                                    .map_err(|error| refused(Some(error.code), error.message))
+                            }
                         }
-                    }
+                    },
                 }
-            };
+            }
+        };
         let camera = self
             .clips_previews()
             .0
@@ -748,15 +758,14 @@ impl<B: StudioBackend> Studio<B> {
                     clips_ring::StartOutcome::Started,
                     inner.session.apply_reported_status(status, Instant::now()),
                 ),
-                Err((code, message)) => {
-                    self.config.logger.warn(format!(
-                        "[replay-buffer] start failed: {message} ({})",
-                        code.as_deref().unwrap_or("no code")
-                    ));
-                    (
-                        clips_ring::StartOutcome::Refused { code, message },
-                        Vec::new(),
-                    )
+                Err(outcome) => {
+                    if let clips_ring::StartOutcome::Refused { code, message } = &outcome {
+                        self.config.logger.warn(format!(
+                            "[replay-buffer] start failed: {message} ({})",
+                            code.as_deref().unwrap_or("no code")
+                        ));
+                    }
+                    (outcome, Vec::new())
                 }
             };
             let chosen = inner.capture.view.config.sources.camera_id.clone();
@@ -831,7 +840,7 @@ impl<B: StudioBackend> Studio<B> {
     /// scene with the working background, committed; the reload a switch
     /// overtook persists nothing.
     async fn reload_scene_for_ring(&self) {
-        match self.load_scene_for_ring().await {
+        match self.load_scene_from_capture_config().await {
             Ok(()) => {}
             Err(error) if is_scene_reload_superseded(&error) => {}
             Err(error) => self.report_ring_reload_failure(&error),
@@ -849,104 +858,59 @@ impl<B: StudioBackend> Studio<B> {
     /// editor or the performance check holds the scene, the ring keeps it. A
     /// reload that fails, or that a key or switch overtook, keeps the scene
     /// it had.
+    ///
+    /// `None` while the reload is refused because the background picture
+    /// isn't registered yet: the ring steps back and asks again
+    /// ([`clips_ring::StartOutcome::NoBackgroundYet`], issue #3626).
     async fn ring_scene_with_its_sources(
         &self,
         mut params: StartSessionParams,
-    ) -> StartSessionParams {
+    ) -> Option<StartSessionParams> {
         if !clips::scene_misses_selected_sources(
             params.scene.as_ref(),
             &params.sources,
             &params.layout,
         ) {
-            return params;
+            return Some(params);
         }
-        if !self.ring_may_reload_scene() {
+        if self.ring_may_reload_scene() {
+            self.config.logger.info(
+                "[clips] the committed scene leaves out the selected screen or camera; reloading it before the ring starts",
+            );
+            match self.load_scene_from_capture_config().await {
+                Ok(()) => match self.lock().start_scene() {
+                    // None once the background was taken off meanwhile.
+                    Ok(scene) => params.scene = scene,
+                    Err(error) => self.config.logger.warn(format!(
+                        "[clips] the working background isn't sendable: {error}"
+                    )),
+                },
+                Err(error) if is_scene_reload_superseded(&error) => {}
+                Err(error)
+                    if is_background_unregistered(&error)
+                        && self.lock().clips.ring.may_wait_for_background() =>
+                {
+                    return None;
+                }
+                Err(error) => self.config.logger.warn(format!(
+                    "[clips] the scene reload before the ring failed: {} ({})",
+                    error.message, error.code
+                )),
+            }
+        } else {
             self.config.logger.info(
                 "[clips] the committed scene leaves out the selected screen or camera, but a start, a session, the scene editor or the performance check holds the scene; the ring keeps it",
             );
-            return params;
         }
-        self.config.logger.info(
-            "[clips] the committed scene leaves out the selected screen or camera; reloading it before the ring starts",
-        );
-        match self.load_scene_for_ring().await {
-            Ok(()) => {}
-            Err(error) if is_scene_reload_superseded(&error) => return params,
-            Err(error) => {
-                self.config.logger.warn(format!(
-                    "[clips] the scene reload before the ring failed: {} ({})",
-                    error.message, error.code
-                ));
-                return params;
-            }
-        }
-        match self.lock().start_scene() {
-            Ok(Some(scene)) => params.scene = Some(scene),
-            Ok(None) => {}
-            Err(error) => self.config.logger.warn(format!(
-                "[clips] the working background isn't sendable: {error}"
-            )),
-        }
-        params
-    }
-
-    /// The ring's start never carries a scene that lost its sources
-    /// ([`clips::scene_has_lost_its_sources`]). A Record or Go Live on its way
-    /// brings its own ring, so then this one doesn't start; else the backend
-    /// builds the scene from the start's own layout and sources.
-    fn ring_start_with_its_sources(
-        &self,
-        mut params: StartSessionParams,
-    ) -> Result<StartSessionParams, String> {
-        if clips::scene_has_lost_its_sources(params.scene.as_ref(), &params.sources, &params.layout)
-        {
-            if self.start_in_flight() {
-                return Err("a recording is starting".to_string());
-            }
-            self.config.logger.warn(
-                "[clips] the committed scene still has no source; the ring starts with the selected ones, without the background",
-            );
-            params.scene = None;
-        }
-        Ok(params)
-    }
-
-    /// The ring's reload, for as long as nothing else holds the scene.
-    async fn load_scene_for_ring(&self) -> Result<(), crate::client::RpcError> {
-        self.load_scene_once_its_background_is_there(RING_BACKGROUND_LIMIT, || {
-            !self.ring_may_reload_scene()
-        })
-        .await
-    }
-
-    /// [`Self::load_scene_from_capture_config`], tried again while the backend
-    /// doesn't know the scene's background picture yet. The Preview's feed
-    /// waits the same way; a ring that gave up at the first refusal started
-    /// with the backend's empty default scene (issue #3626).
-    async fn load_scene_once_its_background_is_there(
-        &self,
-        limit: Duration,
-        gives_up: impl Fn() -> bool,
-    ) -> Result<(), crate::client::RpcError> {
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            match self.load_scene_from_capture_config().await {
-                Err(error)
-                    if is_background_unregistered(&error)
-                        && tokio::time::Instant::now() < deadline
-                        && !gives_up() =>
-                {
-                    tokio::time::sleep(BACKGROUND_WAIT).await;
-                }
-                answer => return answer,
-            }
-        }
+        Some(params)
     }
 
     /// A Record or Go Live start's side of the same check: the start holds
     /// the scene itself (the Preview commits none meanwhile), so it reloads a
     /// stale copy here, before its request is built. The scene editor's own
-    /// arrangement is never replaced. A reload that fails keeps the copy.
+    /// arrangement is never replaced. A reload that fails keeps the copy; one
+    /// refused only because the background picture isn't registered yet is
+    /// tried again for a moment.
     pub(super) async fn reload_stale_start_scene(&self) {
         let stale = {
             let mut guard = self.lock();
@@ -965,10 +929,18 @@ impl<B: StudioBackend> Studio<B> {
         self.config.logger.info(
             "[session-start] the committed scene leaves out the selected screen or camera; reloading it before the start",
         );
-        let reload = self.load_scene_once_its_background_is_there(START_BACKGROUND_LIMIT, || {
-            self.lock().session.stop_pending()
-        });
-        match reload.await {
+        let deadline = tokio::time::Instant::now() + BACKGROUND_LIMIT;
+        let answer = loop {
+            let answer = self.load_scene_from_capture_config().await;
+            let waits = answer.as_ref().is_err_and(is_background_unregistered)
+                && tokio::time::Instant::now() < deadline
+                && !self.lock().session.stop_pending();
+            if !waits {
+                break answer;
+            }
+            tokio::time::sleep(BACKGROUND_POLL).await;
+        };
+        match answer {
             Ok(()) => {}
             // A session (the Clips ring this start replaces) holds the scene.
             Err(error) if is_scene_reload_superseded(&error) => {}
@@ -1692,7 +1664,10 @@ mod tests {
             rpc: crate::studio::StartRpc::SessionStart,
             answer: tokio::sync::watch::channel(None).1,
         });
-        let kept = studio.ring_scene_with_its_sources(params.clone()).await;
+        let kept = studio
+            .ring_scene_with_its_sources(params.clone())
+            .await
+            .expect("no background to wait for");
         assert_eq!(backend.loads(), 0, "no reload while a start is in flight");
         assert_eq!(
             kept.scene, params.scene,

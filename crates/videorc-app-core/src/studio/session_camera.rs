@@ -152,6 +152,7 @@ impl<B: StudioBackend> Studio<B> {
                 params.output.video = video.clone();
             }
             params.scene = inner.start_scene().unwrap_or_default();
+            super::clips::drop_scene_without_sources(&mut params);
             (params, view.capture_doc["sources"].clone())
         };
         let stop_asked = async {

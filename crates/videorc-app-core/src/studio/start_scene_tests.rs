@@ -21,6 +21,7 @@ use crate::studio::test_support::Silent;
 use crate::studio::{StartVia, StudioConfig};
 
 const SCREEN: &str = "screen:test:1";
+const LOAD: Duration = Duration::from_millis(10);
 
 /// Refuses the scene's background the first `unknown_for` times, then commits
 /// the scene; remembers what each start carried.
@@ -85,6 +86,8 @@ impl StudioBackend for RegistersLate {
             return Err(RpcError::not_connected(method));
         }
         *self.loads.lock().unwrap() += 1;
+        // Long enough for something to happen meanwhile.
+        tokio::time::sleep(LOAD).await;
         let mut unknown_for = self.unknown_for.lock().unwrap();
         if *unknown_for > 0 {
             *unknown_for -= 1;
@@ -162,6 +165,29 @@ async fn record(studio: &Studio<RegistersLate>) {
         .await;
 }
 
+/// The ring's tries, each after the pause the last one asked for, until one
+/// goes out.
+async fn ring(backend: &RegistersLate, studio: &Studio<RegistersLate>) {
+    for _ in 0..100 {
+        let next = studio.start_ring().await;
+        if !backend.starts.lock().unwrap().is_empty() {
+            return;
+        }
+        if let Some(ClipsCommand::Schedule(pause)) = next.first() {
+            tokio::time::sleep(*pause).await;
+        }
+    }
+}
+
+fn press_record(studio: &Studio<RegistersLate>) {
+    *studio.in_flight.lock().unwrap() = Some(crate::studio::InFlightStart {
+        intent: SessionStartIntent::RECORD,
+        streaming: None,
+        rpc: crate::studio::StartRpc::SessionStart,
+        answer: tokio::sync::watch::channel(None).1,
+    });
+}
+
 fn only_start(backend: &RegistersLate) -> StartSessionParams {
     let starts = backend.starts.lock().unwrap();
     assert_eq!(starts.len(), 1, "one start went out");
@@ -178,7 +204,7 @@ fn assert_shows_the_screen(start: &StartSessionParams) {
 #[tokio::test(start_paused = true)]
 async fn the_clips_ring_waits_for_the_background_and_starts_with_the_screen() {
     let (backend, studio) = just_started(3);
-    studio.start_ring().await;
+    ring(&backend, &studio).await;
     assert_shows_the_screen(&only_start(&backend));
     assert_eq!(*backend.loads.lock().unwrap(), 4);
 }
@@ -210,34 +236,59 @@ async fn a_background_that_never_comes_costs_the_background_not_the_screen() {
     let (backend, studio) = just_started(usize::MAX);
     let from = tokio::time::Instant::now();
     record(&studio).await;
-    assert!(from.elapsed() < Duration::from_secs(6));
+    assert!(from.elapsed() < Duration::from_secs(2));
     let start = only_start(&backend);
     assert!(start.scene.is_none(), "{:?}", start.scene);
     assert_eq!(start.sources.screen_id.as_deref(), Some(SCREEN));
 
     let (backend, studio) = just_started(usize::MAX);
-    studio.start_ring().await;
+    ring(&backend, &studio).await;
     let start = only_start(&backend);
     assert!(start.scene.is_none(), "{:?}", start.scene);
     assert_eq!(start.sources.screen_id.as_deref(), Some(SCREEN));
 }
 
-/// A Record pressed while the ring waits brings its own ring: this one goes
-/// no further, and never with the empty scene.
+/// A Record pressed while the ring reloads its scene goes first, though the
+/// reload brings the right scene.
 #[tokio::test(start_paused = true)]
-async fn the_waiting_ring_makes_way_for_a_record() {
-    let (backend, studio) = just_started(usize::MAX);
-    let press = async {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        *studio.in_flight.lock().unwrap() = Some(crate::studio::InFlightStart {
-            intent: SessionStartIntent::RECORD,
-            streaming: None,
-            rpc: crate::studio::StartRpc::SessionStart,
-            answer: tokio::sync::watch::channel(None).1,
-        });
+async fn the_ring_makes_way_for_a_record_pressed_meanwhile() {
+    for unknown_for in [0, usize::MAX] {
+        let (backend, studio) = just_started(unknown_for);
+        let press = async {
+            tokio::time::sleep(LOAD / 2).await;
+            press_record(&studio);
+        };
+        tokio::join!(studio.start_ring(), press);
+        assert!(backend.starts.lock().unwrap().is_empty());
+        // Nor later, while the Record is on its way.
+        studio.start_ring().await;
+        assert!(backend.starts.lock().unwrap().is_empty());
+    }
+}
+
+/// The background taken off while the ring reloads its scene: the start
+/// carries no scene of before.
+#[tokio::test(start_paused = true)]
+async fn a_background_taken_off_meanwhile_is_not_in_the_rings_start() {
+    let (backend, studio) = just_started(0);
+    let take_off = async {
+        tokio::time::sleep(LOAD / 2).await;
+        studio.lock().scenes.switch.working_background = None;
     };
+    tokio::join!(studio.start_ring(), take_off);
+    assert!(only_start(&backend).scene.is_none());
+}
+
+/// Stop ends a Record that waits for its background.
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_of_a_record() {
+    let (backend, studio) = just_started(usize::MAX);
     let from = tokio::time::Instant::now();
-    tokio::join!(studio.start_ring(), press);
-    assert!(from.elapsed() < Duration::from_secs(1));
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        studio.stop().await;
+    };
+    tokio::join!(record(&studio), stop);
+    assert!(from.elapsed() < Duration::from_millis(500));
     assert!(backend.starts.lock().unwrap().is_empty());
 }
