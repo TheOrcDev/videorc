@@ -832,6 +832,22 @@ pub fn scene_misses_selected_sources(
         )
 }
 
+/// Whether a start's scene is no scene of the streamer's: it has no source at
+/// all, though the start selects a screen or camera its layout shows. That is
+/// the default scene of a backend that just started. A source turned off or
+/// hidden stays in the list, so a streamer's scene never looks like this.
+/// Such a scene is not sent (issue #3626: the take held only the background);
+/// without one the backend builds the scene from the same start's layout and
+/// sources.
+pub fn scene_has_lost_its_sources(
+    scene: Option<&Scene>,
+    sources: &SourceSelection,
+    layout: &LayoutSettings,
+) -> bool {
+    scene.is_some_and(|scene| scene.sources.is_empty())
+        && scene_misses_selected_sources(scene, sources, layout)
+}
+
 /// `startBufferOnlySession`'s request: the Record session's params with no
 /// file and no stream, the ring attached, no captions and no simulcast.
 ///

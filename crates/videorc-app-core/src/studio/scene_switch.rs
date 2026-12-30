@@ -677,6 +677,12 @@ pub fn is_scene_reload_superseded(error: &RpcError) -> bool {
     error.code == SCENE_RELOAD_SUPERSEDED_CODE
 }
 
+/// A scene names a background picture the backend doesn't know yet: at each
+/// READY the app registers its pictures, and a commit can come first.
+pub fn is_background_unregistered(error: &RpcError) -> bool {
+    error.code == "managed-background-rejected" && error.message.contains("is not registered")
+}
+
 /// `sceneReloadRetryDelayMs` (#1639): 1 s, doubling, at most 15 s.
 pub fn scene_reload_retry_delay(attempt: u32) -> Duration {
     let ms = 1_000u64.saturating_mul(1u64 << attempt.min(16));
@@ -3628,6 +3634,21 @@ mod tests {
             "scene-reload-superseded"
         )));
         assert!(!is_scene_reload_superseded(&error("scene-commit-failed")));
+
+        let refused = |message: &str| {
+            RpcError::new(
+                "scene.load_from_capture_config",
+                "managed-background-rejected",
+                message,
+            )
+        };
+        assert!(is_background_unregistered(&refused(
+            "Managed background asset live-silk-satin is not registered."
+        )));
+        assert!(!is_background_unregistered(&refused(
+            "Background path is outside the managed folder."
+        )));
+        assert!(!is_background_unregistered(&error("x is not registered")));
         let delays: Vec<u64> = [0, 1, 2, 3, 4, 5, 40]
             .into_iter()
             .map(|attempt| scene_reload_retry_delay(attempt).as_millis() as u64)

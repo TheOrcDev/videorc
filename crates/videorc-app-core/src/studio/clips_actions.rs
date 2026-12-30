@@ -46,7 +46,7 @@ use super::clips::{self, CameraReport, ClipsWait, WaitInput};
 use super::clips_ring::{self, ClipsCommand, ClipsRing, ClipsView, StudioFacts};
 use super::fixed_picture::ring_keeps_its_picture;
 use super::inspector::{self, StartGates};
-use super::scene_switch::{ReloadMark, is_scene_reload_superseded};
+use super::scene_switch::{ReloadMark, is_background_unregistered, is_scene_reload_superseded};
 use super::session::idle_ends_session_that_ran;
 use super::settings::keys;
 use super::{
@@ -58,6 +58,13 @@ use crate::notices::{self, NoticeCommand};
 use crate::user_error::{
     UserErrorContext, backend_error_toast, backend_error_toast_without_context, toast_offline,
 };
+
+/// How often a scene reload is tried again while its background picture is
+/// still being registered, and for how long before the Clips ring or a Record
+/// goes on without it (issue #3626).
+const BACKGROUND_WAIT: Duration = Duration::from_millis(100);
+const RING_BACKGROUND_LIMIT: Duration = Duration::from_secs(10);
+const START_BACKGROUND_LIMIT: Duration = Duration::from_secs(5);
 
 /// `replay.status`: the ring's state, read at the bootstrap.
 pub const REPLAY_STATUS_METHOD: &str = "replay.status";
@@ -707,7 +714,9 @@ impl<B: StudioBackend> Studio<B> {
                         })
                     };
                     let params = match params {
-                        Ok(params) => Ok(self.ring_scene_with_its_sources(params).await),
+                        Ok(params) => self.ring_start_with_its_sources(
+                            self.ring_scene_with_its_sources(params).await,
+                        ),
                         Err(message) => Err(message),
                     };
                     match params {
@@ -822,7 +831,7 @@ impl<B: StudioBackend> Studio<B> {
     /// scene with the working background, committed; the reload a switch
     /// overtook persists nothing.
     async fn reload_scene_for_ring(&self) {
-        match self.load_scene_from_capture_config().await {
+        match self.load_scene_for_ring().await {
             Ok(()) => {}
             Err(error) if is_scene_reload_superseded(&error) => {}
             Err(error) => self.report_ring_reload_failure(&error),
@@ -860,7 +869,7 @@ impl<B: StudioBackend> Studio<B> {
         self.config.logger.info(
             "[clips] the committed scene leaves out the selected screen or camera; reloading it before the ring starts",
         );
-        match self.load_scene_from_capture_config().await {
+        match self.load_scene_for_ring().await {
             Ok(()) => {}
             Err(error) if is_scene_reload_superseded(&error) => return params,
             Err(error) => {
@@ -879,6 +888,59 @@ impl<B: StudioBackend> Studio<B> {
             )),
         }
         params
+    }
+
+    /// The ring's start never carries a scene that lost its sources
+    /// ([`clips::scene_has_lost_its_sources`]). A Record or Go Live on its way
+    /// brings its own ring, so then this one doesn't start; else the backend
+    /// builds the scene from the start's own layout and sources.
+    fn ring_start_with_its_sources(
+        &self,
+        mut params: StartSessionParams,
+    ) -> Result<StartSessionParams, String> {
+        if clips::scene_has_lost_its_sources(params.scene.as_ref(), &params.sources, &params.layout)
+        {
+            if self.start_in_flight() {
+                return Err("a recording is starting".to_string());
+            }
+            self.config.logger.warn(
+                "[clips] the committed scene still has no source; the ring starts with the selected ones, without the background",
+            );
+            params.scene = None;
+        }
+        Ok(params)
+    }
+
+    /// The ring's reload, for as long as nothing else holds the scene.
+    async fn load_scene_for_ring(&self) -> Result<(), crate::client::RpcError> {
+        self.load_scene_once_its_background_is_there(RING_BACKGROUND_LIMIT, || {
+            !self.ring_may_reload_scene()
+        })
+        .await
+    }
+
+    /// [`Self::load_scene_from_capture_config`], tried again while the backend
+    /// doesn't know the scene's background picture yet. The Preview's feed
+    /// waits the same way; a ring that gave up at the first refusal started
+    /// with the backend's empty default scene (issue #3626).
+    async fn load_scene_once_its_background_is_there(
+        &self,
+        limit: Duration,
+        gives_up: impl Fn() -> bool,
+    ) -> Result<(), crate::client::RpcError> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            match self.load_scene_from_capture_config().await {
+                Err(error)
+                    if is_background_unregistered(&error)
+                        && tokio::time::Instant::now() < deadline
+                        && !gives_up() =>
+                {
+                    tokio::time::sleep(BACKGROUND_WAIT).await;
+                }
+                answer => return answer,
+            }
+        }
     }
 
     /// A Record or Go Live start's side of the same check: the start holds
@@ -903,7 +965,10 @@ impl<B: StudioBackend> Studio<B> {
         self.config.logger.info(
             "[session-start] the committed scene leaves out the selected screen or camera; reloading it before the start",
         );
-        match self.load_scene_from_capture_config().await {
+        let reload = self.load_scene_once_its_background_is_there(START_BACKGROUND_LIMIT, || {
+            self.lock().session.stop_pending()
+        });
+        match reload.await {
             Ok(()) => {}
             // A session (the Clips ring this start replaces) holds the scene.
             Err(error) if is_scene_reload_superseded(&error) => {}
@@ -1296,6 +1361,10 @@ impl<B: StudioBackend> Studio<B> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "start_scene_tests.rs"]
+mod start_scene_tests;
 
 #[cfg(test)]
 mod tests {

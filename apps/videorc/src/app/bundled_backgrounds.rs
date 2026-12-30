@@ -24,6 +24,7 @@ use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use videorc_app_core::assets::BackgroundAssetRegistry;
+use videorc_app_core::client::BackendSocket;
 use videorc_app_core::desktop::camera_extension::admin_request;
 use videorc_app_core::scenes::background::BUNDLED_BACKGROUNDS;
 use videorc_app_core::studio::camera_background_view::{
@@ -33,6 +34,7 @@ use videorc_app_core::studio::room_background::MANAGED_BACKGROUND_DIR;
 use videorc_app_core::{BackendState, Logger};
 
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(10);
+const REGISTER_BACKGROUND: &str = "resource.capability.register_background";
 
 /// Where `backgrounds.import` copies a picture: the user data folder's
 /// `background-assets`, set once at launch by [`install`].
@@ -183,17 +185,25 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
         ));
     }
     let pictures = pictures_to_register(bundled, imported_dir());
+    // One connection for all of them: with one each, a scene waited seconds
+    // for its background at launch (issue #3626).
+    let socket = BackendSocket::connect(&bootstrap.admin(), ADMIN_TIMEOUT, ADMIN_TIMEOUT)
+        .await
+        .ok();
     let mut refused = 0usize;
     for (asset_id, path) in &pictures {
         let params = json!({ "assetId": asset_id, "path": path.to_string_lossy() });
-        if let Err(error) = admin_request(
-            bootstrap,
-            "resource.capability.register_background",
-            params,
-            ADMIN_TIMEOUT,
-        )
-        .await
+        let answer = match socket
+            .as_ref()
+            .filter(|socket| socket.closed_reason().is_none())
         {
+            Some(socket) => socket
+                .request_with_timeout(REGISTER_BACKGROUND, params, ADMIN_TIMEOUT)
+                .await
+                .map_err(|error| error.message),
+            None => admin_request(bootstrap, REGISTER_BACKGROUND, params, ADMIN_TIMEOUT).await,
+        };
+        if let Err(error) = answer {
             refused += 1;
             if refused == 1 {
                 logger.warn(format!(
@@ -201,6 +211,9 @@ async fn register(bootstrap: &videorc_app_core::BackendBootstrap, logger: &Logge
                 ));
             }
         }
+    }
+    if let Some(socket) = socket {
+        socket.close().await;
     }
     if refused > 0 {
         logger.warn(format!(
