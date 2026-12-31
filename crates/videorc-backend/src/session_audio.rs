@@ -13962,6 +13962,31 @@ mod mix_tests {
         spawn_fifo_reader_with_stall(path, None, Default::default())
     }
 
+    fn trial_note(test: &str, asked: Duration, lasted: Duration, told: bool) {
+        use std::io::Write;
+        let Some(path) = std::env::var_os("W_PAUSES") else {
+            return;
+        };
+        let how = if told {
+            "told"
+        } else if lasted < asked {
+            "EARLY"
+        } else {
+            "full"
+        };
+        let line = format!(
+            "{how} asked={} lasted={} {test}\n",
+            asked.as_millis(),
+            lasted.as_millis()
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        file.write_all(line.as_bytes()).unwrap();
+    }
+
     /// A reader that, once it has read `stall.0` frames, stops draining the
     /// FIFO for `stall.1`: FFmpeg pausing its audio input while its video
     /// input is late (plan 076). `goes_on` ends the pause early. One that
@@ -13977,6 +14002,7 @@ mod mix_tests {
     ) {
         use std::io::Read;
         let (progress_tx, progress_rx) = tokio::sync::watch::channel(0_usize);
+        let trial_test = thread::current().name().unwrap_or("?").to_string();
         let reader = thread::spawn(move || {
             // Opening blocks until the bus connects its writer.
             let mut file = std::fs::File::open(path).unwrap();
@@ -14007,12 +14033,23 @@ mod mix_tests {
                         return bytes;
                     }
                     stall = None;
+                    let trial_began = Instant::now();
                     let over = Instant::now() + pause;
-                    while !goes_on.load(Ordering::Acquire)
-                        && let Some(left) = over.checked_duration_since(Instant::now())
-                    {
-                        thread::sleep(left.min(Duration::from_millis(5)));
+                    if std::env::var_os("W_PARK").is_some() {
+                        thread::park_timeout(pause);
+                    } else {
+                        while !goes_on.load(Ordering::Acquire)
+                            && let Some(left) = over.checked_duration_since(Instant::now())
+                        {
+                            thread::sleep(left.min(Duration::from_millis(5)));
+                        }
                     }
+                    trial_note(
+                        &trial_test,
+                        pause,
+                        trial_began.elapsed(),
+                        goes_on.load(Ordering::Acquire),
+                    );
                     last_data = Instant::now();
                 }
                 match file.read(&mut buffer) {
@@ -18684,6 +18721,7 @@ mod mix_tests {
                     behind = due.saturating_sub(mixed);
                     if behind >= BEHIND {
                         run.bus.reader_goes_on.store(true, Ordering::Release);
+                        run.bus.reader.thread().unpark();
                     }
                 }
                 if read >= END {
