@@ -3971,7 +3971,7 @@ mod runtime {
                 consumers,
                 reply,
             })?;
-            let raw = receive_response(response)?;
+            let raw = receive_response_through_sleep(response)?;
             let mut textures = Vec::with_capacity(raw.textures.len());
             for texture in raw.textures {
                 textures.push(self.ticketed_texture(
@@ -4592,20 +4592,56 @@ mod runtime {
         })?
     }
 
+    /// [`receive_response`] for the session's own frames. Windows holds the
+    /// graphics calls of a computer on its way into sleep until it is awake
+    /// again; the answer comes then (#3644).
+    fn receive_response_through_sleep<T>(
+        response: Receiver<Result<T, WindowsD3d11Error>>,
+    ) -> Result<T, WindowsD3d11Error> {
+        recv_while_held(&response, MEDIA_RESPONSE_TIMEOUT, graphics_held_by_sleep).map_err(
+            |error| {
+                WindowsD3d11Error::new(
+                    WindowsD3d11ErrorCode::ResponseTimeout,
+                    format!("D3D11 media response was not received: {error}"),
+                )
+            },
+        )?
+    }
+
+    fn graphics_held_by_sleep() -> bool {
+        crate::system_sleep::is_near(crate::system_sleep::GRAPHICS_ANSWER_AFTER_WAKE)
+    }
+
+    /// Waits `timeout` for an answer, and again for as long as `held` says the
+    /// other side cannot give one.
+    fn recv_while_held<T>(
+        response: &Receiver<T>,
+        timeout: Duration,
+        held: impl Fn() -> bool,
+    ) -> Result<T, mpsc::RecvTimeoutError> {
+        loop {
+            match response.recv_timeout(timeout) {
+                Err(mpsc::RecvTimeoutError::Timeout) if held() => {}
+                answered => return answered,
+            }
+        }
+    }
+
     fn receive_encoder_submission(
         response: Receiver<
             Result<WindowsD3d11EncoderProgress, WindowsD3d11EncoderSubmissionFailure>,
         >,
     ) -> Result<WindowsD3d11EncoderProgress, WindowsD3d11EncoderSubmissionFailure> {
-        response
-            .recv_timeout(MEDIA_RESPONSE_TIMEOUT)
-            .map_err(|error| WindowsD3d11EncoderSubmissionFailure {
+        // An answer given up on would lose the encoded frames it carries.
+        recv_while_held(&response, MEDIA_RESPONSE_TIMEOUT, graphics_held_by_sleep).map_err(
+            |error| WindowsD3d11EncoderSubmissionFailure {
                 error: WindowsD3d11Error::new(
                     WindowsD3d11ErrorCode::ResponseTimeout,
                     format!("D3D11 encoder submission response was not received: {error}"),
                 ),
                 progress: None,
-            })?
+            },
+        )?
     }
 
     pub(crate) struct WindowsD3d11MediaThread {
@@ -6736,6 +6772,33 @@ mod runtime {
         use crate::windows_d3d11_cpu_readback::FrameMetadata;
 
         const CANVAS: (u32, u32) = (64, 36);
+
+        #[test]
+        fn a_wait_held_by_a_sleep_goes_on_until_the_answer() {
+            let timeout = Duration::from_millis(1);
+            let (sender, response) = mpsc::sync_channel(1);
+            // The computer wakes on the third look, and the answer comes.
+            let looks = std::cell::Cell::new(0);
+            let answer = recv_while_held(&response, timeout, || {
+                looks.set(looks.get() + 1);
+                if looks.get() == 3 {
+                    sender.send(7).unwrap();
+                }
+                true
+            });
+            assert_eq!((answer, looks.get()), (Ok(7), 3));
+            // Awake, the first timeout stands.
+            assert_eq!(
+                recv_while_held(&response, timeout, || false),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            // A media thread that ended is no sleep.
+            drop(sender);
+            assert_eq!(
+                recv_while_held(&response, timeout, || true),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
 
         /// The colour frame `number` is filled with, as BGRA.
         fn colour(number: u64) -> [u8; 4] {

@@ -1741,6 +1741,8 @@ mod runtime {
         frame_store: CompositorFrameStore,
         snapshot: Arc<StdMutex<WindowsD3d11SessionPumpSnapshot>>,
         recovery_count: u8,
+        /// The session gave up on a replacement (#3644).
+        recovery_abandoned: bool,
     }
 
     #[derive(Debug)]
@@ -1855,6 +1857,7 @@ mod runtime {
                         frame_store,
                         snapshot,
                         recovery_count: 0,
+                        recovery_abandoned: false,
                     }),
                     changed: Condvar::new(),
                 }),
@@ -1911,6 +1914,7 @@ mod runtime {
                 frame_store: replacement.frame_store,
                 snapshot: replacement.snapshot,
                 recovery_count,
+                recovery_abandoned: false,
             };
             drop(current);
             self.slot.changed.notify_all();
@@ -1956,6 +1960,23 @@ mod runtime {
                 ));
             }
             Ok(true)
+        }
+
+        /// No replacement generation will come: the writer stops waiting.
+        pub(crate) fn abandon_recovery(&self) {
+            self.slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recovery_abandoned = true;
+        }
+
+        pub(crate) fn recovery_abandoned(&self) -> bool {
+            self.slot
+                .current
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recovery_abandoned
         }
 
         pub(crate) fn wait_for_generation_change(

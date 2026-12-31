@@ -24430,6 +24430,26 @@ async fn fail_windows_d3d11_recovery(state: &AppState, session_id: &str) {
         && let Some(recovery) = active.windows_d3d11_recovery.as_mut()
     {
         recovery.phase.fail();
+        for bridge in [&active.encoder_bridge, &active.encoder_bridge_stream]
+            .into_iter()
+            .flatten()
+        {
+            bridge.abandon_d3d11_input_recovery();
+        }
+    }
+}
+
+/// #3644: a computer that just woke has its monitors back only seconds later,
+/// and the replacement needs the chosen one to find its graphics card.
+#[cfg(target_os = "windows")]
+async fn wait_for_the_screen_after_sleep(screen_id: &str, stop: &AtomicBool) {
+    use crate::windows_d3d11_device::{WindowsD3d11ErrorCode, WindowsDxgiOutputSelection};
+    while !stop.load(Ordering::Acquire)
+        && crate::system_sleep::is_near(crate::system_sleep::MONITOR_RETURN_AFTER_WAKE)
+        && WindowsDxgiOutputSelection::resolve(screen_id)
+            .is_err_and(|error| error.code == WindowsD3d11ErrorCode::OutputNotFound)
+    {
+        sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -24643,6 +24663,7 @@ async fn recover_windows_d3d11_session(
     // Join the capture/compositor worker after the media thread is retired.
     old_pump.stop();
     drop(old_pump);
+    wait_for_the_screen_after_sleep(&recovery.plan.screen_id, stop).await;
 
     if stop.load(Ordering::Acquire) {
         fail_windows_d3d11_recovery(state, session_id).await;
@@ -24914,6 +24935,14 @@ async fn run_windows_d3d11_session_monitor(
             Err(error) => {
                 if windows_d3d11_monitor_stop_requested(&stop, current_monitor) {
                     break;
+                }
+                // #3644: held by a sleep, the media thread answers after it.
+                if error.code == crate::windows_d3d11_device::WindowsD3d11ErrorCode::ResponseTimeout
+                    && crate::system_sleep::is_near(crate::system_sleep::GRAPHICS_ANSWER_AFTER_WAKE)
+                {
+                    consecutive_snapshot_errors = 0;
+                    windows_d3d11_monitor_tick(&wake).await;
+                    continue;
                 }
                 consecutive_snapshot_errors = consecutive_snapshot_errors.saturating_add(1);
                 if consecutive_snapshot_errors >= 3 {
@@ -25243,7 +25272,12 @@ async fn run_windows_d3d11_session_monitor(
             apply_runtime_diagnostics_snapshot(emitted, state.ffmpeg_work.snapshot()),
         );
         if terminal {
-            if snapshot.pump.device_lost || snapshot.device.device_loss_code.is_some() {
+            // #3644: waking can cost the graphics device without any call
+            // naming it, so what fails around a sleep gets the same one try.
+            if snapshot.pump.device_lost
+                || snapshot.device.device_loss_code.is_some()
+                || crate::system_sleep::is_near(crate::system_sleep::MONITOR_RETURN_AFTER_WAKE)
+            {
                 let failed_monitor = monitor
                     .take()
                     .expect("the terminal D3D11 monitor is still owned");
@@ -33959,8 +33993,13 @@ fn recording_output_failure_action(
     }
 }
 
-fn recording_output_failed_message(error: &str, ending_take: bool) -> String {
-    if ending_take {
+/// `slept`: the computer went to sleep or woke just before the writer died.
+fn recording_output_failed_message(error: &str, ending_take: bool, slept: bool) -> String {
+    if ending_take && slept {
+        format!(
+            "Recording stopped: this computer went to sleep, and the recording could not go on afterwards ({error}). The recording up to this point is being saved."
+        )
+    } else if ending_take {
         format!(
             "Recording stopped: the video encoder stopped accepting frames ({error}), so Videorc ended the take. The recording up to this point is being saved. This computer could not keep up with the selected output; try a lower resolution or the Auto encoder in Settings."
         )
@@ -34058,7 +34097,11 @@ pub(crate) fn handle_recording_output_failure_if_active(
             &shared_stream_output_failed_message(&failure),
         );
     }
-    let message = recording_output_failed_message(&failure, ending_take);
+    // The writer gives up at most 8 s after the monitor's time to come back.
+    let slept = crate::system_sleep::is_near(
+        crate::system_sleep::MONITOR_RETURN_AFTER_WAKE + Duration::from_secs(15),
+    );
+    let message = recording_output_failed_message(&failure, ending_take, slept);
     state.emit_log("error", &message);
     let _ = emit_health_event(
         state,
@@ -59352,11 +59395,20 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
                 "stop={stop} check={check} replay={replay} failed={failed}"
             );
         }
-        let ending = recording_output_failed_message("FIFO timed out", true);
+        let ending = recording_output_failed_message("FIFO timed out", true, false);
         assert!(ending.contains("ended the take"), "{ending}");
         assert!(ending.contains("FIFO timed out"), "{ending}");
-        let streaming = recording_output_failed_message("FIFO timed out", false);
-        assert!(streaming.contains("stream is still live"), "{streaming}");
+        assert!(!ending.contains("sleep"), "{ending}");
+        // #3644: a sleep is not the computer's speed.
+        let slept = recording_output_failed_message("FIFO timed out", true, true);
+        assert!(slept.contains("went to sleep"), "{slept}");
+        assert!(slept.contains("is being saved"), "{slept}");
+        assert!(slept.contains("FIFO timed out"), "{slept}");
+        assert!(!slept.contains("could not keep up"), "{slept}");
+        for slept in [false, true] {
+            let streaming = recording_output_failed_message("FIFO timed out", false, slept);
+            assert!(streaming.contains("stream is still live"), "{streaming}");
+        }
     }
 
     #[test]

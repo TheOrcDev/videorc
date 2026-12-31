@@ -192,6 +192,11 @@ const RAW_VIDEO_FIFO_STARTUP_PRIME_TIMEOUT: Duration = Duration::from_millis(250
 const WINDOWS_D3D11_GENERATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(target_os = "windows")]
 const WINDOWS_D3D11_GENERATION_RECOVERY_POLL: Duration = Duration::from_millis(50);
+/// A D3D11 writer this far behind its schedule did not fall behind, it did not
+/// run (this computer slept, #3644): it goes on at the current time instead of
+/// walking through every slot of a night.
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_D3D11_SCHEDULE_REJOIN_LAG: Duration = Duration::from_secs(5);
 /// Cadence of the encoder drain's bounded wait for a freshly published
 /// primary frame. Small enough to drain two-frame pump bursts within one
 /// clock period; large enough that the idle wait stays negligible.
@@ -3458,6 +3463,14 @@ impl EncoderBridgeRecordingSession {
             .as_ref()
             .ok_or_else(|| "encoder bridge has no unified D3D11 ticket source".to_string())?
             .replace_generation(expected_generation, replacement)
+    }
+
+    /// The session's D3D11 recovery is over without a new generation.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn abandon_d3d11_input_recovery(&self) {
+        if let Some(input) = self.d3d11_input.as_ref() {
+            input.abandon_recovery();
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -9095,6 +9108,20 @@ fn write_windows_d3d11_recording_frames(params: WindowsD3d11RecordingWriterParam
         }
         let active_started_at = Instant::now();
         let tick_lag = active_started_at.saturating_duration_since(next_frame_at);
+        if let Some(rejoined) = windows_d3d11_rejoined_schedule_index(
+            tick_lag,
+            active_started_at.saturating_duration_since(encoder_started_at),
+            schedule_index,
+            target_fps,
+        ) {
+            tracing::info!(
+                role = ?current_input.role,
+                behind_ms = tick_lag.as_millis() as u64,
+                "D3D11 encoder writer did not run; going on at the current time"
+            );
+            next_frame_at = active_started_at;
+            schedule_index = rejoined;
+        }
         if tick_lag >= ENCODER_BRIDGE_DEADLINE_LAG_THRESHOLD {
             let lag_ms = tick_lag.as_secs_f64() * 1000.0;
             deadline_lag_times_ms.push(lag_ms);
@@ -9557,8 +9584,19 @@ fn wait_for_windows_d3d11_generation_replacement(
             current.role
         ));
     }
-    let recovery_started_at = recovery_wait_started_at.get_or_insert_with(Instant::now);
     let observed_generation = current.generation();
+    if input.recovery_abandoned() {
+        return Err(format!(
+            "Unified D3D11 generation {observed_generation} could not be replaced before the {:?} encoder: {cause}",
+            current.role
+        ));
+    }
+    // #3644: around a sleep the replacement waits for the monitor, so the
+    // deadline starts once that wait is over.
+    if crate::system_sleep::is_near(crate::system_sleep::MONITOR_RETURN_AFTER_WAKE) {
+        *recovery_wait_started_at = None;
+    }
+    let recovery_started_at = recovery_wait_started_at.get_or_insert_with(Instant::now);
     if recovery_started_at.elapsed() >= WINDOWS_D3D11_GENERATION_RECOVERY_TIMEOUT {
         return Err(format!(
             "Unified D3D11 generation {observed_generation} was not replaced before the {:?} encoder recovery deadline: {cause}",
@@ -9574,10 +9612,23 @@ fn wait_for_windows_d3d11_generation_replacement(
     Ok(Some(replacement))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn windows_d3d11_schedule_index_at(elapsed: Duration, fps: u32) -> u64 {
     let frame_index = elapsed.as_nanos().saturating_mul(u128::from(fps.max(1))) / 1_000_000_000;
     u64::try_from(frame_index).unwrap_or(u64::MAX)
+}
+
+/// The slot of the current time for a writer [`WINDOWS_D3D11_SCHEDULE_REJOIN_LAG`]
+/// or more behind; never one before `schedule_index`, so times only go up.
+#[cfg(any(target_os = "windows", test))]
+fn windows_d3d11_rejoined_schedule_index(
+    lag: Duration,
+    since_start: Duration,
+    schedule_index: u64,
+    fps: u32,
+) -> Option<u64> {
+    (lag >= WINDOWS_D3D11_SCHEDULE_REJOIN_LAG)
+        .then(|| schedule_index.max(windows_d3d11_schedule_index_at(since_start, fps)))
 }
 
 /// #3116 review: the writer's hold on `input`'s encoder worker for the inputs
@@ -12603,6 +12654,31 @@ mod tests {
                 interval, interval
             ));
         }
+    }
+
+    #[test]
+    fn a_d3d11_writer_that_slept_goes_on_at_the_current_time() {
+        let seconds = Duration::from_secs;
+        // An ordinary stall walks through its slots as before.
+        assert_eq!(
+            windows_d3d11_rejoined_schedule_index(
+                Duration::from_millis(4_999),
+                seconds(20),
+                450,
+                30
+            ),
+            None
+        );
+        // #3644: eight hours asleep, 10 s into a 30 fps take.
+        assert_eq!(
+            windows_d3d11_rejoined_schedule_index(seconds(28_800), seconds(28_810), 300, 30),
+            Some(28_810 * 30)
+        );
+        // The times a file carries never go back.
+        assert_eq!(
+            windows_d3d11_rejoined_schedule_index(seconds(5), seconds(10), 301, 30),
+            Some(301)
+        );
     }
 
     #[test]
