@@ -95,6 +95,7 @@ try {
   process.exitCode = 1
 } finally {
   if (app) await app.stop().catch(() => {})
-  rmSync(stateDir, { recursive: true, force: true })
+  // Windows may hold the folder a moment longer than the app runs.
+  rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
 }
 if (!process.exitCode) console.log('[gpui-launch] ok')
