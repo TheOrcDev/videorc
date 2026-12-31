@@ -14,7 +14,8 @@ import {
   mergeChangelogDocuments,
   parseChangelogEntry,
   requireChangelogEntryForRelease,
-  sortEntriesNewestFirst
+  sortEntriesNewestFirst,
+  thanksTheWebsiteCannotLink
 } from './changelog.mjs'
 
 function validEntryMarkdown(overrides = {}) {
@@ -40,6 +41,33 @@ function validEntryMarkdown(overrides = {}) {
     'Body text for users.'
   ].join('\n')
 }
+
+describe('thanksTheWebsiteCannotLink', () => {
+  const found = (body) =>
+    thanksTheWebsiteCannotLink({ summary: 'Fixes.', highlights: ['A fix.'], body }).length
+
+  it('finds a thank-you without @githubname right after the thanks', () => {
+    assert.equal(found('- It works again. Thanks to Pete for the fix.'), 1)
+    assert.equal(found('- It works again. Thanks to franky47. (#1411)'), 1)
+    assert.equal(found('- It works again. Thanks for the fix, @petercr!'), 1)
+    assert.equal(found('## Thank you\n\n- **petercr** found it.'), 1)
+  })
+
+  it('leaves linked thank-yous and other texts alone', () => {
+    assert.equal(found('- It works again. Thanks @petercr. (#1312)'), 0)
+    assert.equal(found('Thanks to @petercr and @franky47 for the fixes!'), 0)
+    assert.equal(found('## Thank you\n\nFrom outside:\n\n- **@petercr** found it.'), 0)
+    assert.equal(found('It uses less CPU thanks to Metal. Thanks for the reports.'), 0)
+    assert.equal(found('- Sidekick says "Thanks for the follow, @viewer!" by itself.'), 0)
+  })
+
+  it('never refuses an entry', () => {
+    const entry = parseChangelogEntry(`${validEntryMarkdown()}\n\nThanks to Pete for the fix.`, {
+      filename: '0.9.2-beta.1.md'
+    })
+    assert.equal(thanksTheWebsiteCannotLink(entry).length, 1)
+  })
+})
 
 describe('parseChangelogEntry', () => {
   it('parses a valid entry into structured fields', () => {
