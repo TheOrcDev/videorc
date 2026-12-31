@@ -1275,6 +1275,10 @@ pub(crate) struct FfmpegProgressBeacon {
     /// from `-stats_enc_post` lines (Linux stream legs, see
     /// `encoded_video_packet_stats_args`). Zero where nothing prints them.
     encoded_video_bytes: Arc<AtomicU64>,
+    /// FFmpeg has encoded a picture (Windows' raw path, see
+    /// `encoded_picture_stats_args`). Keeps the word for the start that waits
+    /// for it, however early it comes.
+    picture_encoded: Arc<tokio::sync::Notify>,
     /// Which FFmpeg outputs were announced and which have closed (issue
     /// #1623), read by the stop ladder.
     outputs: Arc<StdMutex<FfmpegOutputLedger>>,
@@ -1304,6 +1308,11 @@ impl FfmpegProgressBeacon {
 
     fn add_encoded_video_bytes(&self, bytes: u64) {
         self.encoded_video_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Ends once FFmpeg has encoded a picture; never where it prints none.
+    async fn picture_encoded(&self) {
+        self.picture_encoded.notified().await;
     }
 
     fn encoded_video_bytes(&self) -> u64 {
@@ -1787,6 +1796,10 @@ async fn relay_ffmpeg_stderr_teed<R>(
                     progress.add_encoded_video_bytes(bytes);
                     continue;
                 }
+                if raw_line.starts_with(ENCODED_PICTURE_STAT_PREFIX) {
+                    progress.picture_encoded.notify_one();
+                    continue;
+                }
                 if let Some(tee) = tee.as_ref() {
                     tee.offer(&raw_line);
                 }
@@ -1860,13 +1873,13 @@ async fn relay_ffmpeg_stderr_teed<R>(
 fn spawn_ffmpeg_output_startup_watchdog(
     state: AppState,
     session_id: String,
-    receiver: oneshot::Receiver<std::result::Result<(), String>>,
+    mut receiver: oneshot::Receiver<std::result::Result<(), String>>,
     started_at: Instant,
     deadline: Duration,
     pid: u32,
 ) {
     tokio::spawn(async move {
-        match wait_for_ffmpeg_output_startup(receiver, started_at, deadline).await {
+        match wait_for_ffmpeg_output_startup(&mut receiver, started_at, deadline).await {
             Ok(()) => {
                 let _ = emit_session_log(
                     &state,
@@ -1953,8 +1966,9 @@ const fn compositor_consumer_arms_in_place(consumer: CompositorFrameConsumer) ->
 /// software first frame is already paid; waiting on top for the first progress
 /// report cost ~650 ms of every Windows Record.
 /// For all of them the proof becomes a watchdog that fails the session if
-/// FFmpeg never reports progress. Windows' raw pipe keeps the synchronous
-/// proof: it is ready before FFmpeg has read a frame.
+/// FFmpeg never reports progress. Windows' raw pipe holds several frames and is
+/// ready before FFmpeg has read one, so there the start waits for FFmpeg's word
+/// that it encoded the first ([`ffmpeg_output_started`]).
 const fn defers_ffmpeg_output_startup_proof(output: EncoderBridgeVideoOutput) -> bool {
     match output {
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
@@ -1979,10 +1993,38 @@ const fn start_waits_for_slow_ffmpeg(
     windows && !separate_files && !replay_only && !performance_check
 }
 
+/// What let a start show `Recording`.
+#[derive(Debug, PartialEq, Eq)]
+enum FfmpegOutputStarted {
+    /// The first progress report with media in it.
+    Progress,
+    /// The first encoded picture: FFmpeg opens every input before it encodes,
+    /// so it has read that picture and runs. Its first report is up to one
+    /// `-stats_period` away and is left to the watchdog.
+    Picture,
+}
+
+/// Waits for the first of FFmpeg's two words. A failure FFmpeg reported wins
+/// over a picture it encoded before.
+async fn ffmpeg_output_started(
+    receiver: &mut oneshot::Receiver<std::result::Result<(), String>>,
+    progress: &FfmpegProgressBeacon,
+    started_at: Instant,
+    deadline: Duration,
+) -> Result<FfmpegOutputStarted> {
+    tokio::select! {
+        biased;
+        result = wait_for_ffmpeg_output_startup(receiver, started_at, deadline) => {
+            result.map(|()| FfmpegOutputStarted::Progress)
+        }
+        () = progress.picture_encoded() => Ok(FfmpegOutputStarted::Picture),
+    }
+}
+
 /// `deadline` is absolute from `started_at` (the process spawn); see
 /// [`ffmpeg_output_startup_deadline`] for its value per input topology.
 async fn wait_for_ffmpeg_output_startup(
-    mut receiver: oneshot::Receiver<std::result::Result<(), String>>,
+    receiver: &mut oneshot::Receiver<std::result::Result<(), String>>,
     started_at: Instant,
     deadline: Duration,
 ) -> Result<()> {
@@ -8665,13 +8707,18 @@ async fn start_session_with_timeline(
             deferred_ffmpeg_output_startup = Some(receiver);
             Ok(())
         }
-        Some(receiver) => {
-            wait_for_ffmpeg_output_startup(
-                receiver,
+        Some(mut receiver) => {
+            let started = ffmpeg_output_started(
+                &mut receiver,
+                &ffmpeg_progress,
                 ffmpeg_output_startup_started_at,
                 ffmpeg_output_startup_deadline(capture.microphone.as_ref()),
             )
-            .await
+            .await;
+            if matches!(started, Ok(FfmpegOutputStarted::Picture)) {
+                deferred_ffmpeg_output_startup = Some(receiver);
+            }
+            started.map(|_| ())
         }
         None => Ok(()),
     };
@@ -26113,6 +26160,10 @@ fn bridge_compositor_ffmpeg_args_with_encoder_and_replay(
                     video_output,
                     !stream_targets.is_empty(),
                 ));
+                args.extend(encoded_picture_stats_args(
+                    encoder.platform,
+                    performance_check,
+                ));
             }
             EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
             | EncoderBridgeVideoOutput::VideoToolboxH264MpegTs
@@ -35441,6 +35492,30 @@ fn encoded_video_packet_stats_args(
         "pipe:2".to_string(),
         "-stats_enc_post_fmt:v:0".to_string(),
         format!("{ENCODED_VIDEO_PACKET_STAT_PREFIX}{{size}}"),
+    ]
+}
+
+/// What a line starts with that says FFmpeg encoded a picture.
+const ENCODED_PICTURE_STAT_PREFIX: &str = "videorc_picture_encoded=";
+
+/// The output options that make FFmpeg say on stderr that it encoded a
+/// picture. Windows with the software encoder only: its raw pipe takes the first pictures before
+/// FFmpeg has read one, and the first progress report comes a fixed half
+/// second later. Apart from [`encoded_video_packet_stats_args`], so no
+/// stream diagnostics count these. A performance check keeps the later word:
+/// its measuring starts that long after `Recording`.
+fn encoded_picture_stats_args(
+    platform: FfmpegH264Platform,
+    performance_check: bool,
+) -> Vec<String> {
+    if platform != FfmpegH264Platform::WindowsSoftware || performance_check {
+        return Vec::new();
+    }
+    vec![
+        "-stats_enc_post:v:0".to_string(),
+        "pipe:2".to_string(),
+        "-stats_enc_post_fmt:v:0".to_string(),
+        format!("{ENCODED_PICTURE_STAT_PREFIX}{{n}}"),
     ]
 }
 
@@ -57147,17 +57222,20 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .checked_sub(FFMPEG_OUTPUT_STARTUP_TIMEOUT + Duration::from_millis(1))
             .unwrap();
 
-        let (ready_sender, ready) = oneshot::channel();
+        let (ready_sender, mut ready) = oneshot::channel();
         ready_sender.send(Ok(())).unwrap();
-        wait_for_ffmpeg_output_startup(ready, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
+        wait_for_ffmpeg_output_startup(&mut ready, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
             .await
             .unwrap();
 
-        let (_pending_sender, pending) = oneshot::channel();
-        let error =
-            wait_for_ffmpeg_output_startup(pending, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
-                .await
-                .unwrap_err();
+        let (_pending_sender, mut pending) = oneshot::channel();
+        let error = wait_for_ffmpeg_output_startup(
+            &mut pending,
+            expired_start,
+            FFMPEG_OUTPUT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains(&format!(
             "within {}ms of process spawn",
             FFMPEG_OUTPUT_STARTUP_TIMEOUT.as_millis()
@@ -57170,8 +57248,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let expired_start = Instant::now()
             .checked_sub(dshow_deadline + Duration::from_millis(1))
             .unwrap();
-        let (_pending_sender, pending) = oneshot::channel();
-        let error = wait_for_ffmpeg_output_startup(pending, expired_start, dshow_deadline)
+        let (_pending_sender, mut pending) = oneshot::channel();
+        let error = wait_for_ffmpeg_output_startup(&mut pending, expired_start, dshow_deadline)
             .await
             .unwrap_err();
         assert!(
@@ -57181,6 +57259,146 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             )),
             "{error}"
         );
+    }
+
+    /// Windows with a software encoder: `Recording` shows at the first picture
+    /// FFmpeg encoded. Its first progress report comes up to one
+    /// `-stats_period` later, and the watchdog still gets that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_ends_with_the_first_encoded_picture() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let (event_sender, mut events) = mpsc::channel(256);
+        let (ready_sender, mut ready) = oneshot::channel();
+        let progress = FfmpegProgressBeacon::default();
+        let relay = tokio::spawn(relay_ffmpeg_stderr(
+            BufReader::new(reader),
+            event_sender,
+            Some(ready_sender),
+            progress.clone(),
+        ));
+        let spawned = Instant::now();
+        let wait = Duration::from_secs(20);
+
+        // Nothing FFmpeg says before that lets the start end.
+        writer
+            .write_all(b"[warning] deprecated pixel format\nframe=0\nout_time_us=0\n")
+            .await
+            .unwrap();
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                ffmpeg_output_started(&mut ready, &progress, spawned, wait)
+            )
+            .await
+            .is_err()
+        );
+
+        writer
+            .write_all(b"videorc_picture_encoded=0\nvideorc_picture_encoded=1\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            ffmpeg_output_started(&mut ready, &progress, spawned, wait)
+                .await
+                .unwrap(),
+            FfmpegOutputStarted::Picture
+        );
+        assert_eq!(progress.encoded_video_bytes(), 0, "no stream counts them");
+
+        writer.write_all(b"out_time_us=500000\n").await.unwrap();
+        wait_for_ffmpeg_output_startup(&mut ready, spawned, wait)
+            .await
+            .expect("the watchdog's proof");
+
+        drop(writer);
+        relay.await.unwrap();
+        while let Some(event) = events.recv().await {
+            if let FfmpegStderrEvent::Line(line) = event {
+                assert!(!line.contains("videorc_picture_encoded"), "{line}");
+            }
+        }
+    }
+
+    /// FFmpeg that fails still fails the start, also right after a picture.
+    #[tokio::test]
+    async fn a_start_reports_ffmpegs_failure_before_its_picture() {
+        let (event_sender, _events) = mpsc::channel(256);
+        let (ready_sender, mut ready) = oneshot::channel();
+        let progress = FfmpegProgressBeacon::default();
+        relay_ffmpeg_stderr(
+            BufReader::new(
+                &b"videorc_picture_encoded=0\nCould not write header for output file #0\n"[..],
+            ),
+            event_sender,
+            Some(ready_sender),
+            progress.clone(),
+        )
+        .await;
+        let error = ffmpeg_output_started(
+            &mut ready,
+            &progress,
+            Instant::now(),
+            FFMPEG_OUTPUT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Could not write header"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_a_windows_take_from_raw_pictures_prints_each_encoded_one() {
+        let capture = CaptureInputs {
+            video: VideoInput::TestPattern,
+            camera_device_name: None,
+            microphone: None,
+        };
+        let args = |platform, video_output, streams: bool| {
+            let params = base_params(true, streams);
+            let targets = if streams {
+                vec![build_stream_url(&params.output.rtmp).unwrap()]
+            } else {
+                Vec::new()
+            };
+            bridge_compositor_ffmpeg_args_with_encoder(
+                &capture,
+                &params,
+                Some(Path::new("/tmp/videorc-raw.mkv")),
+                &targets,
+                Path::new("/tmp/videorc-bridge-raw.yuv"),
+                video_output,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            )
+            .unwrap()
+        };
+        let raw = EncoderBridgeVideoOutput::RawYuv420p;
+        for streams in [false, true] {
+            let args = args(FfmpegH264Platform::WindowsSoftware, raw, streams);
+            assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), Some("pipe:2"));
+            assert_eq!(
+                arg_value(&args, "-stats_enc_post_fmt:v:0"),
+                Some("videorc_picture_encoded={n}")
+            );
+        }
+        for (platform, video_output) in [
+            (FfmpegH264Platform::LinuxSoftware, raw),
+            (
+                FfmpegH264Platform::WindowsSoftware,
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+            ),
+        ] {
+            let args = args(platform, video_output, false);
+            assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), None, "{args:?}");
+        }
+        for platform in [
+            FfmpegH264Platform::Macos,
+            FfmpegH264Platform::WindowsHardware,
+        ] {
+            assert!(encoded_picture_stats_args(platform, false).is_empty());
+        }
+        assert!(encoded_picture_stats_args(FfmpegH264Platform::WindowsSoftware, true).is_empty());
     }
 
     /// A Stop that lands before FFmpeg proves its output (a quick Stop, or the
