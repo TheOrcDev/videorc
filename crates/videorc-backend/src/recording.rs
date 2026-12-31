@@ -35496,7 +35496,7 @@ fn encoded_video_packet_stats_args(
 const ENCODED_PICTURE_STAT_PREFIX: &str = "videorc_picture_encoded=";
 
 /// The output options that make FFmpeg say on stderr that it encoded a
-/// picture. Windows' raw path only: its pipe takes the first pictures before
+/// picture. Windows with the software encoder only: its raw pipe takes the first pictures before
 /// FFmpeg has read one, and the first progress report comes a fixed half
 /// second later. Apart from [`encoded_video_packet_stats_args`], so no
 /// stream diagnostics count these. A performance check keeps the later word:
@@ -35505,11 +35505,7 @@ fn encoded_picture_stats_args(
     platform: FfmpegH264Platform,
     performance_check: bool,
 ) -> Vec<String> {
-    let windows = matches!(
-        platform,
-        FfmpegH264Platform::WindowsHardware | FfmpegH264Platform::WindowsSoftware
-    );
-    if !windows || performance_check {
+    if platform != FfmpegH264Platform::WindowsSoftware || performance_check {
         return Vec::new();
     }
     vec![
@@ -57393,7 +57389,12 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             let args = args(platform, video_output, false);
             assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), None, "{args:?}");
         }
-        assert!(encoded_picture_stats_args(FfmpegH264Platform::Macos, false).is_empty());
+        for platform in [
+            FfmpegH264Platform::Macos,
+            FfmpegH264Platform::WindowsHardware,
+        ] {
+            assert!(encoded_picture_stats_args(platform, false).is_empty());
+        }
         assert!(encoded_picture_stats_args(FfmpegH264Platform::WindowsSoftware, true).is_empty());
     }
 
