@@ -18,6 +18,15 @@ const LIST_FRONTMATTER_KEYS = new Set(['platforms', 'highlights'])
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-(?:alpha|beta)\.\d+)?$/
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const MAX_HIGHLIGHTS = 6
+// Published before thank-yous used "@githubname". A published entry's text
+// can't change, so videorc-web links these names itself.
+const ENTRIES_BEFORE_THANKS_RULE = new Set([
+  '0.9.61-beta.1',
+  '0.12.0-alpha.1',
+  '0.13.0-alpha.1',
+  '0.14.0-alpha.1',
+  '0.40.6-beta.1'
+])
 const PUBLISHED_ENTRY_KEYS = new Set([
   'version',
   'date',
@@ -104,11 +113,46 @@ export function parseChangelogEntry(markdown, { filename }) {
     errors.push('body must not be empty')
   }
 
+  if (!ENTRIES_BEFORE_THANKS_RULE.has(version)) {
+    for (const line of thanksWithoutGithubName(
+      [summary, ...highlights, trimmedBody].join('\n\n')
+    )) {
+      errors.push(
+        `a thank-you names people as @githubname, so the website can link them, got "${line}"`
+      )
+    }
+  }
+
   if (errors.length > 0) {
     throw new ChangelogEntryError(filename, errors)
   }
 
   return { version, date, channel, platforms, title, summary, highlights, body: trimmedBody }
+}
+
+// The website links "@githubname" in a thank-you: after "Thanks", "Thanks to"
+// or "Thank you", and anywhere under a "Thank you" heading. This finds the
+// thank-yous it could not link: "Thanks to Pete for the fix." and a bullet or
+// paragraph of a "Thank you" section with no "@githubname" in it.
+export function thanksWithoutGithubName(text) {
+  const found = []
+  let inSection = false
+  for (const block of text.split(/\n{2,}|\n(?=\s*[-*] |#)/)) {
+    const line = block.trim().replace(/\s+/g, ' ')
+    if (!line) continue
+    const heading = /^#{1,6} (.*)$/.exec(line)
+    if (heading) {
+      inSection = /^(?:thank you|thanks)[.!]?$/i.test(heading[1].trim())
+      continue
+    }
+    const unnamed = inSection
+      ? !/(?<![\w.])@[a-z\d]/i.test(line)
+      : /\b[Tt]hank(?:s(?: to)?|\s+you(?: to)?),? [*_]*(?:[A-Z][\w-]*)(?: [A-Z][\w-]*)?[*_]*(?:[.!]|,? for\b|$)/.test(
+          line
+        )
+    if (unnamed) found.push(line)
+  }
+  return found
 }
 
 export async function loadChangelogEntries(directory) {

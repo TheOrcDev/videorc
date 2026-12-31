@@ -14,7 +14,8 @@ import {
   mergeChangelogDocuments,
   parseChangelogEntry,
   requireChangelogEntryForRelease,
-  sortEntriesNewestFirst
+  sortEntriesNewestFirst,
+  thanksWithoutGithubName
 } from './changelog.mjs'
 
 function validEntryMarkdown(overrides = {}) {
@@ -40,6 +41,46 @@ function validEntryMarkdown(overrides = {}) {
     'Body text for users.'
   ].join('\n')
 }
+
+describe('thank-yous', () => {
+  it('accepts @githubname, which the website links', () => {
+    for (const text of [
+      '- Less sound gets lost. Thanks @petercr.',
+      'Thanks to @petercr and @franky47 for the fixes!',
+      '## Thank you\n\n- **@petercr** found it.\n\n## Fixes\n\n- A fix.',
+      // Not a person.
+      '- Long sessions run smoother thanks to runtime performance work.',
+      '- **Thank in chat** mentions their handle.',
+      '- Thanks to Windows Graphics Capture, the screen costs less.',
+      'Thanks for the reports.'
+    ]) {
+      assert.deepEqual(thanksWithoutGithubName(text), [], text)
+    }
+  })
+
+  it('finds a name the website could not link', () => {
+    for (const text of [
+      'Stop no longer fails. Thanks to Pete for the fix.',
+      'Stop no longer fails. Thanks\nto Pete Smith.',
+      'Stop no longer fails. Thanks Pete!',
+      '## Thank you\n\n- **petercr** found it.'
+    ]) {
+      assert.equal(thanksWithoutGithubName(text).length, 1, text)
+    }
+  })
+
+  it('refuses such an entry, except the ones published before the rule', () => {
+    const thanks = (version, channel) => [
+      `${validEntryMarkdown({ version, channel })}\n\nThanks to Pete for the fix.`,
+      { filename: `${version}.md` }
+    ]
+    assert.throws(
+      () => parseChangelogEntry(...thanks('0.41.0-beta.1', 'beta')),
+      /names people as @githubname/
+    )
+    assert.ok(parseChangelogEntry(...thanks('0.14.0-alpha.1', 'alpha')))
+  })
+})
 
 describe('parseChangelogEntry', () => {
   it('parses a valid entry into structured fields', () => {
