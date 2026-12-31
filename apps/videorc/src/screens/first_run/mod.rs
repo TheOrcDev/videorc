@@ -49,6 +49,7 @@ use videorc_app_core::studio::audio_mixer::{
     MICROPHONE_GAIN_RANGE, MeterBallistics, MeterView, copy::MICROPHONE_LEVEL, format_db,
 };
 use videorc_app_core::studio::capture_config::TWO_CAMERA_LAYOUT_PRESETS;
+use videorc_app_core::studio::owed_check::OwedCheckStep;
 use videorc_app_core::studio::performance_check as perf;
 use videorc_app_core::studio::settings::SettingWrite;
 use videorc_app_core::studio::source_selection::SourceKind;
@@ -145,6 +146,37 @@ fn next_label(mode: SetupMode, last: bool) -> &'static str {
     } else {
         "Open Studio"
     }
+}
+
+/// What a check started from here measures: up to the display the window is
+/// on, or the chosen output when that is larger.
+fn performance_check_params(
+    snapshot: &videorc_app_core::studio::StudioSnapshot,
+    window: &Window,
+    cx: &App,
+) -> videorc_app_core::protocol::PerformanceCheckRunParams {
+    let scale = window.scale_factor();
+    let display = window.display(cx).map(|display| {
+        let size = display.bounds().size;
+        (
+            (f32::from(size.width) * scale).round() as u32,
+            (f32::from(size.height) * scale).round() as u32,
+        )
+    });
+    performance_check_params_on(snapshot, display)
+}
+
+fn performance_check_params_on(
+    snapshot: &videorc_app_core::studio::StudioSnapshot,
+    display: Option<(u32, u32)>,
+) -> videorc_app_core::protocol::PerformanceCheckRunParams {
+    let capture = &snapshot.settings.capture;
+    let separate_files = videorc_app_core::studio::output_quality::performance_check_separate_files(
+        crate::app::hotkeys::node_platform(),
+        capture.record_enabled,
+        capture.separate_source_recordings.enabled,
+    );
+    perf::ceiling(&capture.video, display, separate_files)
 }
 
 fn first_run_suppressed() -> bool {
@@ -468,6 +500,7 @@ impl FirstRunScreen {
             youtube_consent_accepted: false,
         };
         screen.try_auto_show(cx);
+        screen.watch_owed_performance_check(cx);
         screen
     }
 
@@ -797,28 +830,79 @@ impl FirstRunScreen {
             ));
             return;
         }
-        let scale = window.scale_factor();
-        let display = window.display(cx).map(|display| {
-            let size = display.bounds().size;
-            (
-                (f32::from(size.width) * scale).round() as u32,
-                (f32::from(size.height) * scale).round() as u32,
-            )
-        });
-        let capture = &snapshot.settings.capture;
-        let separate_files =
-            videorc_app_core::studio::output_quality::performance_check_separate_files(
-                crate::app::hotkeys::node_platform(),
-                capture.record_enabled,
-                capture.separate_source_recordings.enabled,
-            );
-        let params = perf::ceiling(&capture.video, display, separate_files);
+        let params = performance_check_params(&snapshot, window, cx);
         let studio = self.studio.clone();
         self.logger
             .info("[first-run] performance check started with setup");
         self.runtime.spawn(async move {
             let _ = studio.run_performance_check(params).await;
         });
+    }
+
+    /// Setup left before the engine had answered, one that never opened
+    /// (Linux), or an app closed in the middle of a check: the check still
+    /// owed runs by itself in a quiet moment ([`OwedCheckStep`]). Ends once
+    /// none is owed.
+    fn watch_owed_performance_check(&self, cx: &mut Context<Self>) {
+        if first_run_suppressed() {
+            return;
+        }
+        let mut changes = self.studio.watch();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(step) = this.update(cx, |screen, _| {
+                    let setup_open = screen.open || !screen.auto_decided;
+                    screen
+                        .studio
+                        .owed_performance_check(setup_open, Instant::now())
+                }) else {
+                    return;
+                };
+                let wait = match step {
+                    OwedCheckStep::Settled => return,
+                    OwedCheckStep::Blocked => None,
+                    OwedCheckStep::Wait(wait) => Some(wait),
+                    OwedCheckStep::Start => {
+                        let Ok(run) = this.update(cx, |screen, cx| screen.run_owed_check(cx))
+                        else {
+                            return;
+                        };
+                        let _ = run.await;
+                        continue;
+                    }
+                };
+                let timer = async {
+                    match wait {
+                        Some(wait) => cx.background_executor().timer(wait).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = timer => {}
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn run_owed_check(&self, cx: &mut Context<Self>) -> tokio::task::JoinHandle<()> {
+        let snapshot = self.studio.snapshot();
+        let params = crate::app::exit::ExitGuard::main_window(cx)
+            .and_then(|main| {
+                main.update(cx, |_, window, cx| {
+                    performance_check_params(&snapshot, window, cx)
+                })
+                .ok()
+            })
+            .unwrap_or_else(|| performance_check_params_on(&snapshot, None));
+        let studio = self.studio.clone();
+        let logger = self.logger.clone();
+        self.runtime.spawn(async move {
+            if studio.run_owed_performance_check(params).await {
+                logger.info("[first-run] performance check started after setup");
+            }
+        })
     }
 
     /// The backdrop as a fresh opening of setup finds it, and as a closed

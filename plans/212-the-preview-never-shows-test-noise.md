@@ -208,6 +208,12 @@ The Preview shows the program, and nothing else.
     - An update never re-measures. A pipeline-version constant does, and
       it is bumped only when an encode change alters what a rung
       measures.
+    - Changed 2026-12-31: someone who left setup before the engine had
+      answered never got a check, nor did anyone on Linux, where setup
+      does not open by itself. While no check ever ran to its end here
+      (`owed` in `performance.check.get`), the native app starts it by
+      itself in a quiet moment, also after an update. Record and Go Live
+      end it, and it starts again a minute after the take.
   - B: keep an automatic run, but at a quiet moment: at least 2 minutes
     after launch, nothing recording, and no input for 30 s. The Preview
     holds under the label (D2).

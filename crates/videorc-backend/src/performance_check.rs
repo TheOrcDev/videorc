@@ -11,7 +11,7 @@
 //! runner that drives real sessions lives below them.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -519,6 +519,15 @@ pub(crate) fn is_protected_rung(video: &VideoSettings, is_floor: bool) -> bool {
 }
 
 const RESULT_SETTING_KEY: &str = "performance_check_result";
+const ATTEMPTS_SETTING_KEY: &str = "performance_check_attempts";
+/// A check the app starts by itself is not started again after this many that
+/// never came back: whatever ended the engine then would end it at every
+/// launch.
+const LOST_ATTEMPTS_LIMIT: u32 = 3;
+/// How long the note that a check made way leaves the start it made way for
+/// to arrive. It is stored once no start is on its way: on a slow disk that
+/// start would wait for this write too.
+const CUT_OFF_NOTE_DELAY: Duration = Duration::from_secs(1);
 const CAPABILITY_KEY_VERSION: &str = "performance-check-v3";
 /// The key shape before plan 212. It hashed the desktop app version and the
 /// crate version, so every update made the verdict stale and re-ran the
@@ -537,7 +546,8 @@ const DESKTOP_APP_VERSION_ENV: &str = "VIDEORC_APP_VERSION";
 const RUNG_WARMUP: Duration = Duration::from_millis(1_500);
 const RUNG_MEASURE: Duration = Duration::from_secs(4);
 const RUNG_START_TIMEOUT: Duration = Duration::from_secs(15);
-const CANCEL_POLL: Duration = Duration::from_millis(200);
+/// How soon a running check hears that a recording wants to start.
+const CANCEL_POLL: Duration = Duration::from_millis(25);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
 const TOTAL_BUDGET: Duration = Duration::from_secs(45);
 const YIELD_TO_CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -573,7 +583,86 @@ pub struct PerformanceCheckRuntime {
     /// so a cancel that comes as a check ends can never stay behind and end
     /// the next one.
     phase: AtomicU8,
+    /// The last check made way for a recording, and its stored attempt still
+    /// counts as lost ([`Attempts`]).
+    cut_off: AtomicBool,
+    /// Sessions of the user's between their start's first line and its
+    /// answer ([`UserStart`]).
+    user_starts: AtomicU32,
 }
+
+/// A start of the user's is on its way: no check begins until it is dropped.
+/// Without it a check nobody asked for could begin after the start had made
+/// sure that none runs, and take the capture slot from under it.
+pub(crate) struct UserStart(AppState);
+
+impl UserStart {
+    pub(crate) fn new(state: &AppState) -> Self {
+        state
+            .performance_check
+            .user_starts
+            .fetch_add(1, Ordering::SeqCst);
+        Self(state.clone())
+    }
+}
+
+impl Drop for UserStart {
+    fn drop(&mut self) {
+        self.0
+            .performance_check
+            .user_starts
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What is stored about the checks that ran here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Attempts {
+    /// One ran to its end, with a verdict or without.
+    finished: bool,
+    /// Started and never heard of again: the app was closed, or the engine
+    /// ended. One that made way for a recording is taken off again.
+    lost: u32,
+}
+
+impl Attempts {
+    fn read(state: &AppState) -> Self {
+        let mut attempts = match state.database.load_setting::<Self>(ATTEMPTS_SETTING_KEY) {
+            Ok(stored) => stored.unwrap_or_default(),
+            // Not known is not "never": no check starts by itself on that.
+            Err(_) => Self {
+                finished: true,
+                lost: 0,
+            },
+        };
+        if state.performance_check.cut_off.load(Ordering::Acquire) {
+            attempts.lost = attempts.lost.saturating_sub(1);
+        }
+        attempts
+    }
+
+    fn store(self, state: &AppState) {
+        if let Err(error) = state.database.save_setting(ATTEMPTS_SETTING_KEY, &self) {
+            tracing::warn!("Could not store the performance check's attempts: {error:#}");
+        }
+    }
+}
+
+/// A rung met a session of the user's: nothing was measured.
+#[derive(Debug)]
+struct StudioBecameBusy(String);
+
+impl std::fmt::Display for StudioBecameBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the studio became busy ({}); no verdict recorded",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for StudioBecameBusy {}
 
 const CHECK_IDLE: u8 = 0;
 const CHECK_RUNNING: u8 = 1;
@@ -581,20 +670,31 @@ const CHECK_RUNNING: u8 = 1;
 const CHECK_CANCELLED: u8 = 2;
 
 impl PerformanceCheckRuntime {
-    /// False when a check runs already.
+    /// False when a check runs already, or a start of the user's is on its
+    /// way. Either this sees that start, or the start sees this check
+    /// running and ends it: both write first and read second.
     fn begin(&self) -> bool {
-        self.phase
+        if self
+            .phase
             .compare_exchange(
                 CHECK_IDLE,
                 CHECK_RUNNING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
             )
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        if self.user_starts.load(Ordering::SeqCst) > 0 {
+            self.phase.store(CHECK_IDLE, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     pub fn is_running(&self) -> bool {
-        self.phase.load(Ordering::Acquire) != CHECK_IDLE
+        self.phase.load(Ordering::SeqCst) != CHECK_IDLE
     }
 
     pub fn suppresses_event(&self, event: &str) -> bool {
@@ -606,8 +706,8 @@ impl PerformanceCheckRuntime {
         let _ = self.phase.compare_exchange(
             CHECK_RUNNING,
             CHECK_CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
         );
     }
 
@@ -839,6 +939,48 @@ pub async fn yield_to_capture(state: &AppState) {
     }
 }
 
+/// Whether a check nobody asked for may start: nothing of the user's runs or
+/// finishes, and the computer has room. The Clips ring steps aside for it.
+fn has_room_for_a_check(
+    state: &AppState,
+    pressure: Option<crate::host_pressure::HostPressureSample>,
+) -> bool {
+    let Ok(recording) = state.recording.try_lock() else {
+        return false;
+    };
+    let capture_free = match recording.as_ref() {
+        Some(active) => active.replay_only,
+        None => !state.capture_interruption.capture_is_finalizing(),
+    };
+    capture_free
+        && !state.capture_interruption.session_is_starting()
+        && state.ffmpeg_work.snapshot().current_deferral().is_none()
+        && overloaded_pressure(pressure).is_none()
+}
+
+/// Every version stored the result of a check that ran to its end under
+/// [`RESULT_SETTING_KEY`]. While there is one none is owed, also when it is
+/// stale, or in a shape this version cannot read.
+fn owed(state: &AppState) -> Option<crate::protocol::PerformanceCheckOwed> {
+    use crate::protocol::PerformanceCheckOwed;
+    let stored = state
+        .database
+        .load_setting::<serde_json::Value>(RESULT_SETTING_KEY);
+    if !matches!(stored, Ok(None)) || state.performance_check.is_running() {
+        return None;
+    }
+    let attempts = Attempts::read(state);
+    if attempts.finished || attempts.lost >= LOST_ATTEMPTS_LIMIT {
+        return None;
+    }
+    let pressure = crate::host_pressure::sample_host_pressure();
+    Some(if has_room_for_a_check(state, pressure) {
+        PerformanceCheckOwed::Now
+    } else {
+        PerformanceCheckOwed::Later
+    })
+}
+
 pub async fn current_state(state: &AppState) -> PerformanceCheckState {
     let result = state
         .database
@@ -853,30 +995,92 @@ pub async fn current_state(state: &AppState) -> PerformanceCheckState {
             .load(Ordering::Acquire)
             .then_some(crate::protocol::PerformanceCheckNotRecorded::HostBusy),
         running: state.performance_check.is_running(),
+        owed: owed(state),
         result,
         stale,
     }
 }
 
+/// Runs one check and keeps count of it ([`Attempts`]).
+async fn run_counted(
+    state: &AppState,
+    check: impl std::future::Future<Output = Result<PerformanceCheckResult>>,
+) -> Result<PerformanceCheckResult> {
+    let (before, outcome, made_way) = {
+        let _running = RunningGuard(&state.performance_check);
+        let before = Attempts::read(state);
+        state
+            .performance_check
+            .cut_off
+            .store(false, Ordering::Release);
+        if !before.finished {
+            Attempts {
+                lost: before.lost.saturating_add(1),
+                ..before
+            }
+            .store(state);
+        }
+        let outcome = check.await;
+        let made_way = outcome.as_ref().is_err_and(|error| {
+            state.performance_check.cancelled() || error.is::<StudioBecameBusy>()
+        });
+        if made_way && !before.finished {
+            state
+                .performance_check
+                .cut_off
+                .store(true, Ordering::Release);
+        }
+        (before, outcome, made_way)
+    };
+    if before.finished {
+        return outcome;
+    }
+    if made_way {
+        let state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CUT_OFF_NOTE_DELAY).await;
+            while state.performance_check.user_starts.load(Ordering::SeqCst) > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // A check that started meanwhile counted this one already.
+            if state
+                .performance_check
+                .cut_off
+                .swap(false, Ordering::AcqRel)
+            {
+                before.store(&state);
+            }
+        });
+    } else {
+        Attempts {
+            finished: true,
+            lost: 0,
+        }
+        .store(state);
+    }
+    outcome
+}
+
 /// Starts the check in the background; progress and the result arrive as
 /// `performance.check.progress` / `performance.check.completed` events.
 pub async fn start(state: AppState, params: PerformanceCheckRunParams) -> Result<()> {
+    let studio_in_use = "A capture session is running; the performance check needs an idle studio";
     if state.recording.lock().await.is_some() {
-        bail!("A capture session is running; the performance check needs an idle studio");
+        bail!(studio_in_use);
     }
     if !state.performance_check.begin() {
-        bail!("A performance check is already running");
+        if state.performance_check.is_running() {
+            bail!("A performance check is already running");
+        }
+        bail!(studio_in_use);
     }
     state
         .performance_check
         .host_busy
         .store(false, Ordering::Release);
     tokio::spawn(async move {
-        let outcome = {
-            let _running = RunningGuard(&state.performance_check);
-            log_machine_power(&state, "check start");
-            run_ladder(&state, &params).await
-        };
+        log_machine_power(&state, "check start");
+        let outcome = run_counted(&state, run_ladder(&state, &params)).await;
         // Emitted after the guard dropped so `get` never reports running
         // alongside a completed event. The payload is always the `get` shape;
         // a cancelled or failed run simply carries the previous verdict.
@@ -1080,13 +1284,12 @@ async fn run_ladder_under_hold(
             // ogre 2026-09-30: the check ran while a session was starting,
             // every rung was refused in 100 ms, and the refusals were saved
             // as "this computer cannot hold 720p". Keep the previous verdict.
-            bail!(
-                "the studio became busy ({}); no verdict recorded",
+            return Err(StudioBecameBusy(
                 measurement
                     .start_error
-                    .as_deref()
-                    .unwrap_or("capture active")
-            );
+                    .unwrap_or_else(|| "capture active".to_string()),
+            )
+            .into());
         }
         any_started |= measurement.started;
         last_start_error = measurement.start_error.clone().or(last_start_error);
@@ -1896,6 +2099,173 @@ mod tests {
         assert_eq!(after.result, Some(previous));
     }
 
+    fn stored_attempts(state: &AppState) -> Option<Attempts> {
+        state
+            .database
+            .load_setting(ATTEMPTS_SETTING_KEY)
+            .expect("read")
+    }
+
+    async fn cut_short(state: &AppState) -> Result<PerformanceCheckResult> {
+        assert!(state.performance_check.makes_way(), "Record was pressed");
+        bail!("cancelled")
+    }
+
+    fn is_owed(state: &AppState) -> bool {
+        owed(state).is_some()
+    }
+
+    /// A new user who skipped setup before the check began never got one.
+    /// The engine says it is owed until one has run to its end; one that made
+    /// way for a recording does not count.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_is_owed_until_one_ran_to_its_end() {
+        let state = test_state();
+        assert!(is_owed(&state), "nothing says one ever ran");
+
+        assert!(state.performance_check.begin());
+        assert!(!is_owed(&state), "one runs");
+        assert!(run_counted(&state, cut_short(&state)).await.is_err());
+        assert!(is_owed(&state), "it made way, so it is still owed");
+        tokio::time::sleep(CUT_OFF_NOTE_DELAY * 2).await;
+        assert_eq!(stored_attempts(&state), Some(Attempts::default()));
+        assert!(is_owed(&state));
+
+        assert!(state.performance_check.begin());
+        let busy = async { Err(StudioBecameBusy("a session is starting".into()).into()) };
+        assert!(run_counted(&state, busy).await.is_err());
+        assert!(
+            is_owed(&state),
+            "a rung that met a session measured nothing"
+        );
+
+        assert!(state.performance_check.begin());
+        let failed = async { bail!("no benchmark session started") };
+        assert!(run_counted(&state, failed).await.is_err());
+        assert!(!is_owed(&state), "it ran to its end; it is not repeated");
+        assert_eq!(
+            stored_attempts(&state),
+            Some(Attempts {
+                finished: true,
+                lost: 0
+            })
+        );
+    }
+
+    /// Whoever got a check from an older version does not get it again after
+    /// the update: neither when the computer changed since, nor when that
+    /// version stored its result in a shape this one cannot read.
+    #[tokio::test]
+    async fn a_result_of_an_older_version_says_a_check_ran() {
+        let old_key = sample_result("performance-check-v1:old", false, Vec::new());
+        let stale = serde_json::to_value(&old_key).expect("json");
+        for stored in [stale, serde_json::json!({ "recommended": "720p" })] {
+            let state = test_state();
+            assert!(is_owed(&state));
+            state
+                .database
+                .save_setting(RESULT_SETTING_KEY, &stored)
+                .expect("save");
+            assert!(!is_owed(&state), "{stored}");
+            assert!(current_state(&state).await.owed.is_none());
+        }
+    }
+
+    /// The note waits for the start the check made way for, however long that
+    /// takes, and is there right after.
+    #[tokio::test(start_paused = true)]
+    async fn making_way_is_noted_once_the_start_has_answered() {
+        let state = test_state();
+        assert!(state.performance_check.begin());
+        let start = UserStart::new(&state);
+        assert!(run_counted(&state, cut_short(&state)).await.is_err());
+        tokio::time::sleep(CUT_OFF_NOTE_DELAY * 20).await;
+        assert_eq!(stored_attempts(&state).map(|it| it.lost), Some(1));
+        assert!(is_owed(&state));
+        drop(start);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(stored_attempts(&state), Some(Attempts::default()));
+    }
+
+    /// Making way often never uses the attempts up, also when the next check
+    /// starts before the last one's note is stored.
+    #[tokio::test(start_paused = true)]
+    async fn making_way_never_uses_the_attempts_up() {
+        let state = test_state();
+        for _ in 0..LOST_ATTEMPTS_LIMIT * 3 {
+            assert!(state.performance_check.begin());
+            assert!(run_counted(&state, cut_short(&state)).await.is_err());
+            assert!(is_owed(&state));
+        }
+        tokio::time::sleep(CUT_OFF_NOTE_DELAY * 2).await;
+        assert_eq!(stored_attempts(&state), Some(Attempts::default()));
+    }
+
+    /// The app closed in the middle: the next start owes the check again. An
+    /// engine that never comes back from one is not sent into it for ever.
+    #[tokio::test]
+    async fn a_check_that_never_came_back_is_owed_again_but_not_for_ever() {
+        let state = test_state();
+        for lost in 1..=LOST_ATTEMPTS_LIMIT {
+            assert!(is_owed(&state));
+            assert!(state.performance_check.begin());
+            // Dropped in the middle, as when the app closes.
+            let closed = tokio::time::timeout(
+                Duration::from_millis(1),
+                run_counted(&state, std::future::pending()),
+            )
+            .await;
+            assert!(closed.is_err());
+            assert_eq!(stored_attempts(&state).map(|it| it.lost), Some(lost));
+        }
+        assert!(!is_owed(&state));
+    }
+
+    /// An owed check waits for what the user has running.
+    #[tokio::test]
+    async fn an_owed_check_waits_for_what_runs() {
+        let state = test_state();
+        let calm = pressure(1.0);
+        assert!(has_room_for_a_check(&state, calm));
+        assert!(has_room_for_a_check(&state, None), "Windows has no load");
+        assert!(!has_room_for_a_check(&state, pressure(27.0)));
+        let admission = state
+            .capture_interruption
+            .try_begin_session_start()
+            .expect("idle");
+        assert!(!has_room_for_a_check(&state, calm));
+        drop(admission);
+        let maintenance = state.ffmpeg_work.try_begin_maintenance().expect("idle");
+        assert!(!has_room_for_a_check(&state, calm));
+        drop(maintenance);
+        let taken = state.recording.lock().await;
+        assert!(
+            !has_room_for_a_check(&state, calm),
+            "never waits for the slot"
+        );
+        drop(taken);
+        assert!(has_room_for_a_check(&state, calm));
+    }
+
+    /// Record made sure no check runs, and its start is on its way: a check
+    /// that begins now would take the slot from it.
+    #[tokio::test]
+    async fn no_check_begins_while_a_start_is_on_its_way() {
+        let state = test_state();
+        let start = UserStart::new(&state);
+        yield_to_capture(&state).await;
+        let params = PerformanceCheckRunParams {
+            ceiling_width: 1920,
+            ceiling_height: 1080,
+            ceiling_fps: 30,
+            separate_source_recordings: false,
+        };
+        assert!(super::start(state.clone(), params).await.is_err());
+        assert!(!state.performance_check.is_running());
+        drop(start);
+        assert!(state.performance_check.begin());
+    }
+
     /// The owner's Mac on 2026-10-31 (a load of 27 on 10 cores): a check on
     /// an overloaded computer measures nothing, keeps the previous verdict,
     /// and says why; a quiet `get` afterwards no longer carries the reason
@@ -1969,6 +2339,7 @@ mod tests {
             running: false,
             result: None,
             stale: false,
+            owed: None,
             last_run_not_recorded: None,
         };
         assert!(

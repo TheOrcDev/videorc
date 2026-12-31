@@ -3146,6 +3146,18 @@ pub enum PerformanceCheckNotRecorded {
     HostBusy,
 }
 
+/// No check ever ran to its end on this computer, so the app starts one by
+/// itself once first-run setup is over.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerformanceCheckOwed {
+    /// Nothing is in its way.
+    Now,
+    /// A take, a livestream, an export or a finishing file runs, or the
+    /// computer is overloaded.
+    Later,
+}
+
 /// `performance.check.get` result.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -3157,6 +3169,8 @@ pub struct PerformanceCheckState {
     pub result: Option<PerformanceCheckResult>,
     /// The stored result was measured on a different adapter/driver/FFmpeg.
     pub stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed: Option<PerformanceCheckOwed>,
 }
 
 /// Which compositor rendered the active shared-compositor frame.

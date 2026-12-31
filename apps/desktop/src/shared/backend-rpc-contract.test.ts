@@ -4298,6 +4298,18 @@ describe('performance check non-recorded reason', () => {
       })
     ).toThrow()
   })
+
+  it('accepts an owed check and rejects unknown words for it', () => {
+    const completed = (owed: string): unknown =>
+      validateBackendEventPayload('performance.check.completed', {
+        running: false,
+        stale: false,
+        owed
+      })
+    expect(() => completed('now')).not.toThrow()
+    expect(() => completed('later')).not.toThrow()
+    expect(() => completed('soon')).toThrow()
+  })
 })
 
 it('accepts disconnected camera status and the support camera story', () => {

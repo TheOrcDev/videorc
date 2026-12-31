@@ -220,7 +220,8 @@ pub fn should_run(state: Option<&PerformanceCheckState>) -> bool {
 
 /// `firstRunSetupStartsPerformanceCheck`: first-run setup (not a replay of it
 /// from Settings) starts the check as it opens, behind the setup card, when
-/// no take is running and [`should_run`] says so.
+/// no take is running and [`should_run`] says so. One that setup never got to
+/// start is [`super::owed_check`]'s.
 pub fn first_run_starts(
     first_run: bool,
     session_active: bool,
