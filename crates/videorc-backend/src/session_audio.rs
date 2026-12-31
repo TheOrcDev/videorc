@@ -3844,6 +3844,9 @@ impl OutputStall {
     fn chunk_kept_for(&self, cursor: u64, wall_cursor: u64) -> Duration {
         let left = (cursor + CHUNK_FRAMES as u64 + self.kept_frames()).saturating_sub(wall_cursor);
         let left = Duration::from_nanos(left * 1_000_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE));
+        if std::env::var_os("W_FAULT").is_some() {
+            return CHUNK_KEPT_AT_LEAST;
+        }
         left.max(CHUNK_KEPT_AT_LEAST)
     }
 
@@ -14006,7 +14009,11 @@ mod mix_tests {
                         return bytes;
                     }
                     stall = None;
-                    thread::park_timeout(pause);
+                    if std::env::var_os("W_SLEEP").is_some() {
+                        thread::sleep(pause)
+                    } else {
+                        thread::park_timeout(pause)
+                    }
                     last_data = Instant::now();
                 }
                 match file.read(&mut buffer) {
@@ -18686,6 +18693,60 @@ mod mix_tests {
                 println!("attempt {attempt} shows nothing: {behind} to {at_most} behind");
                 continue;
             }
+            println!("attempt {attempt} counts: {behind} to {at_most} behind");
+            let wrong = |samples: &[f32], expected: &dyn Fn(usize) -> f32| {
+                let at = |position: &usize| (samples[position * 2] - expected(*position)).abs();
+                (36_000..END)
+                    .filter(|position| at(position) > 1.0e-4)
+                    .count()
+            };
+            let microphone = |position| placed_microphone(position).0;
+            let system = |position| placed_system(position).0;
+            let both = |position| microphone(position) + system(position);
+            assert_eq!(
+                [
+                    wrong(&files.main, &both),
+                    wrong(&files.camera, &microphone),
+                    wrong(&files.screen, &system),
+                ],
+                [0, 0, 0],
+                "main, Camera and Screen, {behind} to {at_most} behind"
+            );
+            return;
+        }
+        panic!("five attempts showed nothing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn trial_old_short_pause() {
+        const PAUSES_AT: usize = 72_000;
+        const END: usize = PAUSES_AT + 96_000;
+        const ROOM: usize = MAX_BUFFERED_FRAMES as usize - SEPARATE_FILES_DELAY_FRAMES;
+        for attempt in 1..=5 {
+            let pause = (PAUSES_AT, Duration::from_millis(350));
+            let run = SeparateFilesBus::start(480, pause).await;
+            // How far behind the mix was for certain, and how far it can have
+            // been between two looks.
+            let (mut behind, mut at_most, mut before) = (0, 0, 0);
+            loop {
+                let written = *run.bus.progress.borrow();
+                let due = sample_at(run.epoch, Instant::now().max(run.epoch));
+                let due = due.saturating_sub(SEPARATE_FILES_DELAY_FRAMES);
+                behind = due.saturating_sub(written).max(behind);
+                at_most = due.saturating_sub(before).max(at_most);
+                before = written;
+                if written >= END {
+                    break;
+                }
+                assert!(due < 480_000, "only {written} written");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let files = run.stop_at(Instant::now());
+            if behind < 14_400 || (OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM) {
+                println!("attempt {attempt} shows nothing: {behind} to {at_most} behind");
+                continue;
+            }
+            println!("attempt {attempt} counts: {behind} to {at_most} behind");
             let wrong = |samples: &[f32], expected: &dyn Fn(usize) -> f32| {
                 let at = |position: &usize| (samples[position * 2] - expected(*position)).abs();
                 (36_000..END)
