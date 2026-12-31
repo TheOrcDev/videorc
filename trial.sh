@@ -1,7 +1,7 @@
 #!/bin/bash
 # Trial, never merged: old and new test in turn, quiet and busy, then the new one with the fault of #3555 put back.
 set -u
-B=$(cargo test -p videorc-backend --bin videorc-backend --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*Executable unittests.*(\(.*\))$/\1/p' | tail -1)
+B=$(CARGO_TERM_COLOR=never cargo test -p videorc-backend --bin videorc-backend --no-run 2>&1 | tee /dev/stderr | sed -n 's/.*Executable unittests.*(\(.*\))$/\1/p' | tail -1)
 [ -x "$B" ] || { echo "no test program"; exit 9; }
 M=session_audio::mix_tests; N=a_short_pause_of_the_output_loses_no_sound; O=trial_old_short_pause; bad=0
 one() { local label=$1 test=$2 out c; shift 2
