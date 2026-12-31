@@ -88,8 +88,7 @@ private, not yet accepted candidate sit on `main` without being disclosed.
 - Link to `videorc.com` pages when pointing anywhere; never to the repo.
 - Thank people by their GitHub name with an `@`: `Thanks @githubname.` at the
   end of the line, or a `## Thank you` section with an `@githubname` in each
-  bullet. The website turns those names into links to their GitHub profiles, and
-  `pnpm changelog:check` refuses a thank-you it can't link: without the `@`, or
-  with the name apart from the thanks ("Thanks for the fix, @githubname"). Use
-  the account that wrote the pull request, never a guess. Write no `@` for
-  anything else under that heading.
+  bullet. The website turns those names into links to their GitHub profiles;
+  `pnpm changelog:check` prints a warning when a new entry thanks somebody in a
+  way it can't link. Use the account that wrote the pull request, never a guess.
+  Write no `@` for anything else under that heading.

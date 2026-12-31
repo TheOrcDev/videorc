@@ -15,7 +15,7 @@ import {
   parseChangelogEntry,
   requireChangelogEntryForRelease,
   sortEntriesNewestFirst,
-  thanksWithoutGithubName
+  thanksTheWebsiteCannotLink
 } from './changelog.mjs'
 
 function validEntryMarkdown(overrides = {}) {
@@ -42,50 +42,30 @@ function validEntryMarkdown(overrides = {}) {
   ].join('\n')
 }
 
-describe('thank-yous', () => {
-  it('accepts @githubname, which the website links', () => {
-    for (const text of [
-      '- Less sound gets lost. Thanks @petercr.',
-      'Thanks to @petercr and @franky47 for the fixes!',
-      '## Thank you\n\n- **@petercr** found it.\n\n## Fixes\n\n- A fix.',
-      'It costs less. Thanks to @a, @b and @c. Replies start with @viewer.',
-      // Not a thank-you of ours, or not a person.
-      '- Sidekick says "Thanks for the follow, @viewer!" by itself.',
-      '- Long sessions run smoother thanks to runtime performance work.',
-      '- **Thank in chat** mentions their handle.',
-      '- Thanks to Windows Graphics Capture, the screen costs less.',
-      'Thanks for the reports. Thanks to everyone for testing. Thank you all!'
-    ]) {
-      assert.deepEqual(thanksWithoutGithubName(text), [], text)
-    }
+describe('thanksTheWebsiteCannotLink', () => {
+  const found = (body) =>
+    thanksTheWebsiteCannotLink({ summary: 'Fixes.', highlights: ['A fix.'], body }).length
+
+  it('finds a thank-you without @githubname right after the thanks', () => {
+    assert.equal(found('- It works again. Thanks to Pete for the fix.'), 1)
+    assert.equal(found('- It works again. Thanks to franky47. (#1411)'), 1)
+    assert.equal(found('- It works again. Thanks for the fix, @petercr!'), 1)
+    assert.equal(found('## Thank you\n\n- **petercr** found it.'), 1)
   })
 
-  it('finds a name the website could not link', () => {
-    for (const text of [
-      'Stop no longer fails. Thanks to Pete for the fix.',
-      'Stop no longer fails. Thanks\nto Pete Smith.',
-      'Stop no longer fails. Thanks Pete!',
-      'The rest keep going. Thanks to franky47. (#1411)',
-      '## Thank you\n\n- **petercr** found it.',
-      // The website links a name only right after the thanks.
-      'Stop no longer fails. Thanks for the fix, @petercr!',
-      'Stop no longer fails. Thanks again, @petercr.',
-      'Fixed by @petercr, thank you!'
-    ]) {
-      assert.equal(thanksWithoutGithubName(text).length, 1, text)
-    }
+  it('leaves linked thank-yous and other texts alone', () => {
+    assert.equal(found('- It works again. Thanks @petercr. (#1312)'), 0)
+    assert.equal(found('Thanks to @petercr and @franky47 for the fixes!'), 0)
+    assert.equal(found('## Thank you\n\nFrom outside:\n\n- **@petercr** found it.'), 0)
+    assert.equal(found('It uses less CPU thanks to Metal. Thanks for the reports.'), 0)
+    assert.equal(found('- Sidekick says "Thanks for the follow, @viewer!" by itself.'), 0)
   })
 
-  it('refuses such an entry, except the ones published before the rule', () => {
-    const thanks = (version, channel) => [
-      `${validEntryMarkdown({ version, channel })}\n\nThanks to Pete for the fix.`,
-      { filename: `${version}.md` }
-    ]
-    assert.throws(
-      () => parseChangelogEntry(...thanks('0.41.0-beta.1', 'beta')),
-      /write a thank-you as "Thanks @githubname\."/
-    )
-    assert.ok(parseChangelogEntry(...thanks('0.14.0-alpha.1', 'alpha')))
+  it('never refuses an entry', () => {
+    const entry = parseChangelogEntry(`${validEntryMarkdown()}\n\nThanks to Pete for the fix.`, {
+      filename: '0.9.2-beta.1.md'
+    })
+    assert.equal(thanksTheWebsiteCannotLink(entry).length, 1)
   })
 })
 

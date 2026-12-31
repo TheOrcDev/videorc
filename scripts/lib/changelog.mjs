@@ -18,18 +18,6 @@ const LIST_FRONTMATTER_KEYS = new Set(['platforms', 'highlights'])
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-(?:alpha|beta)\.\d+)?$/
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const MAX_HIGHLIGHTS = 6
-// Published before thank-yous used "@githubname". A published entry's text
-// can't change, so videorc-web links these names itself.
-const ENTRIES_BEFORE_THANKS_RULE = new Set([
-  '0.9.61-beta.1',
-  '0.9.70-alpha.1',
-  '0.12.0-alpha.1',
-  '0.13.0-alpha.1',
-  '0.14.0-alpha.1',
-  '0.30.0-alpha.1',
-  '0.30.0-beta.1',
-  '0.40.6-beta.1'
-])
 const PUBLISHED_ENTRY_KEYS = new Set([
   'version',
   'date',
@@ -116,16 +104,6 @@ export function parseChangelogEntry(markdown, { filename }) {
     errors.push('body must not be empty')
   }
 
-  if (!ENTRIES_BEFORE_THANKS_RULE.has(version)) {
-    for (const line of thanksWithoutGithubName(
-      [summary, ...highlights, trimmedBody].join('\n\n')
-    )) {
-      errors.push(
-        `write a thank-you as "Thanks @githubname.", so the website can link the name, got "${line}"`
-      )
-    }
-  }
-
   if (errors.length > 0) {
     throw new ChangelogEntryError(filename, errors)
   }
@@ -133,54 +111,23 @@ export function parseChangelogEntry(markdown, { filename }) {
   return { version, date, channel, platforms, title, summary, highlights, body: trimmedBody }
 }
 
-// A name ends its sentence or goes on with "for": "Thanks to Pete.", "Thanks
-// Pete Smith for the fix". A small-letter name counts only after a "Thanks"
-// that starts a sentence: "smoother thanks to caching." is no thank-you.
-const UNLINKED_THANKS = [
-  /\b(?:[Tt]hanks(?: to)?|[Tt]hank you(?: to)?),? [*_]*[A-Z][\w-]*(?: [A-Z][\w-]*)?[*_]*(?:[.!]|,? for\b|$)/,
-  /\b(?:Thanks(?: to)?|Thank you(?: to)?),? (?!(?:all|again|everybody|everyone|for|to|you)\b)[*_]*[a-z\d][\w-]*[*_]*(?:[.!]|,? for\b|$)/
-]
-
-// "Thanks for the fix, @petercr!" or "Fixed by @petercr, thank you!": the name
-// does not follow the thanks, so the website leaves it plain. What the app says
-// in a chat stands in quote marks and is no thank-you of ours.
-function thanksApartFromName(line) {
-  const login = '@[a-z\\d][a-z\\d-]*'
-  const linked = new RegExp(
-    `\\b(?:thanks(?: to)?|thank you(?: to)?),? ${login}(?:(?:, (?:and )?| and )${login})*`,
-    'gi'
-  )
-  return line
-    .replace(/"[^"]*"|“[^”]*”|`[^`]*`/g, '')
-    .replace(linked, '')
-    .split(/(?<=[.!?]) /)
-    .some(
-      (sentence) =>
-        /\b(?:thanks|thank you)\b/i.test(sentence) && /(?<![\w.])@[a-z\d]/i.test(sentence)
-    )
-}
-
-// The website links "@githubname" in a thank-you: after "Thanks", "Thanks to"
-// or "Thank you", and anywhere under a "Thank you" heading. This finds the
-// thank-yous it could not link: "Thanks to Pete for the fix." and a bullet or
-// paragraph of a "Thank you" section with no "@githubname" in it.
-export function thanksWithoutGithubName(text) {
-  const found = []
+// The website links "@githubname" right after "Thanks" or "Thanks to", and
+// anywhere under a "Thank you" heading (videorc-web, lib/changelog-thanks.ts).
+// This finds the usual thank-yous it would leave plain. It is a guess, so
+// changelog:check only prints it: it must never hold up a release.
+export function thanksTheWebsiteCannotLink(entry) {
   let inSection = false
-  for (const block of text.split(/\n{2,}|\n(?=\s*[-*] |#)/)) {
-    const line = block.trim().replace(/\s+/g, ' ')
-    if (!line) continue
-    const heading = /^#{1,6} (.*)$/.exec(line)
-    if (heading) {
-      inSection = /^(?:thank you|thanks)[.!]?$/i.test(heading[1].trim())
-      continue
-    }
-    const unnamed = inSection
-      ? !/(?<![\w.])@[a-z\d]/i.test(line)
-      : UNLINKED_THANKS.some((pattern) => pattern.test(line)) || thanksApartFromName(line)
-    if (unnamed) found.push(line)
-  }
-  return found
+  return [entry.summary, ...entry.highlights, ...entry.body.split(/\n{2,}|\n(?=[-*] |#)/)]
+    .map((block) => block.trim().replace(/\s+/g, ' '))
+    .filter((line) => {
+      if (line.startsWith('#')) inSection = /^#+ (?:thank you|thanks)\W*$/i.test(line)
+      else if (inSection) return line.startsWith('- ') && !line.includes('@')
+      // "Thanks to Pete for the fix." and "Thanks for the fix, @petercr!"
+      return (
+        /(?:^|[.!?)] )Thanks(?: to)? [A-Za-z\d][\w-]*(?: [A-Z][\w-]*)?(?:[.!]| for\b)/.test(line) ||
+        /(?:^|[.!?)] )Thanks (?!(?:to )?@)[^.!?]*@\w/.test(line)
+      )
+    })
 }
 
 export async function loadChangelogEntries(directory) {
