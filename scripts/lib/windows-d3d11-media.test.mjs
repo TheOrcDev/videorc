@@ -57,7 +57,8 @@ describe('Windows D3D11 selection environment contract', () => {
       'VIDEORC_RECORDING_ENCODER_BRIDGE',
       'VIDEORC_STREAMING_ENCODER_BRIDGE',
       'VIDEORC_WINDOWS_GRAPHICS_CAPTURE',
-      'VIDEORC_WINDOWS_NV12_CONVERTER'
+      'VIDEORC_WINDOWS_NV12_CONVERTER',
+      'VIDEORC_WINDOWS_ENCODER_EVENTS'
     ])
   })
 
@@ -70,6 +71,17 @@ describe('Windows D3D11 selection environment contract', () => {
     )
     assert.match(source, /WINDOWS_NV12_CONVERTER_ENV: &str = "VIDEORC_WINDOWS_NV12_CONVERTER";/)
     assert.ok(WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS.includes('VIDEORC_WINDOWS_NV12_CONVERTER'))
+  })
+
+  it('names the encoder events variable the backend reads', () => {
+    const source = readFileSync(
+      fileURLToPath(
+        new URL('../../crates/videorc-backend/src/windows_mf_event_watch.rs', import.meta.url)
+      ),
+      'utf8'
+    )
+    assert.match(source, /EVENTS_ENV: &str = "VIDEORC_WINDOWS_ENCODER_EVENTS";/)
+    assert.ok(WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS.includes('VIDEORC_WINDOWS_ENCODER_EVENTS'))
   })
 
   it('keeps the D3D11 runner rejection bound to the shared selector set', () => {

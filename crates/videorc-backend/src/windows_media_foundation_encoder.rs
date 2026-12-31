@@ -92,6 +92,7 @@ use crate::windows_d3d11_encoder_contract::{
     WindowsD3d11EncoderReleaseDisposition, WindowsD3d11EncoderRole,
     WindowsD3d11EncoderSubmissionMetadata, WindowsD3d11EncoderWaitStatus,
 };
+use crate::windows_mf_event_watch::{EncoderWake, EventWatch};
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// What [`MediaFoundationH264Encoder::drain_within`] got back (#1074).
@@ -151,6 +152,8 @@ struct TrackedSampleReleaseCallback {
     sender: SyncSender<WindowsD3d11EncoderReleaseCallback>,
     decode_failures: Arc<AtomicU64>,
     queue_failures: Arc<AtomicU64>,
+    /// Wakes the encoder's thread to hand the lease on.
+    wake: Option<EncoderWake>,
 }
 
 #[allow(non_snake_case)]
@@ -183,7 +186,11 @@ impl IMFAsyncCallback_Impl for TrackedSampleReleaseCallback_Impl {
             return Ok(());
         };
         match self.sender.try_send(callback) {
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(wake) = &self.wake {
+                    wake();
+                }
+            }
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
                 self.queue_failures.fetch_add(1, Ordering::Relaxed);
             }
@@ -630,6 +637,7 @@ pub(crate) struct MediaFoundationD3d11H264Encoder {
     activation: ManuallyDrop<IMFActivate>,
     transform: ManuallyDrop<IMFTransform>,
     events: ManuallyDrop<IMFMediaEventGenerator>,
+    event_watch: EventWatch,
     device_manager: ManuallyDrop<IMFDXGIDeviceManager>,
     authority_device: ManuallyDrop<IUnknown>,
     release_callback: ManuallyDrop<IMFAsyncCallback>,
@@ -1816,7 +1824,7 @@ impl MediaFoundationH264Encoder {
             .unwrap_or_else(|_| scheduled_duration_100ns(0, self.config.fps).unwrap_or(1));
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
         let encoded = copy_media_buffer(&buffer)?;
-        let mut bytes = normalize_annex_b(&encoded)?;
+        let mut bytes = normalize_annex_b(encoded)?;
         if self.sequence_header.is_empty()
             && let Ok(output_type) = unsafe { self.transform.GetOutputCurrentType(0) }
         {
@@ -2657,6 +2665,8 @@ impl MediaFoundationD3d11H264Encoder {
     /// the MFT's DXGI device manager, so an encoder cannot silently use a
     /// second D3D11 device. COM and `MFStartup` are joined on this thread and
     /// left again when the encoder drops, so it must also drop on this thread.
+    /// `wake` is called when [`Self::poll`] may have something to collect; with
+    /// none, or when [`Self::wakes_thread`] says no, the thread keeps asking.
     pub(crate) fn new_on_encoder_thread(
         config: MediaFoundationEncoderConfig,
         authority: &ID3D11Device5,
@@ -2664,6 +2674,7 @@ impl MediaFoundationD3d11H264Encoder {
         generation: u64,
         role: WindowsD3d11EncoderRole,
         in_flight_capacity: usize,
+        wake: Option<EncoderWake>,
     ) -> Result<Self> {
         config.validate()?;
         // Validate the pure ownership contract before initializing COM/MF.
@@ -2702,6 +2713,7 @@ impl MediaFoundationD3d11H264Encoder {
             generation,
             role,
             in_flight_capacity,
+            wake,
             true,
             true,
         );
@@ -2722,6 +2734,7 @@ impl MediaFoundationD3d11H264Encoder {
         generation: u64,
         role: WindowsD3d11EncoderRole,
         in_flight_capacity: usize,
+        wake: Option<EncoderWake>,
         com_started: bool,
         mf_started: bool,
     ) -> Result<Self> {
@@ -2733,6 +2746,7 @@ impl MediaFoundationD3d11H264Encoder {
                 generation,
                 role,
                 in_flight_capacity,
+                wake.clone(),
                 com_started,
                 mf_started,
             )
@@ -2754,6 +2768,7 @@ impl MediaFoundationD3d11H264Encoder {
         generation: u64,
         role: WindowsD3d11EncoderRole,
         in_flight_capacity: usize,
+        wake: Option<EncoderWake>,
         com_started: bool,
         mf_started: bool,
     ) -> Result<Self> {
@@ -2774,6 +2789,7 @@ impl MediaFoundationD3d11H264Encoder {
                     generation,
                     role,
                     in_flight_capacity,
+                    wake.clone(),
                     com_started,
                     mf_started,
                 ) {
@@ -2809,6 +2825,7 @@ impl MediaFoundationD3d11H264Encoder {
         generation: u64,
         role: WindowsD3d11EncoderRole,
         in_flight_capacity: usize,
+        wake: Option<EncoderWake>,
         com_started: bool,
         mf_started: bool,
     ) -> Result<Self> {
@@ -2971,6 +2988,7 @@ impl MediaFoundationD3d11H264Encoder {
             sender: release_sender,
             decode_failures: Arc::clone(&callback_decode_failures),
             queue_failures: Arc::clone(&callback_queue_failures),
+            wake: wake.clone(),
         })
         .into_interface();
         let sequence_header = media_type_sequence_header(&output_type).unwrap_or_default();
@@ -2980,6 +2998,7 @@ impl MediaFoundationD3d11H264Encoder {
             activation: ManuallyDrop::new(activation),
             transform: ManuallyDrop::new(transform),
             events: ManuallyDrop::new(events),
+            event_watch: EventWatch::new(wake),
             device_manager: ManuallyDrop::new(device_manager),
             authority_device: ManuallyDrop::new(authority_device),
             release_callback: ManuallyDrop::new(release_callback),
@@ -3024,6 +3043,11 @@ impl MediaFoundationD3d11H264Encoder {
 
     pub(crate) fn pending_frame_count(&self) -> usize {
         self.submitted_pts.len()
+    }
+
+    /// Whether `wake` is called for the transform's next event.
+    pub(crate) fn wakes_thread(&self) -> bool {
+        self.event_watch.wakes_owner()
     }
 
     /// The transform has issued an input credit not yet spent. The encoder
@@ -3430,10 +3454,10 @@ impl MediaFoundationD3d11H264Encoder {
         Ok(())
     }
 
-    fn next_event(&self) -> Result<Option<u32>> {
-        let event = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-            Ok(event) => event,
-            Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(None),
+    fn next_event(&mut self) -> Result<Option<u32>> {
+        let event = match self.event_watch.next(&self.events) {
+            Ok(Some(event)) => event,
+            Ok(None) => return Ok(None),
             Err(error) => {
                 return Err(stage_windows_error(
                     "d3d11-get-event",
@@ -3585,7 +3609,7 @@ impl MediaFoundationD3d11H264Encoder {
             .unwrap_or_else(|_| scheduled_duration_100ns(0, self.config.fps).unwrap_or(1));
         let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
         let encoded = copy_media_buffer(&buffer)?;
-        let mut bytes = normalize_annex_b(&encoded)?;
+        let mut bytes = normalize_annex_b(encoded)?;
         if self.sequence_header.is_empty()
             && let Ok(output_type) = unsafe { self.transform.GetOutputCurrentType(0) }
         {
@@ -4620,7 +4644,7 @@ fn media_type_sequence_header(
     let size = unsafe { media_type.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) }?;
     let mut header = vec![0; size as usize];
     unsafe { media_type.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut header, None) }?;
-    normalize_annex_b(&header)
+    normalize_annex_b(header)
 }
 
 fn scheduled_time_100ns(frame_index: u64, fps: u32) -> Result<i64> {
@@ -4709,11 +4733,11 @@ fn i420_to_nv12_strided(
     Ok(())
 }
 
-fn normalize_annex_b(bytes: &[u8]) -> Result<Vec<u8>> {
+fn normalize_annex_b(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]) {
-        return Ok(bytes.to_vec());
+        return Ok(bytes);
     }
-    let mut input = bytes;
+    let mut input = bytes.as_slice();
     let mut output = Vec::with_capacity(bytes.len().saturating_add(16));
     while !input.is_empty() {
         ensure!(
@@ -5260,7 +5284,7 @@ mod tests {
         let avcc = [
             0, 0, 0, 2, 0x67, 1, 0, 0, 0, 2, 0x68, 2, 0, 0, 0, 2, 0x65, 3,
         ];
-        let annex_b = normalize_annex_b(&avcc).unwrap();
+        let annex_b = normalize_annex_b(avcc.to_vec()).unwrap();
         assert!(annex_b_has_parameter_sets(&annex_b));
         assert!(annex_b_contains_nal_type(&annex_b, 5));
     }
@@ -5291,15 +5315,16 @@ mod tests {
 
     #[test]
     fn windows_d3d11_encoder_gpu_surface_api_is_separate_from_i420_bytes() {
-        let _create: fn(
+        type Create = fn(
             MediaFoundationEncoderConfig,
             &ID3D11Device5,
             u64,
             u64,
             WindowsD3d11EncoderRole,
             usize,
-        ) -> Result<MediaFoundationD3d11H264Encoder> =
-            MediaFoundationD3d11H264Encoder::new_on_encoder_thread;
+            Option<EncoderWake>,
+        ) -> Result<MediaFoundationD3d11H264Encoder>;
+        let _create: Create = MediaFoundationD3d11H264Encoder::new_on_encoder_thread;
         let _submit: fn(
             &mut MediaFoundationD3d11H264Encoder,
             &ID3D11Texture2D,

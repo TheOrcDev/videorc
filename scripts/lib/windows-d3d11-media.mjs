@@ -59,7 +59,9 @@ export const WINDOWS_D3D11_SELECTION_ENVIRONMENT_KEYS = Object.freeze([
   'VIDEORC_WINDOWS_GRAPHICS_CAPTURE',
   // #3113: the opt-in NV12 converter. A default-path proof must measure the
   // shader pass, never a video processor an inherited shell turned on.
-  'VIDEORC_WINDOWS_NV12_CONVERTER'
+  'VIDEORC_WINDOWS_NV12_CONVERTER',
+  // Has the encoder's thread ask for its events on a timer again.
+  'VIDEORC_WINDOWS_ENCODER_EVENTS'
 ])
 
 export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
@@ -216,6 +218,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_cpu_readback::tests::a_failed_extra_allocation_keeps_the_usable_preview_slots',
     'windows_d3d11_cpu_readback::tests::a_texture_shaders_cannot_read_is_halved_on_the_cpu_from_the_start',
     'windows_d3d11_cpu_readback::tests::the_pass_shaders_compile_once',
+    'windows_d3d11_cpu_readback::tests::a_row_buffer_is_filled_again_only_once_nobody_holds_its_frame',
     'windows_d3d11_device::runtime::tests::a_composes_fence_signal_hands_the_previews_read_back_copy_to_the_gpu',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_extended_style_contains_click_through_noactivate_triple',
     'windows_d3d11_preview::runtime::tests::windows_d3d11_preview_swapchain_is_flip_model_bgra_and_double_buffered',

@@ -22,7 +22,7 @@
 //! row copy then hold a quarter of the bytes, and so does the ring's writer,
 //! which takes the frame as it is (`at_ring_size`).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Foundation::E_POINTER;
@@ -284,6 +284,39 @@ struct Pending {
 /// texture is the ring's size, 2 MB for a 1080p program.
 const STAGING_TEXTURES: usize = 8;
 
+/// How many row buffers are kept: the frame just handed on, the one the ring's
+/// writer reads, the one it compares with, and the next.
+const ROW_BUFFERS: usize = 4;
+
+/// The buffers earlier frames were handed on in, for the next ones. A new
+/// 2 MB buffer for every frame cost the media thread more in fresh memory
+/// pages than the rows took to copy.
+#[derive(Default)]
+struct RowBuffers(Vec<Arc<Vec<u8>>>);
+
+impl RowBuffers {
+    /// A buffer of `length` bytes that `fill` appends to. It is a kept one
+    /// nobody reads any more, or a new one. `None` when `fill` wrote less.
+    fn filled(&mut self, length: usize, fill: impl FnOnce(&mut Vec<u8>)) -> Option<Arc<Vec<u8>>> {
+        let free = self
+            .0
+            .iter_mut()
+            .position(|kept| Arc::get_mut(kept).is_some());
+        let mut buffer = free
+            .map(|index| self.0.swap_remove(index))
+            .unwrap_or_default();
+        let rows = Arc::get_mut(&mut buffer)?;
+        rows.clear();
+        rows.reserve_exact(length);
+        fill(rows);
+        let whole = rows.len() == length;
+        if self.0.len() < ROW_BUFFERS {
+            self.0.push(Arc::clone(&buffer));
+        }
+        whole.then_some(buffer)
+    }
+}
+
 /// The staging textures for one Preview size.
 pub(crate) struct WindowsD3d11CpuReadback {
     /// The Preview texture's size.
@@ -296,6 +329,7 @@ pub(crate) struct WindowsD3d11CpuReadback {
     half: Option<HalfPass>,
     staging: Vec<ID3D11Texture2D>,
     pending: [Option<Pending>; STAGING_TEXTURES],
+    rows: RowBuffers,
     /// The texture the next copy goes into when it is free.
     next: usize,
     copies: u64,
@@ -438,6 +472,7 @@ impl WindowsD3d11CpuReadback {
             half,
             staging,
             pending: std::array::from_fn(|_| None),
+            rows: RowBuffers::default(),
             next: 0,
             copies: 0,
             last_copy: None,
@@ -681,9 +716,12 @@ impl WindowsD3d11CpuReadback {
         };
         let row = copy.width as usize * 4;
         let pitch = mapped.RowPitch as usize;
-        let mut bgra = Vec::with_capacity(row * copy.height as usize);
-        if !mapped.pData.is_null() && pitch >= row {
-            for y in 0..copy.height as usize {
+        let height = copy.height as usize;
+        let bgra = self.rows.filled(row * height, |bgra| {
+            if mapped.pData.is_null() || pitch < row {
+                return;
+            }
+            for y in 0..height {
                 // SAFETY: the mapping holds `height` rows of `RowPitch`
                 // bytes, each at least `row` long (checked above).
                 let source = unsafe {
@@ -691,12 +729,12 @@ impl WindowsD3d11CpuReadback {
                 };
                 bgra.extend_from_slice(source);
             }
-        }
+        });
         // SAFETY: mapped just above.
         unsafe { context.Unmap(&self.staging[slot], 0) };
-        if bgra.len() != row * copy.height as usize {
+        let Some(bgra) = bgra else {
             return Ok(None);
-        }
+        };
         Ok(Some(ReadbackFrame {
             id: 0,
             sequence: frame.sequence,
@@ -743,6 +781,44 @@ mod tests {
             .unwrap();
         assert_eq!(readback.copies, 4);
         assert!(readback.pending[0].is_some());
+    }
+
+    #[test]
+    fn a_row_buffer_is_filled_again_only_once_nobody_holds_its_frame() {
+        let mut rows = RowBuffers::default();
+        let mut frame = |fill: u8| {
+            rows.filled(64, |bytes| bytes.resize(64, fill))
+                .expect("whole")
+        };
+        // Held frames keep their own bytes, past the buffers that are kept.
+        let held: Vec<_> = (0..ROW_BUFFERS as u8 + 2).map(&mut frame).collect();
+        for (fill, bytes) in held.iter().enumerate() {
+            assert_eq!(**bytes, vec![fill as u8; 64]);
+        }
+        let mut first: Vec<_> = held[..ROW_BUFFERS].iter().map(|b| b.as_ptr()).collect();
+        drop(held);
+        let again: Vec<_> = (0..ROW_BUFFERS as u8)
+            .map(|fill| frame(100 + fill))
+            .collect();
+        for (fill, bytes) in (100..).zip(&again) {
+            assert_eq!(**bytes, vec![fill; 64]);
+        }
+        let mut second: Vec<_> = again.iter().map(|bytes| bytes.as_ptr()).collect();
+        first.sort_unstable();
+        second.sort_unstable();
+        assert_eq!(first, second, "the freed buffers are used again");
+        drop(again);
+
+        assert!(
+            rows.filled(64, |bytes| bytes.resize(63, 7)).is_none(),
+            "a short frame is not handed on"
+        );
+        assert!(rows.0.len() <= ROW_BUFFERS);
+        let whole = rows.filled(64, |bytes| {
+            assert!(bytes.is_empty(), "nothing of an earlier frame is left");
+            bytes.resize(64, 9);
+        });
+        assert_eq!(*whole.expect("whole"), vec![9; 64]);
     }
 
     #[test]
@@ -1206,7 +1282,7 @@ mod tests {
             sequence: 0,
             width,
             height,
-            bgra,
+            bgra: Arc::new(bgra),
             at_ring_size: false,
             scene_revision: None,
             source_live: true,

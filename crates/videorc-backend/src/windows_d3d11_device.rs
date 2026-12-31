@@ -584,6 +584,15 @@ impl WindowsD3d11WakeEvent {
             )
         })
     }
+
+    /// Returns once signalled (also if that came first), or after `limit`.
+    fn wait(&self, limit: std::time::Duration) {
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let limit = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: the event outlives the wait.
+        let _ = unsafe { WaitForSingleObject(self.0, limit) };
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1989,6 +1998,7 @@ mod runtime {
         MediaFoundationD3d11H264Encoder, MediaFoundationD3d11SubmissionFailureKind,
         MediaFoundationEncodedFrame, MediaFoundationEncoderConfig,
     };
+    use crate::windows_mf_event_watch::wake_unless_polling;
     use std::marker::PhantomData;
     use std::mem;
     use std::rc::Rc;
@@ -2667,10 +2677,14 @@ mod runtime {
         }
     }
 
-    /// How often an idle encoder worker collects the transform's events and
-    /// tracked-sample releases. `thread::sleep` uses a high-resolution timer,
+    /// How often an idle encoder worker that Media Foundation does not wake
+    /// collects the transform's events and tracked-sample releases.
+    /// `thread::sleep` uses a high-resolution timer,
     /// so this holds without raising the system timer resolution.
     const ENCODER_WORKER_POLL_INTERVAL: Duration = Duration::from_millis(1);
+    /// The longest a worker that is woken goes without looking. Nothing is
+    /// known to need it: commands, events, releases and the stop all wake it.
+    const ENCODER_WORKER_WOKEN_WAIT: Duration = Duration::from_millis(100);
     /// How long an accepted input may wait on the worker for the transform's
     /// input credit before it is released unsubmitted and counted dropped.
     const ENCODER_WORKER_CREDIT_WAIT: Duration = Duration::from_millis(250);
@@ -2738,7 +2752,11 @@ mod runtime {
     struct WindowsD3d11EncoderWorkerShared {
         role: WindowsD3d11MediaRole,
         in_flight_capacity: usize,
+        /// Sent through [`Self::send`], which wakes the worker.
         commands: SyncSender<WindowsD3d11EncoderWorkerCommand>,
+        /// Signalled for each command, for the stop, and by Media Foundation
+        /// when the transform has an event or returns an input.
+        wake: Arc<WindowsD3d11WakeEvent>,
         stop: AtomicBool,
         state: Mutex<WindowsD3d11EncoderWorkerState>,
     }
@@ -2763,6 +2781,30 @@ mod runtime {
     }
 
     impl WindowsD3d11EncoderWorkerShared {
+        fn send(
+            &self,
+            command: WindowsD3d11EncoderWorkerCommand,
+        ) -> Result<(), TrySendError<WindowsD3d11EncoderWorkerCommand>> {
+            self.commands.try_send(command)?;
+            let _ = self.wake.signal();
+            Ok(())
+        }
+
+        fn request_stop(&self) {
+            self.stop.store(true, AtomicOrdering::Release);
+            let _ = self.wake.signal();
+        }
+
+        /// Until there may be something to do. `woken`: Media Foundation
+        /// wakes this thread for the transform's events.
+        fn wait_for_work(&self, woken: bool, limit: Duration) {
+            if woken {
+                self.wake.wait(limit.min(ENCODER_WORKER_WOKEN_WAIT));
+            } else {
+                thread::sleep(ENCODER_WORKER_POLL_INTERVAL);
+            }
+        }
+
         fn lock_state(&self) -> std::sync::MutexGuard<'_, WindowsD3d11EncoderWorkerState> {
             self.state
                 .lock()
@@ -2825,6 +2867,7 @@ mod runtime {
                 role: WindowsD3d11MediaRole::Record,
                 in_flight_capacity: 2,
                 commands,
+                wake: Arc::new(WindowsD3d11WakeEvent::create().expect("wake event")),
                 stop: AtomicBool::new(false),
                 state: Mutex::new(WindowsD3d11EncoderWorkerState {
                     identity: String::new(),
@@ -2909,10 +2952,13 @@ mod runtime {
             let (command_sender, command_receiver) =
                 mpsc::sync_channel(in_flight_capacity.saturating_add(ENCODER_WORKER_COMMAND_SLACK));
             let (startup_sender, startup_receiver) = mpsc::sync_channel(1);
+            let wake = Arc::new(WindowsD3d11WakeEvent::create()?);
+            let transform_wake = Arc::clone(&wake);
             let shared = Arc::new(WindowsD3d11EncoderWorkerShared {
                 role,
                 in_flight_capacity,
                 commands: command_sender,
+                wake,
                 stop: AtomicBool::new(false),
                 state: Mutex::new(WindowsD3d11EncoderWorkerState {
                     identity: String::new(),
@@ -2939,6 +2985,9 @@ mod runtime {
                         generation,
                         encoder_role,
                         in_flight_capacity,
+                        wake_unless_polling(Arc::new(move || {
+                            let _ = transform_wake.signal();
+                        })),
                     );
                     drop(device);
                     let encoder = match created {
@@ -2993,7 +3042,7 @@ mod runtime {
                 Err(error) => {
                     // The worker still owns a transform it may finish
                     // creating; it sees the stop flag and tears it down.
-                    worker.shared.stop.store(true, AtomicOrdering::Release);
+                    worker.shared.request_stop();
                     worker.join = None;
                     Err(WindowsD3d11Error::new(
                         WindowsD3d11ErrorCode::ResponseTimeout,
@@ -3004,7 +3053,7 @@ mod runtime {
         }
 
         fn stop_and_join(&mut self) {
-            self.shared.stop.store(true, AtomicOrdering::Release);
+            self.shared.request_stop();
             if let Some(join) = self.join.take()
                 && join.join().is_err()
             {
@@ -3047,7 +3096,7 @@ mod runtime {
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     worker_poll(generation, &mut runtime, shared);
-                    thread::sleep(ENCODER_WORKER_POLL_INTERVAL);
+                    shared.wait_for_work(runtime.encoder.wakes_thread(), ENCODER_WORKER_WOKEN_WAIT);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
@@ -3192,7 +3241,10 @@ mod runtime {
                 worker_drop_input(shared, submission);
                 return;
             }
-            thread::sleep(ENCODER_WORKER_POLL_INTERVAL);
+            shared.wait_for_work(
+                runtime.encoder.wakes_thread(),
+                credit_deadline.saturating_duration_since(Instant::now()),
+            );
         }
         let WindowsD3d11EncoderWorkerSubmission {
             ticket,
@@ -4106,8 +4158,7 @@ mod runtime {
             let worker = self.encoder_worker(role)?;
             let (reply, response) = mpsc::sync_channel(1);
             worker
-                .commands
-                .try_send(WindowsD3d11EncoderWorkerCommand::Drain { timeout_ms, reply })
+                .send(WindowsD3d11EncoderWorkerCommand::Drain { timeout_ms, reply })
                 .map_err(|error| encoder_worker_send_error(role, &error))?;
             receive_response_with_timeout(response, encoder_response_timeout(timeout_ms))
         }
@@ -4817,7 +4868,6 @@ mod runtime {
             metrics.max_message_batch = metrics
                 .max_message_batch
                 .max(u32::try_from(message_count).unwrap_or(u32::MAX));
-            metrics.message_lag_p95_micros = message_lag_samples.p95();
             metrics.max_message_lag_micros = message_lag_samples.max;
 
             let mut media_count = 0;
@@ -4844,8 +4894,12 @@ mod runtime {
                             .min(u128::from(u64::MAX))
                             as u64;
                         command_lag_samples.observe(command_lag_micros);
-                        metrics.command_lag_p95_micros = command_lag_samples.p95();
                         metrics.max_command_lag_micros = command_lag_samples.max;
+                        // Each sorts its samples, and only a status shows them.
+                        if matches!(queued.command, WindowsD3d11MediaCommand::Status { .. }) {
+                            metrics.message_lag_p95_micros = message_lag_samples.p95();
+                            metrics.command_lag_p95_micros = command_lag_samples.p95();
+                        }
                         let stage = MediaCommandStage::of(&queued.command);
                         let command_started_at = Instant::now();
                         shutdown = handle_command(
@@ -5747,16 +5801,14 @@ mod runtime {
         }
         state.queued = state.queued.saturating_add(1);
         drop(state);
-        let sent = shared
-            .commands
-            .try_send(WindowsD3d11EncoderWorkerCommand::Submit(
-                WindowsD3d11EncoderWorkerSubmission {
-                    ticket,
-                    texture,
-                    metadata,
-                    accepted_at,
-                },
-            ));
+        let sent = shared.send(WindowsD3d11EncoderWorkerCommand::Submit(
+            WindowsD3d11EncoderWorkerSubmission {
+                ticket,
+                texture,
+                metadata,
+                accepted_at,
+            },
+        ));
         let mut state = shared.lock_state();
         if let Err(error) = sent {
             state.queued = state.queued.saturating_sub(1);
@@ -5809,8 +5861,7 @@ mod runtime {
         let (reply, response) = mpsc::sync_channel(1);
         worker
             .shared
-            .commands
-            .try_send(WindowsD3d11EncoderWorkerCommand::Shutdown { timeout_ms, reply })
+            .send(WindowsD3d11EncoderWorkerCommand::Shutdown { timeout_ms, reply })
             .map_err(|error| encoder_worker_send_error(role, &error))?;
         let shutdown =
             receive_response_with_timeout(response, encoder_response_timeout(timeout_ms))?;
