@@ -89,6 +89,7 @@ private, not yet accepted candidate sit on `main` without being disclosed.
 - Thank people by their GitHub name with an `@`: `Thanks @githubname.` at the
   end of the line, or a `## Thank you` section with an `@githubname` in each
   bullet. The website turns those names into links to their GitHub profiles, and
-  `pnpm changelog:check` refuses a thank-you without the `@`. Use the account
-  that wrote the pull request, never a guess. Write no `@` for anything else
-  under that heading.
+  `pnpm changelog:check` refuses a thank-you it can't link: without the `@`, or
+  with the name apart from the thanks ("Thanks for the fix, @githubname"). Use
+  the account that wrote the pull request, never a guess. Write no `@` for
+  anything else under that heading.

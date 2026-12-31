@@ -22,6 +22,7 @@ const MAX_HIGHLIGHTS = 6
 // can't change, so videorc-web links these names itself.
 const ENTRIES_BEFORE_THANKS_RULE = new Set([
   '0.9.61-beta.1',
+  '0.9.70-alpha.1',
   '0.12.0-alpha.1',
   '0.13.0-alpha.1',
   '0.14.0-alpha.1',
@@ -120,7 +121,7 @@ export function parseChangelogEntry(markdown, { filename }) {
       [summary, ...highlights, trimmedBody].join('\n\n')
     )) {
       errors.push(
-        `a thank-you names people as @githubname, so the website can link them, got "${line}"`
+        `write a thank-you as "Thanks @githubname.", so the website can link the name, got "${line}"`
       )
     }
   }
@@ -140,6 +141,25 @@ const UNLINKED_THANKS = [
   /\b(?:Thanks(?: to)?|Thank you(?: to)?),? (?!(?:all|again|everybody|everyone|for|to|you)\b)[*_]*[a-z\d][\w-]*[*_]*(?:[.!]|,? for\b|$)/
 ]
 
+// "Thanks for the fix, @petercr!" or "Fixed by @petercr, thank you!": the name
+// does not follow the thanks, so the website leaves it plain. What the app says
+// in a chat stands in quote marks and is no thank-you of ours.
+function thanksApartFromName(line) {
+  const login = '@[a-z\\d][a-z\\d-]*'
+  const linked = new RegExp(
+    `\\b(?:thanks(?: to)?|thank you(?: to)?),? ${login}(?:(?:, (?:and )?| and )${login})*`,
+    'gi'
+  )
+  return line
+    .replace(/"[^"]*"|“[^”]*”|`[^`]*`/g, '')
+    .replace(linked, '')
+    .split(/(?<=[.!?]) /)
+    .some(
+      (sentence) =>
+        /\b(?:thanks|thank you)\b/i.test(sentence) && /(?<![\w.])@[a-z\d]/i.test(sentence)
+    )
+}
+
 // The website links "@githubname" in a thank-you: after "Thanks", "Thanks to"
 // or "Thank you", and anywhere under a "Thank you" heading. This finds the
 // thank-yous it could not link: "Thanks to Pete for the fix." and a bullet or
@@ -157,7 +177,7 @@ export function thanksWithoutGithubName(text) {
     }
     const unnamed = inSection
       ? !/(?<![\w.])@[a-z\d]/i.test(line)
-      : UNLINKED_THANKS.some((pattern) => pattern.test(line))
+      : UNLINKED_THANKS.some((pattern) => pattern.test(line)) || thanksApartFromName(line)
     if (unnamed) found.push(line)
   }
   return found

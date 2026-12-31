@@ -48,7 +48,9 @@ describe('thank-yous', () => {
       '- Less sound gets lost. Thanks @petercr.',
       'Thanks to @petercr and @franky47 for the fixes!',
       '## Thank you\n\n- **@petercr** found it.\n\n## Fixes\n\n- A fix.',
-      // Not a person.
+      'It costs less. Thanks to @a, @b and @c. Replies start with @viewer.',
+      // Not a thank-you of ours, or not a person.
+      '- Sidekick says "Thanks for the follow, @viewer!" by itself.',
       '- Long sessions run smoother thanks to runtime performance work.',
       '- **Thank in chat** mentions their handle.',
       '- Thanks to Windows Graphics Capture, the screen costs less.',
@@ -64,7 +66,11 @@ describe('thank-yous', () => {
       'Stop no longer fails. Thanks\nto Pete Smith.',
       'Stop no longer fails. Thanks Pete!',
       'The rest keep going. Thanks to franky47. (#1411)',
-      '## Thank you\n\n- **petercr** found it.'
+      '## Thank you\n\n- **petercr** found it.',
+      // The website links a name only right after the thanks.
+      'Stop no longer fails. Thanks for the fix, @petercr!',
+      'Stop no longer fails. Thanks again, @petercr.',
+      'Fixed by @petercr, thank you!'
     ]) {
       assert.equal(thanksWithoutGithubName(text).length, 1, text)
     }
@@ -77,7 +83,7 @@ describe('thank-yous', () => {
     ]
     assert.throws(
       () => parseChangelogEntry(...thanks('0.41.0-beta.1', 'beta')),
-      /names people as @githubname/
+      /write a thank-you as "Thanks @githubname\."/
     )
     assert.ok(parseChangelogEntry(...thanks('0.14.0-alpha.1', 'alpha')))
   })
