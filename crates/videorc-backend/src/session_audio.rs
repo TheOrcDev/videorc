@@ -15020,16 +15020,10 @@ mod mix_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rnnoise_paced_stall_recovers_microphone_and_system_without_old_history() {
-        // Both sources play in real time, and one at its end is a lost one. A slow
-        // machine may take 25 s until the stall is reported, and the test hears
-        // 2 s after that.
-        const SECONDS: usize = 30;
-        // Before the start is set: computing the voice takes time too.
-        let voice = crate::echo_guard::fixtures::speech(SECONDS as f32, 17, 0.4);
         for mixed in [false, true] {
             let epoch = Instant::now() + Duration::from_millis(100);
-            let microphone =
-                signal_packets(epoch, 0, 48_000 * SECONDS, 480, |i| (voice[i], voice[i]));
+            let voice = crate::echo_guard::fixtures::speech(15.0, 17, 0.4);
+            let microphone = signal_packets(epoch, 0, 48_000 * 15, 480, |i| (voice[i], voice[i]));
             let (bus, _) = start_observed_bus(
                 epoch,
                 Some(microphone),
@@ -15049,7 +15043,7 @@ mod mix_tests {
             if mixed {
                 let producer = prepare_system(
                     &system,
-                    signal_packets(epoch, 0, 48_000 * SECONDS, 960, |_| (0.1, -0.1)),
+                    signal_packets(epoch, 0, 48_000 * 15, 960, |_| (0.1, -0.1)),
                     quiet_failure(),
                 )
                 .await;
