@@ -465,6 +465,8 @@ pub struct RecordingStatus {
     pub output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_url: Option<String>,
+    /// What the session's clock counts from: a recording's first picture
+    /// (absent while it still starts), a livestream's press.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

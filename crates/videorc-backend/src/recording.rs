@@ -2564,6 +2564,8 @@ pub struct ActiveRecording {
     pub output_path: Option<PathBuf>,
     pub stream_url: Option<String>,
     pub ffmpeg_path: String,
+    /// What the running clock and the length at Stop count from
+    /// ([`running_clock`]). The Library row and the file name keep the press.
     pub started_at: String,
     /// First authoritative video-content instant for encoder-bridge sessions.
     /// Captions use it to align cues when the user opts in after capture began.
@@ -4621,6 +4623,31 @@ fn linux_default_recordings_dir(
     videos.join("Videorc").join("Recordings")
 }
 
+/// The `startedAt` of a session that is still starting. A recording has none
+/// yet: its clock starts with its first picture ([`running_clock`]). A
+/// livestream keeps the press, as before.
+fn starting_clock(streams: bool, pressed_at: DateTime<Utc>) -> Option<String> {
+    streams.then(|| pressed_at.to_rfc3339())
+}
+
+/// The `startedAt` of a running session. A recording counts from its first
+/// picture, as markers, clips and captions do
+/// ([`ActiveRecording::capture_elapsed_seconds`]): on a slow start the clock
+/// showed seconds that are not in the file. The encoder bridge has set that
+/// moment before the session runs; FFmpeg's own graph never does and counts
+/// from now, when its output began.
+fn running_clock(
+    streams: bool,
+    pressed_at: DateTime<Utc>,
+    first_picture: Option<Instant>,
+) -> DateTime<Utc> {
+    if streams {
+        return pressed_at;
+    }
+    let recorded = first_picture.map_or(Duration::ZERO, |at| at.elapsed());
+    Utc::now() - recorded
+}
+
 /// FX8: Library titles read in the user's wall clock. Generic over the zone so
 /// the conversion is testable with a fixed offset (`Local` at the call site).
 fn session_title<Tz: chrono::TimeZone>(started_at: &DateTime<Utc>, tz: &Tz) -> String
@@ -4817,14 +4844,29 @@ struct RecordingStartupSceneLease {
 /// Commits the scene the D3D11 pump draws from its first tick: the app's, or
 /// with other cameras the one the capture config gives, because only a scene
 /// names them (plan 279 M10). Without the commit the pump would start with what
-/// the idle Preview showed. `None`: the pump starts from the layout alone.
+/// the idle Preview showed. `None`: the pump draws the scene the compositor
+/// already has.
+///
+/// #3622: a Clips buffer can start before the Preview's first scene commit,
+/// which the engine then refuses. With no scene in the compositor at all, the
+/// session would run without a scene revision and the Preview would wait for
+/// one until it ends, so the capture config's scene is committed here, as the
+/// CPU path does.
 #[cfg(any(target_os = "windows", test))]
 async fn commit_d3d11_startup_scene(
     state: &AppState,
     params: &StartSessionParams,
     active_screen: Option<StreamScreen>,
 ) -> Option<RecordingStartupSceneLease> {
-    if params.scene.is_none() && params.sources.cameras.is_empty() {
+    if params.scene.is_none()
+        && params.sources.cameras.is_empty()
+        && state
+            .compositor
+            .lock()
+            .await
+            .source_edit_snapshot()
+            .is_some()
+    {
         return None;
     }
     Some(
@@ -7791,7 +7833,7 @@ async fn start_session_with_timeline(
             session_id: Some(session_id.clone()),
             output_path: output_path.as_ref().map(|path| path.display().to_string()),
             stream_url: stream_url.clone(),
-            started_at: Some(started_at.to_rfc3339()),
+            started_at: starting_clock(params.output.stream_enabled, started_at),
             audio_tracks: audio_tracks.clone(),
             pipeline: Some(pipeline.status()),
             duration_ms: None,
@@ -8864,7 +8906,12 @@ async fn start_session_with_timeline(
         output_path: output_path.clone(),
         stream_url,
         ffmpeg_path: ffmpeg_path.clone(),
-        started_at: started_at.to_rfc3339(),
+        started_at: running_clock(
+            params.output.stream_enabled,
+            started_at,
+            video_epoch.get().copied(),
+        )
+        .to_rfc3339(),
         capture_epoch: video_epoch.clone(),
         capture_started_fallback: Instant::now(),
         voice_take: (gate_still_by_design && output_path.is_some()).then(VoiceTakeJoin::default),
@@ -12711,6 +12758,59 @@ fn audio_levels_event(
     })
 }
 
+/// After a pause this long a Clips buffer starts again: a clip should not hold
+/// the silent, frozen stretch of a computer that slept, or what came before it.
+const CLIPS_RESTART_AFTER_PAUSE: Duration = Duration::from_secs(10);
+
+/// Whether this computer slept, or paused all of Videorc, under a session
+/// that only keeps Clips. A recording is never restarted: it is the user's.
+fn clips_buffer_slept(replay_only: bool, stop_requested: bool, since_last: Duration) -> bool {
+    replay_only
+        && !stop_requested
+        && since_last >= NATIVE_AUDIO_SAMPLE_INTERVAL + CLIPS_RESTART_AFTER_PAUSE
+}
+
+/// The time from one sample to the next, the sampler's own work included: a
+/// computer can sleep while the sampler waits for a lock, not only for its tick.
+struct SampleGap {
+    last_sample: Instant,
+}
+impl SampleGap {
+    fn new(now: Instant) -> Self {
+        Self { last_sample: now }
+    }
+
+    fn sample(&mut self, now: Instant) -> Duration {
+        now.saturating_duration_since(std::mem::replace(&mut self.last_sample, now))
+    }
+}
+
+/// End the buffer the way a source change does. The app's Clips switch is
+/// still on, so it starts a new one, with nothing from before the pause.
+async fn restart_clips_buffer_after_pause(state: AppState, session_id: &str) {
+    state.emit_log(
+        "info",
+        "This computer slept while Clips was on; the Clips buffer starts again.",
+    );
+    // The stop ends this session's own tasks, so it runs in its own.
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        if let Err(error) = stop_recording_of(
+            state.clone(),
+            SessionStopParams::default(),
+            &session_id,
+            async {},
+        )
+        .await
+        {
+            state.emit_log(
+                "warn",
+                format!("The Clips buffer could not end after this computer slept: {error}"),
+            );
+        }
+    });
+}
+
 /// Live mic-stats sampler: while this session is the active recording, periodically read
 /// the CoreAudio capture counters and emit updated diagnostics, so `micCapturedFrames` /
 /// `micDroppedFrames` and the derived capture-coverage gap signal update *during* the run
@@ -12722,8 +12822,10 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
     let mut audio_output_failure_reported = false;
     let mut microphone_generation = 0;
     let microphone_reopen_attempts = Arc::new(AtomicU32::new(0));
+    let mut sample_gap = SampleGap::new(Instant::now());
     loop {
         ticker.tick().await;
+        let since_last = sample_gap.sample(Instant::now());
         let counters = {
             let recording = state.recording.lock().await;
             match recording.as_ref() {
@@ -12751,6 +12853,7 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
                                 .sound_missing_ms
                                 .and_then(|ms| sound_missing_message(active, ms, false)),
                             active.stop_requested,
+                            active.replay_only,
                         )
                     })
                 }
@@ -12776,10 +12879,16 @@ async fn sample_native_audio_during_recording(state: AppState, session_id: Strin
             denoise_events,
             sound_missing,
             stop_requested,
+            replay_only,
         )) = counters
         else {
             return;
         };
+
+        if clips_buffer_slept(replay_only, stop_requested, since_last) {
+            restart_clips_buffer_after_pause(state, &session_id).await;
+            return;
+        }
 
         // The bus gave up writing PCM because FFmpeg stopped reading it for
         // its 5 s write deadline (2026-11-03 Iris Xe take: 2.8 s of
@@ -26433,6 +26542,17 @@ fn bridge_compositor_split_output_ffmpeg_args_with_replay(
     Ok(args)
 }
 
+/// The longest gap FFmpeg keeps in the encoded picture. The bridge leaves the
+/// time it did not run (this computer slept) as an explicit gap and the audio
+/// bus fills it with silence. FFmpeg closes an MPEG-TS gap over 10 s on its
+/// own: it then reads the sound at the picture's pace, so the bus trails by
+/// the whole gap for good and drops every later sound. While FFmpeg works
+/// through the silence it takes no pictures, and a picture that cannot get
+/// into the pipe for 2 s (`MEDIA_FOUNDATION_FIFO_WRITE_HARD_TIMEOUT`) ends the
+/// output: on half a core at 50 Mbit/s a 10 minute gap already takes 1.6 s
+/// (review of #3633). Past 5 minutes the gap is closed as before.
+const BRIDGE_KEPT_GAP_SECONDS: u32 = 300;
+
 pub(crate) fn bridge_ffmpeg_base_args() -> Vec<String> {
     vec![
         "-n".to_string(),
@@ -26558,6 +26678,8 @@ fn append_bridge_recording_input_args(
                 ENCODED_RECORDING_INPUT_THREAD_QUEUE_PACKETS,
             ));
             args.extend([
+                "-dts_delta_threshold".to_string(),
+                BRIDGE_KEPT_GAP_SECONDS.to_string(),
                 "-f".to_string(),
                 "mpegts".to_string(),
                 "-i".to_string(),
@@ -26625,6 +26747,8 @@ pub(crate) fn append_bridge_encoded_video_input_args(
                 MINIMAL_ENCODED_MPEGTS_INPUT_PROBE_BYTES.to_string(),
                 "-analyzeduration".to_string(),
                 "0".to_string(),
+                "-dts_delta_threshold".to_string(),
+                BRIDGE_KEPT_GAP_SECONDS.to_string(),
                 "-f".to_string(),
                 "mpegts".to_string(),
                 "-i".to_string(),
@@ -35622,6 +35746,38 @@ mod tests {
         );
     }
 
+    /// On a slow start the clock showed 0:04 with 1.7 s in the file.
+    #[test]
+    fn a_recording_counts_from_its_first_picture_and_a_livestream_from_the_press() {
+        let pressed_at = Utc::now() - chrono::Duration::seconds(10);
+        assert_eq!(starting_clock(false, pressed_at), None);
+        assert_eq!(
+            starting_clock(true, pressed_at),
+            Some(pressed_at.to_rfc3339())
+        );
+
+        let first_picture = Instant::now()
+            .checked_sub(Duration::from_secs(3))
+            .expect("this computer runs for more than 3 s");
+        let live = running_clock(true, pressed_at, Some(first_picture));
+        assert_eq!(live, pressed_at);
+
+        // What the app shows is what markers and clips count.
+        let mut take = test_active_recording_stub("take");
+        take.capture_epoch.set(first_picture).unwrap();
+        take.started_at = running_clock(false, pressed_at, Some(first_picture)).to_rfc3339();
+        let status = take.status(RecordingState::Recording, None);
+        let shown_ms =
+            recording_duration_ms(&status.started_at.unwrap(), &Utc::now().to_rfc3339()).unwrap();
+        let marked_ms = (take.capture_elapsed_seconds() * 1000.0) as i64;
+        assert!(shown_ms >= 3_000, "{shown_ms}");
+        assert!((shown_ms - marked_ms).abs() < 500, "{shown_ms} {marked_ms}");
+
+        // FFmpeg's own graph names no first picture.
+        let legacy = running_clock(false, pressed_at, None);
+        assert!(legacy > pressed_at + chrono::Duration::seconds(9));
+    }
+
     /// Clips alone and the performance check keep no take to warn about.
     #[test]
     fn missing_sound_is_said_only_for_a_take() {
@@ -41419,7 +41575,7 @@ mod tests {
             commit_d3d11_startup_scene(&state, &params, None)
                 .await
                 .is_none(),
-            "one camera and no scene start from the layout alone"
+            "one camera and no scene keep the committed scene"
         );
         assert_eq!(cameras_on_air(&state).await, [""; 0]);
 
@@ -41429,6 +41585,42 @@ mod tests {
         let mut shown = cameras_on_air(&state).await;
         shown.sort();
         assert_eq!(shown, ["camera:avfoundation:0", "camera:avfoundation:7"]);
+    }
+
+    /// #3622: a Clips buffer that starts before the Preview's first scene
+    /// commit gives the compositor a scene, and so a revision the Preview can
+    /// match. A session after it keeps that scene.
+    #[tokio::test]
+    async fn a_d3d11_start_with_no_scene_anywhere_commits_the_capture_configs() {
+        let state = test_state();
+        assert_eq!(state.compositor.lock().await.status.scene_revision, None);
+
+        let params = base_params(true, false);
+        let lease = commit_d3d11_startup_scene(&state, &params, None).await;
+        let revision = lease
+            .as_ref()
+            .expect("nothing else committed a scene")
+            .scene_revision;
+        {
+            let compositor = state.compositor.lock().await;
+            assert_eq!(compositor.status.scene_revision, Some(revision));
+            let edit = compositor
+                .source_edit_snapshot()
+                .expect("the pump has a scene to draw");
+            assert_eq!(
+                edit.scenes().next(),
+                Some(&requested_session_scene(&params)),
+                "the scene is the one the capture config gives"
+            );
+        }
+        drop(lease);
+
+        assert!(
+            commit_d3d11_startup_scene(&state, &params, None)
+                .await
+                .is_none(),
+            "the next session draws the committed scene"
+        );
     }
 
     #[test]
@@ -41726,6 +41918,59 @@ mod tests {
             .filter_map(|event| event.payload["state"].as_str().map(str::to_string))
             .find(|state| state == "idle" || state == "failed")
             .expect("a terminal status")
+    }
+
+    /// The computer slept while the sampler did its own work, after its tick:
+    /// the next tick is overdue and returns at once, and still sees the pause.
+    #[test]
+    fn a_sleep_during_the_samplers_own_work_restarts_clips() {
+        let start = Instant::now();
+        let mut gap = SampleGap::new(start);
+        let ticked = start + NATIVE_AUDIO_SAMPLE_INTERVAL;
+        assert!(!clips_buffer_slept(true, false, gap.sample(ticked)));
+        let woke = ticked + Duration::from_secs(40);
+        assert!(clips_buffer_slept(true, false, gap.sample(woke)));
+        // One sleep is seen once.
+        let next = woke + NATIVE_AUDIO_SAMPLE_INTERVAL;
+        assert!(!clips_buffer_slept(true, false, gap.sample(next)));
+    }
+
+    /// After a sleep a Clips buffer gets a planned stop, not a crash, so the
+    /// app, whose switch is still on, starts a new one. Another session that
+    /// took over meanwhile is left alone.
+    #[tokio::test]
+    async fn a_clips_buffer_that_slept_is_asked_to_stop() {
+        let slept = Duration::from_secs(38);
+        assert!(clips_buffer_slept(true, false, slept));
+        // A busy computer, a recording, and a stop already on its way.
+        assert!(!clips_buffer_slept(true, false, Duration::from_secs(4)));
+        assert!(!clips_buffer_slept(false, false, slept));
+        assert!(!clips_buffer_slept(true, true, slept));
+
+        let _caption_test_guard = crate::captions::caption_lifecycle_test_lock().lock().await;
+        let state = test_state();
+        let session_id = "clips-slept";
+        let (_ring, mut child, stop_intent) = running_clips_buffer(&state, session_id).await;
+
+        restart_clips_buffer_after_pause(state.clone(), "clips-before").await;
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            !state
+                .recording
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .stop_requested,
+            "the running session is not the one that slept"
+        );
+
+        restart_clips_buffer_after_pause(state.clone(), session_id).await;
+        timeout(Duration::from_secs(10), stop_intent)
+            .await
+            .expect("the stop is asked for")
+            .expect("the session was still there");
+        let _ = child.start_kill();
     }
 
     /// Record takes over from Clips and kills its FFmpeg at once. The

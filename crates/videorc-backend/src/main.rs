@@ -6653,10 +6653,7 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | LIVE_CONTROL_RECYCLE_SMOKE_BLOCK_METHOD
         | CAPTURE_RECOVERY_SMOKE_INJECT_METHOD
         | CAPTURE_RECOVERY_SMOKE_INJECT_SCREEN_METHOD
-        | "resource.capability.issue"
         | "resource.capability.revoke"
-        | "resource.capability.register_background"
-        | "resource.capability.register_thumbnail"
         | "account.auth.begin_intent"
         | "account.sign_out"
         | "cloud.marker.voice.configure"
@@ -6959,7 +6956,12 @@ fn websocket_method_execution_policy(method: &str) -> Option<WebSocketMethodExec
         | "sounds.import"
         // Plan 260 S1.5b: a picked image decoded, fitted and stored.
         | "scheduledThumbnail.import"
-        | "backgrounds.import" => Some(Mutation {
+        | "backgrounds.import"
+        // #3631: a check of one file. A disk too busy to answer for 10 s is
+        // not a wedged engine, and a check that ends late harms nothing.
+        | "resource.capability.issue"
+        | "resource.capability.register_background"
+        | "resource.capability.register_thumbnail" => Some(Mutation {
             max_execution_age: WEBSOCKET_FILE_MUTATION_MAX_EXECUTION_AGE,
         }),
 
@@ -7308,6 +7310,12 @@ fn websocket_method_work(method: &str) -> CommandWork {
         | "sounds.import"
         | "scheduledThumbnail.import"
         | "backgrounds.import"
+        // Checked, not written. Registering a background also hands it to a
+        // camera that waits for it, as `backgrounds.import` does at its end:
+        // a few values under that camera's own lock.
+        | "resource.capability.issue"
+        | "resource.capability.register_background"
+        | "resource.capability.register_thumbnail"
         | "cohost.avatar.keep"
         | "cohost.pet.import"
         | "cohost.pet.save"
@@ -11971,6 +11979,21 @@ async fn handle_text_message(state: &AppState, text: &str) -> ServerResponse {
     handle_text_message_with_role(state, text, BackendRole::Admin).await
 }
 
+/// Runs a check of files beside the mutation workers (#3631): on a busy disk
+/// four of these held all four workers, and with them every other command.
+/// The command still waits for its answer, so the next one on its connection
+/// starts after it, as before.
+async fn check_files<T, Check>(state: &AppState, check: Check) -> Result<T>
+where
+    T: Send + 'static,
+    Check: FnOnce(&resource_authority::ResourceAuthority) -> Result<T> + Send + 'static,
+{
+    let authority = state.resource_authority.clone();
+    tokio::task::spawn_blocking(move || check(&authority))
+        .await
+        .unwrap_or_else(|error| Err(anyhow::anyhow!("File check worker failed: {error}")))
+}
+
 fn consume_resource_field(
     state: &AppState,
     object: &mut serde_json::Map<String, serde_json::Value>,
@@ -12064,10 +12087,11 @@ async fn import_scheduled_thumbnail(
     })
     .await
     .map_err(|error| anyhow::anyhow!("Thumbnail import worker failed: {error}"))??;
-    state
-        .resource_authority
-        .register_managed_thumbnail(&thumbnail.id, &path.to_string_lossy())?;
-    Ok(thumbnail)
+    check_files(state, move |files| {
+        files.register_managed_thumbnail(&thumbnail.id, &path.to_string_lossy())?;
+        Ok(thumbnail)
+    })
+    .await
 }
 
 /// Plan 260 S1.5b: copy into the managed folder and write the Assets tile,
@@ -12096,10 +12120,11 @@ pub(crate) async fn import_background_into_dir(
     .await
     .map_err(|error| anyhow::anyhow!("Background import worker failed: {error}"))??;
     let asset_path = directory.join(&imported.asset_file_name);
-    state
-        .resource_authority
-        .register_managed_background(&imported.id, &asset_path.to_string_lossy())?;
-    Ok(imported)
+    check_files(state, move |files| {
+        files.register_managed_background(&imported.id, &asset_path.to_string_lossy())?;
+        Ok(imported)
+    })
+    .await
 }
 
 async fn register_stored_scheduled_thumbnails(state: &AppState) {
@@ -12767,7 +12792,7 @@ async fn handle_text_message_with_role(
             match serde_json::from_value::<resource_authority::IssueResourceCapabilityParams>(
                 command.params,
             ) {
-                Ok(params) => match state.resource_authority.issue(params) {
+                Ok(params) => match check_files(state, |files| files.issue(params)).await {
                     Ok(capability) => ServerResponse::ok(command.id, capability),
                     Err(error) => ServerResponse::error(
                         command.id,
@@ -12794,10 +12819,14 @@ async fn handle_text_message_with_role(
             )
         }
         "resource.capability.register_thumbnail" => {
-            let result = state.resource_authority.register_managed_thumbnail(
-                command.params["assetId"].as_str().unwrap_or_default(),
-                command.params["path"].as_str().unwrap_or_default(),
-            );
+            let params = command.params;
+            let result = check_files(state, move |files| {
+                files.register_managed_thumbnail(
+                    params["assetId"].as_str().unwrap_or_default(),
+                    params["path"].as_str().unwrap_or_default(),
+                )
+            })
+            .await;
             match result {
                 Ok(()) => ServerResponse::ok(command.id, serde_json::json!({"registered":true})),
                 Err(error) => {
@@ -12810,15 +12839,19 @@ async fn handle_text_message_with_role(
                 .params
                 .get("assetId")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .to_string();
             let path = command
                 .params
                 .get("path")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            match state
-                .resource_authority
-                .register_managed_background(asset_id, path)
+                .unwrap_or_default()
+                .to_string();
+            let registered_id = asset_id.clone();
+            match check_files(state, move |files| {
+                files.register_managed_background(&registered_id, &path)
+            })
+            .await
             {
                 // Plan 264 C1: registering also hands the picture to a camera
                 // that armed without it (`resolve_managed_background_or_wait`).
@@ -23996,6 +24029,69 @@ mod tests {
         disk.join().expect("the disk");
     }
 
+    /// #3631: on a busy disk, checks of files held every mutation worker and
+    /// the engine restarted itself. One worker here, so one check is enough.
+    /// Also: the answer waits for the check, and a camera that armed before
+    /// its picture was registered has it by then.
+    fn a_waiting_file_check_leaves_its_worker_free(method: &str, kind: serde_json::Value) {
+        let folder = crate::test_temp_dir::TestTempDir::new("slow-file-check");
+        let file = folder.join("picture.png");
+        std::fs::write(&file, b"fixture").expect("a picture");
+        let mut params = kind;
+        params["path"] = json!(file.display().to_string());
+        let state = test_state();
+        let executor = WebSocketMutationExecutor::new(1).expect("one mutation worker");
+        let (adopted_tx, adopted) = std::sync::mpsc::channel();
+        let registered = state
+            .resource_authority
+            .resolve_managed_background_or_wait(
+                "slow-disk",
+                Box::new(move |_| {
+                    let _ = adopted_tx.send(());
+                }),
+            )
+            .expect("the camera waits for its picture");
+        assert!(registered.is_none());
+
+        let disk = state.resource_authority.hold_for_test();
+        let command = json!({ "id": method, "method": method, "params": params }).to_string();
+        let handler_state = state.clone();
+        let check =
+            executor.spawn(async move { handle_text_message(&handler_state, &command).await });
+        // Behind the check in the worker's queue.
+        let (free_tx, free) = std::sync::mpsc::channel();
+        executor.spawn(async move {
+            let _ = free_tx.send(());
+        });
+        free.recv_timeout(Duration::from_secs(5))
+            .expect("the check holds its worker while the disk is busy");
+        assert!(!check.is_finished(), "{method} answers after its check");
+
+        drop(disk);
+        let answer = executor.handle.block_on(check).expect("the command");
+        assert!(answer.ok, "{method}: {:?}", answer.error);
+        assert_eq!(
+            adopted.try_recv().is_ok(),
+            method == "resource.capability.register_background"
+        );
+    }
+
+    #[test]
+    fn issuing_a_capability_on_a_busy_disk_leaves_its_worker_free() {
+        a_waiting_file_check_leaves_its_worker_free(
+            "resource.capability.issue",
+            json!({ "kind": "input-file" }),
+        );
+    }
+
+    #[test]
+    fn registering_a_background_on_a_busy_disk_leaves_its_worker_free() {
+        a_waiting_file_check_leaves_its_worker_free(
+            "resource.capability.register_background",
+            json!({ "assetId": "slow-disk" }),
+        );
+    }
+
     #[test]
     fn live_control_deadline_thread_failure_latches_shutdown_before_dispatch() {
         let state = test_state();
@@ -26856,6 +26952,9 @@ mod tests {
             "sounds.import",
             "scheduledThumbnail.import",
             "backgrounds.import",
+            "resource.capability.issue",
+            "resource.capability.register_background",
+            "resource.capability.register_thumbnail",
             "sessions.delete",
             "sessions.delete.complete",
             "agents.config.add",

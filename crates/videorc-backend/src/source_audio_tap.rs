@@ -464,14 +464,16 @@ fn run_tap_writer(
             break;
         }
         bytes.clear();
-        bytes.reserve((chunk.leading_silence_samples + chunk.samples.len()) * 4);
-        // Chunks dropped right before this one come back as silence FIRST so
-        // this chunk lands at its bus position; the file never runs early.
-        bytes.resize(chunk.leading_silence_samples * 4, 0);
+        bytes.reserve(chunk.samples.len() * 4);
         for sample in &chunk.samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        if let Err(error) = write_fully(&mut file, &bytes, stop, taken_bytes) {
+        // Chunks dropped right before this one come back as silence FIRST so
+        // this chunk lands at its bus position; the file never runs early.
+        if let Err(error) =
+            write_silence(&mut file, chunk.leading_silence_samples, stop, taken_bytes)
+                .and_then(|()| write_fully(&mut file, &bytes, stop, taken_bytes))
+        {
             if error.kind() != std::io::ErrorKind::Interrupted {
                 tracing::warn!("Source audio tap ({label}) ended: {error}");
             }
@@ -481,7 +483,7 @@ fn run_tap_writer(
     // Chunks dropped after the last queued one still owe their span at EOF.
     let owed = usize::try_from(owed_silence.swap(0, Ordering::AcqRel)).unwrap_or(0);
     if owed > 0 && !stop.load(Ordering::Acquire) {
-        write_fully(&mut file, &vec![0u8; owed * 4], stop, taken_bytes)?;
+        write_silence(&mut file, owed, stop, taken_bytes)?;
     }
     let late = std::mem::take(&mut *late_sound.lock().unwrap_or_else(|p| p.into_inner()));
     if !late.is_empty() && !stop.load(Ordering::Acquire) {
@@ -490,6 +492,23 @@ fn run_tap_writer(
             .flat_map(|sample| sample.to_le_bytes())
             .collect();
         write_fully(&mut file, &bytes, stop, taken_bytes)?;
+    }
+    Ok(())
+}
+
+/// Writes owed silence in small pieces: after a pause it can be minutes long.
+fn write_silence(
+    file: &mut impl Write,
+    samples: usize,
+    stop: &AtomicBool,
+    taken_bytes: &AtomicU64,
+) -> std::io::Result<()> {
+    const PIECE: [u8; 16 * 1024] = [0; 16 * 1024];
+    let mut left = samples.saturating_mul(4);
+    while left > 0 {
+        let piece = left.min(PIECE.len());
+        write_fully(file, &PIECE[..piece], stop, taken_bytes)?;
+        left -= piece;
     }
     Ok(())
 }
@@ -626,6 +645,39 @@ impl SourceAudioTaps {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    /// Review of #3633: minutes of silence after a pause are not built as one
+    /// block, and every byte of them still goes out.
+    #[test]
+    fn owed_silence_is_written_in_small_pieces() {
+        #[derive(Default)]
+        struct Pieces {
+            total: usize,
+            longest: usize,
+        }
+        impl Write for Pieces {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.iter().all(|byte| *byte == 0));
+                self.total += bytes.len();
+                self.longest = self.longest.max(bytes.len());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut file = Pieces::default();
+        let taken = AtomicU64::new(0);
+        // 5 minutes of 48 kHz stereo, and one odd sample.
+        let samples = 300 * 48_000 * 2 + 1;
+        write_silence(&mut file, samples, &AtomicBool::new(false), &taken).unwrap();
+        assert_eq!(file.total, samples * 4);
+        assert_eq!(taken.load(Ordering::Acquire), samples as u64 * 4);
+        assert!(file.longest <= 16 * 1024);
+
+        let stopped = write_silence(&mut file, 1, &AtomicBool::new(true), &taken);
+        assert_eq!(stopped.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    }
 
     fn queued_test_tap() -> (SourceAudioTap, mpsc::Receiver<TapChunk>) {
         let (sender, receiver) = mpsc::sync_channel(4);
