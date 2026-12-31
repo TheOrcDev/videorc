@@ -527,7 +527,7 @@ const LOST_ATTEMPTS_LIMIT: u32 = 3;
 /// How long the note that a check made way leaves the start it made way for
 /// to arrive. It is stored once no start is on its way: on a slow disk that
 /// start would wait for this write too.
-const CUT_OFF_NOTE_DELAY: Duration = Duration::from_secs(1);
+const MADE_WAY_NOTE_DELAY: Duration = Duration::from_secs(1);
 const CAPABILITY_KEY_VERSION: &str = "performance-check-v3";
 /// The key shape before plan 212. It hashed the desktop app version and the
 /// crate version, so every update made the verdict stale and re-ran the
@@ -583,9 +583,6 @@ pub struct PerformanceCheckRuntime {
     /// so a cancel that comes as a check ends can never stay behind and end
     /// the next one.
     phase: AtomicU8,
-    /// The last check made way for a recording, and its stored attempt still
-    /// counts as lost ([`Attempts`]).
-    cut_off: AtomicBool,
     /// Sessions of the user's between their start's first line and its
     /// answer ([`UserStart`]).
     user_starts: AtomicU32,
@@ -627,18 +624,14 @@ struct Attempts {
 
 impl Attempts {
     fn read(state: &AppState) -> Self {
-        let mut attempts = match state.database.load_setting::<Self>(ATTEMPTS_SETTING_KEY) {
+        match state.database.load_setting::<Self>(ATTEMPTS_SETTING_KEY) {
             Ok(stored) => stored.unwrap_or_default(),
             // Not known is not "never": no check starts by itself on that.
             Err(_) => Self {
                 finished: true,
                 lost: 0,
             },
-        };
-        if state.performance_check.cut_off.load(Ordering::Acquire) {
-            attempts.lost = attempts.lost.saturating_sub(1);
         }
-        attempts
     }
 
     fn store(self, state: &AppState) {
@@ -668,10 +661,13 @@ const CHECK_IDLE: u8 = 0;
 const CHECK_RUNNING: u8 = 1;
 /// Still running, and asked to end.
 const CHECK_CANCELLED: u8 = 2;
+/// Ended for a recording, which is not stored yet ([`run_counted`]): nothing
+/// runs, and the next check begins only after that.
+const CHECK_NOTING: u8 = 3;
 
 impl PerformanceCheckRuntime {
-    /// False when a check runs already, or a start of the user's is on its
-    /// way. Either this sees that start, or the start sees this check
+    /// False when a check runs already or was not noted yet, or a start of
+    /// the user's is on its way. Either this sees that start, or the start sees this check
     /// running and ends it: both write first and read second.
     fn begin(&self) -> bool {
         if self
@@ -694,7 +690,10 @@ impl PerformanceCheckRuntime {
     }
 
     pub fn is_running(&self) -> bool {
-        self.phase.load(Ordering::SeqCst) != CHECK_IDLE
+        matches!(
+            self.phase.load(Ordering::SeqCst),
+            CHECK_RUNNING | CHECK_CANCELLED
+        )
     }
 
     pub fn suppresses_event(&self, event: &str) -> bool {
@@ -739,7 +738,10 @@ pub(crate) fn test_cancelled(state: &AppState) -> bool {
 
 impl Drop for RunningGuard<'_> {
     fn drop(&mut self) {
-        self.0.phase.store(CHECK_IDLE, Ordering::Release);
+        // One that still has to be noted keeps the slot.
+        if self.0.is_running() {
+            self.0.phase.store(CHECK_IDLE, Ordering::SeqCst);
+        }
     }
 }
 
@@ -961,13 +963,19 @@ fn has_room_for_a_check(
 /// Every version stored the result of a check that ran to its end under
 /// [`RESULT_SETTING_KEY`]. While there is one none is owed, also when it is
 /// stale, or in a shape this version cannot read.
-fn owed(state: &AppState) -> Option<crate::protocol::PerformanceCheckOwed> {
+fn owed(state: &AppState, running: bool) -> Option<crate::protocol::PerformanceCheckOwed> {
     use crate::protocol::PerformanceCheckOwed;
+    if running {
+        return None;
+    }
     let stored = state
         .database
         .load_setting::<serde_json::Value>(RESULT_SETTING_KEY);
-    if !matches!(stored, Ok(None)) || state.performance_check.is_running() {
+    if !matches!(stored, Ok(None)) {
         return None;
+    }
+    if state.performance_check.phase.load(Ordering::SeqCst) == CHECK_NOTING {
+        return Some(PerformanceCheckOwed::Later);
     }
     let attempts = Attempts::read(state);
     if attempts.finished || attempts.lost >= LOST_ATTEMPTS_LIMIT {
@@ -982,6 +990,7 @@ fn owed(state: &AppState) -> Option<crate::protocol::PerformanceCheckOwed> {
 }
 
 pub async fn current_state(state: &AppState) -> PerformanceCheckState {
+    let running = state.performance_check.is_running();
     let result = state
         .database
         .load_setting::<PerformanceCheckResult>(RESULT_SETTING_KEY)
@@ -994,62 +1003,52 @@ pub async fn current_state(state: &AppState) -> PerformanceCheckState {
             .host_busy
             .load(Ordering::Acquire)
             .then_some(crate::protocol::PerformanceCheckNotRecorded::HostBusy),
-        running: state.performance_check.is_running(),
-        owed: owed(state),
+        running,
+        owed: owed(state, running),
         result,
         stale,
     }
 }
 
-/// Runs one check and keeps count of it ([`Attempts`]).
+/// Runs one check and keeps count of it ([`Attempts`]). Whoever holds the
+/// check's slot is the only one that writes the count.
 async fn run_counted(
     state: &AppState,
     check: impl std::future::Future<Output = Result<PerformanceCheckResult>>,
 ) -> Result<PerformanceCheckResult> {
-    let (before, outcome, made_way) = {
-        let _running = RunningGuard(&state.performance_check);
-        let before = Attempts::read(state);
+    let _running = RunningGuard(&state.performance_check);
+    if state.performance_check.cancelled() {
+        bail!("a recording started first; nothing was measured");
+    }
+    let before = Attempts::read(state);
+    if before.finished {
+        return check.await;
+    }
+    Attempts {
+        lost: before.lost.saturating_add(1),
+        ..before
+    }
+    .store(state);
+    let outcome = check.await;
+    let made_way = outcome
+        .as_ref()
+        .is_err_and(|error| state.performance_check.cancelled() || error.is::<StudioBecameBusy>());
+    if made_way {
         state
             .performance_check
-            .cut_off
-            .store(false, Ordering::Release);
-        if !before.finished {
-            Attempts {
-                lost: before.lost.saturating_add(1),
-                ..before
-            }
-            .store(state);
-        }
-        let outcome = check.await;
-        let made_way = outcome.as_ref().is_err_and(|error| {
-            state.performance_check.cancelled() || error.is::<StudioBecameBusy>()
-        });
-        if made_way && !before.finished {
-            state
-                .performance_check
-                .cut_off
-                .store(true, Ordering::Release);
-        }
-        (before, outcome, made_way)
-    };
-    if before.finished {
-        return outcome;
-    }
-    if made_way {
+            .phase
+            .store(CHECK_NOTING, Ordering::SeqCst);
         let state = state.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(CUT_OFF_NOTE_DELAY).await;
+            tokio::time::sleep(MADE_WAY_NOTE_DELAY).await;
             while state.performance_check.user_starts.load(Ordering::SeqCst) > 0 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            // A check that started meanwhile counted this one already.
-            if state
+            before.store(&state);
+            state
                 .performance_check
-                .cut_off
-                .swap(false, Ordering::AcqRel)
-            {
-                before.store(&state);
-            }
+                .phase
+                .store(CHECK_IDLE, Ordering::SeqCst);
         });
     } else {
         Attempts {
@@ -2112,7 +2111,7 @@ mod tests {
     }
 
     fn is_owed(state: &AppState) -> bool {
-        owed(state).is_some()
+        owed(state, state.performance_check.is_running()).is_some()
     }
 
     /// A new user who skipped setup before the check began never got one.
@@ -2127,7 +2126,7 @@ mod tests {
         assert!(!is_owed(&state), "one runs");
         assert!(run_counted(&state, cut_short(&state)).await.is_err());
         assert!(is_owed(&state), "it made way, so it is still owed");
-        tokio::time::sleep(CUT_OFF_NOTE_DELAY * 2).await;
+        tokio::time::sleep(MADE_WAY_NOTE_DELAY * 2).await;
         assert_eq!(stored_attempts(&state), Some(Attempts::default()));
         assert!(is_owed(&state));
 
@@ -2138,6 +2137,7 @@ mod tests {
             is_owed(&state),
             "a rung that met a session measured nothing"
         );
+        tokio::time::sleep(MADE_WAY_NOTE_DELAY * 2).await;
 
         assert!(state.performance_check.begin());
         let failed = async { bail!("no benchmark session started") };
@@ -2179,16 +2179,35 @@ mod tests {
         assert!(state.performance_check.begin());
         let start = UserStart::new(&state);
         assert!(run_counted(&state, cut_short(&state)).await.is_err());
-        tokio::time::sleep(CUT_OFF_NOTE_DELAY * 20).await;
+        tokio::time::sleep(MADE_WAY_NOTE_DELAY * 20).await;
         assert_eq!(stored_attempts(&state).map(|it| it.lost), Some(1));
         assert!(is_owed(&state));
+        assert!(!state.performance_check.is_running(), "the start goes on");
         drop(start);
+        assert!(
+            !state.performance_check.begin(),
+            "the next one would count this one too"
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(stored_attempts(&state), Some(Attempts::default()));
+        assert!(state.performance_check.begin());
     }
 
-    /// Making way often never uses the attempts up, also when the next check
-    /// starts before the last one's note is stored.
+    /// Record came before the check did anything: nothing is counted, and the
+    /// start does not wait for it.
+    #[tokio::test]
+    async fn a_check_cancelled_before_it_began_counts_nothing() {
+        let state = test_state();
+        assert!(state.performance_check.begin());
+        assert!(state.performance_check.makes_way());
+        let outcome = run_counted(&state, std::future::pending()).await;
+        assert!(outcome.is_err());
+        assert_eq!(stored_attempts(&state), None);
+        assert!(is_owed(&state));
+        assert!(state.performance_check.begin());
+    }
+
+    /// Making way often never uses the attempts up.
     #[tokio::test(start_paused = true)]
     async fn making_way_never_uses_the_attempts_up() {
         let state = test_state();
@@ -2196,8 +2215,8 @@ mod tests {
             assert!(state.performance_check.begin());
             assert!(run_counted(&state, cut_short(&state)).await.is_err());
             assert!(is_owed(&state));
+            tokio::time::sleep(MADE_WAY_NOTE_DELAY * 2).await;
         }
-        tokio::time::sleep(CUT_OFF_NOTE_DELAY * 2).await;
         assert_eq!(stored_attempts(&state), Some(Attempts::default()));
     }
 

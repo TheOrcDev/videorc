@@ -663,12 +663,9 @@ impl FirstRunScreen {
     /// reads only whether it is open, so it notifies (and the Shell redraws
     /// the whole window) only when that changes.
     fn on_tick(&mut self, cx: &mut Context<Self>) {
-        let before = (self.open, self.auto_decided);
         self.try_auto_show(cx);
         if self.open {
             self.sample_mic(cx);
-            cx.notify();
-        } else if (self.open, self.auto_decided) != before {
             cx.notify();
         }
     }
@@ -699,6 +696,7 @@ impl FirstRunScreen {
             let goal = self.startup.as_ref().and_then(|s| s.goal());
             self.open_first_run(step, goal, cx);
         }
+        cx.notify();
     }
 
     fn with_store(&mut self, f: impl FnOnce(&mut fr::FirstRunStartup, &mut BufStore)) {
@@ -850,12 +848,7 @@ impl FirstRunScreen {
         let mut changes = self.studio.watch();
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(step) = this.update(cx, |screen, _| {
-                    let setup_open = screen.open || !screen.auto_decided;
-                    screen
-                        .studio
-                        .owed_performance_check(setup_open, Instant::now())
-                }) else {
+                let Ok(step) = this.update(cx, |screen, cx| screen.owed_check_step(cx)) else {
                     return;
                 };
                 let wait = match step {
@@ -884,6 +877,16 @@ impl FirstRunScreen {
             }
         })
         .detach();
+    }
+
+    /// Decides first whether setup opens: when it stays closed (Linux, or
+    /// setup done before) that changes nothing in the Studio, so nothing would
+    /// wake this one if it had looked before [`Self::on_tick`] did.
+    fn owed_check_step(&mut self, cx: &mut Context<Self>) -> OwedCheckStep {
+        self.try_auto_show(cx);
+        let setup_open = self.open || !self.auto_decided;
+        self.studio
+            .owed_performance_check(setup_open, Instant::now())
     }
 
     fn run_owed_check(&self, cx: &mut Context<Self>) -> tokio::task::JoinHandle<()> {
@@ -3408,6 +3411,36 @@ mod tests {
     /// the microphone off nothing changed after them.
     #[gpui::test]
     fn the_start_goes_on_with_settings_that_loaded_before_it_listened(cx: &mut TestAppContext) {
+        let screen = screen_nothing_wakes(cx, |studio| studio.settings.hydrated);
+        cx.run_until_parked();
+        assert_eq!(
+            screen.read_with(cx, |it, _| it.shell_surface()),
+            ShellSurface::Workspace
+        );
+    }
+
+    /// Setup stays closed (Linux, or somebody who left it with an older
+    /// version), and the look for an owed check comes before the screen has
+    /// decided that: nothing in the Studio changes after it.
+    #[gpui::test]
+    fn an_owed_check_needs_no_change_after_setup_stayed_closed(cx: &mut TestAppContext) {
+        let screen = screen_nothing_wakes(cx, |studio| {
+            studio.bootstrapped && studio.performance.state.is_some()
+        });
+        let step = screen.update(cx, |screen, cx| screen.owed_check_step(cx));
+        assert!(matches!(step, super::OwedCheckStep::Wait(_)), "{step:?}");
+        assert_eq!(
+            screen.read_with(cx, |it, _| it.shell_surface()),
+            ShellSurface::Workspace
+        );
+    }
+
+    /// A screen over a Studio that became `ready` before any of the screen's
+    /// tasks had a turn, and that changes no more after it.
+    fn screen_nothing_wakes(
+        cx: &mut TestAppContext,
+        ready: fn(&videorc_app_core::studio::StudioSnapshot) -> bool,
+    ) -> gpui::Entity<super::FirstRunScreen> {
         use std::sync::{Arc, Mutex};
         use std::time::{Duration, Instant};
 
@@ -3435,6 +3468,9 @@ mod tests {
                     "localStorageMigrated": true,
                     "entries": { fr::FIRST_RUN_KEY: done.to_string() },
                 })),
+                "performance.check.get" => Ok(json!({
+                    "running": false, "stale": false, "owed": "now",
+                })),
                 _ => Err(test_backend::not_here()),
             },
         ))));
@@ -3459,15 +3495,14 @@ mod tests {
         // The screen's task has had no turn yet: this test gives the first.
         runtime.spawn(studio.clone().drive(events));
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !studio.snapshot().settings.hydrated {
-            assert!(Instant::now() < deadline, "the settings never loaded");
+        while !ready(&studio.snapshot()) {
+            assert!(Instant::now() < deadline, "the Studio never got there");
             std::thread::sleep(Duration::from_millis(2));
         }
         // And from here on nothing changes any more.
         drop(entered);
         runtime.shutdown_timeout(Duration::from_secs(5));
-        cx.run_until_parked();
-        assert_eq!(surface(cx), ShellSurface::Workspace);
+        screen
     }
 }
 

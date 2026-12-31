@@ -79,12 +79,19 @@ impl OwedCheck {
 }
 
 impl Inner {
-    fn owed_check_hindrance(&self, setup_open: bool) -> Option<Hindrance> {
+    /// A take, a talk-show room, a Sync check or the scene editor. Clips
+    /// alone is none of them.
+    pub(super) fn streamer_uses_the_studio(&self) -> bool {
         let session = &self.session;
-        let takes = (session.phase().is_active() && !session.status().replay_only)
+        (session.phase().is_active() && !session.status().replay_only)
             || session.start_pending()
-            || session.stop_pending();
-        if takes || self.clips.holds_the_studio() || self.scene_edit_mode {
+            || session.stop_pending()
+            || self.clips.holds_the_studio()
+            || self.scene_edit_mode
+    }
+
+    fn owed_check_hindrance(&self, setup_open: bool) -> Option<Hindrance> {
+        if self.streamer_uses_the_studio() {
             return Some(Hindrance::InUse);
         }
         (setup_open || !self.bootstrapped || self.performance.hold).then_some(Hindrance::Opening)
@@ -139,7 +146,7 @@ impl<B: StudioBackend> Studio<B> {
                 return false;
             }
         }
-        self.run_performance_check(params).await.is_ok()
+        self.start_performance_check(params, true).await.is_ok()
     }
 }
 

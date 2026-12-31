@@ -646,6 +646,16 @@ impl<B: StudioBackend> Studio<B> {
         &self,
         params: PerformanceCheckRunParams,
     ) -> Result<(), String> {
+        self.start_performance_check(params, false).await
+    }
+
+    /// `by_itself`: nobody asked for this one, so whatever the streamer began
+    /// while the ring stopped goes first.
+    pub(super) async fn start_performance_check(
+        &self,
+        params: PerformanceCheckRunParams,
+        by_itself: bool,
+    ) -> Result<(), String> {
         {
             let mut inner = self.lock();
             if inner.performance.hold {
@@ -664,6 +674,11 @@ impl<B: StudioBackend> Studio<B> {
             {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+        }
+        if by_itself && self.lock().streamer_uses_the_studio() {
+            self.lock().performance.hold = false;
+            self.publish();
+            return Err("the Studio is in use".to_string());
         }
         let params = serde_json::to_value(&params).map_err(|error| error.to_string())?;
         match self.backend.performance_request(RUN_METHOD, params).await {
