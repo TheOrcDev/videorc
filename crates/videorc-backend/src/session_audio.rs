@@ -5324,7 +5324,15 @@ impl PendingHandoff {
         self
     }
 
-    fn poll(&mut self, epoch: Instant, now: Instant, settings: &AudioProcessingSettingsHandle) {
+    /// `now` is read for each buffer once it is here: a device hands buffers
+    /// over while this drains them, and against a time read before that, sound
+    /// captured since then counts as not yet captured and is thrown away.
+    fn poll(
+        &mut self,
+        epoch: Instant,
+        now: impl Fn() -> Instant,
+        settings: &AudioProcessingSettingsHandle,
+    ) {
         let Some(candidate) = self.command.candidate.as_ref() else {
             return;
         };
@@ -5334,7 +5342,7 @@ impl PendingHandoff {
         loop {
             match receiver.try_recv() {
                 Ok(mut frame) => {
-                    if !valid_fresh_frame(&frame, now) {
+                    if !valid_fresh_frame(&frame, now()) {
                         self.pcm.counters.discarded_frames += frame.frame_count() as u64;
                         continue;
                     }
@@ -7380,7 +7388,7 @@ fn run_bus_owned(
             );
         }
         if let Some(pending) = pending.as_mut() {
-            pending.poll(epoch, Instant::now(), settings);
+            pending.poll(epoch, Instant::now, settings);
         }
         if let Some(stats) = producer_stats.as_ref() {
             let drops = stats.dropped_frames();
@@ -11730,7 +11738,7 @@ mod tests {
             let mut packet = frame(0.7, 480);
             packet.captured_at = end;
             sender.send(packet).unwrap();
-            handoff.poll(epoch, end, &settings);
+            handoff.poll(epoch, || end, &settings);
             let queued: Vec<f32> = handoff
                 .pcm
                 .packets
@@ -11740,6 +11748,32 @@ mod tests {
             assert_eq!(queued.len(), 960);
             assert!(queued.iter().all(|sample| *sample == heard), "{heard}");
         }
+    }
+
+    /// The new microphone keeps sending while the bus takes its buffers in.
+    /// One captured after the bus began to is kept: thrown away, it was a hole
+    /// in the recording soon after the change.
+    #[test]
+    fn sound_that_comes_in_while_a_handoff_drains_is_kept() {
+        let epoch = Instant::now();
+        let (mut handoff, sender) = handoff(epoch, 0, epoch);
+        assert_eq!(handoff.cutover, 480);
+        for packet in 1..=3_u64 {
+            let mut sound = frame(0.7, 480);
+            sound.timestamp_micros = packet * 10_000;
+            sound.captured_at = epoch + CHUNK_DURATION * (packet as u32 + 1);
+            sender.send(sound).unwrap();
+        }
+        // Each look at the clock is a buffer later, as on a computer that
+        // pauses this thread.
+        let clock = std::cell::Cell::new(epoch + CHUNK_DURATION);
+        let now = || {
+            clock.set(clock.get() + CHUNK_DURATION);
+            clock.get()
+        };
+        handoff.poll(epoch, now, &unmuted());
+        assert_eq!(handoff.pcm.counters.discarded_frames, 0);
+        assert!(handoff.pcm.covers(480, 3 * 480), "no hole in the new sound");
     }
 
     fn handoff(
@@ -11803,7 +11837,7 @@ mod tests {
                 // The buffer came 9 ms before the pass that picks it up.
                 packet.captured_at = now - Duration::from_millis(9 + reported_ms);
                 sender.send(packet).unwrap();
-                handoff.poll(epoch, now, &unmuted());
+                handoff.poll(epoch, || now, &unmuted());
                 match handoff.action(cursor_at(now), now, false) {
                     HandoffAction::Continue => {}
                     HandoffAction::RampOld => handoff.old_ramped_down = true,
@@ -11867,7 +11901,7 @@ mod tests {
         second.timestamp_micros = 21_250;
         second.captured_at = epoch + Duration::from_nanos(1_520 * 1_000_000_000 / 48_000);
         sender.send(second).unwrap();
-        handoff.poll(epoch, epoch + Duration::from_millis(35), &unmuted());
+        handoff.poll(epoch, || epoch + Duration::from_millis(35), &unmuted());
         assert!(handoff.ready());
         assert_eq!(handoff.pcm.counters.discarded_frames, 240);
         assert!(handoff.pcm.packets.iter().all(|packet| packet.start >= 960));
@@ -11906,7 +11940,7 @@ mod tests {
         let (mut handoff, sender) = handoff(epoch, 0, epoch);
         handoff.pcm.push(1, 480, frame(0.7, 480));
         drop(sender);
-        handoff.poll(epoch, epoch, &unmuted());
+        handoff.poll(epoch, || epoch, &unmuted());
         assert_eq!(handoff.action(0, epoch, false), HandoffAction::Cancel);
         assert_eq!(handoff.action(0, epoch, true), HandoffAction::Cancel);
         assert_eq!(
