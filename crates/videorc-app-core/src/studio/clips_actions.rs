@@ -135,6 +135,12 @@ impl ClipsCore {
         self.media.as_ref()
     }
 
+    /// A talk-show room or a Sync check: neither may lose the camera, the
+    /// microphone or the computer's time to a performance check.
+    pub(super) fn holds_the_studio(&self) -> bool {
+        self.room_holds_camera || self.room_open || self.room_opening || self.sync_check.held()
+    }
+
     /// The backend went away, and with it its ready list and its Sync check.
     pub(super) fn forget_backend(&mut self) {
         self.ring.forget_camera_clock();

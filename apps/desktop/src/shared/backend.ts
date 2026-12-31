@@ -2587,6 +2587,8 @@ export interface PerformanceCheckState {
   result?: PerformanceCheckResult
   /** Measured on a different GPU, driver or app version. */
   stale: boolean
+  /** No check ever ran to its end here; `later` while something runs. */
+  owed?: 'now' | 'later'
 }
 
 export interface PerformanceCheckProgress {

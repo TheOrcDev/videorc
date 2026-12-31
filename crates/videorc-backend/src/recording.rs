@@ -5001,8 +5001,11 @@ async fn suspend_preview_compositor_then_reset_session_diagnostics(
 
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
     let performance_check = params.purpose.is_performance_check();
+    // The user's Record always wins over a background benchmark, and none
+    // begins until this start has answered.
+    let _user_start =
+        (!performance_check).then(|| crate::performance_check::UserStart::new(&state));
     if !performance_check {
-        // The user's Record always wins over a background benchmark.
         crate::performance_check::yield_to_capture(&state).await;
     }
     // Latency timeline (instant-record plan): marks are first-wins and the
@@ -66672,6 +66675,7 @@ mod low_end_windows_recording_tests {
         };
         let state = |result: Option<PerformanceCheckResult>, stale: bool| PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: false,
             result,
             stale,
