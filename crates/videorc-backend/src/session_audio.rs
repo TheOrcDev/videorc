@@ -13959,17 +13959,18 @@ mod mix_tests {
         thread::JoinHandle<Vec<u8>>,
         tokio::sync::watch::Receiver<usize>,
     ) {
-        spawn_fifo_reader_with_stall(path, None)
+        spawn_fifo_reader_with_stall(path, None, Default::default())
     }
 
     /// A reader that, once it has read `stall.0` frames, stops draining the
     /// FIFO for `stall.1`: FFmpeg pausing its audio input while its video
-    /// input is late (plan 076). A test that unparks its thread ends the pause
-    /// early. One that pauses for ever ([`Duration::MAX`]) leaves: FFmpeg with
-    /// all the sound it needs.
+    /// input is late (plan 076). `goes_on` ends the pause early. One that
+    /// pauses for ever ([`Duration::MAX`]) leaves: FFmpeg with all the sound it
+    /// needs.
     fn spawn_fifo_reader_with_stall(
         path: PathBuf,
         mut stall: Option<(usize, Duration)>,
+        goes_on: Arc<AtomicBool>,
     ) -> (
         thread::JoinHandle<Vec<u8>>,
         tokio::sync::watch::Receiver<usize>,
@@ -14006,7 +14007,12 @@ mod mix_tests {
                         return bytes;
                     }
                     stall = None;
-                    thread::park_timeout(pause);
+                    let over = Instant::now() + pause;
+                    while !goes_on.load(Ordering::Acquire)
+                        && let Some(left) = over.checked_duration_since(Instant::now())
+                    {
+                        thread::sleep(left.min(Duration::from_millis(5)));
+                    }
                     last_data = Instant::now();
                 }
                 match file.read(&mut buffer) {
@@ -14381,6 +14387,8 @@ mod mix_tests {
         session: SessionAudio,
         reader: thread::JoinHandle<Vec<u8>>,
         progress: tokio::sync::watch::Receiver<usize>,
+        /// Ends the reader's pause early.
+        reader_goes_on: Arc<AtomicBool>,
         observation: Option<Arc<std::sync::Mutex<MixTestObservation>>>,
     }
     impl Bus {
@@ -14477,7 +14485,8 @@ mod mix_tests {
         let path =
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
-        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), None);
+        let (reader, progress) =
+            spawn_fifo_reader_with_stall(path.clone(), None, Default::default());
         let session = attach_prepared_with(
             Some(InitialAudioSource {
                 source: InitialInput::Owned { producer, count },
@@ -14495,6 +14504,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         }
     }
@@ -14538,7 +14548,9 @@ mod mix_tests {
         let path =
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
-        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), reader_stall);
+        let reader_goes_on = Arc::new(AtomicBool::new(false));
+        let (reader, progress) =
+            spawn_fifo_reader_with_stall(path.clone(), reader_stall, reader_goes_on.clone());
         let fixture_gate = observation
             .as_ref()
             .and_then(|observation| observation.lock().unwrap().fixture_gate.clone());
@@ -14566,6 +14578,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on,
             observation,
         }
     }
@@ -15007,10 +15020,16 @@ mod mix_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rnnoise_paced_stall_recovers_microphone_and_system_without_old_history() {
+        // Both sources play in real time, and one at its end is a lost one. A slow
+        // machine may take 25 s until the stall is reported, and the test hears
+        // 2 s after that.
+        const SECONDS: usize = 30;
+        // Before the start is set: computing the voice takes time too.
+        let voice = crate::echo_guard::fixtures::speech(SECONDS as f32, 17, 0.4);
         for mixed in [false, true] {
             let epoch = Instant::now() + Duration::from_millis(100);
-            let voice = crate::echo_guard::fixtures::speech(15.0, 17, 0.4);
-            let microphone = signal_packets(epoch, 0, 48_000 * 15, 480, |i| (voice[i], voice[i]));
+            let microphone =
+                signal_packets(epoch, 0, 48_000 * SECONDS, 480, |i| (voice[i], voice[i]));
             let (bus, _) = start_observed_bus(
                 epoch,
                 Some(microphone),
@@ -15030,7 +15049,7 @@ mod mix_tests {
             if mixed {
                 let producer = prepare_system(
                     &system,
-                    signal_packets(epoch, 0, 48_000 * 15, 960, |_| (0.1, -0.1)),
+                    signal_packets(epoch, 0, 48_000 * SECONDS, 960, |_| (0.1, -0.1)),
                     quiet_failure(),
                 )
                 .await;
@@ -16915,6 +16934,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         let system = bus.session.system_audio();
@@ -17301,6 +17321,7 @@ mod mix_tests {
             ),
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         bus.wait_for_frames(4_800).await;
@@ -18668,7 +18689,7 @@ mod mix_tests {
                 if read >= PAUSES_AT && behind < BEHIND {
                     behind = due.saturating_sub(mixed);
                     if behind >= BEHIND {
-                        run.bus.reader.thread().unpark();
+                        run.bus.reader_goes_on.store(true, Ordering::Release);
                     }
                 }
                 if read >= END {
@@ -19217,6 +19238,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         bus.wait_for_frames(4_800).await;
