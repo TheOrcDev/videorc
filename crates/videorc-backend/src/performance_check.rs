@@ -27,7 +27,6 @@ use crate::protocol::{
     SessionPurpose, SourceSelection, StartSessionParams, VideoPreset, VideoSettings,
 };
 use crate::state::AppState;
-use crate::storage::Database;
 
 /// Frozen scoring budgets. The benchmark has no screen/camera capture cost, so
 /// "barely realtime" must fail: a real session on the same machine is heavier.
@@ -754,47 +753,6 @@ pub(crate) fn adopt_session(state: &AppState, session_id: &str) -> Result<()> {
         sessions.push_back(session_id.to_string());
     }
     state.database.mark_session_performance_check(session_id)
-}
-
-/// Removes the recovery files that checks up to 0.40.6 left behind: a test
-/// recording whose cut-off start ended after its row was gone wrote one, and
-/// every launch tried it in vain. Nothing in the file says "check", so one
-/// goes only when all of this holds, and stays otherwise:
-///
-/// - It is a failed start that names no file, so no recording hangs on it.
-/// - Its Library row is gone, so it could never be applied.
-/// - It ended while the check whose result is stored ran. No recording of
-///   the user's runs then: one that wants to start ends the check, which
-///   then stores no result.
-pub fn discard_left_recovery_files(database: &Database) -> Result<usize> {
-    let Some(ran) = database
-        .load_setting::<serde_json::Value>(RESULT_SETTING_KEY)?
-        .as_ref()
-        .and_then(check_ran)
-    else {
-        return Ok(0);
-    };
-    database.discard_session_finalization_recoveries_without_row(|left| {
-        left.status == "failed"
-            && !left.names_a_file()
-            && left
-                .ended_at
-                .as_deref()
-                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-                .is_some_and(|at| ran.contains(&at.to_utc()))
-    })
-}
-
-/// From when to when the check of a stored result ran.
-fn check_ran(
-    result: &serde_json::Value,
-) -> Option<std::ops::RangeInclusive<chrono::DateTime<chrono::Utc>>> {
-    let ended = chrono::DateTime::parse_from_rfc3339(result.get("checkedAt")?.as_str()?)
-        .ok()?
-        .to_utc();
-    let took = i64::try_from(result.get("durationMs")?.as_u64()?).ok()?;
-    let began = ended.checked_sub_signed(chrono::TimeDelta::try_milliseconds(took)?)?;
-    Some(began..=ended)
 }
 
 struct RunningGuard<'a>(&'a PerformanceCheckRuntime);

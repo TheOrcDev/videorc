@@ -707,21 +707,6 @@ impl SessionFinalization {
         })
     }
 
-    /// Whether this names any media or export file, whatever became of it.
-    pub fn names_a_file(&self) -> bool {
-        [
-            &self.mp4_path,
-            &self.output_path,
-            &self.output_cleanup_path,
-            &self.mp4_staging_path,
-            &self.mp4_staging_cleanup_path,
-            &self.mp4_staging_directory_path,
-            &self.mp4_staging_directory_cleanup_path,
-        ]
-        .into_iter()
-        .any(Option::is_some)
-    }
-
     /// Marks the row's background finalization state alongside the commit.
     pub fn with_finalization_state(
         mut self,
@@ -3027,44 +3012,6 @@ impl Database {
         // MKV path instead of generating a new, orphaning name.
         self.replace_session_finalization_recovery(recovery_path, &updated)?;
         Ok(updated)
-    }
-
-    /// Removes the recovery files `goes` names whose session has no row, and
-    /// says how many. One that can't be read stays.
-    pub fn discard_session_finalization_recoveries_without_row(
-        &self,
-        goes: impl Fn(&SessionFinalization) -> bool,
-    ) -> Result<usize> {
-        let directory = self.session_finalization_recovery_directory();
-        if !directory.try_exists()? {
-            return Ok(0);
-        }
-        let mut removed = 0;
-        for entry in std::fs::read_dir(&directory)? {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(left) = std::fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<SessionFinalization>(&bytes).ok())
-            else {
-                continue;
-            };
-            if !goes(&left) {
-                continue;
-            }
-            let has_row: bool = self.lock()?.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
-                params![left.session_id],
-                |row| row.get(0),
-            )?;
-            if !has_row {
-                self.clear_session_finalization_recovery(&path)?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
     }
 
     pub fn reconcile_session_finalization_recoveries(
@@ -17400,82 +17347,6 @@ mod tests {
         assert_eq!(session.duration_ms, Some(12_345));
         assert_eq!(session.mp4_path.as_deref(), Some("/tmp/videorc-test.mp4"));
         assert!(session.final_diagnostics.unwrap().recording_at_risk);
-    }
-
-    /// The file a check of 0.40.6 left on a slow Windows PC, 2026-12-31, with
-    /// the times of that check, beside files that must stay.
-    #[test]
-    fn only_a_performance_checks_own_recovery_file_goes_at_launch() {
-        let (_dir, database, database_path) = file_database();
-        let left = |session_id: &str, ended_at: &str| {
-            SessionFinalization::new(
-                session_id,
-                "failed",
-                Some(ended_at.to_string()),
-                None,
-                None,
-                &crate::diagnostics::starting_diagnostics(session_id, 0, "startup-failed"),
-            )
-            .unwrap()
-        };
-        let during = "2026-12-31T23:10:42.054+00:00";
-        let store = |left: &SessionFinalization| {
-            database
-                .persist_session_finalization_recovery(left)
-                .unwrap()
-        };
-        let checks = store(&left("check", during));
-
-        database
-            .create_session(&sample_session("in-library"))
-            .unwrap();
-        let mut completed = left("completed", during);
-        completed.status = "completed".to_string();
-        let mut stays = vec![
-            store(&left("in-library", during)),
-            store(&left("before", "2026-12-31T23:09:49.739+00:00")),
-            store(&left("after", "2026-12-31T23:12:22.894+00:00")),
-            store(&completed),
-        ];
-        let names: [fn(&mut SessionFinalization) -> &mut Option<String>; 7] = [
-            |left| &mut left.mp4_path,
-            |left| &mut left.output_path,
-            |left| &mut left.output_cleanup_path,
-            |left| &mut left.mp4_staging_path,
-            |left| &mut left.mp4_staging_cleanup_path,
-            |left| &mut left.mp4_staging_directory_path,
-            |left| &mut left.mp4_staging_directory_cleanup_path,
-        ];
-        for (index, name) in names.into_iter().enumerate() {
-            let mut recording = left(&format!("recording-{index}"), during);
-            *name(&mut recording) = Some("/tmp/recording".to_string());
-            stays.push(store(&recording));
-        }
-        let unreadable = checks.with_file_name("unreadable.json");
-        std::fs::write(&unreadable, b"{").unwrap();
-        stays.push(unreadable);
-
-        let discard = || crate::performance_check::discard_left_recovery_files(&database).unwrap();
-        assert_eq!(discard(), 0, "no check is stored: nothing tells it apart");
-        assert!(checks.is_file());
-
-        database
-            .save_setting(
-                "performance_check_result",
-                &serde_json::json!({
-                    "checkedAt": "2026-12-31T23:12:22.893069+00:00",
-                    "durationMs": 153_153,
-                }),
-            )
-            .unwrap();
-        assert_eq!(discard(), 1);
-        assert!(!checks.exists());
-        for path in &stays {
-            assert!(path.is_file(), "{}", path.display());
-        }
-
-        drop(database);
-        std::fs::remove_dir_all(database_path.parent().unwrap()).unwrap();
     }
 
     #[test]
