@@ -13959,16 +13959,18 @@ mod mix_tests {
         thread::JoinHandle<Vec<u8>>,
         tokio::sync::watch::Receiver<usize>,
     ) {
-        spawn_fifo_reader_with_stall(path, None)
+        spawn_fifo_reader_with_stall(path, None, Default::default())
     }
 
     /// A reader that, once it has read `stall.0` frames, stops draining the
     /// FIFO for `stall.1`: FFmpeg pausing its audio input while its video
-    /// input is late (plan 076). One that pauses for ever ([`Duration::MAX`])
-    /// leaves: FFmpeg with all the sound it needs.
+    /// input is late (plan 076). `goes_on` ends the pause early. One that
+    /// pauses for ever ([`Duration::MAX`]) leaves: FFmpeg with all the sound it
+    /// needs.
     fn spawn_fifo_reader_with_stall(
         path: PathBuf,
         mut stall: Option<(usize, Duration)>,
+        goes_on: Arc<AtomicBool>,
     ) -> (
         thread::JoinHandle<Vec<u8>>,
         tokio::sync::watch::Receiver<usize>,
@@ -14005,7 +14007,12 @@ mod mix_tests {
                         return bytes;
                     }
                     stall = None;
-                    thread::sleep(pause);
+                    let over = Instant::now() + pause;
+                    while !goes_on.load(Ordering::Acquire)
+                        && let Some(left) = over.checked_duration_since(Instant::now())
+                    {
+                        thread::sleep(left.min(Duration::from_millis(5)));
+                    }
                     last_data = Instant::now();
                 }
                 match file.read(&mut buffer) {
@@ -14380,6 +14387,8 @@ mod mix_tests {
         session: SessionAudio,
         reader: thread::JoinHandle<Vec<u8>>,
         progress: tokio::sync::watch::Receiver<usize>,
+        /// Ends the reader's pause early.
+        reader_goes_on: Arc<AtomicBool>,
         observation: Option<Arc<std::sync::Mutex<MixTestObservation>>>,
     }
     impl Bus {
@@ -14476,7 +14485,8 @@ mod mix_tests {
         let path =
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
-        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), None);
+        let (reader, progress) =
+            spawn_fifo_reader_with_stall(path.clone(), None, Default::default());
         let session = attach_prepared_with(
             Some(InitialAudioSource {
                 source: InitialInput::Owned { producer, count },
@@ -14494,6 +14504,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         }
     }
@@ -14537,7 +14548,9 @@ mod mix_tests {
         let path =
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
-        let (reader, progress) = spawn_fifo_reader_with_stall(path.clone(), reader_stall);
+        let reader_goes_on = Arc::new(AtomicBool::new(false));
+        let (reader, progress) =
+            spawn_fifo_reader_with_stall(path.clone(), reader_stall, reader_goes_on.clone());
         let fixture_gate = observation
             .as_ref()
             .and_then(|observation| observation.lock().unwrap().fixture_gate.clone());
@@ -14565,6 +14578,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on,
             observation,
         }
     }
@@ -16914,6 +16928,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         let system = bus.session.system_audio();
@@ -17300,6 +17315,7 @@ mod mix_tests {
             ),
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         bus.wait_for_frames(4_800).await;
@@ -18637,37 +18653,51 @@ mod mix_tests {
         }
     }
 
-    /// The output takes nothing for 350 ms, less than the mix keeps sound for it:
-    /// every file has every sample in its place. The queue holds a second past
-    /// the cursor, and the delay of these tests takes half of it: a mix that is
-    /// further behind than the rest loses the newest sound on macOS and Windows,
-    /// as it should.
+    /// The output takes nothing until the mix is 300 ms behind, less than it
+    /// keeps sound for: every file has every sample in its place. The queue holds
+    /// a second past the cursor, and the delay of these tests takes half of it: a
+    /// mix that is further behind than the rest loses the newest sound on macOS
+    /// and Windows, as it should.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_short_pause_of_the_output_loses_no_sound() {
         const PAUSES_AT: usize = 72_000;
         const END: usize = PAUSES_AT + 96_000;
+        const BEHIND: usize = 14_400;
         const ROOM: usize = MAX_BUFFERED_FRAMES as usize - SEPARATE_FILES_DELAY_FRAMES;
         for attempt in 1..=5 {
-            let pause = (PAUSES_AT, Duration::from_millis(350));
+            // The mix's own place ends the pause, not a time: a hosted Mac made
+            // half a second of a 350 ms sleep. The reader's place says too much,
+            // since a Mac's pipe takes another 170 ms from the mix.
+            let pause = (PAUSES_AT, Duration::from_secs(20));
             let run = SeparateFilesBus::start(480, pause).await;
-            // How far behind the mix was for certain, and how far it can have
-            // been between two looks.
+            // How far behind the mix was for certain in the pause, and how far it
+            // can have been between two looks.
             let (mut behind, mut at_most, mut before) = (0, 0, 0);
             loop {
-                let written = *run.bus.progress.borrow();
+                let read = *run.bus.progress.borrow();
                 let due = sample_at(run.epoch, Instant::now().max(run.epoch));
                 let due = due.saturating_sub(SEPARATE_FILES_DELAY_FRAMES);
-                behind = due.saturating_sub(written).max(behind);
+                let mixed = run.bus.session.status().sample_cursor as usize;
                 at_most = due.saturating_sub(before).max(at_most);
-                before = written;
-                if written >= END {
+                before = mixed;
+                if read >= PAUSES_AT && behind < BEHIND {
+                    behind = due.saturating_sub(mixed);
+                    if behind >= BEHIND {
+                        run.bus.reader_goes_on.store(true, Ordering::Release);
+                    }
+                }
+                if read >= END {
                     break;
                 }
-                assert!(due < 480_000, "only {written} written");
+                assert!(due < 480_000, "only {read} read, {behind} behind");
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             let files = run.stop_at(Instant::now());
-            if behind < 14_400 || (OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM) {
+            assert!(
+                behind >= BEHIND,
+                "the pause ended by itself, {behind} behind"
+            );
+            if OUTPUT_BACKLOG_FRAMES == 0 && at_most >= ROOM {
                 println!("attempt {attempt} shows nothing: {behind} to {at_most} behind");
                 continue;
             }
@@ -19202,6 +19232,7 @@ mod mix_tests {
             session,
             reader,
             progress,
+            reader_goes_on: Default::default(),
             observation: None,
         };
         bus.wait_for_frames(4_800).await;
