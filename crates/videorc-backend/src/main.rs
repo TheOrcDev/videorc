@@ -53,6 +53,8 @@ mod camera_cut;
 mod camera_effect_metal;
 mod camera_fixture;
 mod camera_low_light;
+#[cfg(any(target_os = "windows", test))]
+mod camera_packet_pipe;
 mod camera_pool;
 mod camera_sync;
 mod camera_sync_check;
