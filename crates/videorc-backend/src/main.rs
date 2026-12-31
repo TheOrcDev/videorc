@@ -811,6 +811,11 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
             status: PlatformAccountStatus::Connected,
         })?;
     }
+    match performance_check::discard_left_recovery_files(&database) {
+        Ok(0) => {}
+        Ok(count) => tracing::info!("Removed {count} recovery file(s) a performance check left"),
+        Err(error) => tracing::warn!("Could not look for a performance check's files: {error:#}"),
+    }
     match database.reconcile_session_finalization_recoveries() {
         Ok(summary) if summary.recovered > 0 || summary.pending > 0 => tracing::warn!(
             "Replayed {} recording finalization recovery record(s); {} remain pending: {:?}",

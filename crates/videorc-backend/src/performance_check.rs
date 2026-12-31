@@ -10,8 +10,10 @@
 //! This file holds the pure parts (ladder, scoring, recommendation). The
 //! runner that drives real sessions lives below them.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -25,6 +27,7 @@ use crate::protocol::{
     SessionPurpose, SourceSelection, StartSessionParams, VideoPreset, VideoSettings,
 };
 use crate::state::AppState;
+use crate::storage::Database;
 
 /// Frozen scoring budgets. The benchmark has no screen/camera capture cost, so
 /// "barely realtime" must fail: a real session on the same machine is heavier.
@@ -586,7 +589,14 @@ pub struct PerformanceCheckRuntime {
     /// Sessions of the user's between their start's first line and its
     /// answer ([`UserStart`]).
     user_starts: AtomicU32,
+    /// The test recordings of this app run, the newest last
+    /// ([`Self::made_session`]).
+    sessions: Mutex<VecDeque<String>>,
 }
+
+/// Far more than one check starts. What a cut-off start leaves behind ends
+/// long before that many came after it.
+const REMEMBERED_SESSIONS: usize = 64;
 
 /// A start of the user's is on its way: no check begins until it is dropped.
 /// Without it a check nobody asked for could begin after the start had made
@@ -720,6 +730,71 @@ impl PerformanceCheckRuntime {
     fn cancelled(&self) -> bool {
         self.phase.load(Ordering::Acquire) == CHECK_CANCELLED
     }
+
+    /// Whether a check of this app run started `session_id`, also after its
+    /// row is gone.
+    pub(crate) fn made_session(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.iter().any(|id| id == session_id)
+    }
+}
+
+/// `session_id` is a check's test recording: hidden from the Library, and
+/// never worth a recovery file ([`PerformanceCheckRuntime::made_session`]).
+pub(crate) fn adopt_session(state: &AppState, session_id: &str) -> Result<()> {
+    {
+        let mut sessions = state
+            .performance_check
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sessions.len() == REMEMBERED_SESSIONS {
+            sessions.pop_front();
+        }
+        sessions.push_back(session_id.to_string());
+    }
+    state.database.mark_session_performance_check(session_id)
+}
+
+/// Removes the recovery files that checks up to 0.40.6 left behind: a test
+/// recording whose cut-off start ended after its row was gone wrote one, and
+/// every launch tried it in vain. Nothing in the file says "check", so one
+/// goes only when all of this holds, and stays otherwise:
+///
+/// - It is a failed start that names no file, so no recording hangs on it.
+/// - Its Library row is gone, so it could never be applied.
+/// - It ended while the check whose result is stored ran. No recording of
+///   the user's runs then: one that wants to start ends the check, which
+///   then stores no result.
+pub fn discard_left_recovery_files(database: &Database) -> Result<usize> {
+    let Some(ran) = database
+        .load_setting::<serde_json::Value>(RESULT_SETTING_KEY)?
+        .as_ref()
+        .and_then(check_ran)
+    else {
+        return Ok(0);
+    };
+    database.discard_session_finalization_recoveries_without_row(|left| {
+        left.status == "failed"
+            && !left.names_a_file()
+            && left
+                .ended_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .is_some_and(|at| ran.contains(&at.to_utc()))
+    })
+}
+
+/// From when to when the check of a stored result ran.
+fn check_ran(
+    result: &serde_json::Value,
+) -> Option<std::ops::RangeInclusive<chrono::DateTime<chrono::Utc>>> {
+    let ended = chrono::DateTime::parse_from_rfc3339(result.get("checkedAt")?.as_str()?)
+        .ok()?
+        .to_utc();
+    let took = i64::try_from(result.get("durationMs")?.as_u64()?).ok()?;
+    let began = ended.checked_sub_signed(chrono::TimeDelta::try_milliseconds(took)?)?;
+    Some(began..=ended)
 }
 
 struct RunningGuard<'a>(&'a PerformanceCheckRuntime);
@@ -1937,6 +2012,37 @@ mod tests {
             "delivered-fps".to_string(),
         ];
         assert!(busy_failure(&both, pressure(27.0), None).is_some());
+    }
+
+    /// A start that was cut off may end after the check has taken its row
+    /// (a slow Windows PC, 2026-12-31).
+    #[test]
+    fn a_check_leaves_no_recovery_file_and_a_recording_still_does() {
+        let state = test_state();
+        let left_by = |session_id: &str| {
+            let failed = crate::storage::SessionFinalization::new(
+                session_id,
+                "failed",
+                Some(chrono::Utc::now().to_rfc3339()),
+                None,
+                None,
+                &crate::diagnostics::starting_diagnostics(session_id, 0, "startup-failed"),
+            )
+            .unwrap();
+            let mut left = None;
+            let stored =
+                crate::recording::persist_finalization_or_recovery(&state, &failed, &mut left);
+            (stored.is_ok(), left)
+        };
+        let check = uuid::Uuid::new_v4().to_string();
+        adopt_session(&state, &check).unwrap();
+        assert_eq!(left_by(&check), (true, None));
+
+        let recording = uuid::Uuid::new_v4().to_string();
+        let (stored, left) = left_by(&recording);
+        let left = left.expect("a recording's recovery file");
+        assert!(!stored && left.is_file());
+        std::fs::remove_file(left).unwrap();
     }
 
     fn test_state() -> AppState {
