@@ -25,6 +25,8 @@ const ENTRIES_BEFORE_THANKS_RULE = new Set([
   '0.12.0-alpha.1',
   '0.13.0-alpha.1',
   '0.14.0-alpha.1',
+  '0.30.0-alpha.1',
+  '0.30.0-beta.1',
   '0.40.6-beta.1'
 ])
 const PUBLISHED_ENTRY_KEYS = new Set([
@@ -130,6 +132,14 @@ export function parseChangelogEntry(markdown, { filename }) {
   return { version, date, channel, platforms, title, summary, highlights, body: trimmedBody }
 }
 
+// A name ends its sentence or goes on with "for": "Thanks to Pete.", "Thanks
+// Pete Smith for the fix". A small-letter name counts only after a "Thanks"
+// that starts a sentence: "smoother thanks to caching." is no thank-you.
+const UNLINKED_THANKS = [
+  /\b(?:[Tt]hanks(?: to)?|[Tt]hank you(?: to)?),? [*_]*[A-Z][\w-]*(?: [A-Z][\w-]*)?[*_]*(?:[.!]|,? for\b|$)/,
+  /\b(?:Thanks(?: to)?|Thank you(?: to)?),? (?!(?:all|again|everybody|everyone|for|to|you)\b)[*_]*[a-z\d][\w-]*[*_]*(?:[.!]|,? for\b|$)/
+]
+
 // The website links "@githubname" in a thank-you: after "Thanks", "Thanks to"
 // or "Thank you", and anywhere under a "Thank you" heading. This finds the
 // thank-yous it could not link: "Thanks to Pete for the fix." and a bullet or
@@ -147,9 +157,7 @@ export function thanksWithoutGithubName(text) {
     }
     const unnamed = inSection
       ? !/(?<![\w.])@[a-z\d]/i.test(line)
-      : /\b[Tt]hank(?:s(?: to)?|\s+you(?: to)?),? [*_]*(?:[A-Z][\w-]*)(?: [A-Z][\w-]*)?[*_]*(?:[.!]|,? for\b|$)/.test(
-          line
-        )
+      : UNLINKED_THANKS.some((pattern) => pattern.test(line))
     if (unnamed) found.push(line)
   }
   return found

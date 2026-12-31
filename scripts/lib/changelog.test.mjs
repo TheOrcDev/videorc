@@ -52,7 +52,7 @@ describe('thank-yous', () => {
       '- Long sessions run smoother thanks to runtime performance work.',
       '- **Thank in chat** mentions their handle.',
       '- Thanks to Windows Graphics Capture, the screen costs less.',
-      'Thanks for the reports.'
+      'Thanks for the reports. Thanks to everyone for testing. Thank you all!'
     ]) {
       assert.deepEqual(thanksWithoutGithubName(text), [], text)
     }
@@ -63,6 +63,7 @@ describe('thank-yous', () => {
       'Stop no longer fails. Thanks to Pete for the fix.',
       'Stop no longer fails. Thanks\nto Pete Smith.',
       'Stop no longer fails. Thanks Pete!',
+      'The rest keep going. Thanks to franky47. (#1411)',
       '## Thank you\n\n- **petercr** found it.'
     ]) {
       assert.equal(thanksWithoutGithubName(text).length, 1, text)
