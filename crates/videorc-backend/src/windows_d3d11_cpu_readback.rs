@@ -344,13 +344,15 @@ impl CopyPace {
     /// A frame composed at `now` was copied. The schedule holds through a
     /// wobble, and moves an eighth of the way to the frame: one that began
     /// on a late frame would otherwise keep every later frame at the edge of
-    /// `COPY_EARLY`, taking some and not others. A copy later than half an
-    /// interval starts it again from there, so copies missed in a stall are
-    /// never made up.
+    /// `COPY_EARLY`, taking some and not others. It also holds when one frame
+    /// of a source a little above the Preview's rate came too early and the
+    /// next is most of an interval late: starting again there cost a 32 fps
+    /// source every fifth frame. A copy a whole interval late starts it again,
+    /// so copies missed in a stall are never made up.
     fn copied(&mut self, now: Instant) {
         let from = match self.next {
             Some(next) if now < next => next - (next - now) / 8,
-            Some(next) if now - next < READBACK_INTERVAL / 2 => next + (now - next) / 8,
+            Some(next) if now - next < READBACK_INTERVAL => next + (now - next) / 8,
             _ => now,
         };
         self.next = Some(from + READBACK_INTERVAL);
@@ -1091,13 +1093,15 @@ mod tests {
     }
 
     /// However fast the source is, the copies stay at the Preview's rate
-    /// (give or take what an early copy moves the schedule).
+    /// (give or take what an early copy moves the schedule). A rate between
+    /// 30 and 60 fps, which a custom profile can have, is no exception: 33 fps
+    /// once gave 25 copies a second.
     #[test]
     fn a_faster_source_is_copied_at_the_previews_rate() {
-        for fps in [31, 50, 59, 60, 90, 120, 144, 1_000] {
+        for fps in (31..=60).chain([90, 120, 144, 1_000]) {
             let copies = copies_in_trace((0..fps * 60).map(|i| steady_us(fps, i)));
             assert!(
-                copies.len() <= 1_845,
+                (1_740..=1_845).contains(&copies.len()),
                 "{fps} fps gave {} copies in 60 s",
                 copies.len()
             );
