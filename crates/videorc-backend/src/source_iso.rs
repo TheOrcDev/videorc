@@ -1977,8 +1977,8 @@ async fn supervise_role(
                 &writer.name,
                 in_file,
                 fps,
-                boundary,
-                stop_at.get().copied(),
+                epoch.without_sleeps(boundary).unwrap_or(boundary),
+                stop_at.get().and_then(|stop| epoch.without_sleeps(*stop)),
                 !stop.load(std::sync::atomic::Ordering::Acquire),
             );
             ended_at = Some(boundary);
@@ -2069,6 +2069,9 @@ async fn supervise_role(
     let failure_reported = failure.is_some();
     #[cfg(test)]
     test_trace_teardown(session_id, writer.file, "boundary-observed");
+    // Where a file ends is compared with Stop as the file has it: a sleep that
+    // was cut is not missing from it.
+    let stop_in_file = || epoch.without_sleeps(*stop_at.get()?);
     // A sleep that no writer of this take has noticed yet is cut as well.
     epoch.look(Instant::now());
     let elapsed = epoch.file_time(ended_at.unwrap_or_else(Instant::now));
@@ -2166,9 +2169,9 @@ async fn supervise_role(
             // A file whose source was turned off keeps that reason, and one the
             // user heard about is not named twice.
             if matches!(early_end, None | Some(SourceIsoEarlyEnd::JustBeforeStop))
-                && let Some(end) = epoch.instant_at(elapsed)
+                && let Some(origin) = epoch.get().copied()
             {
-                let stop = stop_at.get().copied();
+                let (end, stop) = (origin + elapsed, stop_in_file());
                 let name = &writer.name;
                 let early =
                     report_early_end(state, session_id, name, frames, fps, end, stop, false);
@@ -2253,10 +2256,10 @@ async fn supervise_role(
             failure = Some(SOUND_NEVER_CAME.into());
         } else if missing.frames() > 0
             && matches!(early_end, None | Some(SourceIsoEarlyEnd::JustBeforeStop))
-            && let sound = elapsed.saturating_sub(Duration::from_millis(missing.frames() / 48))
-            && let Some(end) = epoch.instant_at(sound)
+            && let Some(origin) = epoch.get().copied()
         {
-            let stop = stop_at.get().copied();
+            let sound = elapsed.saturating_sub(Duration::from_millis(missing.frames() / 48));
+            let (end, stop) = (origin + sound, stop_in_file());
             // Up to half a second nobody hears, so the log above is enough.
             if shed_or_just_before_stop(end, stop) == SourceIsoEarlyEnd::Shed {
                 let frames = (sound.as_millis() as u64 * u64::from(fps) / 1_000).max(1);
@@ -3719,7 +3722,20 @@ echo "videorc-iso-in=0" >&2"#;
         let end = source_iso_short_end(Some(619 * 30), 30, start, at(620)).unwrap();
         let (frames, elapsed) = source_iso_file_end(&epoch, 30, end).unwrap();
         assert_eq!((frames, elapsed), (19 * 30, Duration::from_secs(19)));
-        assert_eq!(epoch.instant_at(elapsed), Some(at(619)));
+        // Its last picture is from just before waking up, and Stop came right
+        // after: that is no file that ended early.
+        let stop = at(610) + Duration::from_millis(200);
+        let last = at(610) - Duration::from_millis(10);
+        let (end, stop) = (epoch.without_sleeps(last), epoch.without_sleeps(stop));
+        assert_eq!(
+            shed_or_just_before_stop(end.unwrap(), stop),
+            SourceIsoEarlyEnd::JustBeforeStop
+        );
+        // One that ended a whole second before Stop did.
+        assert_eq!(
+            shed_or_just_before_stop(start + elapsed, epoch.without_sleeps(at(620))),
+            SourceIsoEarlyEnd::Shed
+        );
         // Without a sleep nothing changes.
         let awake = SessionEpoch::new();
         awake.set(start).unwrap();

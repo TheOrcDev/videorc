@@ -126,16 +126,10 @@ impl SessionEpoch {
         Some(at.saturating_duration_since(start).saturating_sub(cut))
     }
 
-    /// The instant that is `file_time` into the take's files, the other way
-    /// round from [`Self::file_time`].
-    pub(crate) fn instant_at(&self, file_time: Duration) -> Option<Instant> {
-        let mut at = *self.at.get()? + file_time;
-        for cut in &self.sleeps().cuts {
-            if at > cut.from {
-                at += cut.slept;
-            }
-        }
-        Some(at)
+    /// `at` as it would be had the computer not slept: two of these are as far
+    /// apart as what they stand for is in the take's files.
+    pub(crate) fn without_sleeps(&self, at: Instant) -> Option<Instant> {
+        Some(*self.at.get()? + self.file_time(at)?)
     }
 
     fn sleeps(&self) -> MutexGuard<'_, Sleeps> {
@@ -283,7 +277,7 @@ mod tests {
         let start = Instant::now();
         let epoch = Arc::new(SessionEpoch::new());
         assert_eq!(epoch.file_time(start), None);
-        assert_eq!(epoch.instant_at(secs(1)), None);
+        assert_eq!(epoch.without_sleeps(start), None);
         epoch.set(start).unwrap();
         epoch.join_picture();
         for at in [0, 10, 610, 620, 1_020, 1_030] {
@@ -293,7 +287,8 @@ mod tests {
         // 1,020 seconds.
         for (at, file) in [(5, 5), (10, 10), (615, 15), (620, 20), (1_025, 25)] {
             assert_eq!(epoch.file_time(start + secs(at)), Some(secs(file)));
-            assert_eq!(epoch.instant_at(secs(file)), Some(start + secs(at)));
+            let awake = epoch.without_sleeps(start + secs(at));
+            assert_eq!(awake, Some(start + secs(file)));
         }
         // Nothing of a sleep is in the file.
         assert_eq!(epoch.file_time(start + secs(300)), Some(secs(10)));
