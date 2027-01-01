@@ -10,8 +10,10 @@
 //! This file holds the pure parts (ladder, scoring, recommendation). The
 //! runner that drives real sessions lives below them.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -586,7 +588,14 @@ pub struct PerformanceCheckRuntime {
     /// Sessions of the user's between their start's first line and its
     /// answer ([`UserStart`]).
     user_starts: AtomicU32,
+    /// The test recordings of this app run, the newest last
+    /// ([`Self::made_session`]).
+    sessions: Mutex<VecDeque<String>>,
 }
+
+/// Far more than one check starts. What a cut-off start leaves behind ends
+/// long before that many came after it.
+const REMEMBERED_SESSIONS: usize = 64;
 
 /// A start of the user's is on its way: no check begins until it is dropped.
 /// Without it a check nobody asked for could begin after the start had made
@@ -720,6 +729,30 @@ impl PerformanceCheckRuntime {
     fn cancelled(&self) -> bool {
         self.phase.load(Ordering::Acquire) == CHECK_CANCELLED
     }
+
+    /// Whether a check of this app run started `session_id`, also after its
+    /// row is gone.
+    pub(crate) fn made_session(&self, session_id: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.iter().any(|id| id == session_id)
+    }
+}
+
+/// `session_id` is a check's test recording: hidden from the Library, and
+/// never worth a recovery file ([`PerformanceCheckRuntime::made_session`]).
+pub(crate) fn adopt_session(state: &AppState, session_id: &str) -> Result<()> {
+    {
+        let mut sessions = state
+            .performance_check
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if sessions.len() == REMEMBERED_SESSIONS {
+            sessions.pop_front();
+        }
+        sessions.push_back(session_id.to_string());
+    }
+    state.database.mark_session_performance_check(session_id)
 }
 
 struct RunningGuard<'a>(&'a PerformanceCheckRuntime);
@@ -1937,6 +1970,60 @@ mod tests {
             "delivered-fps".to_string(),
         ];
         assert!(busy_failure(&both, pressure(27.0), None).is_some());
+    }
+
+    /// A start that was cut off may end after the check has taken its row
+    /// (a slow Windows PC, 2026-12-31). The check's session comes from the
+    /// real start: captions without a microphone refuse it once its row is
+    /// written and before any capture runs.
+    #[tokio::test]
+    async fn a_check_leaves_no_recovery_file_and_a_recording_still_does() {
+        let state = test_state();
+        let left_by = |session_id: &str| {
+            let failed = crate::storage::SessionFinalization::new(
+                session_id,
+                "failed",
+                Some(chrono::Utc::now().to_rfc3339()),
+                None,
+                None,
+                &crate::diagnostics::starting_diagnostics(session_id, 0, "startup-failed"),
+            )
+            .unwrap();
+            let mut left = None;
+            let stored =
+                crate::recording::persist_finalization_or_recovery(&state, &failed, &mut left);
+            (stored.is_ok(), left)
+        };
+        let directory =
+            std::env::temp_dir().join(format!("videorc-check-start-{}", uuid::Uuid::new_v4()));
+        let video = ladder_under_ceiling(1280, 720, 30).remove(0);
+        let mut params = benchmark_session_params(&video, &directory);
+        params.captions = Some(crate::protocol::CaptionsSessionParams {
+            enabled: true,
+            ..Default::default()
+        });
+        let refused = tokio::time::timeout(
+            // Windows asks the graphics driver for its encoder first.
+            Duration::from_secs(60),
+            crate::recording::start_session(state.clone(), params),
+        )
+        .await
+        .expect("refused before any capture runs")
+        .expect_err("captions without a microphone");
+        let _ = std::fs::remove_dir(&directory);
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("Live captions require"), "{refused}");
+        let started = state.performance_check.sessions.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "the start named its session");
+        let rows = state.database.take_performance_check_sessions().unwrap();
+        assert_eq!(rows.len(), 1, "and hid its row");
+        assert_eq!(left_by(&started[0]), (false, None));
+
+        let recording = uuid::Uuid::new_v4().to_string();
+        let (stored, left) = left_by(&recording);
+        let left = left.expect("a recording's recovery file");
+        assert!(!stored && left.is_file());
+        std::fs::remove_file(left).unwrap();
     }
 
     fn test_state() -> AppState {
