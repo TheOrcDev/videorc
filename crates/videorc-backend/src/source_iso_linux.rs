@@ -41,6 +41,7 @@ use crate::recording::{
     FfmpegH264Platform, ResolvedFfmpegH264Encoder, append_h264_device_args,
     append_h264_encoding_args_for_platform, bridge_ffmpeg_base_args,
 };
+use crate::session_epoch::SessionEpoch;
 use crate::source_iso::{RecordingRole, SourceIsoFile, append_iso_audio_output_args};
 
 type Picture = FrameHandle<CompositorPixelFormat, CompositorFrameExportHandle>;
@@ -89,7 +90,7 @@ pub(crate) struct MainRecording {
 /// One take's separate files, in the order their encoders open.
 pub(crate) struct LinuxFiles {
     fps: u32,
-    epoch: Arc<OnceLock<Instant>>,
+    epoch: Arc<SessionEpoch>,
     main: OnceLock<MainRecording>,
     files: Vec<Arc<FileState>>,
     batches: Arc<SourceIsoBatchStore>,
@@ -191,7 +192,7 @@ impl LinuxFiles {
     pub fn new(
         files: impl Iterator<Item = SourceIsoFile>,
         fps: u32,
-        epoch: Arc<OnceLock<Instant>>,
+        epoch: Arc<SessionEpoch>,
         batches: Arc<SourceIsoBatchStore>,
     ) -> Arc<Self> {
         let files: Vec<_> = files.map(|file| Arc::new(FileState::new(file))).collect();

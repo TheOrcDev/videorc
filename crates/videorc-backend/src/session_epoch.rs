@@ -68,12 +68,14 @@ impl SessionEpoch {
     }
 
     /// A picture writer that leaves out every cut ([`PictureCuts`]) joined.
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn join_picture(&self) {
         self.sleeps().picture_cuts = true;
     }
 
     /// A picture writer joined whose pictures keep the clock's time: FFmpeg
     /// fills its gaps, so cutting the sound would part the two.
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn keep_sleeps(&self) {
         self.sleeps().picture_keeps = true;
     }

@@ -14,7 +14,7 @@ const STILL: u8 = 255;
 struct Take {
     files: Arc<LinuxFiles>,
     stores: Vec<CompositorFrameStore>,
-    epoch: Arc<OnceLock<Instant>>,
+    epoch: Arc<SessionEpoch>,
     missed: Arc<AtomicU64>,
     main_encodes: Arc<AtomicBool>,
     hidden: Arc<AtomicBool>,
@@ -34,7 +34,7 @@ impl Take {
         let directory =
             std::env::temp_dir().join(format!("videorc-iso-linux-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&directory).unwrap();
-        let epoch = Arc::new(OnceLock::new());
+        let epoch = Arc::new(SessionEpoch::new());
         let mut files = LinuxFiles::new(
             std::iter::once(RecordingRole::Screen.into())
                 .chain((0..cameras).map(SourceIsoFile::camera)),
