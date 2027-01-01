@@ -2003,7 +2003,8 @@ mod tests {
             ..Default::default()
         });
         let refused = tokio::time::timeout(
-            Duration::from_secs(20),
+            // Windows asks the graphics driver for its encoder first.
+            Duration::from_secs(60),
             crate::recording::start_session(state.clone(), params),
         )
         .await
