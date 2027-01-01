@@ -1275,6 +1275,10 @@ pub(crate) struct FfmpegProgressBeacon {
     /// from `-stats_enc_post` lines (Linux stream legs, see
     /// `encoded_video_packet_stats_args`). Zero where nothing prints them.
     encoded_video_bytes: Arc<AtomicU64>,
+    /// FFmpeg has encoded a picture (Windows' raw path, see
+    /// `encoded_picture_stats_args`). Keeps the word for the start that waits
+    /// for it, however early it comes.
+    picture_encoded: Arc<tokio::sync::Notify>,
     /// Which FFmpeg outputs were announced and which have closed (issue
     /// #1623), read by the stop ladder.
     outputs: Arc<StdMutex<FfmpegOutputLedger>>,
@@ -1304,6 +1308,11 @@ impl FfmpegProgressBeacon {
 
     fn add_encoded_video_bytes(&self, bytes: u64) {
         self.encoded_video_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Ends once FFmpeg has encoded a picture; never where it prints none.
+    async fn picture_encoded(&self) {
+        self.picture_encoded.notified().await;
     }
 
     fn encoded_video_bytes(&self) -> u64 {
@@ -1787,6 +1796,10 @@ async fn relay_ffmpeg_stderr_teed<R>(
                     progress.add_encoded_video_bytes(bytes);
                     continue;
                 }
+                if raw_line.starts_with(ENCODED_PICTURE_STAT_PREFIX) {
+                    progress.picture_encoded.notify_one();
+                    continue;
+                }
                 if let Some(tee) = tee.as_ref() {
                     tee.offer(&raw_line);
                 }
@@ -1860,13 +1873,13 @@ async fn relay_ffmpeg_stderr_teed<R>(
 fn spawn_ffmpeg_output_startup_watchdog(
     state: AppState,
     session_id: String,
-    receiver: oneshot::Receiver<std::result::Result<(), String>>,
+    mut receiver: oneshot::Receiver<std::result::Result<(), String>>,
     started_at: Instant,
     deadline: Duration,
     pid: u32,
 ) {
     tokio::spawn(async move {
-        match wait_for_ffmpeg_output_startup(receiver, started_at, deadline).await {
+        match wait_for_ffmpeg_output_startup(&mut receiver, started_at, deadline).await {
             Ok(()) => {
                 let _ = emit_session_log(
                     &state,
@@ -1953,8 +1966,9 @@ const fn compositor_consumer_arms_in_place(consumer: CompositorFrameConsumer) ->
 /// software first frame is already paid; waiting on top for the first progress
 /// report cost ~650 ms of every Windows Record.
 /// For all of them the proof becomes a watchdog that fails the session if
-/// FFmpeg never reports progress. Windows' raw pipe keeps the synchronous
-/// proof: it is ready before FFmpeg has read a frame.
+/// FFmpeg never reports progress. Windows' raw pipe holds several frames and is
+/// ready before FFmpeg has read one, so there the start waits for FFmpeg's word
+/// that it encoded the first ([`ffmpeg_output_started`]).
 const fn defers_ffmpeg_output_startup_proof(output: EncoderBridgeVideoOutput) -> bool {
     match output {
         EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
@@ -1979,10 +1993,38 @@ const fn start_waits_for_slow_ffmpeg(
     windows && !separate_files && !replay_only && !performance_check
 }
 
+/// What let a start show `Recording`.
+#[derive(Debug, PartialEq, Eq)]
+enum FfmpegOutputStarted {
+    /// The first progress report with media in it.
+    Progress,
+    /// The first encoded picture: FFmpeg opens every input before it encodes,
+    /// so it has read that picture and runs. Its first report is up to one
+    /// `-stats_period` away and is left to the watchdog.
+    Picture,
+}
+
+/// Waits for the first of FFmpeg's two words. A failure FFmpeg reported wins
+/// over a picture it encoded before.
+async fn ffmpeg_output_started(
+    receiver: &mut oneshot::Receiver<std::result::Result<(), String>>,
+    progress: &FfmpegProgressBeacon,
+    started_at: Instant,
+    deadline: Duration,
+) -> Result<FfmpegOutputStarted> {
+    tokio::select! {
+        biased;
+        result = wait_for_ffmpeg_output_startup(receiver, started_at, deadline) => {
+            result.map(|()| FfmpegOutputStarted::Progress)
+        }
+        () = progress.picture_encoded() => Ok(FfmpegOutputStarted::Picture),
+    }
+}
+
 /// `deadline` is absolute from `started_at` (the process spawn); see
 /// [`ffmpeg_output_startup_deadline`] for its value per input topology.
 async fn wait_for_ffmpeg_output_startup(
-    mut receiver: oneshot::Receiver<std::result::Result<(), String>>,
+    receiver: &mut oneshot::Receiver<std::result::Result<(), String>>,
     started_at: Instant,
     deadline: Duration,
 ) -> Result<()> {
@@ -5001,8 +5043,11 @@ async fn suspend_preview_compositor_then_reset_session_diagnostics(
 
 pub async fn start_session(state: AppState, params: StartSessionParams) -> Result<RecordingStatus> {
     let performance_check = params.purpose.is_performance_check();
+    // The user's Record always wins over a background benchmark, and none
+    // begins until this start has answered.
+    let _user_start =
+        (!performance_check).then(|| crate::performance_check::UserStart::new(&state));
     if !performance_check {
-        // The user's Record always wins over a background benchmark.
         crate::performance_check::yield_to_capture(&state).await;
     }
     // Latency timeline (instant-record plan): marks are first-wins and the
@@ -5280,6 +5325,68 @@ fn requested_session_scene(params: &StartSessionParams) -> Scene {
     })
 }
 
+/// A start whose scene has no source at all, though its capture config selects
+/// a screen or a camera the layout shows, gets the capture config's sources;
+/// the background and the rest of the scene stay as sent. Returns whether it
+/// did.
+///
+/// The app sends its copy of the committed scene. Just after the backend
+/// started that is the default scene, which has no source, and the reload the
+/// app asks for is refused while a live background's picture is still being
+/// registered. The Clips buffer then ran with only the background, and as
+/// long as it ran it also refused the reload before Record: the take had no
+/// screen. A streamer's scene never has an empty source list: a source turned
+/// off stays in it, without a device or hidden.
+fn restore_selected_sources(params: &mut StartSessionParams) -> bool {
+    let Some(scene) = params
+        .scene
+        .as_ref()
+        .filter(|scene| scene.sources.is_empty())
+    else {
+        return false;
+    };
+    let configured = scene_from_capture_config(SceneConfigParams {
+        transition_ms: None,
+        sources: params.sources.clone(),
+        layout: params.layout.clone(),
+        video: Some(params.output.video.clone()),
+        background: scene.background.clone(),
+        protected_overlay_window_ids: Vec::new(),
+    });
+    let selected = configured.sources.iter().any(|source| {
+        source.kind == SceneSourceKind::TestPattern
+            || source.device_id.as_deref().is_some_and(|id| !id.is_empty())
+    });
+    if let Some(scene) = params.scene.as_mut().filter(|_| selected) {
+        scene.sources = configured.sources;
+    }
+    selected
+}
+
+/// The cameras this start may show, in its sources, layouts and scenes. An
+/// empty scene gets its sources in between: after a camera that may not run
+/// has left the selection, so the scene keeps no black box for it, and with
+/// the names the running cameras go by.
+async fn settle_session_sources(state: &AppState, params: &mut StartSessionParams) {
+    let renamed =
+        crate::camera_pool::keep_running_cameras(state, &mut params.sources, &params.layout).await;
+    renamed.in_layout(&mut params.layout);
+    if restore_selected_sources(params) {
+        tracing::warn!(
+            "[session-start] the app's scene had no source; the session uses the selected screen and camera"
+        );
+    }
+    if let Some(scene) = params.scene.as_mut() {
+        renamed.in_scene(scene);
+    }
+    if let Some(simulcast) = params.simulcast.as_mut() {
+        renamed.in_layout(&mut simulcast.layout);
+        if let Some(scene) = simulcast.scene.as_mut() {
+            renamed.in_scene(scene);
+        }
+    }
+}
+
 /// Plan 181: a buffer-only session composes exactly like a record-only
 /// session (same bridge, encoder posture, overlay plan) and writes no file;
 /// the replay ring is its only output. The request shape is kept in the
@@ -5306,18 +5413,7 @@ async fn start_session_with_timeline(
     starting_compositor: &mut StartingSessionCompositor,
 ) -> Result<RecordingStatus> {
     let replay_only = normalize_replay_only_params(&mut params);
-    let renamed =
-        crate::camera_pool::keep_running_cameras(&state, &mut params.sources, &params.layout).await;
-    renamed.in_layout(&mut params.layout);
-    if let Some(scene) = params.scene.as_mut() {
-        renamed.in_scene(scene);
-    }
-    if let Some(simulcast) = params.simulcast.as_mut() {
-        renamed.in_layout(&mut simulcast.layout);
-        if let Some(scene) = simulcast.scene.as_mut() {
-            renamed.in_scene(scene);
-        }
-    }
+    settle_session_sources(&state, &mut params).await;
     // The app's word about this session's camera, noted once, as it arrives.
     // The start takes seconds and opens the camera again on its way: what the
     // app says meanwhile stays. A performance check records nobody's camera.
@@ -5644,7 +5740,7 @@ async fn start_session_with_timeline(
         if params.purpose.is_performance_check() {
             // Benchmark rows never reach the Library and must not replace the
             // user's remembered capture; the performance check deletes them.
-            state.database.mark_session_performance_check(&session_id)?;
+            crate::performance_check::adopt_session(&state, &session_id)?;
         } else {
             // `params` holds each destination's key from the secret store
             // (hydrated above); the saved copy holds none.
@@ -8662,13 +8758,18 @@ async fn start_session_with_timeline(
             deferred_ffmpeg_output_startup = Some(receiver);
             Ok(())
         }
-        Some(receiver) => {
-            wait_for_ffmpeg_output_startup(
-                receiver,
+        Some(mut receiver) => {
+            let started = ffmpeg_output_started(
+                &mut receiver,
+                &ffmpeg_progress,
                 ffmpeg_output_startup_started_at,
                 ffmpeg_output_startup_deadline(capture.microphone.as_ref()),
             )
-            .await
+            .await;
+            if matches!(started, Ok(FfmpegOutputStarted::Picture)) {
+                deferred_ffmpeg_output_startup = Some(receiver);
+            }
+            started.map(|_| ())
         }
         None => Ok(()),
     };
@@ -13163,6 +13264,21 @@ fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: 
     );
 }
 
+/// W424: the take ended with sound missing. The notice gets the whole amount,
+/// and the Library keeps it with the take.
+fn finish_sound_missing(state: &AppState, session_id: &str, missing_ms: u64, message: &str) {
+    if let Err(error) = state
+        .database
+        .set_session_sound_missing(session_id, missing_ms)
+    {
+        state.emit_log(
+            "warn",
+            format!("Could not keep how much sound is missing from session {session_id}: {error}"),
+        );
+    }
+    emit_sound_missing_health_event(state, session_id, message);
+}
+
 /// `None` for a session nobody keeps: Clips alone, or the performance check.
 fn sound_missing_message(
     active: &ActiveRecording,
@@ -13769,6 +13885,18 @@ fn persist_finalization_or_recovery_with_fault(
     if crate::replay_buffer::is_rowless_session(state, &finalization.session_id) {
         return Ok(());
     }
+    // A performance check removes its rows and files itself. One whose start
+    // was cut off may end after that: a recovery file for it would be tried
+    // in vain at every launch.
+    if state
+        .performance_check
+        .made_session(&finalization.session_id)
+    {
+        return state
+            .database
+            .finalize_session_with_diagnostics(finalization)
+            .map_err(|error| format!("A performance check's session was not stored: {error:#}"));
+    }
     // A pre-existing record may still own a partial or published MP4 while the
     // live terminal path falls back to the MKV. In that case it remains the
     // single authority: replacing or clearing it with a staging-less fallback
@@ -14042,9 +14170,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
-                    unreported_sound_missing: observation
+                    sound_missing: observation
                         .sound_missing_ms
-                        .and_then(|ms| sound_missing_message(active, ms, true)),
+                        .and_then(|ms| Some((ms, sound_missing_message(active, ms, true)?))),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14430,8 +14558,8 @@ async fn monitor_session(
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
         }
-        if let Some(message) = &native_audio_stats.unreported_sound_missing {
-            emit_sound_missing_health_event(&state, &session_id, message);
+        if let Some((missing_ms, message)) = &native_audio_stats.sound_missing {
+            finish_sound_missing(&state, &session_id, *missing_ms, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -17001,8 +17129,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
-    /// What the take's missing sound came to, when the sampler last said less.
-    unreported_sound_missing: Option<String>,
+    /// What the take's missing sound came to, in ms and in words.
+    sound_missing: Option<(u64, String)>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -26143,6 +26271,10 @@ fn bridge_compositor_ffmpeg_args_with_encoder_and_replay(
                     encoder.platform,
                     video_output,
                     !stream_targets.is_empty(),
+                ));
+                args.extend(encoded_picture_stats_args(
+                    encoder.platform,
+                    performance_check,
                 ));
             }
             EncoderBridgeVideoOutput::VideoToolboxH264AnnexB
@@ -35484,6 +35616,30 @@ fn encoded_video_packet_stats_args(
     ]
 }
 
+/// What a line starts with that says FFmpeg encoded a picture.
+const ENCODED_PICTURE_STAT_PREFIX: &str = "videorc_picture_encoded=";
+
+/// The output options that make FFmpeg say on stderr that it encoded a
+/// picture. Windows with the software encoder only: its raw pipe takes the first pictures before
+/// FFmpeg has read one, and the first progress report comes a fixed half
+/// second later. Apart from [`encoded_video_packet_stats_args`], so no
+/// stream diagnostics count these. A performance check keeps the later word:
+/// its measuring starts that long after `Recording`.
+fn encoded_picture_stats_args(
+    platform: FfmpegH264Platform,
+    performance_check: bool,
+) -> Vec<String> {
+    if platform != FfmpegH264Platform::WindowsSoftware || performance_check {
+        return Vec::new();
+    }
+    vec![
+        "-stats_enc_post:v:0".to_string(),
+        "pipe:2".to_string(),
+        "-stats_enc_post_fmt:v:0".to_string(),
+        format!("{ENCODED_PICTURE_STAT_PREFIX}{{n}}"),
+    ]
+}
+
 fn parse_encoded_video_packet_bytes(line: &str) -> Option<u64> {
     line.trim()
         .strip_prefix(ENCODED_VIDEO_PACKET_STAT_PREFIX)?
@@ -35768,6 +35924,34 @@ mod tests {
         // FFmpeg's own graph names no first picture.
         let legacy = running_clock(false, pressed_at, None);
         assert!(legacy > pressed_at + chrono::Duration::seconds(9));
+    }
+
+    /// W424: the end of a take leaves the whole amount, in the notice and in the
+    /// Library. A take that kept its sound has none.
+    #[tokio::test]
+    async fn a_finished_take_keeps_how_much_sound_is_missing() {
+        let state = test_state();
+        for id in ["lost", "whole"] {
+            state.database.ensure_fake_live_chat_session(id).unwrap();
+        }
+        finish_sound_missing(&state, "lost", 3_200, "The whole amount.");
+
+        let page = state.database.list_session_items_page(None, 10).unwrap();
+        let missing = |id: &str| {
+            let item = page.items.iter().find(|item| item.id == id).unwrap();
+            item.sound_missing_ms
+        };
+        assert_eq!(missing("lost"), Some(3_200));
+        assert_eq!(missing("whole"), None);
+        let said: Vec<_> = state
+            .database
+            .list_health_events("lost")
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.code == SOUND_MISSING_CODE)
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(said, ["The whole amount."]);
     }
 
     /// Clips alone and the performance check keep no take to warn about.
@@ -36818,7 +37002,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
-            unreported_sound_missing: None,
+            sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
@@ -51548,6 +51732,109 @@ mod tests {
     }
 
     #[test]
+    fn a_start_with_an_empty_scene_gets_the_selected_sources() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = Some("screen:one".into());
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:one".into());
+        params.sources.test_pattern = false;
+        params.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
+        params.layout.layout_preset = LayoutPreset::ScreenCamera;
+        let configured = requested_session_scene(&params);
+        assert_eq!(configured.sources.len(), 2);
+        let background: EffectiveSceneBackground = serde_json::from_value(serde_json::json!({
+            "assetId": "live-side-rays",
+            "managedAssetPath": "/managed/side-rays.png",
+            "fit": "fill",
+            "scale": 100.0,
+            "offsetX": 0.0,
+            "offsetY": 0.0,
+            "blurPx": 0.0,
+            "dimPercent": 0.0,
+            "saturationPercent": 100.0,
+            "vignettePercent": 0.0,
+            "visibilityPercent": 20.0,
+        }))
+        .expect("a background");
+        let empty = Scene {
+            sources: Vec::new(),
+            background: Some(background),
+            ..configured.clone()
+        };
+
+        params.scene = Some(empty.clone());
+        assert!(restore_selected_sources(&mut params));
+        let scene = params.scene.clone().expect("a scene");
+        assert_eq!(scene.sources, configured.sources);
+        assert_eq!(scene.background, empty.background);
+
+        // A screen the layout hides comes back hidden.
+        let mut screen_hidden = params.clone();
+        screen_hidden.layout.source_visibility.capture = false;
+        screen_hidden.scene = Some(empty.clone());
+        assert!(restore_selected_sources(&mut screen_hidden));
+        let scene_hidden = screen_hidden.scene.expect("a scene");
+        assert!(scene_hidden.sources.iter().all(|source| {
+            source.device_id.as_deref() != Some("screen:one") || !source.visible
+        }));
+
+        // A scene with its sources stays as sent, hidden or turned off too.
+        let mut hidden = scene.clone();
+        hidden.sources.truncate(1);
+        hidden.sources[0].visible = false;
+        hidden.sources[0].device_id = None;
+        params.scene = Some(hidden.clone());
+        assert!(!restore_selected_sources(&mut params));
+        assert_eq!(params.scene.as_ref(), Some(&hidden));
+
+        // Nothing selected: nothing to bring back.
+        params.sources.screen_id = None;
+        params.sources.camera_id = None;
+        params.scene = Some(empty.clone());
+        assert!(!restore_selected_sources(&mut params));
+        assert_eq!(params.scene, Some(empty));
+
+        // No scene: the capture config describes it already.
+        params.scene = None;
+        assert!(!restore_selected_sources(&mut params));
+        assert!(params.scene.is_none());
+    }
+
+    /// Review of #3627: a second camera that may not run leaves the start
+    /// before the empty scene is filled, so the main camera has the whole
+    /// picture and no box stays black.
+    #[tokio::test]
+    async fn an_empty_scene_is_filled_without_a_camera_that_is_not_ready() {
+        let mut params = base_params(true, false);
+        params.sources.screen_id = None;
+        params.sources.window_id = None;
+        params.sources.camera_id = Some("camera:main".into());
+        params.sources.cameras = vec!["camera:not-ready".into()];
+        params.sources.test_pattern = false;
+        params.layout.arrangement_mode = crate::protocol::ArrangementMode::Preset;
+        params.layout.layout_preset = LayoutPreset::DualSplit;
+        let both = requested_session_scene(&params);
+        assert_eq!(both.sources.len(), 2, "the split has a box for each");
+        params.scene = Some(Scene {
+            sources: Vec::new(),
+            ..both
+        });
+
+        settle_session_sources(&test_state(), &mut params).await;
+
+        assert!(params.sources.cameras.is_empty());
+        let scene = params.scene.clone().expect("a scene");
+        let cameras: Vec<_> = scene
+            .sources
+            .iter()
+            .map(|source| source.device_id.as_deref())
+            .collect();
+        assert_eq!(cameras, [Some("camera:main")]);
+        params.scene = None;
+        assert_eq!(scene.sources, requested_session_scene(&params).sources);
+    }
+
+    #[test]
     fn buffer_only_session_never_arms_separate_source_recordings() {
         let separate = Some(crate::protocol::SeparateSourceRecordingsSettings {
             enabled: true,
@@ -57187,17 +57474,20 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             .checked_sub(FFMPEG_OUTPUT_STARTUP_TIMEOUT + Duration::from_millis(1))
             .unwrap();
 
-        let (ready_sender, ready) = oneshot::channel();
+        let (ready_sender, mut ready) = oneshot::channel();
         ready_sender.send(Ok(())).unwrap();
-        wait_for_ffmpeg_output_startup(ready, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
+        wait_for_ffmpeg_output_startup(&mut ready, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
             .await
             .unwrap();
 
-        let (_pending_sender, pending) = oneshot::channel();
-        let error =
-            wait_for_ffmpeg_output_startup(pending, expired_start, FFMPEG_OUTPUT_STARTUP_TIMEOUT)
-                .await
-                .unwrap_err();
+        let (_pending_sender, mut pending) = oneshot::channel();
+        let error = wait_for_ffmpeg_output_startup(
+            &mut pending,
+            expired_start,
+            FFMPEG_OUTPUT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains(&format!(
             "within {}ms of process spawn",
             FFMPEG_OUTPUT_STARTUP_TIMEOUT.as_millis()
@@ -57210,8 +57500,8 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
         let expired_start = Instant::now()
             .checked_sub(dshow_deadline + Duration::from_millis(1))
             .unwrap();
-        let (_pending_sender, pending) = oneshot::channel();
-        let error = wait_for_ffmpeg_output_startup(pending, expired_start, dshow_deadline)
+        let (_pending_sender, mut pending) = oneshot::channel();
+        let error = wait_for_ffmpeg_output_startup(&mut pending, expired_start, dshow_deadline)
             .await
             .unwrap_err();
         assert!(
@@ -57221,6 +57511,146 @@ drawbox=x=0:y=ih-ih*0.250000:w=iw:h=ih*0.250000:color=black@0:t=fill:replace=1,"
             )),
             "{error}"
         );
+    }
+
+    /// Windows with a software encoder: `Recording` shows at the first picture
+    /// FFmpeg encoded. Its first progress report comes up to one
+    /// `-stats_period` later, and the watchdog still gets that one.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_ends_with_the_first_encoded_picture() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let (event_sender, mut events) = mpsc::channel(256);
+        let (ready_sender, mut ready) = oneshot::channel();
+        let progress = FfmpegProgressBeacon::default();
+        let relay = tokio::spawn(relay_ffmpeg_stderr(
+            BufReader::new(reader),
+            event_sender,
+            Some(ready_sender),
+            progress.clone(),
+        ));
+        let spawned = Instant::now();
+        let wait = Duration::from_secs(20);
+
+        // Nothing FFmpeg says before that lets the start end.
+        writer
+            .write_all(b"[warning] deprecated pixel format\nframe=0\nout_time_us=0\n")
+            .await
+            .unwrap();
+        assert!(
+            timeout(
+                Duration::from_secs(1),
+                ffmpeg_output_started(&mut ready, &progress, spawned, wait)
+            )
+            .await
+            .is_err()
+        );
+
+        writer
+            .write_all(b"videorc_picture_encoded=0\nvideorc_picture_encoded=1\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            ffmpeg_output_started(&mut ready, &progress, spawned, wait)
+                .await
+                .unwrap(),
+            FfmpegOutputStarted::Picture
+        );
+        assert_eq!(progress.encoded_video_bytes(), 0, "no stream counts them");
+
+        writer.write_all(b"out_time_us=500000\n").await.unwrap();
+        wait_for_ffmpeg_output_startup(&mut ready, spawned, wait)
+            .await
+            .expect("the watchdog's proof");
+
+        drop(writer);
+        relay.await.unwrap();
+        while let Some(event) = events.recv().await {
+            if let FfmpegStderrEvent::Line(line) = event {
+                assert!(!line.contains("videorc_picture_encoded"), "{line}");
+            }
+        }
+    }
+
+    /// FFmpeg that fails still fails the start, also right after a picture.
+    #[tokio::test]
+    async fn a_start_reports_ffmpegs_failure_before_its_picture() {
+        let (event_sender, _events) = mpsc::channel(256);
+        let (ready_sender, mut ready) = oneshot::channel();
+        let progress = FfmpegProgressBeacon::default();
+        relay_ffmpeg_stderr(
+            BufReader::new(
+                &b"videorc_picture_encoded=0\nCould not write header for output file #0\n"[..],
+            ),
+            event_sender,
+            Some(ready_sender),
+            progress.clone(),
+        )
+        .await;
+        let error = ffmpeg_output_started(
+            &mut ready,
+            &progress,
+            Instant::now(),
+            FFMPEG_OUTPUT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Could not write header"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_a_windows_take_from_raw_pictures_prints_each_encoded_one() {
+        let capture = CaptureInputs {
+            video: VideoInput::TestPattern,
+            camera_device_name: None,
+            microphone: None,
+        };
+        let args = |platform, video_output, streams: bool| {
+            let params = base_params(true, streams);
+            let targets = if streams {
+                vec![build_stream_url(&params.output.rtmp).unwrap()]
+            } else {
+                Vec::new()
+            };
+            bridge_compositor_ffmpeg_args_with_encoder(
+                &capture,
+                &params,
+                Some(Path::new("/tmp/videorc-raw.mkv")),
+                &targets,
+                Path::new("/tmp/videorc-bridge-raw.yuv"),
+                video_output,
+                &ResolvedFfmpegH264Encoder::for_platform(platform),
+            )
+            .unwrap()
+        };
+        let raw = EncoderBridgeVideoOutput::RawYuv420p;
+        for streams in [false, true] {
+            let args = args(FfmpegH264Platform::WindowsSoftware, raw, streams);
+            assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), Some("pipe:2"));
+            assert_eq!(
+                arg_value(&args, "-stats_enc_post_fmt:v:0"),
+                Some("videorc_picture_encoded={n}")
+            );
+        }
+        for (platform, video_output) in [
+            (FfmpegH264Platform::LinuxSoftware, raw),
+            (
+                FfmpegH264Platform::WindowsSoftware,
+                EncoderBridgeVideoOutput::WindowsMediaFoundationH264MpegTs,
+            ),
+        ] {
+            let args = args(platform, video_output, false);
+            assert_eq!(arg_value(&args, "-stats_enc_post:v:0"), None, "{args:?}");
+        }
+        for platform in [
+            FfmpegH264Platform::Macos,
+            FfmpegH264Platform::WindowsHardware,
+        ] {
+            assert!(encoded_picture_stats_args(platform, false).is_empty());
+        }
+        assert!(encoded_picture_stats_args(FfmpegH264Platform::WindowsSoftware, true).is_empty());
     }
 
     /// A Stop that lands before FFmpeg proves its output (a quick Stop, or the
@@ -66724,6 +67154,7 @@ mod low_end_windows_recording_tests {
         };
         let state = |result: Option<PerformanceCheckResult>, stale: bool| PerformanceCheckState {
             last_run_not_recorded: None,
+            owed: None,
             running: false,
             result,
             stale,

@@ -3241,6 +3241,17 @@ impl Database {
         Ok(())
     }
 
+    /// W424: how much sound a take ended without, because the computer was too
+    /// busy. The Library says it on the take's row.
+    pub fn set_session_sound_missing(&self, session_id: &str, missing_ms: u64) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE sessions SET sound_missing_ms = ?2 WHERE id = ?1",
+            params![session_id, i64::try_from(missing_ms).unwrap_or(i64::MAX)],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn set_source_iso_capture_path(&self, session_id: &str, path: &Path) -> Result<()> {
         let parent = path.parent().context("ISO capture directory")?;
         let private_capture = parent
@@ -5776,7 +5787,8 @@ impl Database {
                            stream_preset, container, duration_ms, layout_json, file_size_bytes,
                            derived_from_session_id, source_title, processing_kind,
                            finalization_state, finalization_error, sources_json,
-                           take_id, recording_role, interruption_recovery, source_label
+                           take_id, recording_role, interruption_recovery, source_label,
+                           sound_missing_ms
                     FROM sessions
                     WHERE library_hidden = 0
                       AND (
@@ -5968,7 +5980,8 @@ impl Database {
                           AND own.recording_role IN ('screen', 'camera')
                           AND json_valid(own.diagnostics_json)
                           AND json_extract(own.diagnostics_json, '$.sourceIsoOutcome') = 'shed'
-                    )
+                    ),
+                    page_sessions.sound_missing_ms
              FROM page_sessions
              LEFT JOIN health_counts ON health_counts.session_id = page_sessions.id
              LEFT JOIN log_counts ON log_counts.session_id = page_sessions.id
@@ -6083,6 +6096,9 @@ impl Database {
                                 main_recording_complete,
                             },
                         ),
+                    sound_missing_ms: row
+                        .get::<_, Option<i64>>(32)?
+                        .and_then(|ms| u64::try_from(ms).ok()),
                 })
             })?;
         let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
@@ -9863,6 +9879,13 @@ impl Database {
         // Plan 279 M7: the camera's name, on the Camera files of a take with
         // more than one. Every one of them has the role `camera`.
         ensure_column(conn, "sessions", "source_label", "source_label TEXT")?;
+        // W424: NULL on a take that kept its sound, and on older ones.
+        ensure_column(
+            conn,
+            "sessions",
+            "sound_missing_ms",
+            "sound_missing_ms INTEGER",
+        )?;
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_sessions_take_id ON sessions(take_id)",
             [],

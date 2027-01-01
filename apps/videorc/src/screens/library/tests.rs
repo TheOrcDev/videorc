@@ -165,6 +165,26 @@ fn every_kind_of_row_is_as_tall_as_its_place(cx: &mut TestAppContext) {
     }
 }
 
+/// W424: how much sound is missing stands under the row, where "Ended early"
+/// stands.
+#[gpui::test]
+fn a_take_with_missing_sound_has_a_line_under_its_row(cx: &mut TestAppContext) {
+    cx.update(videorc_kit::init);
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let mut data = recordings(4);
+    data.sessions[1].sound_missing_ms = Some(3_200);
+    end_early(&mut data, 2);
+    let (_page, window) = library(&runtime, data, cx);
+    let height = |window: &mut VisualTestContext, index| {
+        f32::from(row(window, index).expect("drawn").size.height)
+    };
+    assert_eq!(height(window, 0), rows::ROW_HEIGHT);
+    assert!(height(window, 1) > rows::ROW_HEIGHT);
+    assert_eq!(height(window, 1), height(window, 2), "one line each");
+    assert_rows_touch(window, 0..4);
+}
+
 #[gpui::test]
 fn rows_far_from_the_view_are_not_drawn_and_scrolling_draws_them(cx: &mut TestAppContext) {
     cx.update(videorc_kit::init);

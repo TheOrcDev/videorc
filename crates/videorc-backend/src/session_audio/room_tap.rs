@@ -11,6 +11,18 @@
 use super::*;
 
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
+/// How far ahead of the next chunk captured sound may wait. A pull still hands
+/// over chunks that are four late, behind the 30 ms it reserves, and the chunk
+/// after them is under way: sound captured by now lies up to 80 ms ahead. The
+/// other 20 ms are for what comes in while the pull drains.
+const AHEAD_FRAMES: u64 = 100 * 48;
+
+/// The offset is an explicit bounded intentional delay, on top of that.
+fn room_timeline(offset_ms: u32) -> AudioTimeline {
+    let mut timeline = AudioTimeline::new();
+    timeline.ahead_limit = AHEAD_FRAMES + u64::from(offset_ms) * 48;
+    timeline
+}
 
 pub(crate) struct RoomMicrophoneTap {
     producer: Option<ManagedProducer>,
@@ -50,15 +62,11 @@ impl RoomMicrophoneTap {
             .receiver
             .take()
             .ok_or_else(|| anyhow::anyhow!("Microphone receiver unavailable"))?;
-        let mut timeline = AudioTimeline::new();
-        // Offset is an explicit bounded intentional delay, separate from the
-        // four-block transport queue. RNNoise has two hops of lookahead.
-        timeline.ahead_limit = 1920 + 960 + u64::from(offset_ms) * 48;
         let epoch = Instant::now();
         Ok(Self {
             producer: Some(producer),
             receiver,
-            timeline,
+            timeline: room_timeline(offset_ms),
             clock: None,
             denoise: MicrophoneDenoiseTimeline::new(),
             fold: VoiceFold::default(),
@@ -84,7 +92,14 @@ impl RoomMicrophoneTap {
         (self.origin_us, self.incarnation)
     }
 
-    pub(crate) fn pull(&mut self, now: Instant) -> anyhow::Result<Option<RoomMicrophoneChunk>> {
+    /// `clock` is read again for each buffer once it is here: the device hands
+    /// buffers over while this drains them, and against the time the pull began,
+    /// sound captured since then counts as not yet captured and is thrown away.
+    pub(crate) fn pull(
+        &mut self,
+        clock: impl Fn() -> Instant,
+    ) -> anyhow::Result<Option<RoomMicrophoneChunk>> {
+        let now = clock();
         let elapsed_us = now.saturating_duration_since(self.epoch).as_micros() as u64;
         // JS readers add origin + observed; refuse before draining or allocating.
         anyhow::ensure!(
@@ -107,16 +122,20 @@ impl RoomMicrophoneTap {
         for _ in 0..256 {
             match self.receiver.try_recv() {
                 Ok(frame) => {
+                    let arrived = clock();
                     let count = frame.frame_count() as u64;
-                    if !valid_fresh_frame(&frame, now) {
+                    if !valid_fresh_frame(&frame, arrived) {
                         self.dropped += count;
                         continue;
                     }
                     #[cfg(debug_assertions)]
-                    if self.fixture_starve_until.is_some_and(|until| now < until) {
+                    if self
+                        .fixture_starve_until
+                        .is_some_and(|until| arrived < until)
+                    {
                         // Real producer is alive, but this test discards its input
                         // before the processing timeline to exercise underrun.
-                        self.last_capture = now;
+                        self.last_capture = arrived;
                         self.dropped += count;
                         continue;
                     }
@@ -127,15 +146,15 @@ impl RoomMicrophoneTap {
                     };
                     // However long it now waits: a mute goes by when it was captured.
                     self.settings.silence_muted(&mut frame);
-                    let clock = self.clock.get_or_insert_with(|| {
+                    let mapping = self.clock.get_or_insert_with(|| {
                         SourceClock::new(&frame, self.epoch).with_delay(self.delay_frames)
                     });
-                    let Some((start, frames)) = clock.interval(&frame) else {
+                    let Some((start, frames)) = mapping.interval(&frame) else {
                         self.dropped += count;
                         continue;
                     };
                     if self.timeline.push(0, start, resample_frame(frame, frames)) {
-                        self.last_capture = now;
+                        self.last_capture = arrived;
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -197,6 +216,12 @@ impl RoomMicrophoneTap {
                 + self.timeline.counters.discarded_frames,
             samples: samples.chunks_exact(2).map(|s| s[0]).collect(),
         }))
+    }
+
+    /// [`Self::pull`] with the whole pull happening at `now`.
+    #[cfg(test)]
+    fn pull_at(&mut self, now: Instant) -> anyhow::Result<Option<RoomMicrophoneChunk>> {
+        self.pull(|| now)
     }
 
     #[cfg(debug_assertions)]
@@ -266,13 +291,11 @@ mod tests {
     fn fixture(offset_ms: u32) -> (RoomMicrophoneTap, mpsc::Sender<AudioFrame>) {
         let (sender, receiver) = mpsc::channel();
         let epoch = Instant::now();
-        let mut timeline = AudioTimeline::new();
-        timeline.ahead_limit = 1920 + 960 + u64::from(offset_ms) * 48;
         (
             RoomMicrophoneTap {
                 producer: None,
                 receiver,
-                timeline,
+                timeline: room_timeline(offset_ms),
                 clock: None,
                 denoise: MicrophoneDenoiseTimeline::new(),
                 fold: VoiceFold::default(),
@@ -311,27 +334,88 @@ mod tests {
         };
         tap.update(settings(false));
         let output = tap
-            .pull(tap.epoch + Duration::from_millis(40))
+            .pull_at(tap.epoch + Duration::from_millis(40))
             .unwrap()
             .unwrap();
         assert!((output.samples[100] - 0.1 * 10_f32.powf(0.3)).abs() < 1e-5);
         assert!(
-            tap.pull(tap.epoch + Duration::from_millis(40))
+            tap.pull_at(tap.epoch + Duration::from_millis(40))
                 .unwrap()
                 .is_none()
         );
         let silence = tap
-            .pull(tap.epoch + Duration::from_millis(50))
+            .pull_at(tap.epoch + Duration::from_millis(50))
             .unwrap()
             .unwrap();
         assert!(silence.samples.iter().all(|v| *v == 0.0));
         tx.send(frame(tap.epoch, 2, 0.2)).unwrap();
         tap.update(settings(true));
         let muted = tap
-            .pull(tap.epoch + Duration::from_millis(60))
+            .pull_at(tap.epoch + Duration::from_millis(60))
             .unwrap()
             .unwrap();
         assert!(muted.samples.iter().all(|v| *v == 0.0));
+    }
+    /// A buffer captured after the pull began is kept: thrown away, it was a
+    /// hole in what the guests hear.
+    #[test]
+    fn sound_that_comes_in_during_a_pull_is_kept() {
+        let (mut tap, tx) = fixture(0);
+        let epoch = tap.epoch;
+        for index in 0..3 {
+            tx.send(frame(epoch, index, 0.2)).unwrap();
+        }
+        // Each look at the clock is a buffer later, as on a computer that
+        // pauses this thread.
+        let clock = std::cell::Cell::new(epoch);
+        let started = tap.pull(|| {
+            let now = clock.get();
+            clock.set(now + Duration::from_millis(10));
+            now
+        });
+        assert!(started.unwrap().is_none(), "nothing is due yet");
+        for sequence in 0..3 {
+            let now = epoch + Duration::from_millis(40 + sequence * 10);
+            let chunk = tap.pull_at(now).unwrap().unwrap();
+            assert_eq!((chunk.sequence, chunk.dropped_frames), (sequence, 0));
+            assert!(
+                chunk
+                    .samples
+                    .iter()
+                    .all(|sample| (*sample - 0.2).abs() < 1.0e-5),
+                "a hole in chunk {sequence}"
+            );
+        }
+    }
+    /// A pull that comes 30 ms late still hands over every chunk, so the sound
+    /// that waited for it is all kept, wherever in a buffer the pull falls.
+    #[test]
+    fn a_late_pull_keeps_the_sound_that_waited() {
+        for phase in 0..10 {
+            let (mut tap, tx) = fixture(0);
+            let epoch = tap.epoch;
+            let (mut sent, mut next) = (0, 0);
+            for at in [40, 50, 60, 100, 110, 120, 130] {
+                let at = at + phase;
+                while (sent + 1) * 10 <= at {
+                    tx.send(frame(epoch, sent, 0.2)).unwrap();
+                    sent += 1;
+                }
+                let now = epoch + Duration::from_millis(at);
+                while let Some(chunk) = tap.pull_at(now).unwrap() {
+                    assert_eq!((chunk.sequence, chunk.dropped_frames), (next, 0));
+                    assert!(
+                        chunk
+                            .samples
+                            .iter()
+                            .all(|sample| (*sample - 0.2).abs() < 1.0e-5),
+                        "phase {phase} ms: a hole in chunk {next}"
+                    );
+                    next += 1;
+                }
+            }
+            assert_eq!(next, 10);
+        }
     }
     #[test]
     fn a_mute_covers_the_sound_captured_while_it_was_on() {
@@ -350,7 +434,7 @@ mod tests {
         for index in 0..200 {
             tx.send(frame(tap.epoch, index, 0.2)).unwrap();
             let now = tap.epoch + Duration::from_millis((index + 4) * 10);
-            heard.extend(tap.pull(now).unwrap().unwrap().samples);
+            heard.extend(tap.pull_at(now).unwrap().unwrap().samples);
         }
         let at = |time: Duration| 4_800 + (time.as_secs_f64() * 48_000.0) as usize;
         assert!(at(ended) >= 14_400, "{ended:?}");
@@ -371,32 +455,32 @@ mod tests {
         assert!(tap.origin_us.is_some() && tap.incarnation.is_some());
         tx.send(frame(tap.epoch, 0, 0.1)).unwrap();
         let before = tap.clock_origin();
-        tap.pull(tap.epoch + Duration::from_millis(40))
+        tap.pull_at(tap.epoch + Duration::from_millis(40))
             .unwrap()
             .unwrap();
         assert_eq!(tap.clock_origin(), before, "one origin per generation");
         tap.origin_us = Some(MAX_SAFE_INTEGER - 45_000);
-        assert!(tap.pull(tap.epoch + Duration::from_millis(50)).is_err());
+        assert!(tap.pull_at(tap.epoch + Duration::from_millis(50)).is_err());
         tap.origin_us = None;
-        assert!(tap.pull(tap.epoch + Duration::from_millis(50)).is_ok());
+        assert!(tap.pull_at(tap.epoch + Duration::from_millis(50)).is_ok());
     }
     #[test]
     fn bounded_offset_overrun_and_disconnected_source() {
         let (mut tap, tx) = fixture(100);
         tx.send(frame(tap.epoch, 0, 0.2)).unwrap();
         let delayed = tap
-            .pull(tap.epoch + Duration::from_millis(40))
+            .pull_at(tap.epoch + Duration::from_millis(40))
             .unwrap()
             .unwrap();
         assert!(delayed.samples.iter().all(|v| *v == 0.0));
         let late = tap
-            .pull(tap.epoch + Duration::from_millis(500))
+            .pull_at(tap.epoch + Duration::from_millis(500))
             .unwrap()
             .unwrap();
         assert!(late.dropped_frames > 0);
         assert_eq!(late.samples.len(), 480);
         drop(tx);
-        assert!(tap.pull(tap.epoch + Duration::from_millis(510)).is_err());
+        assert!(tap.pull_at(tap.epoch + Duration::from_millis(510)).is_err());
     }
     #[test]
     fn native_rnnoise_executes_the_existing_model_and_mute_is_exact() {
@@ -415,11 +499,11 @@ mod tests {
                 wx.send(frame(wet.epoch, n, value)).unwrap();
             }
             let a = dry
-                .pull(dry.epoch + Duration::from_millis((i + 4) * 10))
+                .pull_at(dry.epoch + Duration::from_millis((i + 4) * 10))
                 .unwrap()
                 .unwrap();
             let b = wet
-                .pull(wet.epoch + Duration::from_millis((i + 4) * 10))
+                .pull_at(wet.epoch + Duration::from_millis((i + 4) * 10))
                 .unwrap()
                 .unwrap();
             difference += a
@@ -430,10 +514,11 @@ mod tests {
                 .sum::<f64>();
         }
         for millis in [840, 850] {
-            wet.pull(wet.epoch + Duration::from_millis(millis)).unwrap();
+            wet.pull_at(wet.epoch + Duration::from_millis(millis))
+                .unwrap();
         }
         let underrun = wet
-            .pull(wet.epoch + Duration::from_millis(860))
+            .pull_at(wet.epoch + Duration::from_millis(860))
             .unwrap()
             .unwrap();
         assert!(

@@ -560,6 +560,7 @@ fn the_hold_line_shows_only_while_the_check_runs_and_names_its_rung() {
     use videorc_protocol::{PerformanceCheckProgress, PerformanceCheckState};
     let state = |running| PerformanceCheckState {
         last_run_not_recorded: None,
+        owed: None,
         running,
         result: None,
         stale: false,

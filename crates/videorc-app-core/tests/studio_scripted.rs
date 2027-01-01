@@ -12789,6 +12789,48 @@ async fn a_room_start_asks_the_rooms_reasons_again_before_it_sends() {
     assert!(!studio.cloud_now().room_start_pending);
 }
 
+/// A check that starts by itself first stops the Clips ring. The scene editor
+/// opened, or Record was pressed, while that took its time: the check is not
+/// sent, and the Studio is not held.
+#[tokio::test]
+async fn an_owed_check_gives_way_to_what_began_while_the_ring_stopped() {
+    let (backend, studio, _) = clips_studio(capture_config_with_camera()).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    backend.with(|script| {
+        script.start_answers = [Ok(ring_session())].into();
+        script.stop_answers = [Ok(status(RecordingState::Idle, None))].into();
+        script.stop_gate = Some(gate.clone());
+        script.performance_get = Some(json!({ "running": false, "stale": false, "owed": "now" }));
+    });
+    studio.clips_due().await;
+    assert!(
+        studio.snapshot().session.status.replay_only,
+        "the ring runs"
+    );
+    let params = || videorc_protocol::PerformanceCheckRunParams {
+        ceiling_width: 1920,
+        ceiling_height: 1080,
+        ceiling_fps: 30,
+        separate_source_recordings: false,
+    };
+
+    let check = tokio::spawn({
+        let studio = studio.clone();
+        async move { studio.run_owed_performance_check(params()).await }
+    });
+    sent_times(&backend, "session.stop", 1).await;
+    studio.set_scene_edit_mode(true);
+    gate.add_permits(1);
+    assert!(!check.await.unwrap());
+    assert_eq!(backend.count("performance.check.run"), 0);
+    assert!(!studio.snapshot().performance.hold);
+
+    studio.set_scene_edit_mode(false);
+    gate.add_permits(1);
+    assert!(studio.run_owed_performance_check(params()).await);
+    assert_eq!(backend.count("performance.check.run"), 1);
+}
+
 const NO_CAMERA_FRAMES_REFUSAL: &str = "Cannot start: the camera preview source(s) produced no frames, so the recording would not match the preview. Re-select the source (or restart the app) and try again.";
 
 /// Issue #3418: pressing Record while the startup performance check holds the

@@ -15,7 +15,11 @@ import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
-import { buildChangelogJson, loadChangelogEntries } from './lib/changelog.mjs'
+import {
+  buildChangelogJson,
+  loadChangelogEntries,
+  thanksTheWebsiteCannotLink
+} from './lib/changelog.mjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -29,6 +33,16 @@ async function main() {
 
   const entries = await loadChangelogEntries(join(repoRoot, 'changelog'))
   console.log(`changelog: ${entries.length} entries valid (latest ${entries[0].version})`)
+
+  // Only the newest entries: a published one can't change any more.
+  for (const entry of entries.filter(({ date }) => date === entries[0].date)) {
+    for (const line of thanksTheWebsiteCannotLink(entry)) {
+      console.warn(
+        `changelog: warning, ${entry.version} thanks somebody without a link. If it is not ` +
+          `published yet, write "Thanks @githubname." (changelog/README.md): ${line}`
+      )
+    }
+  }
 
   if (checkOnly) {
     return
