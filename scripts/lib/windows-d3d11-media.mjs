@@ -135,6 +135,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_capture::tests::windows_d3d11_capture_dates_the_desktop_apart_from_the_pointer',
     'windows_d3d11_capture::tests::windows_d3d11_capture_draws_a_returning_pointer_on_the_latest_desktop',
     'windows_d3d11_capture::tests::windows_d3d11_capture_draws_no_pointer_before_its_shape_arrives',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_gives_up_when_the_wait_is_over',
     'windows_d3d11_capture::tests::windows_d3d11_capture_keeps_drawing_a_pointer_that_does_not_move',
     'windows_d3d11_capture::tests::windows_d3d11_capture_keeps_recording_when_windows_masks_protected_content',
     'windows_d3d11_capture::tests::windows_d3d11_capture_latest_wins_is_bounded',
@@ -147,6 +148,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'windows_d3d11_capture::tests::windows_d3d11_capture_routes_cross_adapter_duplication_through_wgc',
     'windows_d3d11_capture::tests::windows_d3d11_capture_selects_cursor_safe_backend',
     'windows_d3d11_capture::tests::windows_d3d11_capture_validates_pointer_shape_layouts',
+    'windows_d3d11_capture::tests::windows_d3d11_capture_waits_between_asks_and_takes_a_late_picture',
     'windows_d3d11_capture::tests::windows_d3d11_capture_wgc_cursor_exclusion_fails_closed',
     'windows_d3d11_capture::tests::windows_d3d11_capture_worker_opens_wgc_when_duplication_is_cross_adapter',
     'windows_d3d11_device::runtime::tests::duplication_pointer_is_drawn_at_its_corner_and_never_fails_the_capture'
