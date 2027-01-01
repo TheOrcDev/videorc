@@ -6250,9 +6250,9 @@ struct SourceSlot {
     backlog_frames: u64,
     /// Set with `output_behind` ([`Placement::late_start`]).
     late_start: bool,
-    /// Set when a sleep was cut from the take ([`SessionEpoch`]): nothing
-    /// captured before it ended is played.
-    awake_since: Option<Instant>,
+    /// The longest hole between two buffers that is closed rather than played
+    /// as silence ([`SYSTEM_SPLICE_FRAMES`]).
+    splice_frames: f64,
     /// Arrival of the first buffer in the current run of buffers that placed
     /// no sample (and were not excused by a stalled output); `None` once one
     /// did.
@@ -6326,20 +6326,23 @@ impl SourceSlot {
             output_behind: false,
             backlog_frames: 0,
             late_start: false,
-            awake_since: None,
+            splice_frames: match role {
+                SourceRole::System => SYSTEM_SPLICE_FRAMES,
+                SourceRole::Microphone => 0.0,
+            },
             unplayable_since: None,
             last_placed: Instant::now(),
             fault: TimelineFault::default(),
         }
     }
 
-    /// Starts over from the first buffer captured after `awake`. The capture
-    /// thread hands over the sleep in one burst, which its queue takes only in
-    /// part: a clock that began there would splice those holes shut and play
-    /// everything after them early.
-    fn restart_after_sleep(&mut self, awake: Instant) {
+    /// A sleep was cut from the take ([`SessionEpoch`]): starts over from the
+    /// next buffer's capture time. The capture thread hands over all it slept
+    /// through at once, more than its queue takes, so buffers are missing from
+    /// then on. Closing those holes would play everything after them early.
+    fn restart_after_sleep(&mut self) {
         self.clock = None;
-        self.awake_since = Some(awake);
+        self.splice_frames = 0.0;
     }
 
     /// Drains every pending frame into the slot timeline: stale and pre-epoch
@@ -6432,9 +6435,7 @@ impl SourceSlot {
         let fresh = match self.role {
             SourceRole::System => valid_system_frame(&frame, now),
             SourceRole::Microphone => valid_fresh_frame(&frame, now),
-        } && self
-            .awake_since
-            .is_none_or(|awake| frame.captured_at > awake);
+        };
         if !fresh {
             let frames = frame.frame_count() as u64;
             self.timeline.counters.discarded_frames += frames;
@@ -6457,10 +6458,7 @@ impl SourceSlot {
             return PlaceOutcome::Refused;
         };
         let delay_frames = self.delay_frames;
-        let splice_frames = match self.role {
-            SourceRole::System => SYSTEM_SPLICE_FRAMES,
-            SourceRole::Microphone => 0.0,
-        };
+        let splice_frames = self.splice_frames;
         let clock = self.clock.get_or_insert_with(|| {
             SourceClock::new(&frame, epoch)
                 .with_delay(delay_frames)
@@ -7462,7 +7460,7 @@ fn run_bus_owned(
             // Both sources start over from their next buffer's capture time.
             clock = None;
             if let Some(slot) = system.as_mut() {
-                slot.restart_after_sleep(now);
+                slot.restart_after_sleep();
             }
         }
         let unwatched = watch.look(now);
@@ -8120,7 +8118,7 @@ fn run_bus_owned(
                 // Both sources start over from their next buffer's capture time.
                 clock = None;
                 if let Some(slot) = system.as_mut() {
-                    slot.restart_after_sleep(now);
+                    slot.restart_after_sleep();
                 }
             }
             let unwatched = watch.look(now);
@@ -19837,34 +19835,31 @@ mod mix_tests {
     }
 
     /// #3632: after a sleep the capture thread hands over what it slept
-    /// through at once, and its queue drops parts of that.
+    /// through at once, and its queue drops parts of that and of what follows.
     #[test]
     fn sound_after_a_cut_sleep_stays_at_its_time_whatever_the_burst_lost() {
         let now = Instant::now();
         let epoch = now - Duration::from_secs(1);
-        let awake = epoch + Duration::from_millis(800);
         let (mut slot, _sender, _failure) = test_slot(0);
         slot.timeline.cursor = 38_400;
-        slot.restart_after_sleep(awake);
-        let asleep = signal_packets(epoch, 19_200, 19_200, 480, system_signal);
-        for packet in asleep.into_iter().step_by(2) {
-            assert!(matches!(
-                slot.place(packet, epoch, now),
-                PlaceOutcome::Refused
-            ));
-        }
-        for packet in signal_packets(epoch, 38_400, 4_800, 480, system_signal) {
-            assert!(matches!(
-                slot.place(packet, epoch, now),
-                PlaceOutcome::Placed
-            ));
+        slot.restart_after_sleep();
+        for packet in signal_packets(epoch, 19_200, 24_000, 480, system_signal)
+            .into_iter()
+            .step_by(2)
+        {
+            slot.place(packet, epoch, now);
         }
         slot.ramp.joined = true;
         slot.ramp.level = RAMP_FRAMES;
-        let chunk = slot.render();
-        let (left, right) = system_signal(38_400);
-        assert_eq!(chunk.samples[..2], [left, right]);
-        assert!(chunk.captured.iter().all(|captured| *captured));
+        for packet in 80..90 {
+            let chunk = slot.render();
+            if packet % 2 == 0 {
+                let (left, right) = system_signal(packet * 480);
+                assert_eq!(chunk.samples[..2], [left, right], "packet {packet}");
+            } else {
+                assert!(chunk.captured.iter().all(|captured| !captured));
+            }
+        }
     }
 
     #[test]
