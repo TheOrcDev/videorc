@@ -5971,6 +5971,10 @@ pub struct SessionListItem {
     /// on every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_early: Option<SeparateFileEndedEarly>,
+    /// W424: sound this take lost because the computer was too busy, in ms.
+    /// Absent when nothing worth a word is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_missing_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -9137,6 +9141,7 @@ mod session_list_fixture {
             ended_early: Some(SeparateFileEndedEarly {
                 main_recording_complete: true,
             }),
+            sound_missing_ms: Some(3_200),
         };
         let shared: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_value(&row).unwrap(), shared["everyField"]);

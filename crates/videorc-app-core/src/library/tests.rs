@@ -407,6 +407,22 @@ fn finalization(session_id: &str, state: RecordingFinalizationState) -> Recordin
     }
 }
 
+/// W424.
+#[test]
+fn a_take_says_how_much_sound_is_missing() {
+    let line =
+        |ms: Value| sound_missing_line(&session(json!({"id": "take", "soundMissingMs": ms})));
+    assert_eq!(
+        line(json!(1_200)).as_deref(),
+        Some("About 1 second of sound is missing, because your computer was too busy.")
+    );
+    assert_eq!(
+        line(json!(3_200)).as_deref(),
+        Some("About 3 seconds of sound are missing, because your computer was too busy.")
+    );
+    assert_eq!(line(json!(null)), None);
+}
+
 /// W135.
 #[test]
 fn a_file_that_ended_early_says_where_and_calls_the_main_recording_complete_only_when_it_is() {
