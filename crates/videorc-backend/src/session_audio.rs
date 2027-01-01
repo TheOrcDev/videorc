@@ -14979,33 +14979,48 @@ mod mix_tests {
         }
     }
 
-    /// W424: this computer stops the whole backend for 2.5 s, and the take ends
-    /// with that much sound missing. A muted microphone misses none of it.
+    /// W424: this computer stops the whole backend for 2.5 s, and that much
+    /// sound is missing. A muted microphone misses none of it, and one that is
+    /// unmuted meanwhile misses only what came after.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_pause_costs_a_muted_microphone_no_sound() {
+    async fn a_pause_costs_a_microphone_only_what_it_was_not_muted_for() {
         const PAUSE_AT: usize = 72_000;
-        const HOLE: usize = 120_000;
-        for muted in [false, true] {
+        const BACK: usize = PAUSE_AT + 120_000;
+        // 400 ms.
+        const TOLERANCE: usize = 19_200;
+        for (muted, unmutes) in [(false, false), (true, false), (true, true)] {
             let epoch = Instant::now() + Duration::from_millis(100);
             let mut microphone = signal_packets(epoch, 0, PAUSE_AT, 480, |_| (0.2, 0.2));
-            let back = PAUSE_AT + HOLE;
-            microphone.extend(signal_packets(epoch, back, 480_000, 480, |_| (0.2, 0.2)));
-            let settings = AudioProcessingSettings {
+            microphone.extend(signal_packets(epoch, BACK, 480_000, 480, |_| (0.2, 0.2)));
+            let settings = |muted| AudioProcessingSettings {
                 muted,
                 ..AudioProcessingSettings::default()
             };
             let options = SessionAudioOptions::default();
-            let bus = start_bus(epoch, Some(microphone), settings, options).await;
+            let bus = start_bus(epoch, Some(microphone), settings(muted), options).await;
             bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
                 Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
-            bus.wait_for_frames(back + 48_000).await;
-            let missing = bus.session.observation(true).sound_missing_ms;
-            bus.finish();
-            if muted {
-                assert_eq!(missing, None, "it was silent anyway");
+            let heard_from = if unmutes {
+                bus.wait_for_frames(PAUSE_AT).await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                bus.session.update_processing_settings(settings(false));
+                sample_at(epoch, Instant::now())
             } else {
-                assert!(missing >= Some(2_000), "{missing:?}");
+                PAUSE_AT
+            };
+            bus.wait_for_frames(BACK + 48_000).await;
+            let shared = bus.session.handle.shared.clone();
+            let missing = shared.lock().unwrap().missing_sound.frames as usize;
+            bus.finish();
+            if muted && !unmutes {
+                assert_eq!(missing, 0, "it was silent anyway");
+                continue;
             }
+            let expected = BACK.saturating_sub(heard_from);
+            assert!(
+                missing.abs_diff(expected) < TOLERANCE,
+                "{missing} missing, {expected} expected, unmuted at {heard_from}"
+            );
         }
     }
 
