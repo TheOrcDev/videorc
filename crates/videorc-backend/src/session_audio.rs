@@ -8416,7 +8416,7 @@ fn run_bus_owned(
             shared.missing_sound.note(sound_missing, || {
                 // A loss lies between what this chunk captured and now.
                 let now = Instant::now();
-                let captured = epoch
+                let captured = epoch.get()
                     + Duration::from_nanos(
                         start.saturating_sub(logged_delay) * 1_000_000_000
                             / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
