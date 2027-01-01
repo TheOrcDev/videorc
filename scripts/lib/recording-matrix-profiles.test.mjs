@@ -120,8 +120,16 @@ describe('recording matrix profile inventory', () => {
   }
 
   it('selects the full inventory for absent or empty filters', () => {
-    assert.deepEqual(selectRecordingMatrixProfiles(undefined), RECORDING_MATRIX_PROFILES)
-    assert.deepEqual(selectRecordingMatrixProfiles(''), RECORDING_MATRIX_PROFILES)
+    assert.deepEqual(selectRecordingMatrixProfiles(undefined, 'darwin'), RECORDING_MATRIX_PROFILES)
+    assert.deepEqual(selectRecordingMatrixProfiles('', 'darwin'), RECORDING_MATRIX_PROFILES)
+  })
+
+  it('leaves out 4K60 on Windows, which refuses it', () => {
+    const labels = (platform) =>
+      selectRecordingMatrixProfiles('4K30,4K60', platform).map((profile) => profile.label)
+    assert.deepEqual(labels('win32'), ['4K30'])
+    assert.deepEqual(labels('darwin'), ['4K30', '4K60'])
+    assert.deepEqual(labels('linux'), ['4K30', '4K60'])
   })
 
   it('selects both portrait labels in inventory order with the original comma filter', () => {
