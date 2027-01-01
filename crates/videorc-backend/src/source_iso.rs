@@ -31,6 +31,7 @@ use crate::protocol::{
     OutputSettings, SeparateSourceRecordingsSettings, SourceSelection, StartSessionParams,
     VideoSettings,
 };
+use crate::session_epoch::SessionEpoch;
 use crate::source_audio_tap::{SourceAudioTap, SourceAudioTaps};
 #[cfg(target_os = "linux")]
 use crate::source_iso_linux::{LinuxFileWriter, LinuxFiles, MainRecording};
@@ -925,7 +926,7 @@ pub struct SourceIsoRuntime {
     ffmpeg_path: String,
     fps: u32,
     track_shift_ms: i32,
-    epoch: Arc<std::sync::OnceLock<Instant>>,
+    epoch: Arc<SessionEpoch>,
     keep_original_media: bool,
     stop: Arc<std::sync::atomic::AtomicBool>,
     stop_at: Arc<std::sync::OnceLock<Instant>>,
@@ -973,7 +974,7 @@ pub struct SourceIsoStartParams<'a> {
     #[cfg(target_os = "linux")]
     pub(crate) linux_encoder: &'a crate::recording::ResolvedFfmpegH264Encoder,
     pub frame_stores: CompositorSourceIsoFrameStores,
-    pub video_epoch: Arc<std::sync::OnceLock<Instant>>,
+    pub video_epoch: Arc<SessionEpoch>,
     pub bitrate_kbps: u32,
     /// The Media Foundation input topology Combined's hardware probe settled
     /// on (plan 065 B2: some Intel Quick Sync encoders pass only with
@@ -1841,7 +1842,7 @@ async fn supervise_role(
     taps: Arc<SourceAudioTaps>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     stop_at: Arc<std::sync::OnceLock<Instant>>,
-    epoch: Arc<std::sync::OnceLock<Instant>>,
+    epoch: Arc<SessionEpoch>,
     fps: u32,
     track_shift_ms: i32,
     ffmpeg_path: &str,
@@ -3214,7 +3215,7 @@ echo "$(stat -Lc %s "${{last#file:}}")" | awk '{{ printf "{{\"format\":{{\"durat
                 fps: 30,
                 ..params.output.video.clone()
             };
-            let video_epoch = Arc::new(std::sync::OnceLock::new());
+            let video_epoch = Arc::new(SessionEpoch::new());
             let mut guard = start_source_iso_writers(
                 SourceIsoStartParams {
                     state: &state,
@@ -3505,6 +3506,8 @@ echo "videorc-iso-in=0" >&2"#;
             };
             let origin = Instant::now();
             let set = |at: Instant| Arc::new(std::sync::OnceLock::from(at));
+            let started = Arc::new(SessionEpoch::new());
+            started.set(origin).unwrap();
             let role = supervise_role(
                 writer,
                 &state,
@@ -3515,7 +3518,7 @@ echo "videorc-iso-in=0" >&2"#;
                     Some(stop) => set(origin + Duration::from_millis(stop)),
                     None => Arc::default(),
                 },
-                set(origin),
+                started,
                 30,
                 track_shift_ms,
                 &directory.join("ffmpeg").display().to_string(),

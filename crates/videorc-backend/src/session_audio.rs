@@ -520,6 +520,7 @@ use crate::audio::{
 use crate::microphone_reference::{
     MicrophoneReference, ReferenceHearing, microphone_reference_window,
 };
+use crate::session_epoch::SessionEpoch;
 use crate::sound_mix::{SoundVoices, VoiceStart};
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(5);
@@ -3049,7 +3050,7 @@ impl Drop for SessionAudio {
 pub fn attach(
     source: Option<NativeAudioSource>,
     fifo_path: PathBuf,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<SessionEpoch>>,
     settings: AudioProcessingSettings,
     source_stall_timeout: Duration,
 ) -> SessionAudio {
@@ -3066,7 +3067,7 @@ pub fn attach(
 pub fn attach_prepared(
     source: Option<InitialAudioSource>,
     fifo_path: PathBuf,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<SessionEpoch>>,
     settings: AudioProcessingSettings,
     source_stall_timeout: Duration,
 ) -> SessionAudio {
@@ -3085,7 +3086,7 @@ pub fn attach_prepared(
 pub fn attach_prepared_with(
     source: Option<InitialAudioSource>,
     fifo_path: PathBuf,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<SessionEpoch>>,
     settings: AudioProcessingSettings,
     source_stall_timeout: Duration,
     options: SessionAudioOptions,
@@ -6249,6 +6250,9 @@ struct SourceSlot {
     backlog_frames: u64,
     /// Set with `output_behind` ([`Placement::late_start`]).
     late_start: bool,
+    /// Set when a sleep was cut from the take ([`SessionEpoch`]): nothing
+    /// captured before it ended is played.
+    awake_since: Option<Instant>,
     /// Arrival of the first buffer in the current run of buffers that placed
     /// no sample (and were not excused by a stalled output); `None` once one
     /// did.
@@ -6322,10 +6326,20 @@ impl SourceSlot {
             output_behind: false,
             backlog_frames: 0,
             late_start: false,
+            awake_since: None,
             unplayable_since: None,
             last_placed: Instant::now(),
             fault: TimelineFault::default(),
         }
+    }
+
+    /// Starts over from the first buffer captured after `awake`. The capture
+    /// thread hands over the sleep in one burst, which its queue takes only in
+    /// part: a clock that began there would splice those holes shut and play
+    /// everything after them early.
+    fn restart_after_sleep(&mut self, awake: Instant) {
+        self.clock = None;
+        self.awake_since = Some(awake);
     }
 
     /// Drains every pending frame into the slot timeline: stale and pre-epoch
@@ -6418,7 +6432,9 @@ impl SourceSlot {
         let fresh = match self.role {
             SourceRole::System => valid_system_frame(&frame, now),
             SourceRole::Microphone => valid_fresh_frame(&frame, now),
-        };
+        } && self
+            .awake_since
+            .is_none_or(|awake| frame.captured_at > awake);
         if !fresh {
             let frames = frame.frame_count() as u64;
             self.timeline.counters.discarded_frames += frames;
@@ -6958,7 +6974,7 @@ struct BusContext<'a> {
 fn run_bus(
     mut producer: Option<ManagedProducer>,
     path: &std::path::Path,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<SessionEpoch>>,
     commands: mpsc::Receiver<AudioSwitchCommand>,
     system_commands: mpsc::Receiver<SystemCommand>,
     context: BusContext<'_>,
@@ -7104,7 +7120,7 @@ fn run_bus_owned(
     producer: &mut Option<ManagedProducer>,
     receiver: &mut Option<mpsc::Receiver<AudioFrame>>,
     path: &std::path::Path,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<SessionEpoch>>,
     commands: mpsc::Receiver<AudioSwitchCommand>,
     system_commands: &mpsc::Receiver<SystemCommand>,
     context: BusContext<'_>,
@@ -7164,7 +7180,7 @@ fn run_bus_owned(
     )?);
     let mut early = EarlySound::default();
     let wait_started = Instant::now();
-    let epoch = match video_epoch {
+    let epoch = match video_epoch.as_ref() {
         Some(epoch) => loop {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
@@ -7234,14 +7250,30 @@ fn run_bus_owned(
     let mut microphone_denoise = MicrophoneDenoiseTimeline::new();
     let mut pending: Option<PendingHandoff> = None;
     let mut observe: Option<OutputObservation> = None;
+    // Moves past every sleep that is cut from this take ([`SessionEpoch`]), so
+    // what comes after it follows what came before it.
+    let epoch = std::cell::Cell::new(epoch);
+    let mut sleeps_cut = 0;
+    let mut cut_sleep = move |now: Instant, epoch: &std::cell::Cell<Instant>| {
+        let Some(take) = video_epoch.as_ref() else {
+            return false;
+        };
+        take.look(now);
+        let before = sleeps_cut;
+        while let Some(slept) = take.cut(sleeps_cut) {
+            epoch.set(epoch.get() + slept);
+            sleeps_cut += 1;
+        }
+        sleeps_cut != before
+    };
     let mut activity = SourceActivity::new(Instant::now());
     let mut watch = BusWatch::new(Instant::now());
     let mut microphone_fault = TimelineFault::default();
     let began = Instant::now();
-    let mut stall = OutputStall::begin(began, wall_cursor_at(began, epoch, playout_delay));
+    let mut stall = OutputStall::begin(began, wall_cursor_at(began, epoch.get(), playout_delay));
     if stall.episode.is_some() {
         tracing::warn!(
-            late_ms = began.saturating_duration_since(epoch).as_millis() as u64,
+            late_ms = began.saturating_duration_since(epoch.get()).as_millis() as u64,
             "Session audio began late; what was captured since the recording's start is written first."
         );
     }
@@ -7263,7 +7295,8 @@ fn run_bus_owned(
     // Where the cursor stood when this bus first saw Stop (plan 257 S1).
     let cursor_at_stop = std::cell::Cell::new(None);
     let stop_drain = |at_stop: u64| {
-        let drain = StopDrain::at(stop_requested_at, epoch, playout_delay).with_backlog(at_stop);
+        let drain =
+            StopDrain::at(stop_requested_at, epoch.get(), playout_delay).with_backlog(at_stop);
         let separate_sources = shared
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -7279,7 +7312,7 @@ fn run_bus_owned(
     let mut system_lost = LostSound::default();
     // What each source has captured by Stop, on the bus.
     let note_stop = |microphone: &mut AudioTimeline, system: Option<&mut SourceSlot>| {
-        let end = StopDrain::at(stop_requested_at, epoch, playout_delay).target;
+        let end = StopDrain::at(stop_requested_at, epoch.get(), playout_delay).target;
         microphone.stop_at(end.saturating_add(timing.microphone_delay_frames));
         if let Some(slot) = system {
             slot.timeline
@@ -7367,7 +7400,7 @@ fn run_bus_owned(
             sound_commands,
             &mut sound_voices,
             timeline.cursor(),
-            Some(epoch),
+            Some(epoch.get()),
             stop,
             draining,
         );
@@ -7380,7 +7413,7 @@ fn run_bus_owned(
                     command,
                     generation + 1,
                     timeline.cursor(),
-                    epoch,
+                    epoch.get(),
                     Instant::now(),
                 )
                 .with_delay(timing.microphone_delay_frames, playout_delay)
@@ -7388,7 +7421,7 @@ fn run_bus_owned(
             );
         }
         if let Some(pending) = pending.as_mut() {
-            pending.poll(epoch, Instant::now, settings);
+            pending.poll(epoch.get(), Instant::now, settings);
         }
         if let Some(stats) = producer_stats.as_ref() {
             let drops = stats.dropped_frames();
@@ -7424,9 +7457,17 @@ fn run_bus_owned(
         }
         // Issue #3214: time the bus did not run is not its sources' silence.
         let now = Instant::now();
+        let slept = cut_sleep(now, &epoch);
+        if slept {
+            // Both sources start over from their next buffer's capture time.
+            clock = None;
+            if let Some(slot) = system.as_mut() {
+                slot.restart_after_sleep(now);
+            }
+        }
         let unwatched = watch.look(now);
         activity.excuse_unwatched(unwatched, now);
-        if !unwatched.is_zero() {
+        if !slept && !unwatched.is_zero() {
             stall.note_pause(BusPause::noticed(
                 unwatched,
                 now,
@@ -7436,7 +7477,7 @@ fn run_bus_owned(
             ));
         }
         let placement = Placement {
-            epoch,
+            epoch: epoch.get(),
             playout_delay,
             output_behind: stall.output_behind(Instant::now()),
             backlog_frames: stall.backlog_frames(),
@@ -7555,7 +7596,7 @@ fn run_bus_owned(
             slot.late_start = placement.late_start;
             // No stall rule here (decision 11): only the platform's failure
             // signal or the end of the stream retires a system source.
-            let health = slot.ingest_health(epoch);
+            let health = slot.ingest_health(epoch.get());
             if separate_rest.is_none() {
                 handle_slot_health(slot, health, timeline.cursor(), shared);
             }
@@ -7592,7 +7633,7 @@ fn run_bus_owned(
         // is still queued is owed to the separate files.
         if separate_rest.is_none() {
             let now = Instant::now();
-            let wall_cursor = wall_cursor_at(now, epoch, playout_delay);
+            let wall_cursor = wall_cursor_at(now, epoch.get(), playout_delay);
             if let Some(report) = stall.observe(
                 now,
                 wall_cursor.saturating_sub(timeline.cursor()),
@@ -7606,7 +7647,7 @@ fn run_bus_owned(
                 slot.timeline.discard_before(floor);
             }
         }
-        let next = epoch
+        let next = epoch.get()
             + playout_delay
             + Duration::from_nanos(
                 (timeline.cursor() + CHUNK_FRAMES as u64) * 1_000_000_000
@@ -7883,7 +7924,7 @@ fn run_bus_owned(
                 .source_taps
                 .is_some()
         {
-            let source_end = StopDrain::at(stop_requested_at, epoch, playout_delay).target;
+            let source_end = StopDrain::at(stop_requested_at, epoch.get(), playout_delay).target;
             silence_after_source_boundary(
                 &mut raw.samples,
                 start,
@@ -7921,7 +7962,7 @@ fn run_bus_owned(
             let (peak, captured_frames) = captured_peak(&raw);
             let active_generation =
                 (producer.is_some() && !draining.load(Ordering::Acquire)).then_some(generation);
-            let captured = epoch
+            let captured = epoch.get()
                 + Duration::from_nanos(
                     start.saturating_sub(logged_delay) * 1_000_000_000
                         / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
@@ -7956,7 +7997,7 @@ fn run_bus_owned(
                     return ReferenceHearing::Unknown;
                 };
                 microphone_reference_window(
-                    epoch,
+                    epoch.get(),
                     run_start_frame,
                     start,
                     timing.microphone_delay_frames,
@@ -8027,8 +8068,10 @@ fn run_bus_owned(
             system_settings,
             sounds: sounds_raw.as_deref(),
             limiter,
-            kept_for: stall
-                .chunk_kept_for(start, wall_cursor_at(Instant::now(), epoch, playout_delay)),
+            kept_for: stall.chunk_kept_for(
+                start,
+                wall_cursor_at(Instant::now(), epoch.get(), playout_delay),
+            ),
         };
         if let Some(rest) = separate_rest.as_ref() {
             chunk.write_for_separate_files(&mut separate_writer, draining)?;
@@ -8072,9 +8115,17 @@ fn run_bus_owned(
             // keep the stall episode current (plan 076): a reader that stops
             // for seconds is the output's fault, not the sources'.
             let now = Instant::now();
+            let slept = cut_sleep(now, &epoch);
+            if slept {
+                // Both sources start over from their next buffer's capture time.
+                clock = None;
+                if let Some(slot) = system.as_mut() {
+                    slot.restart_after_sleep(now);
+                }
+            }
             let unwatched = watch.look(now);
             activity.excuse_unwatched(unwatched, now);
-            if !unwatched.is_zero() {
+            if !slept && !unwatched.is_zero() {
                 stall.note_pause(BusPause::noticed(
                     unwatched,
                     now,
@@ -8085,13 +8136,13 @@ fn run_bus_owned(
             }
             if let Some(report) = stall.observe(
                 now,
-                wall_cursor_at(now, epoch, playout_delay).saturating_sub(timeline.cursor()),
+                wall_cursor_at(now, epoch.get(), playout_delay).saturating_sub(timeline.cursor()),
                 BusWritten::so_far(&timeline, system.as_ref(), retired_system),
             ) {
                 publish_output_stall(shared, report);
             }
             let placement = Placement {
-                epoch,
+                epoch: epoch.get(),
                 playout_delay,
                 output_behind: stall.output_behind(now),
                 backlog_frames: stall.backlog_frames(),
@@ -8119,7 +8170,7 @@ fn run_bus_owned(
                 slot.output_behind = placement.output_behind;
                 slot.backlog_frames = placement.backlog_frames;
                 slot.late_start = placement.late_start;
-                match slot.ingest_health(epoch) {
+                match slot.ingest_health(epoch.get()) {
                     SlotHealth::Healthy | SlotHealth::Stopped(_) => {}
                     health => deferred_health.push(health),
                 }
@@ -8256,7 +8307,7 @@ fn run_bus_owned(
         let frame = AudioFrame {
             timestamp_micros: start * 1_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
             captured_within: None,
-            captured_at: epoch
+            captured_at: epoch.get()
                 + Duration::from_nanos(start * 1_000_000_000 / u64::from(NATIVE_AUDIO_SAMPLE_RATE)),
             sample_rate: NATIVE_AUDIO_SAMPLE_RATE,
             channels: NATIVE_AUDIO_CHANNELS,
@@ -14126,7 +14177,7 @@ mod mix_tests {
             crate::audio::native_audio_fifo_path(&format!("golden-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
         let (reader, mut progress) = spawn_fifo_reader(path.clone());
-        let video_epoch = Arc::new(OnceLock::new());
+        let video_epoch = Arc::new(SessionEpoch::new());
         video_epoch.set(epoch).unwrap();
         let session = attach_prepared(
             Some(InitialAudioSource {
@@ -14467,10 +14518,7 @@ mod mix_tests {
     }
 
     /// The mix, with its microphone, that has yet to be told `video_epoch`.
-    async fn start_bus_untold(
-        video_epoch: Arc<OnceLock<Instant>>,
-        microphone: Vec<AudioFrame>,
-    ) -> Bus {
+    async fn start_bus_untold(video_epoch: Arc<SessionEpoch>, microphone: Vec<AudioFrame>) -> Bus {
         let count = Arc::new(AtomicU64::new(0));
         let producer = prepare_producer_with(
             move || Ok(timed_source("microphone:coreaudio:41", microphone, None)),
@@ -14554,7 +14602,7 @@ mod mix_tests {
         let fixture_gate = observation
             .as_ref()
             .and_then(|observation| observation.lock().unwrap().fixture_gate.clone());
-        let video_epoch = Arc::new(OnceLock::new());
+        let video_epoch = Arc::new(SessionEpoch::new());
         if fixture_gate.is_none() {
             video_epoch.set(epoch).unwrap();
         }
@@ -14827,6 +14875,52 @@ mod mix_tests {
                 "the microphone is back after the stall",
             );
         }
+    }
+
+    /// #3632: a sleep too long to keep is cut from the picture, so the sound
+    /// goes on right where it stopped instead of a whole sleep later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sleep_that_is_cut_leaves_no_silence_in_the_sound() {
+        const PAUSE_AT: usize = 96_000;
+        const PAUSE: usize = 48_000 * 5 / 2;
+        let epoch = Instant::now() + Duration::from_millis(100);
+        let mut microphone = signal_packets(epoch, 0, PAUSE_AT, 480, |_| (0.2, 0.2));
+        microphone.extend(signal_packets(
+            epoch,
+            PAUSE_AT + PAUSE,
+            48_000 * 6,
+            480,
+            |_| (0.2, 0.2),
+        ));
+        let take = Arc::new(SessionEpoch::cutting_after(Duration::from_secs(2)));
+        take.join_picture();
+        take.set(epoch).unwrap();
+        let bus = start_bus_untold(take.clone(), microphone).await;
+        bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
+            Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while *bus.progress.borrow() < PAUSE_AT + 96_000 {
+            assert!(Instant::now() < deadline, "the bus got past the sleep");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cut = take.cut(0).expect("the sleep is cut");
+        assert_eq!(take.cut(1), None);
+        assert!(cut >= Duration::from_millis(2_500), "{cut:?}");
+        let observation = bus.session.observation(false);
+        assert_eq!(observation.losses, vec![], "the microphone was not lost");
+        let (bytes, _) = bus.finish();
+        let samples = decode(&bytes);
+        let tolerance = 2 * CHUNK_FRAMES;
+        let before = frames_at(&samples, 24_000, PAUSE_AT - 24_000, 0.2);
+        assert!(before >= PAUSE_AT - 48_000 - tolerance, "before: {before}");
+        // A pause that overshoots on a slow runner only loses what the
+        // microphone would have captured meanwhile.
+        let late = (cut.as_millis() as usize - 2_500) * 48;
+        let after = frames_at(&samples, PAUSE_AT + 24_000, PAUSE_AT + 72_000, 0.2);
+        assert!(
+            after + late >= 48_000 - tolerance,
+            "after: {after}, {late} late"
+        );
     }
 
     /// Issue #3214: this computer stopped the whole backend for 2.5 s. The
@@ -16912,7 +17006,7 @@ mod mix_tests {
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
         let (reader, progress) = spawn_fifo_reader(path.clone());
-        let video_epoch = Arc::new(OnceLock::new());
+        let video_epoch = Arc::new(SessionEpoch::new());
         video_epoch.set(epoch).unwrap();
         // A 100 ms stall timeout; the system source delivers nothing at all
         // for 1.2 s (Windows loopback while nothing plays), then plays.
@@ -17299,7 +17393,7 @@ mod mix_tests {
             crate::audio::native_audio_fifo_path(&format!("mix-bus-{}", uuid::Uuid::new_v4()));
         crate::audio::create_native_audio_fifo(&path).unwrap();
         let (reader, progress) = spawn_reader_of_a_full_pipe(path.clone(), epoch);
-        let video_epoch = Arc::new(OnceLock::new());
+        let video_epoch = Arc::new(SessionEpoch::new());
         video_epoch.set(epoch).unwrap();
         let bus = Bus {
             session: attach_prepared_with(
@@ -18568,7 +18662,7 @@ mod mix_tests {
         for with_system in [false, true] {
             let opened = Instant::now() + Duration::from_millis(50);
             let epoch = opened + Duration::from_millis(100);
-            let video_epoch = Arc::new(OnceLock::new());
+            let video_epoch = Arc::new(SessionEpoch::new());
             let bus = start_bus_untold(
                 video_epoch.clone(),
                 signal_packets(opened, 0, 192_000, 480, placed_microphone),
@@ -19740,6 +19834,37 @@ mod mix_tests {
         ));
         assert_eq!(slot.timeline.losses().discarded_stale, 960);
         assert_eq!(slot.timeline.lost_ahead.frames(), 960);
+    }
+
+    /// #3632: after a sleep the capture thread hands over what it slept
+    /// through at once, and its queue drops parts of that.
+    #[test]
+    fn sound_after_a_cut_sleep_stays_at_its_time_whatever_the_burst_lost() {
+        let now = Instant::now();
+        let epoch = now - Duration::from_secs(1);
+        let awake = epoch + Duration::from_millis(800);
+        let (mut slot, _sender, _failure) = test_slot(0);
+        slot.timeline.cursor = 38_400;
+        slot.restart_after_sleep(awake);
+        let asleep = signal_packets(epoch, 19_200, 19_200, 480, system_signal);
+        for packet in asleep.into_iter().step_by(2) {
+            assert!(matches!(
+                slot.place(packet, epoch, now),
+                PlaceOutcome::Refused
+            ));
+        }
+        for packet in signal_packets(epoch, 38_400, 4_800, 480, system_signal) {
+            assert!(matches!(
+                slot.place(packet, epoch, now),
+                PlaceOutcome::Placed
+            ));
+        }
+        slot.ramp.joined = true;
+        slot.ramp.level = RAMP_FRAMES;
+        let chunk = slot.render();
+        let (left, right) = system_signal(38_400);
+        assert_eq!(chunk.samples[..2], [left, right]);
+        assert!(chunk.captured.iter().all(|captured| *captured));
     }
 
     #[test]

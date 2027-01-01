@@ -995,7 +995,7 @@ pub(crate) fn trim_audio_frame_before_epoch(
 fn attach_fifo_writer_with_stall_timeout(
     source: NativeAudioSource,
     fifo_path: PathBuf,
-    video_epoch: Option<Arc<OnceLock<Instant>>>,
+    video_epoch: Option<Arc<crate::session_epoch::SessionEpoch>>,
     source_stall_timeout: Duration,
 ) -> NativeAudioCaptureSession {
     let settings = source.processing_settings.load();
