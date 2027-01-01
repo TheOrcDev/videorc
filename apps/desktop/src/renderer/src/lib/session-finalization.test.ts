@@ -10,6 +10,7 @@ import {
   interruptedTakeBadge,
   isFinalizingSession,
   mayBeStartFailed,
+  soundMissingLine,
   startFailedBadge
 } from './session-finalization'
 
@@ -274,5 +275,17 @@ describe('finalizationNoticesForRows', () => {
       )
     ).toEqual([{ kind: 'failed', sessionId: 's-1', error: 'disk full' }])
     expect(active.size).toBe(0)
+  })
+})
+
+describe('soundMissingLine (W424)', () => {
+  it('says how much sound a take ended without, and nothing when none is missing', () => {
+    expect(soundMissingLine({ soundMissingMs: 1200 })).toBe(
+      'About 1 second of sound is missing, because your computer was too busy.'
+    )
+    expect(soundMissingLine({ soundMissingMs: 3200 })).toBe(
+      'About 3 seconds of sound are missing, because your computer was too busy.'
+    )
+    expect(soundMissingLine({})).toBeNull()
   })
 })

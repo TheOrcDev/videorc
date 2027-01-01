@@ -3605,6 +3605,12 @@ impl PerSource {
             system: self.system + other.system,
         }
     }
+
+    /// Never the sum: a second without the microphone and system audio is one
+    /// second.
+    fn most(self) -> u64 {
+        self.microphone.max(self.system)
+    }
 }
 
 /// W162: the take's missing sound and what was said about it. Every loss to a
@@ -3614,9 +3620,12 @@ impl PerSource {
 /// a device's clock does that on a fast computer too.
 #[derive(Debug, Default)]
 struct MissingSound {
-    /// Of the source that lost most, never the sum: a second without the
-    /// microphone and system audio is one second.
+    /// Of the source that lost most ([`PerSource::most`]).
     frames: u64,
+    /// W424: what each source lost while it was not muted.
+    heard: PerSource,
+    /// All that each source had lost at the last look.
+    seen: PerSource,
     said_ms: u64,
     said_at: Option<Instant>,
 }
@@ -3627,12 +3636,33 @@ const MISSING_SOUND_SAY_MS: u64 = 1_000;
 const MISSING_SOUND_SAY_AGAIN_AFTER: Duration = Duration::from_secs(15);
 
 impl MissingSound {
-    /// The total when it is time to say it; `finished` says what the take
-    /// ended with, if that is news.
+    /// What each source has lost by now. W424: what it lost while `muted`
+    /// (microphone, system audio) would have been silent anyway, so nobody
+    /// misses it. Asked only when something was lost.
+    fn note(&mut self, lost: PerSource, muted: impl FnOnce() -> (bool, bool)) {
+        let new = PerSource {
+            microphone: lost.microphone.saturating_sub(self.seen.microphone),
+            system: lost.system.saturating_sub(self.seen.system),
+        };
+        if new == PerSource::default() {
+            return;
+        }
+        self.seen = self.seen.plus(new);
+        let (microphone_muted, system_muted) = muted();
+        self.heard = self.heard.plus(PerSource {
+            microphone: if microphone_muted { 0 } else { new.microphone },
+            system: if system_muted { 0 } else { new.system },
+        });
+        self.frames = self.heard.most();
+    }
+
+    /// The total when it is time to say it. W424: `finished` always says what
+    /// the take ended with, so no "so far" stays behind and the Library has
+    /// the whole amount.
     fn claim(&mut self, now: Instant, finished: bool) -> Option<u64> {
         let missing_ms = self.frames * 1_000 / 48_000;
         let due = if finished {
-            missing_ms >= self.said_ms + MISSING_SOUND_SAY_MS
+            missing_ms >= MISSING_SOUND_SAY_MS
         } else {
             missing_ms >= MISSING_SOUND_SAY_MS
                 && self.said_at.is_none_or(|said_at| {
@@ -3919,14 +3949,13 @@ impl OutputStall {
         })
     }
 
-    /// W162: the sound missing so far, in frames, of the source that misses
-    /// most. An episode that is still open counts.
-    fn sound_missing(&self, written: BusWritten) -> u64 {
+    /// W162: the sound each source misses so far. An episode that is still open
+    /// counts.
+    fn sound_missing(&self, written: BusWritten) -> PerSource {
         let open = self.episode.map_or(PerSource::default(), |episode| {
             episode.pause.undelivered(written)
         });
-        let missing = written.lost.plus(self.undelivered).plus(open);
-        missing.microphone.max(missing.system)
+        written.lost.plus(self.undelivered).plus(open)
     }
 
     /// Issue #3214: a PCM write waited `wait` on the reader.
@@ -8335,7 +8364,19 @@ fn run_bus_owned(
         ));
         {
             let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-            shared.missing_sound.frames = sound_missing;
+            shared.missing_sound.note(sound_missing, || {
+                // A loss lies between what this chunk captured and now.
+                let now = Instant::now();
+                let captured = epoch
+                    + Duration::from_nanos(
+                        start.saturating_sub(logged_delay) * 1_000_000_000
+                            / u64::from(NATIVE_AUDIO_SAMPLE_RATE),
+                    );
+                let muted = |settings: &AudioProcessingSettingsHandle| {
+                    settings.load().muted || settings.muted_within(captured, now)
+                };
+                (muted(settings), muted(system_settings))
+            });
             shared.status.sample_cursor = timeline.cursor();
             shared.status.counters = after;
             // Plan 200 A2: clipping counts on every path.
@@ -14938,6 +14979,36 @@ mod mix_tests {
         }
     }
 
+    /// W424: this computer stops the whole backend for 2.5 s, and the take ends
+    /// with that much sound missing. A muted microphone misses none of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pause_costs_a_muted_microphone_no_sound() {
+        const PAUSE_AT: usize = 72_000;
+        const HOLE: usize = 120_000;
+        for muted in [false, true] {
+            let epoch = Instant::now() + Duration::from_millis(100);
+            let mut microphone = signal_packets(epoch, 0, PAUSE_AT, 480, |_| (0.2, 0.2));
+            let back = PAUSE_AT + HOLE;
+            microphone.extend(signal_packets(epoch, back, 480_000, 480, |_| (0.2, 0.2)));
+            let settings = AudioProcessingSettings {
+                muted,
+                ..AudioProcessingSettings::default()
+            };
+            let options = SessionAudioOptions::default();
+            let bus = start_bus(epoch, Some(microphone), settings, options).await;
+            bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
+                Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+            bus.wait_for_frames(back + 48_000).await;
+            let missing = bus.session.observation(true).sound_missing_ms;
+            bus.finish();
+            if muted {
+                assert_eq!(missing, None, "it was silent anyway");
+            } else {
+                assert!(missing >= Some(2_000), "{missing:?}");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn rnnoise_capture_health_stays_raw_while_output_is_suppressed() {
         use crate::protocol::MicrophoneNoiseSuppression;
@@ -15489,7 +15560,7 @@ mod mix_tests {
     /// each gap was, then when it has doubled, and at the end what the take
     /// ended with.
     #[test]
-    fn missing_sound_is_said_once_it_adds_up_and_again_when_it_doubles() {
+    fn missing_sound_is_said_once_it_adds_up_when_it_doubles_and_at_the_end() {
         let t0 = Instant::now();
         let at = |secs| t0 + Duration::from_secs(secs);
         let mut missing = MissingSound::default();
@@ -15504,9 +15575,31 @@ mod mix_tests {
         assert_eq!(now_missing(4_000, at(31), false), Some(4_000));
         assert_eq!(now_missing(9_000, at(40), false), None, "too soon");
         assert_eq!(now_missing(9_000, at(46), false), Some(9_000));
-        assert_eq!(now_missing(9_900, at(50), true), None, "no news");
-        assert_eq!(now_missing(12_000, at(50), true), Some(12_000));
+        // W424: the end says the whole amount, however little was added.
+        assert_eq!(now_missing(9_900, at(50), true), Some(9_900));
         assert_eq!(MissingSound::default().claim(t0, true), None);
+        let mut little = MissingSound {
+            frames: 990 * 48,
+            ..MissingSound::default()
+        };
+        assert_eq!(little.claim(t0, true), None, "not news at the end either");
+    }
+
+    /// W424: what a source loses while it is muted was silent anyway.
+    #[test]
+    fn sound_lost_while_muted_is_not_missing() {
+        let of = |microphone, system| PerSource { microphone, system };
+        let mut missing = MissingSound::default();
+        missing.note(of(0, 0), || unreachable!("nothing was lost"));
+        missing.note(of(48_000, 0), || (false, false));
+        assert_eq!(missing.frames, 48_000);
+        missing.note(of(480_000, 24_000), || (true, false));
+        assert_eq!(missing.frames, 48_000, "the microphone was muted");
+        missing.note(of(480_000, 24_000), || unreachable!("nothing new"));
+        missing.note(of(528_000, 480_000), || (false, true));
+        assert_eq!(missing.frames, 96_000, "system audio was muted");
+        missing.note(of(528_000, 576_000), || (false, false));
+        assert_eq!(missing.frames, 120_000, "now system audio misses most");
     }
 
     /// W162: a stall that never ends counts while it lasts, and what it costs
@@ -15521,7 +15614,7 @@ mod mix_tests {
         };
         let mut stall = OutputStall::default();
         stall.observe(t0, 480, silence(0));
-        assert_eq!(stall.sound_missing(silence(0)), 0);
+        assert_eq!(stall.sound_missing(silence(0)).most(), 0);
         // The bus did not run for 2 s with a microphone delivering until then.
         stall.note_pause(BusPause::noticed(
             ms(2_000),
@@ -15531,21 +15624,21 @@ mod mix_tests {
             None,
         ));
         stall.observe(t0 + ms(2_000), 96_000, silence(0));
-        assert_eq!(stall.sound_missing(silence(48_000)), 48_000);
+        assert_eq!(stall.sound_missing(silence(48_000)).most(), 48_000);
         // More silence than the pause lasted is not the pause's.
-        assert_eq!(stall.sound_missing(silence(200_000)), 96_000);
+        assert_eq!(stall.sound_missing(silence(200_000)).most(), 96_000);
         assert!(
             stall
                 .observe(t0 + ms(2_100), 480, silence(96_000))
                 .is_some()
         );
-        assert_eq!(stall.sound_missing(silence(96_000)), 96_000);
+        assert_eq!(stall.sound_missing(silence(96_000)).most(), 96_000);
         // A later loss adds to it, a later silence of the microphone does not.
         let later = BusWritten {
             microphone_silence: 400_000,
             ..lost(480)
         };
-        assert_eq!(stall.sound_missing(later), 96_480);
+        assert_eq!(stall.sound_missing(later).most(), 96_480);
     }
 
     /// W162: each source's loss counts once, and two that miss the same two
@@ -15562,7 +15655,7 @@ mod mix_tests {
             ..lost(960)
         };
         stall.observe(t0, 480, before);
-        assert_eq!(stall.sound_missing(before), 960);
+        assert_eq!(stall.sound_missing(before).most(), 960);
         let now = t0 + ms(2_000);
         stall.note_pause(BusPause::noticed(
             ms(2_000),
@@ -15581,9 +15674,9 @@ mod mix_tests {
             microphone_silence: 48_000 + 96_000,
             system_silence: 96_000,
         };
-        assert_eq!(stall.sound_missing(after), 960 + 96_000);
+        assert_eq!(stall.sound_missing(after).most(), 960 + 96_000);
         stall.observe(t0 + ms(2_100), 480, after);
-        assert_eq!(stall.sound_missing(after), 960 + 96_000);
+        assert_eq!(stall.sound_missing(after).most(), 960 + 96_000);
     }
 
     /// W162: a device whose driver drops packets, or whose clock drifts, loses
@@ -15594,7 +15687,7 @@ mod mix_tests {
         timeline.losses.producer_queue_full = 480_000;
         timeline.losses.discarded_stale = 480_000;
         let written = BusWritten::so_far(&timeline, None, RetiredSystem::default());
-        assert_eq!(OutputStall::default().sound_missing(written), 0);
+        assert_eq!(OutputStall::default().sound_missing(written).most(), 0);
     }
 
     #[test]
@@ -18379,10 +18472,10 @@ mod mix_tests {
     fn a_start_too_late_for_all_the_sound_says_what_is_missing() {
         let caught_up = |stall: &mut OutputStall, microphone: &AudioTimeline, slot: &SourceSlot| {
             let written = BusWritten::so_far(microphone, Some(slot), RetiredSystem::default());
-            let missing = stall.sound_missing(written);
+            let missing = stall.sound_missing(written).most();
             let now = Instant::now();
             let report = stall.observe(now, 480, written).expect("a report");
-            assert_eq!(stall.sound_missing(written), missing);
+            assert_eq!(stall.sound_missing(written).most(), missing);
             (report, missing)
         };
         for (late_ms, least_lost) in [(2_500, 23_520), (4_000, 95_000)] {

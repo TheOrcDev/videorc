@@ -986,6 +986,20 @@ pub fn separate_file_ended_early(session: &SessionListItem) -> Option<String> {
     Some(line)
 }
 
+/// `soundMissingLine`: how much sound a take ended without (W424). Rounded as
+/// the engine's notice says it (`sound_missing_words`), so the two agree.
+pub fn sound_missing_line(session: &SessionListItem) -> Option<String> {
+    let seconds = ((session.sound_missing_ms? + 500) / 1_000).max(1);
+    let sound = if seconds == 1 {
+        "1 second of sound is".to_string()
+    } else {
+        format!("{seconds} seconds of sound are")
+    };
+    Some(format!(
+        "About {sound} missing, because your computer was too busy."
+    ))
+}
+
 /// `takeSiblings`: the other rows of the same take, in Combined → Screen →
 /// Camera order (a row with no role last).
 pub fn take_siblings<'a>(
