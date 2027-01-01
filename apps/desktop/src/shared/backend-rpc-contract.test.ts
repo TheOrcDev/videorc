@@ -898,6 +898,11 @@ describe('backend RPC contract', () => {
     expect(validateBackendRpcResult('sessions.list', { items: [endedEarly] })).toEqual({
       items: [endedEarly]
     })
+    // Sound lost because the computer was too busy (W424).
+    const soundMissing = { ...item, soundMissingMs: 3200 }
+    expect(validateBackendRpcResult('sessions.list', { items: [soundMissing] })).toEqual({
+      items: [soundMissing]
+    })
     const finalized = {
       sessionId: 'session-1',
       state: 'finalized',
