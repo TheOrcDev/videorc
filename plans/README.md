@@ -183,9 +183,10 @@
   The display fixture (S2.3) and S3 are TODO. Startup, event volume and
   Library scrolling reuse [Plan 261](261-make-the-app-100x-faster.md) S5, S4
   and S7, remeasured on Windows. Three plans hang off it:
-  - [Plan 271](271-windows-preview-pacing.md): the 30 ms readback pace keeps
-    900 of 1,800 copies at 30 fps with ±4 ms jitter. S1 done (pinned by
-    tests); S2-S4 TODO.
+  - [Plan 271](271-windows-preview-pacing.md): the 30 ms readback pace
+    lost Preview pictures whenever a compose was 4 ms late. Seen in real
+    takes on one PC (2026-12-31) and replaced by a 30 fps schedule. An
+    Iris Xe retest and the app's own render count are TODO.
   - [Plan 272](272-static-preview.md): stop recomposing an unchanged Windows
     preview, as Plan 261 S2 already does on macOS. Built for scenes with no
     camera, screen or window: 14.2% to 3.4% of a core. A live screen costs

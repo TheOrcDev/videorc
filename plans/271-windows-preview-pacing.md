@@ -30,3 +30,17 @@ Only a successful copy advances the reference to `now`. In a 60-second simulatio
 - Run `pnpm smoke:windows-d3d11-media -- --verify-windows-rust`, `pnpm probe:preview-lifecycle`, `pnpm smoke:recording-studio`, `pnpm smoke:recording-matrix`, `cargo fmt --check --all` and `cargo test -p videorc-backend`. Require passing relevant tests and report unavailable hardware explicitly. Follow AGENTS.md for Windows async test repetition if applicable.
 
 Keep changes within the named files and their tests. Leave the presenter architecture, staging depth, buffer ownership, encoder queues and macOS preview alone. A measurement-only result is valid if the timing hypothesis does not explain the trace. Record that outcome in the index to avoid retuning by guesswork.
+
+## Result · 2026-12-31
+
+One Windows 11 PC (Core Ultra 7, a screen on the Intel GPU and one on a GTX 1650 SUPER), engine only, a CPU Preview ring open, each compose timed for about 11 to 16 s a take.
+
+**The loss is real, and comes and goes.** Of 16 takes at 60 fps, four held a Preview picture for more than 45 ms: 45, 4, 2 and 1 times. Of 10 takes at 30 fps, one did, once (61 ms). No take ran out of staging textures. In the takes with the most, each lost copy followed one late compose: gaps of about 20 and 13 ms instead of 16.7 and 16.7, which left the next copy 28.8 to 29.9 ms after the last.
+
+**Why a compose is late.** The capture thread waits up to 4 ms in `AcquireNextFrame` for a new desktop picture (`WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS`, #3617), and the compose waits for the device's lock meanwhile (`deviceLockWait` up to 4.9 ms). It needs a tick on which the screen has nothing new, so a display that redraws at every refresh hides it. The wait itself is unchanged.
+
+**The rule now.** `CopyPace` keeps a schedule of the Preview's 30 a second and takes a frame up to 6 ms early. A copy later than half an interval starts the schedule again. Each copy also moves the schedule an eighth of the way to itself. A first version without that move kept the rate but took frames 50 and 17 ms apart in one of two real takes: its schedule had begun on a late frame, which left the others at the edge of the 6 ms. Replayed over 20 recorded takes from 34 starting points each, that version had long gaps in 55 of 680 runs, the present one in none.
+
+**After.** Four takes at 60 fps and three at 30 fps, two of them with composes as late as before (gaps up to 21 ms): no picture held for more than 38 ms.
+
+Not measured: an Iris Xe laptop, AMD, the pictures the app's window draws (step 2's render count), or a completely still screen.

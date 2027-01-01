@@ -23,7 +23,7 @@
 //! which takes the frame as it is (`at_ring_size`).
 
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::E_POINTER;
 use windows::Win32::Graphics::Direct3D::Fxc::{
@@ -274,7 +274,7 @@ struct Pending {
     frame: Option<FrameMetadata>,
 }
 
-/// How many copies may wait for the GPU. Copies are made at most every
+/// How many copies may wait for the GPU. Copies are made about every
 /// `READBACK_INTERVAL` and each holds its texture until the GPU has drawn it,
 /// so the Preview's rate is at most this many per GPU delay. A GPU a frame
 /// behind needs three: a frame is copied during its compose, before the step
@@ -299,7 +299,7 @@ pub(crate) struct WindowsD3d11CpuReadback {
     /// The texture the next copy goes into when it is free.
     next: usize,
     copies: u64,
-    last_copy: Option<Instant>,
+    pace: CopyPace,
     /// The last copy's and the last step's parts, for the media thread's
     /// stage timers.
     last_copy_step: WindowsD3d11ReadbackStepTimings,
@@ -318,11 +318,43 @@ fn map_order(pending: [Option<(u64, bool)>; STAGING_TEXTURES]) -> Vec<usize> {
     slots
 }
 
-/// Whether a frame composed at `now` is due a copy. Only a copy moves `last`,
-/// so a source whose frames land alternately either side of the interval
-/// loses every other one (plan 271).
-fn copy_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|at| now.saturating_duration_since(at) >= READBACK_INTERVAL)
+/// How early a frame may be composed and still take the next copy. More than
+/// a compose's wobble: it waits up to 4 ms for the capture thread
+/// (`WINDOWS_D3D11_CAPTURE_POLL_WAIT_MS`), and the frame after a late one
+/// comes that much sooner. Less than half the 16.7 ms between 60 fps frames,
+/// so a frame never takes the next one's copy.
+const COPY_EARLY: Duration = Duration::from_millis(6);
+
+/// When composed frames are copied: on a schedule of the Preview's rate, not
+/// a least gap after the last copy. Such a gap turned a frame away whenever
+/// the copy before it was a few milliseconds late, and the Preview held its
+/// picture for a frame longer (plan 271).
+#[derive(Debug, Default)]
+struct CopyPace {
+    /// When the next copy is due; `None` before the first.
+    next: Option<Instant>,
+}
+
+impl CopyPace {
+    /// Whether a frame composed at `now` is due a copy.
+    fn due(&self, now: Instant) -> bool {
+        self.next.is_none_or(|next| now + COPY_EARLY >= next)
+    }
+
+    /// A frame composed at `now` was copied. The schedule holds through a
+    /// wobble, and moves an eighth of the way to the frame: one that began
+    /// on a late frame would otherwise keep every later frame at the edge of
+    /// `COPY_EARLY`, taking some and not others. A copy later than half an
+    /// interval starts it again from there, so copies missed in a stall are
+    /// never made up.
+    fn copied(&mut self, now: Instant) {
+        let from = match self.next {
+            Some(next) if now < next => next - (next - now) / 8,
+            Some(next) if now - next < READBACK_INTERVAL / 2 => next + (now - next) / 8,
+            _ => now,
+        };
+        self.next = Some(from + READBACK_INTERVAL);
+    }
 }
 
 /// The slot a copy goes into: a free one, `next` first. `None` while every
@@ -440,7 +472,7 @@ impl WindowsD3d11CpuReadback {
             pending: std::array::from_fn(|_| None),
             next: 0,
             copies: 0,
-            last_copy: None,
+            pace: CopyPace::default(),
             last_copy_step: WindowsD3d11ReadbackStepTimings::default(),
             last_step: WindowsD3d11ReadbackStepTimings::default(),
             still_drawing: 0,
@@ -475,7 +507,7 @@ impl WindowsD3d11CpuReadback {
     ) -> windows::core::Result<()> {
         let mut timings = WindowsD3d11ReadbackStepTimings::default();
         self.last_copy_step = timings;
-        if !copy_due(self.last_copy, now) {
+        if !self.pace.due(now) {
             return Ok(());
         }
         if free_slot(self.taken(), self.next).is_none() {
@@ -521,7 +553,7 @@ impl WindowsD3d11CpuReadback {
             height,
             frame: None,
         });
-        self.last_copy = Some(now);
+        self.pace.copied(now);
         self.next = (slot + 1) % self.staging.len();
         timings.submit_micros = Some(micros_since(submit_started));
         self.last_copy_step = timings;
@@ -894,7 +926,7 @@ mod tests {
         // green copy made meanwhile finishes before the red one is read, the
         // green one comes back and the red one is dropped.
         let green = filled(&device, &context, (64, 36), [0.0, 1.0, 0.0, 1.0]);
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut lease = 1;
         let frame = loop {
             lease += 1;
@@ -934,7 +966,7 @@ mod tests {
         let mut readback = WindowsD3d11CpuReadback::create(&device, &texture, 16, 16).unwrap();
         let now = Instant::now();
         readback.copy(&context, &texture, 1, (16, 16), now).unwrap();
-        let before_due = now + READBACK_INTERVAL - std::time::Duration::from_millis(1);
+        let before_due = now + READBACK_INTERVAL - COPY_EARLY - Duration::from_millis(1);
         readback
             .copy(&context, &texture, 2, (16, 16), before_due)
             .unwrap();
@@ -950,33 +982,133 @@ mod tests {
         assert_eq!(readback.copies, 2, "the next copy is due");
     }
 
-    /// Plan 271: how many copies the pace takes from `inputs` frames of a
-    /// steady `fps` source whose odd frames land `jitter_us` early.
-    fn copies_in_trace(fps: u64, jitter_us: u64, inputs: u64) -> u64 {
+    /// Plan 271: when the pace takes a copy from frames composed at
+    /// `composed_us`, in microseconds.
+    fn copies_in_trace(composed_us: impl IntoIterator<Item = u64>) -> Vec<u64> {
         let start = Instant::now();
-        let mut last = None;
-        let mut copies = 0;
-        for i in 0..inputs {
-            let at_us = (i * 1_000_000 + fps / 2) / fps - (i % 2) * jitter_us;
-            let now = start + std::time::Duration::from_micros(at_us);
-            if copy_due(last, now) {
-                last = Some(now);
-                copies += 1;
-            }
-        }
-        copies
+        let mut pace = CopyPace::default();
+        composed_us
+            .into_iter()
+            .filter(|&at_us| {
+                let now = start + Duration::from_micros(at_us);
+                let due = pace.due(now);
+                if due {
+                    pace.copied(now);
+                }
+                due
+            })
+            .collect()
     }
 
-    /// Plan 271 S1 pins today's rule before any change: 60 s of 30 fps
-    /// loses half its copies once the gaps alternate 29.3 and 37.3 ms.
+    /// Frame `i` of a steady `fps` source.
+    fn steady_us(fps: u64, i: u64) -> u64 {
+        (i * 1_000_000 + fps / 2) / fps
+    }
+
+    fn longest_gap_us(copies: &[u64]) -> u64 {
+        copies
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .max()
+            .unwrap()
+    }
+
+    /// Plan 271: a fixed least gap between copies lost half of a 30 fps
+    /// source whose frames were alternately 4 ms early.
     #[test]
-    fn the_copy_pace_drops_every_other_frame_when_jitter_straddles_its_interval() {
-        assert_eq!(copies_in_trace(30, 0, 1_800), 1_800);
-        assert_eq!(copies_in_trace(30, 3_000, 1_800), 1_800);
-        assert_eq!(copies_in_trace(30, 4_000, 1_800), 900);
-        // At 60 fps every other frame is declined in any case.
-        for jitter_us in [0, 3_000, 4_000] {
-            assert_eq!(copies_in_trace(60, jitter_us, 3_600), 1_800);
+    fn the_copy_pace_keeps_the_previews_rate_when_frames_wobble() {
+        for fps in [30, 60] {
+            for jitter_us in [0, 3_000, 4_000] {
+                for early in [0, 1] {
+                    let copies = copies_in_trace(
+                        (1..=fps * 60)
+                            .map(|i| steady_us(fps, i) - u64::from(i % 2 == early) * jitter_us),
+                    );
+                    assert!(
+                        (1_799..=1_801).contains(&copies.len()),
+                        "{fps} fps, {jitter_us} us early: {} copies in 60 s",
+                        copies.len()
+                    );
+                    assert!(longest_gap_us(&copies) < 45_000);
+                }
+            }
+        }
+    }
+
+    /// Measured on a PC: a compose waits for the capture thread, which holds
+    /// the device's lock for up to 4 ms while the screen has no new picture.
+    /// The copy after a late one was then 29.8 ms behind it, under the old
+    /// least gap of 30 ms, and the Preview held a picture for 46 ms.
+    #[test]
+    fn a_frame_composed_late_does_not_cost_the_next_one_its_copy() {
+        for fps in [30, 60] {
+            for late_us in [3_600, 5_000] {
+                // Every phase of a late frame against the copies.
+                for every in 2..=9 {
+                    let copies = copies_in_trace(
+                        (0..fps * 60)
+                            .map(|i| steady_us(fps, i) + u64::from(i % every == 0) * late_us),
+                    );
+                    assert!(
+                        (1_799..=1_801).contains(&copies.len()),
+                        "{fps} fps, each {every}th {late_us} us late: {} copies",
+                        copies.len()
+                    );
+                    assert!(longest_gap_us(&copies) < 45_000);
+                }
+            }
+        }
+    }
+
+    /// A real take's first frame can be composed late, as can any after it.
+    /// Wherever that leaves the schedule, the copies settle on the source's
+    /// own frames: a schedule that only counted intervals from there took
+    /// frames 50 and 17 ms apart for the rest of the take.
+    #[test]
+    fn the_copy_pace_settles_wherever_the_schedule_begins() {
+        for fps in [30, 60] {
+            for first_late_us in (0..33_000).step_by(250) {
+                // Half a millisecond of wobble either way.
+                let copies = copies_in_trace((0..fps * 60).filter_map(|i| {
+                    let at_us = 1_000 + steady_us(fps, i) + (i * 7_919) % 1_000;
+                    if i == 0 {
+                        Some(at_us + first_late_us)
+                    } else {
+                        (at_us > 2_000 + first_late_us).then_some(at_us)
+                    }
+                }));
+                let settled: Vec<u64> = copies
+                    .into_iter()
+                    .filter(|&at_us| at_us > 1_000_000)
+                    .collect();
+                assert!(
+                    longest_gap_us(&settled) < 45_000,
+                    "{fps} fps, first frame {first_late_us} us late: a gap of {} us",
+                    longest_gap_us(&settled)
+                );
+            }
+        }
+    }
+
+    /// However fast the source is, the copies stay at the Preview's rate
+    /// (give or take what an early copy moves the schedule).
+    #[test]
+    fn a_faster_source_is_copied_at_the_previews_rate() {
+        for fps in [31, 50, 59, 60, 90, 120, 144, 1_000] {
+            let copies = copies_in_trace((0..fps * 60).map(|i| steady_us(fps, i)));
+            assert!(
+                copies.len() <= 1_845,
+                "{fps} fps gave {} copies in 60 s",
+                copies.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_slower_than_the_preview_is_copied_whole() {
+        for fps in [5, 15, 24, 25, 29] {
+            let copies = copies_in_trace((0..fps * 60).map(|i| steady_us(fps, i)));
+            assert_eq!(copies.len() as u64, fps * 60, "{fps} fps");
         }
     }
 
@@ -984,27 +1116,25 @@ mod tests {
     fn the_copy_pace_starts_fresh_and_never_catches_up_after_a_stall() {
         let start = Instant::now();
         assert!(
-            copy_due(None, start),
+            CopyPace::default().due(start),
             "a new readback copies its first frame"
         );
-        let mut last = Some(start);
-        let mut copied = Vec::new();
-        for i in 0..30 {
-            let now = start
-                + std::time::Duration::from_secs(1)
-                + std::time::Duration::from_micros(i * 33_334);
-            if copy_due(last, now) {
-                copied.push(now);
-                last = Some(now);
-            }
+        for fps in [30, 60] {
+            // One second of frames, one second of nothing, one more second.
+            let copies =
+                copies_in_trace((0..fps).chain(2 * fps..3 * fps).map(|i| steady_us(fps, i)));
+            let after: Vec<u64> = copies
+                .iter()
+                .copied()
+                .filter(|&at| at >= 2_000_000)
+                .collect();
+            assert_eq!(after.first(), Some(&2_000_000), "the first frame back");
+            assert_eq!(after.len(), 30, "{fps} fps: the rate, and no more");
+            assert!(
+                after.windows(2).all(|pair| pair[1] - pair[0] > 33_000),
+                "{fps} fps: no burst to make up the stall"
+            );
         }
-        assert_eq!(copied.len(), 30, "one copy per frame after the stall");
-        assert!(
-            copied
-                .windows(2)
-                .all(|pair| pair[1] - pair[0] >= READBACK_INTERVAL),
-            "no burst to make up the stall"
-        );
     }
 
     /// #3113: the copy and the step each say which parts ran, for the media
@@ -1040,7 +1170,7 @@ mod tests {
             .copy(&context, &texture, 2, (16, 16), due(start, 1))
             .unwrap();
         assert_eq!(readback.last_copy_step().submit_micros, None);
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let landed = readback.step(&context, offered(2, None, true)).unwrap();
             let step = readback.last_step();
@@ -1114,7 +1244,7 @@ mod tests {
             "a freed texture takes the next frame"
         );
         hand_over(&context);
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         let frame = loop {
             if let Some(frame) = readback
                 .step(&context, offered(last + 2, None, true))
@@ -1163,7 +1293,7 @@ mod tests {
         texture: &ID3D11Texture2D,
         size: (u32, u32),
     ) -> ReadbackFrame {
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             // A lease per frame, rising across calls as the pool's do.
             let lease = readback.copies + 1;
