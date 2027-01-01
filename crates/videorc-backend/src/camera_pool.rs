@@ -4564,7 +4564,32 @@ mod tests {
         .await;
         let shown = crate::compositor::cameras_in_use(state).await.on_air;
         let asked: Vec<_> = numbers.iter().map(|number| key(*number).id).collect();
-        assert_eq!(shown, asked, "the scene shows them");
+        assert!(shown.starts_with(&asked), "the scene shows them: {shown:?}");
+    }
+
+    /// The 9:16 scene shows camera `number`.
+    async fn put_in_vertical_scene(state: &AppState, number: usize) {
+        let mut layout = default_layout_settings();
+        layout.layout_preset = crate::protocol::LayoutPreset::VerticalCameraOnly;
+        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
+            transition_ms: None,
+            sources: show(number).sources,
+            layout: layout.clone(),
+            video: Some(video()),
+            background: None,
+            protected_overlay_window_ids: Vec::new(),
+        });
+        crate::compositor::update_compositor_simulcast_scene(
+            state,
+            crate::protocol::CompositorSceneUpdateParams {
+                revision: 1,
+                scene: Some(scene),
+                layout,
+                active_screen: None,
+                transition_ms: None,
+            },
+        )
+        .await;
     }
 
     /// Camera 1 on air, camera 2 ready, and no room left for camera 3.
@@ -4659,55 +4684,10 @@ mod tests {
     async fn a_second_camera_never_takes_the_place_of_one_on_air() {
         // The 9:16 scene shows camera 2, the program asks for camera 3.
         let state = third_camera_without_room("test-room-for-2").await;
-        let mut layout = default_layout_settings();
-        layout.layout_preset = crate::protocol::LayoutPreset::VerticalCameraOnly;
-        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
-            transition_ms: None,
-            sources: show(2).sources,
-            layout: layout.clone(),
-            video: Some(video()),
-            background: None,
-            protected_overlay_window_ids: Vec::new(),
-        });
-        crate::compositor::update_compositor_simulcast_scene(
-            &state,
-            crate::protocol::CompositorSceneUpdateParams {
-                revision: 1,
-                scene: Some(scene),
-                layout,
-                active_screen: None,
-                transition_ms: None,
-            },
-        )
-        .await;
+        put_in_vertical_scene(&state, 2).await;
         let main = test_camera_generation(&entry(&state, 1)).await;
         let vertical = test_camera_generation(&entry(&state, 2)).await;
-        let in_program = {
-            let mut sources = show(1).sources;
-            sources.cameras = vec![key(3).id];
-            sources
-        };
-        let mut layout = default_layout_settings();
-        layout.layout_preset = crate::protocol::LayoutPreset::DualSplit;
-        let scene = crate::scene::scene_from_capture_config(crate::protocol::SceneConfigParams {
-            transition_ms: None,
-            sources: in_program,
-            layout: layout.clone(),
-            video: Some(video()),
-            background: None,
-            protected_overlay_window_ids: Vec::new(),
-        });
-        crate::compositor::update_compositor_scene(
-            &state,
-            crate::protocol::CompositorSceneUpdateParams {
-                revision: 2,
-                scene: Some(scene),
-                layout,
-                active_screen: None,
-                transition_ms: None,
-            },
-        )
-        .await;
+        put_in_scene(&state, 2, &[1, 3]).await;
         let shown = crate::compositor::cameras_in_use(&state).await.on_air;
         assert_eq!(shown, [key(1).id, key(3).id, key(2).id]);
 
@@ -4740,20 +4720,63 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_second_camera_waits_until_the_main_one_has_its_place() {
         let state = a_scene_with_a_camera_off_the_list().await;
-        let second = test_camera_generation(&entry(&state, 2)).await;
+        let ready = test_camera_generation(&entry(&state, 2)).await;
         let stop = begin_preview_camera_stop(&state).await;
         crate::preview_camera::finish_preview_camera_stop(stop).await;
+        let main = state.cameras.main();
+        main.lock().await.bandwidth_reason = Some(refused(false));
+        let used = crate::compositor::cameras_in_use(&state).await;
         let camera = new_entry();
-        let mut room = room::PortRoom::new(&state, &key(3).id, true);
+        let third = key(3).id;
+
+        // The main camera was refused on the full port: its place comes first.
+        let pool = &state.cameras;
+        assert!(!pool.room_may_help(&state, &third, &camera, &used).await);
+        let mut room = room::PortRoom::new(&state, &third, true);
         assert!(!room.make(&camera, &refused(false), false).await);
         room.settle(false).await;
-        assert_eq!(test_camera_generation(&entry(&state, 2)).await, second);
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, ready);
 
-        start_preview_camera(state.clone(), show(1)).await;
-        let mut room = room::PortRoom::new(&state, &key(3).id, true);
-        assert!(room.make(&camera, &refused(false), false).await);
+        // It failed for another reason: the second one need not wait for it.
+        main.lock().await.bandwidth_reason = None;
+        assert!(pool.room_may_help(&state, &third, &camera, &used).await);
+
+        // A start the keeper began is the main camera's by now: it never waits
+        // for itself.
+        main.lock().await.bandwidth_reason = Some(refused(false));
+        let mut room = room::PortRoom::new(&state, &key(1).id, true);
+        assert!(room.make(&main, &refused(false), false).await);
         assert!(!is_running(&cameras_status(&state).await, 2));
         room.settle(false).await;
+        crate::preview_camera::shutdown_preview_camera(&state).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_camera_the_vertical_scene_takes_over_never_gives_way_in_between() {
+        let state = a_scene_with_a_camera_off_the_list().await;
+        put_in_scene(&state, 2, &[1, 2]).await;
+        for _ in 0..200 {
+            if state.cameras.lock().beside[&key(2)].on_air {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(state.cameras.lock().beside[&key(2)].on_air);
+        let before = test_camera_generation(&entry(&state, 2)).await;
+
+        // The program goes from 1 and 2 to 1 and 3. The 9:16 scene, which comes
+        // right after it, shows camera 2.
+        put_in_scene(&state, 3, &[1, 3]).await;
+        let camera = new_entry();
+        let mut room = room::PortRoom::new(&state, &key(3).id, true);
+        let reason = refused(false);
+        let (made_room, ()) = tokio::join!(room.make(&camera, &reason, false), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            put_in_vertical_scene(&state, 2).await;
+        });
+        assert!(!made_room);
+        room.settle(false).await;
+        assert_eq!(test_camera_generation(&entry(&state, 2)).await, before);
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
 

@@ -110,7 +110,7 @@ impl PortRoom {
             if self.beside
                 && (!cameras.is_among(&used.on_air, &self.camera_id)
                     || cameras
-                        .main_goes_first(&self.state, &port, &used.on_air)
+                        .main_goes_first(&self.state, camera, &port, &used.on_air)
                         .await)
             {
                 return false;
@@ -247,10 +247,12 @@ impl CameraPool {
     }
 
     /// Whether the scene's main camera is on `port` and still without its
-    /// place there: a second one must not take it.
+    /// place there: a second one must not take it. Not when `camera` is the
+    /// main one itself by now, nor when the main one failed for another reason.
     async fn main_goes_first(
         &self,
         state: &AppState,
+        camera: &PreviewCameraSlot,
         port: &UsbBucketKey,
         on_air: &[String],
     ) -> bool {
@@ -259,7 +261,8 @@ impl CameraPool {
             let Some(key) = pool.main_key.as_ref() else {
                 return false;
             };
-            if pool.no_room_helped.contains(&key.id)
+            if std::sync::Arc::ptr_eq(&pool.main, camera)
+                || pool.no_room_helped.contains(&key.id)
                 || !on_air.iter().any(|id| pool.same_camera(id, &key.id))
             {
                 return false;
@@ -270,7 +273,11 @@ impl CameraPool {
             return false;
         }
         let view = camera_entry_view(&main).await;
-        !view.active && !view.unplugged && !view.lent_to_talk_show
+        let refused = matches!(
+            view.bandwidth_reason,
+            Some(PoolCameraReason::UsbFull { .. })
+        );
+        !view.active && (view.busy || refused) && !view.unplugged && !view.lent_to_talk_show
     }
 
     /// A camera no scene shows any more may ask for room again next time.
@@ -300,7 +307,10 @@ impl CameraPool {
         let Some(port) = state.camera_topology_for(camera_id).bucket_key() else {
             return false;
         };
-        if self.main_goes_first(state, &port, &used.on_air).await {
+        if self
+            .main_goes_first(state, camera, &port, &used.on_air)
+            .await
+        {
             return false;
         }
         let pool = self.lock();
