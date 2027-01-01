@@ -112,6 +112,20 @@ export const acceptedVulnerabilities = [
     via: 'zvariant 5.15.0 (zbus 5, oo7 0.6, atspi-common 0.13, accesskit_atspi_common 0.19)',
     reviewed: '2026-12-30',
     until: '2027-01-31'
+  },
+  // Another program of the same user on a Linux desktop could make a D-Bus
+  // service of our app hang until it is restarted, if that service adds,
+  // removes or looks up objects while it answers a call. Read in the code:
+  // ours (hide_window.rs) and the accessibility one (accesskit_unix) don't.
+  // Nothing can be read, changed or run, and zbus is built into the Linux app
+  // only. Fixed in zbus 5.19.3 and 6.12.0 (published 2026-12-31). PR #3590
+  // moves to them and removes this.
+  {
+    id: 'RUSTSEC-2026-0752',
+    crate: 'zbus',
+    via: 'zbus 5 (ashpd 0.13, oo7 0.6, accesskit_unix 0.22, atspi 0.29) and zbus 6.5 (notify-rust 4.19)',
+    reviewed: '2027-01-01',
+    until: '2027-01-31'
   }
 ]
 
