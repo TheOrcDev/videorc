@@ -18133,7 +18133,7 @@ fn windows_legacy_screen_output(screen: WindowsScreenId) -> Result<u32> {
                 ?error,
                 "Refusing Windows legacy ddagrab start because the chosen monitor is missing or on a non-default adapter"
             );
-            anyhow!(CHOSEN_SCREEN_NOT_FOUND_MESSAGE)
+            anyhow!(error.message())
         })
 }
 
