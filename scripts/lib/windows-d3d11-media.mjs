@@ -188,6 +188,7 @@ export const WINDOWS_D3D11_REQUIRED_RUST_TESTS = Object.freeze({
     'encoder_bridge::tests::windows_d3d11_writer_reports_session_totals_not_the_last_window',
     'windows_d3d11_device::runtime::encoder_worker_progress_tests::a_failed_worker_still_hands_over_the_inputs_it_took',
     'windows_d3d11_device::runtime::encoder_worker_progress_tests::windows_d3d11_writer_keeps_a_retired_generations_accepted_inputs',
+    'windows_d3d11_device::runtime::tests::a_wait_held_by_a_sleep_goes_on_until_the_answer',
     'windows_d3d11_encoder_contract::startup_failure_tests::mf_both_topology_failures_survive_long_multibyte_identity',
     'windows_d3d11_encoder_contract::startup_failure_tests::mf_unstructured_probe_failure_retains_its_reason',
     'windows_d3d11_encoder_contract::tests::windows_d3d11_encoder_callbacks_recycle_more_than_pool_capacity',

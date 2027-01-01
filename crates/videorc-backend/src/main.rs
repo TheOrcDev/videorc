@@ -339,6 +339,7 @@ mod system_audio_capture_linux;
 #[cfg(any(windows, all(test, target_os = "macos")))]
 mod system_audio_capture_windows;
 mod system_audio_session;
+mod system_sleep;
 #[cfg(test)]
 mod test_alloc;
 #[cfg(test)]
@@ -678,6 +679,8 @@ fn block_on_backend(runtime: &tokio::runtime::Runtime) -> Result<()> {
 fn block_on_backend(runtime: &tokio::runtime::Runtime) -> Result<()> {
     let (changes, receiver) = device_watch::channel();
     device_watch::install(changes);
+    #[cfg(target_os = "windows")]
+    system_sleep::install();
     runtime.block_on(run_backend(receiver))
 }
 

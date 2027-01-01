@@ -8150,9 +8150,14 @@ mod windows {
             if capture_stop_asked(stop_rx) {
                 return Ok(());
             }
-            if moved || reopen_wanted(shared) {
+            // The capture hung while its display changed. The picture a check
+            // put on air is this monitor's: it stays until the new capture's.
+            let silent = quiet.capture_hangs(Instant::now(), capture.dropped_frames());
+            if moved || silent || reopen_wanted(shared) {
                 let moved_at = Instant::now();
-                withdraw_now(shared);
+                if !silent || moved {
+                    withdraw_now(shared);
+                }
                 crate::diagnostics::mark_session_capture_disturbed();
                 drop(capture);
                 if !crate::windows_displays::wait_until_still(|| capture_stop_asked(stop_rx)) {
@@ -8172,11 +8177,20 @@ mod windows {
                         return Ok(());
                     }
                 };
-                tracing::info!(
-                    source_id = %config.source_id,
-                    after_ms = moved_at.elapsed().as_millis() as u64,
-                    "the chosen Windows monitor has a new place on the desktop; its capture was opened again"
-                );
+                let after_ms = moved_at.elapsed().as_millis() as u64;
+                if silent {
+                    tracing::warn!(
+                        source_id = %config.source_id,
+                        after_ms,
+                        "Windows Graphics Capture sent nothing while its display changed; the capture was opened again"
+                    );
+                } else {
+                    tracing::info!(
+                        source_id = %config.source_id,
+                        after_ms,
+                        "the chosen Windows monitor has a new place on the desktop; its capture was opened again"
+                    );
+                }
                 cadence_gate = WindowsCaptureCadenceGate::new(fps);
                 first_frame_deadline = Instant::now() + Duration::from_secs(8);
                 last_capture_drops = 0;
@@ -8220,6 +8234,9 @@ mod windows {
                     return Ok(());
                 }
             };
+            if checked.is_none() {
+                quiet.capture_sent_a_frame();
+            }
             if !cadence_gate.admit(frame.timestamp_100ns) {
                 let mut guard = shared
                     .lock()
@@ -8299,9 +8316,12 @@ mod windows {
             last_cpu_readback_at = Some(Instant::now());
             // A picture only the check found says nothing good about the
             // capture: a hung one would pass for a still display.
-            if newest_dropped || checked.is_some() {
+            if newest_dropped {
                 quiet.missed_a_frame();
-            } else {
+            }
+            if checked.is_some() {
+                quiet.found_by_check(capture_drops);
+            } else if !newest_dropped {
                 quiet.delivered(Instant::now());
             }
             buffer = publish_bgra_readback_frame(
@@ -8634,6 +8654,9 @@ mod windows {
     /// The least time between two checks.
     const QUIET_DISPLAY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
     const QUIET_DISPLAY_CHECK_TIMEOUT: Duration = Duration::from_millis(250);
+    /// A check found a picture the capture had not sent. A capture that works
+    /// sends that change itself within a frame or two; past this it hangs.
+    const SILENT_CAPTURE_GRACE: Duration = Duration::from_millis(500);
 
     /// Windows Graphics Capture says nothing while a display is still, and
     /// nothing either when it hangs. So the capture's silence stands for "the
@@ -8645,6 +8668,12 @@ mod windows {
     struct QuietDisplay {
         proven_at: Option<Instant>,
         checked_at: Option<Instant>,
+        /// A frame came and was not stored since the stored picture was the
+        /// display's: a check that finds another one is explained by it.
+        missed: bool,
+        /// A check found a picture the capture says nothing about, and how
+        /// many frames the capture had dropped by then.
+        unexplained: Option<(Instant, u64)>,
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -8660,16 +8689,49 @@ mod windows {
         /// The newest frame is the stored picture.
         fn delivered(&mut self, now: Instant) {
             self.proven_at = Some(now);
+            self.missed = false;
+        }
+
+        /// The capture runs, whatever becomes of this frame.
+        fn capture_sent_a_frame(&mut self) {
+            self.unexplained = None;
         }
 
         /// A frame came and was not stored: the display may look different.
         fn missed_a_frame(&mut self) {
             self.proven_at = None;
+            self.missed = true;
         }
 
         fn checked(&mut self, now: Instant, same: bool) {
             self.checked_at = Some(now);
             self.proven_at = same.then_some(now);
+            if same {
+                self.missed = false;
+                self.unexplained = None;
+            }
+        }
+
+        /// The stored picture is one only the check found. `dropped_frames`:
+        /// all the capture dropped so far.
+        fn found_by_check(&mut self, dropped_frames: u64) {
+            self.proven_at = None;
+            if std::mem::take(&mut self.missed) {
+                self.unexplained = None;
+            } else if self
+                .unexplained
+                .is_none_or(|(_, dropped)| dropped != dropped_frames)
+            {
+                self.unexplained = self.checked_at.map(|at| (at, dropped_frames));
+            }
+        }
+
+        /// The display changed and the capture has not said so.
+        fn capture_hangs(&self, now: Instant, dropped_frames: u64) -> bool {
+            self.unexplained.is_some_and(|(at, dropped)| {
+                dropped_frames == dropped
+                    && now.saturating_duration_since(at) >= SILENT_CAPTURE_GRACE
+            })
         }
 
         fn verdict(&self, now: Instant) -> QuietVerdict {
@@ -9110,6 +9172,54 @@ mod windows {
             );
             gate.hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
             assert!(!due(&quiet, after(70)).0, "no check while hidden");
+        }
+
+        /// #3644: after a sleep and the sign-in the capture sent nothing more
+        /// and raised no error. Its display went on changing, and the take
+        /// showed what a check found every five seconds.
+        #[test]
+        fn a_capture_that_says_nothing_about_a_change_is_opened_again() {
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            let found = |quiet: &mut QuietDisplay, ms, drops| {
+                quiet.checked(at(ms), false);
+                quiet.found_by_check(drops);
+            };
+            let mut quiet = QuietDisplay::default();
+            quiet.delivered(start);
+            assert!(!quiet.capture_hangs(at(60_000), 0), "a still display");
+            quiet.checked(at(5_000), true);
+            assert!(!quiet.capture_hangs(at(60_000), 0), "checked, and still");
+
+            found(&mut quiet, 10_000, 0);
+            assert!(!quiet.capture_hangs(at(10_499), 0), "it may be on its way");
+            assert!(quiet.capture_hangs(at(10_500), 0));
+            assert!(!quiet.capture_hangs(at(10_500), 1), "sent, no free slot");
+            quiet.capture_sent_a_frame();
+            assert!(!quiet.capture_hangs(at(60_000), 0), "it was on its way");
+
+            // The capture did send the change, and it was not stored.
+            quiet.delivered(at(11_000));
+            quiet.missed_a_frame();
+            found(&mut quiet, 12_000, 0);
+            assert!(!quiet.capture_hangs(at(60_000), 0));
+            // Nothing explains the next one.
+            found(&mut quiet, 13_000, 0);
+            assert!(quiet.capture_hangs(at(13_500), 0));
+
+            // One dropped frame during the wait explains one picture, and the
+            // wait begins again with the next.
+            assert!(!quiet.capture_hangs(at(13_500), 1));
+            quiet.missed_a_frame();
+            found(&mut quiet, 14_000, 1);
+            assert!(!quiet.capture_hangs(at(60_000), 1));
+            found(&mut quiet, 15_000, 1);
+            assert!(!quiet.capture_hangs(at(15_499), 1));
+            assert!(quiet.capture_hangs(at(15_500), 1));
+            // Also when the drop was counted only after the next check.
+            found(&mut quiet, 16_000, 2);
+            assert!(!quiet.capture_hangs(at(16_499), 2));
+            assert!(quiet.capture_hangs(at(16_500), 2));
         }
 
         #[test]
