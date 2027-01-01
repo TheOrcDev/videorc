@@ -13,7 +13,7 @@
 // smoke handshake and its backend, and asks for the UI tree: the main window
 // must be there with a size. Checking files alone passed a debug build that
 // could not create its DirectX renderer on another machine.
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -24,6 +24,7 @@ import {
   launchDevApp
 } from './lib/app-launcher.mjs'
 import { mainWindowProblem } from './lib/gpui-windows-launch.mjs'
+import { removeProfileDir } from './lib/profile-dir-removal.mjs'
 import { requestSmokeCommand } from './lib/smoke-command-client.mjs'
 
 const at = process.argv.indexOf('--binary')
@@ -95,7 +96,6 @@ try {
   process.exitCode = 1
 } finally {
   if (app) await app.stop().catch(() => {})
-  // Windows may hold the folder a moment longer than the app runs.
-  rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+  await removeProfileDir(stateDir, { label: 'gpui-launch' })
 }
 if (!process.exitCode) console.log('[gpui-launch] ok')

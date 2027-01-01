@@ -13826,13 +13826,10 @@ fn persist_finalization_or_recovery_with_fault(
         .performance_check
         .made_session(&finalization.session_id)
     {
-        if let Err(error) = state
+        return state
             .database
             .finalize_session_with_diagnostics(finalization)
-        {
-            tracing::info!("A performance check's session ended without its row: {error:#}");
-        }
-        return Ok(());
+            .map_err(|error| format!("A performance check's session was not stored: {error:#}"));
     }
     // A pre-existing record may still own a partial or published MP4 while the
     // live terminal path falls back to the MKV. In that case it remains the

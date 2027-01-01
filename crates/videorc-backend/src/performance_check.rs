@@ -1973,9 +1973,11 @@ mod tests {
     }
 
     /// A start that was cut off may end after the check has taken its row
-    /// (a slow Windows PC, 2026-12-31).
-    #[test]
-    fn a_check_leaves_no_recovery_file_and_a_recording_still_does() {
+    /// (a slow Windows PC, 2026-12-31). The check's session comes from the
+    /// real start: captions without a microphone refuse it once its row is
+    /// written and before any capture runs.
+    #[tokio::test]
+    async fn a_check_leaves_no_recovery_file_and_a_recording_still_does() {
         let state = test_state();
         let left_by = |session_id: &str| {
             let failed = crate::storage::SessionFinalization::new(
@@ -1992,9 +1994,29 @@ mod tests {
                 crate::recording::persist_finalization_or_recovery(&state, &failed, &mut left);
             (stored.is_ok(), left)
         };
-        let check = uuid::Uuid::new_v4().to_string();
-        adopt_session(&state, &check).unwrap();
-        assert_eq!(left_by(&check), (true, None));
+        let directory =
+            std::env::temp_dir().join(format!("videorc-check-start-{}", uuid::Uuid::new_v4()));
+        let video = ladder_under_ceiling(1280, 720, 30).remove(0);
+        let mut params = benchmark_session_params(&video, &directory);
+        params.captions = Some(crate::protocol::CaptionsSessionParams {
+            enabled: true,
+            ..Default::default()
+        });
+        let refused = tokio::time::timeout(
+            Duration::from_secs(20),
+            crate::recording::start_session(state.clone(), params),
+        )
+        .await
+        .expect("refused before any capture runs")
+        .expect_err("captions without a microphone");
+        let _ = std::fs::remove_dir(&directory);
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("Live captions require"), "{refused}");
+        let started = state.performance_check.sessions.lock().unwrap().clone();
+        assert_eq!(started.len(), 1, "the start named its session");
+        let rows = state.database.take_performance_check_sessions().unwrap();
+        assert_eq!(rows.len(), 1, "and hid its row");
+        assert_eq!(left_by(&started[0]), (false, None));
 
         let recording = uuid::Uuid::new_v4().to_string();
         let (stored, left) = left_by(&recording);
