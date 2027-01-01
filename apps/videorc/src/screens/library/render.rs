@@ -1343,7 +1343,7 @@ impl LibraryScreen {
 
         // Under the whole row, from the title's edge: the Name column is no
         // wider than its poster in a small window (W135).
-        let ended_early = row.ended_early.as_ref().map(|line| {
+        let note = |kind: &str, line: &String| {
             div()
                 .pl(px(size::GUTTER
                     + COLUMN_SELECT
@@ -1354,10 +1354,14 @@ impl LibraryScreen {
                 .type_scale(text::META)
                 .text_color(muted)
                 .child(videorc_kit::label::static_text_with_id(
-                    SharedString::from(format!("ended-early-{}", row.id)),
+                    SharedString::from(format!("{kind}-{}", row.id)),
                     line.clone(),
                 ))
-        });
+        };
+        let ended_early = row.ended_early.as_ref();
+        let ended_early = ended_early.map(|line| note("ended-early", line));
+        let sound_missing = row.sound_missing.as_ref();
+        let sound_missing = sound_missing.map(|line| note("sound-missing", line));
         // Electron's LIBRARY_ROW_CLASS: a picked or revealed row is tinted;
         // the active row only shows the inset focus ring, and only while the
         // list has focus from a key (`focus-visible`), not on opening.
@@ -1399,6 +1403,7 @@ impl LibraryScreen {
                 ],
             ))
             .children(ended_early)
+            .children(sound_missing)
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                     let m = event.modifiers();

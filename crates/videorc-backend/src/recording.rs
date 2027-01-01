@@ -13264,6 +13264,21 @@ fn emit_sound_missing_health_event(state: &AppState, session_id: &str, message: 
     );
 }
 
+/// W424: the take ended with sound missing. The notice gets the whole amount,
+/// and the Library keeps it with the take.
+fn finish_sound_missing(state: &AppState, session_id: &str, missing_ms: u64, message: &str) {
+    if let Err(error) = state
+        .database
+        .set_session_sound_missing(session_id, missing_ms)
+    {
+        state.emit_log(
+            "warn",
+            format!("Could not keep how much sound is missing from session {session_id}: {error}"),
+        );
+    }
+    emit_sound_missing_health_event(state, session_id, message);
+}
+
 /// `None` for a session nobody keeps: Clips alone, or the performance check.
 fn sound_missing_message(
     active: &ActiveRecording,
@@ -14143,9 +14158,9 @@ async fn monitor_session(
                     unreported_source_loss_after_ms: observation.losses,
                     unreported_recoveries: observation.recoveries,
                     unreported_output_stalls: observation.output_stalls,
-                    unreported_sound_missing: observation
+                    sound_missing: observation
                         .sound_missing_ms
-                        .and_then(|ms| sound_missing_message(active, ms, true)),
+                        .and_then(|ms| Some((ms, sound_missing_message(active, ms, true)?))),
                     unreported_denoise_events: observation.denoise_events,
                     system_audio: system_audio_sample(active),
                 }
@@ -14531,8 +14546,8 @@ async fn monitor_session(
         for report in &native_audio_stats.unreported_output_stalls {
             emit_audio_output_stalled_health_event(&state, &session_id, report);
         }
-        if let Some(message) = &native_audio_stats.unreported_sound_missing {
-            emit_sound_missing_health_event(&state, &session_id, message);
+        if let Some((missing_ms, message)) = &native_audio_stats.sound_missing {
+            finish_sound_missing(&state, &session_id, *missing_ms, message);
         }
         for recovery in &native_audio_stats.unreported_recoveries {
             emit_microphone_recovered_health_event(&state, &session_id, recovery);
@@ -17102,8 +17117,8 @@ struct NativeAudioStats {
     /// Recoveries and output stalls the sampler had not reported (plan 076).
     unreported_recoveries: Vec<crate::session_audio::SourceRecovery>,
     unreported_output_stalls: Vec<crate::session_audio::OutputStallReport>,
-    /// What the take's missing sound came to, when the sampler last said less.
-    unreported_sound_missing: Option<String>,
+    /// What the take's missing sound came to, in ms and in words.
+    sound_missing: Option<(u64, String)>,
     /// Noise reduction episodes the sampler had not reported.
     unreported_denoise_events: Vec<crate::session_audio::MicrophoneDenoiseSilencedEvent>,
     /// Final system-audio counters and events the sampler had not reported
@@ -35856,6 +35871,34 @@ mod tests {
         assert!(legacy > pressed_at + chrono::Duration::seconds(9));
     }
 
+    /// W424: the end of a take leaves the whole amount, in the notice and in the
+    /// Library. A take that kept its sound has none.
+    #[tokio::test]
+    async fn a_finished_take_keeps_how_much_sound_is_missing() {
+        let state = test_state();
+        for id in ["lost", "whole"] {
+            state.database.ensure_fake_live_chat_session(id).unwrap();
+        }
+        finish_sound_missing(&state, "lost", 3_200, "The whole amount.");
+
+        let page = state.database.list_session_items_page(None, 10).unwrap();
+        let missing = |id: &str| {
+            let item = page.items.iter().find(|item| item.id == id).unwrap();
+            item.sound_missing_ms
+        };
+        assert_eq!(missing("lost"), Some(3_200));
+        assert_eq!(missing("whole"), None);
+        let said: Vec<_> = state
+            .database
+            .list_health_events("lost")
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.code == SOUND_MISSING_CODE)
+            .map(|event| event.message)
+            .collect();
+        assert_eq!(said, ["The whole amount."]);
+    }
+
     /// Clips alone and the performance check keep no take to warn about.
     #[test]
     fn missing_sound_is_said_only_for_a_take() {
@@ -36904,7 +36947,7 @@ mod tests {
             unreported_source_loss_after_ms: vec![],
             unreported_recoveries: vec![],
             unreported_output_stalls: vec![],
-            unreported_sound_missing: None,
+            sound_missing: None,
             unreported_denoise_events: vec![],
             system_audio: None,
         };
