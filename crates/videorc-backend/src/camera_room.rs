@@ -5,6 +5,11 @@
 //! it runs or none is left to close. Meanwhile the keeper opens nothing on that
 //! port. A camera on air, or one a file records, never gives way.
 //!
+//! A scene's second camera asks for room the same way (W422), once per scene
+//! and only where the system says for certain that the port is full. The keeper
+//! starts it again for that as soon as a scene shows it
+//! ([`CameraPool::room_may_help`]).
+//!
 //! A camera that gave way stays closed while the port is full, like any ready
 //! camera without room on it (`super::usb_full_paused`), and the keeper opens it
 //! again when the port has room. If the start came to nothing, that is at once.
@@ -23,13 +28,18 @@ use crate::state::AppState;
 /// A camera that takes longer to close doesn't hold up the one going on air.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// What one start of the main camera closed to get on its port.
+/// What one start of a camera closed to get on its port.
 pub(crate) struct PortRoom {
     state: AppState,
     camera_id: String,
+    /// Not the main camera: a ready one, which gets room only while a scene
+    /// shows it beside the main one.
+    beside: bool,
     /// The port, while this keeps it free of ready cameras.
     held: Option<UsbBucketKey>,
     gave_way: Vec<PreviewCameraSlot>,
+    /// A camera was asked to close, whether it did or not.
+    asked: bool,
     try_again: bool,
     live: bool,
 }
@@ -42,12 +52,14 @@ enum Candidate {
 }
 
 impl PortRoom {
-    pub(crate) fn new(state: &AppState, camera_id: &str) -> Self {
+    pub(crate) fn new(state: &AppState, camera_id: &str, beside: bool) -> Self {
         Self {
             state: state.clone(),
             camera_id: camera_id.to_string(),
+            beside,
             held: None,
             gave_way: Vec::new(),
+            asked: false,
             try_again: false,
             live: false,
         }
@@ -59,9 +71,9 @@ impl PortRoom {
     }
 
     /// `camera` was refused for `reason`: close one ready camera on its port.
-    /// `false` when there is none, and for a `recovery` of a camera that did
-    /// not start with that room either, so repeated tries never close and open
-    /// the ready cameras in turns.
+    /// `false` when there is none, and for a `recovery` (or any start of a
+    /// second camera) of one that did not start with that room either, so
+    /// repeated tries never close and open the ready cameras in turns.
     pub(crate) async fn make(
         &mut self,
         camera: &PreviewCameraSlot,
@@ -71,12 +83,16 @@ impl PortRoom {
         let PoolCameraReason::UsbFull { suspected, .. } = reason else {
             return false;
         };
+        // A guess is not enough to close a camera for a second one.
+        if self.beside && *suspected {
+            return false;
+        }
         let Some(port) = self.state.camera_topology_for(&self.camera_id).bucket_key() else {
             return false;
         };
         {
             let mut pool = self.state.cameras.lock();
-            if recovery && pool.no_room_helped.as_ref() == Some(&self.camera_id) {
+            if (recovery || self.beside) && pool.no_room_helped.contains(&self.camera_id) {
                 return false;
             }
             if self.held.is_none() {
@@ -85,11 +101,15 @@ impl PortRoom {
             }
         }
         loop {
-            let used = crate::compositor::cameras_in_use(&self.state).await.all;
-            match self.next(camera, &port, &used) {
+            let used = crate::compositor::cameras_in_use(&self.state).await;
+            if self.beside && !self.state.cameras.is_among(&used.on_air, &self.camera_id) {
+                return false;
+            }
+            match self.next(camera, &port, &used.all) {
                 None => return false,
                 Some(Candidate::Wait(rest)) => tokio::time::sleep(rest).await,
                 Some(Candidate::Close(key, slot)) => {
+                    self.asked = true;
                     let reason = PoolCameraReason::UsbFull {
                         other_camera_ids: vec![self.camera_id.clone()],
                         suspected: *suspected,
@@ -122,8 +142,7 @@ impl PortRoom {
         }
     }
 
-    /// The next camera to close, marked so that the keeper leaves it alone: one
-    /// nobody asked for any more, then the ready list from its end.
+    /// The next camera to close, marked so that the keeper leaves it alone.
     fn next(
         &self,
         camera: &PreviewCameraSlot,
@@ -131,34 +150,7 @@ impl PortRoom {
         used: &[String],
     ) -> Option<Candidate> {
         let mut pool = self.state.cameras.lock();
-        let (key, slot, rest) = pool
-            .beside
-            .iter()
-            .filter(|(key, beside)| {
-                !std::sync::Arc::ptr_eq(&beside.slot, camera)
-                    && !beside.reopen.pausing
-                    && !used.iter().any(|id| pool.same_camera(id, &key.id))
-                    && self
-                        .state
-                        .camera_reservations
-                        .has_reservation(camera_slot_id(&beside.slot))
-                    && self
-                        .state
-                        .camera_topology_for(&key.id)
-                        .bucket_key()
-                        .as_ref()
-                        == Some(port)
-            })
-            .max_by_key(|(key, _)| {
-                pool.ready
-                    .iter()
-                    .position(|ready| pool.same_camera(&ready.id, &key.id))
-                    .unwrap_or(usize::MAX)
-            })
-            .map(|(key, beside)| {
-                let rest = LEFT_SCENE_GRACE.saturating_sub(beside.left_scene_at.elapsed());
-                (key.clone(), std::sync::Arc::clone(&beside.slot), rest)
-            })?;
+        let (key, slot, rest) = pool.only_ready_on(&self.state, camera, port, used)?;
         if !rest.is_zero() {
             return Some(Candidate::Wait(rest));
         }
@@ -186,15 +178,18 @@ impl Drop for PortRoom {
             return;
         };
         let in_vain = !self.live && !self.gave_way.is_empty();
+        // The keeper starts a second camera again by itself: one answer is
+        // enough, also when the camera asked to close did not.
+        let no_help = in_vain || (self.beside && !self.live && self.asked);
         {
             let mut pool = self.state.cameras.lock();
             if let Some(at) = pool.held_ports.iter().position(|held| *held == port) {
                 pool.held_ports.remove(at);
             }
-            if in_vain {
-                pool.no_room_helped = Some(self.camera_id.clone());
+            if no_help {
+                pool.no_room_helped.insert(self.camera_id.clone());
             } else if self.live {
-                pool.no_room_helped = None;
+                pool.no_room_helped.clear();
             }
         }
         if in_vain {
@@ -216,9 +211,79 @@ impl CameraPool {
         let port = state.camera_topology_for(camera_id).bucket_key();
         port.is_some_and(|port| self.lock().held_ports.contains(&port))
     }
+
+    pub(super) fn is_among(&self, cameras: &[String], camera_id: &str) -> bool {
+        let pool = self.lock();
+        cameras.iter().any(|id| pool.same_camera(id, camera_id))
+    }
+
+    /// The next scene that shows such a camera may ask for room again.
+    pub(super) fn forget_no_room_helped(&self, on_air: &[String]) {
+        let mut pool = self.lock();
+        if pool.no_room_helped.is_empty() {
+            return;
+        }
+        let mut asked = std::mem::take(&mut pool.no_room_helped);
+        asked.retain(|asked| {
+            pool.main_key.as_ref().is_some_and(|main| main.id == *asked)
+                || on_air.iter().any(|id| pool.same_camera(id, asked))
+        });
+        pool.no_room_helped = asked;
+    }
+
+    /// Whether a second camera of a scene, closed for a full port, is worth
+    /// another start: one that is only ready holds the port and was not asked
+    /// in vain yet. `used` are the cameras nobody may close.
+    pub(super) fn room_may_help(
+        &self,
+        state: &AppState,
+        camera_id: &str,
+        camera: &PreviewCameraSlot,
+        used: &[String],
+    ) -> bool {
+        let Some(port) = state.camera_topology_for(camera_id).bucket_key() else {
+            return false;
+        };
+        let pool = self.lock();
+        !pool.no_room_helped.contains(camera_id)
+            && pool.only_ready_on(state, camera, &port, used).is_some()
+    }
 }
 
 impl PoolState {
+    /// The open camera on `port` to close first, other than `camera` and the
+    /// ones `used`: one nobody asked for any more, then the ready list from its
+    /// end. With it, how long the scene commit in flight may still show it.
+    fn only_ready_on(
+        &self,
+        state: &AppState,
+        camera: &PreviewCameraSlot,
+        port: &UsbBucketKey,
+        used: &[String],
+    ) -> Option<(SourceKey, PreviewCameraSlot, Duration)> {
+        self.beside
+            .iter()
+            .filter(|(key, beside)| {
+                !std::sync::Arc::ptr_eq(&beside.slot, camera)
+                    && !beside.reopen.pausing
+                    && !used.iter().any(|id| self.same_camera(id, &key.id))
+                    && state
+                        .camera_reservations
+                        .has_reservation(camera_slot_id(&beside.slot))
+                    && state.camera_topology_for(&key.id).bucket_key().as_ref() == Some(port)
+            })
+            .max_by_key(|(key, _)| {
+                self.ready
+                    .iter()
+                    .position(|ready| self.same_camera(&ready.id, &key.id))
+                    .unwrap_or(usize::MAX)
+            })
+            .map(|(key, beside)| {
+                let rest = LEFT_SCENE_GRACE.saturating_sub(beside.left_scene_at.elapsed());
+                (key.clone(), std::sync::Arc::clone(&beside.slot), rest)
+            })
+    }
+
     #[cfg(test)]
     pub(super) fn holds_no_port(&self) -> bool {
         self.held_ports.is_empty()
