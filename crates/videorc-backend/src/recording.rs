@@ -5740,7 +5740,7 @@ async fn start_session_with_timeline(
         if params.purpose.is_performance_check() {
             // Benchmark rows never reach the Library and must not replace the
             // user's remembered capture; the performance check deletes them.
-            state.database.mark_session_performance_check(&session_id)?;
+            crate::performance_check::adopt_session(&state, &session_id)?;
         } else {
             // `params` holds each destination's key from the secret store
             // (hydrated above); the saved copy holds none.
@@ -13884,6 +13884,18 @@ fn persist_finalization_or_recovery_with_fault(
     // Plan 181: a buffer-only session has no row and no media to recover.
     if crate::replay_buffer::is_rowless_session(state, &finalization.session_id) {
         return Ok(());
+    }
+    // A performance check removes its rows and files itself. One whose start
+    // was cut off may end after that: a recovery file for it would be tried
+    // in vain at every launch.
+    if state
+        .performance_check
+        .made_session(&finalization.session_id)
+    {
+        return state
+            .database
+            .finalize_session_with_diagnostics(finalization)
+            .map_err(|error| format!("A performance check's session was not stored: {error:#}"));
     }
     // A pre-existing record may still own a partial or published MP4 while the
     // live terminal path falls back to the MKV. In that case it remains the
