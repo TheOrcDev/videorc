@@ -2085,12 +2085,16 @@ async fn start_registered_preview_camera(
     state: AppState,
     prepared: PreparedCameraStart,
 ) -> PreviewCameraStatus {
-    let mut room = PortRoom::new(&state, &prepared.camera_id);
+    let beside = prepared.lease.consumer == SourceConsumerReason::Ready;
+    let mut room = PortRoom::new(&state, &prepared.camera_id, beside);
     loop {
         let status =
             try_registered_preview_camera(state.clone(), prepared.clone(), &mut room).await;
         if !room.take_try_again() {
-            room.settle(status.state == PreviewCameraState::Live).await;
+            // A start another one replaced answers with the main camera's status.
+            let live = status.state == PreviewCameraState::Live
+                && status.camera_id.as_ref() == Some(&prepared.camera_id);
+            room.settle(live).await;
             return status;
         }
     }
@@ -2547,7 +2551,6 @@ async fn try_registered_preview_camera(
                 (guard.bandwidth_reason.clone(), guard.bandwidth_full_mode)
             };
             if let Some(reason) = bandwidth_reason.as_ref()
-                && start_lease.consumer != SourceConsumerReason::Ready
                 && camera_start_lease_is_current(&start_lease).await
                 && room
                     .make(&start_lease.camera, reason, recovery_epoch.is_some())
