@@ -2651,7 +2651,7 @@ mod tests {
             entries.canvas = Some((video(), "ffmpeg".to_string()));
         }
         for _ in 0..200 {
-            open_and_close(&state, &[]).await;
+            open_and_close(&state, &Default::default()).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
             if !state.cameras.lock().main_reopen.opening {
                 break;
@@ -2660,7 +2660,7 @@ mod tests {
         let main = camera_entry_view(&state.cameras.main()).await;
         assert_eq!(main.status.state, PreviewCameraState::DeviceMissing);
         for _ in 0..20 {
-            open_and_close(&state, &[]).await;
+            open_and_close(&state, &Default::default()).await;
         }
         let entries = state.cameras.lock();
         assert_eq!(entries.main_reopen.failures, 1, "one try, then a pause");
