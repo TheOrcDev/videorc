@@ -8716,7 +8716,12 @@ mod windows {
         /// all the capture dropped so far.
         fn found_by_check(&mut self, dropped_frames: u64) {
             self.proven_at = None;
-            if !std::mem::take(&mut self.missed) && self.unexplained.is_none() {
+            if std::mem::take(&mut self.missed) {
+                self.unexplained = None;
+            } else if self
+                .unexplained
+                .is_none_or(|(_, dropped)| dropped != dropped_frames)
+            {
                 self.unexplained = self.checked_at.map(|at| (at, dropped_frames));
             }
         }
@@ -9201,6 +9206,20 @@ mod windows {
             // Nothing explains the next one.
             found(&mut quiet, 13_000, 0);
             assert!(quiet.capture_hangs(at(13_500), 0));
+
+            // One dropped frame during the wait explains one picture, and the
+            // wait begins again with the next.
+            assert!(!quiet.capture_hangs(at(13_500), 1));
+            quiet.missed_a_frame();
+            found(&mut quiet, 14_000, 1);
+            assert!(!quiet.capture_hangs(at(60_000), 1));
+            found(&mut quiet, 15_000, 1);
+            assert!(!quiet.capture_hangs(at(15_499), 1));
+            assert!(quiet.capture_hangs(at(15_500), 1));
+            // Also when the drop was counted only after the next check.
+            found(&mut quiet, 16_000, 2);
+            assert!(!quiet.capture_hangs(at(16_499), 2));
+            assert!(quiet.capture_hangs(at(16_500), 2));
         }
 
         #[test]
