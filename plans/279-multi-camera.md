@@ -279,9 +279,10 @@ Re-verified on `d19eb914e`.
   when the port has room, or at once if the start came to nothing. A camera
   on air, or one a file records, never gives way.
   A scene's second camera (Dual split, Picture in picture, 9:16) asks for room
-  the same way as soon as the scene shows it (W422), once per scene and only
-  when the system says for certain that the port is full. That is Linux:
-  FFmpeg on Windows gives the same error for a camera another app uses.
+  the same way when a scene shows it (W422), after the scene's main camera and
+  only when the system says for certain that the port is full. That is Linux:
+  FFmpeg on Windows gives the same error for a camera another app uses. If it
+  asked in vain, it asks no more until no scene shows it.
 - **Say so.** Studio status and Settings → Cameras: "Camera 3 shares a USB
   port's bandwidth with Camera 1, so it runs at 720p. Plug it into another
   port for full quality." Never a toast per retry; one line per camera.
