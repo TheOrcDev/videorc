@@ -4761,7 +4761,15 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(state.cameras.lock().beside[&key(2)].on_air);
+        let keeper = state.cameras.test_hold_keeper().await;
+        {
+            // No keeper pass helps from here on: the look of the start itself
+            // has to see that camera 2 left just now.
+            let mut entries = state.cameras.lock();
+            let second = entries.beside.get_mut(&key(2)).unwrap();
+            assert!(second.on_air);
+            second.left_scene_at = Instant::now() - LEFT_SCENE_GRACE * 5;
+        }
         let before = test_camera_generation(&entry(&state, 2)).await;
 
         // The program goes from 1 and 2 to 1 and 3. The 9:16 scene, which comes
@@ -4776,6 +4784,7 @@ mod tests {
         });
         assert!(!made_room);
         room.settle(false).await;
+        drop(keeper);
         assert_eq!(test_camera_generation(&entry(&state, 2)).await, before);
         crate::preview_camera::shutdown_preview_camera(&state).await;
     }
