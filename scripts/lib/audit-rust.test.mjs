@@ -30,7 +30,9 @@ const ignored = [
   '--ignore',
   'RUSTSEC-2026-0740',
   '--ignore',
-  'RUSTSEC-2026-0741'
+  'RUSTSEC-2026-0741',
+  '--ignore',
+  'RUSTSEC-2026-0752'
 ]
 
 const today = '2026-12-30'
@@ -85,7 +87,8 @@ test('Rust audit accepts named vulnerabilities only until their last day', () =>
     [
       ['RUSTSEC-2026-0724', '2027-01-31'],
       ['RUSTSEC-2026-0740', '2027-01-31'],
-      ['RUSTSEC-2026-0741', '2027-01-31']
+      ['RUSTSEC-2026-0741', '2027-01-31'],
+      ['RUSTSEC-2026-0752', '2027-01-31']
     ]
   )
   for (const advisory of acceptedVulnerabilities) {
@@ -95,7 +98,12 @@ test('Rust audit accepts named vulnerabilities only until their last day', () =>
     assert.match(advisory.reviewed, /^\d{4}-\d{2}-\d{2}$/, `${advisory.id} names its review day`)
     assert.match(advisory.until, /^\d{4}-\d{2}-\d{2}$/, `${advisory.id} names its last day`)
   }
-  for (const id of ['RUSTSEC-2026-0724', 'RUSTSEC-2026-0740', 'RUSTSEC-2026-0741']) {
+  for (const id of [
+    'RUSTSEC-2026-0724',
+    'RUSTSEC-2026-0740',
+    'RUSTSEC-2026-0741',
+    'RUSTSEC-2026-0752'
+  ]) {
     assert.ok(ignoredAdvisories('2027-01-31').includes(id), `${id} is ignored on its last day`)
     assert.ok(!ignoredAdvisories('2027-02-01').includes(id), `${id} expires the day after`)
   }
