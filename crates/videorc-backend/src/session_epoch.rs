@@ -32,7 +32,14 @@ struct Sleeps {
     picture_cuts: bool,
     /// A picture writer runs that stamps its pictures with the clock.
     picture_keeps: bool,
-    cuts: Vec<Duration>,
+    cuts: Vec<Cut>,
+}
+
+/// A sleep that is not in the recording.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    from: Instant,
+    slept: Duration,
 }
 
 impl Default for SessionEpoch {
@@ -90,7 +97,10 @@ impl SessionEpoch {
         sleeps.last_look = Some(last.max(now));
         let gap = now.saturating_duration_since(last);
         if gap > self.cut_after && sleeps.picture_cuts && !sleeps.picture_keeps {
-            sleeps.cuts.push(gap);
+            sleeps.cuts.push(Cut {
+                from: last,
+                slept: gap,
+            });
             tracing::info!(
                 slept_s = gap.as_secs(),
                 "This computer slept during the recording; that time is cut from its picture and sound."
@@ -100,7 +110,32 @@ impl SessionEpoch {
 
     /// The cut with this number, once it is recorded.
     pub(crate) fn cut(&self, index: usize) -> Option<Duration> {
-        self.sleeps().cuts.get(index).copied()
+        self.sleeps().cuts.get(index).map(|cut| cut.slept)
+    }
+
+    /// How far into the take's files `at` is: the time since its start without
+    /// the sleeps that were cut.
+    pub(crate) fn file_time(&self, at: Instant) -> Option<Duration> {
+        let start = *self.at.get()?;
+        let cut = self
+            .sleeps()
+            .cuts
+            .iter()
+            .map(|cut| at.saturating_duration_since(cut.from).min(cut.slept))
+            .sum();
+        Some(at.saturating_duration_since(start).saturating_sub(cut))
+    }
+
+    /// The instant that is `file_time` into the take's files, the other way
+    /// round from [`Self::file_time`].
+    pub(crate) fn instant_at(&self, file_time: Duration) -> Option<Instant> {
+        let mut at = *self.at.get()? + file_time;
+        for cut in &self.sleeps().cuts {
+            if at > cut.from {
+                at += cut.slept;
+            }
+        }
+        Some(at)
     }
 
     fn sleeps(&self) -> MutexGuard<'_, Sleeps> {
@@ -241,6 +276,27 @@ mod tests {
         // And there it is: exactly the sleep is gone.
         assert_eq!(picture.place(346 * SECOND, start + secs(331)), 16 * SECOND);
         assert_eq!(picture.place(348 * SECOND, start + secs(333)), 18 * SECOND);
+    }
+
+    #[test]
+    fn a_files_time_leaves_out_every_sleep_that_was_cut() {
+        let start = Instant::now();
+        let epoch = Arc::new(SessionEpoch::new());
+        assert_eq!(epoch.file_time(start), None);
+        assert_eq!(epoch.instant_at(secs(1)), None);
+        epoch.set(start).unwrap();
+        epoch.join_picture();
+        for at in [0, 10, 610, 620, 1_020, 1_030] {
+            epoch.look(start + secs(at));
+        }
+        // On the clock, and in the file: asleep from 10 to 610 and from 620 to
+        // 1,020 seconds.
+        for (at, file) in [(5, 5), (10, 10), (615, 15), (620, 20), (1_025, 25)] {
+            assert_eq!(epoch.file_time(start + secs(at)), Some(secs(file)));
+            assert_eq!(epoch.instant_at(secs(file)), Some(start + secs(at)));
+        }
+        // Nothing of a sleep is in the file.
+        assert_eq!(epoch.file_time(start + secs(300)), Some(secs(10)));
     }
 
     #[test]

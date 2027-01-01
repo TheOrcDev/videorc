@@ -7142,6 +7142,15 @@ fn retire_draining_sources(
         .owner_present = false;
 }
 
+/// A sleep was cut from the take ([`SessionEpoch`]): both sources start over
+/// from their next buffer's capture time.
+fn restart_after_sleep(microphone: &mut Option<SourceClock>, system: &mut Option<SourceSlot>) {
+    *microphone = None;
+    if let Some(slot) = system.as_mut() {
+        slot.restart_after_sleep();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bus_owned(
     producer: &mut Option<ManagedProducer>,
@@ -7362,6 +7371,25 @@ fn run_bus_owned(
     // The microphone's delay as last seen, to log it when it rises.
     let mut logged_delay = timing.microphone_delay_frames;
     loop {
+        // A test stands in for this computer pausing the whole backend.
+        #[cfg(test)]
+        {
+            let pause = {
+                let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
+                match shared.bus_pause_fixture {
+                    Some((at, _)) if timeline.cursor() >= at => shared.bus_pause_fixture.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, pause)) = pause {
+                thread::sleep(pause);
+            }
+        }
+        // Before anything below places a sound, a handoff or Stop in time.
+        let mut slept = cut_sleep(Instant::now(), &epoch);
+        if slept {
+            restart_after_sleep(&mut clock, &mut system);
+        }
         if stop.load(Ordering::Acquire) {
             let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
             cursor_at_stop.set(Some(at_stop));
@@ -7468,29 +7496,11 @@ fn run_bus_owned(
                 gate.before_ingest(timeline.cursor(), stop, draining)?;
             }
         }
-        // A test stands in for this computer pausing the whole backend.
-        #[cfg(test)]
-        {
-            let pause = {
-                let mut shared = shared.lock().unwrap_or_else(|p| p.into_inner());
-                match shared.bus_pause_fixture {
-                    Some((at, _)) if timeline.cursor() >= at => shared.bus_pause_fixture.take(),
-                    _ => None,
-                }
-            };
-            if let Some((_, pause)) = pause {
-                thread::sleep(pause);
-            }
-        }
         // Issue #3214: time the bus did not run is not its sources' silence.
         let now = Instant::now();
-        let slept = cut_sleep(now, &epoch);
-        if slept {
-            // Both sources start over from their next buffer's capture time.
-            clock = None;
-            if let Some(slot) = system.as_mut() {
-                slot.restart_after_sleep();
-            }
+        if cut_sleep(now, &epoch) {
+            restart_after_sleep(&mut clock, &mut system);
+            slept = true;
         }
         let unwatched = watch.look(now);
         activity.excuse_unwatched(unwatched, now);
@@ -8116,6 +8126,11 @@ fn run_bus_owned(
         let write_started = Instant::now();
         let mut deferred_health = Vec::new();
         let mut wait = || {
+            let now = Instant::now();
+            let slept = cut_sleep(now, &epoch);
+            if slept {
+                restart_after_sleep(&mut clock, &mut system);
+            }
             // A stop that arrives mid-write drains too, until its deadline.
             if stop.load(Ordering::Acquire) && {
                 let at_stop = *cursor_at_stop.get().get_or_insert(timeline.cursor());
@@ -8141,15 +8156,6 @@ fn run_bus_owned(
             // never pushes the microphone into the timeline's drop path, and
             // keep the stall episode current (plan 076): a reader that stops
             // for seconds is the output's fault, not the sources'.
-            let now = Instant::now();
-            let slept = cut_sleep(now, &epoch);
-            if slept {
-                // Both sources start over from their next buffer's capture time.
-                clock = None;
-                if let Some(slot) = system.as_mut() {
-                    slot.restart_after_sleep();
-                }
-            }
             let unwatched = watch.look(now);
             activity.excuse_unwatched(unwatched, now);
             if !slept && !unwatched.is_zero() {
@@ -14937,6 +14943,29 @@ mod mix_tests {
         let bus = start_bus_untold(take.clone(), microphone).await;
         bus.session.handle.shared.lock().unwrap().bus_pause_fixture =
             Some((PAUSE_AT as u64, Duration::from_millis(2_500)));
+        // A sound pressed after the sleep, before the bus runs again: it waits
+        // while the bus sleeps.
+        while *bus.progress.borrow() < PAUSE_AT - 4_800 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let pressed = Duration::from_secs(7);
+        let (acknowledgement, placed) = tokio::sync::oneshot::channel();
+        bus.session
+            .soundboard()
+            .commands
+            .try_send(SoundCommand::Start {
+                voice: SoundVoiceStart {
+                    key: 1,
+                    pcm: vec![0; 960].into(),
+                    gain: 1.0,
+                    looping: false,
+                },
+                received_at: epoch + pressed,
+                acknowledgement,
+            })
+            .ok()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while *bus.progress.borrow() < PAUSE_AT + 96_000 {
             assert!(Instant::now() < deadline, "the bus got past the sleep");
@@ -14945,6 +14974,15 @@ mod mix_tests {
         let cut = take.cut(0).expect("the sleep is cut");
         assert_eq!(take.cut(1), None);
         assert!(cut >= Duration::from_millis(2_500), "{cut:?}");
+        let sample = ((pressed - cut).as_nanos() * 48_000 / 1_000_000_000) as u64;
+        assert_eq!(
+            placed.await.unwrap(),
+            SoundPlacement::OnAir {
+                sample,
+                late: false
+            },
+            "the sound lands where it was pressed, without the sleep"
+        );
         let observation = bus.session.observation(false);
         assert_eq!(observation.losses, vec![], "the microphone was not lost");
         let (bytes, _) = bus.finish();
