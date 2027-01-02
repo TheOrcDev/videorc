@@ -1143,6 +1143,7 @@ async fn run_backend(device_changes: tokio::sync::watch::Receiver<u64>) -> Resul
             resume_pending_repair_jobs(state).await;
         }
     });
+    storage::compact::spawn(&state);
     noise_cleanup::resume_interrupted(&state);
     clean_cut::resume_interrupted(&state);
     recording::resume_pending_recording_finalizations(&state);

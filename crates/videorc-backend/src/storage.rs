@@ -6,6 +6,7 @@ mod cloud_recordings;
 mod cloud_speech;
 pub(crate) use cloud_speech::HostTranscriptCue;
 mod cloud_source_iso;
+pub(crate) mod compact;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -21,6 +22,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+use compact::Compacted;
 
 use crate::banners::{
     BannerUpdate, NewBanner, REFUSAL_FOUR_SHOWING, REFUSAL_TOO_MANY, banner_image_file_name,
@@ -172,13 +175,16 @@ pub(crate) const STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY: &str =
     "stored_stream_credentials_scrubbed";
 
 /// Written once the file itself holds no old copy of those credentials: after
-/// the `VACUUM` and a checkpoint that completed
-/// ([`purge_stored_stream_credentials`]). Until then every open retries.
+/// the `VACUUM` and a checkpoint that completed ([`compact`]). Until then it
+/// is tried again.
 pub(crate) const STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY: &str =
     "stored_stream_credentials_purged";
 
 /// Written in the same transaction as [`tidy_session_texts`].
 const SESSION_TEXTS_TIDIED_SETTING_KEY: &str = "session_texts_tidied";
+
+/// Written once the file was rebuilt after that ([`compact`]).
+const SESSION_TEXTS_COMPACTED_SETTING_KEY: &str = "session_texts_compacted";
 
 /// Clears every stream credential from a capture request (the JSON of a
 /// `StartSessionParams`) before it is written to the database: each
@@ -240,18 +246,6 @@ fn session_output_json(output: &OutputSettings) -> Result<String> {
     Ok(serde_json::to_string(&output)?)
 }
 
-/// What [`purge_stored_stream_credentials`] did at this open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoredCredentialsPurge {
-    /// An earlier open finished it; nothing ran.
-    AlreadyDone,
-    /// The rows are scrubbed, the file rebuilt and the log emptied: marked done.
-    Done,
-    /// The checkpoint reported busy (a reader still uses the write-ahead log,
-    /// whose old frames may hold old copies): left pending for the next open.
-    CheckpointBusy,
-}
-
 /// One `app_settings` row's JSON, read on `conn` (inside its transaction).
 fn setting_json<T: serde::de::DeserializeOwned>(conn: &Connection, key: &str) -> Result<Option<T>> {
     conn.query_row(
@@ -303,53 +297,20 @@ fn setting_exists(conn: &Connection, key: &str) -> Result<bool> {
 /// capture after the start had read each destination's key from the secret
 /// store, so `last_capture_session` held those keys in plain text; and a raw
 /// key the renderer still held reached `sessions.output_json` as
-/// `output.rtmp.streamKey`. This removes them from the database file, once,
-/// in three steps, at open, before any other connection exists. Only a
-/// database that existed before this open runs it; one the open creates is
-/// marked done instead ([`mark_new_database_purged`]):
+/// `output.rtmp.streamKey`. This clears the rows, once, at open, before any
+/// other connection exists, with `secure_delete` on, which zeroes what that
+/// UPDATE frees. Every start since 2026-10-23 rewrote the row without it, so
+/// older copies sit in freed pages until [`compact`] rebuilds the file.
 ///
-/// 1. The rows are scrubbed with `secure_delete` on, which zeroes what that
-///    UPDATE frees. Their own marker is written in the same transaction, so
-///    an interrupted launch leaves both or neither.
-/// 2. `VACUUM` rebuilds the file from live rows. Every start since
-///    2026-10-23 rewrote the row without `secure_delete`, so older copies of
-///    it sit in freed pages that step 1 never touches.
-/// 3. `wal_checkpoint(TRUNCATE)` moves the rebuilt pages over the old ones
-///    and empties the log, whose old frames hold older copies too. It reports
-///    a reader in its way as `busy` in its first column rather than as an
-///    error, so the result is read.
-///
-/// Only a completed checkpoint writes the purge marker: an error, a busy
-/// checkpoint or an exit in between leaves the purge pending, and the next
-/// open runs steps 2 and 3 again.
-fn purge_stored_stream_credentials(conn: &mut Connection) -> Result<StoredCredentialsPurge> {
-    if setting_exists(conn, STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY)? {
-        return Ok(StoredCredentialsPurge::AlreadyDone);
+/// Only a database that existed before this open runs it; one the open
+/// creates is marked done instead ([`mark_new_database_purged`]). The marker
+/// is written in the same transaction, so an interrupted launch leaves both
+/// or neither.
+fn scrub_stored_stream_credentials_once(conn: &mut Connection) -> Result<()> {
+    if setting_exists(conn, STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY)? {
+        return Ok(());
     }
-    if !setting_exists(conn, STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY)? {
-        with_secure_delete(conn, scrub_stored_stream_credentials)?;
-    }
-    let started = std::time::Instant::now();
-    conn.execute_batch("VACUUM")?;
-    let vacuum_ms = started.elapsed().as_millis();
-    let checkpoint_busy: i64 =
-        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-    if checkpoint_busy != 0 {
-        return Ok(StoredCredentialsPurge::CheckpointBusy);
-    }
-    conn.execute(
-        "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
-        params![
-            STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
-            "1",
-            Utc::now().to_rfc3339()
-        ],
-    )?;
-    tracing::info!(
-        "Purged stream credentials older builds stored: VACUUM took {vacuum_ms} ms, {} ms in all",
-        started.elapsed().as_millis()
-    );
-    Ok(StoredCredentialsPurge::Done)
+    with_secure_delete(conn, scrub_stored_stream_credentials)
 }
 
 /// Runs `work` with `secure_delete` on, which zeroes what it frees in the
@@ -419,6 +380,7 @@ fn mark_new_database_purged(conn: &Connection) -> Result<()> {
         STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY,
         STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
         SESSION_TEXTS_TIDIED_SETTING_KEY,
+        SESSION_TEXTS_COMPACTED_SETTING_KEY,
     ] {
         conn.execute(
             "INSERT INTO app_settings (key, value_json, updated_at) VALUES (?1, '1', ?2)
@@ -9387,14 +9349,16 @@ impl Database {
                 "Older session texts were not tidied; the next launch tries again: {error:#}"
             );
         }
-        match purge_stored_stream_credentials(&mut conn) {
-            Ok(StoredCredentialsPurge::CheckpointBusy) => tracing::warn!(
-                "Stream credentials older builds stored are scrubbed, but the write-ahead log could not be emptied (busy); the next launch retries"
-            ),
-            Ok(StoredCredentialsPurge::AlreadyDone | StoredCredentialsPurge::Done) => {}
-            Err(error) => tracing::warn!(
-                "Could not purge stream credentials older builds stored; the next launch retries: {error:#}"
-            ),
+        if let Err(error) = scrub_stored_stream_credentials_once(&mut conn) {
+            tracing::warn!(
+                "Could not scrub stream credentials older builds stored; the next launch retries: {error:#}"
+            );
+        }
+        // One rebuild for both, after both.
+        match compact::compact_at_open(&conn, &self.path) {
+            Ok(Compacted::NotNeeded | Compacted::Done) => {}
+            Ok(left) => tracing::info!("The library file is rebuilt later: {left:?}"),
+            Err(error) => tracing::warn!("The library file was not rebuilt: {error:#}"),
         }
         Ok(())
     }
@@ -14852,16 +14816,25 @@ mod tests {
         assert!(setting_text(&database, STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY).is_some());
     }
 
-    /// The database file and its log, as bytes: what anyone reading the
-    /// profile on disk would see.
+    /// The database file and every file SQLite may keep beside it, as bytes:
+    /// what anyone reading the profile on disk would see.
     fn database_file_bytes(path: &Path) -> Vec<u8> {
         let mut bytes = std::fs::read(path).unwrap();
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        if let Ok(log) = std::fs::read(PathBuf::from(wal)) {
-            bytes.extend(log);
+        for side in ["-wal", "-shm", "-journal"] {
+            let mut beside = path.as_os_str().to_owned();
+            beside.push(side);
+            // Windows doesn't let anybody read a locked `-shm`.
+            if let Ok(more) = std::fs::read(PathBuf::from(beside)) {
+                bytes.extend(more);
+            }
         }
         bytes
+    }
+
+    /// What an open does for the stored credentials.
+    fn scrub_and_compact(conn: &mut Connection) -> Compacted {
+        scrub_stored_stream_credentials_once(conn).unwrap();
+        compact::compact(conn, Path::new(""), u64::MAX).unwrap()
     }
 
     fn contains_bytes(haystack: &[u8], needle: &str) -> bool {
@@ -14934,10 +14907,7 @@ mod tests {
         {
             let mut conn = database.lock().unwrap();
             conn.busy_timeout(Duration::from_millis(20)).unwrap();
-            assert_eq!(
-                purge_stored_stream_credentials(&mut conn).unwrap(),
-                StoredCredentialsPurge::CheckpointBusy
-            );
+            assert_eq!(scrub_and_compact(&mut conn), Compacted::LogBusy);
         }
         assert_no_credentials(&setting_text(&database, LAST_CAPTURE_SESSION_SETTING_KEY).unwrap());
         assert!(setting_text(&database, STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY).is_some());
@@ -14950,16 +14920,13 @@ mod tests {
         reader.execute_batch("COMMIT").unwrap();
         drop(reader);
         let mut conn = database.lock().unwrap();
-        assert_eq!(
-            purge_stored_stream_credentials(&mut conn).unwrap(),
-            StoredCredentialsPurge::Done
-        );
+        assert_eq!(scrub_and_compact(&mut conn), Compacted::Done);
         drop(conn);
         assert!(setting_text(&database, STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY).is_some());
         let mut conn = database.lock().unwrap();
         assert_eq!(
-            purge_stored_stream_credentials(&mut conn).unwrap(),
-            StoredCredentialsPurge::AlreadyDone,
+            scrub_and_compact(&mut conn),
+            Compacted::NotNeeded,
             "the next open does nothing"
         );
     }
@@ -14991,9 +14958,12 @@ mod tests {
         database
             .create_session(&sample_session("session-1"))
             .unwrap();
-        database
-            .delete_setting(SESSION_TEXTS_TIDIED_SETTING_KEY)
-            .unwrap();
+        for key in [
+            SESSION_TEXTS_TIDIED_SETTING_KEY,
+            SESSION_TEXTS_COMPACTED_SETTING_KEY,
+        ] {
+            database.delete_setting(key).unwrap();
+        }
         let mut conn = database.lock().unwrap();
         let transaction = conn.transaction().unwrap();
         for (index, text) in texts.iter().enumerate() {
@@ -15128,6 +15098,228 @@ mod tests {
         assert!(setting_text(&database, SESSION_TEXTS_TIDIED_SETTING_KEY).is_some());
     }
 
+    /// A library whose rows were tidied, with an older text left in the unused
+    /// part of a page: what stood on a table's first page when the table grew
+    /// past it.
+    fn tidied_with_an_older_text_left(path: &Path) -> Database {
+        let database = Database::open_file_for_tests(path);
+        as_before_the_texts_were_tidied(
+            &database,
+            &["Error opening rtmp://h.test/live/canary/more: refused"; 2_000],
+        );
+        tidy_session_texts(&mut database.lock().unwrap()).unwrap();
+        assert!(!session_texts(&database).1.concat().contains("canary"));
+        assert!(setting_text(&database, SESSION_TEXTS_TIDIED_SETTING_KEY).is_some());
+        assert!(
+            contains_bytes(&database_file_bytes(path), "canary"),
+            "the rows are short, the file is not"
+        );
+        database
+    }
+
+    fn is_compacted(database: &Database) -> bool {
+        setting_text(database, SESSION_TEXTS_COMPACTED_SETTING_KEY).is_some()
+    }
+
+    /// Also for a library an earlier build only tidied.
+    #[test]
+    fn a_tidied_library_is_compacted_once() {
+        let directory = TestTempDir::new("library-compacted");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let texts = session_texts(&database);
+
+        database.migrate().unwrap();
+
+        assert!(is_compacted(&database));
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+        assert_eq!(session_texts(&database), texts);
+        let conn = database.lock().unwrap();
+        assert_eq!(
+            compact::compact_at_open(&conn, &path).unwrap(),
+            Compacted::NotNeeded
+        );
+    }
+
+    /// The start goes on, no row is lost, and the next one tries again.
+    #[test]
+    fn a_compaction_that_fails_runs_again_at_the_next_start() {
+        let directory = TestTempDir::new("library-compaction-fails");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let texts = session_texts(&database);
+        let run = |sql: &str| database.lock().unwrap().execute_batch(sql).unwrap();
+        run("CREATE TRIGGER not_now BEFORE INSERT ON app_settings
+             WHEN NEW.key = 'session_texts_compacted'
+             BEGIN SELECT RAISE(ABORT, 'not now'); END;");
+        database.migrate().unwrap();
+        assert!(!is_compacted(&database));
+        assert_eq!(session_texts(&database), texts);
+        run("DROP TRIGGER not_now;");
+
+        // A reader in the way: the log may still hold older texts.
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _: i64 = reader
+            .query_row("SELECT count(*) FROM app_settings", [], |row| row.get(0))
+            .unwrap();
+        database
+            .lock()
+            .unwrap()
+            .busy_timeout(Duration::from_millis(20))
+            .unwrap();
+        database.migrate().unwrap();
+        assert!(!is_compacted(&database));
+        drop(reader);
+
+        database.migrate().unwrap();
+        assert!(is_compacted(&database));
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+        assert_eq!(session_texts(&database), texts);
+    }
+
+    #[test]
+    fn two_starts_at_once_compact_one_library() {
+        let directory = TestTempDir::new("library-two-starts");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let texts = session_texts(&database);
+        let second = Database {
+            conn: Arc::new(Mutex::new(Connection::open(&path).unwrap())),
+            path: path.clone(),
+            busy: Arc::default(),
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| database.migrate().unwrap());
+            scope.spawn(|| second.migrate().unwrap());
+        });
+        assert!(is_compacted(&database));
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+        assert_eq!(session_texts(&second), texts);
+    }
+
+    #[test]
+    fn a_large_library_waits_for_a_quiet_moment() {
+        let directory = TestTempDir::new("library-large");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let at_open = compact::compact(&database.lock().unwrap(), &path, 4096).unwrap();
+        assert_eq!(at_open, Compacted::TooLarge);
+        assert!(!is_compacted(&database));
+
+        let later = database.compact_giving_way(|| false).unwrap();
+        assert_eq!(later, Compacted::Done);
+        assert!(is_compacted(&database));
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+    }
+
+    /// Holds a `VACUUM` at its first step, so somebody can ask meanwhile.
+    fn hold_a_vacuum(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(statement, _) = event
+            && statement.sql() == "VACUUM"
+        {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    #[test]
+    fn a_compaction_gives_way_to_whoever_needs_the_library() {
+        let directory = TestTempDir::new("library-gives-way");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        let texts = session_texts(&database);
+        database
+            .lock()
+            .unwrap()
+            .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(hold_a_vacuum))
+            .unwrap();
+
+        // A recording is about to start.
+        assert_eq!(
+            database.compact_giving_way(|| true).unwrap(),
+            Compacted::GaveWay
+        );
+        // Somebody waits for the connection.
+        std::thread::scope(|scope| {
+            let compaction = scope.spawn(|| database.compact_giving_way(|| false).unwrap());
+            while database.is_free() {
+                std::thread::yield_now();
+            }
+            drop(database.lock().unwrap());
+            assert_eq!(compaction.join().unwrap(), Compacted::GaveWay);
+        });
+        assert!(!is_compacted(&database));
+        assert_eq!(session_texts(&database), texts);
+
+        assert_eq!(
+            database.compact_giving_way(|| false).unwrap(),
+            Compacted::Done
+        );
+        assert!(!contains_bytes(&database_file_bytes(&path), "canary"));
+        assert_eq!(session_texts(&database), texts);
+    }
+
+    /// A library of several hundred MB: the start that leaves it alone, the
+    /// whole rebuild, and how long somebody who needs the library waits for
+    /// it at any moment of one. Prints the figures.
+    #[test]
+    #[ignore = "timing probe; run with --ignored --nocapture"]
+    fn large_library_compaction_probe() {
+        let directory = TestTempDir::new("library-large-cost");
+        let path = directory.join("videorc.sqlite3");
+        let database = tidied_with_an_older_text_left(&path);
+        database
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1700000)
+                 INSERT INTO session_logs (id, session_id, level, code, message, created_at)
+                 SELECT printf('%036d', i), 'session-1', '\"info\"', 'ffmpeg',
+                        printf('frame=%d fps= 60 q=23.0 size= 10240KiB time=00:00:20.00 speed=1x', i),
+                        printf('2026-11-02T09:00:%08d', i)
+                 FROM n;",
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        database.migrate().unwrap();
+        eprintln!("the start: {} ms", started.elapsed().as_millis());
+        assert!(!is_compacted(&database));
+
+        let compacted = std::sync::atomic::AtomicUsize::new(0);
+        let mut whole = Duration::from_secs(8);
+        let mut longest = Duration::ZERO;
+        for step in 1..=20_u32 {
+            let started = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    if database.compact_giving_way(|| false).unwrap() == Compacted::Done {
+                        compacted.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+                if step == 1 {
+                    return;
+                }
+                std::thread::sleep(whole * (step - 1) / 20);
+                let asked = std::time::Instant::now();
+                drop(database.lock().unwrap());
+                longest = longest.max(asked.elapsed());
+            });
+            if step == 1 {
+                whole = started.elapsed();
+            }
+            database
+                .delete_setting(SESSION_TEXTS_COMPACTED_SETTING_KEY)
+                .unwrap();
+        }
+        eprintln!(
+            "{} MB: the whole rebuild {} ms; who needs the library waits at most {} ms ({} of 20 ran to the end)",
+            std::fs::metadata(&path).unwrap().len() / (1024 * 1024),
+            whole.as_millis(),
+            longest.as_millis(),
+            compacted.load(Ordering::Relaxed)
+        );
+    }
+
     /// What the one open costs with many saved texts, one in ten of them with
     /// an address. Prints the figures.
     #[test]
@@ -15196,6 +15388,7 @@ mod tests {
             STORED_STREAM_CREDENTIALS_SCRUBBED_SETTING_KEY,
             STORED_STREAM_CREDENTIALS_PURGED_SETTING_KEY,
             SESSION_TEXTS_TIDIED_SETTING_KEY,
+            SESSION_TEXTS_COMPACTED_SETTING_KEY,
         ] {
             assert!(setting_text(&database, key).is_some(), "{key}");
         }
@@ -15227,10 +15420,7 @@ mod tests {
             as_before_the_credentials_purge(&database);
             let mut conn = database.lock().unwrap();
             let started = std::time::Instant::now();
-            assert_eq!(
-                purge_stored_stream_credentials(&mut conn).unwrap(),
-                StoredCredentialsPurge::Done
-            );
+            assert_eq!(scrub_and_compact(&mut conn), Compacted::Done);
             purge += started.elapsed();
         }
         eprintln!(
@@ -15251,10 +15441,7 @@ mod tests {
             as_before_the_credentials_purge(&database);
             let mut conn = database.lock().unwrap();
             let started = std::time::Instant::now();
-            assert_eq!(
-                purge_stored_stream_credentials(&mut conn).unwrap(),
-                StoredCredentialsPurge::Done
-            );
+            assert_eq!(scrub_and_compact(&mut conn), Compacted::Done);
             purge += started.elapsed();
         }
         eprintln!(
