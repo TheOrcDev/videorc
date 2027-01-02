@@ -282,6 +282,9 @@ pub struct PreviewScreenRuntime {
     /// Trips the current start's share-dialog wait (plan 0010); taken by the
     /// next transition ticket.
     consent_cancel: Option<Arc<AtomicBool>>,
+    /// [`PreviewScreenShared::ended`] of the newest capture, from before its
+    /// thread runs.
+    capture_ended: Option<Arc<AtomicBool>>,
     /// What the last admitted start asked for. A Windows monitor that comes
     /// back is started with it again while the slot still wants that source.
     last_start: Option<PreviewScreenStartKey>,
@@ -593,14 +596,17 @@ struct ScreenSwapOutcome {
 /// otherwise the switch falls back to stop-then-start under the held frame.
 #[cfg(target_os = "macos")]
 const SCREEN_SWAP_UPDATE_TIMEOUT: Duration = Duration::from_millis(250);
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 const SCREEN_SWAP_FIRST_FRAME_TIMEOUT: Duration = Duration::from_millis(250);
 /// W162: a still window's only picture comes within 35 ms of the switch or
 /// never, so after this one is asked for, and gets this much longer.
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 const SCREEN_SWAP_STILL_PICTURE_AFTER: Duration = Duration::from_millis(100);
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 const SCREEN_SWAP_STILL_PICTURE_GRACE: Duration = Duration::from_millis(150);
+/// How soon a wait of the capture thread notices that its capture ended.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+const SCREEN_CAPTURE_ENDED_POLL: Duration = Duration::from_millis(10);
 /// A swap's bounded discovery load (when the cache is cold) plus its
 /// updates, with slack, before the supervisor stops waiting for the thread.
 #[cfg(target_os = "macos")]
@@ -1082,7 +1088,9 @@ fn arm_capture_generation(guard: &mut PreviewScreenShared, attribution: SwapAttr
 }
 
 /// The capture said at `at` that nothing changed. Said after the stream took
-/// the next target, it proves that the stream runs on that target.
+/// the next target, it shows that the stream still runs. It says nothing about
+/// whose picture is in the store: a stream says it also when it never sent one
+/// of the next target.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn note_idle_capture(guard: &mut PreviewScreenShared, at: Instant) {
     if captured_after_swap(guard, at) {
@@ -1098,6 +1106,7 @@ fn note_idle_capture(guard: &mut PreviewScreenShared, at: Instant) {
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn still_picture_wanted(guard: &PreviewScreenShared, generation: u64) -> bool {
     guard.idle_since_swap
+        && !guard.ended.load(Ordering::SeqCst)
         && guard.capture_generation == generation
         && guard.latest_frame_generation != generation
         && guard
@@ -1227,6 +1236,9 @@ fn frame_capture_generation(
     screen_rect: Option<ScreenRect>,
     captured_at: Instant,
 ) -> Option<u64> {
+    if guard.ended.load(Ordering::SeqCst) {
+        return None;
+    }
     let proven_by_time = captured_after_swap(guard, captured_at);
     let Some(attribution) = guard.swap_attribution else {
         if proven_by_time {
@@ -1470,6 +1482,9 @@ pub struct PreviewScreenShared {
     /// Diagnostic: the next target's first frame came before the stream
     /// update's completion and began its generation itself.
     generation_began_early: bool,
+    /// Screen Off ended this capture ([`end_screen_capture_now`]): from then on
+    /// no picture of it is taken or kept, however long macOS needs to stop.
+    ended: Arc<AtomicBool>,
 }
 
 /// Plan 210 S7: a live frame kept out of every store while the screen is
@@ -2404,6 +2419,7 @@ pub fn initial_preview_screen_state() -> PreviewScreenRuntime {
         poll_task: None,
         startup_phase: None,
         consent_cancel: None,
+        capture_ended: None,
         last_start: None,
     }
 }
@@ -2711,6 +2727,15 @@ fn queue_registered_preview_screen(
     completion_rx
 }
 
+/// Ends the newest capture before its turn to stop comes: its thread gives up
+/// what it waits for, a start that has no stream yet opens none, and every
+/// picture from here on is dropped.
+fn end_screen_capture_now(slot: &mut PreviewScreenRuntime) {
+    if let Some(ended) = slot.capture_ended.take() {
+        ended.store(true, Ordering::SeqCst);
+    }
+}
+
 fn allocate_screen_transition_ticket(
     slot: &mut PreviewScreenRuntime,
 ) -> PreviewScreenTransitionTicket {
@@ -2718,6 +2743,11 @@ fn allocate_screen_transition_ticket(
     // until the share dialog closes: end that wait (plan 0010).
     if let Some(consent_cancel) = slot.consent_cancel.take() {
         consent_cancel.store(true, Ordering::SeqCst);
+    }
+    // A capture that isn't live yet only starts for the pick this transition
+    // replaces. A live one may still change its target in place.
+    if slot.active.is_none() {
+        end_screen_capture_now(slot);
     }
     slot.transition_sequence = slot.transition_sequence.wrapping_add(1).max(1);
     PreviewScreenTransitionTicket {
@@ -2837,6 +2867,7 @@ async fn execute_registered_preview_screen(
             exclude_current_process_windows,
             source_key: &source_key,
             lease: &start_lease,
+            layout_intent_id,
             recovery: recovery.as_ref(),
         },
     )
@@ -2884,6 +2915,7 @@ async fn execute_registered_preview_screen(
         .thread_commands = Arc::downgrade(&stop_tx);
     let (startup_tx, startup_rx) = std_mpsc::channel();
     let consent_cancel = Arc::new(AtomicBool::new(false));
+    let capture_ended = capture_ended_flag(&shared);
     let thread_shared = Arc::clone(&shared);
     let thread_config = NativeScreenPreviewConfig {
         source_id: source.source_id.clone(),
@@ -2902,7 +2934,7 @@ async fn execute_registered_preview_screen(
     // creation. Once the process shutdown latch is visible, a queued start may
     // retire its predecessor but must never create a replacement session.
     let join_handle = loop {
-        let ownership_slot = state.preview_screen.lock().await;
+        let mut ownership_slot = state.preview_screen.lock().await;
         let layout_admission = state.lock_layout_source_admission();
         let lease_is_current = ownership_slot.start_generation == start_lease.generation
             && ownership_slot.starting.as_ref() == Some(&start_lease.key);
@@ -2945,6 +2977,7 @@ async fn execute_registered_preview_screen(
             }
         }
 
+        ownership_slot.capture_ended = Some(capture_ended);
         let join_handle = thread::Builder::new()
             .name("videorc-preview-screen".to_string())
             .spawn(move || {
@@ -3543,7 +3576,147 @@ struct ScreenSwapPlan<'a> {
     exclude_current_process_windows: bool,
     source_key: &'a SourceKey,
     lease: &'a PreviewScreenStartLease,
+    layout_intent_id: Option<u64>,
     recovery: Option<&'a PreparedScreenRecoveryAdmission>,
+}
+
+fn capture_ended_flag(shared: &StdMutex<PreviewScreenShared>) -> Arc<AtomicBool> {
+    Arc::clone(
+        &shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ended,
+    )
+}
+
+/// `recv_timeout` for the capture thread, given up as soon as its capture
+/// ended: macOS may take seconds to answer, and a Stop waits behind it.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn recv_unless_ended<T>(
+    rx: &std_mpsc::Receiver<T>,
+    timeout: Duration,
+    ended: &AtomicBool,
+) -> std::result::Result<T, std_mpsc::RecvTimeoutError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ended.load(Ordering::SeqCst) {
+            return Err(std_mpsc::RecvTimeoutError::Timeout);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left.min(SCREEN_CAPTURE_ENDED_POLL)) {
+            Err(std_mpsc::RecvTimeoutError::Timeout) if left > SCREEN_CAPTURE_ENDED_POLL => {}
+            answer => return answer,
+        }
+    }
+}
+
+/// The next target's first picture, with what the store said beside it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct SwapPicture {
+    frame: FrameHandle<PreviewScreenPixelFormat>,
+    frames_captured: u64,
+    dropped_frames: u64,
+    source_fps: Option<f64>,
+    began_early: bool,
+}
+
+/// How the wait for a swap's first picture ended.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+enum SwapPictureWait {
+    Came {
+        picture: SwapPicture,
+        still_asked: bool,
+    },
+    TimedOut {
+        waited: Duration,
+        still_asked: bool,
+    },
+    /// Screen Off, or another pick, came while it waited.
+    Superseded,
+}
+
+/// False once Screen Off, another pick or another scene replaced this swap.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+async fn swap_is_wanted(
+    state: &AppState,
+    lease: &PreviewScreenStartLease,
+    layout_intent_id: Option<u64>,
+) -> bool {
+    screen_start_is_current(state, lease).await
+        && screen_layout_start_is_current(state, lease, layout_intent_id).await
+}
+
+/// Waits for the first picture of a swap the stream took at `stamped_at`, and
+/// asks for a still one when the stream sends none. A Screen Off or a newer
+/// pick ends the wait at once, before anything else is looked at: the next
+/// transition waits behind this one, and a picture that comes now is nobody's.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+async fn wait_for_swap_picture(
+    state: &AppState,
+    lease: &PreviewScreenStartLease,
+    layout_intent_id: Option<u64>,
+    shared: &StdMutex<PreviewScreenShared>,
+    stamped_at: Instant,
+    takes_still_pictures: bool,
+    mut ask_still_picture: impl FnMut() -> bool,
+) -> SwapPictureWait {
+    let generation = lease.generation;
+    let mut budget = SCREEN_SWAP_FIRST_FRAME_TIMEOUT;
+    let mut still_asked = false;
+    loop {
+        if !swap_is_wanted(state, lease, layout_intent_id).await {
+            return SwapPictureWait::Superseded;
+        }
+        let (picture, still_wanted) = {
+            let guard = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                latest_frame_of_generation(&guard, generation).map(|frame| SwapPicture {
+                    frame,
+                    frames_captured: guard.frames_captured,
+                    dropped_frames: guard.dropped_frames,
+                    source_fps: guard.source_fps,
+                    began_early: guard.generation_began_early,
+                }),
+                still_picture_wanted(&guard, generation),
+            )
+        };
+        if let Some(picture) = picture {
+            return SwapPictureWait::Came {
+                picture,
+                still_asked,
+            };
+        }
+        let waited = stamped_at.elapsed();
+        if waited >= budget {
+            return SwapPictureWait::TimedOut {
+                waited: budget,
+                still_asked,
+            };
+        }
+        if !still_asked
+            && takes_still_pictures
+            && still_wanted
+            && waited >= SCREEN_SWAP_STILL_PICTURE_AFTER
+            && ask_still_picture()
+        {
+            still_asked = true;
+            budget += SCREEN_SWAP_STILL_PICTURE_GRACE;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// The caller then retires the capture, and starts none for a switch nobody
+/// wants any more: no restart to report.
+#[cfg(target_os = "macos")]
+fn note_superseded_swap(source: &SelectedScreenSource, generation: u64) {
+    tracing::info!(
+        "[capture-generation] source={} generation={generation} reason=swap-superseded source_id={}",
+        screen_source_log_kind(source),
+        source.source_id,
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -3622,6 +3795,10 @@ async fn swap_screen_in_place(
     }
     let reply =
         tokio::task::spawn_blocking(move || reply_rx.recv_timeout(SCREEN_SWAP_REPLY_TIMEOUT)).await;
+    if !swap_is_wanted(state, plan.lease, plan.layout_intent_id).await {
+        note_superseded_swap(plan.source, generation);
+        return None;
+    }
     let outcome = match reply {
         Ok(Ok(Ok(outcome))) => outcome,
         Ok(Ok(Err(reason))) => {
@@ -3653,67 +3830,58 @@ async fn swap_screen_in_place(
         }
     };
     // The next target's first frame, within the swap budget.
-    let mut deadline = outcome.stamped_at + SCREEN_SWAP_FIRST_FRAME_TIMEOUT;
-    let mut still_picture = false;
-    // Before macOS 14 nothing would answer: the capture restarts as before.
-    let takes_still_pictures = macos::takes_still_pictures();
-    let first_frame = loop {
-        let found = {
-            let guard = shared
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            latest_frame_of_generation(&guard, generation).map(|frame| {
-                (
-                    frame,
-                    guard.frames_captured,
-                    guard.dropped_frames,
-                    guard.source_fps,
-                    guard.generation_began_early,
-                )
-            })
-        };
-        if found.is_some() {
-            break found;
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        if !still_picture
-            && takes_still_pictures
-            && plan.source.window_id.is_some()
-            && outcome.stamped_at.elapsed() >= SCREEN_SWAP_STILL_PICTURE_AFTER
-            && still_picture_wanted(
-                &shared
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                generation,
-            )
-            && supervisor.active.as_ref().is_some_and(|owner| {
+    let owner = supervisor.active.as_ref();
+    let waited = wait_for_swap_picture(
+        state,
+        plan.lease,
+        plan.layout_intent_id,
+        &shared,
+        outcome.stamped_at,
+        // Before macOS 14 nothing would answer: the capture restarts as before.
+        macos::takes_still_pictures() && plan.source.window_id.is_some(),
+        || {
+            owner.is_some_and(|owner| {
                 owner
                     .stop_tx
                     .send(NativeScreenCommand::StillPicture { generation })
                     .is_ok()
             })
-        {
-            still_picture = true;
-            deadline += SCREEN_SWAP_STILL_PICTURE_GRACE;
+        },
+    )
+    .await;
+    let (picture, still_picture) = match waited {
+        SwapPictureWait::Came {
+            picture,
+            still_asked,
+        } => (picture, still_asked),
+        SwapPictureWait::Superseded => {
+            note_superseded_swap(plan.source, generation);
+            return None;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        SwapPictureWait::TimedOut {
+            waited,
+            still_asked,
+        } => {
+            note_screen_switch_restart(
+                state,
+                plan.source,
+                generation,
+                format!(
+                    "the next target delivered no frame within {} ms of the in-place change (still picture asked: {still_asked})",
+                    waited.as_millis()
+                ),
+            )
+            .await;
+            return None;
+        }
     };
-    let Some((frame, frames_captured, dropped_frames, source_fps, began_early)) = first_frame
-    else {
-        note_screen_switch_restart(
-            state,
-            plan.source,
-            generation,
-            format!(
-                "the next target delivered no frame within {} ms of the in-place change (still picture asked: {still_picture})",
-                (deadline - outcome.stamped_at).as_millis()
-            ),
-        )
-        .await;
-        return None;
-    };
+    let SwapPicture {
+        frame,
+        frames_captured,
+        dropped_frames,
+        source_fps,
+        began_early,
+    } = picture;
     let first_frame_ms = requested_at.elapsed().as_millis() as u64;
     let run_id = Uuid::new_v4().to_string();
     let status = PreviewScreenStatus {
@@ -5108,6 +5276,7 @@ async fn try_begin_preview_screen_stop_serialized(
             slot.starting_layout_intent_id = None;
             slot.active_generation = None;
             slot.active = None;
+            end_screen_capture_now(&mut slot);
             let transition = allocate_screen_transition_ticket(&mut slot);
             (
                 slot.status.clone(),
@@ -5438,6 +5607,7 @@ pub(crate) async fn test_install_live_screen_generation(
     slot.status.sequence = Some(sequence);
     slot.status.include_cursor = true;
     slot.status.exclude_current_process_windows = false;
+    slot.capture_ended = Some(capture_ended_flag(&shared));
     slot.active = Some(NativeScreenPreviewThread {
         shared,
         source,
@@ -10021,7 +10191,8 @@ mod macos {
         }
 
         config.protected_overlay_window_ids = wanted_protected_ids(&shared);
-        let content = load_shareable_content(&config.source_kind)?;
+        let ended = capture_ended_flag(&shared);
+        let content = load_shareable_content(&config.source_kind, &ended)?;
         let selected = select_content(&content, &config)?;
         let capture_request = select_preview_screen_capture_request(
             &config.source_kind,
@@ -10082,6 +10253,10 @@ mod macos {
             guard
                 .protected
                 .starts(captured_display(&config), selected.filtered_ids());
+        }
+        // Screen Off came meanwhile: nothing of the screen is captured.
+        if ended.load(Ordering::SeqCst) {
+            return Err(capture_ended_early());
         }
         let start_handler = start_capture(&stream, &shared);
 
@@ -10307,12 +10482,17 @@ mod macos {
         CurrentProcessContent,
     }
 
+    fn capture_ended_early() -> NativeScreenStartup {
+        NativeScreenStartup::Failed("The capture ended before it started.".to_string())
+    }
+
     fn load_shareable_content(
         source_kind: &PreviewScreenSourceKind,
+        ended: &AtomicBool,
     ) -> Result<Retained<SCShareableContent>, NativeScreenStartup> {
         let mut timed_out = false;
         for attempt in 1..=SCREEN_CAPTUREKIT_DISCOVERY_ATTEMPTS {
-            match load_shareable_content_once(ShareableContentQuery::FullOnScreenContent) {
+            match load_shareable_content_once(ShareableContentQuery::FullOnScreenContent, ended) {
                 Ok(content) => return Ok(content),
                 Err(NativeScreenStartup::Failed(message))
                     if message == SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT_MESSAGE =>
@@ -10329,7 +10509,7 @@ mod macos {
         if timed_out {
             if matches!(source_kind, PreviewScreenSourceKind::Screen)
                 && let Ok(content) =
-                    load_shareable_content_once(ShareableContentQuery::CurrentProcessContent)
+                    load_shareable_content_once(ShareableContentQuery::CurrentProcessContent, ended)
             {
                 // Plan 263 R3 gap 4: this list holds only the backend's own
                 // windows, never the app's, so no protected window (Notes,
@@ -10352,8 +10532,9 @@ mod macos {
 
     fn load_shareable_content_once(
         query: ShareableContentQuery,
+        ended: &AtomicBool,
     ) -> Result<Retained<SCShareableContent>, NativeScreenStartup> {
-        load_shareable_content_once_within(query, SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT)
+        load_shareable_content_once_within(query, SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT, ended)
     }
 
     /// Whether this macOS can list the content of one process (14.4+). It is
@@ -10372,6 +10553,7 @@ mod macos {
     fn load_shareable_content_once_within(
         query: ShareableContentQuery,
         timeout: Duration,
+        ended: &AtomicBool,
     ) -> Result<Retained<SCShareableContent>, NativeScreenStartup> {
         enum ShareableContentResult {
             Content(ShareableContentTransfer),
@@ -10426,7 +10608,7 @@ mod macos {
             }
         }
 
-        match rx.recv_timeout(timeout) {
+        match recv_unless_ended(&rx, timeout, ended) {
             Ok(ShareableContentResult::Content(content)) => {
                 let content = content.consume().ok_or_else(|| {
                     NativeScreenStartup::Failed(
@@ -10442,6 +10624,8 @@ mod macos {
                     Err(NativeScreenStartup::Failed(error))
                 }
             }
+            // Never tried again, unlike a list that is only late.
+            Err(_) if ended.load(Ordering::SeqCst) => Err(capture_ended_early()),
             Err(_) => Err(NativeScreenStartup::Failed(
                 SCREEN_CAPTUREKIT_DISCOVERY_TIMEOUT_MESSAGE.to_string(),
             )),
@@ -10560,6 +10744,7 @@ mod macos {
         shared: &Arc<StdMutex<PreviewScreenShared>>,
     ) -> Result<ScreenSwapOutcome, String> {
         let started_at = Instant::now();
+        let ended = capture_ended_flag(shared);
         let config = NativeScreenPreviewConfig {
             source_id: request.source.source_id.clone(),
             source_kind: request.source.source_kind.clone(),
@@ -10579,6 +10764,7 @@ mod macos {
                     load_shareable_content_once_within(
                         ShareableContentQuery::FullOnScreenContent,
                         SCREEN_SWAP_UPDATE_TIMEOUT,
+                        &ended,
                     )
                     .map_err(startup_failure_reason)?,
                     false,
@@ -10592,6 +10778,7 @@ mod macos {
             let content = load_shareable_content_once_within(
                 ShareableContentQuery::FullOnScreenContent,
                 SCREEN_SWAP_UPDATE_TIMEOUT,
+                &ended,
             )
             .map_err(startup_failure_reason)?;
             selected = select_content(&content, &config).map_err(startup_failure_reason)?;
@@ -10664,8 +10851,8 @@ mod macos {
                 .updateConfiguration_completionHandler(&stream_config, Some(&config_handler));
         }
         let deadline = update_started_at + SCREEN_SWAP_UPDATE_TIMEOUT;
-        if let Err(reason) = await_stream_update(&filter_rx, deadline, "content filter")
-            .and_then(|()| await_stream_update(&config_rx, deadline, "configuration"))
+        if let Err(reason) = await_stream_update(&filter_rx, deadline, "content filter", &ended)
+            .and_then(|()| await_stream_update(&config_rx, deadline, "configuration", &ended))
         {
             disarm_capture_generation(
                 &mut shared
@@ -10786,9 +10973,11 @@ mod macos {
         config: NativeScreenPreviewConfig,
     ) -> Result<u64, String> {
         let started_at = Instant::now();
+        let ended = capture_ended_flag(&session.shared);
         let content = load_shareable_content_once_within(
             ShareableContentQuery::FullOnScreenContent,
             SCREEN_EXCLUSION_UPDATE_TIMEOUT,
+            &ended,
         )
         .map_err(startup_failure_reason)?;
         let selected = select_content(&content, &config).map_err(startup_failure_reason)?;
@@ -10816,6 +11005,7 @@ mod macos {
             &filter_rx,
             update_started_at + SCREEN_SWAP_UPDATE_TIMEOUT,
             "content filter",
+            &ended,
         )?;
         {
             let mut guard = session
@@ -10915,6 +11105,7 @@ mod macos {
                 Err(error_description(error))
             });
         });
+        let ended = capture_ended_flag(&session.shared);
         let update_started_at = Instant::now();
         unsafe {
             session
@@ -10925,6 +11116,7 @@ mod macos {
             &config_rx,
             update_started_at + SCREEN_SWAP_UPDATE_TIMEOUT,
             "configuration",
+            &ended,
         )?;
         let selected_fps = f64::from(capture_request.requested_fps);
         let message = session_message(&session.config.source_kind, capture_request, selected_fps);
@@ -10955,12 +11147,17 @@ mod macos {
         rx: &std_mpsc::Receiver<Result<(), String>>,
         deadline: Instant,
         what: &str,
+        ended: &AtomicBool,
     ) -> Result<(), String> {
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match recv_unless_ended(rx, left, ended) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(error)) => Err(format!(
                 "ScreenCaptureKit refused the {what} update: {error}"
             )),
+            Err(_) if ended.load(Ordering::SeqCst) => {
+                Err(format!("the capture ended during the {what} update"))
+            }
             Err(_) => Err(format!(
                 "ScreenCaptureKit did not complete the {what} update within {} ms",
                 SCREEN_SWAP_UPDATE_TIMEOUT.as_millis()
@@ -13048,6 +13245,231 @@ mod tests {
         note_idle_capture(&mut shared, confirmed_at + ms(20));
         assert!(!still_picture_wanted(&shared, 2));
         assert!(still_picture_wanted(&shared, 3));
+    }
+
+    const STILL_A: &str = "window:screencapturekit:41";
+    const STILL_B: &str = "window:screencapturekit:42";
+    const STILL_C: &str = "window:screencapturekit:43";
+
+    async fn pick_screen(state: &AppState, source_id: &str) -> PreviewScreenStartLease {
+        let video = privacy_video();
+        let key = SourceKey::screen(source_id);
+        match begin_screen_start(
+            state,
+            test_screen_start_key(key.clone(), &video),
+            starting_screen_status(&key, &video),
+            None,
+        )
+        .await
+        {
+            PreviewScreenStartRegistration::Started { lease, .. } => lease,
+            other => panic!("expected a started pick, got {other:?}"),
+        }
+    }
+
+    fn privacy_video() -> VideoSettings {
+        VideoSettings {
+            width: PRIVACY_W,
+            height: PRIVACY_H,
+            ..test_video()
+        }
+    }
+
+    /// W414: a live capture of a still window that the stream just switched to
+    /// another still one: the stream says that one stands still, and sends no
+    /// picture of it.
+    async fn switched_between_still_windows(
+        state: &AppState,
+    ) -> (
+        PreviewScreenStartLease,
+        Arc<StdMutex<PreviewScreenShared>>,
+        Instant,
+    ) {
+        test_install_live_screen_generation(state, STILL_A, 1, 1, &privacy_video()).await;
+        let shared = {
+            let slot = state.preview_screen.lock().await;
+            Arc::clone(&slot.active.as_ref().unwrap().shared)
+        };
+        let lease = pick_screen(state, STILL_B).await;
+        assert_eq!(lease.generation, 2);
+        let confirmed_at = {
+            let mut guard = shared.lock().unwrap();
+            begin_swap(&mut guard, 2, None, None, None);
+            let confirmed_at = confirm_capture_generation(&mut guard, 2);
+            note_idle_capture(&mut guard, confirmed_at + Duration::from_millis(20));
+            confirmed_at
+        };
+        (lease, shared, confirmed_at)
+    }
+
+    /// The next window's picture, as the stream or a still picture brings it.
+    fn next_window_picture(shared: &StdMutex<PreviewScreenShared>) {
+        let mut guard = shared.lock().unwrap();
+        let now = Instant::now();
+        if super::frame_capture_generation(&mut guard, None, now).is_some() {
+            publish_gated_bgra_frame(&mut guard, 2, PRIVACY_W, PRIVACY_H, privacy_stripes(1), now);
+        }
+    }
+
+    /// Waits for the switch's picture, does `meanwhile` once the still picture
+    /// was asked for, and then lets that picture come.
+    async fn switch_wait_with<F: std::future::Future<Output = ()>>(
+        state: &AppState,
+        meanwhile: impl FnOnce() -> F,
+    ) -> SwapPictureWait {
+        let (lease, shared, confirmed_at) = switched_between_still_windows(state).await;
+        let (asked_tx, asked_rx) = oneshot::channel();
+        let mut asked_tx = Some(asked_tx);
+        // So late that the still picture is asked for at once.
+        let stamped_at = confirmed_at - SCREEN_SWAP_STILL_PICTURE_AFTER;
+        let wait = wait_for_swap_picture(state, &lease, None, &shared, stamped_at, true, || {
+            asked_tx.take().expect("asked once").send(()).is_ok()
+        });
+        let other = async {
+            asked_rx.await.expect("the still picture was asked for");
+            meanwhile().await;
+            next_window_picture(&shared);
+        };
+        tokio::join!(wait, other).0
+    }
+
+    #[tokio::test]
+    async fn a_still_switch_takes_the_still_picture() {
+        let state = test_state();
+        let waited = switch_wait_with(&state, || async {}).await;
+        let SwapPictureWait::Came {
+            picture,
+            still_asked,
+        } = waited
+        else {
+            panic!("the next window's picture came in time");
+        };
+        assert!(still_asked);
+        assert_eq!(picture.frame.bytes, privacy_stripes(1));
+    }
+
+    #[tokio::test]
+    async fn screen_off_and_a_third_pick_drop_a_switch_under_way() {
+        let state = test_state();
+        let waited = switch_wait_with(&state, || async {
+            let _ = begin_preview_screen_stop(&state).await;
+        })
+        .await;
+        assert!(matches!(waited, SwapPictureWait::Superseded));
+        assert!(preview_screen_frame_source(&state).await.is_none());
+
+        let state = test_state();
+        let waited = switch_wait_with(&state, || async {
+            pick_screen(&state, STILL_C).await;
+        })
+        .await;
+        assert!(matches!(waited, SwapPictureWait::Superseded));
+    }
+
+    /// Before the wait began, neither asks for a picture any more.
+    #[tokio::test]
+    async fn a_dropped_switch_asks_for_no_still_picture() {
+        for off in [true, false] {
+            let state = test_state();
+            let (lease, shared, confirmed_at) = switched_between_still_windows(&state).await;
+            if off {
+                let _ = begin_preview_screen_stop(&state).await;
+            } else {
+                pick_screen(&state, STILL_C).await;
+            }
+            let stamped_at = confirmed_at - SCREEN_SWAP_STILL_PICTURE_AFTER;
+            let waited =
+                wait_for_swap_picture(&state, &lease, None, &shared, stamped_at, true, || {
+                    panic!("asked for a picture nobody wants (off: {off})")
+                })
+                .await;
+            assert!(matches!(waited, SwapPictureWait::Superseded));
+        }
+    }
+
+    #[tokio::test]
+    async fn hide_screen_during_a_switch_shows_only_the_cover() {
+        let state = test_state();
+        let waited = switch_wait_with(&state, || async {
+            state
+                .screen_privacy
+                .hide(crate::protocol::ScreenPrivacyReason::You, "t".into());
+            hold_screen_now(&state);
+        })
+        .await;
+        let SwapPictureWait::Came { picture, .. } = waited else {
+            panic!("the cover is the switch's picture");
+        };
+        assert_hidden_still(&picture.frame.bytes);
+        let source = preview_screen_frame_source(&state).await.unwrap();
+        assert_hidden_still(&source.latest_frame_blocking().unwrap().bytes);
+        state.screen_privacy.show();
+    }
+
+    /// W414: macOS may need its time to stop. No picture counts from Screen
+    /// Off on, whatever the stream still sends.
+    #[tokio::test]
+    async fn screen_off_drops_every_later_picture() {
+        let state = test_state();
+        let (_, shared, _) = switched_between_still_windows(&state).await;
+        {
+            let mut guard = shared.lock().unwrap();
+            assert!(still_picture_wanted(&guard, 2));
+            assert_eq!(frame_capture_generation(&mut guard, None), Some(2));
+        }
+        // Another pick may still use the running stream.
+        pick_screen(&state, STILL_C).await;
+        assert!(!shared.lock().unwrap().ended.load(Ordering::SeqCst));
+        let _ = begin_preview_screen_stop(&state).await;
+        let mut guard = shared.lock().unwrap();
+        assert_eq!(frame_capture_generation(&mut guard, None), None);
+        assert!(!still_picture_wanted(&guard, 2));
+    }
+
+    /// W414: a start that still waits for macOS has no stream yet. Screen Off
+    /// and another pick end it, so their turn comes without its time limit.
+    #[tokio::test]
+    async fn screen_off_and_another_pick_end_a_start_without_a_picture() {
+        for off in [true, false] {
+            let state = test_state();
+            pick_screen(&state, STILL_A).await;
+            let ended = Arc::new(AtomicBool::new(false));
+            state.preview_screen.lock().await.capture_ended = Some(Arc::clone(&ended));
+            if off {
+                let _ = begin_preview_screen_stop(&state).await;
+            } else {
+                pick_screen(&state, STILL_B).await;
+            }
+            assert!(ended.load(Ordering::SeqCst), "off: {off}");
+        }
+    }
+
+    #[test]
+    fn the_capture_thread_gives_up_a_wait_once_its_capture_ended() {
+        let (tx, rx) = std_mpsc::channel();
+        let ended = Arc::new(AtomicBool::new(false));
+        let long = Duration::from_secs(60);
+        let short = Duration::from_millis(25);
+        tx.send(7).unwrap();
+        assert_eq!(recv_unless_ended(&rx, long, &ended), Ok(7));
+        let started_at = Instant::now();
+        assert!(recv_unless_ended(&rx, short, &ended).is_err());
+        assert!(started_at.elapsed() >= short);
+
+        let ender = {
+            let ended = Arc::clone(&ended);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                ended.store(true, Ordering::SeqCst);
+            })
+        };
+        let started_at = Instant::now();
+        assert!(recv_unless_ended(&rx, long, &ended).is_err());
+        assert!(started_at.elapsed() < long / 2);
+        ender.join().unwrap();
+        // An answer that came too late is no answer.
+        tx.send(8).unwrap();
+        assert!(recv_unless_ended(&rx, long, &ended).is_err());
     }
 
     /// A swap from a window at `previous` to one at `next`, before its
