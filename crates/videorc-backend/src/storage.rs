@@ -15323,24 +15323,30 @@ mod tests {
     #[test]
     #[ignore = "timing probe; run with --ignored --nocapture"]
     fn large_library_compaction_probe() {
-        for rows in [480_000, 1_750_000] {
+        for target in [128_u64, 250] {
             let directory = TestTempDir::new("library-large-cost");
             let path = directory.join("videorc.sqlite3");
             let database = tidied_with_an_older_text_left(&path);
-            database
-                .lock()
-                .unwrap()
-                .execute_batch(&format!(
-                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
-                     INSERT INTO session_logs (id, session_id, level, code, message, created_at)
-                     SELECT printf('%036d', i), 'session-1', '\"info\"', 'ffmpeg',
-                            printf('frame=%d fps= 60 q=23.0 size= 10240KiB time=00:00:20.00 speed=1x', i),
-                            printf('2026-11-02T09:00:%08d', i)
-                     FROM n;
-                     PRAGMA wal_checkpoint(TRUNCATE);"
-                ))
-                .unwrap();
-            let size = std::fs::metadata(&path).unwrap().len() / (1024 * 1024);
+            let bytes = || std::fs::metadata(&path).unwrap().len();
+            for batch in 0.. {
+                if bytes() >= target * 1024 * 1024 {
+                    break;
+                }
+                database
+                    .lock()
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+                         INSERT INTO session_logs (id, session_id, level, code, message, created_at)
+                         SELECT printf('%d-%036d', {batch}, i), 'session-1', '\"info\"', 'ffmpeg',
+                                'frame= 1200 fps= 60 q=23.0 size= 10240KiB time=00:00:20.00 speed=1x',
+                                printf('2026-11-02T09:%08d', {batch} * 10000 + i)
+                         FROM n;
+                         PRAGMA wal_checkpoint(TRUNCATE);"
+                    ))
+                    .unwrap();
+            }
+            let size = bytes() / (1024 * 1024);
             let again = || {
                 for key in [SESSION_TEXTS_COMPACTED_SETTING_KEY, "library_rebuild_tries"] {
                     database.delete_setting(key).unwrap();

@@ -19,8 +19,10 @@ use super::*;
 /// SQLite copies the finished file into the log, can't be.
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 
-/// The largest file tried. The parts that can't be stopped write it twice.
-const SIZE_LIMIT: u64 = 512 * 1024 * 1024;
+/// The largest file tried. The parts that can't be stopped write it twice,
+/// and a disk that writes 10 MB a second has to manage that well within the
+/// 90 seconds a start may go without a step.
+const SIZE_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// How many starts try it.
 const TRIES: u32 = 3;
