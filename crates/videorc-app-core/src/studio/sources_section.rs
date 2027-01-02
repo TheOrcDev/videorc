@@ -23,7 +23,8 @@ use serde_json::Value;
 use videorc_protocol::{CameraBackgroundStatus, CameraSystemEffect, CameraSystemEffectProvider};
 
 use super::camera_background_view::{
-    ChoiceId, Image, background_for, choice_id, is_effect, platform_reason, stage_line, value_label,
+    BackgroundCoverNotice, ChoiceId, Image, background_for, choice_id, is_effect,
+    platform_cover_notice, platform_reason, stage_line, value_label,
 };
 use super::health::HealthTelemetry;
 use super::live_sources::{SwitchStatusLine, switch_status_line};
@@ -100,6 +101,9 @@ pub struct CameraRowView {
     pub open_page: Option<PageId>,
     /// The Background control; none without a camera (`available` false).
     pub background: Option<CameraBackgroundLineView>,
+    /// W428: on Windows or Linux, explains why a Mac-only background effect
+    /// keeps the camera covered, with one button to turn it off for this camera.
+    pub background_cover: Option<BackgroundCoverNotice>,
     /// `cameraBackgroundStageLine`: the cover after 2 s, or a stage that
     /// can't run here (a warning line, never a toast).
     pub background_stage: Option<String>,
@@ -335,12 +339,22 @@ impl SourcesSectionView {
             picker,
         };
         let (system_effect, stage) = preview_camera_effects(telemetry);
+        let background = camera_background_line(snapshot, extras.images, extras.platform);
+        let background_cover = background
+            .as_ref()
+            .and_then(|line| platform_cover_notice(&line.background, extras.platform));
+        let background_stage = if background_cover.is_some() {
+            None
+        } else {
+            stage_line(stage.as_ref())
+        };
         let camera = CameraRowView {
             row,
             open_label: copy::OPEN_SOURCES,
             open_page: Some(PageId::Sources),
-            background: camera_background_line(snapshot, extras.images, extras.platform),
-            background_stage: stage_line(stage.as_ref()),
+            background,
+            background_cover,
+            background_stage,
             system_effect: camera_system_effect_line(system_effect.as_ref()),
         };
         Self {
@@ -564,5 +578,114 @@ mod tests {
         assert!(view.camera.row.status.is_none());
         assert!(view.camera.background_stage.is_none());
         assert!(view.camera.system_effect.is_none());
+    }
+
+    /// W428: on Windows and Linux, the Studio Camera row explains why a copied
+    /// Mac background effect keeps the camera covered instead of showing the
+    /// Mac-specific unavailable line, and stays quiet for green/blue screen.
+    #[test]
+    fn windows_and_linux_camera_row_explains_covered_background_without_mac_wording() {
+        use std::sync::Arc;
+
+        use crate::studio::StudioConfig;
+        use crate::studio::test_support::Silent;
+
+        let studio = Studio::new(Arc::new(Silent), StudioConfig::default());
+        {
+            use crate::studio::settings::keys;
+            let mut guard = studio.lock();
+            let inner = &mut *guard;
+            inner
+                .settings
+                .hydrate(videorc_protocol::ui_settings::UiSettingsSnapshot {
+                    entries: [
+                        (
+                            keys::CAPTURE_CONFIG.to_string(),
+                            Value::String(
+                                json!({
+                                    "sources": { "cameraId": "cam-a" }
+                                })
+                                .to_string(),
+                            ),
+                        ),
+                        (
+                            keys::SETTINGS.to_string(),
+                            Value::String(
+                                json!({
+                                    "cameraBackgrounds": {
+                                        "cam-a": { "mode": "blur", "blurPct": 70 },
+                                        "cam-b": { "mode": "blur", "blurPct": 70 }
+                                    }
+                                })
+                                .to_string(),
+                            ),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                    revision: 1,
+                    local_storage_migrated: true,
+                });
+            inner.capture.sync(inner.settings.get(keys::CAPTURE_CONFIG));
+        }
+        studio.publish();
+        let snap = studio.snapshot();
+        let mut telemetry = HealthTelemetry::default();
+        telemetry.preview_camera = Some(json!({
+            "state": "live",
+            "cameraBackground": {
+                "mode": "blur",
+                "state": "unavailable",
+                "processedFrames": 0,
+                "coverFrames": 30
+            }
+        }));
+
+        for platform in ["win32", "linux"] {
+            let view = SourcesSectionView::from_snapshot(
+                &snap,
+                &telemetry,
+                &SourcesExtras {
+                    platform: Some(platform),
+                    ..SourcesExtras::default()
+                },
+            );
+            let notice = view
+                .camera
+                .background_cover
+                .expect("Windows/Linux must explain the covered camera");
+            assert_eq!(notice.title, "Your camera is covered");
+            assert_eq!(
+                notice.description,
+                "Background blur only works on a Mac. Videorc keeps your camera covered here so your room doesn't show. Turn blur off to show the camera as it is."
+            );
+            assert_eq!(notice.action_label, "Turn blur off");
+            assert_eq!(
+                view.camera.background_stage, None,
+                "{platform} must not show the Mac stage line beside the cover notice"
+            );
+            assert_eq!(
+                view.camera.background.as_ref().unwrap().background["mode"],
+                "blur",
+                "blur must never be turned off automatically"
+            );
+        }
+
+        // On macOS, the Mac unavailable stage line remains untouched.
+        let mac = SourcesSectionView::from_snapshot(
+            &snap,
+            &telemetry,
+            &SourcesExtras {
+                platform: Some("darwin"),
+                ..SourcesExtras::default()
+            },
+        );
+        assert_eq!(mac.camera.background_cover, None);
+        assert!(
+            mac.camera
+                .background_stage
+                .as_deref()
+                .is_some_and(|line| line.contains("on this Mac"))
+        );
     }
 }

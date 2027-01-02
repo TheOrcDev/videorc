@@ -20,8 +20,9 @@ use gpui::{
 use videorc_app_core::studio::camera_background_art::{Art, BlurStrength, choice_art};
 use videorc_app_core::studio::camera_background_view::{
     BLUR_CAVEAT, CHOOSE_COMPACT_LABEL, CHOOSE_IMAGE_LABEL, Choice, ChoiceId, Group, LABEL,
-    SETTINGS_BUTTON, WHAT_VIEWERS_SEE_LABEL, lock_line,
+    SETTINGS_BUTTON, WHAT_VIEWERS_SEE_LABEL, lock_line, platform_cover_notice,
 };
+use videorc_kit::alert::{Alert, AlertVariant};
 use videorc_kit::button::{Button, ButtonSize, ButtonVariant};
 use videorc_kit::chrome::focus_ring;
 use videorc_kit::icon::{IconName, icon};
@@ -462,6 +463,8 @@ pub fn picker_body(
     on_settings: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let blur = background.get("mode").and_then(|mode| mode.as_str()) == Some("blur");
+    let platform = Some(crate::app::hotkeys::node_platform());
+    let cover_notice = platform_cover_notice(background, platform);
     // P257: until a frame arrives (and with no camera frame), the pick's own
     // tile picture (`choiceArt({ id: choiceId ?? 'off', picture })`).
     let fallback = selected
@@ -483,18 +486,34 @@ pub fn picker_body(
                     LABEL,
                 )),
         )
-        .child(viewer(frame, &fallback, t))
-        .child(tiles_grid(
-            choices,
-            selected,
-            true,
-            true,
-            POPOVER_COLUMNS,
-            t,
-            on_choose,
-            on_choose_image,
-        ));
-    if blur {
+        .child(viewer(frame, &fallback, t));
+    if let Some(notice) = cover_notice {
+        let turn_off = on_choose.clone();
+        body = body.child(
+            Alert::new("camera-background-popover-cover-notice")
+                .variant(AlertVariant::Warning)
+                .title(notice.title)
+                .description(notice.description)
+                .action(
+                    Button::new("camera-background-popover-turn-off")
+                        .label(notice.action_label)
+                        .size(ButtonSize::Xs)
+                        .variant(ButtonVariant::Outline)
+                        .on_click(move |_, window, cx| turn_off(ChoiceId::Off, window, cx)),
+                ),
+        );
+    }
+    body = body.child(tiles_grid(
+        choices,
+        selected,
+        true,
+        true,
+        POPOVER_COLUMNS,
+        t,
+        on_choose,
+        on_choose_image,
+    ));
+    if blur && cover_notice.is_none() {
         body = body.child(
             div()
                 .type_scale(text::META)
@@ -513,9 +532,12 @@ pub fn picker_body(
             .type_scale(text::META)
             .text_color(hsla(t.muted_foreground))
             .child(icon(IconName::LockKey, 14., hsla(t.muted_foreground)))
-            .child(div().min_w_0().flex_1().child(static_text(lock_line(Some(
-                crate::app::hotkeys::node_platform(),
-            )))))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(static_text(lock_line(platform))),
+            )
             .child(
                 Button::new("camera-background-settings")
                     .label(SETTINGS_BUTTON)

@@ -785,3 +785,71 @@ fn a_picture_leaves_with_its_slot_only_when_no_other_slot_holds_it() {
     assert_eq!(picture_leaving_with_slot(&after, "bg-06"), None);
     assert_eq!(picture_leaving_with_slot(&registry, "no-such-slot"), None);
 }
+
+/// W428: on Windows and Linux, a Mac-only background effect stays on (camera
+/// stays covered) and camera settings explain why with one button to turn it
+/// off. Green and blue screen still work there, so they get no cover notice.
+#[test]
+fn platform_cover_notice_explains_blur_and_other_effects_on_windows_and_linux() {
+    let images = images();
+    let blur = with(json!({"mode": "blur", "blurPct": 70}));
+    let image = with(json!({"mode": "image", "assetId": "builtin-bg-01"}));
+    let video = with(json!({"mode": "video"}));
+    let cutout = with(json!({"mode": "cutout"}));
+    let green = with(json!({"mode": "green"}));
+    let blue = with(json!({"mode": "blue"}));
+
+    let expected_blur = BackgroundCoverNotice {
+        title: "Your camera is covered",
+        description: "Background blur only works on a Mac. Videorc keeps your camera covered here so your room doesn't show. Turn blur off to show the camera as it is.",
+        action_label: "Turn blur off",
+    };
+    let expected_other = BackgroundCoverNotice {
+        title: "Your camera is covered",
+        description: "Background effects only work on a Mac. Videorc keeps your camera covered here so your room doesn't show. Turn the background off to show the camera as it is.",
+        action_label: "Turn background off",
+    };
+
+    for platform in ["win32", "linux"] {
+        assert_eq!(
+            platform_cover_notice(&blur, Some(platform)),
+            Some(expected_blur),
+            "{platform}"
+        );
+        for effect in [&image, &video, &cutout] {
+            assert_eq!(
+                platform_cover_notice(effect, Some(platform)),
+                Some(expected_other),
+                "{platform}: {effect}"
+            );
+        }
+        for allowed in [&off(), &green, &blue] {
+            assert_eq!(
+                platform_cover_notice(allowed, Some(platform)),
+                None,
+                "{platform}: {allowed}"
+            );
+        }
+
+        // Camera settings explain the cover, keep blur selected (never turned
+        // off automatically), and hide the blur strength slider while covered.
+        let view = background_section_view(&blur, &images, true, None, Some(platform));
+        assert_eq!(view.cover_notice, Some(expected_blur), "{platform}");
+        assert_eq!(view.selected, Some(ChoiceId::StrongBlur), "{platform}");
+        assert_eq!(view.blur_pct, None, "{platform}");
+        assert_eq!(view.hint, None, "{platform}");
+
+        // Without a camera selected, no camera is covered.
+        let no_cam = background_section_view(&blur, &images, false, None, Some(platform));
+        assert_eq!(no_cam.cover_notice, None, "{platform}");
+    }
+
+    // On macOS (or unknown platform), no platform cover notice is shown.
+    for platform in [Some("darwin"), None] {
+        assert_eq!(platform_cover_notice(&blur, platform), None);
+        assert_eq!(platform_cover_notice(&image, platform), None);
+        let view = background_section_view(&blur, &images, true, None, platform);
+        assert_eq!(view.cover_notice, None);
+        assert_eq!(view.blur_pct, Some(70.0));
+    }
+}
