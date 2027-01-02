@@ -22,7 +22,7 @@ use super::{CameraPool, LEFT_SCENE_GRACE, PoolState};
 use crate::camera_topology::UsbBucketKey;
 use crate::compositor::CamerasInUse;
 use crate::preview_camera::{
-    PreviewCameraSlot, camera_entry_view, camera_slot_id, confirm_usb_full,
+    PreviewCameraSlot, camera_entry_view, camera_slot_id, confirm_usb_full, lift_usb_full_pause,
     pause_ready_camera_usb_full,
 };
 use crate::source_registry::SourceKey;
@@ -45,6 +45,8 @@ pub(crate) struct PortRoom {
     asked: bool,
     try_again: bool,
     live: bool,
+    /// [`Self::settle`] told each camera that gave way what follows.
+    settled: bool,
 }
 
 enum Candidate {
@@ -65,6 +67,7 @@ impl PortRoom {
             asked: false,
             try_again: false,
             live: false,
+            settled: false,
         }
     }
 
@@ -169,14 +172,22 @@ impl PortRoom {
     }
 
     /// The start is over. Once the camera runs, the port is known to be full
-    /// for the ones that gave way.
+    /// for the ones that gave way. If it does not, they alone may open again: a
+    /// new revision of the port would also start the refused camera once more,
+    /// and that start could take the place of the one coming back.
     pub(crate) async fn settle(mut self, live: bool) {
         self.live = live;
-        if live {
-            for slot in &self.gave_way {
+        for slot in &self.gave_way {
+            if live {
                 confirm_usb_full(&self.state, slot, &self.camera_id).await;
+            } else {
+                lift_usb_full_pause(slot).await;
+                if let Some(reopen) = self.state.cameras.lock().reopen_of(slot) {
+                    reopen.retry_at = None;
+                }
             }
         }
+        self.settled = true;
     }
 }
 
@@ -202,7 +213,7 @@ impl Drop for PortRoom {
                 pool.no_room_helped.clear();
             }
         }
-        if in_vain {
+        if in_vain && !self.settled {
             self.state
                 .camera_reservations
                 .note_topology_or_ready_change();
