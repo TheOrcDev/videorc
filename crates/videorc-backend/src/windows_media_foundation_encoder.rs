@@ -637,7 +637,7 @@ pub(crate) struct MediaFoundationD3d11H264Encoder {
     activation: ManuallyDrop<IMFActivate>,
     transform: ManuallyDrop<IMFTransform>,
     events: ManuallyDrop<IMFMediaEventGenerator>,
-    event_watch: EventWatch,
+    event_watch: ManuallyDrop<EventWatch>,
     device_manager: ManuallyDrop<IMFDXGIDeviceManager>,
     authority_device: ManuallyDrop<IUnknown>,
     release_callback: ManuallyDrop<IMFAsyncCallback>,
@@ -2998,7 +2998,7 @@ impl MediaFoundationD3d11H264Encoder {
             activation: ManuallyDrop::new(activation),
             transform: ManuallyDrop::new(transform),
             events: ManuallyDrop::new(events),
-            event_watch: EventWatch::new(wake),
+            event_watch: ManuallyDrop::new(EventWatch::new(wake)),
             device_manager: ManuallyDrop::new(device_manager),
             authority_device: ManuallyDrop::new(authority_device),
             release_callback: ManuallyDrop::new(release_callback),
@@ -4075,6 +4075,9 @@ impl Drop for MediaFoundationD3d11H264Encoder {
         log_key_frame_requests(&self.key_frames, &self.identity);
         unsafe {
             shutdown_async_transform(&self.transform, self.drained);
+            // It may hold an event nobody read, and Media Foundation and COM
+            // must still be up when that is released.
+            ManuallyDrop::drop(&mut self.event_watch);
             let activation = ManuallyDrop::take(&mut self.activation);
             let events = ManuallyDrop::take(&mut self.events);
             let transform = ManuallyDrop::take(&mut self.transform);
