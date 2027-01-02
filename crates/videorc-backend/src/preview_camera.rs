@@ -11649,6 +11649,15 @@ pub(crate) async fn confirm_usb_full(
     }
 }
 
+/// The start that `paused` gave way to came to nothing: the keeper may open it
+/// again, whatever else changed on the port.
+pub(crate) async fn lift_usb_full_pause(paused: &PreviewCameraSlot) {
+    let mut slot = paused.lock().await;
+    if slot.status.state == PreviewCameraState::Failed && !camera_slot_is_busy(&slot) {
+        slot.usb_full_revision = None;
+    }
+}
+
 /// Put a ready camera's own background and mirror on its running session.
 pub(crate) async fn apply_ready_camera_background(
     state: &AppState,
@@ -11659,6 +11668,12 @@ pub(crate) async fn apply_ready_camera_background(
     if let Some(active) = slot.active.as_ref() {
         apply_camera_background_to_shared(state, &active.camera_id, &active.shared, layout);
     }
+}
+
+/// Goes up by one with every start and every stop.
+#[cfg(test)]
+pub(crate) async fn test_start_generation(camera: &PreviewCameraSlot) -> u64 {
+    camera.lock().await.start_generation
 }
 
 #[cfg(test)]
